@@ -456,10 +456,7 @@ fn direct_candidates(
     if combined.len > 0 && combined.required_bits() < bits_per_value {
         let compressed_bits = combined.required_bits();
         let compressor = Box::new(OutOfLineBitpacking::new(compressed_bits, bits_per_value));
-        let encoding = EncodingUtils::out_of_line_bitpacking(
-            bits_per_value,
-            EncodingUtils::flat(compressed_bits, None),
-        );
+        let encoding = EncodingUtils::out_of_line_bitpacking(bits_per_value, compressed_bits);
         let payload_bytes = stats
             .iter()
             .map(|stats| {

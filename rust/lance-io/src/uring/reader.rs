@@ -8,7 +8,7 @@ use super::requests::IoRequest;
 use super::thread::{QueuedRequest, THREAD_SELECTOR, URING_THREADS};
 use super::{DEFAULT_URING_BLOCK_SIZE, DEFAULT_URING_IO_PARALLELISM, URING_BLOCK_SIZE};
 use crate::local::to_local_path;
-use crate::traits::Reader;
+use crate::traits::{ByteStream, Reader, buffer_length, checked_usize};
 use crate::uring::requests::RequestState;
 use crate::utils::tracking_store::IOTracker;
 use bytes::{Bytes, BytesMut};
@@ -52,7 +52,7 @@ impl UringFileHandle {
 ///
 /// This reader uses a dedicated process-wide thread running an io_uring event loop
 /// for high-performance asynchronous I/O.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct UringReader {
     /// File handle
     handle: Arc<UringFileHandle>,
@@ -63,7 +63,7 @@ pub struct UringReader {
     io_parallelism: Option<usize>,
 
     /// File size (determined at open time)
-    size: usize,
+    size: u64,
 
     /// I/O tracker for monitoring operations
     io_tracker: Arc<IOTracker>,
@@ -85,7 +85,7 @@ impl UringReader {
     pub(crate) async fn open(
         path: &Path,
         block_size: usize,
-        known_size: Option<usize>,
+        known_size: Option<u64>,
         io_tracker: Arc<IOTracker>,
         io_parallelism: Option<usize>,
     ) -> Result<Box<dyn Reader>> {
@@ -104,7 +104,7 @@ impl UringReader {
             // Get size from known_size or file metadata
             let size = match known_size {
                 Some(s) => s,
-                None => file.metadata()?.len() as usize,
+                None => file.metadata()?.len(),
             };
 
             Ok(Box::new(Self {
@@ -124,6 +124,9 @@ impl UringReader {
         offset: u64,
         length: usize,
     ) -> Pin<Box<dyn Future<Output = object_store::Result<Bytes>> + Send>> {
+        if length == 0 {
+            return futures::future::ready(Ok(Bytes::new())).boxed();
+        }
         let mut buffer = BytesMut::with_capacity(length);
         // SAFETY: the capacity covers `length`. `set_len` also asks for initialized bytes, and
         // these stay uninitialized until the kernel writes them, but nothing reads them before
@@ -219,33 +222,58 @@ impl Reader for UringReader {
 
     /// Returns the file size.
     fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+        Box::pin(async move { checked_usize(self.size) })
+    }
+
+    fn size_u64(&self) -> BoxFuture<'_, object_store::Result<u64>> {
         Box::pin(async move { Ok(self.size) })
     }
 
     /// Read a range of bytes using io_uring.
-    #[instrument(level = "debug", skip(self))]
     fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, object_store::Result<Bytes>> {
+        self.get_range_u64(range.start as u64..range.end as u64)
+    }
+
+    #[instrument(level = "debug", skip(self))]
+    fn get_range_u64(&self, range: Range<u64>) -> BoxFuture<'static, object_store::Result<Bytes>> {
         let io_tracker = self.io_tracker.clone();
         let path = self.handle.path.clone();
-        let num_bytes = range.len() as u64;
-        let range_u64 = (range.start as u64)..(range.end as u64);
+        let len = match buffer_length(&range) {
+            Ok(len) => len,
+            Err(error) => return futures::future::ready(Err(error)).boxed(),
+        };
+        let num_bytes = len as u64;
 
         let metrics = self.io_tracker.begin_io("get");
-        self.submit_read(range.start as u64, range.len())
+        self.submit_read(range.start, len)
             .map(move |result| {
                 metrics.record(&result, num_bytes);
                 if result.is_ok() {
-                    io_tracker.record_read("get_range", path, num_bytes, Some(range_u64));
+                    io_tracker.record_read("get_range", path, num_bytes, Some(range));
                 }
                 result
             })
             .boxed()
     }
 
+    fn get_stream(&self) -> BoxFuture<'_, object_store::Result<ByteStream>> {
+        self.get_range_stream_u64(0..self.size)
+    }
+
+    fn get_range_stream_u64(
+        &self,
+        range: Range<u64>,
+    ) -> BoxFuture<'_, object_store::Result<ByteStream>> {
+        super::stream_range(self.clone(), range)
+    }
+
     /// Read the entire file using io_uring.
     #[instrument(level = "debug", skip(self))]
     fn get_all(&self) -> BoxFuture<'static, object_store::Result<Bytes>> {
-        let size = self.size;
+        let size = match buffer_length(&(0..self.size)) {
+            Ok(size) => size,
+            Err(error) => return futures::future::ready(Err(error)).boxed(),
+        };
         let io_tracker = self.io_tracker.clone();
         let path = self.handle.path.clone();
 

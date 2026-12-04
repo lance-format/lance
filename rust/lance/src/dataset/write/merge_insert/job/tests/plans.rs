@@ -268,6 +268,198 @@ async fn test_source_stats_invalid_update_condition_leaves_reader_unpolled() {
     assert_eq!(polls.load(Ordering::Relaxed), 0);
 }
 
+#[rstest::rstest]
+#[case::wide_row_rewrite(100_000, false, MergeInsertWriteMode::RewriteRows, true)]
+#[case::below_byte_limit(50_000, false, MergeInsertWriteMode::Auto, false)]
+#[case::full_replacement(100_000, true, MergeInsertWriteMode::Auto, false)]
+#[case::column_patch(100_000, false, MergeInsertWriteMode::RewriteColumns, false)]
+#[tokio::test(start_paused = true)]
+async fn test_source_stats_uses_optimized_target_projection(
+    #[case] target_rows: usize,
+    #[case] full_source: bool,
+    #[case] write_mode: MergeInsertWriteMode,
+    #[case] should_probe: bool,
+) {
+    let vector_type =
+        DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2048);
+    let target = lance_datagen::gen_batch()
+        .col("key", array::step::<UInt32Type>())
+        .col("value", array::step::<UInt32Type>())
+        .col("vector", array::rand_type(&vector_type))
+        .into_batch_rows(RowCount::from(2))
+        .unwrap();
+    let ds = Dataset::write(
+        RecordBatchIterator::new([Ok(target.clone())], target.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            max_rows_per_group: 1,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    // Plan against realistic manifest row counts without writing a half-GiB test
+    // fixture. The target scan is planned but never executed.
+    let mut manifest = ds.manifest().clone();
+    let fragments = Arc::make_mut(&mut manifest.fragments);
+    assert_eq!(fragments.len(), 2);
+    for fragment in fragments {
+        fragment.physical_rows = Some(target_rows / 2);
+    }
+    let ds = Arc::new(ds.with_manifest_view(Arc::new(manifest)));
+    let source = if full_source {
+        target.slice(0, 1)
+    } else {
+        target.slice(0, 1).project(&[0, 1]).unwrap()
+    };
+    let polls = Arc::new(AtomicU32::new(0));
+    let source_polls = polls.clone();
+    let stream = RecordBatchStreamAdapter::new(
+        source.schema(),
+        stream::once(async move {
+            source_polls.fetch_add(1, Ordering::Relaxed);
+            Ok(source)
+        }),
+    );
+    let job = MergeInsertBuilder::try_new(ds, vec!["key".into()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .write_mode(write_mode)
+        .try_build()
+        .unwrap();
+    let plan = job
+        .create_plan_with_source(
+            one_shot_provider(Box::pin(stream)).unwrap(),
+            SourceProviderMode::OneShot,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(polls.load(Ordering::Relaxed), u32::from(should_probe));
+    let rendered = datafusion::physical_plan::displayable(plan.as_ref())
+        .indent(true)
+        .to_string();
+    assert_eq!(
+        rendered.contains("StreamingTableExec"),
+        !should_probe,
+        "{rendered}"
+    );
+}
+
+#[tokio::test]
+async fn test_source_stats_retry_crosses_target_byte_threshold() {
+    let dir = TempStrDir::default();
+    let key = Field::new("id", DataType::UInt32, false).with_metadata(HashMap::from([(
+        "lance-schema:unenforced-primary-key".to_owned(),
+        "true".to_owned(),
+    )]));
+    let schema = Arc::new(Schema::new(vec![
+        key,
+        Field::new("value", DataType::UInt32, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    let target_batch = |ids: Vec<u32>, payload: Vec<&str>| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(UInt32Array::from(ids.clone())),
+                Arc::new(UInt32Array::from(ids)),
+                Arc::new(StringArray::from(payload)),
+            ],
+        )
+        .unwrap()
+    };
+    let original = Arc::new(
+        InsertBuilder::new(dir.as_str())
+            .execute(vec![target_batch(vec![0, 1], vec!["keep", "delete"])])
+            .await
+            .unwrap(),
+    );
+    let job = MergeInsertBuilder::try_new(original.clone(), vec!["id".into()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .when_not_matched_by_source(WhenNotMatchedBySource::Delete)
+        .conflict_retries(1)
+        .try_build()
+        .unwrap();
+    InsertBuilder::new(original.clone())
+        .with_params(&WriteParams {
+            mode: crate::dataset::WriteMode::Append,
+            ..Default::default()
+        })
+        .execute(vec![target_batch(vec![2], vec!["concurrent append"])])
+        .await
+        .unwrap();
+
+    // The refreshed version has a cached payload width that crosses the limit.
+    // Seed the measurement instead of allocating the payload in a unit test.
+    let mut refreshed = original.as_ref().clone();
+    refreshed.checkout_latest().await.unwrap();
+    assert_eq!(refreshed.version().version, 2);
+    let payload_schema = Schema::new(vec![schema.field(2).clone()]);
+    let generation = refreshed.manifest_location().e_tag.as_deref().unwrap();
+    let mut payload_width = column_width::ColumnBytes::default();
+    payload_width.observe(192 * 1024 * 1024, 1);
+    column_width::record(
+        &refreshed.table_state.metadata_cache,
+        refreshed.version().version,
+        generation,
+        &payload_schema,
+        &[payload_width],
+    )
+    .await;
+
+    let source = record_batch!(("id", UInt32, [0]), ("value", UInt32, [7])).unwrap();
+    let reads = Arc::new(AtomicU32::new(0));
+    let source_reads = reads.clone();
+    let stream = RecordBatchStreamAdapter::new(
+        source.schema(),
+        stream::once(async move {
+            source_reads.fetch_add(1, Ordering::Relaxed);
+            Ok(source)
+        }),
+    );
+    let (provider, source_mode) = job
+        .stream_source_to_provider(Box::pin(stream))
+        .await
+        .unwrap();
+    assert!(matches!(source_mode, SourceProviderMode::RetryReplay));
+    let prepared = Arc::new(PreparedSource::new());
+    let executor = MergeInsertJobWithProvider {
+        job,
+        provider,
+        source_mode,
+        prepared_source: Some(prepared.clone()),
+        attempt_count: Arc::new(AtomicU32::new(0)),
+    };
+    let (merged, stats) = execute_with_retry(
+        executor,
+        original,
+        RetryConfig {
+            max_retries: 1,
+            retry_timeout: Duration::from_secs(10),
+        },
+        &OperationScope::unobserved().stages(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stats.num_attempts, 2);
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+    assert!(
+        matches!(prepared.get(), Some(Some(_))),
+        "the refreshed target must admit and complete the replay probe: {:?}",
+        prepared.get().map(Option::is_some)
+    );
+    let result = merged.scan().try_into_batch().await.unwrap();
+    assert_eq!(result.num_rows(), 1);
+    assert_eq!(result["id"].as_primitive::<UInt32Type>().value(0), 0);
+    assert_eq!(result["value"].as_primitive::<UInt32Type>().value(0), 7);
+    assert_eq!(result["payload"].as_string::<i32>().value(0), "keep");
+}
+
 #[tokio::test]
 async fn test_source_stats_preserve_unmatched_actions() {
     let rows = MIN_TARGET_ROWS_FOR_SOURCE_STATS;

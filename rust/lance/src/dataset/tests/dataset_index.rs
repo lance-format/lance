@@ -2489,6 +2489,65 @@ async fn test_multimatch_shared_prefilter_when_first_field_is_flat_only() {
 }
 
 #[tokio::test]
+async fn test_fuzzy_and_budget_preserves_exact_groups_across_index_coverage() {
+    // All neighbors sort before "alpa", which occurs only in the indexed fragment.
+    let indexed = arrow_array::record_batch!(
+        ("body", Utf8, ["alpa beta", "aapa", "abpa", "acpa"]),
+        ("title", Utf8, ["target", "other", "other", "other"])
+    )
+    .unwrap();
+    let batch_reader = |batch: RecordBatch| {
+        let schema = batch.schema();
+        RecordBatchIterator::new([Ok(batch)].into_iter(), schema)
+    };
+    let mut dataset = Dataset::write(batch_reader(indexed), "memory://", None)
+        .await
+        .unwrap();
+    create_fragmented_fts_index(&mut dataset, "body", true).await;
+    let tail =
+        arrow_array::record_batch!(("body", Utf8, ["adpa"]), ("title", Utf8, ["other"])).unwrap();
+    dataset.append(batch_reader(tail), None).await.unwrap();
+    create_fragmented_fts_index(&mut dataset, "title", true).await;
+
+    let mut previous = Vec::new();
+    for full in [false, true] {
+        if full {
+            dataset
+                .optimize_indices(&OptimizeOptions::default())
+                .await
+                .unwrap();
+        }
+        for terms in ["alpa beta", "beta alpa"] {
+            let query: FtsQuery = MatchQuery::new(terms.into())
+                .with_column(Some("body".into()))
+                .with_operator(Operator::And)
+                .with_fuzziness(Some(1))
+                .with_max_expansions(2)
+                .into();
+            let plan = compound_fts_plan(&dataset, query.clone(), 10).await;
+            assert_eq!(plan.contains("FlatMatchQuery"), !full, "{plan}");
+            let hits = compound_fts_results(&dataset, query.clone(), Some(10)).await;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].0, 0);
+            assert!(hits[0].1 > 0.0);
+            if previous.is_empty() {
+                previous = hits;
+            } else {
+                assert_scored_rows_close("fair_fuzzy_budget", &hits, &previous);
+            }
+            let title: FtsQuery = MatchQuery::new("target".into())
+                .with_column(Some("title".into()))
+                .into();
+            let nested: FtsQuery =
+                BooleanQuery::new([(Occur::Must, query), (Occur::Must, title)]).into();
+            let hits = compound_fts_results(&dataset, nested, Some(10)).await;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].0, 0);
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_multimatch_fields_have_independent_fuzzy_expansion_budgets() {
     let batch = arrow_array::record_batch!(
         ("title", Utf8, ["alpha", "nothing"]),

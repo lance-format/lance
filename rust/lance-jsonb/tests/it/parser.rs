@@ -88,6 +88,31 @@ fn test_parse_i64() {
         (" -1234 ", Value::Number(Number::Int64(-1234))),
         (&i64_min, Value::Number(Number::Int64(i64::MIN))),
         (&i64_max, Value::Number(Number::UInt64(i64::MAX as u64))),
+        // Hexadecimal, including the magnitude that negates to `i64::MIN`.
+        (
+            "-0x7FFFFFFFFFFFFFFF",
+            Value::Number(Number::Int64(-i64::MAX)),
+        ),
+        (
+            "-0x8000000000000000",
+            Value::Number(Number::Int64(i64::MIN)),
+        ),
+        (
+            "-0X8000000000000000",
+            Value::Number(Number::Int64(i64::MIN)),
+        ),
+        (
+            "0x7FFFFFFFFFFFFFFF",
+            Value::Number(Number::UInt64(i64::MAX as u64)),
+        ),
+        (
+            "0xFFFFFFFFFFFFFFFF",
+            Value::Number(Number::UInt64(u64::MAX)),
+        ),
+        (
+            "-0x1FFFFFFFFFFFFFFFF",
+            Value::Number(Number::Float64(-36893488147419103232.0)),
+        ),
     ];
     test_parse_ok(tests);
 }
@@ -521,4 +546,57 @@ fn test_parse_accepts_nesting_up_to_the_limit() {
         let owned = json.parse::<OwnedJsonb>().unwrap();
         assert_eq!(owned.as_raw().to_string(), json);
     }
+}
+
+/// The extended escape `\u{X}` takes one to six hex digits, as the string
+/// parser's own documentation says. Both passes have to agree on where the
+/// escape ends.
+#[rstest::rstest]
+#[case::one_digit(r#""\u{41}""#, "A")]
+#[case::two_digits(r#""\u{1F}""#, "\u{1F}")]
+#[case::five_digits(r#""\u{1F600}""#, "😀")]
+#[case::six_digits(r#""\u{10FFFF}""#, "\u{10FFFF}")]
+#[case::mid_string(r#""a\u{41}b""#, "aAb")]
+#[case::braced_surrogate_pair(r#""\u{D834}\u{DD1E}""#, "𝄞")]
+#[case::braced_low_surrogate(r#""\uD834\u{DD1E}""#, "𝄞")]
+#[case::braced_high_surrogate(r#""\u{D834}\uDD1E""#, "𝄞")]
+fn test_parse_braced_unicode_escape(#[case] json: &str, #[case] expected: &str) {
+    assert_eq!(
+        parse_value(json.as_bytes()).unwrap(),
+        Value::String(Cow::Borrowed(expected)),
+        "{json}"
+    );
+}
+
+#[test]
+fn test_parse_braced_unicode_escape_in_array() {
+    let value = parse_value(br#"["x\u{41}y"]"#).unwrap();
+    assert_eq!(
+        value,
+        Value::Array(vec![Value::String(Cow::Borrowed("xAy"))])
+    );
+}
+
+/// A braced escape that is not a code point is left as written, as the
+/// four-digit form is.
+#[rstest::rstest]
+#[case::too_large(r#""\u{110000}""#)]
+#[case::lone_low_surrogate(r#""\u{DD1E}""#)]
+#[case::lone_high_surrogate(r#""\u{D834}""#)]
+fn test_parse_braced_unicode_escape_without_a_code_point(#[case] json: &str) {
+    let written = &json[1..json.len() - 1];
+    assert_eq!(
+        parse_value(json.as_bytes()).unwrap(),
+        Value::String(Cow::Borrowed(written)),
+        "{json}"
+    );
+}
+
+#[rstest::rstest]
+#[case::empty(r#""\u{}""#)]
+#[case::unclosed(r#""\u{41"#)]
+#[case::seven_digits(r#""\u{0000041}""#)]
+#[case::not_hex(r#""\u{4G}""#)]
+fn test_parse_malformed_braced_unicode_escape(#[case] json: &str) {
+    assert!(parse_value(json.as_bytes()).is_err(), "{json}");
 }
