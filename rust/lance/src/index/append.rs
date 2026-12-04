@@ -50,6 +50,7 @@ use crate::dataset::index::LanceIndexStoreExt;
 use crate::dataset::overlay::{collect_overlay_stale_rows_for_segment, overlaid_fragments};
 use crate::dataset::rowids::{load_row_id_sequences, translate_addr_treemap_to_row_ids};
 use crate::index::frag_reuse::{MergeClaim, tagged_merge_claim};
+use crate::index::scalar::zonemap;
 use crate::index::scalar::{
     IndexDetails, TrainingRows, TrainingScanOptions, fetch_index_details, label_list, list_element,
     load_fts_training_data, load_training_data, scan_training_data,
@@ -838,7 +839,7 @@ async fn rebuild_scalar_segment(
             Some(fragment_ids),
             &update_criteria.data_criteria,
             &index_store,
-            &NoopIndexBuildProgress,
+            progress.as_ref(),
         )
         .await;
     }
@@ -917,6 +918,19 @@ pub fn select_segments_to_merge<'a>(
     selected
 }
 
+/// Select the old segments for scalar optimize. With no new fragments, at
+/// least two old segments must be selected. An empty selection with new
+/// fragments is an append-only build.
+pub(super) fn select_scalar_segments_to_optimize<'a>(
+    dataset: &Dataset,
+    segments: &[&'a IndexMetadata],
+    unindexed: &[Fragment],
+    options: &OptimizeOptions,
+) -> Option<Vec<&'a IndexMetadata>> {
+    let selected = select_segments_to_merge(dataset, segments, options);
+    (!unindexed.is_empty() || selected.len() > 1).then_some(selected)
+}
+
 /// Whether a scalar index can merge multiple segments without rescanning their data.
 fn has_segment_merge_primitive(index_type: IndexType) -> bool {
     match index_type {
@@ -955,12 +969,11 @@ async fn merge_scalar_indices<'a>(
         ));
     }
 
-    let mut selected_old_indices = select_segments_to_merge(dataset.as_ref(), old_indices, options);
-
-    // No new data + ≤1 old selected = rewriting one segment to itself.
-    if unindexed.is_empty() && selected_old_indices.len() <= 1 {
+    let Some(mut selected_old_indices) =
+        select_scalar_segments_to_optimize(&dataset, old_indices, unindexed, options)
+    else {
         return Ok(None);
-    }
+    };
 
     // Whether a segment's type moved to an address-domain format version, so
     // that it may predate that move: BTree, Bitmap, LabelList, NGram, RTree,
@@ -1143,13 +1156,40 @@ async fn merge_scalar_indices<'a>(
             .iter()
             .any(|segment| migrated_to_row_addrs(segment) && !segment.results_are_row_addrs());
 
-    // An older ZoneMap file version lacks statistics the current version
-    // stores (the NaN sign split, the maximum hidden by the NaN marker);
-    // only a scan recovers them, so such a segment is rebuilt, not merged.
-    let zonemap_requires_rebuild = index_type == IndexType::ZoneMap
+    // Leave tagged and pending-remap maintenance on the existing update/rebuild path.
+    let zonemap_merges_by_zones = index_type == IndexType::ZoneMap
+        && !is_remappable
+        && tagged_coverage.is_none()
+        && !effective_old_frags.is_empty()
         && selected_old_indices
             .iter()
-            .any(|segment| segment.index_version < ZoneMapIndexVersion::CURRENT as i32);
+            .all(|segment| segment.fragment_bitmap.is_some())
+        && !frag_reuse_index.as_ref().is_some_and(|reuse| {
+            fragment_reuse_affects_segments(reuse, selected_old_indices.iter().copied())
+        });
+
+    let zonemap_requires_rebuild = if index_type == IndexType::ZoneMap
+        && let [segment] = selected_old_indices.as_slice()
+    {
+        // An old file version lacks statistics required by the current writer.
+        if segment.index_version < ZoneMapIndexVersion::CURRENT as i32 {
+            true
+        } else if let Some(reuse) = frag_reuse_index.as_deref() {
+            zonemap::refresh_overlaps_remapped_zones(
+                reference_index.as_ref(),
+                reuse,
+                &base_unindexed_bitmap,
+            )
+            .await?
+        } else {
+            false
+        }
+    } else if zonemap_merges_by_zones {
+        zonemap::requires_rebuild_from_metadata(&dataset, reference_idx, &selected_old_indices)
+            .await?
+    } else {
+        false
+    };
 
     // LabelList must rebuild if a nullable source predates list-null support
     // or the sources disagree on their row identifier domain.
@@ -1198,9 +1238,8 @@ async fn merge_scalar_indices<'a>(
     //   - `update_criteria` only requires the newly appended data. Indexes that
     //     need old data must rebuild over `frag_bitmap` so the scanned rows
     //     exactly match the segment coverage being committed.
-    //   - `has_segment_merge_primitive` or `is_bloomfilter_mergeable` (an N:1
-    //     segment merge applies) OR `selected_old_indices.len() == 1` (any
-    //     scalar type can `update` one).
+    //   - An N:1 segment merge applies, or only one segment is selected
+    //     and can be updated.
     // Otherwise (e.g. ≥2 selected segments of a type without an N:1 merge
     // primitive) the index is rebuilt from scratch over `frag_bitmap`.
     let can_merge_segments = !effective_old_frags.is_empty()
@@ -1211,6 +1250,7 @@ async fn merge_scalar_indices<'a>(
         && !label_list_requires_rebuild
         && (has_segment_merge_primitive(index_type)
             || is_bloomfilter_mergeable
+            || zonemap_merges_by_zones
             || selected_old_indices.len() == 1);
 
     // The committed bitmap names the fragments whose addresses the file
@@ -1258,7 +1298,22 @@ async fn merge_scalar_indices<'a>(
         // Only open data files looking for seeds when the plugin confirms this
         // index type and configuration can actually produce them, and never when
         // overlaid rows must be read: a seed predates any overlay.
-        let maybe_created = if index_type == IndexType::ZoneMap && stale_rows.is_empty() {
+        let maybe_created = if zonemap_merges_by_zones {
+            Some(
+                zonemap::open_and_merge_segments(
+                    dataset.as_ref(),
+                    &selected_old_indices,
+                    reference_idx,
+                    field_path,
+                    unindexed,
+                    &update_criteria.data_criteria,
+                    plugin.might_use_seeds(&index_details),
+                    &new_store,
+                    options.progress.as_ref(),
+                )
+                .await?,
+            )
+        } else if index_type == IndexType::ZoneMap && stale_rows.is_empty() {
             // Zone maps go through the metadata-aware builder: zones are cut
             // at the configured physical boundaries, seeds (when the index
             // collects them) cover what they can, and the rest is scanned,
@@ -1328,7 +1383,7 @@ async fn merge_scalar_indices<'a>(
 
             match index_type {
                 IndexType::BloomFilter if is_bloomfilter_mergeable => {
-                    let fragment_filters = crate::index::scalar::bloomfilter::effective_coverage(
+                    let fragment_filters = crate::index::scalar::segment_merge::effective_coverage(
                         dataset.as_ref(),
                         &selected_old_indices,
                     )?;
@@ -2293,11 +2348,14 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
             let index_type = indices[0].index_type();
             match index_type {
                 IndexType::Inverted => {
-                    let mut selected_old_indices =
-                        select_segments_to_merge(dataset.as_ref(), old_indices, options);
-                    if unindexed.is_empty() && selected_old_indices.len() <= 1 {
+                    let Some(mut selected_old_indices) = select_scalar_segments_to_optimize(
+                        &dataset,
+                        old_indices,
+                        unindexed,
+                        options,
+                    ) else {
                         return Ok(None);
-                    }
+                    };
                     let reference_idx = selected_old_indices
                         .first()
                         .copied()
