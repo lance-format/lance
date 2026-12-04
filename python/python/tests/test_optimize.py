@@ -1866,14 +1866,6 @@ def test_optimize_indices_consolidate_selected_invalid(tmp_path: Path):
             },
             "requires positive row limits",
         ),
-        (
-            {
-                "index_names": ["vector_idx"],
-                "segments_to_consolidate": [segment.uuid],
-                "enable_partition_rebalancing": True,
-            },
-            "requires positive row limits",
-        ),
     ]:
         # The in-process path reports core input errors as OSError.
         with pytest.raises(OSError, match=error):

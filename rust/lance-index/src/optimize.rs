@@ -37,7 +37,7 @@ pub struct OptimizeOptions {
     pub num_indices_to_merge: Option<usize>,
 
     /// Allow automatic IVF partition splitting and joining with an explicit merge count.
-    /// Default: false.
+    /// Default: true.
     ///
     /// With a positive merge count, rebalancing is restricted to the latest
     /// `num_indices_to_merge` segments. If no partition needs adjustment, those
@@ -53,8 +53,9 @@ pub struct OptimizeOptions {
     /// Vector indices only; other index types append as usual.
     ///
     /// With an unset merge count, automatic rebalancing remains enabled regardless of
-    /// this option. It cannot be combined with [`Self::max_rows_per_task`] or
-    /// [`Self::max_rows_per_segment`]: split builds must retain their reference model.
+    /// this option. A build split by [`Self::max_rows_per_task`] or
+    /// [`Self::max_rows_per_segment`] and a consolidation never rebalance: their
+    /// outputs must retain the reference model.
     pub enable_partition_rebalancing: bool,
 
     /// the index names to optimize. If None, all indices will be optimized.
@@ -115,8 +116,8 @@ pub struct OptimizeOptions {
     /// training. Each segment is charged the greater of its physical index
     /// entries and its current covered fragments' physical rows, including
     /// deleted rows. This bounds both direct merges and raw-vector scans.
-    /// Cannot be combined with retraining, partition rebalancing, an explicit
-    /// merge count, or `max_rows_per_segment`. `max_rows_per_task` may bound the
+    /// Cannot be combined with retraining, an explicit merge count, or
+    /// `max_rows_per_segment`. `max_rows_per_task` may bound the
     /// re-encoding tasks, but fragments are indivisible and must fit that bound.
     pub max_rows_to_consolidate: Option<u64>,
     /// Consolidate these segments of one vector index instead of a bounded
@@ -129,7 +130,7 @@ impl Default for OptimizeOptions {
         Self {
             num_threads: None,
             num_indices_to_merge: None,
-            enable_partition_rebalancing: false,
+            enable_partition_rebalancing: true,
             index_names: None,
             retrain: false,
             transaction_properties: None,
@@ -221,6 +222,7 @@ impl OptimizeOptions {
     }
 
     /// Enable automatic IVF partition splitting and joining within the merge window.
+    /// This is the default; see [`Self::without_partition_rebalancing`].
     ///
     /// For example, `OptimizeOptions::merge(1).with_partition_rebalancing()` merges
     /// new data into the latest segment and adjusts its partitions when needed.
@@ -238,6 +240,19 @@ impl OptimizeOptions {
     /// ```
     pub fn with_partition_rebalancing(mut self) -> Self {
         self.enable_partition_rebalancing = true;
+        self
+    }
+
+    /// Keep the IVF partitions as they are under an explicit merge count; see
+    /// [`Self::enable_partition_rebalancing`].
+    ///
+    /// ```
+    /// use lance_index::optimize::OptimizeOptions;
+    /// let options = OptimizeOptions::append().without_partition_rebalancing();
+    /// assert!(!options.enable_partition_rebalancing);
+    /// ```
+    pub fn without_partition_rebalancing(mut self) -> Self {
+        self.enable_partition_rebalancing = false;
         self
     }
 

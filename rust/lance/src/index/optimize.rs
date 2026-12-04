@@ -567,19 +567,6 @@ fn skip_unless_named(name: &str, named: bool, reason: &str) -> Result<Option<Spl
     Ok(None)
 }
 
-fn validate_partition_rebalancing_options(options: &OptimizeOptions) -> Result<()> {
-    if !options.enable_partition_rebalancing {
-        return Ok(());
-    }
-    if options.max_rows_per_task.is_some() || options.max_rows_per_segment.is_some() {
-        return Err(Error::invalid_input(format!(
-            "enable_partition_rebalancing cannot be combined with max_rows_per_task={:?} or max_rows_per_segment={:?}; partition rebalancing requires an unbounded merge task",
-            options.max_rows_per_task, options.max_rows_per_segment,
-        )));
-    }
-    Ok(())
-}
-
 /// Plan the optimization of the dataset's indices.
 ///
 /// See the module documentation for what the plan contains and which indices
@@ -723,7 +710,6 @@ pub(crate) async fn plan_optimize_indices_or_skip(
     options: &OptimizeOptions,
     execution: OptimizeExecution,
 ) -> Result<Option<OptimizeIndicesPlan>> {
-    validate_partition_rebalancing_options(options)?;
     consolidate::validate_options(options)?;
     if has_unsupported_frag_reuse_history(dataset, indices).await? {
         log::warn!(
@@ -1415,7 +1401,6 @@ impl OptimizeIndexTask {
         options.num_indices_to_merge = self.num_indices_to_merge;
         options.enable_partition_rebalancing = self.enable_partition_rebalancing;
         options.retrain = self.retrain;
-        validate_partition_rebalancing_options(&options)?;
         let dataset = Arc::new(dataset_at_version(dataset, self.read_version).await?);
         let fragments = dataset
             .get_fragments_from_ids(&self.fragments)?
@@ -1596,7 +1581,9 @@ async fn merge_vector_segments(
         >::None,
         &field_path,
         &logical_index.as_ivf()?,
-        &OptimizeOptions::merge(inputs.len()).progress(progress),
+        &OptimizeOptions::merge(inputs.len())
+            .without_partition_rebalancing()
+            .progress(progress),
     )
     .boxed()
     .await?;

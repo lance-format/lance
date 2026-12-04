@@ -2850,7 +2850,7 @@ mod tests {
                 .unwrap();
         } else {
             dataset
-                .optimize_indices(&OptimizeOptions::append())
+                .optimize_indices(&OptimizeOptions::append().without_partition_rebalancing())
                 .await
                 .unwrap();
             let mut segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
@@ -2979,26 +2979,6 @@ mod tests {
             }
             assert!(correct as f32 / 4.0 >= 0.5, "recall={}/4", correct);
         }
-    }
-
-    #[rstest]
-    #[case::task_bound(OptimizeOptions::merge(1).with_partition_rebalancing().max_rows_per_task(Some(64)), "max_rows_per_task", "Some(64)")]
-    #[case::segment_bound(OptimizeOptions::merge(1).with_partition_rebalancing().max_rows_per_segment(Some(64)), "max_rows_per_segment", "Some(64)")]
-    #[tokio::test]
-    async fn test_partition_rebalancing_rejects_incompatible_options(
-        #[case] options: OptimizeOptions,
-        #[case] parameter: &str,
-        #[case] value: &str,
-    ) {
-        let mut dataset = lance_datagen::gen_batch()
-            .col("id", array::step::<UInt32Type>())
-            .into_dataset("memory://", FragmentCount(1), FragmentRowCount(1))
-            .await
-            .unwrap();
-        let error = dataset.optimize_indices(&options).await.unwrap_err();
-        assert!(matches!(error, Error::InvalidInput { .. }));
-        assert!(error.to_string().contains(parameter));
-        assert!(error.to_string().contains(value));
     }
 
     #[rstest]
@@ -3136,7 +3116,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::append(OptimizeOptions::append(), false)]
+    #[case::append(OptimizeOptions::append().without_partition_rebalancing(), false)]
     #[case::default_with_rebalancing(OptimizeOptions::new().with_partition_rebalancing(), false)]
     #[case::default_with_stable_row_ids_and_delete(OptimizeOptions::default(), true)]
     #[tokio::test]

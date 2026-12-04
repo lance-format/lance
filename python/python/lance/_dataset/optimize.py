@@ -322,11 +322,11 @@ class DatasetOptimizer:
         num_indices_to_merge: optional, int, default None
             The number of indices to merge.
             If set to 0, new delta index will be created.
-            If set, vector index partitions are only split and joined when
-            `enable_partition_rebalancing` is true.
+            If set, vector index partitions are split and joined unless
+            `enable_partition_rebalancing` is false.
         enable_partition_rebalancing: optional, bool, default None
             Whether vector index partitions may split and join when
-            `num_indices_to_merge` is set. None is the same as False.
+            `num_indices_to_merge` is set. None is the same as True.
             With a positive `num_indices_to_merge`, rebalancing is restricted
             to the latest `num_indices_to_merge` segments, which are merged with
             new data even when no partition needs adjustment. With
@@ -336,8 +336,8 @@ class DatasetOptimizer:
             `target_partition_size`; only then are those segments merged with
             the new data and every such partition rebalanced. With
             `num_indices_to_merge` unset, partitions are always rebalanced.
-            Cannot be combined with `max_rows_per_task` or
-            `max_rows_per_segment`.
+            A build split by `max_rows_per_task` or `max_rows_per_segment`
+            and a consolidation never rebalance.
         index_names: optional, list[str], default None
             The names of the indices to optimize.
             If None, all indices will be optimized.
@@ -381,8 +381,8 @@ class DatasetOptimizer:
             dataset no longer has are skipped. This is the only option that
             takes `max_rows_per_segment`, packing the output into several
             segments and splitting a selected segment larger than the limit.
-            Cannot be combined with `max_rows_to_consolidate`, `retrain`,
-            `num_indices_to_merge` or `enable_partition_rebalancing`.
+            Cannot be combined with `max_rows_to_consolidate`, `retrain` or
+            `num_indices_to_merge`.
 
         See :py:class:`lance.optimize.OptimizeIndices` to run the same
         optimization as a plan whose tasks execute on several workers. Options

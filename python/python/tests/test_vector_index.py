@@ -3642,11 +3642,11 @@ def test_optimize_indices(indexed_dataset):
 @pytest.mark.parametrize(
     "num_indices_to_merge, enable_partition_rebalancing, expect_split, num_indices",
     [
-        (1, None, False, 1),
-        (1, True, True, 1),
+        (1, None, True, 1),
+        (1, False, False, 1),
         # An append keeps its delta segment unless a partition needs a split.
-        (0, None, False, 2),
-        (0, True, True, 1),
+        (0, None, True, 1),
+        (0, False, False, 2),
     ],
 )
 def test_optimize_indices_partition_rebalancing_with_merge_count(

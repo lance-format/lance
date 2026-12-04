@@ -246,11 +246,11 @@ async fn bounded_consolidation_preserves_base_and_model(#[case] stable: bool) {
     assert_query(&dataset, BASE + 2 * SMALL).await;
     append(&mut dataset, BASE + 2 * SMALL, 64).await;
     dataset
-        .optimize_indices(&OptimizeOptions::append())
+        .optimize_indices(&OptimizeOptions::append().without_partition_rebalancing())
         .await
         .unwrap();
     dataset
-        .optimize_indices(&OptimizeOptions::merge(2))
+        .optimize_indices(&OptimizeOptions::merge(2).without_partition_rebalancing())
         .await
         .unwrap();
     let merged = segments(&dataset).await;
@@ -298,7 +298,6 @@ async fn budget_and_backlog_are_respected() {
         OptimizeOptions::consolidate(0),
         options.clone().num_indices_to_merge(Some(2)),
         options.clone().max_rows_per_segment(Some(512)),
-        options.with_partition_rebalancing(),
     ] {
         assert!(plan_optimize_indices(&dataset, &invalid).await.is_err());
     }
@@ -314,7 +313,7 @@ async fn shared_model_consolidation_needs_no_build_tasks() {
         .unwrap();
     append(&mut dataset, BASE + 2 * SMALL, 64).await;
     dataset
-        .optimize_indices(&OptimizeOptions::append())
+        .optimize_indices(&OptimizeOptions::append().without_partition_rebalancing())
         .await
         .unwrap();
     let options = OptimizeOptions::consolidate(576);
@@ -390,7 +389,7 @@ async fn concurrent_delete_and_append_reuses_staged_output(#[case] stable: bool)
         .unwrap();
     append(&mut concurrent, BASE + 2 * SMALL, 64).await;
     concurrent
-        .optimize_indices(&OptimizeOptions::append())
+        .optimize_indices(&OptimizeOptions::append().without_partition_rebalancing())
         .await
         .unwrap();
     // Compare persisted metadata: manifest serialization rounds creation times
@@ -418,11 +417,11 @@ async fn concurrent_delete_and_append_reuses_staged_output(#[case] stable: bool)
     assert_query(&dataset, BASE + SMALL - 16 + 64).await;
     append(&mut dataset, BASE + 2 * SMALL + 64, 32).await;
     dataset
-        .optimize_indices(&OptimizeOptions::append())
+        .optimize_indices(&OptimizeOptions::append().without_partition_rebalancing())
         .await
         .unwrap();
     dataset
-        .optimize_indices(&OptimizeOptions::merge(2))
+        .optimize_indices(&OptimizeOptions::merge(2).without_partition_rebalancing())
         .await
         .unwrap();
     assert_query(&dataset, BASE + SMALL - 16 + 96).await;
@@ -544,11 +543,11 @@ async fn budget_counts_retired_index_entries() {
     let mut dataset = fixture(&dir, false).await;
     append(&mut dataset, BASE + 2 * SMALL, 64).await;
     dataset
-        .optimize_indices(&OptimizeOptions::append())
+        .optimize_indices(&OptimizeOptions::append().without_partition_rebalancing())
         .await
         .unwrap();
     dataset
-        .optimize_indices(&OptimizeOptions::merge(2))
+        .optimize_indices(&OptimizeOptions::merge(2).without_partition_rebalancing())
         .await
         .unwrap();
     // The tail still physically contains 320 entries, although deleting its
@@ -587,7 +586,7 @@ async fn fully_deleted_output_needs_no_commit() {
     dataset.delete(&format!("id >= {BASE}")).await.unwrap();
     append(&mut dataset, BASE + 2 * SMALL, 64).await;
     dataset
-        .optimize_indices(&OptimizeOptions::append())
+        .optimize_indices(&OptimizeOptions::append().without_partition_rebalancing())
         .await
         .unwrap();
     let before = segments(&dataset).await;
@@ -808,7 +807,7 @@ async fn a_shared_model_selection_keeps_its_model() {
     // An append is encoded under the newest model, so it shares old[2]'s.
     append(&mut dataset, BASE + 2 * SMALL, SMALL).await;
     dataset
-        .optimize_indices(&OptimizeOptions::append())
+        .optimize_indices(&OptimizeOptions::append().without_partition_rebalancing())
         .await
         .unwrap();
     let appended = segments(&dataset).await[3].clone();
@@ -939,7 +938,7 @@ async fn a_selection_commits_over_concurrent_deletes_and_appends() {
     concurrent.delete("id < 16").await.unwrap();
     append(&mut concurrent, BASE + 2 * SMALL, 64).await;
     concurrent
-        .optimize_indices(&OptimizeOptions::append())
+        .optimize_indices(&OptimizeOptions::append().without_partition_rebalancing())
         .await
         .unwrap();
     let mut dataset = Dataset::open(dir.as_str()).await.unwrap();

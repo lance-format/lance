@@ -9322,7 +9322,7 @@ async fn test_prewarm_vector_index(
 
     append_dataset::<Float32Type>(&mut dataset, 8, 0.0..1.0).await;
     dataset
-        .optimize_indices(&OptimizeOptions::append())
+        .optimize_indices(&OptimizeOptions::append().without_partition_rebalancing())
         .await
         .unwrap();
 
