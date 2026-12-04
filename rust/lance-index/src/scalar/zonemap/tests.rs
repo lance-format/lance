@@ -3073,11 +3073,14 @@ async fn test_zone_map_seed_writer_empty() {
 #[case::time64_us(DataType::Time64(arrow_schema::TimeUnit::Microsecond))]
 #[case::time64_ns(DataType::Time64(arrow_schema::TimeUnit::Nanosecond))]
 #[case::timestamp_s(DataType::Timestamp(arrow_schema::TimeUnit::Second, None))]
+#[case::timestamp_us(DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None))]
 #[case::timestamp_ns_utc(DataType::Timestamp(
     arrow_schema::TimeUnit::Nanosecond,
     Some("UTC".into())
 ))]
 #[case::duration_s(DataType::Duration(arrow_schema::TimeUnit::Second))]
+#[case::duration_ms(DataType::Duration(arrow_schema::TimeUnit::Millisecond))]
+#[case::duration_us(DataType::Duration(arrow_schema::TimeUnit::Microsecond))]
 #[case::duration_ns(DataType::Duration(arrow_schema::TimeUnit::Nanosecond))]
 #[case::utf8(DataType::Utf8)]
 #[case::large_utf8(DataType::LargeUtf8)]

@@ -1081,12 +1081,19 @@ class ZonemapConfigSeedNestedNameIndex(UpgradeDowngradeTest):
     `val` but none for nested `st.val`. Index maintenance must not use the
     seed of `val` for the index on `st.val`. Maintenance clients before
     14.0.0 resolved seeds by leaf name, so those versions are excluded.
+
+    Both columns are strings, so the index defaults to `use_seeds=True`. The
+    filters reach the appended rows, whose zones would carry the bounds of
+    `val` if its seed were used.
     """
 
+    APPENDED = "st.val >= 'z0010'"
     FILTERS = [
-        "st.val == 2005",
-        "st.val == 5",
-        "st.val >= 1990 AND st.val < 2010",
+        "st.val == 'z0005'",
+        "st.val == 'z0015'",
+        "st.val == 'a0015'",
+        "st.val >= 'z0005' AND st.val < 'z0012'",
+        APPENDED,
     ]
 
     def __init__(self, path: Path):
@@ -1096,9 +1103,9 @@ class ZonemapConfigSeedNestedNameIndex(UpgradeDowngradeTest):
     def _table(ids):
         return pa.table(
             {
-                "val": pa.array(ids, type=pa.int32()),
+                "val": pa.array([f"a{i:04d}" for i in ids], type=pa.string()),
                 "st": pa.StructArray.from_arrays(
-                    [pa.array([2000 + i for i in ids], type=pa.int32())],
+                    [pa.array([f"z{i:04d}" for i in ids], type=pa.string())],
                     names=["val"],
                 ),
             }
@@ -1133,6 +1140,8 @@ class ZonemapConfigSeedNestedNameIndex(UpgradeDowngradeTest):
         ds.insert(self._table(range(start, start + 10)))
         ds.optimize.optimize_indices()
         self._check_filters()
+        ds = lance.dataset(self.path)
+        assert ds.to_table(filter=self.APPENDED).num_rows == start
 
 
 @compat_test(min_version="0.36.0")
