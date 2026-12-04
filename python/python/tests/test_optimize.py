@@ -115,13 +115,35 @@ def test_compaction_data_cache_bytes_validation(tmp_path: Path, api):
         pa.table({"a": range(4)}), tmp_path / "dataset", max_rows_per_file=2
     )
     options = dict(target_rows_per_fragment=4, data_cache_bytes=-1)
-    with pytest.raises(OverflowError):
+    with pytest.raises(ValueError, match="data_cache_bytes is out of range: -1"):
         if api == "optimizer":
             dataset.optimize.compact_files(**options)
         elif api == "execute":
             Compaction.execute(dataset, options)
         else:
             Compaction.plan(dataset, options)
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        "target_rows_per_fragment",
+        "max_rows_per_group",
+        "max_bytes_per_file",
+        "min_bytes_per_file",
+        "num_threads",
+        "batch_size",
+        "max_source_fragments",
+    ],
+)
+def test_compaction_rejects_negative_options(tmp_path: Path, option):
+    dataset = lance.write_dataset(
+        pa.table({"a": range(4)}), tmp_path / "dataset", max_rows_per_file=2
+    )
+    with pytest.raises(ValueError, match=f"{option} is out of range: -1"):
+        dataset.optimize.compact_files(**{option: -1})
+    with pytest.raises(ValueError, match=f"{option} is out of range: -1"):
+        Compaction.plan(dataset, {option: -1})
 
 
 @pytest.mark.parametrize("mode", ["reencode", "try_binary_copy", "force_binary_copy"])
