@@ -67,11 +67,30 @@ impl FrequencySlots {
     }
 }
 
+/// How many candidates tying the k-th score a collector may hold past `limit`
+/// when tie retention is on. See [`TopKCollector::retaining_ties`].
+///
+/// It bounds how large a tie can be and still be ordered exactly, rather than
+/// promising to order one of any size: past it the partition falls back to its
+/// own doc-id order for that tie, which is what every partition did before
+/// retention existed.
+pub(super) const TIE_RETENTION_LIMIT: usize = 32;
+
+/// One retained tie, owning its `(term, frequency)` pairs rather than a slot.
+/// The slots are sized for the live top-k, and a tie set is dropped whole as
+/// soon as the k-th score rises, so there is nothing to reuse.
+type RetainedTie = (ScoredDoc, u32, u64, Vec<(u32, u32)>);
+
 /// Owns the top-k heap and the frequency slots referenced by its entries.
 pub(super) struct TopKCollector {
     limit: usize,
     heap: TopKHeap,
     frequency_slots: FrequencySlots,
+    /// Candidates equal to the current k-th score, held only when retention is
+    /// on; see [`Self::retaining_ties`]. Empty otherwise, so a collector that
+    /// did not opt in returns exactly `limit` candidates as it always has.
+    ties: Vec<RetainedTie>,
+    retain_ties: bool,
 }
 
 impl TopKCollector {
@@ -81,7 +100,34 @@ impl TopKCollector {
             limit,
             heap: BinaryHeap::with_capacity(initial_capacity),
             frequency_slots: FrequencySlots::with_capacity(initial_capacity),
+            ties: Vec::new(),
+            retain_ties: false,
         }
+    }
+
+    /// Also hold up to [`TIE_RETENTION_LIMIT`] candidates that tie the k-th
+    /// score, so a caller that ranks by something other than posting order can
+    /// settle the tie itself.
+    ///
+    /// A partition breaks a tie at its cutoff by posting doc id, which is only
+    /// the row-address order the caller emits in when the partition's documents
+    /// were written in scan order -- consolidation, the parallel build pipeline
+    /// and any remap all leave the two out of step. Dropping the tie here would
+    /// therefore discard the member the caller's own order would have kept.
+    ///
+    /// Only exact ties at the k-th score are held, so the published threshold
+    /// stays the k-th score: widening the heap instead would lower that
+    /// threshold and cost the term split its selectivity. Reaching a tie does
+    /// need the competitive floor to be inclusive, which the caller arranges
+    /// (`Wand::with_tie_retention`) -- that admits the scores equal to the
+    /// floor and nothing below it.
+    ///
+    /// **Opt in only where the caller cuts again on its own identity.** The
+    /// output then carries more than `limit` candidates, which a caller that
+    /// treats it as the final top-k would surface as too many rows.
+    pub(super) fn retaining_ties(mut self, retain: bool) -> Self {
+        self.retain_ties = retain;
+        self
     }
 
     /// Insert a competitive result. When the heap is full, its evicted entry's
@@ -112,14 +158,23 @@ impl TopKCollector {
             };
             // Preserve the existing collector semantics for non-finite custom
             // scorer output: only a strictly greater raw f32 replaces k-th.
-            if doc.score.0.partial_cmp(&kth_score) != Some(std::cmp::Ordering::Greater) {
-                return Ok(false);
+            match doc.score.0.partial_cmp(&kth_score) {
+                Some(std::cmp::Ordering::Greater) => {}
+                Some(std::cmp::Ordering::Equal) if self.admits_tie() => {
+                    self.ties
+                        .push((doc, doc_length, posting_doc_id, pairs.collect()));
+                    return Ok(false);
+                }
+                _ => return Ok(false),
             }
             let Some(Reverse((_, _, _, frequency_slot))) = self.heap.pop() else {
                 return Err(Error::internal(
                     "FTS top-k heap entry disappeared during replacement",
                 ));
             };
+            // The k-th score only rises, so everything tied to the old one is
+            // now strictly below the cutoff and can never be competitive again.
+            self.ties.clear();
             self.frequency_slots.replace(frequency_slot, pairs)?;
             frequency_slot
         } else {
@@ -131,6 +186,13 @@ impl TopKCollector {
         Ok(true)
     }
 
+    /// Whether [`Self::insert`] would certainly discard `score` -- a cheap
+    /// short-circuit for callers that would otherwise build a candidate's
+    /// frequency list first.
+    ///
+    /// It must stay in step with `insert`: while retention still has budget, a
+    /// score tying the k-th is kept, so reporting it as rejected here would
+    /// drop the tie before `insert` ever saw it.
     pub(super) fn rejects_score(&self, score: f32) -> bool {
         if self.heap.len() < self.limit {
             return false;
@@ -138,7 +200,16 @@ impl TopKCollector {
         let Some(kth_score) = self.heap.peek().map(|entry| entry.0.0.score.0) else {
             return false;
         };
-        score.partial_cmp(&kth_score) != Some(std::cmp::Ordering::Greater)
+        match score.partial_cmp(&kth_score) {
+            Some(std::cmp::Ordering::Greater) => false,
+            Some(std::cmp::Ordering::Equal) => !self.admits_tie(),
+            _ => true,
+        }
+    }
+
+    /// Whether a candidate tying the k-th score would still be retained.
+    fn admits_tie(&self) -> bool {
+        self.retain_ties && self.ties.len() < TIE_RETENTION_LIMIT
     }
 
     pub(super) fn kth_score_if_full(&self) -> Option<f32> {
@@ -156,20 +227,29 @@ impl TopKCollector {
         let Self {
             heap,
             mut frequency_slots,
+            ties,
             ..
         } = self;
-        heap.into_iter()
-            .map(
-                |Reverse((doc, doc_length, posting_doc_id, frequency_slot))| {
-                    Ok(DocCandidate {
-                        document: to_candidate(doc.row_id),
-                        posting_doc_id,
-                        freqs: frequency_slots.take(frequency_slot)?,
-                        doc_length,
-                    })
-                },
-            )
-            .collect()
+        let mut candidates = Vec::with_capacity(heap.len() + ties.len());
+        for Reverse((doc, doc_length, posting_doc_id, frequency_slot)) in heap {
+            candidates.push(DocCandidate {
+                document: to_candidate(doc.row_id),
+                posting_doc_id,
+                freqs: frequency_slots.take(frequency_slot)?,
+                doc_length,
+            });
+        }
+        // Retained ties are candidates too: the caller cuts to `limit` on its
+        // own identity once they are resolved. Empty unless retention is on.
+        for (doc, doc_length, posting_doc_id, freqs) in ties {
+            candidates.push(DocCandidate {
+                document: to_candidate(doc.row_id),
+                posting_doc_id,
+                freqs,
+                doc_length,
+            });
+        }
+        Ok(candidates)
     }
 
     #[cfg(test)]

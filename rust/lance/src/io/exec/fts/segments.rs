@@ -23,43 +23,44 @@ use lance_table::format::IndexMetadata;
 use super::matches::PreparedMatch;
 use super::selection::FtsIndexMetrics;
 use crate::Dataset;
-use crate::dataset::rowids::live_row_addr_to_row_id_lookup;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::prefilter::prefilter_may_match_segment;
 use crate::index::segment_coverage::{SegmentCoverage, SegmentRowDomain};
 
-/// The translation from a stored physical row address to its row id.
-pub(super) type RowAddrToRowId = dyn Fn(u64) -> Option<u64> + Send + Sync;
-
-/// Whether `segments`' own stored identifiers are physical row addresses, for
-/// code that must pick between an address-domain and a row-id-domain
-/// representation of the same restriction (a `PreFilter` mask, a prefilter's
-/// per-segment coverage check -- see `fts_row_addr_to_row_id`'s doc for why
-/// FTS cannot just translate its result afterward the way `ScalarIndexExec`
-/// does).
+/// Whether every FTS segment this query reads stores physical row addresses,
+/// which is the domain the whole execution path ranks, pages and fetches in.
 ///
-/// True whenever the two domains coincide regardless of what a segment's own
-/// `results_are_row_addrs()` reports: without stable row ids a row id and a
-/// row address are the same value, and `build_scalar_index` relabels a fresh
-/// build's segment to a pre-`INVERTED_ROW_ADDR_DOMAIN_VERSION` version in
-/// that case specifically so an old reader still understands it -- not
-/// because its stored values differ in kind. Mixed labels are therefore both
-/// expected and harmless on such a dataset, and are not checked.
+/// Every node between the postings and the take carries one identifier, under
+/// the name `_rowaddr`: top-k selection ranks on it, the plan's
+/// `(score DESC, identity ASC)` sort tiebreaks on the same one, and `TakeExec`
+/// reads by it. That holds for a dataset without stable row ids too, where a
+/// row id *is* a row address: a segment there reports
+/// `results_are_row_addrs() == false` only because `build_scalar_index`
+/// relabels a fresh build down to a pre-[`INVERTED_ROW_ADDR_DOMAIN_VERSION`]
+/// version so an older reader still understands it, not because its stored
+/// values differ in kind. Mixed labels are therefore both expected and
+/// harmless there, and are not checked.
 ///
-/// With stable row ids the two domains genuinely differ, and every segment
-/// reaching one query has to agree on which one it stores. A caller passes
-/// every segment the query will read, which for a multi-column query
-/// (`combined_fields`, a cross-column compound) spans *several named
-/// indexes*: their postings are merged on the stored identifier alone, so
-/// one column's row id `2` and another's row address `1 << 32` for the same
-/// row would be scored as two unrelated documents. Within a single named
-/// index that mix is already refused at write time -- `optimize_indices`'
-/// `legacy_domain_mismatch` rebuilds rather than merging across domains, and
-/// `manifest_build` rejects a commit that would publish one -- but nothing
-/// couples two columns' indexes, and nothing could: rebuilding one column's
-/// index is a legitimate commit on its own, and only a query spanning both
-/// makes the pair wrong. Disagreement is therefore rejected here, at the one
-/// point that sees every index a query reads.
+/// With stable row ids the two domains genuinely differ. A segment persisted
+/// before [`INVERTED_ROW_ADDR_DOMAIN_VERSION`] really does store row ids, and
+/// answering `false` here routes it through
+/// [`translate_legacy_row_ids`], which converts its hits once they are
+/// selected. See that function for what the conversion does and does not
+/// preserve.
+///
+/// Segments that disagree with *each other* are refused outright. A caller
+/// passes every segment the query will read, which for a multi-column query
+/// (`combined_fields`, a cross-column compound) spans *several named indexes*:
+/// their postings are merged on the stored identifier alone, so one column's
+/// row id `2` and another's row address `1 << 32` for the same row would be
+/// scored as two unrelated documents. Within a single named index that mix is
+/// already refused at write time -- `optimize_indices`' `legacy_domain_mismatch`
+/// rebuilds rather than merging across domains, and `manifest_build` rejects a
+/// commit that would publish one -- but nothing couples two columns' indexes,
+/// and nothing could: rebuilding one column's index is a legitimate commit on
+/// its own, and only a query spanning both makes the pair wrong.
+///
+/// [`INVERTED_ROW_ADDR_DOMAIN_VERSION`]: lance_index::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION
 pub(super) fn fts_segments_are_address_domain(
     dataset: &Dataset,
     segments: &[IndexMetadata],
@@ -67,19 +68,18 @@ pub(super) fn fts_segments_are_address_domain(
     if !dataset.manifest.uses_stable_row_ids() {
         return Ok(true);
     }
-    shared_segment_domain(segments)
+    let address_domain = shared_segment_domain(segments)?;
+    if !address_domain && let Some(first) = segments.first() {
+        warn_legacy_row_id_segments(first);
+    }
+    Ok(address_domain)
 }
 
-/// The one domain every segment in `segments` agrees on, or an error naming
-/// the two that disagree. `true` for an empty set, which has nothing to
-/// contradict.
-///
-/// Within one named index a mixed set is already refused when it is committed
-/// (`manifest_build`'s per-name check), so reaching this with one is a sign of
-/// a manifest written by something other than that path. Across named indexes
-/// -- the columns of one multi-column query -- nothing refuses it at write
-/// time and nothing could: rebuilding one column's index is a legitimate
-/// commit on its own, and only a query spanning both makes the pair wrong.
+/// The domain every segment agrees on, or an error naming the two that do not.
+/// `true` for an empty set, which has nothing to contradict. Split from
+/// [`fts_segments_are_address_domain`] so the rule can be checked without a
+/// dataset, and kept free of the warning so this can be called to test
+/// agreement alone.
 fn shared_segment_domain(segments: &[IndexMetadata]) -> Result<bool> {
     let Some(first) = segments.first() else {
         return Ok(true);
@@ -103,15 +103,80 @@ fn shared_segment_domain(segments: &[IndexMetadata]) -> Result<bool> {
             )
         };
         return Err(Error::invalid_input(format!(
-            "FTS index segments disagree on the identity domain they store: segment {} \
-             while segment {}. A query merges their postings on that identifier alone and \
-             cannot combine the two domains. Rebuild the older index with \
-             create_index(..., replace: true).",
+            "FTS segments disagree on the identifier they store and cannot answer one query: \
+             segment {} while segment {}. Full-text search merges postings on that identifier \
+             alone, so hits from both would be scored as unrelated documents. Rebuild the index \
+             with create_index(..., replace: true).",
             describe(first),
             describe(other),
         )));
     }
     Ok(first_is_row_addrs)
+}
+
+/// Warn once per process: a workload reading a legacy index reads it on every
+/// query, and the operator only needs telling once.
+fn warn_legacy_row_id_segments(segment: &IndexMetadata) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    log::warn!(
+        "Full-text index '{}' ({}, index_version {}) stores row ids, which predates \
+         INVERTED_ROW_ADDR_DOMAIN_VERSION. Querying it on a dataset with stable row IDs costs a \
+         row-id lookup per hit and cannot order documents with identical scores as precisely as \
+         a rebuilt index; support will be removed in a future release. Rebuild it with \
+         create_index(..., replace: true).",
+        segment.name,
+        segment.uuid,
+        segment.index_version,
+    );
+}
+
+/// Convert a legacy segment's hits from row ids into the row addresses the
+/// rest of the plan ranks, pages and fetches on.
+///
+/// Only reachable when [`fts_segments_are_address_domain`] answered `false`:
+/// an index written before `INVERTED_ROW_ADDR_DOMAIN_VERSION`, on a dataset
+/// with stable row ids. The cost is one lookup per *surviving* candidate --
+/// the search has already cut to its limit -- not per match.
+///
+/// **What this does not preserve.** The segment broke its own score ties on
+/// the row ids it stores, so among documents with exactly equal scores the set
+/// it kept need not be the one the plan's `(score, address)` order would have
+/// chosen. Results stay deterministic for a given index and query, and every
+/// document returned is a genuine top-k by score; what can differ is which
+/// members of a tie survive, so paging across a tie group may skip or repeat a
+/// row. Rebuilding the index removes both the lookup and the caveat.
+///
+/// A row id with no live address was deleted after the segment was written;
+/// its hit is dropped, as the prefilter would have dropped it.
+pub(super) async fn translate_legacy_row_ids(
+    dataset: &Dataset,
+    documents: &mut Vec<ScoredDoc>,
+) -> Result<()> {
+    if documents.is_empty() {
+        return Ok(());
+    }
+    let Some(row_id_index) = crate::dataset::rowids::get_row_id_index(dataset).await? else {
+        return Err(Error::invalid_input(
+            "an FTS index that stores row ids needs the dataset's row id index to answer a \
+             query, and this dataset has none; rebuild the index with \
+             create_index(..., replace: true)"
+                .to_string(),
+        ));
+    };
+    let mut translated = Vec::with_capacity(documents.len());
+    for document in documents.drain(..) {
+        if let Some(address) = row_id_index.get(document.row_id)? {
+            translated.push(ScoredDoc {
+                row_id: u64::from(address),
+                ..document
+            });
+        }
+    }
+    *documents = translated;
+    Ok(())
 }
 
 /// Open one FTS segment as an [`InvertedIndex`].
@@ -170,23 +235,13 @@ pub(super) async fn open_fts_segments(
     metrics: &dyn MetricsCollector,
 ) -> Result<Vec<Arc<InvertedIndex>>> {
     let segment_refs = segments.iter().collect::<Vec<_>>();
-    // A segment persisted before `INVERTED_ROW_ADDR_DOMAIN_VERSION` stores row
-    // ids, which can remain live in a sibling segment after a stable-row-id
-    // row moves; a segment built since stores row addresses, which do not
-    // (see `SegmentRowDomain`). Opening is the chokepoint every indexed FTS
-    // path funnels through, so this is where a committed index whose segments
-    // disagree fails loudly rather than answering from two numbering systems
-    // at once.
+    // Opening is the chokepoint every indexed FTS path funnels through, so
+    // this is where segments that disagree with each other are refused --
+    // their postings would be merged on the stored identifier alone.
     fts_segments_are_address_domain(dataset, segments)?;
-    // Deliberately the segment's own declared domain rather than the `true`
-    // the check just returned: that answer is about whether the *results*
-    // need translating, and it is `true` for every segment once stable row
-    // ids are off. This asks the different question of how to read the
-    // identifiers a segment stores, which is what its `index_version` says.
-    // The two agree wherever it matters -- under stable row ids the check
-    // above has already rejected any disagreement, and without them a row id
-    // and a row address are the same value, so coverage resolves identically
-    // either way.
+    // The segment's own declared domain, which is the different question of
+    // how to read the identifiers it stores rather than which one the plan
+    // ranks on.
     let row_domain = match segments.first() {
         Some(first) if first.results_are_row_addrs() => SegmentRowDomain::RowAddress,
         _ => SegmentRowDomain::RowId,
@@ -197,197 +252,6 @@ pub(super) async fn open_fts_segments(
         open_fts_segment(dataset, column, segment, coverage, metrics)
     }))
     .await
-}
-
-/// Build the row-address-to-row-id translation this query's final output
-/// needs, for a query whose segments resolved to `address_domain` via
-/// [`fts_segments_are_address_domain`]. Taking the resolved domain rather
-/// than re-deriving one from a representative index keeps the translation of
-/// the results and the domain the postings and masks were read in from
-/// drifting apart -- on a multi-column query they are not the same index.
-///
-/// `None` (a no-op) when the two coincide: no stable row ids, or a
-/// row-id-domain segment. The latter is a transient state right after a
-/// dataset turns stable row ids on, before its existing segments are next
-/// rebuilt or merged -- that does not happen eagerly, so a query can still
-/// land here with a row-id-domain segment under stable row ids, and the
-/// segment's own values are already row ids needing no translation.
-///
-/// Unlike MinHash's per-segment lookup (`live_row_addr_to_row_id_lookup`
-/// scoped to one segment's own fragments), FTS merges per-segment top-k hits
-/// into one global ranking before this can run, so it must already cover
-/// every fragment any segment of the index could answer from; this uses the
-/// dataset's whole current fragment set rather than tracking each query's
-/// narrower per-segment union.
-pub(super) async fn fts_row_addr_to_row_id(
-    dataset: &Dataset,
-    address_domain: bool,
-) -> Result<Option<Arc<RowAddrToRowId>>> {
-    if !dataset.manifest.uses_stable_row_ids() || !address_domain {
-        return Ok(None);
-    }
-    let fragment_ids = dataset
-        .manifest
-        .fragments
-        .iter()
-        .map(|fragment| fragment.id as u32)
-        .collect::<Vec<_>>();
-    let lookup = live_row_addr_to_row_id_lookup(dataset, fragment_ids).await?;
-    Ok(Some(Arc::new(lookup)))
-}
-
-/// Extra candidates to retain past a query's own `limit` so that a tie
-/// straddling the top-k cutoff survives long enough to be re-ranked on row id.
-///
-/// Mirrors `WAND_TIE_COMPLETION_BUDGET`: it bounds how large a tie group can
-/// be and still be resolved exactly, rather than promising to resolve one of
-/// any size.
-pub(super) const FTS_TIE_RERANK_BUDGET: usize = 128;
-
-/// The limit a search should actually run with, given the one the query asked
-/// for. Widened only when results will be translated afterward, so a query
-/// that needs no translation pays nothing.
-pub(super) fn widen_limit_for_tie_rerank(limit: Option<usize>, translating: bool) -> Option<usize> {
-    match limit {
-        Some(limit) if translating => Some(limit.saturating_add(FTS_TIE_RERANK_BUDGET)),
-        other => other,
-    }
-}
-
-/// Whether a search could have cut a tie at all, decided from counts alone.
-///
-/// The cheap half of [`cutoff_tie_unresolved`]'s preconditions, split out so a
-/// caller can skip materializing the scores when the answer is already no --
-/// which is every unbounded search, where the match set is also at its
-/// largest. `cutoff_tie_unresolved` calls it too, so the two cannot drift
-/// apart.
-///
-/// False when the search was unbounded (no cutoff exists), asked for nothing,
-/// ran out of matches before reaching its cap (nothing was cut), or returned
-/// no more than the requested limit (everything it found survives anyway).
-pub(super) fn cutoff_may_be_tied(
-    count: usize,
-    requested_limit: Option<usize>,
-    searched_limit: Option<usize>,
-) -> bool {
-    let (Some(requested), Some(searched)) = (requested_limit, searched_limit) else {
-        return false;
-    };
-    requested > 0 && count >= searched && count > requested
-}
-
-/// Whether a bounded search may have cut a tie group that straddles the top-k
-/// cutoff, so its result cannot be re-ranked into the right order.
-///
-/// True only when the search actually filled the widened cap *and* the score
-/// at the requested cutoff still equals the last score retained: then rows
-/// beyond the cap may tie the cutoff too, and which of them belong in the
-/// top-k cannot be decided from what came back. The caller completes the tie
-/// by re-running the search exactly, the same escape hatch the WAND tie
-/// certificate takes when its own completion budget is exhausted --
-/// [`FTS_TIE_RERANK_BUDGET`] alone silently truncates a larger tie, and equal
-/// scores across many short documents are an ordinary FTS case, not a corner
-/// one.
-pub(super) fn cutoff_tie_unresolved(
-    scores: &[f32],
-    requested_limit: Option<usize>,
-    searched_limit: Option<usize>,
-) -> bool {
-    let Some(requested) = requested_limit else {
-        return false;
-    };
-    if !cutoff_may_be_tied(scores.len(), requested_limit, searched_limit) {
-        return false;
-    }
-    scores
-        .get(requested - 1)
-        .zip(scores.last())
-        .is_some_and(|(cutoff, last)| cutoff == last)
-}
-
-/// An upper bound on how many rows any query over `dataset` could match:
-/// every row it physically stores.
-///
-/// Completing a cutoff tie needs a search that sees every match, but not every
-/// collector accepts an unbounded limit -- `cross_column_compound_search`
-/// rejects `None` outright -- so the replay passes a bound no result set can
-/// exceed instead. Read from the manifest, with no per-fragment I/O; a legacy
-/// fragment that does not record its row count falls back to no bound at all
-/// rather than to an undercount that would silently truncate the tie again.
-pub(super) fn exhaustive_limit(dataset: &Dataset) -> usize {
-    let mut total: usize = 0;
-    for fragment in dataset.manifest.fragments.iter() {
-        let Some(physical_rows) = fragment.physical_rows else {
-            return usize::MAX;
-        };
-        total = total.saturating_add(physical_rows);
-    }
-    // A zero limit means "no results"; a dataset with no rows has none to
-    // return anyway, and the collectors reject 0.
-    total.max(1)
-}
-
-/// Translate a final `(row_ids, scores)` pair out of the index's stored domain
-/// and put it back into the order a caller sees, dropping unresolvable rows
-/// and keeping the two vectors aligned.
-///
-/// Selection ranks by `(score DESC, stored identifier ASC)` and cannot do
-/// otherwise: `combined_maxscore` discovers candidates in ascending stored-id
-/// order (`.min()` over the cursor heads), and its pruning is only sound
-/// because a candidate that ties the threshold arrives after -- and so loses
-/// to -- every incumbent. Once that stored identifier is a row address, the
-/// order selection imposes among tied scores is physical, while the plan above
-/// sorts by `(score DESC, _rowid ASC)`. Paging through a tie would then skip
-/// and repeat rows, because each page's selection keeps the lowest *address*
-/// while the sort reorders by *row id*.
-///
-/// Re-ranking the survivors here settles it: with [`FTS_TIE_RERANK_BUDGET`]
-/// extra candidates retained (see [`widen_limit_for_tie_rerank`]), a tie group
-/// at the cutoff is held whole, translated, and ordered by row id before
-/// `limit` is applied -- so the rows that survive are the ones the plan's own
-/// ordering would have picked. Translating earlier, inside selection, is not
-/// an option: it would key the heap on row ids while candidates still arrive
-/// in address order, breaking the invariant the pruning rests on.
-pub(super) fn finalize_row_ids_and_scores(
-    row_ids: Vec<u64>,
-    scores: Vec<f32>,
-    row_addr_to_row_id: Option<&RowAddrToRowId>,
-    limit: Option<usize>,
-) -> (Vec<u64>, Vec<f32>) {
-    if row_addr_to_row_id.is_none() {
-        // Stored identifiers are already row ids, so selection ordered by the
-        // same key the plan sorts on and the limit was never widened.
-        return (row_ids, scores);
-    }
-    let (row_ids, scores) = translate_row_ids_and_scores(row_ids, scores, row_addr_to_row_id);
-    let mut ranked = row_ids.into_iter().zip(scores).collect::<Vec<_>>();
-    ranked.sort_by(|(left_row, left_score), (right_row, right_score)| {
-        right_score
-            .partial_cmp(left_score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| left_row.cmp(right_row))
-    });
-    if let Some(limit) = limit {
-        ranked.truncate(limit);
-    }
-    ranked.into_iter().unzip()
-}
-
-/// Translate and drop unresolvable rows from a final `(row_ids, scores)`
-/// result pair, keeping the two aligned. A `None` translator is a no-op.
-pub(super) fn translate_row_ids_and_scores(
-    row_ids: Vec<u64>,
-    scores: Vec<f32>,
-    row_addr_to_row_id: Option<&RowAddrToRowId>,
-) -> (Vec<u64>, Vec<f32>) {
-    let Some(translate) = row_addr_to_row_id else {
-        return (row_ids, scores);
-    };
-    row_ids
-        .into_iter()
-        .zip(scores)
-        .filter_map(|(row_id, score)| translate(row_id).map(|row_id| (row_id, score)))
-        .unzip()
 }
 
 /// Open all committed FTS segments without resolving live-row coverage.
@@ -415,24 +279,23 @@ pub async fn open_fts_segments_without_coverage(
 ///
 /// Corpus statistics and vocabulary expansion were done over every segment
 /// before this point and are not affected: only the candidate search of a
-/// segment the complete prefilter provably excludes is skipped. Under stable
-/// row ids a segment restricted by the opener decides through its allowed
-/// rows; otherwise its resolved query coverage (not its stored provenance)
-/// decides by fragment key. When that coverage cannot be resolved, or the
-/// inputs do not line up, every segment is kept.
+/// segment the complete prefilter provably excludes is skipped. A segment the
+/// opener restricted decides through its allowed rows; otherwise its resolved
+/// query coverage (not its stored provenance) decides by fragment key. When
+/// that coverage cannot be resolved, or the inputs do not line up, every
+/// segment is kept.
 pub(super) async fn segments_the_prefilter_may_match(
     dataset: &Dataset,
     indices: &[Arc<InvertedIndex>],
     segments: &[IndexMetadata],
     pre_filter: &dyn PreFilter,
-    address_domain: bool,
     metrics: &FtsIndexMetrics,
 ) -> Vec<Arc<InvertedIndex>> {
     if indices.len() != segments.len() {
         return indices.to_vec();
     }
     let segment_refs: Vec<&IndexMetadata> = segments.iter().collect();
-    let coverages = if address_domain {
+    let coverages =
         match crate::index::frag_reuse::resolve_query_segment_coverages(dataset, &segment_refs)
             .await
         {
@@ -441,10 +304,7 @@ pub(super) async fn segments_the_prefilter_may_match(
                 log::debug!("keeping every FTS segment: coverage unresolved ({err})");
                 None
             }
-        }
-    } else {
-        None
-    };
+        };
     let mask = pre_filter.mask();
     let retained: Vec<Arc<InvertedIndex>> = indices
         .iter()
@@ -454,7 +314,11 @@ pub(super) async fn segments_the_prefilter_may_match(
                 &mask,
                 index.allowed_rows().map(Arc::as_ref),
                 coverages.as_ref().map(|coverages| &coverages[*position]),
-                address_domain,
+                // Every segment a query reads is address domain
+                // (`require_fts_address_domain`), so the mask it is checked
+                // against is read in that domain too.
+                /*address_domain=*/
+                true,
             )
         })
         .map(|(_, index)| index.clone())
@@ -471,7 +335,6 @@ pub(super) async fn combined_columns_the_prefilter_may_match(
     columns: Vec<CombinedFieldColumn>,
     segments: &[IndexMetadata],
     pre_filter: &dyn PreFilter,
-    address_domain: bool,
     metrics: &FtsIndexMetrics,
 ) -> Vec<CombinedFieldColumn> {
     let total: usize = columns.iter().map(|column| column.indices.len()).sum();
@@ -487,7 +350,6 @@ pub(super) async fn combined_columns_the_prefilter_may_match(
             &column.indices,
             &segments[offset..offset + count],
             pre_filter,
-            address_domain,
             metrics,
         )
         .await;
@@ -495,6 +357,65 @@ pub(super) async fn combined_columns_the_prefilter_may_match(
         retained.push(CombinedFieldColumn { indices, ..column });
     }
     retained
+}
+
+/// A [`ScoredDoc`] under the order every FTS node ranks and emits on: higher
+/// score first, then the lower stored identifier (a row address), then the
+/// lower element coordinate. Greater compares better.
+///
+/// `ScoredDoc`'s own `Ord` compares the score alone, so a tie's order falls to
+/// heap and arrival order -- and segments are searched concurrently, so arrival
+/// order is not even stable run to run. That matters twice over: the plan above
+/// sorts on `(score DESC, _rowaddr ASC)`, and a bounded search's result has to
+/// be a *prefix* of that order or `limit`/`offset` paging through a tie skips
+/// and repeats rows. Keying the merge on the order directly costs a comparison
+/// and gives both, with no tie group held anywhere.
+#[derive(Debug, PartialEq, Eq)]
+struct RankedDoc(ScoredDoc);
+
+impl Ord for RankedDoc {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0
+            .score
+            .cmp(&other.0.score)
+            .then_with(|| other.0.row_id.cmp(&self.0.row_id))
+            .then_with(|| other.0.doc_index.cmp(&self.0.doc_index))
+    }
+}
+
+impl PartialOrd for RankedDoc {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Merge one segment's hits into a bounded best-`limit` heap keyed on
+/// [`RankedDoc`]'s order.
+fn merge_ranked_documents(
+    candidates: &mut std::collections::BinaryHeap<std::cmp::Reverse<RankedDoc>>,
+    limit: usize,
+    documents: Vec<ScoredDoc>,
+) {
+    for document in documents {
+        let document = RankedDoc(document);
+        if candidates.len() < limit {
+            candidates.push(std::cmp::Reverse(document));
+        } else if candidates.peek().is_some_and(|worst| worst.0 < document) {
+            candidates.pop();
+            candidates.push(std::cmp::Reverse(document));
+        }
+    }
+}
+
+/// The merged heap in emit order: best first.
+fn ranked_documents_in_order(
+    candidates: std::collections::BinaryHeap<std::cmp::Reverse<RankedDoc>>,
+) -> Vec<ScoredDoc> {
+    candidates
+        .into_sorted_vec()
+        .into_iter()
+        .map(|std::cmp::Reverse(RankedDoc(document))| document)
+        .collect()
 }
 
 pub(super) async fn search_prepared_segments(
@@ -544,16 +465,11 @@ pub(super) async fn search_prepared_segments(
     let mut searches = searches;
 
     while let Some(documents) = searches.try_next().await? {
-        for document in documents {
-            if candidates.len() < limit {
-                candidates.push(std::cmp::Reverse(document));
-            } else if candidates.peek().unwrap().0.score < document.score {
-                candidates.pop();
-                candidates.push(std::cmp::Reverse(document));
-            }
-        }
+        merge_ranked_documents(&mut candidates, limit, documents);
     }
 
+    // `unordered_results` callers re-rank or merge downstream, so they pay for
+    // the heap but not the sort; everyone else gets emit order.
     let documents = if unordered_results {
         candidates.into_vec()
     } else {
@@ -561,7 +477,7 @@ pub(super) async fn search_prepared_segments(
     };
     Ok(documents
         .into_iter()
-        .map(|std::cmp::Reverse(document)| document)
+        .map(|std::cmp::Reverse(RankedDoc(document))| document)
         .collect())
 }
 
@@ -619,78 +535,14 @@ pub(super) async fn search_segments(
     let mut searches = searches;
 
     while let Some(documents) = searches.try_next().await? {
-        for document in documents {
-            if candidates.len() < limit {
-                candidates.push(std::cmp::Reverse(document));
-            } else if candidates.peek().unwrap().0.score < document.score {
-                candidates.pop();
-                candidates.push(std::cmp::Reverse(document));
-            }
-        }
+        merge_ranked_documents(&mut candidates, limit, documents);
     }
 
-    Ok(candidates
-        .into_sorted_vec()
-        .into_iter()
-        .map(|std::cmp::Reverse(document)| document)
-        .collect())
+    Ok(ranked_documents_in_order(candidates))
 }
 
 #[cfg(test)]
 mod tests {
-    /// The cheap gate never hides a tie the full check would have found: for
-    /// every shape of (count, requested, searched), `cutoff_tie_unresolved`
-    /// implies `cutoff_may_be_tied`. Callers skip materializing scores on the
-    /// strength of that, so a drift between the two would silently stop
-    /// completing ties.
-    #[test]
-    fn test_cutoff_may_be_tied_admits_everything_the_full_check_resolves() {
-        let mut resolved_any = false;
-        for count in 0..6usize {
-            // All-equal scores, the case most likely to be reported as a tie.
-            let scores = vec![1.0f32; count];
-            for requested in [None, Some(0), Some(1), Some(2), Some(5)] {
-                for searched in [None, Some(0), Some(1), Some(2), Some(5)] {
-                    let unresolved = super::cutoff_tie_unresolved(&scores, requested, searched);
-                    let may = super::cutoff_may_be_tied(count, requested, searched);
-                    assert!(
-                        !unresolved || may,
-                        "count={count} requested={requested:?} searched={searched:?}: \
-                         the full check resolved a tie the gate would have skipped"
-                    );
-                    resolved_any |= unresolved;
-                }
-            }
-        }
-        assert!(
-            resolved_any,
-            "no case reported a tie, so the implication above held vacuously"
-        );
-    }
-
-    /// The gate is what keeps an unbounded search from paying for scores it
-    /// cannot use -- it has no cutoff to tie at, and is the case with the
-    /// largest match set.
-    #[test]
-    fn test_cutoff_may_be_tied_is_false_without_a_bound() {
-        assert!(!super::cutoff_may_be_tied(10_000, None, None));
-        assert!(!super::cutoff_may_be_tied(10_000, None, Some(4)));
-        assert!(!super::cutoff_may_be_tied(10_000, Some(4), None));
-        assert!(super::cutoff_may_be_tied(10, Some(2), Some(4)));
-    }
-
-    /// `cutoff_tie_unresolved` reads its scores positionally, so a caller has
-    /// to hand them over in rank order. The same page of the same tie answers
-    /// the opposite way unordered, which would cut a tie at an arbitrary
-    /// address instead of completing it -- see the sort in `MatchQueryExec`.
-    #[test]
-    fn test_cutoff_tie_unresolved_reads_scores_positionally() {
-        let ranked = [2.0, 1.0, 1.0, 1.0];
-        assert!(super::cutoff_tie_unresolved(&ranked, Some(2), Some(4)));
-        let unordered = [1.0, 1.0, 1.0, 2.0];
-        assert!(!super::cutoff_tie_unresolved(&unordered, Some(2), Some(4)));
-    }
-
     use super::*;
     use lance_index::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION;
 
@@ -721,7 +573,7 @@ mod tests {
     const LEGACY_VERSION: i32 = ADDR_VERSION - 1;
 
     #[test]
-    fn empty_and_uniform_segment_sets_resolve_to_one_domain() {
+    fn address_domain_segment_sets_report_the_address_domain() {
         assert!(shared_segment_domain(&[]).unwrap());
         assert!(
             shared_segment_domain(&[
@@ -730,6 +582,12 @@ mod tests {
             ])
             .unwrap()
         );
+    }
+
+    /// An index written wholly before the migration is answered from, not
+    /// refused: its hits are translated once they are selected.
+    #[test]
+    fn row_id_domain_segment_sets_report_the_row_id_domain() {
         assert!(
             !shared_segment_domain(&[
                 segment("title_idx", LEGACY_VERSION),
@@ -739,43 +597,32 @@ mod tests {
         );
     }
 
-    /// A manifest written outside `manifest_build`'s commit-time check can
-    /// still pair the two domains, and a multi-column query pairs two named
-    /// indexes that nothing checks together at all. Either way the read side
-    /// has to refuse rather than let one segment's domain speak for the rest.
-    #[test]
-    fn disagreeing_segments_are_rejected_and_both_are_named() {
-        for (left, right) in [("title_idx", "body_idx"), ("title_idx", "title_idx")] {
-            let error = shared_segment_domain(&[
-                segment(left, ADDR_VERSION),
-                segment(right, LEGACY_VERSION),
-            ])
-            .expect_err("disagreeing segments should be rejected");
-            let message = error.to_string();
+    /// Segments that disagree *with each other* are still refused however they
+    /// are ordered, and whether they belong to one named index or to the two a
+    /// multi-column query pairs -- only the read side sees that pair at all.
+    /// Their postings merge on the stored identifier alone, so one column's row
+    /// id and another's row address would score as unrelated documents.
+    #[rstest::rstest]
+    #[case::address_first(vec![("title_idx", ADDR_VERSION), ("title_idx", LEGACY_VERSION)])]
+    #[case::legacy_first(vec![("title_idx", LEGACY_VERSION), ("title_idx", ADDR_VERSION)])]
+    #[case::across_named_indexes(vec![("title_idx", ADDR_VERSION), ("body_idx", LEGACY_VERSION)])]
+    fn mixed_domain_segment_sets_are_refused(#[case] versions: Vec<(&str, i32)>) {
+        let segments = versions
+            .iter()
+            .map(|(name, version)| segment(name, *version))
+            .collect::<Vec<_>>();
+        let error = shared_segment_domain(&segments)
+            .expect_err("segments that disagree on their identifier must be refused");
+        let message = error.to_string();
+        assert!(
+            message.contains("disagree on the identifier"),
+            "unexpected error: {message}"
+        );
+        for (name, _) in &versions {
             assert!(
-                message.contains("disagree on the identity domain"),
-                "unexpected error: {message}"
-            );
-            assert!(
-                message.contains("stores row addresses") && message.contains("stores row ids"),
-                "error should say what each segment stores: {message}"
-            );
-            assert!(
-                message.contains(left) && message.contains(right),
+                message.contains(name),
                 "error should name both segments: {message}"
             );
         }
-    }
-
-    /// Order must not decide the outcome: the disagreement is symmetric.
-    #[test]
-    fn a_legacy_segment_first_is_rejected_too() {
-        assert!(
-            shared_segment_domain(&[
-                segment("title_idx", LEGACY_VERSION),
-                segment("body_idx", ADDR_VERSION),
-            ])
-            .is_err()
-        );
     }
 }
