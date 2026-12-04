@@ -159,8 +159,8 @@ pub(super) fn build_materialized_term(
     sources: Vec<LoadedSource>,
     scorer: &CombinedFieldsBM25Scorer,
 ) -> MaterializedTerm {
-    let estimated_cap: usize = sources.iter().map(|s| s.posting.len()).sum();
-    let mut acc: FastHashMap<u64, f32> = FastHashMap::with_capacity(estimated_cap);
+    // Postings can overlap across sources or be excluded by the query mask.
+    let mut acc: FastHashMap<u64, f32> = FastHashMap::new();
     for source in &sources {
         for (row_id, freq) in live_posting_rows(&source.posting, &source.docs, source.is_legacy) {
             if !source.mask.selected(row_id) {

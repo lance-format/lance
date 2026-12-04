@@ -111,7 +111,8 @@ pub(super) fn combined_maxscore(
         let doc = if require_all_terms {
             // Conjunction fast path: gallop essential cursors directly to the
             // maximum head instead of stopping on docs missing an essential term.
-            let Some(mut target) = cursors[order[split]].head() else {
+            // Pruning can exhaust the entire suffix once the heap fills.
+            let Some(mut target) = order.get(split).and_then(|&term| cursors[term].head()) else {
                 break;
             };
             let mut aligned = true;
@@ -293,6 +294,27 @@ mod tests {
             // AND keeps only docs that have both terms: rows 1, 3, 17.
             assert!(actual.len() <= 3);
         }
+    }
+
+    #[test]
+    fn test_combined_maxscore_and_zero_boost_keeps_lowest_matching_row_ids() {
+        let scorer = test_scorer();
+        let mut cursors = [
+            term(1.0, &[(0, 1.0), (2, 1.0), (4, 1.0), (6, 8.0)]),
+            term(2.0, &[(1, 1.0), (2, 1.0), (4, 1.0), (6, 8.0)]),
+        ];
+        let scoring = CombinedFieldsScoring {
+            operator: Operator::And,
+            boost: 0.0,
+        };
+        let (top, _) = combined_maxscore(&mut cursors, dl_of, 2, scoring, &scorer).unwrap();
+        let hits: Vec<_> = top
+            .into_sorted_vec()
+            .into_iter()
+            .map(|Reverse(doc)| (doc.row_id.0, doc.score.0.to_bits()))
+            .collect();
+        let zero_score = 0.0_f32.to_bits();
+        assert_eq!(hits, [(2, zero_score), (4, zero_score)]);
     }
 
     #[test]
