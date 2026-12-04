@@ -18,7 +18,7 @@ use arrow_array::{
         Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
     },
 };
-use arrow_schema::{DataType, Field as ArrowField};
+use arrow_schema::{DataType, Field as ArrowField, UnionFields};
 use lance_arrow::{
     ARROW_EXT_NAME_KEY, BLOB_META_KEY, BLOB_V2_EXT_NAME, DataTypeExt,
     json::{is_arrow_json_field, is_json_field},
@@ -252,6 +252,19 @@ impl Field {
             lt if lt.is_map() => {
                 DataType::Map(Arc::new(ArrowField::from(&self.children[0])), false)
             }
+            lt if lt.is_union() => {
+                let (mode, type_ids) = lt
+                    .parse_union()
+                    .expect("union logical type is validated when the schema is loaded");
+                let fields = UnionFields::try_new(
+                    type_ids,
+                    self.children.iter().map(ArrowField::from),
+                )
+                .expect(
+                    "union type ids are validated against the children when the schema is loaded",
+                );
+                DataType::Union(fields, mode)
+            }
             lt => DataType::try_from(lt).unwrap(),
         }
     }
@@ -334,10 +347,12 @@ impl Field {
     }
 
     pub fn apply_projection(&self, projection: &Projection) -> Option<Self> {
-        // Maps and blob descriptors are atomic physical layouts. Map children
-        // must remain together, while projected blob descriptor children may
-        // have synthetic IDs that cannot be selected independently.
-        let is_atomic_layout = self.logical_type.is_map() || self.is_blob();
+        // Maps, unions and blob descriptors are atomic physical layouts. Map
+        // children must remain together, union type ids refer to every variant
+        // by position, and projected blob descriptor children may have
+        // synthetic IDs that cannot be selected independently.
+        let is_atomic_layout =
+            self.logical_type.is_map() || self.logical_type.is_union() || self.is_blob();
         if is_atomic_layout && !projection.contains_field_id(self.id) {
             return None;
         }
@@ -800,7 +815,7 @@ impl Field {
         fn is_atomic(field: &Field) -> bool {
             field.is_blob()
                 || field.is_packed_struct()
-                || matches!(field.data_type(), DataType::Map(..))
+                || matches!(field.data_type(), DataType::Map(..) | DataType::Union(..))
         }
         fn walk(field: &Field, list_depth: usize) -> Option<((usize, usize), Vec<&str>)> {
             if is_atomic(field) {
@@ -1429,6 +1444,10 @@ impl TryFrom<&ArrowField> for Field {
                 }
                 vec![Self::try_from(entries.as_ref())?]
             }
+            DataType::Union(fields, _) => fields
+                .iter()
+                .map(|(_, f)| Self::try_from(f.as_ref()))
+                .collect::<Result<_>>()?,
             _ => vec![],
         };
         let unenforced_primary_key_position = metadata

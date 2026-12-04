@@ -528,10 +528,10 @@ pub const FOOTER_LEN: usize = 40;
 // can therefore compact any ordinary structural projection into 0..N while
 // preserving this order.
 //
-// Blob and packed-struct fields remain unsupported by indexed projection. Their
-// opaque decode semantics are handled by the existing full-metadata reader.
+// Blob, packed-struct and union fields remain unsupported by indexed projection.
+// Their opaque decode semantics are handled by the existing full-metadata reader.
 fn indexed_projection_column_count(field: &Field) -> Option<usize> {
-    if field.is_blob() || field.is_packed_struct() {
+    if field.is_blob() || field.is_packed_struct() || field.logical_type.is_union() {
         return None;
     }
 

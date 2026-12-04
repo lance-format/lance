@@ -12,7 +12,7 @@ use arrow_array::ArrayRef;
 use arrow_array::types::{
     Decimal32Type, Decimal64Type, DecimalType, validate_decimal_precision_and_scale,
 };
-use arrow_schema::{DataType, Field as ArrowField, Fields, TimeUnit};
+use arrow_schema::{DataType, Field as ArrowField, Fields, TimeUnit, UnionMode};
 use lance_arrow::bfloat16::{BFLOAT16_EXT_NAME, is_bfloat16_field};
 use lance_arrow::{ARROW_EXT_META_KEY, ARROW_EXT_NAME_KEY};
 
@@ -250,6 +250,8 @@ pub use self::BLOB_V2_LOGICAL_TYPE as BLOB_V2_USER_TYPE;
 
 pub const BLOB_LOGICAL_TYPE: &str = "blob";
 
+const UNION_LOGICAL_TYPE_PREFIX: &str = "union:";
+
 /// LogicalType is a string presentation of arrow type.
 /// to be serialized into protobuf.
 #[derive(Debug, Clone, PartialEq, DeepSizeOf)]
@@ -310,6 +312,39 @@ impl LogicalType {
             inner = rest;
         }
         inner.starts_with("decimal:32:") || inner.starts_with("decimal:64:")
+    }
+
+    pub fn is_union(&self) -> bool {
+        self.0.starts_with(UNION_LOGICAL_TYPE_PREFIX)
+    }
+
+    /// Parse a `union:{sparse|dense}:{type_ids}` logical type into its mode and
+    /// the comma separated type ids, one per child field in child order.
+    ///
+    /// The type ids are not checked for uniqueness or range here because that
+    /// needs the children; [`arrow_schema::UnionFields::try_new`] does it.
+    pub fn parse_union(&self) -> Result<(UnionMode, Vec<i8>)> {
+        let invalid = || {
+            Error::schema(format!(
+                "Invalid union logical type \"{}\": expected \"union:sparse:<type ids>\" or \"union:dense:<type ids>\"",
+                self.0
+            ))
+        };
+        let spec = self
+            .0
+            .strip_prefix(UNION_LOGICAL_TYPE_PREFIX)
+            .ok_or_else(invalid)?;
+        let (mode, type_ids) = spec.split_once(':').ok_or_else(invalid)?;
+        let mode = match mode {
+            "sparse" => UnionMode::Sparse,
+            "dense" => UnionMode::Dense,
+            _ => return Err(invalid()),
+        };
+        let type_ids = type_ids
+            .split(',')
+            .map(|type_id| type_id.parse::<i8>().map_err(|_| invalid()))
+            .collect::<Result<Vec<_>>>()?;
+        Ok((mode, type_ids))
     }
 }
 
@@ -470,6 +505,26 @@ impl TryFrom<&DataType> for LogicalType {
                     )));
                 }
                 "map".to_string()
+            }
+            DataType::Union(fields, mode) => {
+                // A union without variants has no value a row could hold, and the
+                // logical type would carry an empty type id list that cannot be parsed.
+                if fields.is_empty() {
+                    return Err(Error::schema(format!(
+                        "Unsupported union data type without any child fields: {:?}",
+                        dt
+                    )));
+                }
+                let mode = match mode {
+                    UnionMode::Sparse => "sparse",
+                    UnionMode::Dense => "dense",
+                };
+                let type_ids = fields
+                    .iter()
+                    .map(|(type_id, _)| type_id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("{UNION_LOGICAL_TYPE_PREFIX}{mode}:{type_ids}")
             }
             _ => {
                 return Err(Error::schema(format!("Unsupported data type: {:?}", dt)));
@@ -1202,5 +1257,67 @@ mod tests {
             DataType::try_from(&LogicalType::from(encoded)).is_err(),
             "expected {encoded} to be rejected"
         );
+    }
+
+    fn union_type(mode: UnionMode) -> DataType {
+        DataType::Union(
+            arrow_schema::UnionFields::try_new(
+                [5, 0],
+                [
+                    ArrowField::new("int", DataType::Int32, true),
+                    ArrowField::new(
+                        "point",
+                        DataType::Struct(Fields::from(vec![ArrowField::new(
+                            "x",
+                            DataType::Float64,
+                            false,
+                        )])),
+                        false,
+                    ),
+                ],
+            )
+            .unwrap(),
+            mode,
+        )
+    }
+
+    #[rstest]
+    #[case::sparse(UnionMode::Sparse, "union:sparse:5,0")]
+    #[case::dense(UnionMode::Dense, "union:dense:5,0")]
+    fn test_union_field_round_trip(#[case] mode: UnionMode, #[case] logical_type: &str) {
+        let data_type = union_type(mode);
+        let arrow_field = ArrowField::new("u", data_type.clone(), true);
+        let field = Field::try_from(&arrow_field).unwrap();
+        assert_eq!(field.logical_type.as_str(), logical_type);
+        assert_eq!(
+            field.logical_type.parse_union().unwrap(),
+            (mode, vec![5, 0])
+        );
+        assert_eq!(field.children.len(), 2);
+        assert_eq!(field.data_type(), data_type);
+        assert_eq!(ArrowField::from(&field), arrow_field);
+    }
+
+    #[test]
+    fn test_union_without_children_is_rejected() {
+        let data_type = DataType::Union(arrow_schema::UnionFields::empty(), UnionMode::Sparse);
+        let error = LogicalType::try_from(&data_type).unwrap_err();
+        assert!(
+            error.to_string().contains("without any child fields"),
+            "{error}"
+        );
+    }
+
+    #[rstest]
+    #[case::no_mode("union:")]
+    #[case::unknown_mode("union:packed:0")]
+    #[case::missing_type_ids("union:sparse")]
+    #[case::empty_type_ids("union:sparse:")]
+    #[case::type_id_out_of_range("union:dense:0,300")]
+    fn test_malformed_union_logical_type_is_rejected(#[case] encoded: &str) {
+        let error = LogicalType::from(encoded).parse_union().unwrap_err();
+        assert!(error.to_string().contains(encoded), "{error}");
+        // A union needs its children, so it never parses as a standalone type.
+        assert!(DataType::try_from(&LogicalType::from(encoded)).is_err());
     }
 }

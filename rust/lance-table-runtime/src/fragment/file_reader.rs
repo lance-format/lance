@@ -773,7 +773,7 @@ fn data_file_schema_for_projection(
 /// carries its validity and offsets; the final projection drops it.
 fn data_file_projection(projection: &Schema, file_schema: &Schema) -> Result<Schema> {
     fn keep_a_leaf(field: &mut lance_core::datatypes::Field, file_schema: &Schema) -> Result<()> {
-        if field.is_blob() || field.is_packed_struct() {
+        if field.is_blob() || field.is_packed_struct() || field.logical_type.is_union() {
             return Ok(());
         }
         if !field.children.is_empty() {
@@ -794,7 +794,7 @@ fn data_file_projection(projection: &Schema, file_schema: &Schema) -> Result<Sch
             let mut node = file_field;
             while !(node.is_blob()
                 || node.is_packed_struct()
-                || matches!(node.data_type(), DataType::Map(..)))
+                || matches!(node.data_type(), DataType::Map(..) | DataType::Union(..)))
                 && let Some(child) = node.children.first()
             {
                 path.push(child.name.as_str());

@@ -52,7 +52,7 @@ use crate::{
         structural::{
             PrimitiveFieldEncoding, PrimitivePageEncoding, try_create_binary_blob, try_create_list,
             try_create_map, try_create_struct, try_create_structural_blob,
-            try_create_structural_fixed_size_list,
+            try_create_structural_fixed_size_list, try_create_union,
         },
     },
     encodings::logical::primitive::{fullzip::PerValueCompressor, miniblock::MiniBlockCompressor},
@@ -359,6 +359,12 @@ impl FieldEncodingStrategy for TestFieldEncodingStrategy {
                 .into(),
             ));
         }
+        // Unions are only written by the 2.3 file format.
+        if self.encoding == TestEncoding::StructuralSparse
+            && let Some(encoder) = try_create_union(field, column_index, context)?
+        {
+            return Ok(encoder);
+        }
         if self.encoding != TestEncoding::StructuralU16 {
             if let Some(encoder) = try_create_map(field, column_index, context)? {
                 return Ok(encoder);
@@ -538,6 +544,21 @@ fn column_indices_from_schema_helper(
             DataType::Map(entries, _) => {
                 column_indices_from_schema_helper(
                     std::slice::from_ref(entries),
+                    column_indices,
+                    column_counter,
+                    is_structural_encoding,
+                );
+            }
+            DataType::Union(union_fields, _) => {
+                // The type ids column comes ahead of the variants
+                column_indices.push(*column_counter);
+                *column_counter += 1;
+                let variants = union_fields
+                    .iter()
+                    .map(|(_, field)| field.clone())
+                    .collect::<Vec<_>>();
+                column_indices_from_schema_helper(
+                    &variants,
                     column_indices,
                     column_counter,
                     is_structural_encoding,

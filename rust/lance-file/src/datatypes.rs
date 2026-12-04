@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use arrow_schema::DataType;
+use arrow_schema::{DataType, Field as ArrowField, UnionFields};
 use lance_arrow::ARROW_EXT_NAME_KEY;
 use lance_core::datatypes::{Dictionary, Encoding, Field, LogicalType, Schema};
 use lance_core::{Error, Result};
@@ -256,7 +256,8 @@ impl TryFrom<&Fields> for Schema {
 ///
 /// Mirrors the special cases in [`Field::data_type`]: lists, maps and
 /// fixed-size-list-structs derive their type from a child field, so only their
-/// children need to be validated.
+/// children need to be validated. Unions pair their type ids with their
+/// children, so both must agree.
 fn validate_field_logical_type(field: &Field) -> Result<()> {
     let logical_type = &field.logical_type;
     if logical_type.is_list()
@@ -286,6 +287,19 @@ fn validate_field_logical_type(field: &Field) -> Result<()> {
                 ))
             })?;
         }
+    } else if logical_type.is_union() {
+        let (_, type_ids) = logical_type.parse_union()?;
+        UnionFields::try_new(type_ids, field.children.iter().map(ArrowField::from)).map_err(
+            |error| {
+                Error::schema(format!(
+                    "Invalid union logical type '{}' on field '{}' with {} children: {}",
+                    logical_type.as_str(),
+                    field.name,
+                    field.children.len(),
+                    error
+                ))
+            },
+        )?;
     } else if !logical_type.is_struct() {
         DataType::try_from(logical_type).map_err(|error| {
             Error::schema(format!(
