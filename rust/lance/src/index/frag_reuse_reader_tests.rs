@@ -2159,6 +2159,83 @@ async fn tagged_coverage_filtering_bypasses_system_indexes() {
 }
 
 #[tokio::test]
+async fn republished_tag_rebuilds_coverage_with_the_same_fragment_reuse_index() {
+    use crate::index::frag_reuse::resolve_query_segment_coverages;
+
+    let dir = lance_core::utils::tempfile::TempStrDir::default();
+    let mut root = lance_datagen::gen_batch()
+        .col("i", lance_datagen::array::step::<Int32Type>())
+        .into_dataset(&dir, FragmentCount::from(2), FragmentRowCount::from(4))
+        .await
+        .unwrap();
+    let mut dev = root
+        .create_branch("dev", root.manifest.version, None)
+        .await
+        .unwrap();
+    let (transition, destinations) = prepare(&dev).await;
+    let content = InlineContent {
+        legacy_versions: vec![],
+        transitions: vec![transition],
+    }
+    .encode_to_vec();
+    let fri = install(&mut dev, content, destinations, false).await;
+    let indices = crate::index::loading::load_all_indices(&dev).await.unwrap();
+    persist_fixture(&mut dev, indices.as_ref().clone()).await;
+    let parent = dev.clone();
+    let mut previous = None;
+    for name in ["first", "second"] {
+        let mut publication = parent.clone();
+        let index = publication
+            .create_index(
+                &["i"],
+                IndexType::BTree,
+                Some(name.into()),
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+        if previous.is_none() {
+            publication
+                .tags()
+                .create("pin", publication.manifest.version)
+                .await
+                .unwrap();
+        }
+        let tagged = root.checkout_version("pin").await.unwrap();
+        assert_eq!(
+            tagged.manifest_location().path,
+            publication.manifest_location().path
+        );
+        let listing = tagged.load_indices().await.unwrap();
+        assert!(listing.iter().any(|entry| entry.uuid == fri.uuid));
+        let selected = listing
+            .iter()
+            .find(|entry| entry.uuid == index.uuid)
+            .unwrap();
+        assert_eq!(
+            resolve_query_segment_coverages(&tagged, &[selected])
+                .await
+                .unwrap(),
+            vec![tagged.table_state.fragment_bitmap.as_ref().clone()]
+        );
+        if let Some((path, uuid)) = &previous {
+            assert_eq!(path, &tagged.manifest_location().path);
+            assert_ne!(*uuid, index.uuid);
+        } else {
+            let path = tagged.manifest_location().path.clone();
+            publication
+                .table_state
+                .object_store
+                .delete(&path)
+                .await
+                .unwrap();
+            previous = Some((path, index.uuid));
+        }
+    }
+}
+
+#[tokio::test]
 async fn tagged_remapping_plans_coverage_once_per_snapshot() {
     use crate::index::frag_reuse::{
         FriQueryPlanKey, OpenPurpose, ResolvedRemapping, open_row_id_remapping,

@@ -661,18 +661,22 @@ impl<'a> Selector<'a> {
                 BinaryOperator::Or => {
                     let lhs = self.eval_filter_expr(item.clone(), left)?;
                     let rhs = self.eval_filter_expr(item.clone(), right)?;
-                    match (lhs, rhs) {
-                        (Some(lhs), Some(rhs)) => Ok(Some(lhs || rhs)),
-                        (_, _) => Ok(None),
-                    }
+                    // SQL three-valued logic, as in `eval_compare`: unknown
+                    // survives only when neither operand decides the result.
+                    Ok(match (lhs, rhs) {
+                        (Some(true), _) | (_, Some(true)) => Some(true),
+                        (Some(false), Some(false)) => Some(false),
+                        _ => None,
+                    })
                 }
                 BinaryOperator::And => {
                     let lhs = self.eval_filter_expr(item.clone(), left)?;
                     let rhs = self.eval_filter_expr(item.clone(), right)?;
-                    match (lhs, rhs) {
-                        (Some(lhs), Some(rhs)) => Ok(Some(lhs && rhs)),
-                        (_, _) => Ok(None),
-                    }
+                    Ok(match (lhs, rhs) {
+                        (Some(false), _) | (_, Some(false)) => Some(false),
+                        (Some(true), Some(true)) => Some(true),
+                        _ => None,
+                    })
                 }
                 BinaryOperator::Eq
                 | BinaryOperator::NotEq
@@ -686,7 +690,7 @@ impl<'a> Selector<'a> {
                     let res = self.eval_compare(op, &lhs, &rhs);
                     Ok(res)
                 }
-                _ => Ok(None),
+                _ => Err(Error::InvalidJsonPath),
             },
             Expr::ExistsFunc(paths) => {
                 let res = self.eval_exists(item, paths)?;
@@ -913,4 +917,28 @@ fn elements_at<'a>(
         .into_iter()
         .map(|element| element.ok_or(Error::InvalidJsonb))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Selector;
+    use crate::jsonpath::parse_json_path;
+    use crate::{OwnedJsonb, RawJsonb};
+
+    #[test]
+    fn index_union_reads_array_prefix_once() {
+        let array: OwnedJsonb = "[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]".parse().unwrap();
+        let path = parse_json_path(b"$[7, 3, 7, 5]").unwrap();
+        let mut selector = Selector::new(array.as_raw());
+
+        let before = RawJsonb::jentry_read_count();
+        let values = selector.select_values(&path).unwrap();
+        let reads = RawJsonb::jentry_read_count() - before;
+
+        assert_eq!(values.len(), 4);
+        assert!(
+            reads <= 8,
+            "index union read {reads} JEntries for an 8-element prefix"
+        );
+    }
 }

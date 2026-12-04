@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use core::panic;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, RecordBatch};
@@ -32,17 +32,16 @@ use crate::format::MAGIC;
 use crate::format::pb;
 use crate::format::pbfile;
 use crate::format::pbfile::DirectEncoding;
+use crate::writer::structural::{drain_pending_encodes, unusable_writer_error};
 use crate::writer::{
     ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES, ExpectedTypes, FileWriteSummary, FileWriterOptions,
     PAGE_BUFFER_ALIGNMENT,
 };
 
 const PAD_BUFFER: [u8; PAGE_BUFFER_ALIGNMENT] = [72; PAGE_BUFFER_ALIGNMENT];
-// In 2.1+, we split large pages on read instead of write to avoid empty pages
-// and small pages issues. However, we keep the write-time limit at 32MB to avoid
-// potential regressions in 2.0 format readers.
-//
-// This limit is not applied in the 2.1 writer
+// Keep the 32 MiB write-time limit for compatibility with 2.0 readers.
+// In 2.1+, the write-time limit applies only to eligible wide variable-width
+// values. Other large pages are split on read.
 const MAX_PAGE_BYTES: usize = 32 * 1024 * 1024;
 // Total in-memory budget for buffering serialized page metadata before flushing
 // to the spill file. Divided evenly across columns (with a floor of 64 bytes).
@@ -169,6 +168,10 @@ pub struct Writer {
     encoding_strategy: Box<dyn FieldEncodingStrategy>,
     options: FileWriterOptions,
     page_spill: Option<PageSpillState>,
+    /// Batches whose pages are being encoded but are not yet written.
+    pending: VecDeque<FuturesOrdered<EncodeTask>>,
+    /// Set when pending pages were discarded after a failed write.
+    failed: bool,
 }
 
 fn initial_column_metadata() -> pbfile::ColumnMetadata {
@@ -211,6 +214,8 @@ impl Writer {
             schema_metadata: HashMap::new(),
             page_spill: None,
             encoding_strategy: Box::new(ArrayFieldEncodingStrategy::new()),
+            pending: VecDeque::new(),
+            failed: false,
             options,
         }
     }
@@ -466,6 +471,102 @@ impl Writer {
     /// Note: the future returned by this method may complete before the data has been fully
     /// flushed to the file (some data may be in the data cache or the I/O cache)
     pub async fn write_batch(&mut self, batch: &RecordBatch) -> Result<()> {
+        self.flush_pending().await?;
+        if let Some(encoding_tasks) = self.schedule_batch(batch, false).await? {
+            self.write_pages(encoding_tasks).await?;
+        }
+        Ok(())
+    }
+
+    /// Schedule one record batch and defer writing its pages.
+    ///
+    /// The batch's page encodes are spawned now and run in the background while up to
+    /// `max_pending` earlier batches wait to be written, always in the order the batches
+    /// were given. The output is identical to [`Self::write_batch`].
+    ///
+    /// A batch whose encoding needs out-of-line buffers is rejected while any earlier
+    /// batch is unwritten; the writer cannot be used afterwards. Any other operation on the
+    /// writer first writes all pending batches.
+    ///
+    /// A batch rejected by validation (for example a type mismatch) leaves the writer and
+    /// its pending batches untouched, so the caller may skip it and continue. If writing a
+    /// pending batch fails, the remaining pending encodes are run to completion and
+    /// discarded, and the writer is unusable: every later write and `finish` returns an
+    /// error rather than producing a file that lacks the discarded rows.
+    pub async fn write_batch_deferred(
+        &mut self,
+        batch: &RecordBatch,
+        max_pending: usize,
+    ) -> Result<()> {
+        self.ensure_usable()?;
+        self.ensure_initialized(batch)?;
+        let pages_pending = !self.pending.is_empty();
+        let scheduled = match self.schedule_batch(batch, pages_pending).await {
+            Ok(scheduled) => scheduled,
+            Err(err) => {
+                if self.failed {
+                    drain_pending_encodes(&mut self.pending).await;
+                }
+                return Err(err);
+            }
+        };
+        if let Some(tasks) = scheduled {
+            self.pending.push_back(tasks);
+        }
+        self.write_pending_beyond(max_pending).await
+    }
+
+    /// Write any pending batches before another writer operation.
+    ///
+    /// This is the entry point for operations other than the deferred write path. It
+    /// returns at once when nothing is pending and keeps the pending-write future on the
+    /// heap, so that the state machines of `tell`, `finish` and the other callers do not
+    /// grow by the size of the page-writing future.
+    async fn flush_pending(&mut self) -> Result<()> {
+        self.ensure_usable()?;
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        Box::pin(self.write_pending_beyond(0)).await
+    }
+
+    /// Write every batch scheduled by [`Self::write_batch_deferred`].
+    ///
+    /// If writing fails, the remaining pending encodes are run to completion and
+    /// discarded and the writer is unusable afterwards (see [`Self::write_batch_deferred`]).
+    pub async fn write_pending(&mut self) -> Result<()> {
+        self.ensure_usable()?;
+        self.write_pending_beyond(0).await
+    }
+
+    /// Write the oldest pending batches until at most `keep` remain.
+    async fn write_pending_beyond(&mut self, keep: usize) -> Result<()> {
+        while self.pending.len() > keep {
+            let Some(tasks) = self.pending.pop_front() else {
+                break;
+            };
+            if let Err(err) = self.write_pages(tasks).await {
+                // The file now lacks these pages and the ones still pending.
+                self.failed = true;
+                drain_pending_encodes(&mut self.pending).await;
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_usable(&self) -> Result<()> {
+        if self.failed {
+            return Err(unusable_writer_error());
+        }
+        Ok(())
+    }
+
+    async fn schedule_batch(
+        &mut self,
+        batch: &RecordBatch,
+        pages_pending: bool,
+    ) -> Result<Option<FuturesOrdered<EncodeTask>>> {
         debug!(
             "write_batch called with {} rows, {} columns, and {} bytes of data",
             batch.num_rows(),
@@ -484,7 +585,7 @@ impl Writer {
         let field_arrays = self.prepare_field_arrays(field_arrays)?;
         let num_rows = batch.num_rows() as u64;
         if num_rows == 0 {
-            return Ok(());
+            return Ok(None);
         }
         if num_rows > u32::MAX as u64 {
             return Err(Error::invalid_input_source(
@@ -493,11 +594,21 @@ impl Writer {
         }
         // First we push each array into its column writer.  This may or may not generate enough
         // data to trigger an encoding task.  We collect any encoding tasks into a queue.
-        let mut external_buffers =
-            OutOfLineBuffers::new(self.tell().await?, PAGE_BUFFER_ALIGNMENT as u64);
+        let mut external_buffers = OutOfLineBuffers::new(
+            self.writer.tell().await? as u64,
+            PAGE_BUFFER_ALIGNMENT as u64,
+        );
         let encoding_tasks = self.encode_columns(&field_arrays, &mut external_buffers)?;
+        let external_buffers = external_buffers.take_buffers();
+        if pages_pending && !external_buffers.is_empty() {
+            self.failed = true;
+            return Err(Error::invalid_input(
+                "a deferred batch needs out-of-line buffers while earlier batches are unwritten; \
+                 write it with write_batch instead",
+            ));
+        }
         // Next, write external buffers
-        for external_buffer in external_buffers.take_buffers() {
+        for external_buffer in external_buffers {
             Self::do_write_buffer(&mut self.writer, &external_buffer).await?;
         }
 
@@ -517,9 +628,7 @@ impl Writer {
         }
         self.rows_written += num_rows;
 
-        self.write_pages(encoding_tasks).await?;
-
-        Ok(())
+        Ok(Some(encoding_tasks))
     }
 
     pub fn prepare_for_flush(&mut self) {
@@ -558,6 +667,7 @@ impl Writer {
     /// # }
     /// ```
     pub async fn write_column(&mut self, column_index: usize, array: ArrayRef) -> Result<()> {
+        self.flush_pending().await?;
         let schema = self.schema.as_ref().ok_or_else(|| {
             Error::invalid_input_source(
                 "write_column requires the writer to be created with an explicit schema".into(),
@@ -640,7 +750,7 @@ impl Writer {
                 let mut pages = Vec::new();
                 for &(offset, len) in &spill_chunks[col_idx] {
                     let data = reader
-                        .get_range(offset as usize..(offset as usize + len as usize))
+                        .get_range_u64(offset..offset + u64::from(len))
                         .await
                         .map_err(|e| Error::io_source(Box::new(e)))?;
                     pages.extend(decode_spilled_chunk(&data)?);
@@ -724,6 +834,7 @@ impl Writer {
     /// immediately.  This method returns the index of the global buffer (this will always
     /// start at 1 and increment by 1 each time this method is called)
     pub async fn add_global_buffer(&mut self, buffer: Bytes) -> Result<u32> {
+        self.flush_pending().await?;
         let position = self.writer.tell().await? as u64;
         let len = buffer.len() as u64;
         Self::do_write_buffer(&mut self.writer, &buffer).await?;
@@ -790,6 +901,7 @@ impl Writer {
     /// Returns a summary of the completed file write.
     pub async fn finish(&mut self) -> Result<FileWriteSummary> {
         // 1. flush any remaining data and write out those pages
+        self.flush_pending().await?;
         let mut external_buffers =
             OutOfLineBuffers::new(self.tell().await?, PAGE_BUFFER_ALIGNMENT as u64);
         let encoding_tasks = self
@@ -857,11 +969,13 @@ impl Writer {
     }
 
     pub async fn tell(&mut self) -> Result<u64> {
+        self.flush_pending().await?;
         Ok(self.writer.tell().await? as u64)
     }
 
     /// Append a buffer whose metadata is supplied by the caller.
     pub async fn write_external_buffer(&mut self, bytes: &[u8]) -> Result<(u64, u64)> {
+        self.flush_pending().await?;
         let start = self.tell().await?;
         self.writer.write_all(bytes).await?;
         Ok((start, bytes.len() as u64))

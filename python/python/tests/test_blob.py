@@ -2045,6 +2045,10 @@ def test_blob_extension_write_external(tmp_path):
     assert blob.size() == 5
     with blob as f:
         assert f.read() == b"hello"
+    blob_path.unlink()
+    assert (
+        ds.stats.data_stats(include_blob_objects=True).referenced_blob_object_bytes == 0
+    )
 
 
 @pytest.mark.parametrize(
@@ -2060,6 +2064,102 @@ def test_blob_from_uri_accepts_optional_slice_metadata(position, size):
     assert blob.uri == "file:///tmp/blob.bin"
     assert blob.position == position
     assert blob.size == size
+
+
+@pytest.mark.parametrize("size", [0, 2])
+def test_stats_managed_object_length_errors(tmp_path, size):
+    dataset_uri = tmp_path / "objects"
+    key = "_blobs/empty-or-missing.blob"
+    builder = lance.BlobDescriptorArrayBuilder("blob")
+    builder.append_managed(key, 0, size)
+    schema = pa.schema([builder.field], metadata={"lance.blob.managed": "true"})
+    ds = lance.write_dataset(
+        pa.Table.from_arrays([builder.finish()], schema=schema),
+        dataset_uri,
+        data_storage_version="2.2",
+    )
+    assert ds.stats.data_stats().referenced_blob_object_bytes is None
+    if size:
+        with pytest.raises((OSError, ValueError), match="empty-or-missing"):
+            ds.stats.data_stats(include_blob_objects=True)
+    else:
+        assert (
+            ds.stats.data_stats(include_blob_objects=True).referenced_blob_object_bytes
+            == 0
+        )
+    backing = dataset_uri / key
+    backing.parent.mkdir(exist_ok=True)
+    backing.write_bytes(b"x")
+    if size:
+        with pytest.raises(RuntimeError, match="range ends at 2"):
+            ds.stats.data_stats(include_blob_objects=True)
+    else:
+        assert (
+            ds.stats.data_stats(include_blob_objects=True).referenced_blob_object_bytes
+            == 1
+        )
+
+
+@pytest.mark.parametrize("wide_offsets", [False, True], ids=["list", "large_list"])
+def test_stats_blob_objects_under_nullable_containers(tmp_path, wide_offsets):
+    dataset_uri = tmp_path / "nested"
+    key = "_blobs/visible.blob"
+    backing = dataset_uri / key
+    backing.parent.mkdir(parents=True)
+    backing.write_bytes(b"visible")
+    builder = lance.BlobDescriptorArrayBuilder("blob")
+    for uri in ["_blobs/null-list.blob", "_blobs/null-struct.blob", key]:
+        builder.append_managed(uri, 0, 1)
+    items = pa.StructArray.from_arrays(
+        [builder.finish(), pa.array([b"x" * 1024] * 3)],
+        fields=[builder.field, pa.field("sibling", pa.binary())],
+        mask=pa.array([False, True, False]),
+    )
+    list_array = pa.LargeListArray if wide_offsets else pa.ListArray
+    values = list_array.from_arrays([0, 1, 3], items, mask=pa.array([True, False]))
+    table = pa.table({"items": values}).replace_schema_metadata(
+        {"lance.blob.managed": "true"}
+    )
+    ds = lance.write_dataset(table, dataset_uri, data_storage_version="2.2")
+    stats = ds.stats.data_stats(include_blob_objects=True)
+    assert stats.referenced_blob_object_bytes == len(b"visible")
+
+
+def test_stats_blob_objects_across_fields_and_bases(tmp_path):
+    dataset_uri = tmp_path / "dataset"
+    other_base = tmp_path / "registered"
+    key = "_blobs/common.blob"
+    for root, payload in [(dataset_uri, b"primary"), (other_base, b"other")]:
+        path = root / key
+        path.parent.mkdir(parents=True)
+        path.write_bytes(payload)
+
+    fields, arrays = [], []
+    for name in ["left", "right"]:
+        builder = lance.BlobDescriptorArrayBuilder(name)
+        for base in [None, 7, 9]:
+            builder.append_managed(key, 0, 1, base_id=base)
+        fields.append(builder.field)
+        arrays.append(builder.finish())
+    ds = lance.write_dataset(
+        pa.Table.from_arrays(
+            arrays, schema=pa.schema(fields, metadata={"lance.blob.managed": "true"})
+        ),
+        dataset_uri.as_uri(),
+        data_storage_version="2.2",
+        enable_stable_row_ids=True,
+        max_rows_per_file=1,
+        initial_bases=[
+            DatasetBasePath(dataset_uri.as_uri(), id=7),
+            DatasetBasePath(other_base.as_uri(), id=9),
+        ],
+    )
+    stats = ds.stats.data_stats(include_blob_objects=True)
+    assert stats.referenced_blob_object_bytes == len(b"primaryother")
+    clone = ds.shallow_clone(tmp_path / "clone", ds.version)
+    assert clone.stats.data_stats(
+        include_blob_objects=True
+    ).referenced_blob_object_bytes == len(b"primaryother")
 
 
 def test_blob_extension_write_external_ingest(tmp_path):
@@ -2318,6 +2418,9 @@ def test_prepared_managed_blob_sharing_lifecycle(tmp_path, version, nested, prep
         max_rows_per_file=1,
     )
     assert len(ds.get_fragments()) == 6
+    assert ds.stats.data_stats(
+        include_blob_objects=True
+    ).referenced_blob_object_bytes == len(payload_contents)
     assert [data for _, data in ds.read_blobs(blob_column, indices=range(6))] == [
         b"shared",
         b"shared",
@@ -2329,6 +2432,10 @@ def test_prepared_managed_blob_sharing_lifecycle(tmp_path, version, nested, prep
     assert set(dataset_uri.glob("_blobs/*.blob")) == payload_files
 
     ds.optimize.compact_files()
+    assert ds.stats.data_stats().referenced_blob_object_bytes is None
+    assert ds.stats.data_stats(
+        include_blob_objects=True
+    ).referenced_blob_object_bytes == len(payload_contents)
     assert len(ds.get_fragments()) == 1
     ds.delete("id = 0")
     ds.cleanup_old_versions(retain_versions=1, delete_unverified=True)
@@ -2351,6 +2458,12 @@ def test_prepared_managed_blob_sharing_lifecycle(tmp_path, version, nested, prep
         retain_versions=1, delete_unverified=True, error_if_tagged_old_versions=False
     )
     protected = lance.dataset(dataset_uri, version=protected_version)
+    assert (
+        ds.stats.data_stats(include_blob_objects=True).referenced_blob_object_bytes == 0
+    )
+    assert protected.stats.data_stats(
+        include_blob_objects=True
+    ).referenced_blob_object_bytes == len(payload_contents)
     assert protected.take_blobs(blob_column, indices=[0])[0].readall() == b"shared"
     assert set(dataset_uri.glob("_blobs/*.blob")) == payload_files
 
@@ -2397,6 +2510,9 @@ def test_managed_blob_writer_finish_column_and_commit_validation(tmp_path, base_
         max_rows_per_file=1,
     )
     assert len(ds.get_fragments()) == 5
+    assert (
+        ds.stats.data_stats(include_blob_objects=True).referenced_blob_object_bytes == 3
+    )
     if base_id is not None:
         assert list(dataset_uri.glob("data/*.lance"))
         assert list(payload_base.glob("*.lance"))

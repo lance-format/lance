@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 
 use super::fullzip_decode::has_padded_fixed_control_words;
+use super::repetition_index::compress_repetition_index;
 use super::structural_encoder::{
     ComplexNullEncoding, ConstantPrimitiveEncoding, DensePageEncoding, DictionaryEncodingPolicy,
     MiniblockChunkSize, PrimitiveEncodeAttempt, PrimitiveEncodeContext, PrimitivePageData,
@@ -19,6 +20,8 @@ use crate::constants::{
 };
 use crate::decoder::{PageEncoding, PageInfo};
 use crate::encodings::physical::fixed_size_list::validate_fixed_size_list_type;
+#[cfg(feature = "bitpacking")]
+use crate::encodings::physical::integer_bitpacking::validate_leaf_type;
 use crate::format::planar::from_dense_execution;
 use crate::repdef::{ControlWordParser, NormalizedStructuralPlan};
 use arrow_array::{Array, ArrayRef, cast::AsArray};
@@ -202,15 +205,14 @@ impl PrimitivePageEncodingBehavior for PlanarPrimitiveEncoding {
                 num_rows,
             }]));
         }
-        Ok(Some(
-            PrimitiveStructuralEncoder::split_pages_for_miniblock_repdef_budget(
-                arrays.to_vec(),
-                repdef,
-                budget,
-                row_number,
-                num_rows,
-            )?,
-        ))
+        Ok(Some(PrimitiveStructuralEncoder::split_dense_pages(
+            ctx,
+            arrays.to_vec(),
+            repdef,
+            budget,
+            row_number,
+            num_rows,
+        )?))
     }
 
     fn try_encode_page(
@@ -318,11 +320,25 @@ impl PrimitivePageEncodingBehavior for PlanarPrimitiveEncoding {
                 return Ok(PrimitiveEncodeAttempt::FullZip(request));
             }
         };
-        let PageEncoding::Structural(layout) = encoded.description else {
+        let PageEncoding::Structural(mut layout) = encoded.description else {
             return Err(Error::internal(
                 "Dense encoder returned unexpected metadata",
             ));
         };
+        if let Some(metadata::page_layout::Layout::MiniBlockLayout(miniblock)) = &mut layout.layout
+            && miniblock.repetition_index_depth != 0
+        {
+            let buffer_index = 2 + usize::from(miniblock.dictionary.is_some());
+            let index = encoded.data.get_mut(buffer_index).ok_or_else(|| {
+                Error::internal("Dense mini-block writer omitted its repetition index")
+            })?;
+            if let Some((buffer, codec)) =
+                compress_repetition_index(index, miniblock.repetition_index_depth)?
+            {
+                *index = buffer;
+                miniblock.repetition_index = Some(Box::new(codec));
+            }
+        }
         encoded.description = PageEncoding::from(from_dense_execution(*layout)?);
         Ok(PrimitiveEncodeAttempt::Encoded(encoded))
     }
@@ -359,7 +375,10 @@ pub(super) fn validate_page(
                 .compression
                 .as_ref()
                 .ok_or_else(|| Error::invalid_input("Planar chunked compression is missing"))?;
-            validate_fixed_size_list_type(compression, &field.data_type())?;
+            let data_type = field.data_type();
+            validate_fixed_size_list_type(compression, &data_type)?;
+            #[cfg(feature = "bitpacking")]
+            validate_leaf_type(compression, &data_type)?;
             let decoder =
                 decompressors.create_miniblock_decompressor(compression, decompressors)?;
             if v.num_buffers != decoder.num_buffers() as u64 {
@@ -368,11 +387,6 @@ pub(super) fn validate_page(
                     v.num_buffers,
                     decoder.num_buffers()
                 )));
-            }
-            if v.dictionary.is_some() != (v.num_dictionary_items > 0) {
-                return Err(Error::invalid_input(
-                    "Planar dictionary count does not match its encoding",
-                ));
             }
             if let Some(levels) = &v.levels
                 && levels.repetition_index_depth > u16::MAX as u32

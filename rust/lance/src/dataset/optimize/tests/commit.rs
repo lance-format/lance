@@ -563,18 +563,25 @@ async fn test_commit_refuses_recording_mismatch_before_reserving_fragments(
         );
     }
     if matches!(mismatch, RecordingMismatch::IncompatibleIndexCreated) {
-        // Inverted: the other scalar index types now always create an
+        // Every scalar index type, Inverted included, now always creates an
         // address-domain segment on a stable-row-id dataset (safe alongside
-        // the recorded moves by construction), so none of them can illustrate
-        // this mismatch. Inverted still stores row ids directly here.
+        // the recorded moves by construction), so illustrating this mismatch
+        // needs a row-id-domain segment simulated by relabeling a freshly
+        // built one's `index_version` down -- the same trick
+        // `results_are_row_addrs` itself relies on to tell the two apart.
+        let segment = CreateIndexBuilder::new(
+            &mut dataset,
+            &["cat"],
+            IndexType::Inverted,
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::Inverted),
+        )
+        .name("i_idx".to_string())
+        .execute_uncommitted()
+        .await
+        .unwrap();
+        let legacy_segment = crate::utils::test::as_legacy_row_id_segment(segment);
         dataset
-            .create_index(
-                &["cat"],
-                IndexType::Inverted,
-                Some("i_idx".into()),
-                &ScalarIndexParams::for_builtin(BuiltinIndexType::Inverted),
-                false,
-            )
+            .commit_existing_index_segments("i_idx", "cat", vec![legacy_segment])
             .await
             .unwrap();
     }
@@ -1039,7 +1046,7 @@ async fn test_distributed_compact_concurrent_delete_no_resurrection() {
     );
 
     // ── Step 5: commit_compaction with the stale results ─────────────────────
-    let commit_result = commit_compaction(
+    let commit_result = commit_compaction_with_outcome(
         &mut dataset_commit,
         results,
         Arc::new(IgnoreRemap::default()),
@@ -1056,7 +1063,10 @@ async fn test_distributed_compact_concurrent_delete_no_resurrection() {
              DELETE touched the same fragments; got Ok instead — deleted rows were \
              silently resurrected"
     );
-    let err_msg = commit_result.unwrap_err().to_string();
+    let failure = commit_result.unwrap_err();
+    assert_eq!(failure.rewrite, CompactionPhaseOutcome::NotPublished);
+    assert_eq!(failure.repack, CompactionPhaseOutcome::NotPublished);
+    let err_msg = failure.source.to_string();
     assert!(
         err_msg.contains("retryable")
             || err_msg.contains("conflict")
@@ -1073,6 +1083,23 @@ async fn test_distributed_compact_concurrent_delete_no_resurrection() {
     assert_eq!(
         row_count, 0,
         "rows deleted before compaction must not be resurrected; found {row_count}"
+    );
+    let results = execute_compaction_plan(&latest, &options).await;
+    let mut latest = latest;
+    let metrics = commit_compaction_with_outcome(
+        &mut latest,
+        results,
+        Arc::new(IgnoreRemap::default()),
+        &options,
+    )
+    .await
+    .unwrap();
+    assert_eq!(metrics.fragments_added, 1);
+    let reopened = Dataset::open(test_uri).await.unwrap();
+    assert_eq!(reopened.count_rows(None).await.unwrap(), 3_000);
+    assert_eq!(
+        reopened.count_rows(Some("a < 1000".into())).await.unwrap(),
+        0
     );
 }
 /// Once `commit_compaction` reaches the Rewrite commit, its input may be a
@@ -1257,6 +1284,19 @@ fn reclaim_options() -> CompactionOptions {
     }
 }
 
+async fn commit_with_injected_rewrite_failure(dataset: &mut Dataset) -> Box<CompactionCommitError> {
+    let options = reclaim_options();
+    let results = execute_compaction_plan(dataset, &options).await;
+    commit_compaction_with_outcome(
+        dataset,
+        results,
+        Arc::new(DatasetIndexRemapperOptions::default()),
+        &options,
+    )
+    .await
+    .expect_err("the injected failure must surface")
+}
+
 /// Asserts the reopened dataset answers `filter` the same way with and
 /// without the index, and that the answer is non-empty.
 async fn assert_indexed_query_matches(uri: &str, filter: &str) {
@@ -1423,27 +1463,22 @@ enum RewriteFailure {
     UnknownThenIndexDropped,
 }
 
-/// Lands the Rewrite commit, then commits a later version that drops the index
-/// name it published, and only then reports the failure. Used to show that
-/// cleanup cannot rely on the latest manifest alone: an earlier version still
-/// references the directory, so deleting it would corrupt that version.
+/// Inject a concurrent change between publishing a Rewrite and verifying it.
 #[derive(Debug)]
-struct LandDropThenFail {
+struct LandThenFail {
     uri: String,
-    fail_resolve: std::sync::atomic::AtomicBool,
+    action: AfterRewrite,
+    verifying: std::sync::atomic::AtomicBool,
 }
 
-impl LandDropThenFail {
-    fn new(uri: &str) -> Self {
-        Self {
-            uri: uri.to_string(),
-            fail_resolve: std::sync::atomic::AtomicBool::new(false),
-        }
-    }
+#[derive(Debug)]
+enum AfterRewrite {
+    DropIndex { fail_resolve: bool },
+    ReplaceBranchOnVerification,
 }
 
 #[async_trait]
-impl CommitHandler for LandDropThenFail {
+impl CommitHandler for LandThenFail {
     fn is_version_not_found_definitive(&self) -> bool {
         true
     }
@@ -1478,9 +1513,12 @@ impl CommitHandler for LandDropThenFail {
             )
             .await?;
         if is_rewrite {
-            // A later writer drops the very index this rewrite published.
-            let mut latest = Dataset::open(&self.uri).await.unwrap();
-            latest.drop_index("scalar").await.unwrap();
+            if matches!(self.action, AfterRewrite::DropIndex { .. }) {
+                let mut latest = Dataset::open(&self.uri).await.unwrap();
+                latest.drop_index("scalar").await.unwrap();
+            }
+            self.verifying
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             return Err(CommitError::OtherError(Error::io(
                 "simulated ambiguous commit failure",
             )));
@@ -1494,8 +1532,31 @@ impl CommitHandler for LandDropThenFail {
         version: u64,
         object_store: &dyn object_store::ObjectStore,
     ) -> lance_core::Result<ManifestLocation> {
-        if self.fail_resolve.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(Error::io("simulated verification outage"));
+        match &self.action {
+            AfterRewrite::DropIndex { fail_resolve: true }
+                if self.verifying.load(std::sync::atomic::Ordering::SeqCst) =>
+            {
+                return Err(Error::io("simulated verification outage"));
+            }
+            AfterRewrite::ReplaceBranchOnVerification
+                if self
+                    .verifying
+                    .swap(false, std::sync::atomic::Ordering::SeqCst) =>
+            {
+                let mut root = Dataset::open(&self.uri).await.unwrap();
+                root.delete_branch("dev").await.unwrap();
+                let mut replacement = root
+                    .create_branch("dev", root.version_id(), None)
+                    .await
+                    .unwrap();
+                while replacement.version_id() < version {
+                    let row = BatchGenerator::new()
+                        .col(Box::new(IncrementingInt32::new().named("i".to_owned())))
+                        .batch(1);
+                    replacement.append(row, None).await.unwrap();
+                }
+            }
+            _ => {}
         }
         ConditionalPutCommitHandler
             .resolve_version_location(base_path, version, object_store)
@@ -1518,10 +1579,19 @@ async fn test_rewrite_commit_failure_preserves_or_reclaims_index_dirs(
     let dir = TempStrDir::default();
     let uri = dir.as_str();
     let ambiguous = Arc::new(AmbiguousCommitHandler::default());
-    let dropping = Arc::new(LandDropThenFail::new(uri));
     let mut dataset = match failure {
         RewriteFailure::LandedThenIndexDropped | RewriteFailure::UnknownThenIndexDropped => {
-            reclaim_fixture(uri, dropping.clone()).await
+            reclaim_fixture(
+                uri,
+                Arc::new(LandThenFail {
+                    uri: uri.to_owned(),
+                    action: AfterRewrite::DropIndex {
+                        fail_resolve: matches!(failure, RewriteFailure::UnknownThenIndexDropped),
+                    },
+                    verifying: Default::default(),
+                }),
+            )
+            .await
         }
         _ => reclaim_fixture(uri, ambiguous.clone()).await,
     };
@@ -1541,15 +1611,26 @@ async fn test_rewrite_commit_failure_preserves_or_reclaims_index_dirs(
         RewriteFailure::LandedWithoutVerification => {
             ambiguous.fail_next_rewrite(AmbiguousFailure::LandAndErrorWithoutVerification);
         }
-        RewriteFailure::LandedThenIndexDropped => {}
-        RewriteFailure::UnknownThenIndexDropped => dropping
-            .fail_resolve
-            .store(true, std::sync::atomic::Ordering::SeqCst),
+        RewriteFailure::LandedThenIndexDropped | RewriteFailure::UnknownThenIndexDropped => {}
     }
 
-    let error = compact_files(&mut dataset, reclaim_options(), None)
-        .await
-        .expect_err("the injected commit failure must surface");
+    let failure_result = commit_with_injected_rewrite_failure(&mut dataset).await;
+    assert_eq!(failure_result.repack, CompactionPhaseOutcome::NotPublished);
+    match failure {
+        RewriteFailure::LandedThenPropagatedError | RewriteFailure::LandedThenIndexDropped => {
+            let CompactionPhaseOutcome::Published { version, metrics } = failure_result.rewrite
+            else {
+                panic!("the handler verified the published rewrite")
+            };
+            let head = Dataset::open(uri).await.unwrap();
+            let expected_version = head.manifest.version
+                - u64::from(matches!(failure, RewriteFailure::LandedThenIndexDropped));
+            assert_eq!(version, expected_version);
+            assert_eq!(metrics.fragments_added, 1);
+        }
+        _ => assert_eq!(failure_result.rewrite, CompactionPhaseOutcome::Unknown),
+    }
+    let error = failure_result.source;
     let after = index_dir_names(&dataset).await;
 
     match failure {
@@ -1639,6 +1720,35 @@ async fn test_rewrite_commit_failure_preserves_or_reclaims_index_dirs(
 }
 
 #[tokio::test]
+async fn test_rewrite_verification_on_recreated_branch_keeps_publication_unknown() {
+    let dir = TempStrDir::default();
+    let mut root = reclaim_fixture(dir.as_str(), Arc::new(ConditionalPutCommitHandler)).await;
+    let mut original = root
+        .create_branch("dev", root.version_id(), None)
+        .await
+        .unwrap();
+    original.table_state.commit_handler = Arc::new(LandThenFail {
+        uri: dir.as_str().to_owned(),
+        action: AfterRewrite::ReplaceBranchOnVerification,
+        verifying: Default::default(),
+    });
+
+    let failure = commit_with_injected_rewrite_failure(&mut original).await;
+    assert!(
+        matches!(failure.source, Error::RefNotFound { .. }),
+        "{failure}"
+    );
+    assert_eq!(failure.rewrite, CompactionPhaseOutcome::Unknown);
+    assert_eq!(failure.repack, CompactionPhaseOutcome::NotPublished);
+    let replacement = root.checkout_branch("dev").await.unwrap();
+    assert!(replacement.version_id() > root.version_id());
+    assert_eq!(
+        replacement.count_rows(None).await.unwrap() as u64,
+        200 + replacement.version_id() - root.version_id()
+    );
+}
+
+#[tokio::test]
 async fn test_rewrite_manifest_landing_after_verification_keeps_index_dir() {
     let dir = TempStrDir::default();
     let uri = dir.as_str();
@@ -1646,11 +1756,22 @@ async fn test_rewrite_manifest_landing_after_verification_keeps_index_dir() {
     let mut dataset = reclaim_fixture(uri, handler.clone()).await;
     let before = index_dir_names(&dataset).await;
     let resolve_calls_before = handler.resolve_calls();
-    handler.fail_next_rewrite(AmbiguousFailure::LandAfterError);
-
-    let error = compact_files(&mut dataset, reclaim_options(), None)
-        .await
-        .expect_err("the simulated timeout must surface");
+    let options = reclaim_options().transaction_properties(HashMap::from([(
+        "padding".to_owned(),
+        "x".repeat(crate::io::commit::MAX_INLINE_TRANSACTION_BYTES),
+    )]));
+    let results = execute_compaction_plan(&dataset, &options).await;
+    handler.fail_next_external(AmbiguousFailure::LandAfterError);
+    let failure = commit_compaction_with_outcome(
+        &mut dataset,
+        results,
+        Arc::new(DatasetIndexRemapperOptions::default()),
+        &options,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(failure.rewrite, CompactionPhaseOutcome::Unknown);
+    let error = failure.source;
     assert!(
         error
             .to_string()
@@ -1664,6 +1785,13 @@ async fn test_rewrite_manifest_landing_after_verification_keeps_index_dir() {
 
     let latest = Dataset::open(uri).await.unwrap();
     assert_eq!(latest.version().version, location.version);
+    assert!(latest.manifest.transaction_section.is_none());
+    let transaction = latest.read_transaction().await.unwrap().unwrap();
+    assert!(matches!(transaction.operation, Operation::Rewrite { .. }));
+    assert_eq!(
+        transaction.transaction_properties,
+        options.transaction_properties
+    );
     let filter = "i >= 20 AND i < 40";
     let plan = latest
         .scan()
