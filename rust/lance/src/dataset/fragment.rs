@@ -146,13 +146,34 @@ impl FileFragment {
         source: impl StreamingWriteSource,
         params: Option<WriteParams>,
     ) -> Result<Fragment> {
+        let (fragment, _) = Self::create_with_witness(dataset_uri, id, source, params).await?;
+        Ok(fragment)
+    }
+
+    /// Create a new [`FileFragment`] metadata from [`StreamingWriteSource`],
+    /// returning the schema it was written with alongside it.
+    ///
+    /// The schema is the writer's witness for [`Fragment::validate_schema_witness`]:
+    /// a committer that receives staged fragments out-of-band can check the
+    /// writer's field-id mapping against the target dataset before appending,
+    /// instead of finding a misaligned column later as a decode error.
+    ///
+    /// Fragments can be created distributed first, before a central machine to
+    /// commit the dataset with these fragments.
+    ///
+    pub async fn create_with_witness(
+        dataset_uri: &str,
+        id: usize,
+        source: impl StreamingWriteSource,
+        params: Option<WriteParams>,
+    ) -> Result<(Fragment, Schema)> {
         let mut builder = FragmentCreateBuilder::new(dataset_uri);
 
         if let Some(params) = params.as_ref() {
             builder = builder.write_params(params);
         }
 
-        builder.write(source, Some(id as u64)).await
+        builder.write_with_witness(source, Some(id as u64)).await
     }
 
     /// Create a list of [`FileFragment`] from a [`StreamingWriteSource`].

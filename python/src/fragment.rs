@@ -29,7 +29,7 @@ use lance::dataset::{
     InsertBuilder, NewColumnTransform, OverlayWriter as LanceOverlayWriter, UpdateJoinOptions,
     UpdateJoinStrategy, WriteParams,
 };
-use lance_core::datatypes::BlobHandling;
+use lance_core::datatypes::{BlobHandling, Schema};
 use lance_core::is_system_column;
 use lance_io::utils::CachedFileSize;
 use lance_table::format::overlay::DataOverlayFile;
@@ -51,6 +51,31 @@ use crate::utils::{PyLance, export_vec, extract_vec};
 use crate::{Dataset, Scanner, rt};
 
 type UpdateColumnsResult = (PyLance<Fragment>, Vec<u32>, Option<Vec<u8>>);
+
+/// Serialize the schema a staged fragment was written with, for transport
+/// from the writer to the committer as [`FragmentMetadata.schema_witness`].
+pub(crate) fn schema_to_witness_bytes(schema: &Schema) -> Vec<u8> {
+    use prost::Message;
+    let pb_schema = lance_file::format::pb::Schema {
+        fields: lance_file::datatypes::Fields::from(schema).0,
+        metadata: schema
+            .metadata
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone().into_bytes()))
+            .collect(),
+    };
+    pb_schema.encode_to_vec()
+}
+
+/// Reconstruct the writer's schema from [`FragmentMetadata.schema_witness`]
+/// bytes. Schema-level metadata is not needed for the validation and is
+/// dropped.
+pub(crate) fn witness_bytes_to_schema(bytes: &[u8]) -> lance_core::Result<Schema> {
+    use prost::Message;
+    let pb_schema = lance_file::format::pb::Schema::decode(bytes)
+        .map_err(|err| Error::invalid_input(format!("invalid schema witness bytes: {err}")))?;
+    Schema::try_from(&lance_file::datatypes::Fields(pb_schema.fields))
+}
 
 fn update_columns_result(
     result: FragmentUpdateColumnsResult,
@@ -205,7 +230,7 @@ impl FileFragment {
         fragment_id: Option<usize>,
         reader: &Bound<PyAny>,
         kwargs: Option<&Bound<'_, PyDict>>,
-    ) -> PyResult<PyLance<Fragment>> {
+    ) -> PyResult<(PyLance<Fragment>, Vec<u8>)> {
         let params = if let Some(kw_params) = kwargs {
             get_write_params(kw_params, dataset_uri)?
         } else {
@@ -216,12 +241,19 @@ impl FileFragment {
 
         reader.py().detach(|| {
             rt().runtime.block_on(async move {
-                let metadata =
-                    LanceFragment::create(dataset_uri, fragment_id.unwrap_or(0), batches, params)
-                        .await
-                        .map_err(|err| PyIOError::new_err(err.to_string()))?;
+                // The schema witness travels with the fragment metadata from
+                // writer to committer so an append can reject a mismapped
+                // fragment; it is never persisted in the fragment itself.
+                let (metadata, schema) = LanceFragment::create_with_witness(
+                    dataset_uri,
+                    fragment_id.unwrap_or(0),
+                    batches,
+                    params,
+                )
+                .await
+                .map_err(|err| PyIOError::new_err(err.to_string()))?;
 
-                Ok(PyLance(metadata))
+                Ok((PyLance(metadata), schema_to_witness_bytes(&schema)))
             })
         })
     }
@@ -1278,6 +1310,9 @@ impl<'py> IntoPyObject<'py> for PyLance<&Fragment> {
             overlays,
             self.0.clustering_id,
             self.0.metadata.clone(),
+            // Fragments read back from a dataset have no schema witness; only
+            // freshly staged ones carry it in memory.
+            py.None(),
         ))
     }
 }

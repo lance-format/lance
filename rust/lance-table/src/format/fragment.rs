@@ -675,6 +675,95 @@ fn check_deletion_path(
     }
 }
 
+/// The stored identity of a field: its logical type, with legacy blobs and
+/// Blob v2 normalized to one identity because commit-time blob promotion
+/// changes the physical representation without changing the field-id mapping.
+fn schema_witness_logical_identity(field: &lance_core::datatypes::Field) -> String {
+    if field.is_blob() {
+        "blob".to_string()
+    } else {
+        field.logical_type.to_string()
+    }
+}
+
+/// Compare the stored identity of one field between the writer's schema and
+/// the target schema, for [`Fragment::validate_schema_witness`].
+fn check_schema_witness_field(
+    fragment_id: u64,
+    witness: &lance_core::datatypes::Field,
+    target: &lance_core::datatypes::Field,
+) -> Result<()> {
+    let witness_identity = schema_witness_logical_identity(witness);
+    let target_identity = schema_witness_logical_identity(target);
+    if witness_identity != target_identity {
+        return Err(schema_witness_mismatch(
+            fragment_id,
+            format!("field id {} ({})", witness.id, witness.name),
+            format!("{target_identity:?} in the dataset schema"),
+            format!("{witness_identity:?} in the writer's schema"),
+        ));
+    }
+    // Only the packed parent's id appears in the data file mapping; child
+    // order, names, and logical types are the stored layout, so they must
+    // match. Descendants of a packed struct are stored positionally as well,
+    // so the whole subtree is compared.
+    if witness.is_packed_struct() {
+        check_schema_witness_packed_children(fragment_id, witness, target)?;
+    }
+    Ok(())
+}
+
+fn check_schema_witness_packed_children(
+    fragment_id: u64,
+    witness: &lance_core::datatypes::Field,
+    target: &lance_core::datatypes::Field,
+) -> Result<()> {
+    if witness.children.len() != target.children.len() {
+        return Err(schema_witness_mismatch(
+            fragment_id,
+            format!("packed struct {:?}", witness.name),
+            format!("{} children in the dataset schema", target.children.len()),
+            format!("{} children in the writer's schema", witness.children.len()),
+        ));
+    }
+    for (witness_child, target_child) in witness.children.iter().zip(&target.children) {
+        if witness_child.name != target_child.name {
+            return Err(schema_witness_mismatch(
+                fragment_id,
+                format!("packed child {:?}", witness_child.name),
+                format!("child {:?} in the dataset schema", target_child.name),
+                format!("child {:?} in the writer's schema", witness_child.name),
+            ));
+        }
+        let witness_identity = schema_witness_logical_identity(witness_child);
+        let target_identity = schema_witness_logical_identity(target_child);
+        if witness_identity != target_identity {
+            return Err(schema_witness_mismatch(
+                fragment_id,
+                format!("packed child {:?}", witness_child.name),
+                format!("{target_identity:?} in the dataset schema"),
+                format!("{witness_identity:?} in the writer's schema"),
+            ));
+        }
+        check_schema_witness_packed_children(fragment_id, witness_child, target_child)?;
+    }
+    Ok(())
+}
+
+fn schema_witness_mismatch(
+    fragment_id: u64,
+    field_label: String,
+    target_detail: String,
+    witness_detail: String,
+) -> Error {
+    Error::invalid_input(format!(
+        "Fragment {} cannot be appended: {field_label} has {witness_detail} but \
+         {target_detail}. The fragment's field ids would silently map to different columns, \
+         so the writer must stage fragments with the dataset's schema.",
+        fragment_id,
+    ))
+}
+
 impl TryFrom<pb::DeletionFile> for DeletionFile {
     type Error = Error;
 
@@ -950,6 +1039,57 @@ impl Fragment {
                     self.id, field_id, file.path
                 )));
             }
+        }
+        Ok(())
+    }
+
+    /// Check that the schema a distributed writer used (the "witness") agrees
+    /// with `target` on the identity of every field this fragment stores.
+    ///
+    /// Append maps fragment columns by field id, so a fragment written from a
+    /// schema whose field ids mean different columns than the target's would
+    /// silently misalign data. This compares, for each non-negative field id
+    /// in the fragment's data files, the logical type and nested structure in
+    /// `witness` and `target`, and reports a mismatch instead of letting the
+    /// corruption surface later as a page decode error.
+    ///
+    /// Field names are deliberately not part of the identity: an append must
+    /// be able to rebase across a column rename, which keeps the field id and
+    /// type. Nullability is excluded for the same reason. Packed structs are
+    /// the exception: only their parent id is physically mapped, so the
+    /// children's order, names, and logical types are part of the stored
+    /// layout and are compared. Legacy blobs and Blob v2 normalize to one
+    /// identity because commit-time blob promotion changes the physical
+    /// representation without changing the field-id mapping.
+    ///
+    /// Fields the target schema no longer has are skipped; the append
+    /// conflict validation decides their fate. The witness travels with the
+    /// fragment from the writer to the committer and is never persisted.
+    pub fn validate_schema_witness(&self, witness: &Schema, target: &Schema) -> Result<()> {
+        let mut field_ids = HashSet::new();
+        field_ids.extend(
+            self.files
+                .iter()
+                .flat_map(|file| file.fields.iter().copied())
+                .filter(|field_id| *field_id >= 0),
+        );
+
+        for field_id in field_ids {
+            let witness_field = witness.field_by_id(field_id).ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "Fragment {} references field id {} which is absent from the schema it was \
+                     written with",
+                    self.id, field_id
+                ))
+            })?;
+            // The fragment may legitimately carry a field a concurrent schema
+            // change dropped. The append conflict validation decides whether
+            // such a fragment can commit, so the witness check must not turn
+            // that into an unconditional error.
+            let Some(target_field) = target.field_by_id(field_id) else {
+                continue;
+            };
+            check_schema_witness_field(self.id, witness_field, target_field)?;
         }
         Ok(())
     }
@@ -1804,5 +1944,171 @@ mod tests {
         data_file
             .validate(&base_path)
             .expect("validation should allow extra columns without field ids");
+    }
+
+    fn witness_test_schema(fields: Vec<ArrowField>) -> Schema {
+        Schema::try_from(&ArrowSchema::new(fields)).unwrap()
+    }
+
+    fn witness_test_fragment(id: u64, field_ids: Vec<i32>) -> Fragment {
+        let mut fragment = Fragment::new(id);
+        fragment.files = vec![DataFile::new_legacy_from_fields("a.lance", field_ids, None)];
+        fragment
+    }
+
+    #[test]
+    fn test_schema_witness_accepts_matching_and_renamed_fields() {
+        let witness = witness_test_schema(vec![
+            ArrowField::new("id", DataType::Int64, false),
+            ArrowField::new("name", DataType::Utf8, true),
+        ]);
+        // A rename keeps the field id and type, and nullability changes do
+        // not alter how stored values decode; both must stay compatible.
+        let target = witness_test_schema(vec![
+            ArrowField::new("id", DataType::Int64, false),
+            ArrowField::new("full_name", DataType::Utf8, false),
+        ]);
+        let fragment = witness_test_fragment(7, vec![0, 1]);
+        fragment
+            .validate_schema_witness(&witness, &target)
+            .expect("renamed and nullability-changed fields stay compatible");
+    }
+
+    #[test]
+    fn test_schema_witness_rejects_type_mismatch() {
+        // The #7146 mapping: the writer assigned ids in a different order, so
+        // its field id 1 is `count` while the dataset's field id 1 is `name`.
+        let witness = witness_test_schema(vec![
+            ArrowField::new("id", DataType::Int64, false),
+            ArrowField::new("count", DataType::Int32, false),
+            ArrowField::new("name", DataType::Utf8, false),
+        ]);
+        let target = witness_test_schema(vec![
+            ArrowField::new("id", DataType::Int64, false),
+            ArrowField::new("name", DataType::Utf8, false),
+            ArrowField::new("count", DataType::Int32, false),
+        ]);
+        let fragment = witness_test_fragment(7, vec![0, 1, 2]);
+        let err = fragment
+            .validate_schema_witness(&witness, &target)
+            .expect_err("different types under the same field id must be rejected");
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        let message = err.to_string();
+        assert!(message.contains("Fragment 7"), "{message}");
+        // Either mismapped id can be reported first: the writer's ids 1 and 2
+        // both differ in type from the dataset's.
+        assert!(message.contains("field id"), "{message}");
+    }
+
+    #[test]
+    fn test_schema_witness_skips_fields_absent_from_target() {
+        let witness = witness_test_schema(vec![
+            ArrowField::new("id", DataType::Int64, false),
+            ArrowField::new("dropped", DataType::Int32, false),
+        ]);
+        let target = witness_test_schema(vec![ArrowField::new("id", DataType::Int64, false)]);
+        let fragment = witness_test_fragment(7, vec![0, 1]);
+        fragment
+            .validate_schema_witness(&witness, &target)
+            .expect("fields the target dropped are left to append conflict validation");
+
+        // A field the writer's schema does not even have is writer corruption.
+        let incomplete_witness =
+            witness_test_schema(vec![ArrowField::new("id", DataType::Int64, false)]);
+        let err = fragment
+            .validate_schema_witness(&incomplete_witness, &target)
+            .expect_err("a field id absent from the writer's schema is corruption");
+        assert!(err.to_string().contains("field id 1"), "{err}");
+    }
+
+    fn packed_arrow_field(children: Vec<ArrowField>) -> ArrowField {
+        ArrowField::new("packed", DataType::Struct(children.into()), false)
+            .with_metadata([("lance-encoding:packed".to_string(), "true".to_string())].into())
+    }
+
+    #[test]
+    fn test_schema_witness_packed_children_are_compared_positionally() {
+        let target = witness_test_schema(vec![packed_arrow_field(vec![
+            ArrowField::new("a", DataType::Int32, false),
+            ArrowField::new("b", DataType::Int32, false),
+        ])]);
+        let fragment = witness_test_fragment(3, vec![0]);
+
+        let matching = witness_test_schema(vec![packed_arrow_field(vec![
+            ArrowField::new("a", DataType::Int32, false),
+            ArrowField::new("b", DataType::Int32, false),
+        ])]);
+        fragment
+            .validate_schema_witness(&matching, &target)
+            .expect("identical packed layouts are accepted");
+
+        let reordered = witness_test_schema(vec![packed_arrow_field(vec![
+            ArrowField::new("b", DataType::Int32, false),
+            ArrowField::new("a", DataType::Int32, false),
+        ])]);
+        let err = fragment
+            .validate_schema_witness(&reordered, &target)
+            .expect_err("packed children are positional: reordering them swaps stored columns");
+        assert!(err.to_string().contains("\"b\""), "{err}");
+    }
+
+    #[test]
+    fn test_schema_witness_packed_nested_shape() {
+        // {x: {a}, b: int32} and {x: {a, b}} flatten to the same names and
+        // types, so the subtree shape must be compared, not just the sequence.
+        let target = witness_test_schema(vec![packed_arrow_field(vec![
+            ArrowField::new(
+                "x",
+                DataType::Struct(vec![ArrowField::new("a", DataType::Utf8, false)].into()),
+                false,
+            ),
+            ArrowField::new("b", DataType::Int32, false),
+        ])]);
+        let nested = witness_test_schema(vec![packed_arrow_field(vec![ArrowField::new(
+            "x",
+            DataType::Struct(
+                vec![
+                    ArrowField::new("a", DataType::Utf8, false),
+                    ArrowField::new("b", DataType::Int32, false),
+                ]
+                .into(),
+            ),
+            false,
+        )])]);
+        let fragment = witness_test_fragment(3, vec![0]);
+        let err = fragment
+            .validate_schema_witness(&nested, &target)
+            .expect_err("a different packed subtree shape must be rejected");
+        assert!(err.to_string().contains("children"), "{err}");
+    }
+
+    #[test]
+    fn test_schema_witness_blob_representations_normalize() {
+        let legacy_blob = ArrowField::new("blob", DataType::LargeBinary, false)
+            .with_metadata([(lance_arrow::BLOB_META_KEY.to_string(), "true".to_string())].into());
+        let blob_v2 = ArrowField::new(
+            "blob",
+            DataType::Struct(
+                vec![
+                    ArrowField::new("data", DataType::LargeBinary, false),
+                    ArrowField::new("description", DataType::Utf8, false),
+                ]
+                .into(),
+            ),
+            false,
+        )
+        .with_metadata(
+            [(
+                lance_arrow::ARROW_EXT_NAME_KEY.to_string(),
+                lance_arrow::BLOB_V2_EXT_NAME.to_string(),
+            )]
+            .into(),
+        );
+        let witness = witness_test_schema(vec![legacy_blob]);
+        let target = witness_test_schema(vec![blob_v2]);
+        let fragment = witness_test_fragment(3, vec![0]);
+        fragment
+            .validate_schema_witness(&witness, &target)
+            .expect("legacy blob and Blob v2 are one logical identity");
     }
 }

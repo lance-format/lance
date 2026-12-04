@@ -60,6 +60,26 @@ impl<'a> FragmentCreateBuilder<'a> {
         .await
     }
 
+    /// Write a fragment, returning the schema it was written with alongside it.
+    ///
+    /// The schema is the writer's witness for
+    /// [`Fragment::validate_schema_witness`]: a committer that receives staged
+    /// fragments out-of-band can check the writer's field-id mapping against
+    /// the target dataset before appending, instead of finding a misaligned
+    /// column later as a decode error.
+    pub async fn write_with_witness(
+        &self,
+        source: impl StreamingWriteSource,
+        id: Option<u64>,
+    ) -> Result<(Fragment, Schema)> {
+        let params = self.write_params.cloned().map(into_runtime_write_params);
+        Box::pin(
+            self.runtime_builder(params.as_ref())
+                .write_with_witness(DataFusionWriteSource(Box::new(source)), id),
+        )
+        .await
+    }
+
     /// Write fragments split by the configured row count.
     pub async fn write_fragments(
         &self,
@@ -69,6 +89,20 @@ impl<'a> FragmentCreateBuilder<'a> {
         Box::pin(
             self.runtime_builder(params.as_ref())
                 .write_fragments(DataFusionWriteSource(Box::new(source))),
+        )
+        .await
+    }
+
+    /// Write fragments split by the configured row count, returning the schema
+    /// they were written with alongside them. See [`Self::write_with_witness`].
+    pub async fn write_fragments_with_witness(
+        &self,
+        source: impl StreamingWriteSource,
+    ) -> Result<(Vec<Fragment>, Schema)> {
+        let params = self.write_params.cloned().map(into_runtime_write_params);
+        Box::pin(
+            self.runtime_builder(params.as_ref())
+                .write_fragments_with_witness(DataFusionWriteSource(Box::new(source))),
         )
         .await
     }
@@ -1002,5 +1036,255 @@ mod tests {
             // Should be unique
             assert!(filenames.insert(filename.clone()));
         }
+    }
+
+    #[tokio::test]
+    async fn test_fragment_write_returns_schema_witness() {
+        let tmp_dir = TempStrDir::default();
+        let data = test_data();
+        let arrow_schema = data.schema();
+        let mut custom_schema = Schema::try_from(arrow_schema.as_ref()).unwrap();
+        custom_schema.mut_field_by_id(0).unwrap().id = 3;
+        custom_schema.mut_field_by_id(1).unwrap().id = 1;
+
+        let (fragment, witness) = FragmentCreateBuilder::new(&tmp_dir)
+            .schema(&custom_schema)
+            .write_with_witness(data, Some(42))
+            .await
+            .unwrap();
+        assert_eq!(fragment.id, 42);
+        assert_eq!(fragment.files[0].fields.as_ref(), &[3, 1]);
+        assert_eq!(witness.field_by_id(3).unwrap().name, "a");
+        assert_eq!(witness.field_by_id(1).unwrap().name, "b");
+
+        // The multi-fragment path returns the same witness for every fragment.
+        let (fragments, witness) = FragmentCreateBuilder::new(&tmp_dir)
+            .schema(&custom_schema)
+            .write_fragments_with_witness(test_data())
+            .await
+            .unwrap();
+        assert!(!fragments.is_empty());
+        for fragment in &fragments {
+            fragment
+                .validate_schema_witness(&witness, &witness)
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_schema_witness_rejects_mismapped_staged_append() {
+        let dataset_dir = TempStrDir::default();
+        let fragment_dir = TempStrDir::default();
+
+        let base_schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int64, false),
+            ArrowField::new("name", DataType::Utf8, false),
+            ArrowField::new("count", DataType::Int32, false),
+        ]));
+        let base_batch = RecordBatch::try_new(
+            base_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec!["a", "b"])),
+                Arc::new(arrow_array::Int32Array::from(vec![10, 20])),
+            ],
+        )
+        .unwrap();
+        let dataset = Dataset::write(
+            Box::new(RecordBatchIterator::new(
+                [Ok(base_batch)],
+                base_schema.clone(),
+            )),
+            &dataset_dir,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // The #7146 mapping: the distributed writer assigned ids in its own
+        // order, (id=0, count=1, name=2), instead of the dataset's
+        // (id=0, name=1, count=2).
+        let wrong_arrow_schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int64, false),
+            ArrowField::new("count", DataType::Int32, false),
+            ArrowField::new("name", DataType::Utf8, false),
+        ]));
+        let wrong_batch = RecordBatch::try_new(
+            wrong_arrow_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![3])),
+                Arc::new(arrow_array::Int32Array::from(vec![30])),
+                Arc::new(StringArray::from(vec!["c"])),
+            ],
+        )
+        .unwrap();
+        let wrong_schema = Schema::try_from(wrong_arrow_schema.as_ref()).unwrap();
+        let (fragment, witness) = FragmentCreateBuilder::new(&fragment_dir)
+            .schema(&wrong_schema)
+            .write_with_witness(
+                Box::new(RecordBatchIterator::new(
+                    [Ok(wrong_batch)],
+                    wrong_arrow_schema,
+                )),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let err = fragment
+            .validate_schema_witness(&witness, dataset.schema())
+            .expect_err("the coordinator must see the mismapped field ids");
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+        // Either mismapped id can be reported first: the writer's ids 1 and 2
+        // both differ in type from the dataset's.
+        assert!(err.to_string().contains("field id"), "{err}");
+
+        // A fragment staged with the dataset's schema passes the check, and
+        // the append reads back aligned. The fragment is staged inside the
+        // dataset directory because its relative data paths resolve there.
+        let dataset_schema = dataset.schema().clone();
+        let matching_batch = RecordBatch::try_new(
+            base_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![4])),
+                Arc::new(StringArray::from(vec!["d"])),
+                Arc::new(arrow_array::Int32Array::from(vec![40])),
+            ],
+        )
+        .unwrap();
+        let (matching, witness) = FragmentCreateBuilder::new(&dataset_dir)
+            .schema(&dataset_schema)
+            .write_with_witness(
+                Box::new(RecordBatchIterator::new(
+                    [Ok(matching_batch)],
+                    base_schema.clone(),
+                )),
+                None,
+            )
+            .await
+            .unwrap();
+        matching
+            .validate_schema_witness(&witness, dataset.schema())
+            .expect("staging with the dataset schema passes the check");
+
+        let read_version = dataset.manifest.version;
+        let dataset = CommitBuilder::new(Arc::new(dataset))
+            .execute(Transaction::new(
+                read_version,
+                Operation::Append {
+                    fragments: vec![matching],
+                },
+                None,
+            ))
+            .await
+            .unwrap();
+        let batch = dataset.scan().try_into_batch().await.unwrap();
+        assert_eq!(
+            batch["name"].as_string::<i32>().iter().collect::<Vec<_>>(),
+            [Some("a"), Some("b"), Some("d")]
+        );
+        assert_eq!(
+            batch["count"]
+                .as_primitive::<arrow_array::types::Int32Type>()
+                .values()
+                .as_ref(),
+            [10, 20, 40]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_schema_witness_allows_append_across_column_rename() {
+        let dataset_dir = TempStrDir::default();
+
+        let base_schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int64, false),
+            ArrowField::new("name", DataType::Utf8, false),
+        ]));
+        let base_batch = RecordBatch::try_new(
+            base_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(StringArray::from(vec!["a"])),
+            ],
+        )
+        .unwrap();
+        let dataset = Arc::new(
+            Dataset::write(
+                Box::new(RecordBatchIterator::new(
+                    [Ok(base_batch)],
+                    base_schema.clone(),
+                )),
+                &dataset_dir,
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+
+        // Stage the append while the column is still named "name".
+        let staged_batch = RecordBatch::try_new(
+            base_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![2])),
+                Arc::new(StringArray::from(vec!["b"])),
+            ],
+        )
+        .unwrap();
+        let dataset_schema = dataset.schema().clone();
+        let (fragment, witness) = FragmentCreateBuilder::new(&dataset_dir)
+            .schema(&dataset_schema)
+            .write_with_witness(
+                Box::new(RecordBatchIterator::new(
+                    [Ok(staged_batch)],
+                    base_schema.clone(),
+                )),
+                None,
+            )
+            .await
+            .unwrap();
+
+        // A concurrent rename keeps the field id and type.
+        let mut renamed_schema = dataset.schema().clone();
+        renamed_schema.mut_field_by_id(1).unwrap().name = "full_name".to_string();
+        let renamed = Dataset::commit(
+            crate::dataset::write::WriteDestination::Dataset(dataset.clone()),
+            Operation::Project {
+                schema: renamed_schema,
+                preserves_nullability: true,
+            },
+            Some(dataset.manifest.version),
+            None,
+            None,
+            Arc::new(Default::default()),
+            false,
+        )
+        .await
+        .unwrap();
+
+        // The witness still carries the old name; the check must tolerate the
+        // rename because the stored mapping did not change.
+        fragment
+            .validate_schema_witness(&witness, renamed.schema())
+            .expect("a rename keeps the field identity, so the witness stays valid");
+
+        // The append staged before the rename must also rebase across it.
+        let appended = CommitBuilder::new(dataset)
+            .execute(Transaction::new(
+                1,
+                Operation::Append {
+                    fragments: vec![fragment],
+                },
+                None,
+            ))
+            .await
+            .unwrap();
+        let batch = appended.scan().try_into_batch().await.unwrap();
+        assert_eq!(
+            batch["full_name"]
+                .as_string::<i32>()
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some("a"), Some("b")]
+        );
     }
 }
