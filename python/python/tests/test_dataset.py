@@ -2897,6 +2897,29 @@ def test_cleanup_old_versions(tmp_path):
     assert stats.old_versions == 1
 
 
+@pytest.mark.parametrize(
+    ("method", "kwargs", "param"),
+    [
+        ("cleanup_old_versions", {"retain_versions": -1}, "retain_versions"),
+        ("cleanup_old_versions", {"delete_rate_limit": -1}, "delete_rate_limit"),
+        ("cleanup_old_versions", {"delete_concurrency": -1}, "delete_concurrency"),
+        ("cleanup_old_versions", {"versions": [1, -1]}, "versions"),
+        ("explain_cleanup_old_versions", {"retain_versions": -1}, "retain_versions"),
+        ("expire_versions", {"before_version": -1}, "before_version"),
+        (
+            "expire_versions",
+            {"before_version": 1, "delete_rate_limit": -1},
+            "delete_rate_limit",
+        ),
+        ("explain_expire_versions", {"before_version": -1}, "before_version"),
+    ],
+)
+def test_cleanup_rejects_negative_args(tmp_path, method, kwargs, param):
+    ds = lance.write_dataset(pa.table({"a": range(10)}), tmp_path)
+    with pytest.raises(ValueError, match=f"{param} must be non-negative"):
+        getattr(ds, method)(**kwargs)
+
+
 def test_explain_cleanup_old_versions(tmp_path):
     table = pa.Table.from_pydict({"a": range(100), "b": range(100)})
     base_dir = tmp_path / "test"
