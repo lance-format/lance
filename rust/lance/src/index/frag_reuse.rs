@@ -323,12 +323,15 @@ async fn fri_query_plan(
     mapping: &Arc<super::frag_reuse_reader::FragmentReuseIndex>,
 ) -> lance_core::Result<Arc<FriQueryPlan>> {
     let cache = dataset
-        .index_cache
-        .with_key_prefix(dataset.table_state.manifest_location.path.as_ref());
+        .table_state
+        .index_listing_cache(&dataset.manifest, &dataset.index_cache)
+        .map(|cache| cache.with_key_prefix(dataset.table_state.manifest_location.path.as_ref()));
     let key = FriQueryPlanKey {
         fri_uuid: &fri.uuid,
     };
-    if let Some(cached) = cache.get_with_key(&key).await {
+    if let Some(cache) = &cache
+        && let Some(cached) = cache.get_with_key(&key).await
+    {
         return Ok(cached);
     }
     // The listing's own `unverifiable` set, not a guess from the plan's
@@ -441,7 +444,8 @@ async fn fri_query_plan(
     // unreadable marker, holds for this call alone: caching the plan would
     // keep the segment unverifiable for the whole snapshot. Return it
     // uncached so the next call re-probes.
-    if unverifiable.is_empty()
+    if let Some(cache) = cache
+        && unverifiable.is_empty()
         && !plan.segments.values().any(|plan| {
             matches!(
                 plan,
@@ -5806,13 +5810,16 @@ mod tests {
                 .all(|idx| idx.name != FRAG_REUSE_INDEX_NAME)
         );
         let trim_version = dataset.manifest.version;
+        let transaction_key = crate::session::caches::ManifestTransactionKey::new(
+            &dataset.table_state.object_store,
+            dataset.manifest_location(),
+        )
+        .unwrap();
         dataset
             .table_state
             .metadata_cache
             .insert_with_key(
-                &crate::session::caches::TransactionKey {
-                    version: trim_version,
-                },
+                &transaction_key,
                 Arc::new(Transaction::new(
                     trim_version - 1,
                     Operation::ReserveFragments { num_fragments: 0 },

@@ -1497,7 +1497,13 @@ async fn test_optimize_skips_an_index_with_an_unavailable_tokenizer(
     let details = if has_manifest_tokenizer {
         InvertedIndexDetails::try_from(&params).unwrap()
     } else {
-        InvertedIndexDetails::default()
+        // Model details that carry no tokenizer configuration -- the case
+        // under test -- while still recording the posting format, which every
+        // writer of this segment's index_version does.
+        InvertedIndexDetails {
+            posting_format_version: Some(params.resolved_format_version().index_version()),
+            ..Default::default()
+        }
     };
     segment.index_details = Some(Arc::new(prost_types::Any::from_msg(&details).unwrap()));
     dataset
