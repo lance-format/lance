@@ -15,7 +15,7 @@ use roaring::RoaringBitmap;
 
 use crate::{
     Dataset, Error, Result, dataset::index::LanceIndexStoreExt,
-    index::provenance::changed_field_fragments,
+    index::provenance::verified_field_fragments,
 };
 
 /// A version number alone can also refer to an independently written branch.
@@ -29,13 +29,13 @@ pub(in crate::index) async fn source_snapshot(dataset: &Dataset) -> Result<Optio
 
 pub(super) enum FieldBinding {
     Unverified,
-    Verified { stale_fragments: RoaringBitmap },
+    Verified { verified_fragments: RoaringBitmap },
 }
 
 impl FieldBinding {
     pub(super) fn covers(&self, segment: &IndexMetadata) -> bool {
-        matches!(self, Self::Verified { stale_fragments } if segment.fragment_bitmap.as_ref()
-            .is_some_and(|fragments| fragments.is_disjoint(stale_fragments)))
+        matches!(self, Self::Verified { verified_fragments } if segment.fragment_bitmap.as_ref()
+            .is_some_and(|fragments| fragments.is_subset(verified_fragments)))
     }
 }
 
@@ -43,7 +43,7 @@ impl DeepSizeOf for FieldBinding {
     fn deep_size_of_children(&self, _: &mut Context) -> usize {
         match self {
             Self::Unverified => 0,
-            Self::Verified { stale_fragments } => stale_fragments.serialized_size(),
+            Self::Verified { verified_fragments } => verified_fragments.serialized_size(),
         }
     }
 }
@@ -130,7 +130,7 @@ async fn verify_lineage(
     if cursor == source {
         return Ok(if transaction.uuid == uuid {
             FieldBinding::Verified {
-                stale_fragments: RoaringBitmap::new(),
+                verified_fragments: dataset.fragment_bitmap().as_ref().clone(),
             }
         } else {
             FieldBinding::Unverified
@@ -160,7 +160,7 @@ async fn verify_lineage(
         return Ok(FieldBinding::Unverified);
     }
     Ok(FieldBinding::Verified {
-        stale_fragments: changed_field_fragments(&built, dataset, ids),
+        verified_fragments: verified_field_fragments(&built, dataset, ids).await?,
     })
 }
 
@@ -259,11 +259,11 @@ pub(in crate::index) async fn reconcile_staged_fields(
     };
     for source in sources {
         let binding = field_binding(dataset, &source, &ids, false).await?;
-        let FieldBinding::Verified { stale_fragments } = binding.as_ref() else {
+        let FieldBinding::Verified { verified_fragments } = binding.as_ref() else {
             return Err(unverified());
         };
         if let Some(fragments) = &mut segment.fragment_bitmap {
-            *fragments -= stale_fragments;
+            *fragments &= verified_fragments;
         }
     }
     Ok(())

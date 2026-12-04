@@ -517,57 +517,96 @@ fn same_field_files(
     old.is_some() && old == fragment_field_files(after, now, fields)
 }
 
-/// The reader and staged publisher both check the snapshot that supplied the
-/// document file. A translated segment may name either side of a rewrite. If
-/// an overlaid fragment moved, we cannot match its rows by fragment ID alone.
-pub(super) fn changed_field_fragments(
+/// The physical field inputs must still match on fragments that kept their
+/// IDs. A remap may also address a fragment under an intermediate or new ID;
+/// only a recorded, value-preserving rewrite can establish that connection.
+pub(super) async fn verified_field_fragments(
     built: &Dataset,
     current: &Dataset,
     fields: &[i32],
-) -> RoaringBitmap {
-    let old_ids = built.table_state.fragment_bitmap.as_ref();
-    let new_ids = current.table_state.fragment_bitmap.as_ref();
-    let mut changed = RoaringBitmap::new();
-    let mut moved_overlay = false;
+) -> Result<RoaringBitmap> {
+    let old_ids = built.fragment_bitmap();
+    let new_ids = current.fragment_bitmap();
+    let mut verified = old_ids.as_ref() & new_ids.as_ref();
     for (pos, then) in built.fragments().iter().enumerate() {
         let id = then.id as u32;
-        if !new_ids.contains(id) {
-            moved_overlay |= indexed_overlays(&built.manifest, then, fields)
-                .next()
-                .is_some();
+        if !verified.contains(id) {
             continue;
         }
-        let Some(now) = current
+        let now = current
             .fragments()
             .get(pos)
             .filter(|f| f.id == then.id)
-            .or_else(|| current.find_fragment(then.id))
-        else {
-            changed.insert(id);
-            continue;
-        };
-        if !same_field_files(&built.manifest, then, &current.manifest, now, fields)
-            || !indexed_overlays(&built.manifest, then, fields).eq(indexed_overlays(
-                &current.manifest,
-                now,
-                fields,
-            ))
-        {
-            changed.insert(id);
+            .or_else(|| current.find_fragment(then.id));
+        if !now.is_some_and(|now| {
+            same_field_files(&built.manifest, then, &current.manifest, now, fields)
+                && indexed_overlays(&built.manifest, then, fields).eq(indexed_overlays(
+                    &current.manifest,
+                    now,
+                    fields,
+                ))
+        }) {
+            verified.remove(id);
         }
     }
-    if moved_overlay
-        || current.fragments().iter().any(|now| {
-            !now.overlays.is_empty()
-                && !old_ids.contains(now.id as u32)
-                && indexed_overlays(&current.manifest, now, fields)
-                    .next()
-                    .is_some()
-        })
-    {
-        changed |= old_ids ^ new_ids;
+
+    // Append-only changes need no history walk. New fragments are outside
+    // the physical file's build population until a rewrite traces them to it.
+    if !old_ids.is_subset(new_ids) && !new_ids.is_subset(old_ids) {
+        verified |= verified_rewrite_chain(built, current).await?;
     }
-    changed
+    Ok(verified)
+}
+
+/// A rewrite preserves its input rows' values and records their new fragment
+/// IDs. Keep the intermediate IDs too: deferred remaps can still name them.
+/// If a restore, value-changing write or missing transaction interrupts the
+/// proof, the caller can still use directly matching physical fragments.
+async fn verified_rewrite_chain(built: &Dataset, current: &Dataset) -> Result<RoaringBitmap> {
+    let mut live = built.fragment_bitmap().as_ref().clone();
+    let mut remapped = RoaringBitmap::new();
+    for version in built.manifest.version + 1..=current.manifest.version {
+        let tx = match current.read_transaction_by_version(version).await {
+            Ok(Some(tx)) => tx,
+            Ok(None) => return Ok(RoaringBitmap::new()),
+            Err(e) if e.is_not_found() || matches!(e, Error::DatasetNotFound { .. }) => {
+                return Ok(RoaringBitmap::new());
+            }
+            Err(e) => return Err(e),
+        };
+        match tx.operation {
+            Operation::Rewrite { groups, .. } => {
+                for group in groups {
+                    let known = !group.old_fragments.is_empty()
+                        && group
+                            .old_fragments
+                            .iter()
+                            .all(|f| live.contains(f.id as u32));
+                    for old in &group.old_fragments {
+                        live.remove(old.id as u32);
+                    }
+                    if known {
+                        remapped.extend(group.old_fragments.iter().map(|f| f.id as u32));
+                        for new in group.new_fragments {
+                            live.insert(new.id as u32);
+                            remapped.insert(new.id as u32);
+                        }
+                    }
+                }
+            }
+            Operation::Append { .. }
+            | Operation::CreateIndex { .. }
+            | Operation::Delete { .. }
+            | Operation::Project { .. }
+            | Operation::ReserveFragments { .. }
+            | Operation::UpdateConfig { .. }
+            | Operation::DataReplacement {
+                data_change: false, ..
+            } => {}
+            _ => return Ok(RoaringBitmap::new()),
+        }
+    }
+    Ok(remapped)
 }
 
 async fn revives_rows<T: TableVersion>(

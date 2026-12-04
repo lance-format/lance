@@ -2195,7 +2195,7 @@ async fn build_text_fts_index(dataset: &mut Dataset) {
 enum FtsPublication {
     Staged,
     Restamped,
-    DirectCommit,
+    DirectCommit { stable: bool, deferred: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -2208,7 +2208,10 @@ enum RestoredFtsChange {
 #[rstest]
 #[case::staged(FtsPublication::Staged)]
 #[case::restamped(FtsPublication::Restamped)]
-#[case::direct_commit(FtsPublication::DirectCommit)]
+#[case::direct_addresses(FtsPublication::DirectCommit { stable: false, deferred: false })]
+#[case::direct_stable(FtsPublication::DirectCommit { stable: true, deferred: false })]
+#[case::deferred_addresses(FtsPublication::DirectCommit { stable: false, deferred: true })]
+#[case::deferred_stable(FtsPublication::DirectCommit { stable: true, deferred: true })]
 #[tokio::test]
 async fn fts_covering_staged_values_after_restore(
     #[case] publication: FtsPublication,
@@ -2220,7 +2223,11 @@ async fn fts_covering_staged_values_after_restore(
     change: RestoredFtsChange,
 ) -> lance_core::Result<()> {
     let reuses_field_id = matches!(change, RestoredFtsChange::ReusedField);
-    let mut dataset = create_text_dataset(false).await;
+    let stable = matches!(
+        publication,
+        FtsPublication::DirectCommit { stable: true, .. }
+    );
+    let mut dataset = create_text_dataset(stable).await;
     if !reuses_field_id {
         dataset.migrate_to_non_reusable_field_ids().await?;
     }
@@ -2299,6 +2306,37 @@ async fn fts_covering_staged_values_after_restore(
     assert!(metrics.contains("covering_take_rows=0"), "{metrics}");
     assert!(metrics.contains("covering_demand_rows=0"), "{metrics}");
 
+    let compact = async |ds: &mut Dataset, deferred: bool| -> lance_core::Result<()> {
+        let result = compact_files(
+            ds,
+            CompactionOptions {
+                target_rows_per_fragment: 32,
+                defer_index_remap: deferred,
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+        assert_eq!((result.fragments_removed, result.fragments_added), (2, 1));
+        Ok(())
+    };
+    if let FtsPublication::DirectCommit { deferred, .. } = publication {
+        compact(&mut dataset, deferred).await?;
+        let renamed = scan(&dataset, "renamed")?;
+        let hits = renamed.try_into_batch().await?;
+        assert_eq!(
+            hits["renamed"]
+                .as_primitive::<Int32Type>()
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some(42)]
+        );
+        if !deferred {
+            let metrics = renamed.analyze_plan().await?;
+            assert!(metrics.contains("covering_take_rows=0"), "{metrics}");
+        }
+    }
+
     let mut before = dataset.checkout_version(before.version().version).await?;
     before.restore().await?;
     if reuses_field_id {
@@ -2309,7 +2347,7 @@ async fn fts_covering_staged_values_after_restore(
     // A publisher can re-stamp the descriptor while retaining the same documents.
     copied.dataset_version = before.version().version;
     copied.metadata.clear();
-    if !matches!(publication, FtsPublication::DirectCommit) {
+    let FtsPublication::DirectCommit { deferred, .. } = publication else {
         let incoming = match publication {
             FtsPublication::Staged => staged,
             _ => copied,
@@ -2341,9 +2379,9 @@ async fn fts_covering_staged_values_after_restore(
             );
         }
         return Ok(());
-    }
+    };
 
-    let stale = Dataset::commit(
+    let mut stale = Dataset::commit(
         WriteDestination::Dataset(Arc::new(before.clone())),
         Operation::CreateIndex {
             new_indices: vec![copied],
@@ -2357,24 +2395,33 @@ async fn fts_covering_staged_values_after_restore(
     )
     .await?;
     assert!(Arc::ptr_eq(&stale.session, &dataset.session));
-    let hits = scan(&stale, "payload")?.try_into_batch().await?;
-    assert_eq!(
-        hits["payload"]
-            .as_primitive::<Int32Type>()
-            .iter()
-            .collect::<Vec<_>>(),
-        [None]
-    );
-    stale.session.set_index_cache_capacity(0)?;
-    let hits = scan(&stale, "payload")?.try_into_batch().await?;
-    assert_eq!(
-        hits["payload"]
-            .as_primitive::<Int32Type>()
-            .iter()
-            .collect::<Vec<_>>(),
-        [None]
-    );
-
+    for after_compact in [false, true] {
+        if after_compact {
+            compact(&mut stale, deferred).await?;
+        }
+        let expected = stale
+            .scan()
+            .filter("id = 0")?
+            .project(&["payload"])?
+            .try_into_batch()
+            .await?;
+        assert_eq!(
+            expected["payload"]
+                .as_primitive::<Int32Type>()
+                .iter()
+                .collect::<Vec<_>>(),
+            [None]
+        );
+        for capacity in [16 << 20, 0] {
+            stale.session.set_index_cache_capacity(capacity)?;
+            let hits = scan(&stale, "payload")?.try_into_batch().await?;
+            assert_eq!(
+                hits["payload"].as_primitive::<Int32Type>(),
+                expected["payload"].as_primitive::<Int32Type>(),
+                "after_compact={after_compact}, capacity={capacity}"
+            );
+        }
+    }
     Ok(())
 }
 
