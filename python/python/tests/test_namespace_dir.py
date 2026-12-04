@@ -1847,6 +1847,23 @@ def test_pickled_dataset_keeps_namespace_managed_versioning(tmp_path):
     assert latest.count_rows() == 3
 
 
+def test_pickled_namespace_branch_keeps_main_unchanged(tmp_path):
+    ns_client, table_id, main = _open_managed_dataset(tmp_path)
+    ns_client.create_table_branch(CreateTableBranchRequest(id=table_id, name="dev"))
+    branch = main.checkout_version(("dev", None))
+
+    restored = pickle.loads(pickle.dumps(branch))
+    # The commit handler must stay rooted at the table, not at the branch uri.
+    restored.insert(pa.table({"a": [3]}))
+
+    main_versions = ns_client.list_table_versions(ListTableVersionsRequest(id=table_id))
+    assert max(v.version for v in main_versions.versions) == 1
+    latest_main = lance.dataset(namespace_client=ns_client, table_id=table_id)
+    assert latest_main.to_table().column("a").to_pylist() == [1, 2]
+    latest_branch = main.checkout_version(("dev", None))
+    assert latest_branch.to_table().column("a").to_pylist() == [1, 2, 3]
+
+
 def test_pickled_fragment_keeps_namespace(tmp_path):
     _, table_id, ds = _open_managed_dataset(tmp_path)
 
