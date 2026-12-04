@@ -29,7 +29,7 @@ use datafusion_common::ScalarValue;
 use datafusion_execution::SendableRecordBatchStream;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{StreamExt, TryStreamExt, stream};
-use lance_core::utils::tempfile::TempObjDir;
+use lance_core::utils::{address::RowAddress, tempfile::TempObjDir};
 use lance_core::{
     ROW_ADDR,
     cache::{LanceCache, WeakLanceCache},
@@ -52,9 +52,9 @@ use crate::scalar::{
         HarvestedZoneSeed, ReusedZones, SEED_NULL_BITMAP_META_KEY, SEED_VERSION_META_KEY,
         SeedOutcome, ZONEMAP_FILENAME, ZONEMAP_SIZE_META_KEY, ZoneMapIndex,
         ZoneMapIndexBuilderParams, ZoneMapProcessor, ZoneMapSeedVersion, ZoneMapSeedWriter,
-        ZoneMapSegmentBase, build_zonemap_segment, merge_seeds_for_binary_copy,
-        merge_zonemap_indices, merge_zonemap_indices_with_filters, parse_seed_for_binary_copy,
-        place_records, remap_zone,
+        ZoneMapSegmentBase, build_zonemap_segment, collect_zonemap_sources,
+        merge_seeds_for_binary_copy, merge_zonemap_indices, parse_seed_for_binary_copy,
+        place_records, remap_zone, train_zonemap_scan,
     },
 };
 use arrow_array::Int32Array;
@@ -7079,20 +7079,38 @@ async fn test_merge_drops_withdrawn_zones_without_losing_exact_null_positions() 
     Arc::get_mut(&mut withdrawn).unwrap().null_rows = None;
     assert!(withdrawn.store_null_bitmap());
     let retained = train_and_load::<Int32Type>(vec![vec![], vec![None, Some(3)]]).await;
-    let replacement = train_and_load::<Int32Type>(vec![vec![None, Some(2)]]).await;
+    let builder = collect_zonemap_sources(&[
+        (&withdrawn, &RoaringBitmap::new()),
+        (&retained, &RoaringBitmap::from_iter([1])),
+    ])
+    .unwrap();
+    let keep_positions = builder.keeps_null_positions();
 
-    let dest = TempObjDir::default();
-    let store = local_store(&dest);
-    merge_zonemap_indices_with_filters(
-        &[
-            (&withdrawn, &RoaringBitmap::new()),
-            (&retained, &RoaringBitmap::from_iter([1])),
-            (&replacement, &RoaringBitmap::from_iter([0])),
-        ],
-        store.as_ref(),
+    let refreshed = record_batch!(
+        (VALUE_COLUMN_NAME, Int32, [None, Some(2)]),
+        (ROW_ADDR, UInt64, [0, 1])
+    )
+    .unwrap();
+    let scan = Box::pin(RecordBatchStreamAdapter::new(
+        refreshed.schema(),
+        stream::iter([Ok(refreshed)]),
+    ));
+    let scanned = train_zonemap_scan(
+        builder.value_type(),
+        builder.rows_per_zone(),
+        keep_positions,
+        HashMap::from([(0, 2)]),
+        scan,
     )
     .await
     .unwrap();
+
+    let dest = TempObjDir::default();
+    let store = local_store(&dest);
+    builder
+        .write_with_new_zones(ReusedZones::new(keep_positions), scanned, store.as_ref())
+        .await
+        .unwrap();
 
     let merged = ZoneMapIndex::load(
         store,
@@ -7109,7 +7127,10 @@ async fn test_merge_drops_withdrawn_zones_without_losing_exact_null_positions() 
         .unwrap();
     assert_eq!(
         result,
-        SearchResult::exact(RowAddrTreeMap::from_iter([0u64, 1 << 32]))
+        SearchResult::exact(RowAddrTreeMap::from_iter([
+            u64::from(RowAddress::first_row(0)),
+            u64::from(RowAddress::first_row(1)),
+        ]))
     );
 }
 

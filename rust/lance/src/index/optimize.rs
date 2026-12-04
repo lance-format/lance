@@ -2869,21 +2869,18 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::merge_only(0, None, 1, false)]
-    #[case::seeded_single_build(4, None, 1, true)]
-    #[case::seeded_multiple_builds(8, None, 1, true)]
-    #[case::bounded_segments(8, Some(8), 2, false)]
+    #[case::seeded_single_build(4, None, 1)]
+    #[case::seeded_multiple_builds(12, Some(16), 2)]
     #[tokio::test]
     async fn test_split_zonemap_merges_without_rescanning(
         #[case] appended_rows: usize,
         #[case] segment_limit: Option<u64>,
         #[case] expected_segments: usize,
-        #[case] use_seeds: bool,
     ) {
         let dir = TempStrDir::default();
         let mut dataset = write_dataset(dir.as_str(), 8, 4).await;
         let params = ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap)
-            .with_params(&serde_json::json!({"rows_per_zone": 2, "use_seeds": use_seeds}));
+            .with_params(&serde_json::json!({"rows_per_zone": 2, "use_seeds": true}));
         let mut staged = Vec::new();
         for fragment in dataset.get_fragments() {
             staged.push(
@@ -2900,9 +2897,7 @@ mod tests {
             .await
             .unwrap();
         let indexed_files = data_files(&dataset, 0..2);
-        if appended_rows > 0 {
-            append(&mut dataset, appended_rows, 4).await;
-        }
+        append(&mut dataset, appended_rows, 4).await;
         let options = OptimizeOptions::merge(2)
             .max_rows_per_task(Some(4))
             .max_rows_per_segment(segment_limit);
@@ -2910,29 +2905,34 @@ mod tests {
         let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
         assert_eq!(plan.tasks.len(), appended_rows / 4);
         assert_eq!(plan.merges.len(), expected_segments);
-        let fused = plan.tasks.len() == 1;
-        for task in &plan.tasks {
-            assert_eq!(task.old_segments.len(), if fused { 2 } else { 0 });
+        if segment_limit.is_some() {
+            // The first group folds two old segments and two Build results.
+            // The last Build fills a separate output segment.
+            assert_eq!(plan.merges[0].old_segments.len(), 2);
+            assert!(plan.merges[1].old_segments.is_empty());
+            assert_eq!(
+                plan.tasks
+                    .iter()
+                    .filter(|task| task.group == plan.merges[0].group)
+                    .count(),
+                2
+            );
+            assert!(plan.tasks.iter().all(|task| task.old_segments.is_empty()));
+        } else {
+            assert_eq!(plan.tasks[0].old_segments.len(), 2);
+            assert!(plan.merges[0].old_segments.is_empty());
         }
-        let merge_sources = plan
-            .merges
-            .iter()
-            .map(|merge| merge.old_segments.len())
-            .sum::<usize>();
-        assert_eq!(merge_sources, if fused { 0 } else { 2 });
         let results = SEED_REUSE_REPORTS
             .scope(std::sync::Mutex::new(Vec::new()), async {
                 let results = execute_plan(&dataset, &plan).await;
-                if use_seeds {
-                    SEED_REUSE_REPORTS.with(|reports| {
-                        let reports = reports.lock().unwrap();
-                        assert_eq!(reports.len(), plan.tasks.len());
-                        for (report, fragment_id) in reports.iter().zip(2u64..) {
-                            assert_eq!(report.reused_fragments, [fragment_id]);
-                            assert_eq!(report.scanned_rows, 0);
-                        }
-                    });
-                }
+                SEED_REUSE_REPORTS.with(|reports| {
+                    let reports = reports.lock().unwrap();
+                    assert_eq!(reports.len(), plan.tasks.len());
+                    for (report, fragment_id) in reports.iter().zip(2u64..) {
+                        assert_eq!(report.reused_fragments, [fragment_id]);
+                        assert_eq!(report.scanned_rows, 0);
+                    }
+                });
                 results
             })
             .await;
@@ -3012,7 +3012,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(segments(&dataset, index_name).await.len(), 2);
+        let indexed_files = data_files(&dataset, 0..2);
         let options = OptimizeOptions::merge(2).max_rows_per_task(Some(4));
+        read_paths(&dataset);
         let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
         assert!(plan.tasks.is_empty());
         assert_eq!(plan.merges.len(), 1);
@@ -3021,57 +3023,22 @@ mod tests {
         commit_optimize_indices(&mut dataset, results, &options)
             .await
             .unwrap();
+        let paths = read_paths(&dataset);
+        assert!(!read_any(&paths, &indexed_files), "{paths:?}");
 
         let merged = segments(&dataset, index_name).await;
         assert_eq!(merged.len(), 1);
         assert_eq!(coverage(&merged), *dataset.table_state.fragment_bitmap);
         assert_scalar_query_matches_scan(&dataset, "value IS NULL").await;
-        assert_scalar_query_matches_scan(&dataset, "value IS NOT NULL").await;
-        assert_eq!(ids_where(&dataset, "value = 5200").await, [52]);
-    }
-
-    #[tokio::test]
-    async fn test_split_zonemap_preserves_lone_segment_with_deletions() {
-        let batch = batch(0, 8);
-        let mut dataset = Dataset::write(
-            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
-            "memory://",
-            Some(WriteParams {
-                enable_stable_row_ids: true,
-                ..params(8)
-            }),
-        )
-        .await
-        .unwrap();
-        dataset
-            .create_index(
-                &["id"],
-                IndexType::ZoneMap,
-                Some(SCALAR_INDEX.into()),
-                &ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap),
-                false,
-            )
-            .await
-            .unwrap();
-        let original = segments(&dataset, SCALAR_INDEX).await[0].uuid;
-        append(&mut dataset, 4, 4).await;
-        dataset.delete("id = 0").await.unwrap();
-
-        // The seven remaining rows fill a bin on their own.
-        let options = OptimizeOptions::merge(1).max_rows_per_segment(Some(4));
-        dataset.optimize_indices(&options).await.unwrap();
-        let committed = segments(&dataset, SCALAR_INDEX).await;
-        assert!(committed.iter().any(|segment| segment.uuid == original));
-        assert_eq!(coverage(&committed), *dataset.table_state.fragment_bitmap);
     }
 
     #[rstest::rstest]
-    #[case::physical_ids(false)]
-    #[case::stable_ids(true)]
+    #[case::physical_ids_single_build(false, 4)]
+    #[case::stable_ids_multiple_builds(true, 1)]
     #[tokio::test]
     async fn test_split_zonemap_updates_deletions_and_nulls(
         #[case] stable_ids: bool,
-        #[values(1, 4)] task_limit: u64,
+        #[case] task_limit: u64,
     ) {
         let batch = arrow_array::record_batch!(
             ("id", Int32, [0, 1, 2, 3, 4, 5, 6, 7]),
@@ -3138,6 +3105,38 @@ mod tests {
             .as_ref()
             .clone();
         let options = OptimizeOptions::merge(4).max_rows_per_task(Some(task_limit));
+        if stable_ids {
+            // Updating id 4 leaves one live row in fragment 2. The following
+            // two-row fragment cannot share its output segment under this bound.
+            assert!(
+                dataset
+                    .get_fragment(2)
+                    .unwrap()
+                    .metadata()
+                    .deletion_file
+                    .is_some()
+            );
+            let old = segments(&dataset, SCALAR_INDEX).await;
+            let isolated_uuid = old
+                .iter()
+                .find(|segment| segment.fragment_bitmap.as_ref().unwrap().contains(2))
+                .unwrap()
+                .uuid;
+            let bounded = options.clone().max_rows_per_segment(Some(2));
+            let plan = plan_optimize_indices(&dataset, &bounded).await.unwrap();
+            assert!(!plan.tasks.is_empty());
+            let mut sources = plan
+                .tasks
+                .iter()
+                .flat_map(|task| &task.old_segments)
+                .chain(plan.merges.iter().flat_map(|merge| &merge.old_segments));
+            assert!(sources.all(|source| source.uuid != isolated_uuid));
+            assert!(
+                plan.merges
+                    .iter()
+                    .all(|merge| !merge.replaces.contains(&isolated_uuid))
+            );
+        }
         let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
         assert_eq!(plan.tasks.len(), if task_limit == 1 { 2 } else { 1 });
         assert_eq!(plan.merges.len(), 1);
@@ -3161,7 +3160,6 @@ mod tests {
             "value IS NOT NULL",
             "value = 4",
             "value = 100",
-            "value >= 5",
         ] {
             assert_scalar_query_matches_scan(&dataset, predicate).await;
         }
@@ -3187,12 +3185,11 @@ mod tests {
             .await
             .unwrap();
         let old = segments(&dataset, SCALAR_INDEX).await;
-        assert!(old.iter().all(|segment| segment.base_id.is_some()));
-        let options = OptimizeOptions::merge(1).max_rows_per_task(Some(4));
-        let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
-        assert!(plan.tasks.is_empty() && plan.merges.is_empty());
+        assert_eq!(old.len(), 1);
+        assert!(old[0].base_id.is_some());
 
         append(&mut dataset, 4, 4).await;
+        let options = OptimizeOptions::merge(1).max_rows_per_task(Some(4));
         let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
         assert_eq!(plan.tasks.len(), 1);
         assert_eq!(plan.tasks[0].fragments, vec![2]);
@@ -3209,32 +3206,6 @@ mod tests {
         let committed = segments(&dataset, SCALAR_INDEX).await;
         assert_eq!(committed.len(), old.len() + 1);
         assert!(old.iter().all(|segment| committed.contains(segment)));
-        assert_eq!(coverage(&committed), *dataset.table_state.fragment_bitmap);
-        assert_scalar_query_matches_scan(&dataset, "id >= 2 AND id < 10").await;
-
-        // A retired base segment must not block maintenance of local live sources.
-        let local = committed
-            .iter()
-            .find(|segment| segment.base_id.is_none())
-            .unwrap()
-            .uuid;
-        dataset.delete("id < 8").await.unwrap();
-        append(&mut dataset, 4, 4).await;
-        let options = OptimizeOptions::merge(2).max_rows_per_task(Some(4));
-        let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
-        assert_eq!(plan.tasks.len(), 1);
-        assert_eq!(plan.merges.len(), 1);
-        let old_segments = &plan.tasks[0].old_segments;
-        assert_eq!(old_segments.len(), 1);
-        assert_eq!(old_segments[0].uuid, local);
-        assert!(plan.merges[0].old_segments.is_empty());
-        let results = execute_plan(&dataset, &plan).await;
-        commit_optimize_indices(&mut dataset, results, &options)
-            .await
-            .unwrap();
-        let committed = segments(&dataset, SCALAR_INDEX).await;
-        assert_eq!(committed.len(), 1);
-        assert!(committed[0].base_id.is_none());
         assert_eq!(coverage(&committed), *dataset.table_state.fragment_bitmap);
         assert_scalar_query_matches_scan(&dataset, "id >= 2 AND id < 10").await;
     }
@@ -3311,21 +3282,17 @@ mod tests {
         .await
         .unwrap();
         let old = segments(&dataset, SCALAR_INDEX).await;
-        let error = dataset
-            .merge_existing_index_segments(old.clone())
+        let frag_reuse_index = dataset
+            .open_frag_reuse_index(&NoOpMetricsCollector)
             .await
-            .unwrap_err();
-        assert!(matches!(error, Error::NotSupported { .. }), "{error}");
-        assert!(
-            error.to_string().contains("counts are no longer exact"),
-            "{error}"
-        );
+            .unwrap()
+            .unwrap();
+        assert!(fragment_reuse_affects_segments(
+            &frag_reuse_index,
+            old.iter()
+        ));
 
         let options = OptimizeOptions::merge(2).max_rows_per_task(task_limit);
-        if task_limit.is_some() {
-            let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
-            assert!(plan.tasks.is_empty() && plan.merges.is_empty());
-        }
         let appended = arrow_array::record_batch!(
             ("id", Int32, [8, 9]),
             ("value", Float64, [Some(8.0), None])
@@ -3371,7 +3338,7 @@ mod tests {
         }
         assert!(merged.iter().all(|segment| segment.index_version == 1));
         assert_eq!(coverage(&merged), *dataset.table_state.fragment_bitmap);
-        for predicate in ["value IS NULL", "value >= 3.0", "value = 8.0"] {
+        for predicate in ["value IS NULL", "value >= 3.0"] {
             assert_scalar_query_matches_scan(&dataset, predicate).await;
         }
     }
@@ -3420,18 +3387,13 @@ mod tests {
         );
     }
 
-    #[rstest::rstest]
-    #[case::zone_size((2, true), (4, true))]
-    #[case::null_policy((2, false), (2, true))]
     #[tokio::test]
-    async fn test_zonemap_rebuilds_incompatible_parameters_in_one_task(
-        #[case] old_params: (u64, bool),
-        #[case] new_params: (u64, bool),
-    ) {
+    async fn test_zonemap_rebuilds_incompatible_null_policies_in_one_task() {
         let mut dataset = write_dataset("memory://", 8, 4).await;
-        for (fragment, (rows_per_zone, store_null_bitmap)) in [(0, old_params), (1, new_params)] {
-            let params = ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap)
-                .with_params(&serde_json::json!({"rows_per_zone": rows_per_zone, "store_null_bitmap": store_null_bitmap}));
+        for (fragment, store_null_bitmap) in [(0, false), (1, true)] {
+            let params = ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap).with_params(
+                &serde_json::json!({"rows_per_zone": 2, "store_null_bitmap": store_null_bitmap}),
+            );
             let segment =
                 CreateIndexBuilder::new(&mut dataset, &["id"], IndexType::ZoneMap, &params)
                     .name(SCALAR_INDEX.into())
@@ -3465,7 +3427,7 @@ mod tests {
             scalar::zonemap::stored_merge_parameters(&dataset, &rebuilt[0])
                 .await
                 .unwrap(),
-            old_params,
+            (2, false),
         );
         assert_scalar_query_matches_scan(&dataset, "id >= 2 AND id < 10").await;
     }

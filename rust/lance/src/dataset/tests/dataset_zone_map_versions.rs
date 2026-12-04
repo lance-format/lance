@@ -302,17 +302,15 @@ async fn test_v8_zonemap_segment_is_rebuilt_as_version_1(#[case] task_limit: Opt
     let equals_two = "value = arrow_cast(2.00, 'Decimal128(10, 2)')";
     assert_eq!(assert_query_agrees(&dataset, equals_two, true).await, [2]);
 
-    let version = dataset.version_id();
-    dataset
-        .optimize_indices(&OptimizeOptions::merge(1).max_rows_per_task(task_limit))
-        .await
-        .unwrap();
-    assert_eq!(
-        dataset.version_id(),
-        version,
-        "a lone v0 segment needs no work"
-    );
+    if task_limit.is_some() {
+        let options = OptimizeOptions::merge(1).max_rows_per_task(task_limit);
+        let plan = crate::index::optimize::plan_optimize_indices(&dataset, &options)
+            .await
+            .unwrap();
+        assert!(plan.tasks.is_empty() && plan.merges.is_empty());
+    }
 
+    let old_fragments = dataset.table_state.fragment_bitmap.clone();
     let arrow_schema = Arc::new(ArrowSchema::from(dataset.schema()));
     let ids = Int64Array::from(vec![100, 101, 102]);
     let values = Decimal128Array::from(vec![200i128, 900, 250])
@@ -324,15 +322,24 @@ async fn test_v8_zonemap_segment_is_rebuilt_as_version_1(#[case] task_limit: Opt
     )
     .unwrap_or_else(|err| panic!("fixture schema changed: {err}; {arrow_schema:?}"));
     dataset
-        .append(RecordBatchIterator::new([Ok(batch)], arrow_schema), None)
+        .append(
+            RecordBatchIterator::new([Ok(batch)], arrow_schema),
+            Some(WriteParams {
+                max_rows_per_file: 1,
+                ..Default::default()
+            }),
+        )
         .await
         .unwrap();
     let options = OptimizeOptions::default().max_rows_per_task(task_limit);
     if task_limit.is_some() {
+        let appended = dataset.table_state.fragment_bitmap.as_ref() - old_fragments.as_ref();
+        assert_eq!(appended.len(), 3);
         let plan = crate::index::optimize::plan_optimize_indices(&dataset, &options)
             .await
             .unwrap();
         assert_eq!(plan.tasks.len(), 1);
+        assert_eq!(plan.tasks[0].fragments, appended.iter().collect::<Vec<_>>());
         assert_eq!(plan.tasks[0].old_segments.len(), 1);
         assert_eq!(plan.tasks[0].old_segments[0].uuid, before[0].uuid);
     }
@@ -719,19 +726,20 @@ async fn test_split_zonemap_appends_with_dormant_v0_reference() {
         .unwrap();
     let v0 = write_v0_segment(&dataset, &v1, &[1], &values[4..8]).await;
     let (v1_uuid, v0_uuid) = (v1.uuid, v0.uuid);
-    let transaction = Transaction::new(
-        dataset.manifest.version,
-        Operation::CreateIndex {
-            new_indices: vec![v1, v0],
-            removed_indices: vec![],
-        },
-        None,
-    );
+
+    // Publishing after the delete prunes stale coverage while retaining the v0 segment.
+    dataset.delete("id >= 4 AND id < 8").await.unwrap();
     dataset
-        .apply_commit(transaction, &Default::default(), &Default::default())
+        .commit_existing_index_segments(INDEX_NAME, "val", vec![v1, v0])
         .await
         .unwrap();
-    dataset.delete("id >= 4 AND id < 8").await.unwrap();
+
+    let indices = raw_manifest_indices(&dataset).await;
+    let dormant = indices
+        .iter()
+        .find(|segment| segment.uuid == v0_uuid)
+        .expect("the manifest should retain the dormant v0 segment");
+    assert!(dormant.fragment_bitmap.as_ref().unwrap().is_empty());
 
     let options = OptimizeOptions::merge(2).max_rows_per_task(Some(4));
     let plan = crate::index::optimize::plan_optimize_indices(&dataset, &options)
@@ -747,6 +755,10 @@ async fn test_split_zonemap_appends_with_dormant_v0_reference() {
     assert_eq!(segments.len(), 2);
     assert_eq!(segments[0].uuid, v1_uuid);
     assert_eq!(segments[1].index_version, 1);
+    assert_eq!(
+        segments[1].fragment_bitmap.as_ref().unwrap(),
+        &RoaringBitmap::from_iter([2])
+    );
     assert_eq!(
         assert_query_agrees(&dataset, "val IS NULL", true).await,
         [1, 9]

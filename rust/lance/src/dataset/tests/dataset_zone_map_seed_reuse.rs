@@ -1158,18 +1158,19 @@ async fn test_two_zone_maps_on_one_column_share_the_finer_seed() {
     }
 }
 
-/// A rebuild over a subset (two incompatible segments) goes through the
-/// metadata-aware builder: a scanned fragment keeps its configured
-/// boundaries up to its deleted tail, a fully seed-covered deleted fragment
-/// keeps its physical zones, fragments outside the request get no zones,
-/// and the committed coverage is exactly the request.
+/// A bounded optimize over two incompatible segments falls back to one
+/// rebuild through the metadata-aware builder. A scanned fragment keeps its
+/// configured boundaries up to its deleted tail, a fully seed-covered deleted
+/// fragment keeps its physical zones, and fragments outside the request get no
+/// zones. The committed coverage is exactly the request.
 #[tokio::test]
 async fn test_rebuild_keeps_boundaries_past_a_deleted_tail() {
     let dir = TempStrDir::default();
     let mut dataset = seeded_dataset(dir.as_str(), 64, 1, true).await;
     // Fragment 1 (64-row seeds, crossing a 1,000-row boundary) loses its
-    // physical tail, so the rebuild scans it whole; fragment 2 is appended
-    // under the 1,000-row index, so its seed fits and it is reused whole.
+    // physical tail, so the rebuild scans it whole. Fragment 2 is appended
+    // under the 1,000-row index, so its seed fits the rebuild even though
+    // its segment was built with 2,000-row zones.
     dataset
         .delete(&format!("id >= {} AND id < {}", 2 * N - 1000, 2 * N))
         .await
@@ -1202,11 +1203,15 @@ async fn test_rebuild_keeps_boundaries_past_a_deleted_tail() {
         .await
         .unwrap();
     assert_eq!(index_metadata(&dataset, "val").await.len(), 3);
+    let options = OptimizeOptions::merge(2).max_rows_per_segment(Some(ROWS_PER_FILE as u64));
+    let plan = crate::index::optimize::plan_optimize_indices(&dataset, &options)
+        .await
+        .unwrap();
+    assert_eq!(plan.tasks.len(), 1);
+    assert_eq!(plan.tasks[0].old_segments.len(), 3);
+    assert!(plan.tasks[0].fragments.is_empty());
     let (_, reports) = with_reports(async {
-        dataset
-            .optimize_indices(&OptimizeOptions::new().num_indices_to_merge(Some(2)))
-            .await
-            .unwrap();
+        dataset.optimize_indices(&options).await.unwrap();
     })
     .await;
     let report = reports.last().unwrap();
