@@ -841,7 +841,7 @@ def test_asof_recent_cutoff_does_not_list_every_version(tmp_path: Path, monkeypa
     assert lance.dataset(base_dir, asof=cutoff).version == 40
     assert sum(requested) <= 16
 
-    # A cutoff older than every version still pages through the whole history.
+    # A cutoff older than the newest page falls back to one full listing.
     first_ts = original(lance.dataset(base_dir), limit=1)[0]["timestamp"]
     assert (
         lance.dataset(base_dir, asof=first_ts + timedelta(microseconds=1)).version == 1
@@ -851,41 +851,31 @@ def test_asof_recent_cutoff_does_not_list_every_version(tmp_path: Path, monkeypa
 
 
 class _FakeVersions:
-    """A history whose commit timestamps are out of order, paged like versions()."""
+    """A history whose commit timestamps are out of order, like versions()."""
 
-    def __init__(self, stamps, on_page=None):
+    def __init__(self, stamps):
         self.stamps = stamps  # stamps[i] is the timestamp of version i + 1
-        self.on_page = on_page
-        self.pages = 0
 
-    def versions(self, offset=0, limit=None, descending=False):
-        self.pages += 1
-        if self.on_page is not None:
-            self.on_page(self)
+    def versions(self, limit=None, descending=False):
         rows = [{"version": i + 1, "timestamp": ts} for i, ts in enumerate(self.stamps)]
         rows.sort(key=lambda v: v["version"], reverse=descending)
-        return rows[offset : offset + limit]
+        return rows[:limit]
 
 
 @pytest.mark.parametrize("aware", [False, True], ids=["naive", "aware"])
-@pytest.mark.parametrize("concurrent_commit", [False, True])
-def test_asof_latest_version_before_matches_full_scan(aware, concurrent_commit):
+def test_asof_latest_version_before_matches_full_scan(aware):
     from lance import _latest_version_before
 
     base = datetime(2026, 1, 1)
-    # 100 versions with scrambled commit times, spanning several pages.
+    # 100 versions with scrambled commit times, beyond the newest page.
     offsets = [(i * 37) % 100 for i in range(100)]
     stamps = [base + timedelta(minutes=m) for m in offsets]
-
-    def add_version(fake):
-        if concurrent_commit and fake.pages == 2:
-            fake.stamps.append(base + timedelta(days=30))
 
     for cutoff_minutes in (-1, 0, 1, 50, 99, 100, 1000):
         cutoff = base + timedelta(minutes=cutoff_minutes)
         if aware:
             cutoff = cutoff.astimezone(timezone.utc)
-        fake = _FakeVersions(list(stamps), add_version)
+        fake = _FakeVersions(list(stamps))
         expected = max(
             (
                 i + 1
@@ -895,6 +885,31 @@ def test_asof_latest_version_before_matches_full_scan(aware, concurrent_commit):
             default=None,
         )
         assert _latest_version_before(fake, cutoff, aware) == expected
+
+
+def test_asof_cleanup_between_listings_keeps_newest_retained(
+    tmp_path: Path, monkeypatch
+):
+    table = pa.table({"x": [1]})
+    ds = lance.write_dataset(table, tmp_path)
+    for _ in range(39):
+        ds = lance.write_dataset(table, tmp_path, mode="append")
+    original = lance.LanceDataset.versions
+    cutoff = original(ds)[19]["timestamp"] + timedelta(microseconds=1)
+
+    calls = []
+
+    def versions(self, **kwargs):
+        calls.append(kwargs)
+        result = original(self, **kwargs)
+        if len(calls) == 1:
+            # Cleanup lands after the newest page was read.
+            ds.cleanup_old_versions(versions=list(range(25, 31)))
+        return result
+
+    monkeypatch.setattr(lance.LanceDataset, "versions", versions)
+    assert lance.dataset(tmp_path, asof=cutoff).version == 20
+    assert {18, 20}.issubset(v["version"] for v in original(ds))
 
 
 class _NoOffsetTzInfo(tzinfo):
