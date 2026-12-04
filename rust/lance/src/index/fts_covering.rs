@@ -33,6 +33,7 @@ use lance_core::{
     cache::{CacheKey, CacheTier, LanceCache},
 };
 use lance_datafusion::exec::RecordBatchExec;
+use lance_index::scalar::inverted::COVERING_SOURCE;
 use lance_index::scalar::{
     FullTextSearchQuery,
     lance_format::{BufferedIndexColumn, CoveringFile, LanceIndexStore},
@@ -49,6 +50,9 @@ use crate::{
     index::DatasetIndexExt,
     io::exec::fts::{fts_doc_location, with_fts_doc_locations},
 };
+
+mod field_identity;
+pub(super) use field_identity::{source_snapshot, validate_staged_fields};
 
 fn supports_covering_field(field: &lance_core::datatypes::Field) -> bool {
     use arrow_schema::DataType;
@@ -170,6 +174,18 @@ pub fn record_population(segment: &mut IndexMetadata, dataset: &Dataset) {
     }
 }
 
+/// Only a build that reads the table can stamp a new source for stored values.
+pub(super) async fn record_build(segment: &mut IndexMetadata, dataset: &Dataset) -> Result<()> {
+    record_population(segment, dataset);
+    if stored_fields(segment).is_some() {
+        segment.metadata.remove(COVERING_SOURCE);
+        if let Some(source) = source_snapshot(dataset).await? {
+            segment.metadata.insert(COVERING_SOURCE.into(), source);
+        }
+    }
+    Ok(())
+}
+
 pub fn needs_rescan(dataset: &Dataset, segment: &IndexMetadata) -> bool {
     stored_fields(segment).is_some()
         && !segment
@@ -235,7 +251,7 @@ pub fn rebuild_segment<'a>(
                 None => built.files,
             };
         segment.files = Some(lance_index::scalar::index_files_to_table(files));
-        record_population(&mut segment, dataset);
+        record_build(&mut segment, dataset).await?;
         Ok(segment)
     })
 }
@@ -558,7 +574,7 @@ impl Payload {
             let Some(docs) = self.open_document_file(segment, file, pool).await? else {
                 continue;
             };
-            if let Some(name) = self.physical_name(docs.schema())
+            if let Some(name) = self.physical_name(docs.schema(), segment, pool).await
                 && let Some(buffers) = docs.column_buffers(name)?
                 && !buffers.miniblock_only()
                 && CoveringFill::reservation_size(buffers.size(), capacity, max_entry).is_some()
@@ -595,7 +611,7 @@ impl Payload {
                 return Ok(None);
             };
             let docs = Arc::new(docs);
-            let Some(physical) = self.physical_name(docs.schema()) else {
+            let Some(physical) = self.physical_name(docs.schema(), segment, pool).await else {
                 return Ok(None);
             };
             let remote = self
@@ -642,7 +658,7 @@ impl Payload {
                 (docs.points(), None)
             }
         };
-        let Some(physical) = self.physical_name(reader.schema()) else {
+        let Some(physical) = self.physical_name(reader.schema(), segment, pool).await else {
             return Ok(None);
         };
         let Some(column) = reader.column_index(physical)? else {
@@ -702,10 +718,31 @@ impl Payload {
     }
 
     /// Bind physical names at write time to logical dataset fields at read time.
-    fn physical_name<'a>(&self, schema: &'a lance_core::datatypes::Schema) -> Option<&'a str> {
-        let fields = lance_index::scalar::inverted::covering_document_fields(schema)?;
+    async fn physical_name<'a>(
+        &self,
+        schema: &'a lance_core::datatypes::Schema,
+        segment: &IndexMetadata,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> Option<&'a str> {
+        let fields = lance_index::scalar::inverted::covering_document_fields(
+            schema,
+            &segment.covering_fields,
+        )?;
         let field = fields.get(&self.id)?;
-        (field.data_type() == *self.field.data_type()).then_some(field.name.as_str())
+        if field.data_type() != *self.field.data_type() {
+            return None;
+        }
+        let source = schema.metadata.get(COVERING_SOURCE)?;
+        // A bounded query uses only an already-proven binding. Walking manifests
+        // can load a whole transaction outside the query pool.
+        let cache_only = !matches!(pool.memory_limit(), MemoryLimit::Infinite);
+        field_identity::fields_survived(&self.dataset, source, &[self.id], cache_only)
+            .await
+            .unwrap_or_else(|error| {
+                log::debug!("Cannot verify stored FTS field {}: {error}", self.id);
+                false
+            })
+            .then_some(field.name.as_str())
     }
 
     async fn apply(

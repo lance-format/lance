@@ -928,6 +928,9 @@ pub(crate) async fn replay_staged_segments(
     dataset: &Dataset,
     segments: Vec<IndexMetadata>,
 ) -> Result<Vec<IndexMetadata>> {
+    for segment in &segments {
+        super::fts_covering::validate_staged_fields(dataset, segment).await?;
+    }
     let tagged = load_all_indices(dataset)
         .await?
         .iter()

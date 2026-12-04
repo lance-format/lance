@@ -60,6 +60,10 @@ pub use tokenizer::*;
 
 use crate::scalar::inverted::query::{FtsSearchParams, Operator, Tokens, uses_fuzzy_expansion};
 
+/// Snapshot that supplied the optional stored values. Byte copies and row remaps
+/// preserve this hint. A reader without a verifiable source can still use table Take.
+pub const COVERING_SOURCE: &str = "lance.fts.covering_source";
+
 /// Physical names reserved for FTS document roles or dataset system columns.
 pub fn is_reserved_document_column(name: &str) -> bool {
     lance_core::is_system_column(name)
@@ -96,9 +100,10 @@ fn stored_document_coordinates(
 /// Bind the carried columns in a row-level document file to their logical
 /// dataset field IDs. Files without a complete unambiguous mapping can still
 /// serve ordinary FTS queries.
-pub fn covering_document_fields(
-    schema: &lance_core::datatypes::Schema,
-) -> Option<HashMap<i32, &lance_core::datatypes::Field>> {
+pub fn covering_document_fields<'a>(
+    schema: &'a lance_core::datatypes::Schema,
+    declared: &[i32],
+) -> Option<HashMap<i32, &'a lance_core::datatypes::Field>> {
     let [row, tokens, payload @ ..] = schema.fields.as_slice() else {
         return None;
     };
@@ -117,6 +122,7 @@ pub fn covering_document_fields(
         let text = ids.next()?;
         let id = text.parse::<i32>().ok()?;
         if id < 0
+            || !declared.contains(&id)
             || text != id.to_string()
             || is_reserved_document_column(&field.name)
             || !names.insert(field.name.as_str())

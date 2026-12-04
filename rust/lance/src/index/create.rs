@@ -750,7 +750,7 @@ impl<'a> CreateIndexBuilder<'a> {
             clustering_id: None,
             metadata: Default::default(),
         };
-        crate::index::fts_covering::record_population(&mut index_metadata, self.dataset);
+        crate::index::fts_covering::record_build(&mut index_metadata, self.dataset).await?;
         // A generic scalar request only resolves to an implementation here.
         ensure_index_allowed_with_frag_reuse(&self.dataset.manifest, &indices, &index_metadata)?;
         Ok((index_metadata, observed))

@@ -570,7 +570,7 @@ pub(super) async fn build_scalar_index(
 
     let index_store = if let Some(params) = &inverted_params {
         let ids = super::fts_covering::resolve(dataset, &params.covering_columns)?;
-        inverted::bind_document_columns(dataset, index_store, &ids)?
+        inverted::bind_document_columns(dataset, index_store, &ids).await?
     } else {
         index_store
     };

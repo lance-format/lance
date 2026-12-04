@@ -45,7 +45,9 @@ use crate::Dataset;
 use crate::dataset::optimize::{CompactionOptions, compact_files, remapping};
 use crate::dataset::scanner::{RowAddrMask, RowAddrTreeMap};
 use crate::dataset::transaction::{DataOverlayGroup, Operation};
-use crate::dataset::{UpdateBuilder, WriteDestination, WriteParams};
+use crate::dataset::{
+    ColumnAlteration, NewColumnTransform, UpdateBuilder, WriteDestination, WriteParams,
+};
 use crate::index::frag_reuse_reader::tests::persist_fixture;
 use crate::index::optimize::{commit_optimize_indices, plan_optimize_indices};
 use crate::index::vector::VectorIndexParams;
@@ -2186,6 +2188,134 @@ async fn build_text_fts_index(dataset: &mut Dataset) {
         )
         .await
         .unwrap();
+}
+
+#[rstest]
+#[case::staged_commit(false)]
+#[case::external_promotion(true)]
+#[tokio::test]
+async fn fts_covering_staged_values_do_not_cross_field_reuse(
+    #[case] external: bool,
+) -> lance_core::Result<()> {
+    let mut dataset = create_text_dataset(false).await;
+    let mut before = dataset.clone();
+    let column = || {
+        NewColumnTransform::AllNulls(Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "payload",
+            DataType::Int32,
+            true,
+        )])))
+    };
+    dataset.add_columns(column(), None, None).await?;
+    let id = dataset.schema().field("payload").unwrap().id;
+    dataset = commit_overlay(
+        dataset,
+        "original_value",
+        0,
+        &[id],
+        OverlayCoverage::dense([0].into_iter().collect()),
+        vec![Arc::new(Int32Array::from(vec![42]))],
+    )
+    .await;
+    let mut params = InvertedIndexParams::default();
+    params.covering_columns.push("payload".into());
+    let staged = CreateIndexBuilder::new(&mut dataset, &["text"], IndexType::Inverted, &params)
+        .name("fts".into())
+        .fragments(vec![0])
+        .execute_uncommitted()
+        .await?;
+    let mut copied = dataset
+        .merge_staged_fts_segments(vec![staged.clone()], lance_index::progress::noop_progress())
+        .await?;
+    assert_ne!(copied.uuid, staged.uuid);
+    dataset
+        .commit_existing_index_segments("fts", "text", vec![copied.clone()])
+        .await?;
+    dataset
+        .alter_columns(&[ColumnAlteration::new("payload".into()).rename("renamed".into())])
+        .await?;
+    fn scan(ds: &Dataset, name: &str) -> lance_core::Result<crate::dataset::scanner::Scanner> {
+        let mut scan = ds.scan();
+        let query = MatchQuery::new("pie".into()).with_column(Some("text".into()));
+        scan.full_text_search(FullTextSearchQuery::new_query(query.into()))?
+            .project(&[name])?
+            .limit(Some(1), None)?;
+        Ok(scan)
+    }
+    let renamed = scan(&dataset, "renamed")?;
+    let hits = renamed.try_into_batch().await?;
+    assert_eq!(
+        hits["renamed"]
+            .as_primitive::<Int32Type>()
+            .iter()
+            .collect::<Vec<_>>(),
+        [Some(42)]
+    );
+    let metrics = renamed.analyze_plan().await?;
+    assert!(metrics.contains("covering_take_rows=0"), "{metrics}");
+
+    before.restore().await?;
+    before.add_columns(column(), None, None).await?;
+    assert_eq!(before.schema().field("payload").unwrap().id, id);
+
+    if !external {
+        let error = before
+            .commit_existing_index_segments("fts", "text", vec![staged])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, lance_core::Error::InvalidInput { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("field identity"), "{error}");
+        return Ok(());
+    }
+    // An external publisher can move the segment version forward when promoting
+    // the same bytes. A current reader must still verify their original source.
+    copied.dataset_version = before.version().version;
+    copied.metadata.clear();
+    let error = before
+        .commit_existing_index_segments("fts", "text", vec![copied.clone()])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, lance_core::Error::InvalidInput { .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains("field identity"), "{error}");
+
+    let stale = Dataset::commit(
+        WriteDestination::Dataset(Arc::new(before.clone())),
+        Operation::CreateIndex {
+            new_indices: vec![copied],
+            removed_indices: vec![],
+        },
+        Some(before.version().version),
+        None,
+        None,
+        Arc::new(Default::default()),
+        false,
+    )
+    .await?;
+    let hits = scan(&stale, "payload")?.try_into_batch().await?;
+    assert_eq!(
+        hits["payload"]
+            .as_primitive::<Int32Type>()
+            .iter()
+            .collect::<Vec<_>>(),
+        [None]
+    );
+    stale.session.set_index_cache_capacity(0)?;
+    let hits = scan(&stale, "payload")?.try_into_batch().await?;
+    assert_eq!(
+        hits["payload"]
+            .as_primitive::<Int32Type>()
+            .iter()
+            .collect::<Vec<_>>(),
+        [None]
+    );
+
+    Ok(())
 }
 
 /// FTS index with token positions stored, required for phrase queries.

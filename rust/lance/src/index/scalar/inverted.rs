@@ -83,9 +83,10 @@ struct DatasetDocumentColumns {
     projection: Schema,
     fields: Vec<(String, Arc<ArrowField>)>,
     field_ids: String,
+    source: Option<String>,
 }
 
-pub(crate) fn bind_document_columns(
+pub(crate) async fn bind_document_columns(
     dataset: &Dataset,
     store: LanceIndexStore,
     ids: &[i32],
@@ -127,6 +128,7 @@ pub(crate) fn bind_document_columns(
         store.with_fts_document_columns(Arc::new(DatasetDocumentColumns {
             dataset: dataset.clone(),
             fields,
+            source: crate::index::fts_covering::source_snapshot(dataset).await?,
             field_ids: ids.iter().map(i32::to_string).collect::<Vec<_>>().join(","),
             projection: dataset.schema().project_by_ids(ids, true),
         })),
@@ -140,6 +142,12 @@ impl lance_index::scalar::lance_format::FtsDocumentColumns for DatasetDocumentCo
         fields.extend(self.fields.iter().map(|(_, field)| field.clone()));
         let mut metadata = documents.metadata.clone();
         metadata.insert("covering_field_ids".to_owned(), self.field_ids.clone());
+        if let Some(source) = &self.source {
+            metadata.insert(
+                lance_index::scalar::inverted::COVERING_SOURCE.into(),
+                source.clone(),
+            );
+        }
         Arc::new(ArrowSchema::new_with_metadata(fields, metadata))
     }
 
@@ -1157,7 +1165,7 @@ impl Dataset {
                 let uuid = Uuid::new_v4();
                 let destination = LanceIndexStore::from_dataset_for_new(self, &uuid)?;
                 let destination =
-                    bind_document_columns(self, destination, &source.covering_fields)?;
+                    bind_document_columns(self, destination, &source.covering_fields).await?;
                 intermediates.push(uuid);
                 let files = finalize_staged_index_to(
                     self.table_state.object_store.as_ref(),
@@ -1226,11 +1234,7 @@ pub(crate) async fn finalize_segment_files_if_needed(
     }
 
     let store = LanceIndexStore::from_dataset_for_new(dataset, &segment.uuid)?;
-    let store = Arc::new(bind_document_columns(
-        dataset,
-        store,
-        &segment.covering_fields,
-    )?);
+    let store = Arc::new(bind_document_columns(dataset, store, &segment.covering_fields).await?);
     let files = lance_index::scalar::inverted::builder::merge_index_files_with_options(
         dataset.table_state.object_store.as_ref(),
         &index_dir,
@@ -1371,7 +1375,7 @@ pub(crate) async fn merge_segments(
         .await?;
 
     let (new_uuid, new_store) = merge.new_store(dataset)?;
-    let new_store = bind_document_columns(dataset, new_store, &segments[0].covering_fields)?;
+    let new_store = bind_document_columns(dataset, new_store, &segments[0].covering_fields).await?;
     let created_index = InvertedIndex::merge_segments(
         &source_indices,
         empty_inverted_update_stream(dataset, &resolved)?,

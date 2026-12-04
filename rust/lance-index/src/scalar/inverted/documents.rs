@@ -3457,7 +3457,7 @@ mod tests {
             writer.finish().await.unwrap();
             let reader = store.open_index_file(path).await.unwrap();
             assert_eq!(
-                super::super::covering_document_fields(reader.schema()).is_some(),
+                super::super::covering_document_fields(reader.schema(), &[7, 8]).is_some(),
                 covers,
                 "{path}"
             );

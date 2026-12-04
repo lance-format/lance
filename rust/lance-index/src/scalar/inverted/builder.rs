@@ -1883,7 +1883,7 @@ async fn write_remapped_docs(
             "FTS remap document and posting populations differ",
         ));
     }
-    let declared = super::covering_document_fields(reader.schema()).unwrap_or_default();
+    let declared = super::covering_document_fields(reader.schema(), fields).unwrap_or_default();
     let mut out_fields = docs.schema().fields.to_vec();
     let mut present = Vec::new();
     let mut names = Vec::new();
@@ -1897,6 +1897,9 @@ async fn write_remapped_docs(
     let mut metadata = docs.schema().metadata.clone();
     if !present.is_empty() {
         metadata.insert("covering_field_ids".to_string(), present.join(","));
+        if let Some(source) = reader.schema().metadata.get(super::COVERING_SOURCE) {
+            metadata.insert(super::COVERING_SOURCE.into(), source.clone());
+        }
     }
     let schema = Arc::new(Schema::new_with_metadata(out_fields, metadata));
     let mut writer = store.new_index_file(path, schema.clone()).await?;

@@ -2579,7 +2579,8 @@ async fn merge_indices_impl<'a>(
                         &dataset,
                         new_store,
                         &reference_idx.covering_fields,
-                    )?;
+                    )
+                    .await?;
                     let (created_index, new_dataset_version) = if selected_indices.is_empty() {
                         (
                             super::scalar::build_scalar_index(

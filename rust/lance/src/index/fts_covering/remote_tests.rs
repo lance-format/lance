@@ -4,7 +4,11 @@
 use super::*;
 use arrow_array::{RecordBatchIterator, StringArray};
 use datafusion::execution::memory_pool::UnboundedMemoryPool;
-use lance_index::{IndexType, scalar::InvertedIndexParams};
+use lance_core::utils::row_addr_remap::RowAddrRemap;
+use lance_index::{
+    IndexType,
+    scalar::{IndexStore, InvertedIndexParams, inverted::InvertedIndex},
+};
 use lance_io::object_store::{ObjectStoreParams, uri_to_url};
 use object_store::{memory::InMemory, throttle::ThrottledStore};
 use std::time::Duration;
@@ -12,6 +16,13 @@ use std::time::Duration;
 use crate::{dataset::WriteParams, index::DatasetIndexExt};
 
 async fn fixture(rows: usize) -> Result<(Payload, Uuid, u64, Arc<ThrottledStore<InMemory>>)> {
+    fixture_with_columns(rows, &["id"]).await
+}
+
+async fn fixture_with_columns(
+    rows: usize,
+    columns: &[&str],
+) -> Result<(Payload, Uuid, u64, Arc<ThrottledStore<InMemory>>)> {
     let uri = "s3://example-bucket/remote-covering-test";
     let backing = Arc::new(ThrottledStore::new(InMemory::new(), Default::default()));
     #[allow(deprecated)]
@@ -33,6 +44,10 @@ async fn fixture(rows: usize) -> Result<(Payload, Uuid, u64, Arc<ThrottledStore<
                 (0..rows).map(|i| format!("winner-{i}")),
             )) as ArrayRef,
         ),
+        (
+            "tag",
+            Arc::new(StringArray::from(vec!["tag"; rows])) as ArrayRef,
+        ),
     ])?;
     let mut dataset = Dataset::write(
         RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
@@ -47,7 +62,7 @@ async fn fixture(rows: usize) -> Result<(Payload, Uuid, u64, Arc<ThrottledStore<
     )
     .await?;
     let mut params = InvertedIndexParams::default();
-    params.covering_columns.push("id".into());
+    params.covering_columns = columns.iter().map(|&name| name.to_owned()).collect();
     dataset
         .create_index(
             &["text"],
@@ -83,6 +98,59 @@ async fn fixture(rows: usize) -> Result<(Payload, Uuid, u64, Arc<ThrottledStore<
         },
     };
     Ok((payload, uuid, partition, backing))
+}
+
+#[tokio::test]
+async fn undeclared_column_withdraws_the_whole_document_file() -> Result<()> {
+    let (mut payload, uuid, partition, _) = fixture_with_columns(12, &["id", "tag"]).await?;
+    let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+    let metrics = Arc::new(CoveringMetrics::default());
+    let stage = CoveringOutput::new(&pool, &metrics);
+    let all_fields = payload.files.indices[0].covering_fields.clone();
+    let partial = vec![payload.id];
+    Arc::make_mut(&mut payload.files.indices)[0].covering_fields = partial.clone();
+    assert!(
+        payload
+            .read(uuid, partition, &[0], &pool, &metrics, &stage)
+            .await?
+            .is_none()
+    );
+
+    Arc::make_mut(&mut payload.files.indices)[0].covering_fields = all_fields;
+    for _ in 0..2 {
+        assert!(
+            payload
+                .read(uuid, partition, &[0], &pool, &metrics, &stage)
+                .await?
+                .is_some()
+        );
+    }
+    assert_eq!(metrics.fills.value(), 1);
+    Arc::make_mut(&mut payload.files.indices)[0].covering_fields = partial;
+    assert!(
+        payload
+            .read(uuid, partition, &[0], &pool, &metrics, &stage)
+            .await?
+            .is_none()
+    );
+
+    let segment = &payload.files.indices[0];
+    let source = LanceIndexStore::from_dataset_for_existing(&payload.dataset, segment).await?;
+    let index = InvertedIndex::load(Arc::new(source), None, &LanceCache::no_cache())
+        .in_domain_of_version(segment.index_version as u32)
+        .await?;
+    let dest = LanceIndexStore::from_dataset_for_new(&payload.dataset, &Uuid::new_v4())?;
+    let delete = RowAddrRemap::direct([(0, None)].into());
+    index
+        .remap_with_columns((&delete).into(), &dest, &segment.covering_fields)
+        .await?;
+    let docs = dest
+        .open_index_file(&format!("part_{partition}_docs.lance"))
+        .await?;
+    assert_eq!(docs.num_rows(), 11);
+    assert_eq!(docs.schema().fields.len(), 2);
+    assert!(!docs.schema().metadata.contains_key("covering_field_ids"));
+    Ok(())
 }
 
 #[tokio::test]
