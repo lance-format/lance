@@ -52,19 +52,50 @@
 //! doc ids to addresses and then re-ranks cannot assume the partition handed
 //! it the right candidates to re-rank.
 //!
-//! **2 and 3 inherit the same blind spot.** Both merges are bounded heaps
-//! that compare `score` alone, so ties fall to heap and arrival order -- and
-//! partitions and segments are searched *concurrently*, so which of two
-//! equal-scoring documents a bounded search keeps is not stable from run to
-//! run on an unchanged index.
+//! **2 and 3 compare `score` alone, and that is deliberate rather than
+//! sloppy.** Candidates reach them already in ascending stored-identifier
+//! order -- `combined_maxscore` discovers them by taking the `.min()` over its
+//! cursor heads -- and a candidate that merely ties the heap's worst entry is
+//! rejected rather than swapped in. Sorted arrival plus reject-on-tie keeps
+//! the *lowest* stored identifiers without either merge ever comparing one.
+//! The ordering is carried by arrival order, not by the comparison, which is
+//! also why the pruning is sound: a tying candidate always arrives after, and
+//! so loses to, every incumbent.
+//!
+//! The property holds **per source**. Partitions and segments are searched
+//! concurrently (`buffer_unordered`), so while each contributes a sorted run,
+//! the interleaving between runs is not itself sorted. A tie that straddles
+//! the cutoff across two sources is therefore the case the compensating path
+//! below has to handle.
 //!
 //! **4 sorts on `_rowid`,** while every segment written from
 //! [`INVERTED_ROW_ADDR_DOMAIN_VERSION`] onward stores row *addresses*. On a
 //! dataset with stable row ids those are different numbers for the same row,
-//! so the key levels 1-3 cut on is not the key level 4 orders by. The
-//! tie-rerank and exhaustive-replay path in `lance::io::exec::fts::segments`
-//! exists to paper over exactly that gap: it widens the limit and re-runs the
-//! search when the cutoff may be tied.
+//! so the key levels 1-3 effectively cut on is not the key level 4 orders by.
+//!
+//! ## So why are results deterministic?
+//!
+//! Because of a compensating path in `lance::io::exec::fts::segments`, not
+//! because the merges order ties. When translation is needed -- that is,
+//! exactly when levels 1-3 cut on addresses and level 4 sorts on row ids --
+//! the search:
+//!
+//! 1. runs with `limit + FTS_TIE_RERANK_BUDGET` instead of `limit`
+//!    (`widen_limit_for_tie_rerank`), so a tie group at the cutoff survives
+//!    selection whole rather than being cut at an arbitrary address;
+//! 2. translates the survivors and re-sorts them on `(score, row_id)` before
+//!    applying the real `limit` (`finalize_row_ids_and_scores`), which is what
+//!    makes the kept rows the ones the plan's own order would have picked;
+//! 3. falls back to re-running the search **unbounded** when the tie was
+//!    larger than that budget (`cutoff_tie_unresolved`) -- with no cutoff
+//!    there is no tie to straddle, so the answer is exact.
+//!
+//! When no translation is needed the stored identifier already *is* the row
+//! id, so selection and the plan agree and nothing is widened.
+//!
+//! The thing to take from this: determinism here is a property of that
+//! compensating path. Removing or bypassing it is only safe once every cut
+//! below ranks on the same key the plan sorts by.
 //!
 //! ## Pruning interacts with all of this
 //!
