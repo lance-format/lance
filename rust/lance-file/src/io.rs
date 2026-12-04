@@ -233,6 +233,18 @@ mod tests {
     use crate::testing::FsFixture;
     use rstest::rstest;
 
+    /// A registry with the opt-in `file+direct` scheme registered (Linux only).
+    /// `file+direct` is deliberately absent from the default registry.
+    fn direct_registry() -> Arc<lance_io::object_store::ObjectStoreRegistry> {
+        let registry = Arc::new(lance_io::object_store::ObjectStoreRegistry::default());
+        #[cfg(target_os = "linux")]
+        registry.insert(
+            "file+direct",
+            Arc::new(lance_io::object_store::providers::local::FileStoreProvider),
+        );
+        registry
+    }
+
     #[tokio::test]
     async fn test_split_range_reassembles() {
         // Neither the range nor its chunks are whole multiples of the chunk or
@@ -274,9 +286,13 @@ mod tests {
         std::fs::write(&file_path, &data).unwrap();
 
         let uri = format!("{scheme}://{}", file_path.display());
-        let (store, path) = lance_io::object_store::ObjectStore::from_uri(&uri)
-            .await
-            .unwrap();
+        let (store, path) = lance_io::object_store::ObjectStore::from_uri_and_params(
+            direct_registry(),
+            &uri,
+            &Default::default(),
+        )
+        .await
+        .unwrap();
         let scheduler = lance_io::scheduler::ScanScheduler::new(
             store,
             lance_io::scheduler::SchedulerConfig::default_for_testing(),
@@ -356,9 +372,13 @@ mod tests {
         drop(file);
 
         let uri = format!("{scheme}://{file_path}");
-        let (store, path) = lance_io::object_store::ObjectStore::from_uri(&uri)
-            .await
-            .unwrap();
+        let (store, path) = lance_io::object_store::ObjectStore::from_uri_and_params(
+            direct_registry(),
+            &uri,
+            &Default::default(),
+        )
+        .await
+        .unwrap();
         let scheduler = lance_io::scheduler::ScanScheduler::new_with_io_parallelism(
             store,
             lance_io::scheduler::SchedulerConfig {

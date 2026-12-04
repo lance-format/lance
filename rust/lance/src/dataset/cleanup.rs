@@ -5454,8 +5454,6 @@ mod tests {
     #[rstest]
     #[case::data_base(false, "file")]
     #[case::dataset_root(true, "file")]
-    #[cfg_attr(target_os = "linux", case::data_base_direct(false, "file+direct"))]
-    #[cfg_attr(target_os = "linux", case::dataset_root_direct(true, "file+direct"))]
     #[tokio::test]
     async fn cleanup_keeps_nested_root_added_on_child(
         #[case] is_dataset_root: bool,

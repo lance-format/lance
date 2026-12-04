@@ -227,8 +227,9 @@ impl ObjectStoreCacheKey {
 /// - `file-object-store`: A local file object store that uses the ObjectStore API,
 ///   for all operations. Used for testing with ObjectStore wrappers.
 /// - `file+uring`: A local file object store using io_uring (Linux only).
-/// - `file+direct`: A local file object store that reads with `O_DIRECT`,
-///   bypassing the page cache (Linux only).
+/// - `file+direct` is **not** registered by default. It is a local file object store
+///   that reads with `O_DIRECT`, bypassing the page cache (Linux only); opt in with
+///   `registry.insert("file+direct", Arc::new(local::FileStoreProvider))`.
 /// - `s3`: An S3 object store.
 /// - `s3+ddb`: An S3 object store with DynamoDB for metadata.
 /// - `az`: An Azure Blob Storage object store.
@@ -664,8 +665,6 @@ impl Default for ObjectStoreRegistry {
         );
         #[cfg(target_os = "linux")]
         providers.insert("file+uring".into(), Arc::new(local::FileStoreProvider));
-        #[cfg(target_os = "linux")]
-        providers.insert("file+direct".into(), Arc::new(local::FileStoreProvider));
 
         #[cfg(feature = "aws")]
         {
@@ -729,6 +728,23 @@ mod tests {
     use crate::scheduler::SCHEDULER_ERROR_MODE_STORAGE_OPTION;
     use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore};
     use rstest::rstest;
+
+    /// `file+direct` bypasses the page cache and must never be reachable unless the
+    /// embedder registers it, so restricting local access via `without_providers`
+    /// of the other local schemes leaves no local provider behind.
+    #[test]
+    fn test_file_direct_requires_explicit_registration() {
+        let registry = ObjectStoreRegistry::default();
+        assert!(registry.get_provider("file+direct").is_none());
+        let registry = registry
+            .without_providers(["file", "file-object-store", "file+uring"])
+            .unwrap();
+        for scheme in ["file", "file-object-store", "file+uring", "file+direct"] {
+            assert!(registry.get_provider(scheme).is_none(), "{scheme}");
+        }
+        registry.insert("file+direct", Arc::new(local::FileStoreProvider));
+        assert!(registry.get_provider("file+direct").is_some());
+    }
 
     #[tokio::test]
     async fn test_without_providers_discards_cached_bindings() {

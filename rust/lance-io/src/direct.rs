@@ -351,7 +351,8 @@ impl Reader for DirectObjectReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::object_store::ObjectStore;
+    use crate::object_store::providers::local::FileStoreProvider;
+    use crate::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
     use rstest::rstest;
     use std::io::Write;
 
@@ -428,7 +429,14 @@ mod tests {
         let size = 5 * DIRECT_IO_ALIGN + 777;
         let (_dir, path, data) = create_test_file(size);
         let uri = format!("file+direct://{}", path.canonicalize().unwrap().display());
-        let (store, object_path) = ObjectStore::from_uri(&uri).await.unwrap();
+        // `file+direct` is opt-in: it is not in the default registry.
+        assert!(ObjectStore::from_uri(&uri).await.is_err());
+        let registry = Arc::new(ObjectStoreRegistry::default());
+        registry.insert("file+direct", Arc::new(FileStoreProvider));
+        let (store, object_path) =
+            ObjectStore::from_uri_and_params(registry, &uri, &ObjectStoreParams::default())
+                .await
+                .unwrap();
         assert!(store.is_local());
 
         let reader = store.open(&object_path).await.unwrap();

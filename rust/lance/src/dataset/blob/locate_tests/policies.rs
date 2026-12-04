@@ -305,7 +305,6 @@ async fn test_external_write_policy_and_error(
 #[case::file("file:///etc/passwd")]
 #[case::object_store("file-object-store:///etc/passwd")]
 #[case::uring("file+uring:///etc/passwd")]
-#[case::direct("file+direct:///etc/passwd")]
 #[case::bare("/etc/passwd")]
 #[case::relative("relative/payload")]
 #[tokio::test]
@@ -315,12 +314,12 @@ async fn test_external_write_denies_filtered_providers(
 ) {
     let registry = ObjectStoreRegistry::default();
     let source = Arc::new(BlobProvider::default());
-    for scheme in ["file", "file-object-store", "file+uring", "file+direct"] {
+    for scheme in ["file", "file-object-store", "file+uring"] {
         registry.insert(scheme, source.clone());
     }
     let registry = Arc::new(
         registry
-            .without_providers(["file", "file-object-store", "file+uring", "file+direct"])
+            .without_providers(["file", "file-object-store", "file+uring"])
             .unwrap(),
     );
     let session = Arc::new(
