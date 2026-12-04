@@ -10,8 +10,9 @@
 //! order the scan consumes them.
 //!
 //! Page metadata gives the decoded size of fixed-width pages.
-//! For the other bytes, a scan assumes `UNMEASURED_DECODED_PER_RAW` until it
-//! has decoded a batch, then uses what its batches decoded to.
+//! For the other bytes, each reader of a scan first reads a small unit to
+//! measure; after that the scan sizes units from what its batches decoded to,
+//! per byte read and per row.
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -168,7 +169,7 @@ impl UnitSplitter {
         }
         let mut probe = None;
         if self.estimate.unknown_bytes > 0 {
-            probe = scan.gate.probe_or_wait(&scan.reader, &scan.decoded).await;
+            probe = scan.probe_or_wait().await;
         }
         let rows = if probe.is_some() {
             PROBE_UNIT_ROWS
@@ -222,8 +223,9 @@ impl Drop for WaitTimer<'_> {
     }
 }
 
-/// What the bytes whose decoded size the metadata does not give decode to,
-/// per byte read, learned from a scan's decoded batches.
+/// How large a scan's data decodes, learned from its decoded batches: per
+/// byte read for the bytes whose decoded size the metadata does not give, and
+/// per row.
 struct DecodedRatio {
     /// NaN until a batch has been decoded.
     decoded_per_raw: AtomicU64,
@@ -444,6 +446,14 @@ impl ScanBudget {
     /// its pages and their decoded data.
     pub fn memory(&self, estimate: ReadEstimate, rows: u64) -> f64 {
         estimate.bytes as f64 + self.decoded.expected(estimate, rows)
+    }
+
+    /// Lets the caller's unit through to be measured, or waits until the scan
+    /// has measured one and returns `None`. The wait counts as waiting for
+    /// the budget.
+    async fn probe_or_wait(&self) -> Option<GateProbe> {
+        let _waiting = self.wait_time.timer();
+        self.gate.probe_or_wait(&self.reader, &self.decoded).await
     }
 
     /// The next unit's place in line. Call in the order the scan consumes
@@ -786,26 +796,40 @@ mod tests {
         assert_eq!(scan.decoded.learned(), Some((decoded - 100.0) / 500.0));
     }
 
-    /// A splitter waiting on the gate takes no probe once the scan is
-    /// measured, and becomes the probe if the probe is dropped unmeasured.
+    async fn within_5s<T>(task: tokio::task::JoinHandle<T>) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("the waiter was not woken")
+            .unwrap()
+    }
+
+    /// A splitter waiting on the gate counts the wait, takes no probe once
+    /// the scan is measured, and becomes the probe if the probe is dropped
+    /// unmeasured.
     #[tokio::test]
     async fn test_splitter_waits_for_the_probe() {
-        let (_, scan) = scan_budget();
-        let wait = |scan: ScanBudget| {
-            tokio::spawn(async move {
-                scan.gate
-                    .probe_or_wait(&scan.reader, &scan.decoded)
-                    .await
-                    .is_some()
+        let budget = Arc::new(ReadMemoryBudget::new(1 << 30));
+        let waited = Arc::new(AtomicU64::new(0));
+        let wait_time = {
+            let waited = waited.clone();
+            WaitTime::new(move |wait| {
+                waited.fetch_add(wait.as_nanos() as u64, Ordering::Relaxed);
             })
         };
-        let probe = scan.gate.probe_or_wait(&scan.reader, &scan.decoded).await;
+        let scan = ScanBudget::new(budget.reader(QueryId::unique()), wait_time);
+        let wait =
+            |scan: ScanBudget| tokio::spawn(async move { scan.probe_or_wait().await.is_some() });
+        let probe = scan.probe_or_wait().await;
         assert!(probe.is_some());
         let waiting = wait(scan.clone());
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         assert!(!waiting.is_finished());
         drop(probe);
-        assert!(waiting.await.unwrap(), "the waiter became the probe");
+        assert!(within_5s(waiting).await, "the waiter became the probe");
+        assert!(
+            waited.load(Ordering::Relaxed) >= 20_000_000,
+            "the wait for the probe was not counted"
+        );
 
         let (_, scan) = scan_budget();
         let probe = scan.gate.try_probe(&scan.reader);
@@ -813,7 +837,7 @@ mod tests {
         scan.decoded.learn(2.0, 1.0);
         scan.decoded.measured.store(true, Ordering::Release);
         drop(probe);
-        assert!(!waiting.await.unwrap(), "a measured scan needs no probe");
+        assert!(!within_5s(waiting).await, "a measured scan needs no probe");
     }
 
     /// A unit that requests more than estimated grows its reservation for
