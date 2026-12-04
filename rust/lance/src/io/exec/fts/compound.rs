@@ -1338,9 +1338,13 @@ impl ExecutionPlan for CompoundQueryExec {
                     .to_string(),
                 ));
             }
+            // The certificate path can truncate ties by stored address. Use
+            // the compound collector's tie completion when ranking by stable IDs
+            // requires translating those addresses first.
             let certificate_limit = match (&query, params.limit) {
                 (FtsQuery::Match(match_query), Some(limit))
-                    if limit > 0
+                    if row_addr_to_row_id.is_none()
+                        && limit > 0
                         && params.wand_factor == 1.0
                         && match_query.boost.is_finite()
                         && match_query.boost > 0.0
