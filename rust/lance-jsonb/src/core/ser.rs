@@ -55,6 +55,12 @@ impl Serialize for RawJsonb<'_> {
 
                 let payload_start = index;
                 let payload_end = index + jentry.length as usize;
+                // A scalar container holds exactly one value, so its payload
+                // ends the data. Trailing bytes, or a payload length on a
+                // NULL/TRUE/FALSE jentry, mean these are not JSONB.
+                if payload_end != self.data.len() {
+                    return Err(ser::Error::custom("Invalid jsonb".to_string()));
+                }
                 match jentry.type_code {
                     NULL_TAG => serializer.serialize_unit(),
                     TRUE_TAG => serializer.serialize_bool(true),
@@ -142,6 +148,9 @@ impl Serialize for RawJsonb<'_> {
             OBJECT_CONTAINER_TAG => {
                 let mut serialize_map = serializer.serialize_map(Some(header_len))?;
 
+                if !self.entry_count_fits(index - 4, header_len) {
+                    return Err(ser::Error::custom("Invalid jsonb".to_string()));
+                }
                 let mut keys = VecDeque::with_capacity(header_len);
                 let mut payload_start = index + 8 * header_len;
                 for _ in 0..header_len {

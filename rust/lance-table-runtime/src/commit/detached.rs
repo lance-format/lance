@@ -23,8 +23,8 @@ use crate::frag_reuse::history::{ReadSnapshot, validate_frag_reuse_history};
 use super::index::validate_new_segments;
 use super::migration::{check_fragment_ids, fix_schema, migrate_indices, migrate_manifest};
 use super::publish::{
-    CommitOutcome, cleanup_transaction_file, verify_commit_outcome, write_manifest_file,
-    write_transaction_file,
+    CommitOutcome, cleanup_transaction_file, verify_commit_outcome,
+    write_manifest_file_for_transaction, write_transaction_file,
 };
 use super::retry::{maybe_timeout, timeout_error};
 use super::transaction::{build_config_for_attempt, finish_built_manifest, prepare_attempt};
@@ -207,7 +207,7 @@ async fn do_commit_detached_transaction(
 
         // Try to commit the manifest
         dataset.view().ensure_branch_exists().await?;
-        let result = write_manifest_file(
+        let result = write_manifest_file_for_transaction(
             object_store,
             commit_handler,
             &dataset.state.base,
@@ -220,6 +220,7 @@ async fn do_commit_detached_transaction(
             &attempt_build_config,
             ManifestNamingScheme::V2,
             inline_tx.take(),
+            transaction,
             may_change_schema,
             hooks,
         )

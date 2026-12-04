@@ -137,7 +137,8 @@ impl<'a> JsonValues<'a> {
     /// The values as JSON text: the input array when it already holds text,
     /// otherwise `LargeUtf8` decoded from JSONB.
     ///
-    /// A stored value that is not a JSONB value is an error naming its row.
+    /// A value stored as JSONB that is neither JSONB nor a complete JSON
+    /// document is an error naming its row. Text input is returned unchanged.
     pub fn try_to_text(&self) -> Result<ArrayRef, ArrowError> {
         match self.encoding {
             JsonEncoding::Jsonb => Ok(Arc::new(
@@ -149,7 +150,7 @@ impl<'a> JsonValues<'a> {
     }
 
     /// The values as JSON text; bytes that are not a JSONB value render as text.
-    #[deprecated(note = "use `try_to_text`, which rejects values that are not JSONB")]
+    #[deprecated(note = "use `try_to_text`, which fails on JSONB values that are not JSON")]
     pub fn to_text(&self) -> ArrayRef {
         match self.encoding {
             JsonEncoding::Jsonb => Arc::new(
@@ -245,7 +246,7 @@ impl JsonArray {
     }
 
     /// Convert to an Arrow string array (JSON as UTF-8), or an error naming
-    /// the row of a value that is not JSONB.
+    /// the row of a value that is neither JSONB nor a complete JSON document.
     pub fn try_to_arrow_json(&self) -> Result<ArrayRef, ArrowError> {
         Ok(Arc::new(
             decode_jsonb_array::<i32>(&self.inner)
@@ -255,7 +256,7 @@ impl JsonArray {
 
     /// Convert to Arrow string array (JSON as UTF-8); bytes that are not a
     /// JSONB value render as text.
-    #[deprecated(note = "use `try_to_arrow_json`, which rejects values that are not JSONB")]
+    #[deprecated(note = "use `try_to_arrow_json`, which fails on values that are not JSON")]
     pub fn to_arrow_json(&self) -> ArrayRef {
         Arc::new(
             self.inner
@@ -334,8 +335,8 @@ fn encode_json_text_array<O: OffsetSizeTrait>(
     })
 }
 
-/// Decodes every value, or reports the first that is not a JSONB value along
-/// with its row.
+/// Decodes every value, or reports the first that is not JSON along with its
+/// row.
 fn decode_jsonb_array<O: OffsetSizeTrait>(
     array: &LargeBinaryArray,
 ) -> Result<GenericStringArray<O>, InvalidJsonValue> {
@@ -348,7 +349,7 @@ fn decode_jsonb_array<O: OffsetSizeTrait>(
                     index: Some(index),
                     field_names: Vec::new(),
                     element_positions: Vec::new(),
-                    parser_error: format!("Invalid JSONB value: {e}"),
+                    parser_error: format!("Invalid JSON value: {e}"),
                 })?;
                 builder.append_value(text);
             }
@@ -412,18 +413,34 @@ fn decode_json_lossy(jsonb_bytes: &[u8]) -> String {
 /// Decode one JSONB value to a JSON string.
 ///
 /// Empty bytes decode to `null`: that is how a blank row is stored.
+///
+/// Some writers stored the JSON text itself where JSONB is expected. A
+/// complete JSON document stored that way reads back unchanged, so tables
+/// written by those writers stay readable. Bytes that are not a complete JSON
+/// document keep the JSONB error.
 fn decode_json_value(jsonb_bytes: &[u8]) -> std::result::Result<String, lance_jsonb::Error> {
     if jsonb_bytes.is_empty() {
         return Ok("null".to_string());
     }
-    lance_jsonb::RawJsonb::new(jsonb_bytes).try_to_string()
+    match lance_jsonb::RawJsonb::new(jsonb_bytes).try_to_string() {
+        Ok(text) => Ok(text),
+        Err(error) => decode_json_text(jsonb_bytes).ok_or(error),
+    }
 }
 
-/// Decode JSONB bytes to a JSON string, or an error when the bytes are not a
-/// JSONB value.
+/// The bytes as a JSON document stored as text, if they are one.
+fn decode_json_text(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    serde_json::from_str::<serde::de::IgnoredAny>(text).ok()?;
+    Some(text.to_string())
+}
+
+/// Decode JSONB bytes to a JSON string, or an error when the bytes are neither
+/// JSONB nor a complete JSON document. Documents nested 128 levels or deeper
+/// are not accepted.
 pub fn try_decode_json(jsonb_bytes: &[u8]) -> Result<String, ArrowError> {
     decode_json_value(jsonb_bytes)
-        .map_err(|e| ArrowError::InvalidArgumentError(format!("Invalid JSONB value: {e}")))
+        .map_err(|e| ArrowError::InvalidArgumentError(format!("Invalid JSON value: {e}")))
 }
 
 /// Parse a JSONPath expression.
@@ -1994,12 +2011,73 @@ mod tests {
         assert_eq!(try_decode_json(&[]).unwrap(), "null");
         assert_eq!(decode_json_lossy(&[]), "null");
 
-        // Bytes that are not JSONB: an error, or the bytes as text.
+        // A complete JSON document stored as text instead of JSONB reads back
+        // unchanged; this is what earlier writers put in a `lance.json` column.
+        assert_eq!(try_decode_json(br#"{"key": 1}"#).unwrap(), r#"{"key": 1}"#);
+        assert_eq!(try_decode_json(b"[1, 2]").unwrap(), "[1, 2]");
+        // A leading `"` or digit falls in the JSONB scalar tag range, so these
+        // must be recognized as text before the JSONB decoder sees them.
+        assert_eq!(
+            try_decode_json(br#""2024-01-01""#).unwrap(),
+            r#""2024-01-01""#
+        );
+        assert_eq!(try_decode_json(b"12345678").unwrap(), "12345678");
+
+        // Text that is not a complete JSON document is still an error.
+        for invalid in [br#"{"key": 1"#.as_slice(), b"not json".as_slice()] {
+            let error = try_decode_json(invalid).unwrap_err();
+            assert!(
+                matches!(error, ArrowError::InvalidArgumentError(_)),
+                "{error:?}"
+            );
+            assert!(error.to_string().contains("Invalid"), "{error}");
+        }
+
+        // Bytes that are neither JSONB nor JSON text: an error, or the bytes
+        // as text.
         let random = [0xFF, 0xFE, 0x00];
         assert!(matches!(
             try_decode_json(&random),
             Err(ArrowError::InvalidArgumentError(_))
         ));
         assert_eq!(decode_json_lossy(&random), "\u{FFFD}\u{FFFD}\u{0}");
+    }
+
+    /// A `lance.json` column that holds JSON text, as writers before the
+    /// column was documented as JSONB produced, reads back as that text.
+    /// Incomplete JSON still fails.
+    #[test]
+    fn test_convert_lance_json_to_arrow_reads_json_text() {
+        let jsonb = encode_json(r#"{"a":1}"#).unwrap();
+        let batch_of = |values: Vec<Option<&[u8]>>| {
+            let schema = Arc::new(Schema::new(vec![json_field("j", true)]));
+            RecordBatch::try_new(
+                schema,
+                vec![Arc::new(LargeBinaryArray::from(values)) as ArrayRef],
+            )
+            .unwrap()
+        };
+
+        let converted = convert_lance_json_to_arrow(&batch_of(vec![
+            Some(jsonb.as_slice()),
+            Some(br#"{"b": 2}"#),
+            Some(b"[1, 2]"),
+            Some(br#""2024-01-01""#),
+            Some(&[]),
+        ]))
+        .unwrap();
+        let texts = converted.column(0).as_string::<i32>();
+        assert_eq!(texts.value(0), r#"{"a":1}"#);
+        assert_eq!(texts.value(1), r#"{"b": 2}"#);
+        assert_eq!(texts.value(2), "[1, 2]");
+        assert_eq!(texts.value(3), r#""2024-01-01""#);
+        assert_eq!(texts.value(4), "null");
+
+        // Text that is not a complete JSON document keeps failing.
+        let err = convert_lance_json_to_arrow(&batch_of(vec![Some(br#"{"b": 2"#)])).unwrap_err();
+        assert!(
+            err.to_string().contains("field 'j'") && err.to_string().contains("row 0"),
+            "{err}"
+        );
     }
 }

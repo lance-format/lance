@@ -1110,12 +1110,12 @@ mod tests {
     #[case::with_positions(true)]
     fn test_posting_append_from_matches_entrywise_merge(
         #[case] with_positions: bool,
+        #[values(128, 256)] block_size: u32,
     ) -> Result<()> {
         use crate::scalar::inverted::index::{
             PostingListBuilder, PostingMergeScratch, PostingTailCodec,
         };
 
-        let block_size = 128usize;
         let make_positions = |doc: u32, count: u32| -> Vec<u32> {
             (0..count)
                 .map(|i| (doc % 7) * 3 + i * (1 + (doc % 5)))
@@ -1125,7 +1125,7 @@ mod tests {
             let mut builder = PostingListBuilder::new_with_posting_tail_codec_and_block_size(
                 with_positions,
                 PostingTailCodec::VarintDelta,
-                block_size,
+                block_size as usize,
             );
             for doc in 0..doc_count {
                 let freq = match freq_pattern {
@@ -1150,14 +1150,14 @@ mod tests {
         // exact boundary crossing, and multi-block crossing.
         let cases: &[(u32, u32, u32, u32, u32)] = &[
             (0, 0, 17, 0, 0),
-            (0, 0, 260, 1, 50),
-            (128, 0, 265, 1, 500),
-            (128, 1, 128, 0, 1000),
+            (0, 0, 2 * block_size + 4, 1, 50),
+            (block_size, 0, 2 * block_size + 9, 1, 4 * block_size),
+            (block_size, 1, block_size, 0, 4 * block_size),
             (15, 0, 20, 0, 40),
             (15, 1, 20, 1, 40),
-            (20, 1, 108, 0, 100), // exact block_size = 128
-            (50, 1, 270, 2, 300),
-            (200, 2, 300, 1, 900),
+            (20, 1, block_size - 20, 0, 100),
+            (50, 1, 2 * block_size + 14, 2, 300),
+            (block_size + 72, 2, 2 * block_size + 44, 1, 7 * block_size),
         ];
         let mut scratch = PostingMergeScratch::default();
         for &(lhs_docs, lhs_pat, rhs_docs, rhs_pat, offset) in cases {
