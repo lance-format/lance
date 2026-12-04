@@ -644,6 +644,7 @@ For an incoming operation rebasing across AcquireLease, RenewLease, or ReleaseLe
 | --- | --- |
 | Append, Delete, Merge, ReserveFragments, Update, Project, UpdateConfig, DataReplacement, DataOverlay, UpdateMemWalState, UpdateBases, CreateIndex | Apply existing data/index conflict rules. Derive leases from the attempt's predecessor, remove expired records, release the lease matching the transaction UUID if listed, and preserve the rest. |
 | Rewrite | If the rewrite replaces fragments a listed lease requires, it must record FRI transitions for them; otherwise it conflicts and must be replanned. |
+| CompositeOperation | Apply its action rules. Derive leases as for the data operations above. A `RemoveFragment` of a fragment a listed lease requires must come with an `AppendFragReuseTransition` that consumes it; otherwise the operation conflicts and must be replanned. |
 | Restore, Overwrite | Remove all leases. Existing data conflicts remain. |
 | Clone | Start the destination with no leases and no lease flag. |
 | AcquireLease | Add the lease against the new head with an unexpired request if the ID is not listed. Otherwise, return it without changing it. |
@@ -784,15 +785,18 @@ history to version 1 (keeping its `legacy_versions`), sets
 `FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS`. A history over the inline size limit is
 written to an external details file.
 
-Recording a transition is never required. A compaction that moves covered rows
-without one is legal: the indices lose coverage of those rows, which are then
+Recording a transition is never required by an index. A compaction that moves
+covered rows without one is legal: the indices lose coverage of those rows, which are then
 scanned, and since fragment ids are never reused nothing is served wrongly.
 Recording a transition on every compaction is a writer default, not a rule
 apply enforces. The writer is responsible only for the mapping payload being
-correct.
+correct. Listed [retention leases](retention_leases.md#required-transitions) are
+the exception: a compaction that removes fragments a lease requires must record
+their transitions.
 
 `TrimFragReuse` is declarative. On every commit attempt, apply drops every
-transition that no index on the version being committed on top of still needs.
+transition that no index and no listed retention lease on the version being
+committed on top of still needs.
 It names no transition, so it never conflicts; an implementation may keep a
 transition it cannot prove unneeded.
 
