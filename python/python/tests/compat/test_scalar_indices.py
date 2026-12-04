@@ -1112,29 +1112,59 @@ class ZonemapConfigSeedNestedNameIndex(UpgradeDowngradeTest):
         )
 
     def create(self):
-        """Create the dataset, enable configured seeds and index `st.val`."""
+        """Create the dataset and index `st.val`.
+
+        The current version then leaves a fragment with a configured seed for
+        the next version's index maintenance.
+        """
         shutil.rmtree(self.path, ignore_errors=True)
         dataset = lance.write_dataset(
             self._table(range(10)),
             self.path,
             data_storage_version=safe_data_storage_version(self.compat_version),
         )
-        if not self._running_in_old_venv:
-            dataset.update_config({"lance.zone_write_seeds.enabled": "true"})
         dataset.create_scalar_index("st.val", "ZONEMAP")
+        if not self._running_in_old_venv:
+            self._append_seeded_fragment()
+
+    def _append_seeded_fragment(self):
+        """Append a fragment with a configured seed for `val`, not optimized."""
+        from lance.file import LanceFileReader
+
+        ds = lance.dataset(self.path)
+        ds.update_config({"lance.zone_write_seeds.enabled": "true"})
+        known = {fragment.fragment_id for fragment in ds.get_fragments()}
+        start = ds.count_rows()
+        ds.insert(self._table(range(start, start + 10)))
+        ds = lance.dataset(self.path)
+        (fragment,) = [f for f in ds.get_fragments() if f.fragment_id not in known]
+        (data_file,) = fragment.data_files()
+        metadata = (
+            LanceFileReader(str(Path(self.path) / "data" / data_file.path))
+            .metadata()
+            .schema.metadata
+        )
+        assert b"lance.seed.val" in (metadata or {})
 
     def _check_filters(self):
         ds = lance.dataset(self.path)
         for filter in self.FILTERS:
             expected = ds.to_table(filter=filter, use_scalar_index=False).num_rows
             assert ds.to_table(filter=filter).num_rows == expected, filter
+        if not self._running_in_old_venv:
+            explain = ds.scanner(filter=self.APPENDED).explain_plan()
+            assert "ScalarIndexQuery" in explain, explain
 
     def check_read(self):
         """Indexed filters on `st.val` match a scan."""
         self._check_filters()
 
     def check_write(self):
-        """Append rows, let this version optimize, and compare with a scan."""
+        """Append rows, let this version optimize, and compare with a scan.
+
+        When an older version runs this, the dataset holds a seeded fragment
+        that the current version left without optimizing.
+        """
         ds = lance.dataset(self.path)
         start = ds.count_rows()
         ds.insert(self._table(range(start, start + 10)))
@@ -1142,6 +1172,8 @@ class ZonemapConfigSeedNestedNameIndex(UpgradeDowngradeTest):
         self._check_filters()
         ds = lance.dataset(self.path)
         assert ds.to_table(filter=self.APPENDED).num_rows == start
+        if not self._running_in_old_venv:
+            self._append_seeded_fragment()
 
 
 @compat_test(min_version="0.36.0")
