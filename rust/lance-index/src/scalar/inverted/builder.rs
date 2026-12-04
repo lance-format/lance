@@ -29,7 +29,7 @@ use lance_core::error::LanceOptionExt;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::utils::tokio::{
-    IO_CORE_RESERVATION, capture_compute_concurrency, get_global_num_compute_intensive_cpus,
+    capture_compute_concurrency, get_global_num_compute_intensive_cpus,
     get_num_compute_intensive_cpus, limit_compute_concurrency, spawn_cpu,
 };
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
@@ -71,13 +71,13 @@ pub static LANCE_FTS_PARTITION_SIZE: LazyLock<u64> = LazyLock::new(|| {
 });
 static LANCE_FTS_WRITE_QUEUE_SIZE: LazyLock<usize> = LazyLock::new(|| {
     std::env::var("LANCE_FTS_WRITE_QUEUE_SIZE")
-        .unwrap_or_else(|_| "1".to_string())
+        .unwrap_or_else(|_| "4".to_string())
         .parse()
         .expect("failed to parse LANCE_FTS_WRITE_QUEUE_SIZE")
 });
 static LANCE_FTS_POSTING_BATCH_ROWS: LazyLock<usize> = LazyLock::new(|| {
     std::env::var("LANCE_FTS_POSTING_BATCH_ROWS")
-        .unwrap_or_else(|_| "256".to_string())
+        .unwrap_or_else(|_| "4096".to_string())
         .parse()
         .expect("failed to parse LANCE_FTS_POSTING_BATCH_ROWS")
 });
@@ -87,8 +87,7 @@ const MAX_RETAINED_TOKEN_IDS: usize = 8 * 1024;
 const POSTING_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
 fn default_num_workers() -> usize {
-    let total_cpus = get_global_num_compute_intensive_cpus() + *IO_CORE_RESERVATION;
-    std::cmp::max(1, total_cpus / 2)
+    std::cmp::max(1, get_global_num_compute_intensive_cpus())
 }
 
 /// Resolve the indexing worker count, including environment defaults and the
@@ -635,7 +634,26 @@ impl InvertedIndexBuilder {
                 };
                 let num_rows = batch.num_rows();
 
-                if sender.send(batch).await.is_err() {
+                // Split oversized input batches with zero-copy Arrow slicing so
+                // single-batch streams fan out across all indexing workers
+                // instead of starving `num_workers - 1` cores.
+                const MAX_WORKER_BATCH_ROWS: usize = 4096;
+                let mut channel_closed = false;
+                if num_workers > 1 && num_rows > MAX_WORKER_BATCH_ROWS {
+                    let mut offset = 0usize;
+                    while offset < num_rows {
+                        let len = (num_rows - offset).min(MAX_WORKER_BATCH_ROWS);
+                        let slice = batch.slice(offset, len);
+                        if sender.send(slice).await.is_err() {
+                            channel_closed = true;
+                            break;
+                        }
+                        offset += len;
+                    }
+                } else if sender.send(batch).await.is_err() {
+                    channel_closed = true;
+                }
+                if channel_closed {
                     // this only happens if all workers have exited,
                     // so we don't return the send error here,
                     // avoiding hiding the real error from workers.
@@ -1544,19 +1562,35 @@ impl InnerBuilder {
         target: PartitionWriteTarget,
         schema: SchemaRef,
     ) -> Result<Vec<IndexFile>> {
+        let id = self.id;
+        let with_position = self.with_position;
+        let format_version = self.format_version;
+        let token_set_format = self.token_set_format;
+        let identity_column = self.identity_column;
         let docs = Arc::new(std::mem::take(&mut self.docs));
-        let files = vec![
-            self.write_posting_lists(store, docs.clone(), &target.posting_path(self.id), schema)
-                .await?,
-            self.write_tokens(store, &target.token_path(self.id))
-                .await?,
-            self.write_docs(store, docs, &target.doc_path(self.id))
-                .await?,
-        ];
-        Ok(files)
+        let posting_lists = std::mem::take(&mut self.posting_lists);
+        let tokens = std::mem::take(&mut self.tokens);
+        let posting_path = target.posting_path(id);
+        let token_path = target.token_path(id);
+        let doc_path = target.doc_path(id);
+        let (posting_file, token_file, doc_file) = tokio::try_join!(
+            Self::write_posting_lists_inner(
+                id,
+                with_position,
+                format_version,
+                posting_lists,
+                store,
+                docs.clone(),
+                &posting_path,
+                schema,
+            ),
+            Self::write_tokens_inner(id, token_set_format, tokens, store, &token_path),
+            Self::write_docs_inner(id, identity_column, store, docs, &doc_path),
+        )?;
+        Ok(vec![posting_file, token_file, doc_file])
     }
 
-    #[instrument(level = "debug", skip_all)]
+    #[cfg(test)]
     async fn write_posting_lists(
         &mut self,
         store: &dyn IndexStore,
@@ -1564,18 +1598,40 @@ impl InnerBuilder {
         path: &str,
         schema: SchemaRef,
     ) -> Result<IndexFile> {
-        let id = self.id;
-        let mut writer = store.new_index_file(path, schema.clone()).await?;
         let posting_lists = std::mem::take(&mut self.posting_lists);
+        Self::write_posting_lists_inner(
+            self.id,
+            self.with_position,
+            self.format_version,
+            posting_lists,
+            store,
+            docs,
+            path,
+            schema,
+        )
+        .await
+    }
+
+    #[instrument(level = "debug", skip_all)]
+    #[allow(clippy::too_many_arguments)]
+    async fn write_posting_lists_inner(
+        id: u64,
+        with_position: bool,
+        format_version: InvertedListFormatVersion,
+        posting_lists: Vec<PostingListBuilder>,
+        store: &dyn IndexStore,
+        docs: Arc<DocSet>,
+        path: &str,
+        schema: SchemaRef,
+    ) -> Result<IndexFile> {
+        let mut writer = store.new_index_file(path, schema.clone()).await?;
 
         log::info!(
             "writing {} posting lists of partition {}, with position {}",
             posting_lists.len(),
             id,
-            self.with_position
+            with_position
         );
-        let with_position = self.with_position;
-        let format_version = self.format_version;
         let docs_for_batches = docs.clone();
         let schema_for_batches = schema.clone();
         let batch_rows = *LANCE_FTS_POSTING_BATCH_ROWS;
@@ -1677,10 +1733,14 @@ impl InnerBuilder {
     }
 
     #[instrument(level = "debug", skip_all)]
-    async fn write_tokens(&mut self, store: &dyn IndexStore, path: &str) -> Result<IndexFile> {
-        log::info!("writing tokens of partition {}", self.id);
-        let tokens = std::mem::take(&mut self.tokens);
-        let token_set_format = self.token_set_format;
+    async fn write_tokens_inner(
+        id: u64,
+        token_set_format: TokenSetFormat,
+        tokens: TokenDictionary,
+        store: &dyn IndexStore,
+        path: &str,
+    ) -> Result<IndexFile> {
+        log::info!("writing tokens of partition {}", id);
         // Sorting the tokens and building the FST takes seconds for a partition
         // with millions of tokens. Tail partitions are written concurrently from
         // one task, so doing it inline would serialize all of them.
@@ -1691,14 +1751,15 @@ impl InnerBuilder {
     }
 
     #[instrument(level = "debug", skip_all)]
-    async fn write_docs(
-        &mut self,
+    async fn write_docs_inner(
+        id: u64,
+        identity_column: &'static str,
         store: &dyn IndexStore,
         docs: Arc<DocSet>,
         path: &str,
     ) -> Result<IndexFile> {
-        log::info!("writing docs of partition {}", self.id);
-        let batch = docs.to_batch(self.identity_column)?;
+        log::info!("writing docs of partition {}", id);
+        let batch = docs.to_batch(identity_column)?;
         let mut writer = store.new_index_file(path, batch.schema()).await?;
         writer.write_record_batch(batch).await?;
         writer
@@ -2013,11 +2074,16 @@ impl IndexWorker {
                 let block_size = builder.block_size;
                 let mut process_text = |text: &str| -> Result<()> {
                     doc_length_bytes += text.len();
-                    let mut token_stream = tokenizer.token_stream_for_doc(text);
                     let mut last_position = None;
-                    while token_stream.advance() {
-                        let token = token_stream.token();
-                        let position = Self::checked_token_position(row_id, token.position)?;
+                    let mut loop_error: Option<Error> = None;
+                    tokenizer.for_each_doc_token(text, &mut |token| {
+                        let position = match Self::checked_token_position(row_id, token.position) {
+                            Ok(position) => position,
+                            Err(err) => {
+                                loop_error = Some(err);
+                                return false;
+                            }
+                        };
                         let token_id = builder.tokens.get_or_add(&token.text);
                         if token_id as usize == builder.posting_lists.len() {
                             let old_posting_lists_overhead_size = (builder.posting_lists.capacity()
@@ -2040,21 +2106,34 @@ impl IndexWorker {
                             );
                         }
                         let posting_list = &mut builder.posting_lists[token_id as usize];
-                        let old_posting_memory_size = posting_list.size();
-                        if posting_list.add_occurrence(doc_id, position)? {
-                            token_ids.push(token_id);
+                        match posting_list.add_occurrence_with_size_delta(doc_id, position) {
+                            Ok((is_new_doc, delta)) => {
+                                if is_new_doc {
+                                    token_ids.push(token_id);
+                                }
+                                posting_memory_delta += delta;
+                            }
+                            Err(err) => {
+                                loop_error = Some(err);
+                                return false;
+                            }
                         }
-                        let new_posting_memory_size = posting_list.size();
-                        posting_memory_delta +=
-                            new_posting_memory_size as i64 - old_posting_memory_size as i64;
                         if !discount_overlaps || last_position != Some(token.position) {
-                            token_num = token_num.checked_add(1).ok_or_else(|| {
-                                Error::invalid_input(format!(
-                                    "document length overflow for row_id={row_id}"
-                                ))
-                            })?;
+                            match token_num.checked_add(1) {
+                                Some(next) => token_num = next,
+                                None => {
+                                    loop_error = Some(Error::invalid_input(format!(
+                                        "document length overflow for row_id={row_id}"
+                                    )));
+                                    return false;
+                                }
+                            }
                         }
                         last_position = Some(token.position);
+                        true
+                    });
+                    if let Some(err) = loop_error {
+                        return Err(err);
                     }
                     Ok(())
                 };
@@ -2082,20 +2161,27 @@ impl IndexWorker {
                 let token_ids = &mut self.token_ids;
                 let mut process_text = |text: &str| -> Result<()> {
                     doc_length_bytes += text.len();
-                    let mut token_stream = tokenizer.token_stream_for_doc(text);
                     let mut last_position = None;
-                    while token_stream.advance() {
-                        let token = token_stream.token();
+                    let mut loop_error: Option<Error> = None;
+                    tokenizer.for_each_doc_token(text, &mut |token| {
                         let token_id = builder.tokens.get_or_add(&token.text);
                         token_ids.push(token_id);
                         if !discount_overlaps || last_position != Some(token.position) {
-                            token_num = token_num.checked_add(1).ok_or_else(|| {
-                                Error::invalid_input(format!(
-                                    "document length overflow for row_id={row_id}"
-                                ))
-                            })?;
+                            match token_num.checked_add(1) {
+                                Some(next) => token_num = next,
+                                None => {
+                                    loop_error = Some(Error::invalid_input(format!(
+                                        "document length overflow for row_id={row_id}"
+                                    )));
+                                    return false;
+                                }
+                            }
                         }
                         last_position = Some(token.position);
+                        true
+                    });
+                    if let Some(err) = loop_error {
+                        return Err(err);
                     }
                     Ok(())
                 };
