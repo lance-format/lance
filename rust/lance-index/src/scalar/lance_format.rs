@@ -236,7 +236,7 @@ impl LanceIndexStore {
             .open_file_for_ranges(&path)
             .await?
             .with_priority(self.io_priority);
-        let actual_size = file.reader().size().await? as u64;
+        let actual_size = file.reader().size_u64().await?;
         if size != 0 && actual_size != size {
             return Err(Error::invalid_input(format!(
                 "object at '{path}' has {actual_size} bytes, checkpoint expects {size}"
@@ -271,7 +271,7 @@ impl LanceIndexStore {
                 .open_with_expected_size(path, size)
                 .await?
         };
-        let actual_size = reader.size().await? as u64;
+        let actual_size = reader.size_u64().await?;
         let file = self
             .scheduler
             .open_reader(reader.into())
