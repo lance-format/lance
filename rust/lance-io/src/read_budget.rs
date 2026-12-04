@@ -342,6 +342,7 @@ impl ReadMemoryBudget {
             budget: self.clone(),
             query,
             queue: Mutex::default(),
+            turn: Notify::new(),
         }))
     }
 }
@@ -351,6 +352,10 @@ struct ReaderState {
     query: QueryId,
     // Locked after the budget's state.
     queue: Mutex<ReaderQueue>,
+    /// Wakes the reader's admissions when its line moves. Only the admission
+    /// at the head of the line can be granted, so the others wait on this
+    /// rather than on every release.
+    turn: Notify,
 }
 
 /// A reader's own admissions, served strictly in order: if a later unit were
@@ -433,8 +438,8 @@ impl BudgetReader {
         }
     }
 
-    /// Wakes the reader's units waiting in line, after a condition a unit is
-    /// held back on (see [`Admission::reserve_when`]) has changed.
+    /// Wakes the unit at the head of the reader's line, after a condition it
+    /// is held back on (see [`Admission::reserve_when`]) has changed.
     pub fn wake(&self) {
         let waiting = self.0.budget.state.lock().unwrap().waiters > 0;
         if waiting {
@@ -496,6 +501,7 @@ impl Admission {
             // Created before checking so a release between the check and the
             // wait still wakes us.
             let notified = budget.notify.notified();
+            let turn = reader.turn.notified();
             let in_turn;
             {
                 let mut state = budget.state.lock().unwrap();
@@ -536,6 +542,7 @@ impl Admission {
                     self.stop_waiting(&mut state);
                     queue.advance_past(self.ticket);
                     self.queued = false;
+                    let was_stuck = self.stuck.is_some();
                     if let Some(id) = self.stuck.take() {
                         state.unstick(id);
                     }
@@ -543,7 +550,10 @@ impl Admission {
                     drop(queue);
                     drop(state);
                     // The reader's next admission is now first in its line.
-                    if waiting {
+                    reader.turn.notify_waiters();
+                    // Readers that left freed memory to this one while it was
+                    // stuck may go now.
+                    if waiting && was_stuck {
                         budget.notify.notify_waiters();
                     }
                     return reservation;
@@ -576,8 +586,9 @@ impl Admission {
                 }
             }
             let since = self.waiting_since.unwrap_or_else(std::time::Instant::now);
-            // Only the reader's next unit has a size to report.
-            if logged_long_wait || !in_turn {
+            if !in_turn {
+                turn.await;
+            } else if logged_long_wait {
                 notified.await;
             } else if tokio::time::timeout(LONG_WAIT.saturating_sub(since.elapsed()), notified)
                 .await
@@ -634,6 +645,7 @@ impl Drop for Admission {
         reader.queue.lock().unwrap().advance_past(self.ticket);
         let waiting = state.waiters > 0;
         drop(state);
+        reader.turn.notify_waiters();
         if waiting {
             reader.budget.notify.notify_waiters();
         }
@@ -1109,12 +1121,15 @@ mod tests {
         let cancelled = reader.admission();
         let next = reader.admission();
         let cancelled = tokio::spawn(cancelled.reserve(50));
-        wait_for_waiters(&budget, 1).await;
+        // Already waiting behind it, the next unit is woken to take its place.
+        let next = tokio::spawn(next.reserve(10));
+        wait_for_waiters(&budget, 2).await;
         cancelled.abort();
         let _ = cancelled.await;
-        next.reserve(10)
-            .now_or_never()
-            .expect("the next unit is first in line");
+        tokio::time::timeout(Duration::from_secs(5), next)
+            .await
+            .expect("the next unit is first in line")
+            .unwrap();
         drop(held);
     }
 
