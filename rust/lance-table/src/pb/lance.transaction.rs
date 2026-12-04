@@ -363,7 +363,7 @@ impl ::prost::Name for Action {
 /// fragment's AddDataFile actions binding the matching reserved field id, and
 /// a reserved lineage id may only be bound in a fragment that declared its
 /// arm.
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct AddFragment {
     ///
     /// The id to add the fragment at.
@@ -390,6 +390,20 @@ pub struct AddFragment {
     /// this file.
     #[prost(bool, tag = "9")]
     pub data_unchanged: bool,
+    ///
+    /// The clustering definition used to organize this fragment. When present,
+    /// this is a non-zero id in the resulting Manifest.clustering list. Absent
+    /// means the writer makes no clustering claim. Carried unchanged into the
+    /// DataFragment; it is not a transaction-local id and is not remapped.
+    #[prost(uint32, optional, tag = "10")]
+    pub clustering_id: ::core::option::Option<u32>,
+    ///
+    /// Generic fragment metadata, carried unchanged into DataFragment.metadata,
+    /// including unknown keys. Empty means the writer supplies no metadata.
+    /// New fragments do not inherit metadata from fragments they replace.
+    #[prost(map = "string, string", tag = "11")]
+    pub metadata:
+        ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
     ///
     /// Stable-row-id and row-version sequences, carried exactly as on
     /// DataFragment. Absent on datasets without stable row ids. A `column_*` arm
@@ -917,6 +931,20 @@ pub struct AddIndexSegment {
     /// does not set FLAG_INDEX_MINOR_VERSIONS.
     #[prost(uint32, optional, tag = "13")]
     pub minor_version: ::core::option::Option<u32>,
+    ///
+    /// The clustering definition used to build this segment. When present,
+    /// this is a non-zero id in the resulting Manifest.clustering list. Absent
+    /// means the writer makes no clustering claim. Carried unchanged into the
+    /// IndexMetadata; it is not a transaction-local id and is not remapped.
+    #[prost(uint32, optional, tag = "14")]
+    pub clustering_id: ::core::option::Option<u32>,
+    ///
+    /// Generic segment metadata, carried unchanged into IndexMetadata.metadata,
+    /// including unknown keys. Empty means the writer supplies no metadata.
+    /// New segments do not inherit metadata from segments they replace.
+    #[prost(map = "string, string", tag = "15")]
+    pub metadata:
+        ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
 }
 impl ::prost::Name for AddIndexSegment {
     const NAME: &'static str = "AddIndexSegment";

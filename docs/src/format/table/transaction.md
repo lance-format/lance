@@ -720,6 +720,25 @@ correctness. Apply rejects an unchanged tombstone whose fields are not all
 re-bound that way, and an `AddDataFile` whose `data_unchanged` differs from
 that of the tombstone it re-binds.
 
+### Fragment and Index Segment Metadata
+
+`AddFragment` and `AddIndexSegment` carry an optional `clustering_id` and a
+generic string-to-string `metadata` map. Apply preserves these values in the
+new `DataFragment` or `IndexMetadata`, including metadata keys it does not
+understand. An absent clustering ID makes no clustering claim; an empty map
+supplies no generic metadata. New objects do not inherit either field from
+objects they replace.
+
+A present clustering ID must be non-zero and reference a definition in the
+resulting manifest's [clustering list](clustering.md). It is a table-local ID,
+not a transaction-local placeholder, and remains unchanged when an action set
+is replayed. A commit must reject a reference whose definition is no longer
+present in the snapshot it commits on top of.
+
+The resulting snapshot requires `FLAG_OBJECT_METADATA` in its writer feature
+flags whenever a retained fragment or index segment has a clustering ID or
+nonempty metadata. These fields require no additional reader flag.
+
 ### Fragment Reuse History
 
 The [fragment reuse history](../index/system/frag_reuse.md) is not an index in

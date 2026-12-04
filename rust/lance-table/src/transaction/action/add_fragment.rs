@@ -248,6 +248,8 @@ impl From<&AddFragment> for pb_actions::AddFragment {
                     }
                 }),
             data_unchanged: !value.parts.data_change,
+            clustering_id: None,
+            metadata: Default::default(),
         }
     }
 }
