@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 use std::future::Future;
+use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Once};
 use std::time::Duration;
@@ -161,8 +162,26 @@ impl CommitHandler for ConflictHandler {
     }
 }
 
+const CONFLICT_LOG_CHILD: &str = "LANCE_MANIFEST_COMMIT_LOG_TEST_CHILD";
+type ConflictLogs = Vec<(log::Level, String)>;
+
+#[test]
+fn manifest_commit_logs_in_isolated_process() {
+    // The log facade's max level is process-wide. Even rejected targets may
+    // evaluate their log arguments, so capture DEBUG in a dedicated child.
+    let output = Command::new(std::env::current_exe().unwrap())
+        .arg("commit::tests::standalone_manifest_")
+        .env(CONFLICT_LOG_CHILD, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("test result: ok. 6 passed;"), "{stdout}");
+}
+
 thread_local! {
-    static CONFLICT_LOGS: RefCell<Vec<(log::Level, String)>> = const { RefCell::new(Vec::new()) };
+    static CONFLICT_LOGS: RefCell<ConflictLogs> = const { RefCell::new(Vec::new()) };
 }
 
 struct ConflictLogger;
@@ -185,9 +204,10 @@ impl log::Log for ConflictLogger {
 
 // These tests use Tokio's current-thread runtime. Logging scopes from
 // parallel test cases stay on separate threads.
-async fn capture_conflict_logs<T>(
-    future: impl Future<Output = T>,
-) -> (T, Vec<(log::Level, String)>) {
+async fn capture_conflict_logs<T>(future: impl Future<Output = T>) -> (T, Option<ConflictLogs>) {
+    if std::env::var_os(CONFLICT_LOG_CHILD).is_none() {
+        return (future.await, None);
+    }
     static INIT: Once = Once::new();
     INIT.call_once(|| {
         log::set_logger(&ConflictLogger).unwrap();
@@ -195,7 +215,7 @@ async fn capture_conflict_logs<T>(
     });
     CONFLICT_LOGS.with_borrow_mut(Vec::clear);
     let result = future.await;
-    (result, CONFLICT_LOGS.take())
+    (result, Some(CONFLICT_LOGS.take()))
 }
 
 fn assert_conflict_log(log: &(log::Level, String), level: log::Level, prefix: &str) {
@@ -455,7 +475,7 @@ async fn standalone_strict_overwrite_after_migration_with_pruned_history() {
 }
 
 #[tokio::test]
-async fn standalone_append_rebases_and_retries_manifest_conflict() {
+async fn standalone_manifest_conflict_rebase_and_retry() {
     let initial = test_commit_table(2, 1).await;
     let staged = append_transaction(&initial, "staged.lance", &[3, 4]).await;
     let concurrent = append_transaction(&initial, "concurrent.lance", &[2]).await;
@@ -501,12 +521,14 @@ async fn standalone_append_rebases_and_retries_manifest_conflict() {
         .unwrap();
     let actual = actual["a"].as_any().downcast_ref::<Int32Array>().unwrap();
     assert_eq!(actual, &Int32Array::from(vec![0, 1, 2, 3, 4]));
-    assert_eq!(logs.len(), 1, "{logs:?}");
-    assert_conflict_log(
-        &logs[0],
-        log::Level::Debug,
-        "Manifest commit conflict retry attempts=1 versions_advanced=1 elapsed_ms=",
-    );
+    if let Some(logs) = logs {
+        assert_eq!(logs.len(), 1, "{logs:?}");
+        assert_conflict_log(
+            &logs[0],
+            log::Level::Debug,
+            "Manifest commit conflict retry attempts=1 versions_advanced=1 elapsed_ms=",
+        );
+    }
 }
 
 #[rstest::rstest]
@@ -545,12 +567,14 @@ async fn standalone_manifest_conflict_retry_exhaustion(#[case] timeout: bool) {
             "{error}"
         );
         assert_eq!(handler.attempts.load(Ordering::Relaxed), 1);
-        assert_eq!(logs.len(), 1, "{logs:?}");
-        assert_conflict_log(
-            &logs[0],
-            log::Level::Info,
-            "Manifest commit conflict retries exhausted reason=timeout attempts=1 versions_advanced=0 elapsed_ms=",
-        );
+        if let Some(logs) = logs {
+            assert_eq!(logs.len(), 1, "{logs:?}");
+            assert_conflict_log(
+                &logs[0],
+                log::Level::Info,
+                "Manifest commit conflict retries exhausted reason=timeout attempts=1 versions_advanced=0 elapsed_ms=",
+            );
+        }
     } else {
         assert!(
             matches!(error, Error::CommitConflict { version: 2, .. }),
@@ -558,17 +582,19 @@ async fn standalone_manifest_conflict_retry_exhaustion(#[case] timeout: bool) {
         );
         assert!(error.to_string().contains("after 2 retries"), "{error}");
         assert_eq!(handler.attempts.load(Ordering::Relaxed), 2);
-        assert_eq!(logs.len(), 2, "{logs:?}");
-        assert_conflict_log(
-            &logs[0],
-            log::Level::Debug,
-            "Manifest commit conflict retry attempts=1 versions_advanced=0 elapsed_ms=",
-        );
-        assert_conflict_log(
-            &logs[1],
-            log::Level::Info,
-            "Manifest commit conflict retries exhausted reason=attempt_limit attempts=2 versions_advanced=0 elapsed_ms=",
-        );
+        if let Some(logs) = logs {
+            assert_eq!(logs.len(), 2, "{logs:?}");
+            assert_conflict_log(
+                &logs[0],
+                log::Level::Debug,
+                "Manifest commit conflict retry attempts=1 versions_advanced=0 elapsed_ms=",
+            );
+            assert_conflict_log(
+                &logs[1],
+                log::Level::Info,
+                "Manifest commit conflict retries exhausted reason=attempt_limit attempts=2 versions_advanced=0 elapsed_ms=",
+            );
+        }
     }
 }
 
@@ -610,7 +636,9 @@ async fn standalone_manifest_commit_emits_no_conflict_retry_without_retry_decisi
         assert_eq!(result.unwrap().version_id(), 2);
     }
     assert_eq!(handler.attempts.load(Ordering::Relaxed), 1);
-    assert!(logs.is_empty(), "{logs:?}");
+    if let Some(logs) = logs {
+        assert!(logs.is_empty(), "{logs:?}");
+    }
 
     let reopened = crate::TableBuilder::from_uri(initial.uri())
         .with_session(initial.session())
