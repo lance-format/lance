@@ -3391,3 +3391,122 @@ async fn test_derived_column_filter_on_wide_schema() {
         &[6]
     );
 }
+
+#[rstest]
+#[case::greater_than("_rowoffset > 2", vec![40, 50])]
+#[case::less_than("_rowoffset < 2", vec![10, 20])]
+#[case::not_equal("_rowoffset <> 2", vec![10, 20, 40, 50])]
+#[case::not_in("_rowoffset NOT IN (0, 1, 2)", vec![40, 50])]
+#[case::conjunction("x > 20 AND _rowoffset > 2", vec![40, 50])]
+#[case::disjunction("x < 20 OR _rowoffset > 3", vec![10, 50])]
+#[case::negation("NOT (_rowoffset <= 2)", vec![40, 50])]
+#[case::in_list_unchanged("_rowoffset IN (1, 3)", vec![20, 40])]
+#[case::in_list_with_conjunction("x > 20 AND _rowoffset IN (1, 3)", vec![40])]
+#[case::mixed_with_takeable_conjunct("_rowoffset IN (1, 3) AND _rowoffset > 2", vec![40])]
+#[case::mixed_two_rowoffset_predicates("_rowoffset > 2 AND _rowoffset IN (3, 4)", vec![40, 50])]
+#[tokio::test]
+async fn test_filter_on_row_offset(#[case] predicate: &str, #[case] expected: Vec<i32>) {
+    let batch = arrow_array::record_batch!(("x", Int32, [10, 20, 30, 40, 50])).unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .filter(predicate)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        result["x"].as_primitive::<Int32Type>().values(),
+        expected.as_slice(),
+        "predicate: {predicate}"
+    );
+}
+
+#[tokio::test]
+async fn test_row_offset_filter_keeps_global_numbering() {
+    let batch = arrow_array::record_batch!(("x", Int32, [10, 20, 30, 40, 50])).unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .filter("x > 20 AND _rowoffset > 2")
+        .unwrap()
+        .project_with_transform(&[("o", "_rowoffset")])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    assert_eq!(result["o"].as_primitive::<UInt64Type>().values(), &[3, 4]);
+}
+
+#[tokio::test]
+async fn test_row_offset_filter_with_limit_and_offset() {
+    let batch = arrow_array::record_batch!(("x", Int32, [10, 20, 30, 40, 50])).unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .filter("_rowoffset > 1")
+        .unwrap()
+        .limit(Some(2), Some(1))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    assert_eq!(result["x"].as_primitive::<Int32Type>().values(), &[40, 50]);
+}
+
+#[tokio::test]
+async fn test_row_offset_filter_with_deletions() {
+    let batch = arrow_array::record_batch!(("x", Int32, [10, 20, 30, 40, 50, 60])).unwrap();
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset.delete("x = 20").await.unwrap();
+
+    let result = dataset
+        .scan()
+        .filter("_rowoffset > 2")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    assert_eq!(result["x"].as_primitive::<Int32Type>().values(), &[50, 60]);
+}
