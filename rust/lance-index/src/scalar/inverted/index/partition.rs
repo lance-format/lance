@@ -1638,12 +1638,51 @@ impl InvertedPartition {
         Ok(hits)
     }
 
+    pub(in crate::scalar::inverted) fn remap_format(
+        &self,
+        segment_format: InvertedListFormatVersion,
+        segment_block_size: usize,
+    ) -> Result<InvertedListFormatVersion> {
+        // Old distributed builds could copy partitions with different physical formats.
+        // Remap rewrites each independently and can preserve its encoding.
+        if self.inverted_list.posting_tail_codec() == segment_format.posting_tail_codec()
+            && self.inverted_list.block_size() == segment_block_size
+        {
+            Ok(segment_format)
+        } else {
+            self.inverted_list.reader.format_version()
+        }
+    }
+
+    /// Load this partition into a builder using the source posting file's format.
+    /// Use [`Self::into_builder_for_format`] to select a target format explicitly.
+    #[deprecated(note = "use into_builder_for_format(format_version)")]
     pub async fn into_builder(self) -> Result<InnerBuilder> {
-        Ok(self.into_builder_chunked(None, None).await?.0)
+        let source_format = self.inverted_list.reader.format_version()?;
+        self.into_builder_for_format(source_format).await
+    }
+
+    /// Load this partition into a builder using a target posting format compatible
+    /// with its encoded postings.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the target format does not support the partition's
+    /// block size or requires a different posting tail codec. For example,
+    /// a V1 partition cannot be rewritten as V2 because their tail codecs differ.
+    pub async fn into_builder_for_format(
+        self,
+        format_version: InvertedListFormatVersion,
+    ) -> Result<InnerBuilder> {
+        Ok(self
+            .into_builder_chunked(format_version, None, None)
+            .await?
+            .0)
     }
 
     async fn into_builder_chunked(
         self,
+        format_version: InvertedListFormatVersion,
         chunk_tokens_override: Option<usize>,
         max_list_children_override: Option<u64>,
     ) -> Result<(InnerBuilder, usize)> {
@@ -1656,12 +1695,23 @@ impl InvertedPartition {
             .store
             .io_parallelism()
             .clamp(1, MAX_LEGACY_POSITION_MERGE_CONCURRENCY);
-        let mut builder = InnerBuilder::new_with_posting_tail_codec_and_block_size(
+        let block_size = self.inverted_list.block_size();
+        validate_format_version_block_size(format_version, block_size)?;
+        // Each posting list retains its source codec when converted back to a builder.
+        let source_codec = self.inverted_list.posting_tail_codec();
+        let target_codec = format_version.posting_tail_codec();
+        if source_codec != target_codec {
+            return Err(Error::index(format!(
+                "cannot rewrite FTS partition {}: incompatible posting tail codec {source_codec:?}; target format {format_version:?} requires {target_codec:?}",
+                self.id
+            )));
+        }
+        let mut builder = InnerBuilder::new_with_format_version_and_block_size(
             self.id,
             self.inverted_list.has_positions(),
             self.token_set_format,
-            self.inverted_list.posting_tail_codec(),
-            self.inverted_list.block_size(),
+            format_version,
+            block_size,
         );
         builder.tokens = TokenDictionary::try_from_token_set(Arc::unwrap_or_clone(self.tokens))?;
         builder.docs = self.docs.load_build_docset().await?;
@@ -1697,7 +1747,8 @@ impl InvertedPartition {
         chunk_tokens: usize,
         max_list_children: u64,
     ) -> Result<(InnerBuilder, usize)> {
-        self.into_builder_chunked(Some(chunk_tokens), Some(max_list_children))
+        let format_version = self.inverted_list.reader.format_version()?;
+        self.into_builder_chunked(format_version, Some(chunk_tokens), Some(max_list_children))
             .await
     }
 }
