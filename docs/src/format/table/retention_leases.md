@@ -137,19 +137,9 @@ unreferenced file whose last-modified time is at or after the earliest
 
 ### Required transitions
 
-The required transitions are found from the fragment IDs of each leased
-version, using the [FRI history](../index/system/frag_reuse.md#fri-index-versions):
-
-- **FRI version 1:** select each transition whose sources intersect the set, add
-  its destination IDs, and repeat until no more transitions are selected. A
-  selected legacy reuse version contributes every group's destinations.
-- **Legacy-only FRI (`index_version = 0`):** retain reuse versions stamped at or
-  after the oldest leased version. New reuse versions are stamped with their
-  publishing version minus one, the version the rewrite was based on, which
-  index catch-up already compares against an index's `dataset_version`.
-
-FRI trimming **must retain** the union of the transitions required by listed
-leases and by existing indices. Compaction **must record** the
+Each listed lease requires the FRI entries that
+[FRI trimming](../index/system/frag_reuse.md#trimming) derives from its leased
+version, and FRI trimming **must retain** them. Compaction **must record** the
 transitions listed leases require, even when no index needs them. If the table
 has no FRI, compaction creates one following the [FRI rules](../index/system/frag_reuse.md).
 A rewrite of lease-required fragments whose transitions cannot be recorded, such

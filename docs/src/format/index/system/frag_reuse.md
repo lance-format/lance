@@ -54,7 +54,8 @@ it is not a dataset version or the sequence number of a rewrite.
 
 - **Version 0** retains the existing compaction format and read/write behavior.
   `InlineContent.legacy_versions` keeps the original field number, 1, and wire
-  representation of `versions`.
+  representation of `versions`. A reuse version's `dataset_version` is its
+  publishing version minus one, the version the rewrite was based on.
 - **Version 1** adds `InlineContent.transitions` at field 2. It supports both
   ordered compaction and stable partition. Each legacy group can be interpreted
   as an ordered-compaction transition, forming one history with the new records.
@@ -197,12 +198,17 @@ transition must reference only fragments committed no later than itself.
 
 ## Trimming
 
-An FRI history may be trimmed to reduce its size. Trimming must not remove any entry if:
+An FRI history may be trimmed to reduce its size. Trimming must retain every
+entry required by an index or by a
+[retention lease](../../table/retention_leases.md#required-transitions):
 
-* It is referenced by an index
-* It is referenced by a [retention lease](../../table/retention_leases.md)
-* It describes an intermediate transition that is required by another required
-  entry to translate correctly.
+* **Index version 1:** an index requires the transitions reachable from the
+  fragments it covers, and a lease those reachable from its leased version's
+  fragments. A transition is reachable if its sources intersect that set or the
+  destinations of another reachable transition. A reachable legacy reuse
+  version contributes every group's destinations.
+* **Index version 0:** a lease requires the reuse versions whose
+  `dataset_version` is at or after its leased version.
 
 For example, consider:
 
