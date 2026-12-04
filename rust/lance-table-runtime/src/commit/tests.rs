@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
-use std::sync::Arc;
+use std::future::Future;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Once};
+use std::time::Duration;
 
 use arrow_array::{Int32Array, RecordBatch};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
@@ -65,14 +68,34 @@ async fn append_transaction(table: &Table, name: &str, values: &[i32]) -> Transa
     )
 }
 
-#[derive(Debug, Default)]
-struct ConflictOnce {
+#[derive(Clone, Copy, Debug)]
+enum InjectedConflict {
+    BeforeWrite,
+    AfterWrite,
+    AfterWriteWithoutVerification,
+}
+
+#[derive(Debug)]
+struct ConflictHandler {
+    conflict: InjectedConflict,
+    conflicts: u32,
     attempts: AtomicU32,
     latest_resolutions: AtomicU32,
 }
 
+impl Default for ConflictHandler {
+    fn default() -> Self {
+        Self {
+            conflict: InjectedConflict::BeforeWrite,
+            conflicts: 1,
+            attempts: AtomicU32::new(0),
+            latest_resolutions: AtomicU32::new(0),
+        }
+    }
+}
+
 #[async_trait::async_trait]
-impl CommitHandler for ConflictOnce {
+impl CommitHandler for ConflictHandler {
     fn is_version_not_found_definitive(&self) -> bool {
         true
     }
@@ -88,6 +111,24 @@ impl CommitHandler for ConflictOnce {
             .await
     }
 
+    async fn resolve_version_location(
+        &self,
+        base_path: &Path,
+        version: u64,
+        object_store: &dyn object_store::ObjectStore,
+    ) -> lance_core::Result<ManifestLocation> {
+        if matches!(
+            self.conflict,
+            InjectedConflict::AfterWriteWithoutVerification
+        ) && self.attempts.load(Ordering::Relaxed) > 0
+        {
+            return Err(Error::io("injected manifest verification read error"));
+        }
+        ConditionalPutCommitHandler
+            .resolve_version_location(base_path, version, object_store)
+            .await
+    }
+
     async fn commit(
         &self,
         manifest: &mut Manifest,
@@ -98,10 +139,11 @@ impl CommitHandler for ConflictOnce {
         naming_scheme: ManifestNamingScheme,
         transaction: Option<lance_table::format::Transaction>,
     ) -> Result<ManifestLocation, CommitError> {
-        if self.attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+        let inject_conflict = self.attempts.fetch_add(1, Ordering::Relaxed) < self.conflicts;
+        if inject_conflict && matches!(self.conflict, InjectedConflict::BeforeWrite) {
             return Err(CommitError::CommitConflict);
         }
-        ConditionalPutCommitHandler
+        let location = ConditionalPutCommitHandler
             .commit(
                 manifest,
                 indices,
@@ -111,8 +153,60 @@ impl CommitHandler for ConflictOnce {
                 naming_scheme,
                 transaction,
             )
-            .await
+            .await?;
+        if inject_conflict {
+            return Err(CommitError::CommitConflict);
+        }
+        Ok(location)
     }
+}
+
+thread_local! {
+    static CONFLICT_LOGS: RefCell<Vec<(log::Level, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+struct ConflictLogger;
+
+impl log::Log for ConflictLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.target() == "lance::manifest_commit"
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            CONFLICT_LOGS.with_borrow_mut(|logs| {
+                logs.push((record.level(), record.args().to_string()));
+            });
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+// These tests use Tokio's current-thread runtime. Logging scopes from
+// parallel test cases stay on separate threads.
+async fn capture_conflict_logs<T>(
+    future: impl Future<Output = T>,
+) -> (T, Vec<(log::Level, String)>) {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        log::set_logger(&ConflictLogger).unwrap();
+        log::set_max_level(log::LevelFilter::Debug);
+    });
+    CONFLICT_LOGS.with_borrow_mut(Vec::clear);
+    let result = future.await;
+    (result, CONFLICT_LOGS.take())
+}
+
+fn assert_conflict_log(log: &(log::Level, String), level: log::Level, prefix: &str) {
+    assert_eq!(log.0, level);
+    let elapsed = log.1.strip_prefix(prefix).unwrap_or_else(|| {
+        panic!("expected log prefix {prefix:?}, got {:?}", log.1);
+    });
+    assert!(
+        elapsed.parse::<u128>().is_ok(),
+        "invalid elapsed time: {log:?}"
+    );
 }
 
 /// Model a lazy backend with two keys per listing request.
@@ -281,7 +375,7 @@ async fn standalone_migrated_commit_retains_v2_across_retries(
     migrate_scheme_to_v2(&table.state.object_store, &table.state.base)
         .await
         .unwrap();
-    let handler = Arc::new(ConflictOnce::default());
+    let handler = Arc::new(ConflictHandler::default());
     if same_handler {
         table.state.commit_handler = handler.clone();
     }
@@ -371,13 +465,15 @@ async fn standalone_append_rebases_and_retries_manifest_conflict() {
         .unwrap();
     assert_eq!(competing.version_id(), 2);
 
-    let handler = Arc::new(ConflictOnce::default());
-    let committed = CommitBuilder::new(Arc::new(initial.clone()))
-        .with_commit_handler(handler.clone())
-        .with_max_retries(2)
-        .execute(staged.clone())
-        .await
-        .unwrap();
+    let handler = Arc::new(ConflictHandler::default());
+    let (result, logs) = capture_conflict_logs(
+        CommitBuilder::new(Arc::new(initial.clone()))
+            .with_commit_handler(handler.clone())
+            .with_max_retries(2)
+            .execute(staged.clone()),
+    )
+    .await;
+    let committed = result.unwrap();
     assert_eq!(handler.attempts.load(Ordering::Relaxed), 2);
     assert_eq!(committed.version_id(), 3);
     assert_eq!(initial.version_id(), 1);
@@ -405,6 +501,144 @@ async fn standalone_append_rebases_and_retries_manifest_conflict() {
         .unwrap();
     let actual = actual["a"].as_any().downcast_ref::<Int32Array>().unwrap();
     assert_eq!(actual, &Int32Array::from(vec![0, 1, 2, 3, 4]));
+    assert_eq!(logs.len(), 1, "{logs:?}");
+    assert_conflict_log(
+        &logs[0],
+        log::Level::Debug,
+        "Manifest commit conflict retry attempts=1 versions_advanced=1 elapsed_ms=",
+    );
+}
+
+#[rstest::rstest]
+#[case::attempt_limit(false)]
+#[case::timeout(true)]
+#[tokio::test]
+async fn standalone_manifest_conflict_retry_exhaustion(#[case] timeout: bool) {
+    let initial = Arc::new(test_commit_table(2, 1).await);
+    let staged = append_transaction(&initial, "staged.lance", &[2]).await;
+    let handler = Arc::new(ConflictHandler {
+        conflicts: 2,
+        ..Default::default()
+    });
+    let builder = CommitBuilder::new(initial.clone())
+        .with_commit_handler(handler.clone())
+        .with_max_retries(2)
+        .with_retry_timeout(if timeout {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(30)
+        });
+    let (result, logs) = capture_conflict_logs(builder.execute(staged)).await;
+    let error = result.unwrap_err();
+
+    assert_eq!(initial.latest_version_id().await.unwrap(), 1);
+    assert_eq!(initial.count_rows().await.unwrap(), 2);
+    if timeout {
+        assert!(
+            matches!(error, Error::TooMuchWriteContention { .. }),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("Attempted 1 times, but failed on retry_timeout of 0.000 seconds"),
+            "{error}"
+        );
+        assert_eq!(handler.attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(logs.len(), 1, "{logs:?}");
+        assert_conflict_log(
+            &logs[0],
+            log::Level::Info,
+            "Manifest commit conflict retries exhausted reason=timeout attempts=1 versions_advanced=0 elapsed_ms=",
+        );
+    } else {
+        assert!(
+            matches!(error, Error::CommitConflict { version: 2, .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("after 2 retries"), "{error}");
+        assert_eq!(handler.attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(logs.len(), 2, "{logs:?}");
+        assert_conflict_log(
+            &logs[0],
+            log::Level::Debug,
+            "Manifest commit conflict retry attempts=1 versions_advanced=0 elapsed_ms=",
+        );
+        assert_conflict_log(
+            &logs[1],
+            log::Level::Info,
+            "Manifest commit conflict retries exhausted reason=attempt_limit attempts=2 versions_advanced=0 elapsed_ms=",
+        );
+    }
+}
+
+#[rstest::rstest]
+#[case::uncontended(InjectedConflict::BeforeWrite, 0)]
+#[case::verified(InjectedConflict::AfterWrite, 1)]
+#[case::unverifiable(InjectedConflict::AfterWriteWithoutVerification, 1)]
+#[tokio::test]
+async fn standalone_manifest_commit_emits_no_conflict_retry_without_retry_decision(
+    #[case] conflict: InjectedConflict,
+    #[case] conflicts: u32,
+) {
+    let initial = test_commit_table(2, 1).await;
+    let staged = append_transaction(&initial, "staged.lance", &[2]).await;
+    let uuid = staged.uuid.clone();
+    let handler = Arc::new(ConflictHandler {
+        conflict,
+        conflicts,
+        ..Default::default()
+    });
+    let (result, logs) = capture_conflict_logs(
+        CommitBuilder::new(Arc::new(initial.clone()))
+            .with_commit_handler(handler.clone())
+            .with_max_retries(2)
+            .execute(staged),
+    )
+    .await;
+
+    if matches!(conflict, InjectedConflict::AfterWriteWithoutVerification) {
+        let error = result.unwrap_err();
+        assert!(error.is_commit_status_unknown(), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("could not be read back for verification"),
+            "{error}"
+        );
+    } else {
+        assert_eq!(result.unwrap().version_id(), 2);
+    }
+    assert_eq!(handler.attempts.load(Ordering::Relaxed), 1);
+    assert!(logs.is_empty(), "{logs:?}");
+
+    let reopened = crate::TableBuilder::from_uri(initial.uri())
+        .with_session(initial.session())
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(reopened.version_id(), 2);
+    assert_eq!(reopened.count_rows().await.unwrap(), 3);
+    let actual = reopened
+        .take(&[0, 1, 2], &reopened.schema().project(&["a"]).unwrap())
+        .await
+        .unwrap();
+    let actual = actual["a"].as_any().downcast_ref::<Int32Array>().unwrap();
+    assert_eq!(actual, &Int32Array::from(vec![0, 1, 2]));
+    let txn_file = reopened
+        .transactions_dir()
+        .join(reopened.manifest.transaction_file.as_deref().unwrap());
+    assert!(reopened.state.object_store.exists(&txn_file).await.unwrap());
+    assert_eq!(
+        reopened
+            .read_version_transaction(2)
+            .await
+            .unwrap()
+            .transaction
+            .unwrap()
+            .uuid,
+        uuid
+    );
 }
 
 #[tokio::test]
@@ -467,7 +701,7 @@ async fn failed_resubmission_keeps_committed_transaction_file() {
     assert!(object_store.exists(&transaction_file).await.unwrap());
 
     let error = CommitBuilder::new(Arc::new(committed.clone()))
-        .with_commit_handler(Arc::new(ConflictOnce::default()))
+        .with_commit_handler(Arc::new(ConflictHandler::default()))
         .with_max_retries(1)
         .execute(staged)
         .await
@@ -512,7 +746,7 @@ async fn failed_resubmission_keeps_spilled_transaction(#[case] is_detached: bool
 
     // The resubmission writes its transaction file, then conclusively loses
     // publication at a different version and cleans up its own file.
-    let handler = Arc::new(ConflictOnce::default());
+    let handler = Arc::new(ConflictHandler::default());
     let destination = if is_detached { &initial } else { &committed };
     let error = CommitBuilder::new(Arc::new(destination.clone()))
         .with_detached(is_detached)
