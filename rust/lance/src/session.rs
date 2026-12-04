@@ -446,13 +446,14 @@ impl Session {
     }
 
     /// [`Self::with_read_memory_limit`] with a budget configured beyond its
-    /// limit, such as how many units it splits reads into.
-    pub fn with_read_memory_budget(mut self, budget: ReadMemoryBudget) -> Self {
+    /// limit, such as how many units it splits reads into, or with a budget
+    /// another session already uses, so the reads of both share one limit.
+    pub fn with_read_memory_budget(mut self, budget: impl Into<Arc<ReadMemoryBudget>>) -> Self {
         self.table_session = Arc::new(
             self.table_session
                 .as_ref()
                 .clone()
-                .with_read_budget(Arc::new(budget)),
+                .with_read_budget(budget.into()),
         );
         self
     }

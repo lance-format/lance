@@ -43,6 +43,12 @@ const UNMEASURED_DECODED_PER_RAW: f64 = 4.0;
 /// to far more than its size on disk passes the limit by only those rows.
 const PROBE_UNIT_ROWS: u64 = 128;
 
+/// A reader's first unit of unknown decoded size is measured whole, not cut
+/// to [`PROBE_UNIT_ROWS`], when its expected memory is this many times under
+/// the unit target: decoding to that many times the assumed ratio still keeps
+/// it within one unit, and a short scan is spared a second round of requests.
+const WHOLE_PROBE_HEADROOM: f64 = 16.0;
+
 /// Ranges of one fragment that a budgeted scan admits and reads together.
 pub struct ReadUnit {
     pub ranges: Vec<Range<u64>>,
@@ -135,9 +141,10 @@ pub async fn plan_units(
 /// the scan has learned how large their data decodes.
 ///
 /// Units are planned ahead with an assumed ratio for data of unknown decoded
-/// size. A reader's first such unit is split down to a small unit to measure;
-/// its next ones wait until that is measured (or dropped) and are then split
-/// to the target with the learned ratio.
+/// size. A reader's first such unit is measured: cut down to a few rows
+/// first, unless it is small already. Its next ones wait until one is
+/// measured (or dropped) and are then split to the target with the learned
+/// ratio.
 pub struct UnitSplitter {
     remaining: VecDeque<Range<u64>>,
     remaining_rows: u64,
@@ -158,6 +165,14 @@ impl UnitSplitter {
         }
     }
 
+    /// Whether the unit the gate let through is cut down to
+    /// [`PROBE_UNIT_ROWS`]: the reader's first, unless it is small already.
+    fn cuts_probe(&self, scan: &ScanBudget) -> bool {
+        let small = scan.memory(self.estimate, self.rows) * WHOLE_PROBE_HEADROOM
+            <= scan.unit_bytes() as f64;
+        !small && !scan.gate.probe_cut.swap(true, Ordering::Relaxed)
+    }
+
     /// The next unit, or `None` once every row is in a unit.
     pub async fn next_unit(
         &mut self,
@@ -171,7 +186,7 @@ impl UnitSplitter {
         if self.estimate.unknown_bytes > 0 {
             probe = scan.probe_or_wait().await;
         }
-        let rows = if probe.is_some() {
+        let rows = if probe.is_some() && self.cuts_probe(scan) {
             PROBE_UNIT_ROWS
         } else {
             rows_per_unit(self.rows, self.estimate, self.batch_size, scan)
@@ -323,6 +338,10 @@ struct StartGate {
     probing: AtomicBool,
     /// Wakes a [`UnitSplitter`] waiting for the probe.
     opened: tokio::sync::Notify,
+    /// Whether the reader has cut a unit down to measure it. It does so once:
+    /// a unit whose rows are all deleted measures nothing, and cutting every
+    /// unit after it would read the fragment a few rows at a time.
+    probe_cut: AtomicBool,
 }
 
 impl StartGate {

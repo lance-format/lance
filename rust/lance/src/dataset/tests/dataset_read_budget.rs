@@ -665,13 +665,11 @@ async fn test_limit_replaces_the_default_io_buffer() {
     assert_eq!(io_buffer_size(&dataset, &options), Some(4096));
 }
 
-/// A limit that never binds makes the storage requests an unlimited read
-/// makes, except that each scanning reader first reads a small unit of data
-/// of unknown decoded size to measure it, which may also make the rest of
-/// that fragment read their shared pages again.
+/// A limit that never binds makes exactly the storage requests an unlimited
+/// read makes.
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn test_unbinding_limit_adds_only_probe_requests(
+async fn test_unbinding_limit_adds_no_requests(
     #[values(
         Shape::Int,
         Shape::Utf8,
@@ -694,37 +692,64 @@ async fn test_unbinding_limit_adds_only_probe_requests(
     let dataset = open(&dir, Some(u64::MAX)).await;
     let (actual, io) = with_io_stats(&dataset, within(300, read_all(&dataset, 1024, rows))).await;
     assert_eq!(actual, expected);
-    // Scan, FilteredScan, LimitedScan, FragmentScan and three partitions.
-    const SCANNING_READERS: u64 = 7;
-    let known_size = matches!(
-        shape,
-        Shape::Int | Shape::Vector | Shape::LargeBinary | Shape::AllNull
-    );
-    // A reader's probe is a read of its own, after which the rest of its
-    // fragment may read their shared pages again.
-    let first_rows = |limit: Option<i64>| {
-        let mut scanner = unbudgeted.scan();
-        scanner
-            .with_fragments(vec![unbudgeted.get_fragments()[0].metadata().clone()])
-            .project(&["id", "value"])
-            .unwrap()
-            .limit(limit, None)
-            .unwrap();
-        async move { scanner.try_into_batch().await.unwrap() }
-    };
-    let (_, probe_io) = with_io_stats(&unbudgeted, first_rows(Some(128))).await;
-    let (_, fragment_io) = with_io_stats(&unbudgeted, first_rows(None)).await;
-    let allowed = if known_size {
-        0
-    } else {
-        SCANNING_READERS * (probe_io.read_iops + fragment_io.read_iops)
-    };
-    let extra = io.read_iops.saturating_sub(unbudgeted_io.read_iops);
-    assert!(
-        extra <= allowed,
-        "a limit that never binds added {extra} requests, more than {allowed}"
+    assert_eq!(
+        io.read_iops, unbudgeted_io.read_iops,
+        "a limit that never binds added requests"
     );
     assert_released(&dataset);
+}
+
+/// A fragment whose first rows are all deleted is read in a few requests:
+/// the unit cut down to measure decodes no rows, and the units after it are
+/// not cut down too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn test_deleted_rows_do_not_shrink_every_unit() {
+    const ROWS: u32 = 20_000;
+    let dir = TempStrDir::default();
+    gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .col("value", array::rand_utf8(ByteCount::from(100), false))
+        .into_dataset_with_params(
+            &dir,
+            FragmentCount::from(1),
+            FragmentRowCount::from(ROWS),
+            Some(WriteParams {
+                max_rows_per_file: ROWS as usize,
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .delete("id < 16000")
+        .await
+        .unwrap();
+    let scan = |dataset: Arc<Dataset>| async move {
+        let plan = fragment_scan(&dataset, None, LanceScanConfig::default());
+        with_io_stats(&dataset, within(300, collect(&plan))).await
+    };
+    let (expected, unbudgeted_io) = scan(open(&dir, None).await).await;
+    // A fragment many units of this limit would not be measured whole.
+    let dataset = open(&dir, Some(64 * 1024 * 1024)).await;
+    let (actual, io) = scan(dataset.clone()).await;
+    assert_eq!(by_id(actual), by_id(expected));
+    assert!(
+        io.read_iops <= unbudgeted_io.read_iops + 16,
+        "{} requests under a limit, {} without",
+        io.read_iops,
+        unbudgeted_io.read_iops
+    );
+    assert_released(&dataset);
+}
+
+/// Sessions given the same budget share one limit.
+#[test]
+fn test_sessions_share_a_budget() {
+    let budget = Arc::new(ReadMemoryBudget::new(1 << 20));
+    let first = Session::default().with_read_memory_budget(budget.clone());
+    let second = Session::default().with_read_memory_budget(budget.clone());
+    assert!(Arc::ptr_eq(first.read_budget().unwrap(), &budget));
+    assert!(Arc::ptr_eq(second.read_budget().unwrap(), &budget));
 }
 
 /// Every read path returns what it returns without a limit for any batch size,
