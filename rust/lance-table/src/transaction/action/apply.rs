@@ -32,6 +32,7 @@ use crate::feature_flags::{
     validate_paired_feature_flags, validate_written_auto_cleanup_interval,
     validate_zone_write_seeds_config,
 };
+use crate::format::clustering::{ChangedReferences, validate_clustering_of};
 use crate::format::overlay::staleness::field_affects_index;
 use crate::format::{
     BasePath, DataFile, Fragment, IndexMetadata, Manifest, ManifestBuildConfig, RowIdMeta,
@@ -324,6 +325,10 @@ pub struct WorkingManifest {
     /// actions edit this list; the assembly then prunes whatever the data
     /// actions invalidated.
     indices: Arc<Vec<IndexMetadata>>,
+    /// Labels introduced by this operation. Definitions are inherited from
+    /// the landing manifest and no action changes them, so checking these
+    /// once also validates references when an operation is replayed.
+    clustering_references: ChangedReferences,
     /// The manifest's string maps. Unlike the schema and the fragment list,
     /// these are inherited wholesale by the manifest assembly, so an edit has
     /// to be written back over the assembled manifest.
@@ -495,6 +500,7 @@ impl WorkingManifest {
             added_row_ids_without_counter: false,
             unvalidated: UnvalidatedScope::default(),
             indices: Arc::new(indices),
+            clustering_references: ChangedReferences::default(),
             new_bases: Default::default(),
             existing_base_paths: Arc::new(manifest.base_paths.clone()),
             config: Arc::new(manifest.config.clone()),
@@ -688,6 +694,8 @@ impl WorkingManifest {
         self.check_spilled_lineage_is_bound()?;
         self.check_reencodes_are_rebound()?;
         self.check_value_changes_are_restamped()?;
+        validate_clustering_of(current_manifest, &self.clustering_references)
+            .map_err(ApplyError::Rejected)?;
         let publishes_frag_reuse = self.finish_frag_reuse_history()?;
 
         let mut next_row_id = current_manifest
@@ -931,6 +939,7 @@ impl WorkingManifest {
         }
         Arc::make_mut(&mut self.touched_index_names).insert(segment.name.clone());
         Arc::make_mut(&mut self.added_index_segments).insert(segment.uuid);
+        self.clustering_references.index_segment(&segment);
         Arc::make_mut(&mut self.indices).push(segment);
         Ok(())
     }
@@ -1167,6 +1176,7 @@ impl WorkingManifest {
         } else if fragment.row_id_meta.is_some() {
             self.added_row_ids_without_counter = true;
         }
+        self.clustering_references.fragment(&fragment);
         self.unvalidated.dirty_fragments.push(fragment.id);
         Arc::make_mut(&mut self.added_fragment_order).push(AddedFragment::Present(fragment.id));
         self.fragments.insert(fragment);
@@ -2158,7 +2168,7 @@ mod tests {
         FLAG_OBJECT_METADATA, MANAGED_BLOBS_META_KEY,
     };
     use crate::format::overlay::{DataOverlayFile, OverlayCoverage};
-    use crate::format::{DataFile, ROW_LAST_UPDATED_AT_VERSION_FIELD_ID};
+    use crate::format::{ClusteringDefinition, DataFile, ROW_LAST_UPDATED_AT_VERSION_FIELD_ID};
     use crate::rowids::version::{
         LoadedRowLineage, RowDatasetVersionMeta, RowDatasetVersionSequence,
     };
@@ -2173,7 +2183,7 @@ mod tests {
     use crate::transaction::action::test_support::{
         added_field, any_deletion_file, apply, apply_after_reading, apply_with_indices,
         backed_manifest, frag_reuse, last_updated_versions, manifest_with_base, mint_base,
-        one_column_file, refresh, refresh_rows, replace_field_data,
+        one_column_file, refresh, refresh_rows, replace_field_data, unbacked_manifest,
     };
     use crate::transaction::action::{
         Action, AddBase, AddDataFile, AddField, AddFragment, AddFragmentParts, AddIndexSegment,
@@ -2311,6 +2321,111 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::retained(7, true)]
+    #[case::removed(7, false)]
+    #[case::zero(0, true)]
+    #[case::undefined(9, true)]
+    fn test_object_metadata_replay_checks_the_landing_definition(
+        #[case] clustering_id: u32,
+        #[case] retain_definition: bool,
+        #[values(false, true)] add_index: bool,
+    ) {
+        let mut read = unbacked_manifest();
+        read.clustering.push(ClusteringDefinition {
+            id: 7,
+            columns: vec![0],
+            provider: "org.example.cluster".into(),
+            version: 1,
+        });
+        read.max_clustering_id = 7;
+        let mut current = apply(&read, vec![mint_fragment(0)]).unwrap();
+        if !retain_definition {
+            current.clustering.clear();
+        }
+        let metadata = Arc::new(HashMap::from([(
+            "org.example.unknown".into(),
+            "preserved on replay".into(),
+        )]));
+        let action = if add_index {
+            Action::AddIndexSegment(
+                AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                    uuid: Uuid::from_u128(17),
+                    name: "by_a".into(),
+                    fields: vec![FieldRef::Committed(0)],
+                    covering_fields: Vec::new(),
+                    index_details: None,
+                    index_version: 1,
+                    covered_fragments: Some(vec![Ref::Committed(0)]),
+                    files: Vec::new(),
+                    base: None,
+                    created_at: None,
+                    dataset_version: None,
+                    clustering_id: Some(clustering_id),
+                    metadata: metadata.clone(),
+                    data_change: false,
+                })
+                .unwrap(),
+            )
+        } else {
+            Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+                id: Ref::Local(0),
+                physical_rows: 10,
+                row_id_meta: None,
+                last_updated_at_version_meta: None,
+                created_at_version_meta: None,
+                clustering_id: Some(clustering_id),
+                metadata: metadata.clone(),
+                data_change: true,
+            }))
+        };
+        let result = try_apply(
+            read.version,
+            Some(&read),
+            &current,
+            Vec::new(),
+            vec![action],
+            &default_build_config(),
+        );
+        if clustering_id != 7 || !retain_definition {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error, ApplyError::Rejected(Error::InvalidInput { .. })),
+                "{error:?}"
+            );
+            let error = Error::from(error);
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("references clustering definition {clustering_id}")),
+                "{error}"
+            );
+            assert!(
+                error.to_string().contains(if add_index {
+                    "index segment"
+                } else {
+                    "fragment 2"
+                }),
+                "{error}"
+            );
+            return;
+        }
+        let (next, indices) = result.unwrap();
+        assert_eq!(&next.fragments[..2], current.fragments.as_slice());
+        if add_index {
+            assert_eq!(indices.len(), 1);
+            assert_eq!(indices[0].clustering_id, Some(7));
+            assert_eq!(&indices[0].metadata, metadata.as_ref());
+            assert_eq!(indices[0].fragment_bitmap, Some([0].into_iter().collect()));
+            assert_eq!(indices[0].dataset_version, read.version);
+        } else {
+            assert_eq!(next.fragments.len(), 3);
+            assert_eq!(next.fragments[2].id, 2);
+            assert_eq!(next.fragments[2].clustering_id, Some(7));
+            assert_eq!(&next.fragments[2].metadata, metadata.as_ref());
+        }
+    }
+
     #[test]
     fn test_an_action_set_relocates_onto_a_newer_version() {
         let actions = vec![
@@ -2321,6 +2436,8 @@ mod tests {
                 row_id_meta: None,
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
+                clustering_id: None,
+                metadata: Default::default(),
                 data_change: true,
             })),
             Action::AddDataFile(
@@ -2478,6 +2595,8 @@ mod tests {
                     base: None,
                     created_at: None,
                     dataset_version: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: false,
                     minor_version: 0,
                 })
@@ -2582,6 +2701,8 @@ mod tests {
             row_id_meta: None,
             last_updated_at_version_meta: None,
             created_at_version_meta: None,
+            clustering_id: None,
+            metadata: Default::default(),
             data_change: true,
         }))
     }
@@ -3075,6 +3196,8 @@ mod tests {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 },
             ))],
@@ -3500,6 +3623,8 @@ mod tests {
             base: None,
             created_at: None,
             dataset_version: None,
+            clustering_id: None,
+            metadata: Default::default(),
             data_change: false,
             minor_version: 0,
         })
@@ -3749,6 +3874,8 @@ mod tests {
                 row_id_meta: Some(RowIdMeta::Column),
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
+                clustering_id: None,
+                metadata: Default::default(),
                 data_change: true,
             }))],
         ),
@@ -3771,6 +3898,8 @@ mod tests {
                         row_id_meta: Some(RowIdMeta::Inline(vec![0xff; 4].into())),
                         last_updated_at_version_meta: None,
                         created_at_version_meta: None,
+                        clustering_id: None,
+                        metadata: Default::default(),
                         data_change: true,
                     })),
                 ],
@@ -3849,6 +3978,8 @@ mod tests {
                         base: None,
                         created_at: None,
                         dataset_version: None,
+                        clustering_id: None,
+                        metadata: Default::default(),
                         data_change: true,
                         minor_version: 0,
                     })
@@ -3903,6 +4034,8 @@ mod tests {
                             base: None,
                             created_at: None,
                             dataset_version: None,
+                            clustering_id: None,
+                            metadata: Default::default(),
                             data_change: true,
                             minor_version: 0,
                         })

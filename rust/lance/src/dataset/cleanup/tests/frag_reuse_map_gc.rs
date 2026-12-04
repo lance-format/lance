@@ -336,6 +336,8 @@ fn composite_compaction(
                 row_id_meta: None,
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
+                clustering_id: destination.clustering_id,
+                metadata: Arc::new(destination.metadata.clone()),
                 data_change: false,
             },
         )));

@@ -100,6 +100,8 @@ fn new_fragment(data_change: bool) -> Action {
         row_id_meta: None,
         last_updated_at_version_meta: None,
         created_at_version_meta: None,
+        clustering_id: None,
+        metadata: Default::default(),
         data_change,
     }))
 }
@@ -111,6 +113,8 @@ fn new_fragment_with_row_ids(row_id_meta: RowIdMeta) -> Action {
         row_id_meta: Some(row_id_meta),
         last_updated_at_version_meta: None,
         created_at_version_meta: None,
+        clustering_id: None,
+        metadata: Default::default(),
         data_change: true,
     }))
 }
@@ -326,6 +330,8 @@ fn index_over(fragments: &[u64]) -> Operation {
             base: None,
             created_at: None,
             dataset_version: None,
+            clustering_id: None,
+            metadata: Default::default(),
             data_change: false,
             minor_version: 0,
         })
@@ -1399,6 +1405,10 @@ fn segment_parts(
         base: None,
         created_at: None,
         dataset_version: None,
+        clustering_id: None,
+        metadata: Default::default(),
+        clustering_id: None,
+        metadata: Default::default(),
         data_change: false,
         minor_version: 0,
     }
@@ -1466,6 +1476,8 @@ fn memwal_segment() -> Action {
     Action::AddIndexSegment(
         AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
             covered_fragments: None,
+            clustering_id: None,
+            metadata: Default::default(),
             data_change: true,
             ..segment_parts(MEM_WAL_INDEX_NAME, &[A], &[], &[])
         })

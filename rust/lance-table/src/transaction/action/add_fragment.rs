@@ -11,6 +11,8 @@ use crate::rowids::read_row_ids;
 use crate::rowids::version::RowDatasetVersionMeta;
 use lance_core::Result;
 use lance_core::deepsize::DeepSizeOf;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 /// The contents of an [`AddFragment`], before its caller certifies them with
 /// [`AddFragment::new_unchecked`].
@@ -51,6 +53,14 @@ pub struct AddFragmentParts {
     /// off the fragments it merged, since moving a row does not update it.
     pub last_updated_at_version_meta: Option<RowDatasetVersionMeta>,
     pub created_at_version_meta: Option<RowDatasetVersionMeta>,
+    /// The non-zero id of the clustering definition used to organize this
+    /// fragment. It must exist in the manifest being committed on top of.
+    /// `None` makes no clustering claim; replay does not remap the id.
+    pub clustering_id: Option<u32>,
+    /// Generic metadata supplied by the writer, preserved without interpreting
+    /// its keys. Empty means no metadata; replacement fragments do not inherit
+    /// entries from their sources.
+    pub metadata: Arc<HashMap<String, String>>,
     /// `false` marks a pure rearrangement, e.g. a compaction rewrite: no
     /// logical row changes, so a change-data-capture reader may skip the
     /// fragment. Its rows may only be ones moved out of fragments the same
@@ -133,8 +143,8 @@ impl AddFragment {
             physical_rows: Some(self.parts.physical_rows as usize),
             last_updated_at_version_meta: self.parts.last_updated_at_version_meta.clone(),
             created_at_version_meta: self.parts.created_at_version_meta.clone(),
-            clustering_id: None,
-            metadata: Default::default(),
+            clustering_id: self.parts.clustering_id,
+            metadata: self.parts.metadata.as_ref().clone(),
         });
         Ok(())
     }
@@ -248,8 +258,8 @@ impl From<&AddFragment> for pb_actions::AddFragment {
                     }
                 }),
             data_unchanged: !value.parts.data_change,
-            clustering_id: None,
-            metadata: Default::default(),
+            clustering_id: value.parts.clustering_id,
+            metadata: value.parts.metadata.as_ref().clone(),
         }
     }
 }
@@ -295,6 +305,8 @@ impl TryFrom<pb_actions::AddFragment> for AddFragment {
                 }
             }),
             data_change: !message.data_unchanged,
+            clustering_id: message.clustering_id,
+            metadata: Arc::new(message.metadata),
         }))
     }
 }
@@ -302,7 +314,8 @@ impl TryFrom<pb_actions::AddFragment> for AddFragment {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::IndexMetadata;
+    use crate::feature_flags::FLAG_OBJECT_METADATA;
+    use crate::format::{ClusteringDefinition, IndexMetadata};
     use crate::rowids::version::RowDatasetVersionSequence;
     use crate::rowids::write_row_ids;
     use crate::transaction::action::test_support::{
@@ -321,13 +334,36 @@ mod tests {
             row_id_meta: None,
             last_updated_at_version_meta: None,
             created_at_version_meta: None,
+            clustering_id: None,
+            metadata: Default::default(),
             data_change: true,
         }))
     }
 
-    #[test]
-    fn test_add_fragment_and_data_file_mint_ids() {
-        let manifest = unbacked_manifest();
+    #[rstest]
+    #[case::plain(None, false)]
+    #[case::clustering(Some(7), false)]
+    #[case::metadata(None, true)]
+    #[case::both(Some(7), true)]
+    fn test_add_fragment_and_data_file_mint_ids(
+        #[case] clustering_id: Option<u32>,
+        #[case] has_metadata: bool,
+    ) {
+        let mut manifest = unbacked_manifest();
+        if let Some(id) = clustering_id {
+            manifest.clustering.push(ClusteringDefinition {
+                id,
+                columns: vec![0],
+                provider: "org.example.cluster".into(),
+                version: 1,
+            });
+            manifest.max_clustering_id = id;
+        }
+        let metadata = if has_metadata {
+            HashMap::from([("org.example.unknown".into(), "fragment".into())])
+        } else {
+            HashMap::new()
+        };
         let next = apply(
             &manifest,
             vec![
@@ -337,6 +373,8 @@ mod tests {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id,
+                    metadata: Arc::new(metadata.clone()),
                     data_change: true,
                 })),
                 Action::AddDataFile(
@@ -364,6 +402,14 @@ mod tests {
         // The file's field list is stamped in from the action's refs.
         assert_eq!(minted.files[0].fields.as_ref(), &[0]);
         assert_eq!(next.max_fragment_id(), Some(1));
+        assert_eq!(minted.clustering_id, clustering_id);
+        assert_eq!(minted.metadata, metadata);
+        assert_eq!(next.fragments[0], manifest.fragments[0]);
+        assert_eq!(
+            next.writer_feature_flags & FLAG_OBJECT_METADATA != 0,
+            clustering_id.is_some() || has_metadata
+        );
+        assert_eq!(next.reader_feature_flags & FLAG_OBJECT_METADATA, 0);
     }
 
     #[test]
@@ -535,6 +581,8 @@ mod tests {
             row_id_meta: row_ids.then(|| RowIdMeta::Inline(write_row_ids(&(0..10).into()).into())),
             last_updated_at_version_meta: last_updated.then(versions),
             created_at_version_meta: created.then(versions),
+            clustering_id: None,
+            metadata: Default::default(),
             data_change,
         }))
     }
@@ -651,6 +699,10 @@ mod tests {
         let mut add = add_fragment(Ref::Local(0));
         if let Action::AddFragment(fragment) = &mut add {
             *fragment = AddFragment::new_unchecked(AddFragmentParts {
+                clustering_id: None,
+
+                metadata: Default::default(),
+
                 data_change: false,
                 ..fragment.parts().clone()
             });
