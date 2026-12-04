@@ -219,19 +219,29 @@ pub(super) async fn open_fts_segments(
 /// every fragment any segment of the index could answer from; this uses the
 /// dataset's whole current fragment set rather than tracking each query's
 /// narrower per-segment union.
-pub(super) async fn fts_row_addr_to_row_id(
+/// Whether FTS results in `address_domain` must be translated from physical
+/// row addresses to stable row IDs before returning.
+pub(super) fn fts_needs_row_addr_translation(dataset: &Dataset, address_domain: bool) -> bool {
+    dataset.manifest.uses_stable_row_ids() && address_domain
+}
+
+/// Build the `row_addr -> row_id` lookup table lazily for ONLY the fragments
+/// present in `row_addrs`, avoiding loading every fragment's `row_id_sequence`
+/// and `deletion_vector` on every bounded FTS query.
+pub(super) async fn fts_row_addr_to_row_id_for_addrs(
     dataset: &Dataset,
     address_domain: bool,
+    row_addrs: impl IntoIterator<Item = u64>,
 ) -> Result<Option<Arc<RowAddrToRowId>>> {
-    if !dataset.manifest.uses_stable_row_ids() || !address_domain {
+    if !fts_needs_row_addr_translation(dataset, address_domain) {
         return Ok(None);
     }
-    let fragment_ids = dataset
-        .manifest
-        .fragments
-        .iter()
-        .map(|fragment| fragment.id as u32)
-        .collect::<Vec<_>>();
+    let mut fragment_ids: Vec<u32> = row_addrs
+        .into_iter()
+        .map(|addr| lance_core::utils::address::RowAddress::from(addr).fragment_id())
+        .collect();
+    fragment_ids.sort_unstable();
+    fragment_ids.dedup();
     let lookup = live_row_addr_to_row_id_lookup(dataset, fragment_ids).await?;
     Ok(Some(Arc::new(lookup)))
 }
