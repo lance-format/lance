@@ -7,7 +7,7 @@
     <groupId>org.lance</groupId>
     <artifactId>lance-core</artifactId>
     <name>Lance Core</name>
-    <version>16.0.0-beta.7</version>
+    <version>16.0.0-beta.8</version>
     <packaging>jar</packaging>
 
     <description>Lance Format Java API</description>
@@ -508,7 +508,10 @@
                         <artifactId>maven-surefire-plugin</artifactId>
                         <version>3.2.5</version>
                         <configuration>
+                            <!-- Debug JNI executes Rust futures on JVM caller threads. Give the
+                                 test JVM enough stack for unoptimized native call frames. -->
                             <argLine>
+                                -Xss4m
                                 -XX:+IgnoreUnrecognizedVMOptions
                                 --add-opens=java.base/java.lang=ALL-UNNAMED
                                 --add-opens=java.base/java.lang.invoke=ALL-UNNAMED

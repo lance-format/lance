@@ -136,9 +136,29 @@ impl<'a> JsonValues<'a> {
 
     /// The values as JSON text: the input array when it already holds text,
     /// otherwise `LargeUtf8` decoded from JSONB.
+    ///
+    /// A stored value that is not a JSONB value is an error naming its row.
+    pub fn try_to_text(&self) -> Result<ArrayRef, ArrowError> {
+        match self.encoding {
+            JsonEncoding::Jsonb => Ok(Arc::new(
+                decode_jsonb_array::<i64>(self.array.as_binary())
+                    .map_err(|value| value.into_row_error("decode"))?,
+            )),
+            JsonEncoding::Text => Ok(self.array.clone()),
+        }
+    }
+
+    /// The values as JSON text; bytes that are not a JSONB value render as text.
+    #[deprecated(note = "use `try_to_text`, which rejects values that are not JSONB")]
     pub fn to_text(&self) -> ArrayRef {
         match self.encoding {
-            JsonEncoding::Jsonb => Arc::new(decode_jsonb_array::<i64>(self.array.as_binary())),
+            JsonEncoding::Jsonb => Arc::new(
+                self.array
+                    .as_binary::<i64>()
+                    .iter()
+                    .map(|value| value.map(decode_json_lossy))
+                    .collect::<GenericStringArray<i64>>(),
+            ),
             JsonEncoding::Text => self.array.clone(),
         }
     }
@@ -204,7 +224,9 @@ impl JsonArray {
         }
 
         let jsonb_bytes = self.inner.value(i);
-        Ok(decode_json(jsonb_bytes))
+        decode_json_value(jsonb_bytes).map_err(|e| {
+            ArrowError::InvalidArgumentError(format!("Failed to decode JSON in row {i}: {e}"))
+        })
     }
 
     /// Get the value at index i as raw JSONB bytes
@@ -222,9 +244,25 @@ impl JsonArray {
         Ok(select_json_path(self.inner.value(i), &path)?.map(|value| value.to_string()))
     }
 
-    /// Convert to Arrow string array (JSON as UTF-8)
+    /// Convert to an Arrow string array (JSON as UTF-8), or an error naming
+    /// the row of a value that is not JSONB.
+    pub fn try_to_arrow_json(&self) -> Result<ArrayRef, ArrowError> {
+        Ok(Arc::new(
+            decode_jsonb_array::<i32>(&self.inner)
+                .map_err(|value| value.into_row_error("decode"))?,
+        ))
+    }
+
+    /// Convert to Arrow string array (JSON as UTF-8); bytes that are not a
+    /// JSONB value render as text.
+    #[deprecated(note = "use `try_to_arrow_json`, which rejects values that are not JSONB")]
     pub fn to_arrow_json(&self) -> ArrayRef {
-        Arc::new(decode_jsonb_array::<i32>(&self.inner))
+        Arc::new(
+            self.inner
+                .iter()
+                .map(|value| value.map(decode_json_lossy))
+                .collect::<GenericStringArray<i32>>(),
+        )
     }
 
     pub fn len(&self) -> usize {
@@ -296,16 +334,28 @@ fn encode_json_text_array<O: OffsetSizeTrait>(
     })
 }
 
-fn decode_jsonb_array<O: OffsetSizeTrait>(array: &LargeBinaryArray) -> GenericStringArray<O> {
+/// Decodes every value, or reports the first that is not a JSONB value along
+/// with its row.
+fn decode_jsonb_array<O: OffsetSizeTrait>(
+    array: &LargeBinaryArray,
+) -> Result<GenericStringArray<O>, InvalidJsonValue> {
     let mut builder =
         GenericStringBuilder::<O>::with_capacity(array.len(), array.value_data().len());
-    for value in array {
+    for (index, value) in array.iter().enumerate() {
         match value {
-            Some(jsonb_bytes) => builder.append_value(decode_json(jsonb_bytes)),
+            Some(jsonb_bytes) => {
+                let text = decode_json_value(jsonb_bytes).map_err(|e| InvalidJsonValue {
+                    index: Some(index),
+                    field_names: Vec::new(),
+                    element_positions: Vec::new(),
+                    parser_error: format!("Invalid JSONB value: {e}"),
+                })?;
+                builder.append_value(text);
+            }
             None => builder.append_null(),
         }
     }
-    builder.finish()
+    Ok(builder.finish())
 }
 
 impl TryFrom<ArrayRef> for JsonArray {
@@ -343,10 +393,37 @@ pub fn encode_json(json_str: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>
     Ok(value.to_vec())
 }
 
-/// Decode JSONB bytes to JSON string
+/// Decode JSONB bytes to a JSON string.
+///
+/// Bytes that are not a JSONB value render as text, so the result may not be
+/// JSON. A caller that passes the result on as JSON uses [`try_decode_json`].
+#[deprecated(
+    since = "16.1.0",
+    note = "renders bytes that are not JSONB as text; use `try_decode_json`, which rejects them"
+)]
 pub fn decode_json(jsonb_bytes: &[u8]) -> String {
-    let raw_jsonb = lance_jsonb::RawJsonb::new(jsonb_bytes);
-    raw_jsonb.to_string()
+    decode_json_lossy(jsonb_bytes)
+}
+
+fn decode_json_lossy(jsonb_bytes: &[u8]) -> String {
+    lance_jsonb::RawJsonb::new(jsonb_bytes).to_string()
+}
+
+/// Decode one JSONB value to a JSON string.
+///
+/// Empty bytes decode to `null`: that is how a blank row is stored.
+fn decode_json_value(jsonb_bytes: &[u8]) -> std::result::Result<String, lance_jsonb::Error> {
+    if jsonb_bytes.is_empty() {
+        return Ok("null".to_string());
+    }
+    lance_jsonb::RawJsonb::new(jsonb_bytes).try_to_string()
+}
+
+/// Decode JSONB bytes to a JSON string, or an error when the bytes are not a
+/// JSONB value.
+pub fn try_decode_json(jsonb_bytes: &[u8]) -> Result<String, ArrowError> {
+    decode_json_value(jsonb_bytes)
+        .map_err(|e| ArrowError::InvalidArgumentError(format!("Invalid JSONB value: {e}")))
 }
 
 /// Parse a JSONPath expression.
@@ -515,7 +592,7 @@ impl InvalidJsonValue {
         self
     }
 
-    fn into_located_error(mut self, column_name: &str) -> ArrowError {
+    fn into_located_error(mut self, direction: &str, column_name: &str) -> ArrowError {
         self.field_names.push(column_name.to_string());
         let field_path = self
             .field_names
@@ -538,7 +615,19 @@ impl InvalidJsonValue {
             None => "in list values not referenced by any input batch row".to_string(),
         };
         ArrowError::InvalidArgumentError(format!(
-            "Failed to encode JSON in field '{field_path}' {location}: {}",
+            "Failed to {direction} JSON in field '{field_path}' {location}: {}",
+            self.parser_error
+        ))
+    }
+
+    /// The error for a value of a top-level column, which has a row but no
+    /// enclosing field to name.
+    fn into_row_error(self, direction: &str) -> ArrowError {
+        let row = self
+            .index
+            .map_or(String::new(), |row| format!(" in row {row}"));
+        ArrowError::InvalidArgumentError(format!(
+            "Failed to {direction} JSON{row}: {}",
             self.parser_error
         ))
     }
@@ -577,10 +666,10 @@ impl JsonConversionError {
         })
     }
 
-    fn into_arrow_error(self, column_name: &str) -> ArrowError {
+    fn into_arrow_error(self, direction: &str, column_name: &str) -> ArrowError {
         match self {
             Self::Arrow(error) => error,
-            Self::InvalidJson(value) => value.into_located_error(column_name),
+            Self::InvalidJson(value) => value.into_located_error(direction, column_name),
         }
     }
 }
@@ -746,9 +835,10 @@ fn convert_lance_json_array(
 ) -> Result<(ArrowField, ArrayRef, bool), JsonConversionError> {
     convert_json_array(field, array, &|field, array| {
         if is_json_field(field) {
+            let decoded = decode_jsonb_array::<i32>(array.as_binary())?;
             Ok(Some((
                 lance_json_to_arrow_json(field),
-                Arc::new(decode_jsonb_array::<i32>(array.as_binary())) as ArrayRef,
+                Arc::new(decoded) as ArrayRef,
             )))
         } else {
             Ok(None)
@@ -768,7 +858,7 @@ pub fn convert_lance_json_to_arrow(
     for (i, field) in schema.fields().iter().enumerate() {
         let column = batch.column(i);
         let (new_field, new_column, changed) = convert_lance_json_array(field, column)
-            .map_err(|e| e.into_arrow_error(field.name()))?;
+            .map_err(|e| e.into_arrow_error("decode", field.name()))?;
 
         needs_conversion |= changed;
         new_fields.push(new_field);
@@ -804,7 +894,7 @@ pub fn convert_json_columns(
     for (i, field) in schema.fields().iter().enumerate() {
         let column = batch.column(i);
         let (new_field, new_column, changed) = convert_arrow_json_array(field, column)
-            .map_err(|e| e.into_arrow_error(field.name()))?;
+            .map_err(|e| e.into_arrow_error("encode", field.name()))?;
 
         needs_conversion |= changed;
         new_fields.push(new_field);
@@ -911,8 +1001,8 @@ mod tests {
 
         assert_eq!(&from_text.to_jsonb().unwrap(), jsonb.as_binary::<i64>());
         assert_eq!(&from_jsonb.to_jsonb().unwrap(), jsonb.as_binary::<i64>());
-        assert_eq!(&from_text.to_text(), &text);
-        let decoded = from_jsonb.to_text();
+        assert_eq!(&from_text.try_to_text().unwrap(), &text);
+        let decoded = from_jsonb.try_to_text().unwrap();
         let decoded = decoded.as_string::<i64>();
         assert_eq!(decoded.value(0), r#"{"a":1}"#);
         assert!(decoded.is_null(1));
@@ -964,7 +1054,7 @@ mod tests {
             .unwrap();
         for i in 0..binary_array.len() {
             let jsonb_bytes = binary_array.value(i);
-            let decoded = decode_json(jsonb_bytes);
+            let decoded = try_decode_json(jsonb_bytes).unwrap();
             assert!(decoded.contains("name"));
         }
     }
@@ -1027,7 +1117,7 @@ mod tests {
             .as_any()
             .downcast_ref::<LargeBinaryArray>()
             .unwrap();
-        assert!(decode_json(extra.value(0)).contains("h264"));
+        assert!(try_decode_json(extra.value(0)).unwrap().contains("h264"));
         assert!(extra.is_null(1));
 
         let logical = convert_lance_json_to_arrow(&converted).unwrap();
@@ -1204,7 +1294,7 @@ mod tests {
         ])
         .unwrap();
 
-        let arrow_json = json_array.to_arrow_json();
+        let arrow_json = json_array.try_to_arrow_json().unwrap();
         assert_eq!(arrow_json.len(), 3);
         assert!(!arrow_json.is_null(0));
         assert!(arrow_json.is_null(1));
@@ -1826,21 +1916,90 @@ mod tests {
         // We don't assert on the result as the behavior depends on the jsonb library
     }
 
+    /// Bytes that are not a JSONB value fail the Result-returning read paths
+    /// with the field and row named, instead of coming back as a cell that is
+    /// not JSON. A blank value stays `null`.
+    #[test]
+    fn test_convert_lance_json_to_arrow_rejects_invalid_jsonb() {
+        let good = encode_json(r#"{"a":"hello world"}"#).unwrap();
+        let truncated = good[..12].to_vec();
+        let unreadable = [0xFFu8, 0xFE, 0x00];
+        let batch_of = |values: Vec<Option<&[u8]>>| {
+            let schema = Arc::new(Schema::new(vec![json_field("j", true)]));
+            RecordBatch::try_new(
+                schema,
+                vec![Arc::new(LargeBinaryArray::from(values)) as ArrayRef],
+            )
+            .unwrap()
+        };
+
+        let converted =
+            convert_lance_json_to_arrow(&batch_of(vec![Some(good.as_slice()), Some(&[])])).unwrap();
+        let texts = converted.column(0).as_string::<i32>();
+        assert_eq!(texts.value(0), r#"{"a":"hello world"}"#);
+        assert_eq!(texts.value(1), "null");
+
+        for (values, row) in [
+            (
+                vec![Some(good.as_slice()), Some(truncated.as_slice())],
+                "row 1",
+            ),
+            (vec![Some(unreadable.as_slice())], "row 0"),
+        ] {
+            let err = convert_lance_json_to_arrow(&batch_of(values)).unwrap_err();
+            assert!(
+                matches!(err, ArrowError::InvalidArgumentError(_)),
+                "{err:?}"
+            );
+            let message = err.to_string();
+            assert!(
+                message.contains("field 'j'") && message.contains(row),
+                "{message}"
+            );
+        }
+
+        // Inside a list, the error also names the element's position.
+        let item = json_field("item", true);
+        let schema = Arc::new(Schema::new(vec![ArrowField::new(
+            "docs",
+            DataType::List(Arc::new(item.clone())),
+            true,
+        )]));
+        let list = ListArray::new(
+            Arc::new(item),
+            OffsetBuffer::from_lengths([2]),
+            Arc::new(LargeBinaryArray::from(vec![
+                Some(good.as_slice()),
+                Some(truncated.as_slice()),
+            ])) as ArrayRef,
+            None,
+        );
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(list) as ArrayRef]).unwrap();
+        let message = convert_lance_json_to_arrow(&batch).unwrap_err().to_string();
+        assert!(
+            message.contains("field 'docs'")
+                && message.contains("row 0")
+                && message.contains("[1]"),
+            "{message}"
+        );
+    }
+
     #[test]
     fn test_decode_json_on_various_inputs() {
-        // Test decode_json with various inputs
         let valid_jsonb = encode_json(r#"{"key": "value"}"#).unwrap();
-        let decoded = decode_json(&valid_jsonb);
-        assert!(decoded.contains("key"));
+        assert!(try_decode_json(&valid_jsonb).unwrap().contains("key"));
+        assert!(decode_json_lossy(&valid_jsonb).contains("key"));
 
-        // Empty bytes - jsonb library handles this gracefully
-        let decoded_empty = decode_json(&[]);
-        // Just verify it doesn't panic
-        let _ = decoded_empty;
+        // Empty bytes are a blank row.
+        assert_eq!(try_decode_json(&[]).unwrap(), "null");
+        assert_eq!(decode_json_lossy(&[]), "null");
 
-        // Random bytes - jsonb library handles this gracefully
-        let decoded_random = decode_json(&[0xFF, 0xFE, 0x00]);
-        // Just verify it doesn't panic
-        let _ = decoded_random;
+        // Bytes that are not JSONB: an error, or the bytes as text.
+        let random = [0xFF, 0xFE, 0x00];
+        assert!(matches!(
+            try_decode_json(&random),
+            Err(ArrowError::InvalidArgumentError(_))
+        ));
+        assert_eq!(decode_json_lossy(&random), "\u{FFFD}\u{FFFD}\u{0}");
     }
 }

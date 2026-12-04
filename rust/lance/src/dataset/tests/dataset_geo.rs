@@ -247,6 +247,20 @@ async fn test_geo_rtree_index() {
         .unwrap();
 
     assert_intersects_sql(&mut dataset, true).await;
+    let stats = dataset
+        .index_scan_statistics(
+            "rtree_index",
+            crate::index::IndexScanStatisticsOptions::default().with_scalar_stats(true),
+        )
+        .await
+        .unwrap();
+    let count = stats.index_entry_count.unwrap();
+    assert_eq!(count.unit, crate::index::IndexScanEntryUnit::RTreeItem);
+    assert_eq!(count.count, num_rows as u64);
+    let tree = stats.segments[0].scalar.as_ref().unwrap();
+    assert_eq!(tree.num_pages, Some(4));
+    assert_eq!(tree.bbox_min, Some([0.0, 0.0]));
+    assert_eq!(tree.bbox_max, Some([num_rows as f64, num_rows as f64]));
 }
 
 /// Any code can build a default registry before the first index operation, as a

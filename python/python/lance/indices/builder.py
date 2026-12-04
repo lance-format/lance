@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Optional, Union
 
 import pyarrow as pa
 
+from lance.cuvs import is_cuvs_accelerator, prepare_global_ivf_pq_on_cuvs
 from lance.dependencies import numpy as np
 from lance.indices.ivf import IvfModel
 from lance.indices.pq import PqModel
@@ -112,6 +113,11 @@ class IndicesBuilder:
         fragment_ids: list[int], optional
             If provided, train using only the specified fragments from the dataset.
         """
+        if is_cuvs_accelerator(accelerator):
+            raise NotImplementedError(
+                "For accelerator='cuvs', use IndicesBuilder.prepare_global_ivf_pq "
+                "to train the IVF centroids and PQ codebook together."
+            )
         num_rows = self._count_rows(fragment_ids)
         num_partitions = self._determine_num_partitions(num_partitions, num_rows)
         self._verify_ivf_sample_rate(sample_rate, num_partitions, num_rows)
@@ -233,30 +239,50 @@ class IndicesBuilder:
         max_iters: int = 50,
         num_bits: int = 8,
         fragment_ids: Optional[list[int]] = None,
-    ) -> dict:
+    ) -> dict[str, pa.FixedSizeListArray]:
         """
-        Perform global training for IVF+PQ using existing CPU training paths and
-        return preprocessed artifacts for distributed builds.
+        Train an IVF model and PQ codebook for use in subsequent index builds.
 
         Parameters
         ----------
+        accelerator: str | torch.Device, optional
+            Uses CPU training by default. ``"cuda"`` and ``"mps"`` use PyTorch
+            for IVF training. ``"cuvs"`` uses the optional ``pylance-cuvs`` backend
+            to train both models on the current dataset snapshot.
         fragment_ids: list[int], optional
             If provided, train using only the specified fragments from the dataset.
+            cuVS requires the entire dataset snapshot.
 
         Returns
         -------
-        dict
+        dict[str, pyarrow.FixedSizeListArray]
             A dictionary with two entries:
-            - "ivf_centroids": pyarrow.FixedSizeListArray of centroids
-            - "pq_codebook": pyarrow.FixedSizeListArray of PQ codebook
-
-        Notes
-        -----
-        This method uses the existing CPU training path by delegating to
-        `IndicesBuilder.train_ivf` (indices.train_ivf_model) and
-        `IndicesBuilder.train_pq` (indices.train_pq_model). No public method
-        names elsewhere are changed.
+            - "ivf_centroids": centroids
+            - "pq_codebook": PQ codebook
         """
+        if is_cuvs_accelerator(accelerator):
+            if fragment_ids is not None:
+                raise NotImplementedError(
+                    "accelerator='cuvs' requires a whole-dataset build"
+                )
+            num_rows = self._count_rows()
+            num_partitions = self._determine_num_partitions(num_partitions, num_rows)
+            num_subvectors = self._normalize_pq_params(num_subvectors, self.dimension)
+            native_dataset = self.dataset._ds
+            return prepare_global_ivf_pq_on_cuvs(
+                native_dataset.uri,
+                self.column[0],
+                dataset_version=native_dataset.version(),
+                dimension=self.dimension,
+                distance_type=self._normalize_distance_type(distance_type),
+                num_partitions=num_partitions,
+                num_sub_vectors=num_subvectors,
+                sample_rate=sample_rate,
+                max_iters=max_iters,
+                num_bits=num_bits,
+                storage_options=native_dataset.latest_storage_options(),
+            )
+
         # Global IVF training
         ivf_model = self.train_ivf(
             num_partitions,

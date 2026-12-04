@@ -93,7 +93,7 @@ async fn read_legacy_index_values(
     let end = offset
         .checked_add(byte_length)
         .ok_or_else(|| Error::index("legacy IVF page offset overflow".to_string()))?;
-    let bytes = reader.get_range(offset..end).await?;
+    let bytes = reader.get_range_u64(offset as u64..end as u64).await?;
     let buffer = if bytes.len() < byte_length {
         arrow_buffer::Buffer::copy_bytes_bytes(bytes, byte_length)
     } else {
