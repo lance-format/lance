@@ -2762,6 +2762,7 @@ async fn test_index_scan_statistics_partial_configuration_and_open_failure() {
         index_details: Some(Arc::new(vector_index_details(
             &VectorIndexParams::ivf_flat(1, metric),
             target,
+            None,
         ))),
         index_version: IndexType::IvfFlat.version(),
         created_at: None,

@@ -12,12 +12,13 @@ use super::{
     },
 };
 use super::{
-    builder::{ExistingIndex, IvfIndexBuilder, index_type_string},
+    builder::{ExistingIndex, IvfIndexBuilder, VectorIndexBuildSummary, index_type_string},
     utils::PartitionLoadLock,
 };
 use crate::dataset::index::dataset_format_version;
 use crate::index::DatasetIndexExt;
 use crate::index::loading::DatasetIndexInternalExt;
+use crate::index::vector::coarse_quantizer::{common_fingerprint, with_fingerprint};
 use crate::index::vector::open_index_file;
 use crate::index::vector::utils::{get_vector_dim, get_vector_type};
 use crate::{
@@ -42,9 +43,9 @@ use arrow_buffer::MutableBuffer;
 use arrow_schema::{DataType, Schema};
 use async_trait::async_trait;
 use datafusion::execution::SendableRecordBatchStream;
-use futures::TryFutureExt;
+use futures::future::BoxFuture;
 use futures::{
-    Stream, TryStreamExt,
+    FutureExt, Stream, TryFutureExt, TryStreamExt,
     stream::{self, StreamExt},
 };
 use lance_arrow::*;
@@ -787,14 +788,14 @@ fn existing_index_sources(
 
 // TODO: move to `lance-index` crate.
 ///
-/// Returns (new_uuid, num_indices_merged, files)
+/// Returns the new segment UUID and its build summary.
 pub(crate) async fn optimize_vector_indices(
     dataset: Dataset,
     unindexed: Option<impl RecordBatchStream + Unpin + 'static>,
     vector_column: &str,
     logical_index: &LogicalIvfView<'_>,
     options: &OptimizeOptions,
-) -> Result<(Uuid, usize, Vec<IndexFile>)> {
+) -> Result<(Uuid, VectorIndexBuildSummary)> {
     let existing_indices = logical_index.indices().cloned().collect::<Vec<_>>();
     // Sanity check the indices
     if existing_indices.is_empty() {
@@ -896,7 +897,15 @@ pub(crate) async fn optimize_vector_indices(
 
     // never change the index version,
     // because we won't update the legacy vector index format
-    Ok((new_uuid, merged, vec![file]))
+    Ok((
+        new_uuid,
+        VectorIndexBuildSummary {
+            indices_merged: merged,
+            files: vec![file],
+            coarse_quantizer_fingerprint: None,
+            num_vectors_shuffled: 0,
+        },
+    ))
 }
 
 pub(crate) async fn optimize_vector_indices_v2(
@@ -906,7 +915,7 @@ pub(crate) async fn optimize_vector_indices_v2(
     existing_indices: &[ExistingIndex],
     options: &OptimizeOptions,
     target_partition_size: Option<usize>,
-) -> Result<(Uuid, usize, Vec<IndexFile>)> {
+) -> Result<(Uuid, VectorIndexBuildSummary)> {
     // Sanity check the indices
     if existing_indices.is_empty() {
         return Err(Error::index(
@@ -930,9 +939,11 @@ pub(crate) async fn optimize_vector_indices_v2(
     let shuffler = create_owned_ivf_shuffler(num_partitions, format_version, None)?;
 
     let (_, element_type) = get_vector_type(dataset.schema(), vector_column)?;
-    let summary = match index_type {
+    // Keep each builder's temporaries in a separate poll frame. Combining all
+    // variants in this frame can overflow a Java caller's 1 MiB stack on split.
+    let build: BoxFuture<'_, Result<VectorIndexBuildSummary>> = match index_type {
         // IVF_FLAT
-        (SubIndexType::Flat, QuantizationType::Flat) => {
+        (SubIndexType::Flat, QuantizationType::Flat) => async {
             if element_type == DataType::UInt8 {
                 IvfIndexBuilder::<FlatIndex, FlatBinQuantizer>::new_incremental(
                     dataset.clone(),
@@ -951,7 +962,7 @@ pub(crate) async fn optimize_vector_indices_v2(
                 .with_target_partition_size(target_partition_size)
                 .shuffle_data_input(unindexed)
                 .build()
-                .await?
+                .await
             } else {
                 IvfIndexBuilder::<FlatIndex, FlatQuantizer>::new_incremental(
                     dataset.clone(),
@@ -970,11 +981,12 @@ pub(crate) async fn optimize_vector_indices_v2(
                 .with_target_partition_size(target_partition_size)
                 .shuffle_data_input(unindexed)
                 .build()
-                .await?
+                .await
             }
         }
+        .boxed(),
         // IVF_FLAT (binary vectors)
-        (SubIndexType::Flat, QuantizationType::FlatBin) => {
+        (SubIndexType::Flat, QuantizationType::FlatBin) => async {
             IvfIndexBuilder::<FlatIndex, FlatBinQuantizer>::new_incremental(
                 dataset.clone(),
                 vector_column.to_owned(),
@@ -992,10 +1004,11 @@ pub(crate) async fn optimize_vector_indices_v2(
             .with_target_partition_size(target_partition_size)
             .shuffle_data_input(unindexed)
             .build()
-            .await?
+            .await
         }
+        .boxed(),
         // IVF_PQ
-        (SubIndexType::Flat, QuantizationType::Product) => {
+        (SubIndexType::Flat, QuantizationType::Product) => async {
             IvfIndexBuilder::<FlatIndex, ProductQuantizer>::new_incremental(
                 dataset.clone(),
                 vector_column.to_owned(),
@@ -1013,10 +1026,11 @@ pub(crate) async fn optimize_vector_indices_v2(
             .with_target_partition_size(target_partition_size)
             .shuffle_data_input(unindexed)
             .build()
-            .await?
+            .await
         }
+        .boxed(),
         // IVF_SQ
-        (SubIndexType::Flat, QuantizationType::Scalar) => {
+        (SubIndexType::Flat, QuantizationType::Scalar) => async {
             IvfIndexBuilder::<FlatIndex, ScalarQuantizer>::new_incremental(
                 dataset.clone(),
                 vector_column.to_owned(),
@@ -1034,9 +1048,10 @@ pub(crate) async fn optimize_vector_indices_v2(
             .with_target_partition_size(target_partition_size)
             .shuffle_data_input(unindexed)
             .build()
-            .await?
+            .await
         }
-        (SubIndexType::Flat, QuantizationType::Rabit) => {
+        .boxed(),
+        (SubIndexType::Flat, QuantizationType::Rabit) => async {
             IvfIndexBuilder::<FlatIndex, RabitQuantizer>::new_incremental(
                 dataset.clone(),
                 vector_column.to_owned(),
@@ -1054,10 +1069,11 @@ pub(crate) async fn optimize_vector_indices_v2(
             .with_target_partition_size(target_partition_size)
             .shuffle_data_input(unindexed)
             .build()
-            .await?
+            .await
         }
+        .boxed(),
         // IVF_HNSW_FLAT
-        (SubIndexType::Hnsw, QuantizationType::Flat) => {
+        (SubIndexType::Hnsw, QuantizationType::Flat) => async {
             if element_type == DataType::UInt8 {
                 IvfIndexBuilder::<HNSW, FlatBinQuantizer>::new_incremental(
                     dataset.clone(),
@@ -1076,7 +1092,7 @@ pub(crate) async fn optimize_vector_indices_v2(
                 .with_target_partition_size(target_partition_size)
                 .shuffle_data_input(unindexed)
                 .build()
-                .await?
+                .await
             } else {
                 IvfIndexBuilder::<HNSW, FlatQuantizer>::new_incremental(
                     dataset.clone(),
@@ -1095,11 +1111,12 @@ pub(crate) async fn optimize_vector_indices_v2(
                 .with_target_partition_size(target_partition_size)
                 .shuffle_data_input(unindexed)
                 .build()
-                .await?
+                .await
             }
         }
+        .boxed(),
         // IVF_HNSW_FLAT (binary vectors)
-        (SubIndexType::Hnsw, QuantizationType::FlatBin) => {
+        (SubIndexType::Hnsw, QuantizationType::FlatBin) => async {
             IvfIndexBuilder::<HNSW, FlatBinQuantizer>::new_incremental(
                 dataset.clone(),
                 vector_column.to_owned(),
@@ -1117,10 +1134,11 @@ pub(crate) async fn optimize_vector_indices_v2(
             .with_target_partition_size(target_partition_size)
             .shuffle_data_input(unindexed)
             .build()
-            .await?
+            .await
         }
+        .boxed(),
         // IVF_HNSW_SQ
-        (SubIndexType::Hnsw, QuantizationType::Scalar) => {
+        (SubIndexType::Hnsw, QuantizationType::Scalar) => async {
             IvfIndexBuilder::<HNSW, ScalarQuantizer>::new_incremental(
                 dataset.clone(),
                 vector_column.to_owned(),
@@ -1138,10 +1156,11 @@ pub(crate) async fn optimize_vector_indices_v2(
             .with_target_partition_size(target_partition_size)
             .shuffle_data_input(unindexed)
             .build()
-            .await?
+            .await
         }
+        .boxed(),
         // IVF_HNSW_PQ
-        (SubIndexType::Hnsw, QuantizationType::Product) => {
+        (SubIndexType::Hnsw, QuantizationType::Product) => async {
             IvfIndexBuilder::<HNSW, ProductQuantizer>::new_incremental(
                 dataset.clone(),
                 vector_column.to_owned(),
@@ -1159,10 +1178,11 @@ pub(crate) async fn optimize_vector_indices_v2(
             .with_target_partition_size(target_partition_size)
             .shuffle_data_input(unindexed)
             .build()
-            .await?
+            .await
         }
+        .boxed(),
         // IVF_HNSW_RQ
-        (SubIndexType::Hnsw, QuantizationType::Rabit) => {
+        (SubIndexType::Hnsw, QuantizationType::Rabit) => async {
             IvfIndexBuilder::<HNSW, RabitQuantizer>::new_incremental(
                 dataset.clone(),
                 vector_column.to_owned(),
@@ -1180,11 +1200,12 @@ pub(crate) async fn optimize_vector_indices_v2(
             .with_target_partition_size(target_partition_size)
             .shuffle_data_input(unindexed)
             .build()
-            .await?
+            .await
         }
+        .boxed(),
     };
 
-    Ok((new_uuid, summary.indices_merged, summary.files))
+    Ok((new_uuid, build.await?))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2870,6 +2891,7 @@ async fn merge_segments_inner(
         }
     }
 
+    index_details = with_fingerprint(index_details, common_fingerprint(&segments))?;
     let index_version = infer_source_index_version(&segments)?;
     let segment_uuid = Uuid::new_v4();
     let final_dir = indices_dir.clone().join(segment_uuid.to_string());

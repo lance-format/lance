@@ -69,13 +69,14 @@ use lance_linalg::distance::DistanceType;
 use lance_linalg::kernels::normalize_arrow;
 use lance_select::{RowAddrMask, RowAddrTreeMap};
 use lance_table::format::IndexMetadata;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OnceCell};
 use uuid::Uuid;
 
 use crate::dataset::Dataset;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::prefilter::lookup::PreparedRowAddrMask;
 use crate::index::prefilter::{DatasetPreFilter, mask_selects_nothing};
+use crate::index::vector::coarse_quantizer::CoarseQuantizerFingerprint;
 use crate::index::vector::ivf::VectorQueryContract;
 use crate::index::vector::utils::{get_vector_type, validate_distance_type_for};
 use crate::session::index_caches::{
@@ -156,7 +157,7 @@ async fn find_partitions_on_cpu(
         .map_err(|e| DataFusionError::Execution(format!("Failed to find partitions: {}", e)))
 }
 
-/// Holds the segments of one search to the contract of the first one opened:
+/// Holds the segments of one search to the contract of the first segment listed:
 /// merging distances ranked by different metrics or index types would rank
 /// part of the data by the wrong one, whichever path left them under one name.
 fn check_segment_contract(
@@ -189,6 +190,69 @@ fn normalize_query_for_index(index: &dyn VectorIndex, query: Query) -> DataFusio
         .0;
     query.key = key;
     Ok(query)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct IvfRoutingGroup {
+    member_uuids: Vec<Uuid>,
+}
+
+fn routing_groups(indices: &[IndexMetadata]) -> Vec<IvfRoutingGroup> {
+    let mut group_by_fingerprint =
+        HashMap::<CoarseQuantizerFingerprint, usize>::with_capacity(indices.len());
+    let mut groups = Vec::<IvfRoutingGroup>::with_capacity(indices.len());
+
+    for index in indices {
+        let Some(fingerprint) = CoarseQuantizerFingerprint::from_metadata(index) else {
+            groups.push(IvfRoutingGroup {
+                member_uuids: vec![index.uuid],
+            });
+            continue;
+        };
+
+        if let Some(group_index) = group_by_fingerprint.get(&fingerprint).copied() {
+            groups[group_index].member_uuids.push(index.uuid);
+        } else {
+            group_by_fingerprint.insert(fingerprint, groups.len());
+            groups.push(IvfRoutingGroup {
+                member_uuids: vec![index.uuid],
+            });
+        }
+    }
+
+    groups
+}
+
+fn partition_batch(
+    uuid: Uuid,
+    partitions: &UInt32Array,
+    dist_q_c: &Float32Array,
+) -> DataFusionResult<RecordBatch> {
+    let mut part_list_builder = ListBuilder::new(UInt32Builder::new()).with_field(Field::new(
+        "item",
+        DataType::UInt32,
+        false,
+    ));
+    part_list_builder.append_value(partitions.iter());
+    let partition_col = part_list_builder.finish();
+
+    let mut dist_q_c_list_builder = ListBuilder::new(Float32Builder::new()).with_field(Field::new(
+        "item",
+        DataType::Float32,
+        false,
+    ));
+    dist_q_c_list_builder.append_value(dist_q_c.iter());
+    let dist_q_c_col = dist_q_c_list_builder.finish();
+
+    let uuid_col = StringArray::from(vec![uuid.to_string()]);
+    Ok(RecordBatch::try_new(
+        KNN_PARTITION_SCHEMA.clone(),
+        vec![
+            Arc::new(partition_col),
+            Arc::new(dist_q_c_col),
+            Arc::new(uuid_col),
+        ],
+    )?)
 }
 
 /// Normalize a batch query's concatenated key for a cosine index.
@@ -1270,11 +1334,7 @@ pub fn new_knn_exec_with_refinement_cache(
     quantized_refine_factor: Option<u32>,
     refinement_cache_options: Option<QuantizedRefinementOptions>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let ivf_node = ANNIvfPartitionExec::try_new(
-        dataset.clone(),
-        indices.iter().map(|idx| idx.uuid).collect_vec(),
-        query.clone(),
-    )?;
+    let ivf_node = ANNIvfPartitionExec::try_new(dataset.clone(), indices, query.clone())?;
 
     let mut sub_index = ANNIvfSubIndexExec::try_new(
         Arc::new(ivf_node),
@@ -1301,18 +1361,17 @@ pub fn new_knn_exec_with_refinement_cache(
 ///
 /// It searches the partition IDs using the input query.
 ///
-/// It searches all index deltas in parallel.  For each delta it returns a
-/// single batch with the partition IDs and the delta index `uuid`:
+/// Segments with the same supported coarse-quantizer fingerprint are grouped.
+/// Partition ranking runs once per group and its result is reused by every
+/// member. Segments without a valid identity form independent groups. For each
+/// segment this node returns one batch with partition IDs and the index `uuid`:
 ///
 /// The number of partitions returned is at most `maximum_nprobes`.  If
 /// `maximum_nprobes` is not set, it will return all partitions.  The partitions
 /// are returned in sorted order from closest to farthest.
 ///
-/// Typically, all partition ids will be identical for each delta index (since delta
-/// indices have identical partitions) but the downstream nodes do not rely on this.
-///
-/// TODO: We may want to search the partitions once instead of once per delta index
-/// since the centroids are the same.
+/// The downstream nodes do not rely on partition IDs being identical across
+/// deltas, so missing or incompatible fingerprints preserve the original path.
 ///
 /// ```text
 /// {
@@ -1330,20 +1389,25 @@ pub struct ANNIvfPartitionExec {
     /// The UUIDs of the indices to search.
     pub index_uuids: Vec<Uuid>,
 
+    routing_groups: Vec<IvfRoutingGroup>,
+
     pub properties: Arc<PlanProperties>,
 
     pub metrics: ExecutionPlanMetricsSet,
 }
 
 impl ANNIvfPartitionExec {
-    pub fn try_new(dataset: Arc<Dataset>, index_uuids: Vec<Uuid>, query: Query) -> Result<Self> {
+    pub fn try_new(dataset: Arc<Dataset>, indices: &[IndexMetadata], query: Query) -> Result<Self> {
         let dataset_schema = dataset.schema();
         get_vector_type(dataset_schema, &query.column)?;
-        if index_uuids.is_empty() {
+        if indices.is_empty() {
             return Err(Error::execution(
                 "ANNIVFPartitionExec node: no index found for query".to_string(),
             ));
         }
+
+        let index_uuids = indices.iter().map(|index| index.uuid).collect();
+        let routing_groups = routing_groups(indices);
 
         let schema = KNN_PARTITION_SCHEMA.clone();
         let properties = Arc::new(PlanProperties::new(
@@ -1357,6 +1421,7 @@ impl ANNIvfPartitionExec {
             dataset,
             query,
             index_uuids,
+            routing_groups,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         })
@@ -1452,8 +1517,34 @@ impl ExecutionPlan for ANNIvfPartitionExec {
         metrics.deltas_searched.add(self.index_uuids.len());
         let metrics_clone = metrics.clone();
 
-        let stream = stream::iter(self.index_uuids.clone())
-            .map(move |uuid| {
+        // Share ranking, not index opens. Keep cells local to this execution so
+        // another query (or execution of this plan) cannot reuse its routing.
+        let mut routing_by_uuid = HashMap::with_capacity(self.index_uuids.len());
+        for group in &self.routing_groups {
+            let routing = Arc::new(OnceCell::new());
+            for uuid in &group.member_uuids {
+                routing_by_uuid.insert(*uuid, routing.clone());
+            }
+        }
+        let output_metrics = metrics.clone();
+        let segments = self
+            .index_uuids
+            .iter()
+            .map(|uuid| {
+                routing_by_uuid
+                    .get(uuid)
+                    .cloned()
+                    .map(|routing| (*uuid, routing))
+                    .ok_or_else(|| {
+                        DataFusionError::Internal(format!(
+                            "Missing IVF routing state for segment {uuid}"
+                        ))
+                    })
+            })
+            .collect::<DataFusionResult<Vec<_>>>()?;
+        let concurrency = self.index_uuids.len().min(target_partitions).max(1);
+        let stream = stream::iter(segments)
+            .map(move |(uuid, routing)| {
                 let query = query.clone();
                 let ds = ds.clone();
                 let metrics = metrics.clone();
@@ -1464,48 +1555,38 @@ impl ExecutionPlan for ANNIvfPartitionExec {
                         ds.open_vector_index(&query.column, &uuid, &metrics.index_metrics)
                             .await?
                     };
+                    // Routing identity does not establish index-type compatibility.
                     let contract = VectorQueryContract::of_index(index.as_ref());
-                    // Normalize cosine queries once before partition ranking.
-                    let query = normalize_query_for_index(index.as_ref(), query.clone())?;
-
-                    metrics.partitions_ranked.add(index.total_partitions());
-
-                    let (partitions, dist_q_c) = {
-                        let _timer = metrics.find_partitions_elapsed.timer();
-                        find_partitions_on_cpu(index, query).await?
-                    };
-
-                    let mut part_list_builder = ListBuilder::new(UInt32Builder::new())
-                        .with_field(Field::new("item", DataType::UInt32, false));
-                    part_list_builder.append_value(partitions.iter());
-                    let partition_col = part_list_builder.finish();
-
-                    let mut dist_q_c_list_builder = ListBuilder::new(Float32Builder::new())
-                        .with_field(Field::new("item", DataType::Float32, false));
-                    dist_q_c_list_builder.append_value(dist_q_c.iter());
-                    let dist_q_c_col = dist_q_c_list_builder.finish();
-
-                    let uuid_col = StringArray::from(vec![uuid.to_string()]);
-                    let batch = RecordBatch::try_new(
-                        KNN_PARTITION_SCHEMA.clone(),
-                        vec![
-                            Arc::new(partition_col),
-                            Arc::new(dist_q_c_col),
-                            Arc::new(uuid_col),
-                        ],
-                    )?;
-                    metrics.baseline_metrics.record_output(batch.num_rows());
+                    // The first opened member computes routing; cache errors too
+                    // so waiting members do not retry a failed ranking.
+                    let (partitions, dist_q_c) = routing
+                        .get_or_init(|| {
+                            async {
+                                let query = normalize_query_for_index(index.as_ref(), query)?;
+                                metrics.partitions_ranked.add(index.total_partitions());
+                                let _timer = metrics.find_partitions_elapsed.timer();
+                                find_partitions_on_cpu(index, query).await
+                            }
+                            .map_err(Arc::new)
+                        })
+                        .await
+                        .as_ref()
+                        .map_err(|error| DataFusionError::Shared(error.clone()))?;
+                    let batch = partition_batch(uuid, partitions, dist_q_c)?;
                     Ok::<_, DataFusionError>((batch, uuid, contract))
                 }
             })
-            .buffered(self.index_uuids.len().min(target_partitions).max(1))
+            .buffered(concurrency)
             .map({
-                // `buffered` keeps the order, so the first segment listed sets
-                // the contract.
+                // Preserve the original segment order and contract baseline,
+                // without waiting for every member of a routing group.
                 let mut first = None;
                 move |opened| {
                     let (batch, uuid, contract) = opened?;
                     check_segment_contract(&mut first, uuid, contract)?;
+                    output_metrics
+                        .baseline_metrics
+                        .record_output(batch.num_rows());
                     Ok(batch)
                 }
             })
@@ -3275,6 +3356,9 @@ impl ExecutionPlan for MultivectorScoringExec {
 }
 
 #[cfg(test)]
+mod routing_tests;
+
+#[cfg(test)]
 mod tests {
     use super::adaptive_probe::AutoProbeConfig;
     use super::*;
@@ -3301,6 +3385,7 @@ mod tests {
     use lance_datafusion::utils::FIND_PARTITIONS_ELAPSED_METRIC;
     use lance_datagen::{BatchCount, RowCount, array};
     use lance_index::optimize::OptimizeOptions;
+    use lance_index::pb::VectorIndexDetails;
     use lance_index::vector::hnsw::builder::HnswBuildParams;
     use lance_index::vector::ivf::IvfBuildParams;
     use lance_index::vector::pq::PQBuildParams;
@@ -3409,6 +3494,174 @@ mod tests {
             segment_ef: Default::default(),
             rq_graph_scoring: Default::default(),
         }
+    }
+
+    #[test]
+    fn test_coarse_quantizer_groups_are_fail_closed() {
+        fn metadata(uuid: Uuid, fingerprint: Option<Vec<u8>>) -> IndexMetadata {
+            let details = VectorIndexDetails {
+                coarse_quantizer_fingerprint: fingerprint,
+                ..Default::default()
+            };
+            IndexMetadata {
+                uuid,
+                name: "vector_idx".to_string(),
+                fields: vec![0],
+                covering_fields: vec![],
+                dataset_version: 1,
+                fragment_bitmap: None,
+                index_details: Some(Arc::new(prost_types::Any::from_msg(&details).unwrap())),
+                index_version: 1,
+                created_at: None,
+                base_id: None,
+                files: None,
+                clustering_id: None,
+                metadata: Default::default(),
+            }
+        }
+
+        let first_uuid = Uuid::new_v4();
+        let second_uuid = Uuid::new_v4();
+        let third_uuid = Uuid::new_v4();
+        let fourth_uuid = Uuid::new_v4();
+        let fingerprint = vec![7; 32];
+        let mut other = fingerprint.clone();
+        other[0] = 8;
+        let mut indices = vec![
+            metadata(first_uuid, Some(fingerprint.clone())),
+            metadata(second_uuid, Some(fingerprint)),
+            metadata(third_uuid, Some(other)),
+            metadata(fourth_uuid, None),
+            metadata(Uuid::new_v4(), Some(vec![7; 31])),
+        ];
+        let groups = routing_groups(&indices);
+
+        assert_eq!(groups.len(), 4);
+        assert_eq!(groups[0].member_uuids, vec![first_uuid, second_uuid]);
+        assert_eq!(groups[1].member_uuids, vec![third_uuid]);
+        assert_eq!(groups[2].member_uuids, vec![fourth_uuid]);
+        assert_eq!(groups[3].member_uuids, vec![indices[4].uuid]);
+
+        // Equal digests in an unknown field must not form a v1 routing group.
+        for _ in 0..2 {
+            let mut index = metadata(Uuid::new_v4(), None);
+            let any = Arc::make_mut(index.index_details.as_mut().unwrap());
+            prost::encoding::bytes::encode(1000, &vec![7; 32], &mut any.value);
+            indices.push(index);
+        }
+        let groups = routing_groups(&indices);
+        assert_eq!(groups.len(), 6);
+        assert_eq!(groups[4].member_uuids, vec![indices[5].uuid]);
+        assert_eq!(groups[5].member_uuids, vec![indices[6].uuid]);
+    }
+
+    #[rstest]
+    #[case::legacy_details(false)]
+    #[case::unknown_fingerprint_scheme(true)]
+    #[tokio::test]
+    async fn test_coarse_routing_reopened_mixed_segments(#[case] unknown_scheme: bool) {
+        let tempdir = TempStrDir::default();
+        let reader = lance_datagen::gen_batch()
+            .col(
+                "vector",
+                array::rand_vec::<Float32Type>(lance_datagen::Dimension::from(2)),
+            )
+            .into_reader_rows(RowCount::from(16), BatchCount::from(3));
+        let mut dataset = Dataset::write(
+            reader,
+            tempdir.as_str(),
+            Some(WriteParams {
+                max_rows_per_file: 16,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let centroids = array::cycle_unit_circle(2)
+            .generate_default(RowCount::from(2))
+            .unwrap();
+        let params = VectorIndexParams::with_ivf_flat_params(
+            DistanceType::L2,
+            IvfBuildParams::try_with_centroids(2, Arc::new(centroids.as_fixed_size_list().clone()))
+                .unwrap(),
+        );
+        let mut segments = Vec::with_capacity(3);
+        for fragment in dataset.get_fragments() {
+            segments.push(
+                dataset
+                    .create_index_builder(&["vector"], IndexType::Vector, &params)
+                    .name("vector_idx".to_owned())
+                    .fragments(vec![fragment.id() as u32])
+                    .execute_uncommitted()
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert_eq!(segments.len(), 3);
+        let expected = CoarseQuantizerFingerprint::from_metadata(&segments[0]).unwrap();
+        if unknown_scheme {
+            let mut details = segments[2]
+                .index_details
+                .as_ref()
+                .unwrap()
+                .to_msg::<VectorIndexDetails>()
+                .unwrap();
+            details.coarse_quantizer_fingerprint = None;
+            let mut any = prost_types::Any::from_msg(&details).unwrap();
+            // An arbitrary unknown field, not an allocation for a future format.
+            prost::encoding::bytes::encode(1000, &expected.to_bytes(), &mut any.value);
+            segments[2].index_details = Some(Arc::new(any));
+        } else {
+            segments[2].index_details = None;
+        }
+        crate::index::frag_reuse_reader::tests::persist_fixture(&mut dataset, segments).await;
+        let dataset = Dataset::open(tempdir.as_str()).await.unwrap();
+        let segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
+        assert_eq!(segments.len(), 3);
+        for segment in &segments[..2] {
+            assert_eq!(
+                CoarseQuantizerFingerprint::from_metadata(segment),
+                Some(expected)
+            );
+        }
+        assert!(CoarseQuantizerFingerprint::from_metadata(&segments[2]).is_none());
+        assert_eq!(routing_groups(&segments).len(), 2);
+
+        let query = Float32Array::from(vec![0.4, 0.6]);
+        let stats_holder = StatsHolder::default();
+        let indexed = dataset
+            .scan()
+            .nearest("vector", &query, 10)
+            .unwrap()
+            .minimum_nprobes(2)
+            .maximum_nprobes(2)
+            .project(&Vec::<String>::new())
+            .unwrap()
+            .with_row_id()
+            .scan_stats_callback(stats_holder.get_setter())
+            .try_into_batch()
+            .await
+            .unwrap();
+        let exact = dataset
+            .scan()
+            .nearest("vector", &query, 10)
+            .unwrap()
+            .use_index(false)
+            .project(&Vec::<String>::new())
+            .unwrap()
+            .with_row_id()
+            .try_into_batch()
+            .await
+            .unwrap();
+        // All-partition IVF_FLAT must retain exact recall across both groups.
+        assert_eq!(indexed.num_rows(), 10);
+        assert_eq!(
+            indexed[ROW_ID].as_primitive::<UInt64Type>().values(),
+            exact[ROW_ID].as_primitive::<UInt64Type>().values()
+        );
+        let stats = stats_holder.consume();
+        assert_eq!(stats.all_counts[PARTITIONS_RANKED_METRIC], 4);
+        assert_eq!(stats.all_counts[PARTITIONS_SEARCHED_METRIC], 6);
     }
 
     #[rstest]
@@ -6258,7 +6511,7 @@ mod tests {
             );
             assert_eq!(
                 stats.all_counts.get(PARTITIONS_RANKED_METRIC).unwrap(),
-                &(100 * num_deltas)
+                &100
             );
             assert_find_partitions_elapsed_recorded(&stats);
         }

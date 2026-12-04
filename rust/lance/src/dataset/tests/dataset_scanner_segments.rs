@@ -52,6 +52,7 @@ use crate::dataset::{Dataset, WriteParams};
 use crate::index::DatasetIndexExt;
 use crate::index::scalar::inverted::fts_index_fragment_bitmap;
 use crate::index::vector::VectorIndexParams;
+use crate::index::vector::coarse_quantizer::CoarseQuantizerFingerprint;
 use crate::io::exec::QUERY_INDEX_COL;
 use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 
@@ -2387,6 +2388,14 @@ async fn test_vector_search_refuses_segments_with_different_contracts(
     #[values(false, true)] batch: bool,
 ) {
     let (dataset, first, second) = mixed_vector_segments(second_params).await;
+    let segments = dataset.load_indices_by_name("idx").await.unwrap();
+    let first_fingerprint = CoarseQuantizerFingerprint::from_metadata(&segments[0]).unwrap();
+    let second_fingerprint = CoarseQuantizerFingerprint::from_metadata(&segments[1]).unwrap();
+    // Equal routing identities must not bypass the per-segment index-type check.
+    assert_eq!(
+        first_fingerprint == second_fingerprint,
+        mismatch == "IVF_SQ"
+    );
     let query = Float32Array::from(vec![0.5; 4]);
     let queries =
         FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.5; 8]), 4).unwrap();
