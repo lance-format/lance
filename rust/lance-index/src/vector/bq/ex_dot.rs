@@ -738,6 +738,39 @@ mod x86 {
         runs
     }
 
+    /// 64 4-bit codes from 32 bytes in pure SIMD without GPR-to-XMM crossings:
+    /// each 8-byte unit holds 8 low nibbles (dims 16u..16u+8) and 8 high nibbles (dims 16u+8..16u+16).
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn unpack_u4x4(ptr: *const u8) -> [__m128i; 4] {
+        let v0 = unsafe { _mm_loadu_si128(ptr as *const __m128i) };
+        let v1 = unsafe { _mm_loadu_si128(ptr.add(16) as *const __m128i) };
+        let mask = _mm_set1_epi8(0x0f);
+        let lo0 = _mm_and_si128(v0, mask);
+        let hi0 = _mm_and_si128(_mm_srli_epi16::<4>(v0), mask);
+        let lo1 = _mm_and_si128(v1, mask);
+        let hi1 = _mm_and_si128(_mm_srli_epi16::<4>(v1), mask);
+        [
+            _mm_unpacklo_epi64(lo0, hi0),
+            _mm_unpackhi_epi64(lo0, hi0),
+            _mm_unpacklo_epi64(lo1, hi1),
+            _mm_unpackhi_epi64(lo1, hi1),
+        ]
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn unpack_u8x4(ptr: *const u8) -> [__m128i; 4] {
+        unsafe {
+            [
+                _mm_loadu_si128(ptr as *const __m128i),
+                _mm_loadu_si128(ptr.add(16) as *const __m128i),
+                _mm_loadu_si128(ptr.add(32) as *const __m128i),
+                _mm_loadu_si128(ptr.add(48) as *const __m128i),
+            ]
+        }
+    }
+
     #[inline]
     #[target_feature(enable = "sse2")]
     unsafe fn unpack_u8x16(ptr: *const u8) -> [__m128i; 1] {
@@ -923,20 +956,158 @@ mod x86 {
     x86_dot_kernel!(dot_u1_avx2, EX_DOT_U1_AVX2, unpack_u1, 1, 1);
     x86_dot_kernel!(dot_u2_avx2, EX_DOT_U2_AVX2, unpack_u2, 2, 4);
     x86_dot_kernel!(dot_u3_avx2, EX_DOT_U3_AVX2, unpack_u3, 3, 4);
-    x86_dot_kernel!(dot_u4_avx2, EX_DOT_U4_AVX2, unpack_u4, 4, 1);
+    x86_dot_kernel!(dot_u4_avx2, EX_DOT_U4_AVX2, unpack_u4x4, 4, 4);
     x86_dot_kernel!(dot_u5_avx2, EX_DOT_U5_AVX2, unpack_u5, 5, 4);
     x86_dot_kernel!(dot_u6_avx2, EX_DOT_U6_AVX2, unpack_u6, 6, 4);
     x86_dot_kernel!(dot_u7_avx2, EX_DOT_U7_AVX2, unpack_u7, 7, 4);
     x86_dot_kernel!(dot_u8_avx2, EX_DOT_U8_AVX2, unpack_u8x16, 8, 1);
 
-    x86_dot_kernel_avx512!(dot_u1_avx512, EX_DOT_U1_AVX512, unpack_u1, 1, 1);
+    lance_core::target_kernel! {
+        #[target_features("avx512f")]
+        #[candidate(pub(super) EX_DOT_U1_AVX512: ExDotKernelFn)]
+        fn dot_u1_avx512(ex_query: &[f32], codes: &[u8]) -> f32 {
+            debug_assert_eq!(ex_query.len() % super::EX_DOT_BLOCK_DIMS, 0);
+            debug_assert!(codes.len() * 8 <= ex_query.len());
+
+            let groups = ex_query.len() / 16;
+            let full_groups = (codes.len() / 2).min(groups);
+            let mut acc0 = _mm512_setzero_ps();
+            let mut acc1 = _mm512_setzero_ps();
+            let mut group = 0usize;
+            while group + 4 <= full_groups {
+                unsafe {
+                    let word = (codes.as_ptr().add(group * 2) as *const u64).read_unaligned();
+                    let qptr = ex_query.as_ptr().add(group * 16);
+                    acc0 = _mm512_mask_add_ps(acc0, word as u16, acc0, _mm512_loadu_ps(qptr));
+                    acc1 = _mm512_mask_add_ps(
+                        acc1,
+                        (word >> 16) as u16,
+                        acc1,
+                        _mm512_loadu_ps(qptr.add(16)),
+                    );
+                    acc0 = _mm512_mask_add_ps(
+                        acc0,
+                        (word >> 32) as u16,
+                        acc0,
+                        _mm512_loadu_ps(qptr.add(32)),
+                    );
+                    acc1 = _mm512_mask_add_ps(
+                        acc1,
+                        (word >> 48) as u16,
+                        acc1,
+                        _mm512_loadu_ps(qptr.add(48)),
+                    );
+                }
+                group += 4;
+            }
+            while group < full_groups {
+                unsafe {
+                    let mask = (codes.as_ptr().add(group * 2) as *const u16).read_unaligned();
+                    let q = _mm512_loadu_ps(ex_query.as_ptr().add(group * 16));
+                    if group % 2 == 0 {
+                        acc0 = _mm512_mask_add_ps(acc0, mask, acc0, q);
+                    } else {
+                        acc1 = _mm512_mask_add_ps(acc1, mask, acc1, q);
+                    }
+                }
+                group += 1;
+            }
+            let consumed = full_groups * 2;
+            if consumed < codes.len() && full_groups < groups {
+                let mask = codes[consumed] as u16;
+                unsafe {
+                    let q = _mm512_loadu_ps(ex_query.as_ptr().add(full_groups * 16));
+                    if full_groups % 2 == 0 {
+                        acc0 = _mm512_mask_add_ps(acc0, mask, acc0, q);
+                    } else {
+                        acc1 = _mm512_mask_add_ps(acc1, mask, acc1, q);
+                    }
+                }
+            }
+            _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1))
+        }
+    }
     x86_dot_kernel_avx512!(dot_u2_avx512, EX_DOT_U2_AVX512, unpack_u2, 2, 4);
     x86_dot_kernel_avx512!(dot_u3_avx512, EX_DOT_U3_AVX512, unpack_u3, 3, 4);
-    x86_dot_kernel_avx512!(dot_u4_avx512, EX_DOT_U4_AVX512, unpack_u4, 4, 1);
+    lance_core::target_kernel! {
+        #[target_features("avx512f")]
+        #[candidate(pub(super) EX_DOT_U4_AVX512: ExDotKernelFn)]
+        fn dot_u4_avx512(ex_query: &[f32], codes: &[u8]) -> f32 {
+            debug_assert_eq!(ex_query.len() % super::EX_DOT_BLOCK_DIMS, 0);
+            debug_assert!(codes.len() * 2 <= ex_query.len());
+
+            // Process 64 dims (32 bytes) per iteration using pure-SIMD nibble
+            // unpacking, keeping the exact 2-chain reduction order (even runs
+            // in acc[0], odd runs in acc[1]) for bit-exact parity with prefix
+            // kernels.
+            let blocks = ex_query.len() / 64;
+            let full_blocks = (codes.len() / 32).min(blocks);
+            let mut acc = [_mm512_setzero_ps(); 2];
+            for block in 0..full_blocks {
+                let runs = unsafe { unpack_u4x4(codes.as_ptr().add(block * 32)) };
+                let qptr = unsafe { ex_query.as_ptr().add(block * 64) };
+                unsafe {
+                    fma16_avx512(runs[0], qptr, &mut acc[0]);
+                    fma16_avx512(runs[1], qptr.add(16), &mut acc[1]);
+                    fma16_avx512(runs[2], qptr.add(32), &mut acc[0]);
+                    fma16_avx512(runs[3], qptr.add(48), &mut acc[1]);
+                }
+            }
+            let consumed = full_blocks * 32;
+            if consumed < codes.len() && full_blocks < blocks {
+                let mut padded = [0u8; 32];
+                padded[..codes.len() - consumed].copy_from_slice(&codes[consumed..]);
+                let runs = unsafe { unpack_u4x4(padded.as_ptr()) };
+                let qptr = unsafe { ex_query.as_ptr().add(full_blocks * 64) };
+                unsafe {
+                    fma16_avx512(runs[0], qptr, &mut acc[0]);
+                    fma16_avx512(runs[1], qptr.add(16), &mut acc[1]);
+                    fma16_avx512(runs[2], qptr.add(32), &mut acc[0]);
+                    fma16_avx512(runs[3], qptr.add(48), &mut acc[1]);
+                }
+            }
+            _mm512_reduce_add_ps(_mm512_add_ps(acc[0], acc[1]))
+        }
+    }
     x86_dot_kernel_avx512!(dot_u5_avx512, EX_DOT_U5_AVX512, unpack_u5, 5, 4);
     x86_dot_kernel_avx512!(dot_u6_avx512, EX_DOT_U6_AVX512, unpack_u6, 6, 4);
     x86_dot_kernel_avx512!(dot_u7_avx512, EX_DOT_U7_AVX512, unpack_u7, 7, 4);
-    x86_dot_kernel_avx512!(dot_u8_avx512, EX_DOT_U8_AVX512, unpack_u8x16, 8, 1);
+    lance_core::target_kernel! {
+        #[target_features("avx512f")]
+        #[candidate(pub(super) EX_DOT_U8_AVX512: ExDotKernelFn)]
+        fn dot_u8_avx512(ex_query: &[f32], codes: &[u8]) -> f32 {
+            debug_assert_eq!(ex_query.len() % super::EX_DOT_BLOCK_DIMS, 0);
+            debug_assert!(codes.len() <= ex_query.len());
+
+            let blocks = ex_query.len() / 64;
+            let full_blocks = (codes.len() / 64).min(blocks);
+            let mut acc = [_mm512_setzero_ps(); 2];
+            for block in 0..full_blocks {
+                let runs = unsafe { unpack_u8x4(codes.as_ptr().add(block * 64)) };
+                let qptr = unsafe { ex_query.as_ptr().add(block * 64) };
+                unsafe {
+                    fma16_avx512(runs[0], qptr, &mut acc[0]);
+                    fma16_avx512(runs[1], qptr.add(16), &mut acc[1]);
+                    fma16_avx512(runs[2], qptr.add(32), &mut acc[0]);
+                    fma16_avx512(runs[3], qptr.add(48), &mut acc[1]);
+                }
+            }
+            let consumed = full_blocks * 64;
+            if consumed < codes.len() && full_blocks < blocks {
+                let mut padded = [0u8; 64];
+                padded[..codes.len() - consumed].copy_from_slice(&codes[consumed..]);
+                let runs = unsafe { unpack_u8x4(padded.as_ptr()) };
+                let qptr = unsafe { ex_query.as_ptr().add(full_blocks * 64) };
+                unsafe {
+                    fma16_avx512(runs[0], qptr, &mut acc[0]);
+                    fma16_avx512(runs[1], qptr.add(16), &mut acc[1]);
+                    fma16_avx512(runs[2], qptr.add(32), &mut acc[0]);
+                    fma16_avx512(runs[3], qptr.add(48), &mut acc[1]);
+                }
+            }
+            _mm512_reduce_add_ps(_mm512_add_ps(acc[0], acc[1]))
+        }
+    }
 
     /// 16 8-bit codes from one 16-dim group of two 4-bit planes, combined
     /// with scalar integer ops (runs on the scalar ports, overlapping the

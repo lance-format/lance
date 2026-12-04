@@ -2307,13 +2307,32 @@ fn smallest_nprobes(
     dists: Vec<f32>,
     nprobes: usize,
 ) -> arrow::error::Result<(UInt32Array, Float32Array)> {
-    // TODO: use heap to just keep nprobes smallest values.
-    let dists_arr = Float32Array::from(dists);
-    let indices = sort_to_indices(&dists_arr, None, Some(nprobes))?;
-    let dists = arrow::compute::take(&dists_arr, &indices, None)?
-        .as_primitive::<Float32Type>()
-        .clone();
-    Ok((indices, dists))
+    let n = dists.len();
+    let k = nprobes.min(n);
+    if k == 0 {
+        return Ok((
+            UInt32Array::from(Vec::<u32>::new()),
+            Float32Array::from(Vec::<f32>::new()),
+        ));
+    }
+    let mut pairs: Vec<(f32, u32)> = dists
+        .into_iter()
+        .enumerate()
+        .map(|(idx, d)| (d, idx as u32))
+        .collect();
+    let cmp = |a: &(f32, u32), b: &(f32, u32)| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1));
+    if k < n {
+        pairs.select_nth_unstable_by(k - 1, cmp);
+        pairs.truncate(k);
+    }
+    pairs.sort_unstable_by(cmp);
+    let mut indices = Vec::with_capacity(k);
+    let mut sorted_dists = Vec::with_capacity(k);
+    for (d, idx) in pairs {
+        indices.push(idx);
+        sorted_dists.push(d);
+    }
+    Ok((UInt32Array::from(indices), Float32Array::from(sorted_dists)))
 }
 
 /// `Dot` distances from `query` to every centroid, through the AMX-FP16 kernel,

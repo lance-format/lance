@@ -428,7 +428,11 @@ impl Dot for f32 {
 
     fn dot_batch_into(x: &[Self], batch: &[Self], dimension: usize, output: &mut [f32]) {
         assert_batch_output_layout(x.len(), batch.len(), dimension, output.len());
-        DOT_F32_BATCH.get().call(x, batch, dimension, output);
+        if dimension > 16 {
+            DOT_F32_BATCH_WIDE.get().call(x, batch, dimension, output);
+        } else {
+            DOT_F32_BATCH.get().call(x, batch, dimension, output);
+        }
     }
 
     fn dot_pair_batch_into(x: &[Self], batch: &[Self], dimension: usize, output: &mut [f32]) {
@@ -465,6 +469,25 @@ lance_core::dispatch! {
         {
             &[
                 x86::DOT_F32_BATCH_AVX_FMA,
+                x86::DOT_F32_BATCH_AVX,
+                DOT_F32_BATCH_SCALAR,
+            ]
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            &[DOT_F32_BATCH_SCALAR]
+        }
+    };
+}
+
+lance_core::dispatch! {
+    /// Wide batch dot-product dispatch for `dimension > 16`.
+    static DOT_F32_BATCH_WIDE: Dispatch<BatchKernel> = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            &[
+                x86::DOT_F32_BATCH_WIDE_AVX512,
+                x86::DOT_F32_BATCH_WIDE_AVX_FMA,
                 x86::DOT_F32_BATCH_AVX,
                 DOT_F32_BATCH_SCALAR,
             ]
@@ -650,6 +673,124 @@ mod x86 {
     use crate::simd::f64::{f64x4, f64x8};
     use crate::simd::x86::hsum256_ps;
     use crate::simd::{FloatSimd, SIMD};
+
+    lance_core::target_kernel! {
+        #[target_features("avx512f")]
+        #[candidate(pub(super) DOT_F32_BATCH_WIDE_AVX512: BatchKernel)]
+        /// 4-row tiled AVX-512 FMA dot-product batch kernel for `dimension > 16`.
+        pub(super) fn dot_batch_f32_wide_avx512(
+            x: &[f32],
+            batch: &[f32],
+            dimension: usize,
+            output: &mut [f32],
+        ) {
+            let unrolled_len = (dimension / 16) * 16;
+            let num_rows = output.len();
+            let mut row = 0;
+            while row + 4 <= num_rows {
+                let mut acc0 = _mm512_setzero_ps();
+                let mut acc1 = _mm512_setzero_ps();
+                let mut acc2 = _mm512_setzero_ps();
+                let mut acc3 = _mm512_setzero_ps();
+                let y0 = &batch[row * dimension..(row + 1) * dimension];
+                let y1 = &batch[(row + 1) * dimension..(row + 2) * dimension];
+                let y2 = &batch[(row + 2) * dimension..(row + 3) * dimension];
+                let y3 = &batch[(row + 3) * dimension..(row + 4) * dimension];
+                for i in (0..unrolled_len).step_by(16) {
+                    unsafe {
+                        let q = _mm512_loadu_ps(x.as_ptr().add(i));
+                        acc0 = _mm512_fmadd_ps(q, _mm512_loadu_ps(y0.as_ptr().add(i)), acc0);
+                        acc1 = _mm512_fmadd_ps(q, _mm512_loadu_ps(y1.as_ptr().add(i)), acc1);
+                        acc2 = _mm512_fmadd_ps(q, _mm512_loadu_ps(y2.as_ptr().add(i)), acc2);
+                        acc3 = _mm512_fmadd_ps(q, _mm512_loadu_ps(y3.as_ptr().add(i)), acc3);
+                    }
+                }
+                let mut s0 = _mm512_reduce_add_ps(acc0);
+                let mut s1 = _mm512_reduce_add_ps(acc1);
+                let mut s2 = _mm512_reduce_add_ps(acc2);
+                let mut s3 = _mm512_reduce_add_ps(acc3);
+                for i in unrolled_len..dimension {
+                    let q = x[i];
+                    s0 += q * y0[i];
+                    s1 += q * y1[i];
+                    s2 += q * y2[i];
+                    s3 += q * y3[i];
+                }
+                output[row] = s0;
+                output[row + 1] = s1;
+                output[row + 2] = s2;
+                output[row + 3] = s3;
+                row += 4;
+            }
+            for (distance, y) in output[row..]
+                .iter_mut()
+                .zip(batch[row * dimension..].chunks_exact(dimension))
+            {
+                *distance = dot_f32_avx512(x, y);
+            }
+        }
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("avx", "fma")]
+        #[candidate(pub(super) DOT_F32_BATCH_WIDE_AVX_FMA: BatchKernel)]
+        /// 4-row tiled AVX+FMA dot-product batch kernel for `dimension > 16`.
+        pub(super) fn dot_batch_f32_wide_avx_fma(
+            x: &[f32],
+            batch: &[f32],
+            dimension: usize,
+            output: &mut [f32],
+        ) {
+            let unrolled_len = (dimension / 8) * 8;
+            let num_rows = output.len();
+            let mut row = 0;
+            while row + 4 <= num_rows {
+                let mut acc0 = _mm256_setzero_ps();
+                let mut acc1 = _mm256_setzero_ps();
+                let mut acc2 = _mm256_setzero_ps();
+                let mut acc3 = _mm256_setzero_ps();
+                let y0 = &batch[row * dimension..(row + 1) * dimension];
+                let y1 = &batch[(row + 1) * dimension..(row + 2) * dimension];
+                let y2 = &batch[(row + 2) * dimension..(row + 3) * dimension];
+                let y3 = &batch[(row + 3) * dimension..(row + 4) * dimension];
+                for i in (0..unrolled_len).step_by(8) {
+                    unsafe {
+                        let q = _mm256_loadu_ps(x.as_ptr().add(i));
+                        acc0 = _mm256_fmadd_ps(q, _mm256_loadu_ps(y0.as_ptr().add(i)), acc0);
+                        acc1 = _mm256_fmadd_ps(q, _mm256_loadu_ps(y1.as_ptr().add(i)), acc1);
+                        acc2 = _mm256_fmadd_ps(q, _mm256_loadu_ps(y2.as_ptr().add(i)), acc2);
+                        acc3 = _mm256_fmadd_ps(q, _mm256_loadu_ps(y3.as_ptr().add(i)), acc3);
+                    }
+                }
+                let (mut s0, mut s1, mut s2, mut s3) = unsafe {
+                    (
+                        hsum256_ps(acc0),
+                        hsum256_ps(acc1),
+                        hsum256_ps(acc2),
+                        hsum256_ps(acc3),
+                    )
+                };
+                for i in unrolled_len..dimension {
+                    let q = x[i];
+                    s0 += q * y0[i];
+                    s1 += q * y1[i];
+                    s2 += q * y2[i];
+                    s3 += q * y3[i];
+                }
+                output[row] = s0;
+                output[row + 1] = s1;
+                output[row + 2] = s2;
+                output[row + 3] = s3;
+                row += 4;
+            }
+            for (distance, y) in output[row..]
+                .iter_mut()
+                .zip(batch[row * dimension..].chunks_exact(dimension))
+            {
+                *distance = dot_f32_avx_fma(x, y);
+            }
+        }
+    }
 
     lance_core::target_kernel! {
         #[target_features("avx", "fma")]
