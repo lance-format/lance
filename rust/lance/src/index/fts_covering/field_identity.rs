@@ -1,16 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::{borrow::Cow, collections::HashSet};
+use std::{borrow::Cow, collections::HashSet, sync::Arc};
 
 use lance_core::cache::CacheKey;
 use lance_core::datatypes::Schema;
+use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_index::scalar::{IndexStore, inverted::COVERING_SOURCE, lance_format::LanceIndexStore};
 use lance_table::format::{IndexMetadata, is_detached_version};
-use lance_table::transaction::{Operation, action::Action};
+use lance_table::transaction::{Operation, Transaction, action::Action};
 use lance_table_runtime::caches::ManifestTransactionKey;
 
-use crate::{Dataset, Error, Result, dataset::index::LanceIndexStoreExt};
+use roaring::RoaringBitmap;
+
+use crate::{
+    Dataset, Error, Result, dataset::index::LanceIndexStoreExt,
+    index::provenance::changed_field_fragments,
+};
 
 /// A version number alone can also refer to an independently written branch.
 pub(in crate::index) async fn source_snapshot(dataset: &Dataset) -> Result<Option<String>> {
@@ -21,10 +27,31 @@ pub(in crate::index) async fn source_snapshot(dataset: &Dataset) -> Result<Optio
         .map(|tx| format!("{}/{}", dataset.manifest.version, tx.uuid)))
 }
 
+pub(super) enum FieldBinding {
+    Unverified,
+    Verified { stale_fragments: RoaringBitmap },
+}
+
+impl FieldBinding {
+    pub(super) fn covers(&self, segment: &IndexMetadata) -> bool {
+        matches!(self, Self::Verified { stale_fragments } if segment.fragment_bitmap.as_ref()
+            .is_some_and(|fragments| fragments.is_disjoint(stale_fragments)))
+    }
+}
+
+impl DeepSizeOf for FieldBinding {
+    fn deep_size_of_children(&self, _: &mut Context) -> usize {
+        match self {
+            Self::Unverified => 0,
+            Self::Verified { stale_fragments } => stale_fragments.serialized_size(),
+        }
+    }
+}
+
 struct FieldBindingKey(String);
 
 impl CacheKey for FieldBindingKey {
-    type ValueType = bool;
+    type ValueType = FieldBinding;
     fn key(&self) -> Cow<'_, str> {
         Cow::Borrowed(&self.0)
     }
@@ -35,17 +62,17 @@ impl CacheKey for FieldBindingKey {
 
 /// Consult the source that supplied the values, even if promotion advanced dataset_version.
 /// Cache the result under the held manifest's publication, independently of the payload cache.
-pub(super) async fn fields_survived(
+pub(super) async fn field_binding(
     dataset: &Dataset,
     source: &str,
     ids: &[i32],
     cache_only: bool,
-) -> Result<bool> {
+) -> Result<Arc<FieldBinding>> {
     let Some((version, uuid)) = source.split_once('/') else {
-        return Ok(false);
+        return Ok(Arc::new(FieldBinding::Unverified));
     };
     let Ok(version) = version.parse::<u64>() else {
-        return Ok(false);
+        return Ok(Arc::new(FieldBinding::Unverified));
     };
     let current = dataset.manifest.version;
     if version == 0
@@ -55,7 +82,7 @@ pub(super) async fn fields_survived(
             .iter()
             .any(|id| dataset.schema().field_by_id(*id).is_none())
     {
-        return Ok(false);
+        return Ok(Arc::new(FieldBinding::Unverified));
     }
     let verify = || verify_lineage(dataset, version, uuid, ids);
     let state = &dataset.table_state;
@@ -68,17 +95,17 @@ pub(super) async fn fields_survived(
                 .metadata_cache
                 .get_with_key(&key)
                 .await
-                .is_some_and(|valid| *valid));
+                .unwrap_or_else(|| Arc::new(FieldBinding::Unverified)));
         }
-        return Ok(*state
+        return state
             .metadata_cache
             .get_or_insert_with_key(key, verify)
-            .await?);
+            .await;
     }
     if cache_only {
-        return Ok(false);
+        return Ok(Arc::new(FieldBinding::Unverified));
     }
-    verify().await
+    verify().await.map(Arc::new)
 }
 
 fn same_types(schema: &Schema, current: &Schema, ids: &[i32]) -> bool {
@@ -90,21 +117,32 @@ fn same_types(schema: &Schema, current: &Schema, ids: &[i32]) -> bool {
     })
 }
 
-async fn verify_lineage(dataset: &Dataset, source: u64, uuid: &str, ids: &[i32]) -> Result<bool> {
-    let mut cursor = dataset.manifest.version;
-    let Some(mut transaction) = dataset.read_transaction().await? else {
-        return Ok(false);
+async fn verify_lineage(
+    dataset: &Dataset,
+    source: u64,
+    uuid: &str,
+    ids: &[i32],
+) -> Result<FieldBinding> {
+    let cursor = dataset.manifest.version;
+    let Some(transaction) = dataset.read_transaction().await? else {
+        return Ok(FieldBinding::Unverified);
     };
     if cursor == source {
-        return Ok(transaction.uuid == uuid);
+        return Ok(if transaction.uuid == uuid {
+            FieldBinding::Verified {
+                stale_fragments: RoaringBitmap::new(),
+            }
+        } else {
+            FieldBinding::Unverified
+        });
     }
     if is_detached_version(cursor) || is_detached_version(source) {
-        return Ok(false);
+        return Ok(FieldBinding::Unverified);
     }
     let built = match dataset.checkout_version(source).await {
         Ok(snapshot) => snapshot,
         Err(e) if e.is_not_found() || matches!(e, Error::DatasetNotFound { .. }) => {
-            return Ok(false);
+            return Ok(FieldBinding::Unverified);
         }
         Err(e) => return Err(e),
     };
@@ -114,13 +152,25 @@ async fn verify_lineage(dataset: &Dataset, source: u64, uuid: &str, ids: &[i32])
             .await?
             .is_some_and(|tx| tx.uuid == uuid)
     {
-        return Ok(false);
+        return Ok(FieldBinding::Unverified);
     }
-    if built.manifest.uses_non_reusable_field_ids()
-        && dataset.manifest.uses_non_reusable_field_ids()
-    {
-        return Ok(true);
+    let non_reusable = built.manifest.uses_non_reusable_field_ids()
+        && dataset.manifest.uses_non_reusable_field_ids();
+    if !non_reusable && !legacy_fields_survived(dataset, source, transaction, ids).await? {
+        return Ok(FieldBinding::Unverified);
     }
+    Ok(FieldBinding::Verified {
+        stale_fragments: changed_field_fragments(&built, dataset, ids),
+    })
+}
+
+async fn legacy_fields_survived(
+    dataset: &Dataset,
+    source: u64,
+    mut transaction: Transaction,
+    ids: &[i32],
+) -> Result<bool> {
+    let mut cursor = dataset.manifest.version;
     loop {
         cursor = match &transaction.operation {
             // Restore inherits the target's schema, skipping the discarded history.
@@ -169,9 +219,9 @@ async fn verify_lineage(dataset: &Dataset, source: u64, uuid: &str, ids: &[i32])
     }
 }
 
-pub(in crate::index) async fn validate_staged_fields(
+pub(in crate::index) async fn reconcile_staged_fields(
     dataset: &Dataset,
-    segment: &IndexMetadata,
+    segment: &mut IndexMetadata,
 ) -> Result<()> {
     if super::stored_fields(segment).is_none() {
         return Ok(());
@@ -182,37 +232,38 @@ pub(in crate::index) async fn validate_staged_fields(
             segment.uuid, dataset.manifest.version
         ))
     };
-    let ids = segment.dependency_fields();
-    if let Some(source) = segment.metadata.get(COVERING_SOURCE) {
-        if fields_survived(dataset, source, &ids, false).await? {
-            return Ok(());
-        }
-        return Err(unverified());
-    }
-
-    // A third-party descriptor can advance dataset_version during promotion or omit
-    // the build hint. Check the keyed field at its declared build version and each
-    // distinct snapshot that actually supplied a document file.
-    let built = dataset.checkout_version(segment.dataset_version).await?;
-    let mut sources = HashSet::from([source_snapshot(&built).await?.ok_or_else(unverified)?]);
-    let store = LanceIndexStore::from_dataset_for_existing(dataset, segment).await?;
-    for file in store.list_files_with_sizes().await? {
-        if file.path.ends_with("_docs.lance") {
-            let docs = store.open_index_file(&file.path).await?;
-            if docs.schema().metadata.contains_key("covering_field_ids") {
-                sources.insert(
-                    docs.schema()
-                        .metadata
-                        .get(COVERING_SOURCE)
-                        .ok_or_else(unverified)?
-                        .clone(),
-                );
+    let ids = segment.dependency_fields().into_owned();
+    let sources = if let Some(source) = segment.metadata.get(COVERING_SOURCE) {
+        HashSet::from([source.clone()])
+    } else {
+        // A publisher can advance dataset_version or omit the build hint.
+        // Check every snapshot that supplied a physical documents file.
+        let built = dataset.checkout_version(segment.dataset_version).await?;
+        let mut sources = HashSet::from([source_snapshot(&built).await?.ok_or_else(unverified)?]);
+        let store = LanceIndexStore::from_dataset_for_existing(dataset, segment).await?;
+        for file in store.list_files_with_sizes().await? {
+            if file.path.ends_with("_docs.lance") {
+                let docs = store.open_index_file(&file.path).await?;
+                if docs.schema().metadata.contains_key("covering_field_ids") {
+                    sources.insert(
+                        docs.schema()
+                            .metadata
+                            .get(COVERING_SOURCE)
+                            .ok_or_else(unverified)?
+                            .clone(),
+                    );
+                }
             }
         }
-    }
+        sources
+    };
     for source in sources {
-        if !fields_survived(dataset, &source, &ids, false).await? {
+        let binding = field_binding(dataset, &source, &ids, false).await?;
+        let FieldBinding::Verified { stale_fragments } = binding.as_ref() else {
             return Err(unverified());
+        };
+        if let Some(fragments) = &mut segment.fragment_bitmap {
+            *fragments -= stale_fragments;
         }
     }
     Ok(())
@@ -221,7 +272,6 @@ pub(in crate::index) async fn validate_staged_fields(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     use crate::dataset::{WriteMode, WriteParams};
     use arrow_array::{RecordBatchIterator, record_batch};
@@ -244,11 +294,26 @@ mod tests {
         )
         .await?;
         assert_eq!(replacement.schema().field("id").unwrap().id, id);
-        assert!(!fields_survived(&replacement, &old_source, &[id], false).await?);
+        assert!(matches!(
+            field_binding(&replacement, &old_source, &[id], false)
+                .await?
+                .as_ref(),
+            FieldBinding::Unverified
+        ));
         let replacement_source = source_snapshot(&replacement).await?.unwrap();
         replacement.migrate_to_non_reusable_field_ids().await?;
-        assert!(!fields_survived(&replacement, &old_source, &[id], false).await?);
-        assert!(fields_survived(&replacement, &replacement_source, &[id], false).await?);
+        assert!(matches!(
+            field_binding(&replacement, &old_source, &[id], false)
+                .await?
+                .as_ref(),
+            FieldBinding::Unverified
+        ));
+        assert!(matches!(
+            field_binding(&replacement, &replacement_source, &[id], false)
+                .await?
+                .as_ref(),
+            FieldBinding::Verified { .. }
+        ));
         Ok(())
     }
 }

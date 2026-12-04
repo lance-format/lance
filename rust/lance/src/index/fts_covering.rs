@@ -52,7 +52,7 @@ use crate::{
 };
 
 mod field_identity;
-pub(super) use field_identity::{source_snapshot, validate_staged_fields};
+pub(super) use field_identity::{reconcile_staged_fields, source_snapshot};
 
 fn supports_covering_field(field: &lance_core::datatypes::Field) -> bool {
     use arrow_schema::DataType;
@@ -736,8 +736,9 @@ impl Payload {
         // A bounded query uses only an already-proven binding. Walking manifests
         // can load a whole transaction outside the query pool.
         let cache_only = !matches!(pool.memory_limit(), MemoryLimit::Infinite);
-        field_identity::fields_survived(&self.dataset, source, &[self.id], cache_only)
+        field_identity::field_binding(&self.dataset, source, &[self.id], cache_only)
             .await
+            .map(|binding| binding.covers(segment))
             .unwrap_or_else(|error| {
                 log::debug!("Cannot verify stored FTS field {}: {error}", self.id);
                 false
