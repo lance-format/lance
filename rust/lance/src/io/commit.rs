@@ -165,6 +165,8 @@ mod conflict_matrix;
 mod dynamodb;
 #[cfg(test)]
 mod external_manifest;
+#[cfg(all(feature = "aws", test))]
+mod paginated_s3_test;
 #[cfg(all(feature = "dynamodb", test))]
 mod s3_ddb_profile_test;
 #[cfg(all(feature = "dynamodb_tests", test))]

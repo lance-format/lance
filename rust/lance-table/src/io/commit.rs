@@ -23,6 +23,7 @@
 //! alternative to [CommitHandler].
 
 use std::io;
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -40,8 +41,8 @@ use futures::{
 use lance_file::format::{MAGIC, MAJOR_VERSION, MINOR_VERSION};
 use lance_io::object_writer::{ObjectWriter, WriteResult, get_etag};
 use object_store::ObjectStoreExt as OSObjectStoreExt;
-use object_store::PutOptions;
 use object_store::{Error as ObjectStoreError, ObjectStore as OSObjectStore, path::Path};
+use object_store::{ObjectMeta, PutOptions};
 use tracing::{debug, info};
 use url::Url;
 
@@ -72,6 +73,9 @@ use {
 pub const VERSIONS_DIR: &str = "_versions";
 const MANIFEST_EXTENSION: &str = "manifest";
 const DETACHED_VERSION_PREFIX: &str = "d";
+/// Two keys cover the usual ordered V2 lookup and a commit probe with one
+/// intervening write. Older writers may need the normal-sized continuation.
+const MANIFEST_FIRST_PAGE_LIMIT: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 /// File name for the JSON version hint file, stored under `_versions/`.
 ///
 /// The file contains `{"version":N}` where `N` is the latest committed version
@@ -641,7 +645,8 @@ async fn resolve_version_from_listing(
     object_store: &ObjectStore,
     base: &Path,
 ) -> Result<ManifestLocation> {
-    let manifest_files = object_store.list(Some(base.clone().join(VERSIONS_DIR)));
+    let manifest_files = object_store
+        .list_with_first_page_limit(base.clone().join(VERSIONS_DIR), MANIFEST_FIRST_PAGE_LIMIT);
 
     let mut valid_manifests = manifest_files.try_filter_map(|res| {
         let filename = res.location.filename().unwrap();
@@ -792,16 +797,17 @@ fn current_manifest_local(base: &Path) -> std::io::Result<Option<ManifestLocatio
 fn list_manifests<'a>(
     base_path: &Path,
     object_store: &'a dyn OSObjectStore,
-) -> impl Stream<Item = Result<ManifestLocation>> + 'a {
-    object_store
-        .read_dir_all(&base_path.clone().join(VERSIONS_DIR), None)
-        .filter_map(|obj_meta| {
-            futures::future::ready(
-                obj_meta
-                    .map(|m| ManifestLocation::try_from(m).ok())
-                    .transpose(),
-            )
-        })
+) -> BoxStream<'a, Result<ManifestLocation>> {
+    attached_manifest_locations(
+        object_store.read_dir_all(&base_path.clone().join(VERSIONS_DIR), None),
+    )
+}
+
+fn attached_manifest_locations(
+    objects: BoxStream<'_, Result<ObjectMeta>>,
+) -> BoxStream<'_, Result<ManifestLocation>> {
+    objects
+        .try_filter_map(|meta| future::ready(Ok(ManifestLocation::try_from(meta).ok())))
         .boxed()
 }
 
@@ -858,12 +864,18 @@ pub(crate) fn default_list_manifest_locations<'a>(
     object_store: &'a ObjectStore,
     sorted_descending: bool,
 ) -> BoxStream<'a, Result<ManifestLocation>> {
-    let underlying_stream = list_manifests(base_path, &object_store.inner);
-
-    if !sorted_descending {
-        return underlying_stream.boxed();
+    let locations = list_manifests(base_path, &object_store.inner);
+    if sorted_descending {
+        latest_first(locations, object_store.list_is_lexically_ordered)
+    } else {
+        locations
     }
+}
 
+fn latest_first(
+    locations: BoxStream<'_, Result<ManifestLocation>>,
+    list_is_lexically_ordered: bool,
+) -> BoxStream<'_, Result<ManifestLocation>> {
     async fn sort_stream(
         input_stream: impl futures::Stream<Item = Result<ManifestLocation>> + Unpin,
     ) -> Result<impl Stream<Item = Result<ManifestLocation>> + Unpin> {
@@ -874,9 +886,9 @@ pub(crate) fn default_list_manifest_locations<'a>(
 
     // If the object store supports lexicographically ordered lists and
     // the naming scheme is V2, we can use an optimized list operation.
-    if object_store.list_is_lexically_ordered {
+    if list_is_lexically_ordered {
         // We don't know the naming scheme until we see the first manifest.
-        let mut peekable = underlying_stream.peekable();
+        let mut peekable = locations.peekable();
 
         futures::stream::once(async move {
             let naming_scheme = match Pin::new(&mut peekable).peek().await {
@@ -901,7 +913,7 @@ pub(crate) fn default_list_manifest_locations<'a>(
         // we need to sort the manifests in memory. Systems where this isn't
         // supported (local fs, S3 express) are typically fast enough
         // that this is not a problem.
-        futures::stream::once(sort_stream(underlying_stream))
+        futures::stream::once(sort_stream(locations))
             .try_flatten()
             .boxed()
     }
@@ -913,9 +925,16 @@ pub(crate) fn default_list_manifest_locations_since<'a>(
     since_version: u64,
 ) -> BoxStream<'a, Result<ManifestLocation>> {
     if !uses_version_hint(object_store) {
-        return default_list_manifest_locations(base_path, object_store, true)
-            .try_take_while(move |loc| future::ready(Ok(loc.version > since_version)))
-            .boxed();
+        let objects = object_store.read_dir_all_with_first_page_limit(
+            base_path.clone().join(VERSIONS_DIR),
+            MANIFEST_FIRST_PAGE_LIMIT,
+        );
+        return latest_first(
+            attached_manifest_locations(objects),
+            object_store.list_is_lexically_ordered,
+        )
+        .try_take_while(move |loc| future::ready(Ok(loc.version > since_version)))
+        .boxed();
     }
 
     let base_path = base_path.clone();
@@ -1914,8 +1933,8 @@ mod tests {
         CountingObjectStore, ProxyObjectStore, ProxyObjectStorePolicy,
     };
     use object_store::{
-        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-        PutMultipartOptions, PutOptions, PutPayload, PutResult,
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, PutMultipartOptions,
+        PutOptions, PutPayload, PutResult,
     };
     use tracing::instrument::WithSubscriber;
     use tracing_mock::{expect, subscriber};
