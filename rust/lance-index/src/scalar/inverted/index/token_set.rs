@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::hash::{BuildHasher, RandomState};
+use std::hash::BuildHasher;
 
-use hashbrown::{HashTable, hash_table::Entry};
+use hashbrown::{DefaultHashBuilder, HashTable, hash_table::Entry};
 
 use super::*;
 
@@ -442,9 +442,11 @@ pub(in super::super) struct TokenDictionary {
     bytes: Vec<u8>,
     // End offset in `bytes` of each token, indexed by token id.
     ends: Vec<u64>,
-    // Token ids, hashed by their token bytes.
+    // Token ids, hashed by their token bytes. SipHash dominated build time for
+    // dictionaries with tens of millions of distinct tokens, so use hashbrown's
+    // default hasher (foldhash) instead.
     ids: HashTable<u32>,
-    hasher: RandomState,
+    hasher: DefaultHashBuilder,
 }
 
 fn token_bytes<'a>(bytes: &'a [u8], ends: &[u64], token_id: u32) -> &'a [u8] {
@@ -495,7 +497,7 @@ impl TokenDictionary {
             Ok(())
         })?;
 
-        let hasher = RandomState::new();
+        let hasher = DefaultHashBuilder::default();
         let mut ids = HashTable::with_capacity(num_tokens);
         for token_id in 0..num_tokens as u32 {
             ids.insert_unique(
