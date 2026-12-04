@@ -744,6 +744,20 @@ def test_checkout(tmp_path: Path):
     assert ds2.checkout_version(ds2.latest_version).version == ds1.version
 
 
+def test_negative_version_number(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"a": range(3)}), tmp_path)
+
+    match = "version number must be a non-negative integer, got -1"
+    with pytest.raises(ValueError, match=match):
+        lance.dataset(tmp_path, version=-1)
+    with pytest.raises(ValueError, match=match):
+        ds.checkout_version(-1)
+    with pytest.raises(ValueError, match=match):
+        ds.checkout_version((None, -1))
+    with pytest.raises(ValueError, match=match):
+        ds.tags.create("tag", -1)
+
+
 def test_asof_checkout(tmp_path: Path):
     table = pa.Table.from_pydict({"colA": [1, 2, 3], "colB": [4, 5, 6]})
     base_dir = tmp_path / "test"

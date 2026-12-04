@@ -25,7 +25,9 @@ use lance_index::vector::kmeans::KMeansAlgorithm;
 use lance_index::vector::kmeans::emeans::EMeansParams;
 use log::error;
 use object_store::path::Path;
-use pyo3::exceptions::{PyAttributeError, PyRuntimeError, PyStopIteration, PyTypeError};
+use pyo3::exceptions::{
+    PyAttributeError, PyOverflowError, PyRuntimeError, PyStopIteration, PyTypeError,
+};
 use pyo3::types::{PyBool, PyBytes, PyInt, PyList, PyString, PyTuple};
 use pyo3::{IntoPyObjectExt, prelude::*};
 use pyo3::{
@@ -528,6 +530,20 @@ fn cleanup_explanation(
     }
 }
 
+/// Extract a version number, raising `ValueError` instead of `OverflowError`
+/// for negative (or too large) integers.
+fn extract_version_number(value: &Bound<'_, PyAny>) -> PyResult<u64> {
+    value.extract::<u64>().map_err(|err| {
+        if err.is_instance_of::<PyOverflowError>(value.py()) {
+            PyValueError::new_err(format!(
+                "version number must be a non-negative integer, got {value}"
+            ))
+        } else {
+            err
+        }
+    })
+}
+
 fn version_to_py(py: Python<'_>, version: &Version) -> PyResult<Py<PyAny>> {
     let dict = PyDict::new(py);
     dict.set_item("version", version.version)?;
@@ -713,9 +729,8 @@ impl Dataset {
         let mut builder = DatasetBuilder::from_uri(&uri).with_read_params(params);
 
         if let Some(ver) = version {
-            if let Ok(i) = ver.cast::<PyInt>() {
-                let v: u64 = i.extract()?;
-                builder = builder.with_version(v);
+            if ver.cast::<PyInt>().is_ok() {
+                builder = builder.with_version(extract_version_number(&ver)?);
             } else if let Ok(v) = ver.cast::<PyString>() {
                 let t: &str = &v.to_string_lossy();
                 builder = builder.with_tag(t);
@@ -4927,16 +4942,18 @@ struct IndexProgressHandler {
 impl Dataset {
     fn transform_ref(&self, reference: Option<Bound<PyAny>>) -> PyResult<Ref> {
         if let Some(reference) = reference {
-            if let Ok(i) = reference.cast::<PyInt>() {
-                let version_number: u64 = i.extract()?;
-                Ok(version_number.into())
+            if reference.cast::<PyInt>().is_ok() {
+                Ok(extract_version_number(&reference)?.into())
             } else if let Ok(tag_name) = reference.cast::<PyString>() {
                 let tag: &str = &tag_name.to_string_lossy();
                 Ok(tag.into())
             } else if let Ok(tuple) = reference.cast::<PyTuple>() {
                 if tuple.len() == 2 {
                     let (branch_name, version_number) =
-                        tuple.extract::<(Option<String>, Option<u64>)>()?;
+                        tuple.extract::<(Option<String>, Option<Bound<PyAny>>)>()?;
+                    let version_number = version_number
+                        .map(|v| extract_version_number(&v))
+                        .transpose()?;
                     Ok((branch_name.as_deref(), version_number).into())
                 } else {
                     Err(PyValueError::new_err(
