@@ -203,3 +203,62 @@ async fn base_only_filter_scan_keeps_overlay_corrected_rows() {
         .unwrap();
     assert_eq!(sorted_pks(&actual), sorted_pks(&expected));
 }
+
+/// A vector search must find a row by the vector an overlay gave it after the
+/// index was built. The base arm's index-only search skips such rows, so it
+/// must keep the scanner's overlay correction.
+#[tokio::test]
+async fn base_vector_search_finds_overlay_replaced_vector() {
+    let dir = tempfile::tempdir().unwrap();
+    let far = [100.0f32; DIM as usize];
+    let dataset = overlaid_base(dir.path().to_str().unwrap(), &far).await;
+    let query = arrow_array::Float32Array::from(far.to_vec());
+
+    let mut scanner = dataset.scan();
+    scanner.project(&["pk"]).unwrap();
+    scanner.nearest("vec", &query, 1).unwrap();
+    let expected: Vec<RecordBatch> = scanner
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(sorted_pks(&expected), vec![700]);
+
+    let actual: Vec<RecordBatch> = LsmScanner::new(dataset, vec![], vec!["pk".to_string()])
+        .project(&["pk"])
+        .unwrap()
+        .nearest("vec", &query, 1)
+        .unwrap()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(sorted_pks(&actual), vec![700]);
+}
+
+/// The base arm drops index-only search only when an overlay made the vector
+/// index stale.
+#[tokio::test]
+async fn overlay_staleness_is_detected_only_after_the_overlay() {
+    let dir = tempfile::tempdir().unwrap();
+    let dataset = overlaid_base(dir.path().to_str().unwrap(), &[100.0; DIM as usize]).await;
+    let before_overlay = dataset
+        .checkout_version(dataset.version().version - 1)
+        .await
+        .unwrap();
+
+    assert!(
+        !super::vector_search::index_has_overlay_stale_rows(&before_overlay, "vec_idx")
+            .await
+            .unwrap()
+    );
+    assert!(
+        super::vector_search::index_has_overlay_stale_rows(&dataset, "vec_idx")
+            .await
+            .unwrap()
+    );
+}

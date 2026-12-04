@@ -219,6 +219,29 @@ async fn index_covers_all_fragments(dataset: &Dataset, name: &str) -> Result<boo
     Ok(dataset.unindexed_fragments(name).await?.is_empty())
 }
 
+/// Whether a data overlay committed after a segment of index `name` changed
+/// a field that segment indexes.
+///
+/// `fast_search` skips such rows instead of re-scoring their current values,
+/// so a base with them must keep the scanner's overlay correction.
+pub(super) async fn index_has_overlay_stale_rows(dataset: &Dataset, name: &str) -> Result<bool> {
+    use crate::dataset::overlay::{collect_overlay_stale_frags, overlaid_fragments};
+    use crate::index::DatasetIndexExt;
+
+    let overlaid = overlaid_fragments(dataset.manifest.fragments.as_ref());
+    if overlaid.is_empty() {
+        return Ok(false);
+    }
+    let mut stale = roaring::RoaringBitmap::new();
+    for segment in dataset.load_indices_by_name(name).await?.iter() {
+        collect_overlay_stale_frags(segment, &overlaid, &mut stale, dataset.schema())?;
+        if !stale.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl LsmVectorSearchPlanner {
     /// Create a new planner.
     ///
@@ -679,12 +702,20 @@ impl LsmVectorSearchPlanner {
                 // so search the base flat instead. An indexed base already
                 // reports on the plan's scale (see `with_distance_scale`); a flat
                 // one reports exact distances.
-                let indexed =
+                // An overlay committed after the index changes vectors the index
+                // still holds; `fast_search` would skip those rows, so the
+                // scanner keeps its overlay correction for them instead.
+                let (indexed, overlay_stale) =
                     match usable_vector_index(dataset, &self.vector_column, self.distance_type)
                         .await?
                     {
-                        Some(name) => index_covers_all_fragments(dataset, &name).await?,
-                        None => false,
+                        Some(name) => {
+                            let covers = index_covers_all_fragments(dataset, &name).await?;
+                            let stale =
+                                covers && index_has_overlay_stale_rows(dataset, &name).await?;
+                            (covers, stale)
+                        }
+                        None => (false, false),
                     };
                 let scale = if indexed {
                     1.0
@@ -706,7 +737,9 @@ impl LsmVectorSearchPlanner {
                     scanner.ef(ef);
                 }
                 if indexed {
-                    scanner.fast_search();
+                    if !overlay_stale {
+                        scanner.fast_search();
+                    }
                     if let Some(refine_factor) = refine_factor {
                         scanner.refine(refine_factor);
                     }
