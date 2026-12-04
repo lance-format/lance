@@ -91,13 +91,18 @@ impl ObjectStore for ColdOpenStore {
             .find_map(|part| Uuid::parse_str(part.as_ref()).ok());
         if let Some(uuid) = uuid
             && let Some(gate) = self.opens.gates.get(&uuid)
-            && !gate.claimed.swap(true, Ordering::SeqCst)
         {
-            let active = self.opens.active.fetch_add(1, Ordering::SeqCst) + 1;
-            let _active = ActiveOpen(&self.opens.active);
-            self.opens.peak.fetch_max(active, Ordering::SeqCst);
-            self.opens.started.send(uuid).unwrap();
-            gate.release.acquire().await.unwrap().forget();
+            let _active = if !gate.claimed.swap(true, Ordering::SeqCst) {
+                let active = self.opens.active.fetch_add(1, Ordering::SeqCst) + 1;
+                let active_open = ActiveOpen(&self.opens.active);
+                self.opens.peak.fetch_max(active, Ordering::SeqCst);
+                self.opens.started.send(uuid).unwrap();
+                gate.release.acquire().await.unwrap().forget();
+                Some(active_open)
+            } else {
+                None
+            };
+            // Fail retries too, until the test explicitly restores storage.
             if gate.fail.load(Ordering::SeqCst) {
                 return Err(object_store::Error::Generic {
                     store: "ColdOpenStore",
@@ -364,7 +369,7 @@ async fn cold_opens_are_bounded_and_emit_before_the_group_finishes(
         fixture.indices[..concurrency]
             .iter()
             .map(|index| index.uuid)
-            .collect()
+            .collect::<HashSet<_>>()
     );
     assert!(fixture.started.try_recv().is_err());
     // In particular, segment 0 must emit without releasing the other members.
