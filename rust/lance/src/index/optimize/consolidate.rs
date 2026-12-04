@@ -37,12 +37,11 @@ pub(super) fn validate_options(options: &OptimizeOptions) -> Result<()> {
         || options.max_rows_per_task == Some(0)
         || options.max_rows_per_segment == Some(0)
         || options.retrain
-        || options.enable_partition_rebalancing
         || options.num_indices_to_merge.is_some()
         || (options.max_rows_per_segment.is_some() && !segment_limit_allowed)
     {
         return Err(Error::invalid_input(
-            "consolidation requires positive row limits, cannot be combined with retrain, partition rebalancing or num_indices_to_merge, and takes max_rows_per_segment only with a segment selection",
+            "consolidation requires positive row limits, cannot be combined with retrain or num_indices_to_merge, and takes max_rows_per_segment only with a segment selection",
         ));
     }
     Ok(())

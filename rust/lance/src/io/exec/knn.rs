@@ -5879,7 +5879,9 @@ mod tests {
                         .unwrap();
                 } else {
                     dataset
-                        .optimize_indices(&OptimizeOptions::append())
+                        .optimize_indices(
+                            &OptimizeOptions::append().without_partition_rebalancing(),
+                        )
                         .await
                         .unwrap();
                 }
@@ -6806,7 +6808,7 @@ mod tests {
                 .await
                 .unwrap();
             dataset
-                .optimize_indices(&OptimizeOptions::append())
+                .optimize_indices(&OptimizeOptions::append().without_partition_rebalancing())
                 .await
                 .unwrap();
         }

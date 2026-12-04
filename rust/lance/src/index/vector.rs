@@ -1884,7 +1884,7 @@ pub(crate) async fn build_vector_index_incremental(
                 shuffler,
                 (),
                 frag_reuse_index,
-                OptimizeOptions::append(),
+                OptimizeOptions::append().without_partition_rebalancing(),
             )?
             .with_ivf(ivf_model)
             .with_quantizer(quantizer.try_into()?)
@@ -1902,7 +1902,7 @@ pub(crate) async fn build_vector_index_incremental(
                 shuffler,
                 (),
                 frag_reuse_index,
-                OptimizeOptions::append(),
+                OptimizeOptions::append().without_partition_rebalancing(),
             )?
             .with_ivf(ivf_model)
             .with_quantizer(quantizer.try_into()?)
@@ -1921,7 +1921,7 @@ pub(crate) async fn build_vector_index_incremental(
                 shuffler,
                 (),
                 frag_reuse_index,
-                OptimizeOptions::append(),
+                OptimizeOptions::append().without_partition_rebalancing(),
             )?;
             let summary = builder
                 .with_ivf(ivf_model)
@@ -1942,7 +1942,7 @@ pub(crate) async fn build_vector_index_incremental(
                 shuffler,
                 (),
                 frag_reuse_index,
-                OptimizeOptions::append(),
+                OptimizeOptions::append().without_partition_rebalancing(),
             )?
             .with_ivf(ivf_model)
             .with_quantizer(quantizer.try_into()?)
@@ -1961,7 +1961,7 @@ pub(crate) async fn build_vector_index_incremental(
                 shuffler,
                 (),
                 frag_reuse_index,
-                OptimizeOptions::append(),
+                OptimizeOptions::append().without_partition_rebalancing(),
             )?;
             let summary = builder
                 .with_ivf(ivf_model)
@@ -1991,7 +1991,7 @@ pub(crate) async fn build_vector_index_incremental(
                         shuffler,
                         hnsw_params.clone(),
                         frag_reuse_index,
-                        OptimizeOptions::append(),
+                        OptimizeOptions::append().without_partition_rebalancing(),
                     )?
                     .with_ivf(ivf_model)
                     .with_quantizer(quantizer.try_into()?)
@@ -2009,7 +2009,7 @@ pub(crate) async fn build_vector_index_incremental(
                         shuffler,
                         hnsw_params.clone(),
                         frag_reuse_index,
-                        OptimizeOptions::append(),
+                        OptimizeOptions::append().without_partition_rebalancing(),
                     )?
                     .with_ivf(ivf_model)
                     .with_quantizer(quantizer.try_into()?)
@@ -2027,7 +2027,7 @@ pub(crate) async fn build_vector_index_incremental(
                         shuffler,
                         hnsw_params.clone(),
                         frag_reuse_index,
-                        OptimizeOptions::append(),
+                        OptimizeOptions::append().without_partition_rebalancing(),
                     )?
                     .with_ivf(ivf_model)
                     .with_quantizer(quantizer.try_into()?)
@@ -2045,7 +2045,7 @@ pub(crate) async fn build_vector_index_incremental(
                         shuffler,
                         hnsw_params.clone(),
                         frag_reuse_index,
-                        OptimizeOptions::append(),
+                        OptimizeOptions::append().without_partition_rebalancing(),
                     )?
                     .with_ivf(ivf_model)
                     .with_quantizer(quantizer.try_into()?)
@@ -2063,7 +2063,7 @@ pub(crate) async fn build_vector_index_incremental(
                         shuffler,
                         hnsw_params.clone(),
                         frag_reuse_index,
-                        OptimizeOptions::append(),
+                        OptimizeOptions::append().without_partition_rebalancing(),
                     )?
                     .with_ivf(ivf_model)
                     .with_quantizer(quantizer.try_into()?)

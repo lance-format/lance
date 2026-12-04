@@ -58,15 +58,15 @@ public class OptimizeOptions {
 
   /**
    * Whether IVF partitions may split and join when {@link #getNumIndicesToMerge()} is set. Default:
-   * false.
+   * true.
    *
    * <p>With a positive merge count, rebalancing is restricted to the latest {@code
    * numIndicesToMerge} segments, which are merged with new data even when no partition needs
    * adjustment. With a merge count of zero, new data is still appended as a delta segment unless a
    * partition of the newest segments that share a model outgrows (or shrinks well below) the
    * index's target partition size; only then are those segments merged with the new data and
-   * rebalanced. With no merge count set, partitions are always rebalanced. {@link
-   * #getMaxRowsPerTask()} and {@link #getMaxRowsPerSegment()} cannot be combined with this option.
+   * rebalanced. With no merge count set, partitions are always rebalanced. A build split by {@link
+   * #getMaxRowsPerTask()} or {@link #getMaxRowsPerSegment()} and a consolidation never rebalance.
    */
   public boolean isEnablePartitionRebalancing() {
     return enablePartitionRebalancing;
@@ -134,7 +134,7 @@ public class OptimizeOptions {
   /** Builder for {@link OptimizeOptions}. */
   public static class Builder {
     private Optional<Integer> numIndicesToMerge = Optional.empty();
-    private boolean enablePartitionRebalancing = false;
+    private boolean enablePartitionRebalancing = true;
     private Optional<List<String>> indexNames = Optional.empty();
     private boolean retrain = false;
     private Optional<Long> maxRowsPerTask = Optional.empty();
@@ -159,10 +159,13 @@ public class OptimizeOptions {
      *
      * <pre>{@code
      * dataset.optimizeIndices(
-     *     OptimizeOptions.builder().numIndicesToMerge(1).enablePartitionRebalancing(true).build());
+     *     OptimizeOptions.builder()
+     *         .numIndicesToMerge(1)
+     *         .enablePartitionRebalancing(false)
+     *         .build());
      * }</pre>
      *
-     * @param enablePartitionRebalancing if true, rebalance the merged segments' partitions
+     * @param enablePartitionRebalancing if false, keep the merged segments' partitions
      */
     public Builder enablePartitionRebalancing(boolean enablePartitionRebalancing) {
       this.enablePartitionRebalancing = enablePartitionRebalancing;

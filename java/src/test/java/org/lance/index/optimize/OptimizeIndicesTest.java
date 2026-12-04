@@ -223,8 +223,7 @@ public class OptimizeIndicesTest {
                 .setVectorIndexParams(VectorIndexParams.ivfFlat(2, DistanceType.L2))
                 .build(),
             true);
-        OptimizeOptions options =
-            OptimizeOptions.builder().numIndicesToMerge(0).enablePartitionRebalancing(true).build();
+        OptimizeOptions options = OptimizeOptions.builder().numIndicesToMerge(0).build();
         assertTrue(options.isEnablePartitionRebalancing());
 
         appendFragments(allocator, path, dataset.version(), 100, 1, 50);

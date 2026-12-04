@@ -1787,8 +1787,8 @@ async fn test_optimize_rebuilds_dormant_vector_index_instead_of_merging_stale_ro
 /// threshold and the partition count follows the table; without it every
 /// append is a delta that keeps the build-time partitions.
 #[rstest]
-#[case::append(OptimizeOptions::append(), false)]
-#[case::append_with_rebalancing(OptimizeOptions::append().with_partition_rebalancing(), true)]
+#[case::append(OptimizeOptions::append(), true)]
+#[case::append_without_rebalancing(OptimizeOptions::append().without_partition_rebalancing(), false)]
 #[tokio::test]
 async fn test_append_with_rebalancing_grows_partitions(
     #[case] options: OptimizeOptions,

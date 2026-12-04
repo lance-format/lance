@@ -1222,7 +1222,7 @@ mod tests {
             .unwrap();
         write(Some(&mut dataset), multivector_batch(300, 200, rng)).await;
         dataset
-            .optimize_indices(&OptimizeOptions::append())
+            .optimize_indices(&OptimizeOptions::append().without_partition_rebalancing())
             .await
             .unwrap();
         assert!(dataset.get_fragments().len() > 1);
