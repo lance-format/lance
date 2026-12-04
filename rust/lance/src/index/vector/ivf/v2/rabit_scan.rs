@@ -41,6 +41,7 @@ use tokio::sync::OnceCell;
 
 use crate::index::prefilter::lookup::PreparedRowAddrMask;
 
+use super::partition_search::PreparedPartition;
 use super::{
     IVFIndex, PartitionEntry, PreparedPartitionGuard, PreparedPartitionSearch,
     global_heap_to_batch, rotated_partition_centroid_slice,
@@ -316,12 +317,121 @@ impl RabitScanContext {
         !self.index.use_query_residual && self.raw_query.is_some()
     }
 
+    pub(super) fn supports_fast_signs(&self) -> bool {
+        self.query.approx_mode == ApproxMode::Fast
+            && self.index.uses_rabit_plane_cache()
+            && self.storage().supports_candidate_reads()
+            && self.has_raw_query_bounds()
+    }
+
+    /// Compaction can remove physical offsets from eager storage. Use its
+    /// ordinary reader for those partitions to preserve filtering and heap order.
+    async fn load_fast_sign_entry(
+        &self,
+        partition_id: usize,
+    ) -> Result<Option<Arc<PartitionEntry<FlatIndex, RabitQuantizer>>>> {
+        let io = self.metrics.io_stats();
+        let (index, sign) = tokio::try_join!(
+            self.index.load_sub_index(partition_id, io.clone()),
+            self.storage()
+                .load_fast_sign_stage(partition_id, self.cache(), io),
+        )?;
+        let Some(sign) = sign else {
+            return Ok(None);
+        };
+        let mut entry = PartitionEntry::new(index, sign);
+        entry.cache_whole_partition = false;
+        Ok(Some(Arc::new(entry)))
+    }
+
+    async fn prepare_fast_signs(
+        &self,
+        partition_id: usize,
+        dist_q_c: f32,
+    ) -> Result<Option<PreparedPartitionSearch<FlatIndex, RabitQuantizer>>> {
+        if !self.supports_fast_signs() {
+            return Ok(None);
+        }
+        self.index.check_plane_partition_id(partition_id)?;
+        let _prepare_timer = IndexTimer::new(self.metrics.as_ref(), IndexTiming::PartitionPrepare);
+        self.pre_filter.wait_for_ready().await?;
+        let Some(entry) = self.load_fast_sign_entry(partition_id).await? else {
+            return Ok(None);
+        };
+        let filter = RabitIndex::prefilter_for_partition(
+            &self.index.index_cache,
+            partition_id,
+            &entry,
+            self.pre_filter.clone(),
+        )
+        .await?;
+        let mut query = self.query.clone();
+        query.dist_q_c = dist_q_c;
+        Ok(Some(self.index.prepared_search(
+            partition_id,
+            Arc::new(query),
+            dist_q_c,
+            filter,
+            self.raw_query.clone(),
+            entry,
+        )))
+    }
+
+    pub(super) async fn prepare_declined_fast(
+        &self,
+        partition_id: usize,
+        query: Arc<Query>,
+        dist_q_c: f32,
+        shared_heap: bool,
+    ) -> Result<Option<PreparedPartitionSearch<FlatIndex, RabitQuantizer>>> {
+        self.index.check_plane_partition_id(partition_id)?;
+        let mut extra_bytes = if shared_heap {
+            let Some(bytes) = self.storage().fast_sign_eager_extra_bytes(partition_id) else {
+                return Ok(None);
+            };
+            Some(bytes)
+        } else {
+            None
+        };
+        let metrics = self.metrics.as_ref();
+        let load = async {
+            // Native plane loads validate this setting even when only the sign is needed.
+            sequential_plane_loads()?;
+            if let Some(entry) = self.load_fast_sign_entry(partition_id).await? {
+                return Ok(entry);
+            }
+            extra_bytes = None;
+            self.index.load_query_partition(partition_id, metrics).await
+        };
+        let mut prepared = self
+            .index
+            .prepare_partition(
+                partition_id,
+                query,
+                dist_q_c,
+                self.pre_filter.clone(),
+                metrics,
+                self.raw_query.clone(),
+                !shared_heap,
+                load,
+            )
+            .await?;
+        // Match the eager charge after the partition filter is prepared.
+        if let Some(extra) = extra_bytes {
+            let Some(bytes) = prepared.part_entry.size_bytes().checked_add(extra) else {
+                return Ok(None);
+            };
+            prepared.scheduling_bytes = Some(bytes);
+        }
+        Ok(Some(prepared))
+    }
+
     /// Prepare whole ex codes with the same address view as candidate gathers.
     ///
     /// With the plane cache layout, current native Full/Accurate storage keeps
     /// encoded rows in file order; FRI only translates the sign view's addresses.
-    /// Partition cache layouts, other encodings and Fast mode retain their
-    /// ordinary partition reader so preparation uses the same entries as prewarm.
+    /// Fast scoring needs only the sign plane when its rows retain eager order.
+    /// Other layouts retain the ordinary partition reader.
     /// Wait for the query filter before preparing either representation.
     ///
     /// ```
@@ -340,6 +450,11 @@ impl RabitScanContext {
         partition_id: usize,
         dist_q_c: f32,
     ) -> Result<RabitPreparedPartition> {
+        if let Some(signs) = self.prepare_fast_signs(partition_id, dist_q_c).await? {
+            return Ok(RabitPreparedPartition(PreparedRabitPartition::Ordinary(
+                signs,
+            )));
+        }
         if self.index.uses_rabit_plane_cache()
             && self.storage().supports_candidate_reads()
             && self.has_raw_query_bounds()
@@ -379,6 +494,8 @@ impl RabitScanContext {
                 self.metrics.as_ref(),
                 self.raw_query.clone(),
                 false,
+                self.index
+                    .load_query_partition(partition_id, self.metrics.as_ref()),
             )
             .await
             .map(|prepared| RabitPreparedPartition(PreparedRabitPartition::Ordinary(prepared)))
@@ -541,6 +658,16 @@ impl RabitScanContext {
         partition_id: usize,
         dist_q_c: f32,
     ) -> Result<RecordBatch> {
+        if let Some(signs) = self.prepare_fast_signs(partition_id, dist_q_c).await? {
+            let metrics = self.metrics.clone();
+            let pool = self.index.scratch_pool.clone();
+            let queued = Instant::now();
+            return lance_core::utils::tokio::spawn_cpu(move || {
+                metrics.record_timing(IndexTiming::CpuQueueWait, queued.elapsed());
+                pool.with_scratch(|scratch| Box::new(signs).search(metrics.as_ref(), scratch))
+            })
+            .await;
+        }
         let mut query = self.query.clone();
         query.dist_q_c = dist_q_c;
         self.index

@@ -5,6 +5,8 @@
 
 use core::ops::Range;
 use std::borrow::Cow;
+#[cfg(test)]
+use std::cell::Cell;
 use std::io::Write;
 
 use byteorder::BigEndian;
@@ -30,6 +32,11 @@ use crate::number::Decimal64;
 use crate::number::Decimal128;
 use crate::number::Decimal256;
 
+#[cfg(test)]
+thread_local! {
+    static JENTRY_READ_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
 impl<'a> JsonbItem<'a> {
     pub(crate) fn from_raw_jsonb(raw_jsonb: RawJsonb<'a>) -> Result<Self> {
         let (header_type, _) = raw_jsonb.read_header(0)?;
@@ -42,7 +49,7 @@ impl<'a> JsonbItem<'a> {
                     FALSE_TAG => JsonbItem::Boolean(false),
                     NUMBER_TAG => JsonbItem::Number(NumberItem::Raw(data)),
                     STRING_TAG => {
-                        let s = Cow::Borrowed(unsafe { std::str::from_utf8_unchecked(data) });
+                        let s = Cow::Borrowed(std::str::from_utf8(data)?);
                         JsonbItem::String(s)
                     }
                     EXTENSION_TAG => JsonbItem::Extension(ExtensionItem::Raw(data)),
@@ -156,7 +163,7 @@ impl<'a> RawJsonb<'a> {
             end: item_offset + value_len,
         };
         let value_data = self.slice(value_range)?;
-        let value_item = jentry_to_jsonb_item(value_jentry, value_data);
+        let value_item = jentry_to_jsonb_item(value_jentry, value_data)?;
         Ok(Some(value_item))
     }
 
@@ -173,8 +180,15 @@ impl<'a> RawJsonb<'a> {
         Ok((header_type, header_len as usize))
     }
 
+    #[cfg(test)]
+    pub(crate) fn jentry_read_count() -> usize {
+        JENTRY_READ_COUNT.get()
+    }
+
     pub(super) fn read_jentry(&self, index: usize) -> Result<JEntry> {
         let jentry_encoded = self.read_u32(index)?;
+        #[cfg(test)]
+        JENTRY_READ_COUNT.with(|count| count.set(count.get() + 1));
         let jentry = JEntry::decode_jentry(jentry_encoded);
         Ok(jentry)
     }
@@ -544,18 +558,18 @@ impl ExtensionValue<'_> {
     }
 }
 
-pub(super) fn jentry_to_jsonb_item(jentry: JEntry, data: &[u8]) -> JsonbItem<'_> {
-    match jentry.type_code {
+pub(super) fn jentry_to_jsonb_item(jentry: JEntry, data: &[u8]) -> Result<JsonbItem<'_>> {
+    let item = match jentry.type_code {
         NULL_TAG => JsonbItem::Null,
         TRUE_TAG => JsonbItem::Boolean(true),
         FALSE_TAG => JsonbItem::Boolean(false),
         NUMBER_TAG => JsonbItem::Number(NumberItem::Raw(data)),
-        STRING_TAG => {
-            let s = Cow::Borrowed(unsafe { std::str::from_utf8_unchecked(data) });
-            JsonbItem::String(s)
-        }
+        STRING_TAG => JsonbItem::String(Cow::Borrowed(std::str::from_utf8(data)?)),
         EXTENSION_TAG => JsonbItem::Extension(ExtensionItem::Raw(data)),
         CONTAINER_TAG => JsonbItem::Raw(RawJsonb::new(data)),
-        _ => unreachable!(),
-    }
+        // The three type bits name seven kinds; the eighth code is malformed
+        // input, reported like the sibling decoders do.
+        _ => return Err(Error::InvalidJsonb),
+    };
+    Ok(item)
 }

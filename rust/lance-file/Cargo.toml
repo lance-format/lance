@@ -58,7 +58,15 @@ name = "reader"
 harness = false
 
 [[bench]]
+name = "per_value_zstd"
+harness = false
+
+[[bench]]
 name = "schema"
+harness = false
+
+[[bench]]
+name = "writer"
 harness = false
 
 [lints]

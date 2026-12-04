@@ -15,10 +15,12 @@ use lance_table::format::{
 };
 use lance_table::io::commit::{
     CommitConfig, CommitHandler, ManifestNamingScheme, commit_handler_from_url,
+    commit_handler_from_url_and_store,
 };
 use lance_table::transaction::{Operation, Transaction};
 use object_store::path::Path;
 use tracing::info;
+use url::Url;
 
 use crate::branch_location::BranchLocation;
 use crate::refs::Refs;
@@ -29,7 +31,7 @@ use super::detached::commit_detached_transaction;
 use super::retry::default_commit_retry_timeout;
 use super::{
     CommitHooks, CommitIndexHook, CommitLifecycleHook, CommitTransactionOptions,
-    commit_new_dataset, commit_transaction,
+    ManifestPublication, commit_new_dataset, commit_transaction,
 };
 
 /// The table snapshot or URI to commit to.
@@ -99,8 +101,10 @@ impl<'a> From<&'a Path> for CommitDestination<'a> {
 #[derive(Clone)]
 pub struct CommitBuilder<'a> {
     dest: CommitDestination<'a>,
+    pub(crate) reclaim_on_loss: super::ReclaimOnLoss,
     index_hook: Option<Arc<dyn CommitIndexHook>>,
     use_stable_row_ids: Option<bool>,
+    use_non_reusable_field_ids: bool,
     enable_v2_manifest_paths: bool,
     manifest_config: ManifestBuildConfig,
     commit_handler: Option<Arc<dyn CommitHandler>>,
@@ -112,6 +116,7 @@ pub struct CommitBuilder<'a> {
     commit_config: CommitConfig,
     retry_timeout: Duration,
     affected_rows: Option<RowAddrTreeMap>,
+    inserted_row_count: Option<u64>,
     transaction_properties: Option<Arc<HashMap<String, String>>>,
     append_idempotency_property: Option<String>,
     timeout: Option<Duration>,
@@ -130,8 +135,10 @@ impl<'a> CommitBuilder<'a> {
     pub fn new(dest: impl Into<CommitDestination<'a>>) -> Self {
         Self {
             dest: dest.into(),
+            reclaim_on_loss: Default::default(),
             index_hook: None,
             use_stable_row_ids: None,
+            use_non_reusable_field_ids: false,
             enable_v2_manifest_paths: true,
             manifest_config: ManifestBuildConfig::default(),
             commit_handler: None,
@@ -143,6 +150,7 @@ impl<'a> CommitBuilder<'a> {
             commit_config: Default::default(),
             retry_timeout: default_commit_retry_timeout(),
             affected_rows: None,
+            inserted_row_count: None,
             transaction_properties: None,
             append_idempotency_property: None,
             timeout: Some(DEFAULT_COMMIT_TIMEOUT),
@@ -162,6 +170,21 @@ impl<'a> CommitBuilder<'a> {
     /// **Default is false.**
     pub fn use_stable_row_ids(mut self, use_stable_row_ids: bool) -> Self {
         self.use_stable_row_ids = Some(use_stable_row_ids);
+        self
+    }
+
+    /// Whether a dataset this commit creates uses non-reusable field IDs: a
+    /// field added after another is dropped gets an ID above every ID the
+    /// dataset has used.
+    ///
+    /// This is only used for new datasets, which have no older writers that
+    /// could discard the high-water mark. Existing datasets keep their setting;
+    /// to enable it later, use `migrate_to_non_reusable_field_ids`. A clone
+    /// keeps its source's setting, so setting this on a clone is an error.
+    ///
+    /// **Default is false.**
+    pub fn use_non_reusable_field_ids(mut self, use_non_reusable_field_ids: bool) -> Self {
+        self.use_non_reusable_field_ids = use_non_reusable_field_ids;
         self
     }
 
@@ -212,7 +235,7 @@ impl<'a> CommitBuilder<'a> {
     ///
     /// Takes precedence over the destination dataset's own handler. If not
     /// set, a `Dataset` destination commits through its own handler and a
-    /// `Uri` destination resolves one from the uri.
+    /// `Uri` destination resolves one using the selected store and URI.
     pub fn with_commit_handler(mut self, commit_handler: Arc<dyn CommitHandler>) -> Self {
         self.commit_handler = Some(commit_handler);
         self
@@ -369,6 +392,20 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    /// Supply the number of rows newly inserted by the staged write. A pure
+    /// UPDATE relocates rows but inserts zero new logical rows.
+    ///
+    /// ```
+    /// use lance_table_runtime::CommitBuilder;
+    /// # fn stage(count: u64) {
+    /// let builder = CommitBuilder::new("memory://dataset").with_inserted_row_count(count);
+    /// # }
+    /// ```
+    pub fn with_inserted_row_count(mut self, count: u64) -> Self {
+        self.inserted_row_count = Some(count);
+        self
+    }
+
     /// Set a timeout for the commit operation.
     ///
     /// The timeout bounds the *entire* [`Self::execute`] / [`Self::execute_batch`]
@@ -518,6 +555,16 @@ impl<'a> CommitBuilder<'a> {
         transaction: Transaction,
         lifecycle: Option<&dyn CommitLifecycleHook>,
     ) -> Result<Table> {
+        self.execute_with_publication(transaction, lifecycle, None)
+            .await
+    }
+
+    pub(crate) async fn execute_with_publication(
+        self,
+        transaction: Transaction,
+        lifecycle: Option<&dyn CommitLifecycleHook>,
+        publication: Option<&mut ManifestPublication>,
+    ) -> Result<Table> {
         if matches!(transaction.operation, Operation::CompositeOperation(_))
             && !self.allow_composite_operations
         {
@@ -539,7 +586,7 @@ impl<'a> CommitBuilder<'a> {
         // Box the inner future so wrapping it in `tokio::time::Timeout` does
         // not deepen the future type — downstream `async fn`s that await
         // `execute` otherwise hit the compiler's layout-query depth limit.
-        let fut = Box::pin(self.execute_inner(transaction, lifecycle));
+        let fut = Box::pin(self.execute_inner(transaction, lifecycle, publication));
         match timeout {
             Some(t) => match tokio::time::timeout(t, fut).await {
                 Ok(res) => res,
@@ -557,6 +604,7 @@ impl<'a> CommitBuilder<'a> {
         self,
         transaction: Transaction,
         lifecycle: Option<&dyn CommitLifecycleHook>,
+        publication: Option<&mut ManifestPublication>,
     ) -> Result<Table> {
         let hooks = CommitHooks {
             index: self.index_hook.as_deref(),
@@ -613,6 +661,11 @@ impl<'a> CommitBuilder<'a> {
                  Use deep_clone instead.",
             ));
         }
+        // Also reached by Clone transactions built outside `shallow_clone`,
+        // `deep_clone` and `create_branch`, which check their source earlier.
+        if let Operation::Clone { ref_version, .. } = &transaction.operation {
+            crate::refs::ensure_clone_source_attached(*ref_version)?;
+        }
 
         let session = self
             .session
@@ -631,13 +684,25 @@ impl<'a> CommitBuilder<'a> {
                     .unwrap_or_else(|| dataset.state.commit_handler.clone()),
             ),
             CommitDestination::Uri(uri) => {
-                let commit_handler = if let (Some(_), Some(commit_handler)) =
-                    (&self.object_store, &self.commit_handler)
-                {
-                    commit_handler.clone()
-                } else {
-                    resolve_commit_handler(uri, self.commit_handler.clone(), &self.store_params)
-                        .await?
+                let commit_handler = match (&self.object_store, &self.commit_handler) {
+                    // Insert supplies a store and its already resolved handler.
+                    (Some(_), Some(handler)) => Some(handler.clone()),
+                    (_, handler) => {
+                        let handler = validate_commit_handler_override(
+                            uri,
+                            handler.clone(),
+                            &self.store_params,
+                        )?;
+                        if handler.is_none()
+                            && Url::parse(uri).is_ok_and(|url| url.scheme() == "s3+ddb")
+                        {
+                            // Preserve the URI's coordinator and its validation before
+                            // looking up a data store, even without the AWS provider.
+                            Some(commit_handler_from_url(uri, &self.store_params).await?)
+                        } else {
+                            handler
+                        }
+                    }
                 };
                 let (object_store, base_path) = if let Some(passed_store) = self.object_store {
                     (
@@ -651,6 +716,13 @@ impl<'a> CommitBuilder<'a> {
                         &self.store_params.clone().unwrap_or_default(),
                     )
                     .await?
+                };
+                let commit_handler = match commit_handler {
+                    Some(handler) => handler,
+                    None => {
+                        commit_handler_from_url_and_store(uri, &self.store_params, &object_store)
+                            .await?
+                    }
                 };
                 (object_store, base_path, commit_handler)
             }
@@ -690,6 +762,19 @@ impl<'a> CommitBuilder<'a> {
             return Err(Error::dataset_already_exists(dest.uri()));
         }
 
+        // A clone copies its source's manifest instead of building one, so the
+        // activation below would never reach it. Refuse rather than create a
+        // clone that silently reuses field IDs.
+        if self.use_non_reusable_field_ids
+            && matches!(transaction.operation, Operation::Clone { .. })
+        {
+            return Err(Error::invalid_input(
+                "use_non_reusable_field_ids does not apply to a clone, which keeps its \
+                 source's field ID setting; call migrate_to_non_reusable_field_ids on the \
+                 clone instead",
+            ));
+        }
+
         if dest.table().is_none()
             && !matches!(
                 transaction.operation,
@@ -727,6 +812,11 @@ impl<'a> CommitBuilder<'a> {
             self.manifest_config
                 .with_use_stable_row_ids(use_stable_row_ids)
         };
+        let manifest_config = if self.use_non_reusable_field_ids && dest.table().is_none() {
+            manifest_config.with_activate_non_reusable_field_ids(true)
+        } else {
+            manifest_config
+        };
 
         let (manifest, manifest_location) = if let Some(dataset) = dest.table() {
             if self.detached {
@@ -750,19 +840,23 @@ impl<'a> CommitBuilder<'a> {
                 )
                 .await?
             } else {
+                let mut options = CommitTransactionOptions::new(
+                    &manifest_config,
+                    &self.commit_config,
+                    manifest_naming_scheme,
+                )
+                .with_retry_timeout(self.retry_timeout)
+                .with_reclaim_on_loss(self.reclaim_on_loss)
+                .with_affected_rows(self.affected_rows.as_ref())
+                .with_inserted_row_count(self.inserted_row_count)
+                .with_append_idempotency_key(append_idempotency_key);
+                options.publication = publication;
                 commit_transaction(
                     dataset,
                     object_store.as_ref(),
                     commit_handler.as_ref(),
                     &transaction,
-                    CommitTransactionOptions::new(
-                        &manifest_config,
-                        &self.commit_config,
-                        manifest_naming_scheme,
-                    )
-                    .with_retry_timeout(self.retry_timeout)
-                    .with_affected_rows(self.affected_rows.as_ref())
-                    .with_append_idempotency_key(append_idempotency_key),
+                    options,
                     hooks,
                 )
                 .await?
@@ -936,6 +1030,17 @@ pub async fn resolve_commit_handler(
     commit_handler: Option<Arc<dyn CommitHandler>>,
     store_options: &Option<ObjectStoreParams>,
 ) -> Result<Arc<dyn CommitHandler>> {
+    match validate_commit_handler_override(uri, commit_handler, store_options)? {
+        Some(handler) => Ok(handler),
+        None => commit_handler_from_url(uri, store_options).await,
+    }
+}
+
+pub fn validate_commit_handler_override(
+    uri: &str,
+    commit_handler: Option<Arc<dyn CommitHandler>>,
+    store_options: &Option<ObjectStoreParams>,
+) -> Result<Option<Arc<dyn CommitHandler>>> {
     match commit_handler {
         None => {
             #[allow(deprecated)]
@@ -948,7 +1053,7 @@ pub async fn resolve_commit_handler(
                     "when creating a dataset with a custom object store the commit_handler must also be specified",
                 ));
             }
-            commit_handler_from_url(uri, store_options).await
+            Ok(None)
         }
         Some(commit_handler) => {
             if uri.starts_with("s3+ddb") {
@@ -956,7 +1061,7 @@ pub async fn resolve_commit_handler(
                     "`s3+ddb://` scheme and custom commit handler are mutually exclusive",
                 ))
             } else {
-                Ok(commit_handler)
+                Ok(Some(commit_handler))
             }
         }
     }

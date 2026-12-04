@@ -313,12 +313,12 @@ impl DirectoryNamespace {
         table_uri: &str,
     ) -> lance_core::Error {
         match err {
-            lance_core::Error::RefNotFound { .. } => NamespaceError::TableTagNotFound {
-                message: format!("tag '{}' for table at '{}'", tag, table_uri),
+            lance_core::Error::RefNotFound { message } => NamespaceError::TableTagNotFound {
+                message: format!("{message} for table at '{table_uri}'"),
             }
             .into(),
-            lance_core::Error::RefConflict { .. } => NamespaceError::TableTagAlreadyExists {
-                message: format!("tag '{}' for table at '{}'", tag, table_uri),
+            lance_core::Error::RefConflict { message } => NamespaceError::ConcurrentModification {
+                message: format!("{message} for table at '{table_uri}'"),
             }
             .into(),
             lance_core::Error::InvalidRef { message } => NamespaceError::InvalidInput {

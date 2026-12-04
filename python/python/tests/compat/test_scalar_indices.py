@@ -30,6 +30,19 @@ def _writer_supports_row_address_indices(compat_version):
     return Version(compat_version) >= Version("15.0.0")
 
 
+def _reader_supports_inverted_row_address_index(compat_version):
+    """Whether this release's reader understands an Inverted index stored in
+    the row-address domain.
+
+    BTREE migrated in 14.0.0 and BITMAP/LABEL_LIST/NGRAM in 15.0.0, but
+    Inverted was the last builtin scalar type to move, at
+    `INVERTED_ROW_ADDR_DOMAIN_VERSION` (index_version 4) in 16.0.0. A 15.x
+    build therefore handles every other row-address index and still has to
+    ignore this one as a format from the future.
+    """
+    return Version(compat_version) >= Version("16.0.0")
+
+
 def _creator_rejects_json_wrapped_row_address_index(compat_version):
     """Whether this release's writer outright rejects creating a JSON-wrapped
     BTREE/BITMAP/LABEL_LIST index on a stable-row-id dataset.
@@ -1134,10 +1147,10 @@ class JsonRowAddressDomainIndex(UpgradeDowngradeTest):
       and used correctly by the current build.
     - Updating it with the current build rebuilds it, keeping both old and
       new rows queryable.
-    - An older build must then ignore the rebuilt index, but still answer
-      every query correctly via a full scan. Stable writers without the
-      row-address capability must reject inserts and unsafe updates without
-      changing the dataset.
+    - Readers from 15.0.0 onward must use the rebuilt index. Older readers must
+      fall back to a full scan and return the same rows.
+    - Stable writers without the row-address capability must reject inserts
+      and unsafe updates without changing the dataset.
 
     The upgrade/downgrade round trip (old build creates) is skipped for a
     release whose writer rejected creating this combination outright -- see
@@ -1178,26 +1191,27 @@ class JsonRowAddressDomainIndex(UpgradeDowngradeTest):
 
     def _assert_queryable(self, expect_index_used: bool):
         ds = lance.dataset(self.path)
-        # Row 107 lives past the first fragment, where a row id and a row
+        # Row 107 starts outside the first fragment, so its row id and row
         # address differ.
-        table = ds.to_table(filter="json_get_int(json, 'val') == 107")
-        assert table.num_rows == 1
-        assert table.column("idx").to_pylist() == [107]
-
-        explain = ds.scanner(filter="json_get_int(json, 'val') == 107").explain_plan()
-        used_index = "ScalarIndexQuery" in explain or "MaterializeIndex" in explain
-        if expect_index_used:
-            assert used_index, "expected the JSON index to be used"
-        else:
-            assert not used_index, (
-                "an older build must not use a JSON index in a format it "
-                "does not understand -- it should fall back to a full scan"
+        predicate = "json_get_int(json, 'val') == 107"
+        scans = (
+            (ds.scanner(filter=predicate), expect_index_used),
+            (ds.scanner(filter=predicate, use_scalar_index=False), False),
+        )
+        for scanner, expect_index in scans:
+            assert scanner.to_table().column("idx").to_pylist() == [107]
+            explain = scanner.explain_plan()
+            used_index = "ScalarIndexQuery" in explain or "MaterializeIndex" in explain
+            assert used_index == expect_index, (
+                f"expected JSON index use to be {expect_index}\n{explain}"
             )
 
     def check_read(self):
-        """An old-format index must be used by the current build; a too-new
-        one must be safely ignored by an older build."""
-        self._assert_queryable(expect_index_used=not self._running_in_old_venv)
+        """Use supported index formats and safely ignore too-new ones."""
+        expect_index_used = not self._running_in_old_venv or Version(
+            self.compat_version
+        ) >= Version("15.0.0")
+        self._assert_queryable(expect_index_used=expect_index_used)
 
     def check_write(self):
         """Fence old writers; verify current writes and index maintenance."""
@@ -1215,16 +1229,15 @@ class JsonRowAddressDomainIndex(UpgradeDowngradeTest):
             _assert_row_address_writes_fenced(ds, data, self.compat_version)
             return
         ds.insert(data)
-        ds.optimize.optimize_indices()
         ds.optimize.compact_files()
+        # Compaction can clear JSON index coverage, so index the compacted data
+        # before the next reader checks whether it can use the index.
+        ds.optimize.optimize_indices()
 
         ds = lance.dataset(self.path)
-        table = ds.to_table(filter="json_get_int(json, 'val') == 107")
-        assert table.num_rows == 1
-        # `check_write` runs more than once across the upgrade/downgrade round
-        # trip, each time inserting another new row.
-        table = ds.to_table(filter=f"json_get_int(json, 'val') == {new_key}")
-        assert table.num_rows >= 1
+        for key in (107, new_key):
+            table = ds.to_table(filter=f"json_get_int(json, 'val') == {key}")
+            assert table.column("idx").to_pylist() == [key]
 
 
 @compat_test(min_version="0.36.0")
@@ -1385,3 +1398,132 @@ def test_keys_only_index_transactions_with_older_release(venv_factory, tmp_path)
     venv_factory.get_venv("13.0.0").execute_method(
         case, "check_commit_then_drop_transactions"
     )
+
+
+@compat_test(min_version="0.39.0")
+class InvertedRowAddressDomainIndex(UpgradeDowngradeTest):
+    """Test Inverted (FTS) forward/backward compatibility across the
+    row-address-domain format change.
+
+    min_version is 0.39.0, not FtsIndex's 0.36.0, for the same reason as
+    NgramRowAddressDomainIndex above: this test's whole point is an old
+    build correctly ignoring an index format version newer than it
+    understands, and that mechanism was only introduced in 0.39.0 (#4906).
+
+    Inverted was the last builtin scalar index type still in the row-id
+    domain; it was changed to store physical row addresses in `docs.lance`'s
+    identity column instead, which bumped its index_version to 4
+    (`INVERTED_ROW_ADDR_DOMAIN_VERSION`). This dataset enables stable row
+    ids, so the two domains genuinely differ and updating a pre-change
+    segment must rebuild it rather than merge new data into it. This test
+    checks the full story:
+
+    - An old-format (row-id domain) Inverted index is loaded and used
+      correctly by the current build.
+    - Updating it (inserting rows, then optimizing) with the current build
+      keeps both old and new rows queryable.
+    - Stable readers that do not support the updated index must ignore it and
+      answer correctly via a full scan. Because this is the last type to
+      migrate and it moves in 16.0.0, that is every released build so far --
+      including the 15.x ones that already read every other row-address
+      index. Stable writers without the row-address capability
+      (`FLAG_ROW_ADDR_INDICES`, 15.0.0) must reject inserts and unsafe
+      updates without changing the dataset; a 15.x writer has that capability
+      and so maintains the index's coverage safely while still answering its
+      own queries by scan.
+
+    Without stable row ids the current build keeps writing the legacy
+    posting-format version, which FtsIndex above checks every build keeps
+    using.
+    """
+
+    def __init__(self, path: Path):
+        self.path = path
+
+    def _supports_row_address_index(self) -> bool:
+        return not self._running_in_old_venv or (
+            _reader_supports_inverted_row_address_index(self.compat_version)
+        )
+
+    def create(self):
+        """Create a stable-row-id dataset with an Inverted (FTS) index."""
+        shutil.rmtree(self.path, ignore_errors=True)
+        data = pa.table(
+            {
+                "idx": pa.array(range(1000)),
+                "text": pa.array(
+                    [f"document with words {i} and more text" for i in range(1000)]
+                ),
+            }
+        )
+        dataset = lance.write_dataset(
+            data,
+            self.path,
+            max_rows_per_file=100,
+            data_storage_version=safe_data_storage_version(self.compat_version),
+            enable_stable_row_ids=True,
+        )
+        dataset.create_scalar_index("text", "INVERTED")
+
+    def _assert_queryable(self, expect_index_used: bool):
+        ds = lance.dataset(self.path)
+        match_table = ds.to_table(
+            full_text_query={"query": "words 7", "columns": ["text"]}
+        )
+        assert match_table.num_rows > 0
+        assert 7 in match_table.column("idx").to_pylist()
+
+        explain = ds.scanner(
+            full_text_query={"query": "words 7", "columns": ["text"]}
+        ).explain_plan()
+        # "FlatMatchQuery" (the brute-force fallback) also contains
+        # "MatchQuery" as a substring, so check its absence too.
+        used_index = "MatchQuery" in explain and "FlatMatchQuery" not in explain
+        if expect_index_used:
+            assert used_index, "expected the Inverted index to be used"
+        else:
+            assert not used_index, (
+                "an older build must not use an Inverted index in a format "
+                "it does not understand -- it should fall back to a full scan"
+            )
+
+    def check_read(self):
+        """Use supported index formats and safely ignore too-new ones."""
+        self._assert_queryable(expect_index_used=self._supports_row_address_index())
+
+    def check_write(self):
+        """Fence old writers; verify current writes and index maintenance."""
+        ds = lance.dataset(self.path)
+        new_key = ds.count_rows()
+        data = pa.table(
+            {
+                "idx": pa.array([new_key]),
+                "text": pa.array([f"brand new document {new_key}"]),
+            }
+        )
+        if self._running_in_old_venv and not _writer_supports_row_address_indices(
+            self.compat_version
+        ):
+            _assert_row_address_writes_fenced(ds, data, self.compat_version)
+            return
+        ds.insert(data)
+        # For the current build updating a legacy row-id-domain segment,
+        # this must rebuild (not merge) the index -- see the class docstring.
+        ds.optimize.optimize_indices()
+        ds.optimize.compact_files()
+
+        # A row-count match alone would still pass if the rebuild silently
+        # left the column unindexed (a full scan gives the same counts), so
+        # also check the index is used wherever the writer can read it. A 15.x
+        # writer reaches here -- it understands `FLAG_ROW_ADDR_INDICES` and so
+        # maintains coverage safely -- but still cannot read index_version 4,
+        # so it keeps answering by scan.
+        self._assert_queryable(expect_index_used=self._supports_row_address_index())
+        ds = lance.dataset(self.path)
+        match_table = ds.to_table(
+            full_text_query={
+                "query": f"brand new document {new_key}",
+                "columns": ["text"],
+            }
+        )
+        assert new_key in match_table.column("idx").to_pylist()

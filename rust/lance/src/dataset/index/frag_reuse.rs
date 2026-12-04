@@ -18,10 +18,13 @@ use lance_index::frag_reuse::{
 use lance_index::is_system_index;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_table::format::IndexMetadata;
+#[cfg(test)]
 use lance_table::io::manifest::read_manifest_indexes;
 use lance_table::system_index::frag_reuse::retention::compute_v0_retention;
 #[cfg(test)]
-use lance_table::system_index::frag_reuse::retention::is_index_remap_caught_up;
+use lance_table::system_index::frag_reuse::retention::{
+    is_index_remap_caught_up, reuse_chain_frag_bitmap,
+};
 use lance_table_runtime::frag_reuse::history::trimmable_versions;
 use lance_table_runtime::frag_reuse::{
     SUPERSEDED_PRUNE_PROPERTY, SUPERSEDED_PRUNE_REBASED_TO_NOOP, TAGGED_TRIM_REBASED_TO_NOOP,
@@ -133,12 +136,10 @@ impl Dataset {
 /// [`remap_column_index`]: crate::dataset::optimize::remapping::remap_column_index
 pub async fn cleanup_frag_reuse_index(dataset: &mut Dataset) -> lance_core::Result<()> {
     // check against index metadata before auto-remap
-    let indices = read_manifest_indexes(
-        &dataset.table_state.object_store,
-        &dataset.table_state.manifest_location,
-        &dataset.manifest,
-    )
-    .await?;
+    let indices = dataset
+        .table_state
+        .read_index_metadata(&dataset.manifest)
+        .await?;
     let Some(frag_reuse_index_meta) = indices.iter().find(|idx| idx.name == FRAG_REUSE_INDEX_NAME)
     else {
         return Ok(());
@@ -158,7 +159,7 @@ pub async fn cleanup_frag_reuse_index(dataset: &mut Dataset) -> lance_core::Resu
 
     let retained = compute_v0_retention(&frag_reuse_details.versions, &indices);
 
-    let mut retained_versions = Vec::new();
+    let mut retained_versions = Vec::with_capacity(frag_reuse_details.versions.len());
     let mut fragment_bitmaps = RoaringBitmap::new();
     for (version, keep) in frag_reuse_details.versions.iter().zip(retained) {
         if keep {
@@ -267,12 +268,10 @@ async fn cleanup_stable_row_id_history(
 pub(crate) async fn derive_superseded_segments(
     dataset: &Dataset,
 ) -> lance_core::Result<Vec<IndexMetadata>> {
-    let stored = read_manifest_indexes(
-        &dataset.table_state.object_store,
-        &dataset.table_state.manifest_location,
-        &dataset.manifest,
-    )
-    .await?;
+    let stored = dataset
+        .table_state
+        .read_index_metadata(&dataset.manifest)
+        .await?;
     // The coverage derivation below flows through `load_indices`, the lenient
     // reader path: a segment whose coverage crosses an unsupported transition
     // (or an unknown envelope record) gets an empty translated bitmap, so its
@@ -479,6 +478,8 @@ pub(crate) mod tests {
     use crate::dataset::write::CommitBuilder;
     use crate::dataset::{WriteMode, WriteParams};
     use crate::index::DatasetIndexExt;
+    use crate::index::frag_reuse::open_frag_reuse_index;
+    use crate::index::frag_reuse_reader::tests as reader_tests;
     use crate::index::vector::details::vector_index_details_default;
     use crate::session::Session;
     use crate::session::index_caches::{
@@ -500,12 +501,14 @@ pub(crate) mod tests {
     use lance_index::scalar::ScalarIndexParams;
     use lance_io::object_store::ObjectStore;
     use lance_table::format::Manifest;
+    use lance_table::format::pb;
     use lance_table::format::pb::transaction::Operation as PbOperation;
     use lance_table::io::commit::{
         CommitError, CommitHandler, ConditionalPutCommitHandler, ManifestLocation,
         ManifestNamingScheme, ManifestWriter,
     };
     use lance_table::transaction::action::{Action, CompositeOperation, TrimFragReuse, UserStep};
+    use prost::Message;
     use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1906,6 +1909,225 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn test_cleanup_frag_reuse_index_retains_straddling_version() {
+        let mut dataset = lance_datagen::gen_batch()
+            .col("i", lance_datagen::array::step::<Int32Type>())
+            .into_ram_dataset(FragmentCount::from(4), FragmentRowCount::from(500))
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["i"],
+                IndexType::Scalar,
+                Some("i_idx".into()),
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 1_000,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        let raw_indices = read_manifest_indexes(
+            &dataset.table_state.object_store,
+            &dataset.table_state.manifest_location,
+            &dataset.manifest,
+        )
+        .await
+        .unwrap();
+        let fri_before = raw_indices
+            .iter()
+            .find(|idx| idx.name == FRAG_REUSE_INDEX_NAME)
+            .expect("dataset must contain a fragment reuse index");
+        let details_before = load_frag_reuse_index_details(&dataset, fri_before)
+            .await
+            .unwrap();
+        assert_eq!(details_before.versions.len(), 1);
+        assert!(details_before.versions[0].groups[0].old_frags.len() >= 2);
+
+        let fri_stamp = details_before.versions[0].dataset_version;
+        let partial_old_frag = details_before.versions[0].groups[0].old_frags[0].id as u32;
+        let patched_indices: Vec<IndexMetadata> = raw_indices
+            .into_iter()
+            .map(|mut idx| {
+                if idx.name == "i_idx" {
+                    idx.dataset_version = fri_stamp + 1;
+                    idx.fragment_bitmap = Some(RoaringBitmap::from_iter([partial_old_frag]));
+                }
+                idx
+            })
+            .collect();
+        reader_tests::persist_fixture(&mut dataset, patched_indices).await;
+
+        let persisted_indices = dataset
+            .table_state
+            .read_index_metadata(&dataset.manifest)
+            .await
+            .unwrap();
+        let patched_user_idx = persisted_indices
+            .iter()
+            .find(|idx| idx.name == "i_idx")
+            .unwrap();
+        let chain_bitmap = reuse_chain_frag_bitmap(&details_before.versions);
+        assert!(matches!(
+            is_index_remap_caught_up(&details_before.versions[0], patched_user_idx, &chain_bitmap),
+            Err(Error::InvalidInput { .. })
+        ));
+
+        let version_before = dataset.manifest.version;
+        cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+        assert_eq!(dataset.manifest.version, version_before);
+
+        let fri_after = dataset
+            .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+            .await
+            .unwrap()
+            .expect("fragment reuse index must still exist");
+        let details_after = load_frag_reuse_index_details(&dataset, &fri_after)
+            .await
+            .unwrap();
+        assert_eq!(details_after.versions.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_cleanup_frag_reuse_index_corrupt_metadata_errors() {
+        async fn deferred_dataset_with_fri() -> (Dataset, Vec<IndexMetadata>, IndexMetadata) {
+            let mut dataset = lance_datagen::gen_batch()
+                .col("i", lance_datagen::array::step::<Int32Type>())
+                .into_ram_dataset(FragmentCount::from(4), FragmentRowCount::from(500))
+                .await
+                .unwrap();
+            dataset
+                .create_index(
+                    &["i"],
+                    IndexType::Scalar,
+                    Some("i_idx".into()),
+                    &ScalarIndexParams::default(),
+                    false,
+                )
+                .await
+                .unwrap();
+            compact_files(
+                &mut dataset,
+                CompactionOptions {
+                    target_rows_per_fragment: 1_000,
+                    defer_index_remap: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+            let indices = read_manifest_indexes(
+                &dataset.table_state.object_store,
+                &dataset.table_state.manifest_location,
+                &dataset.manifest,
+            )
+            .await
+            .unwrap();
+            let fri_entry = indices
+                .iter()
+                .find(|idx| idx.name == FRAG_REUSE_INDEX_NAME)
+                .unwrap()
+                .clone();
+            (dataset, indices, fri_entry)
+        }
+
+        // Case 1: Malformed inner changed_row_addrs bytes must error cleanly, not panic.
+        let (mut inner_dataset, _, inner_fri) = deferred_dataset_with_fri().await;
+        let mut details = load_frag_reuse_index_details(&inner_dataset, &inner_fri)
+            .await
+            .unwrap()
+            .as_ref()
+            .clone();
+        details.versions[0].groups[0].changed_row_addrs = vec![0xff];
+        let open_err = open_frag_reuse_index(inner_fri.uuid, &details)
+            .await
+            .expect_err("corrupt changed_row_addrs must return an error");
+        assert!(
+            matches!(open_err, Error::Index { .. }),
+            "expected Error::Index, got: {open_err}"
+        );
+        assert!(
+            open_err
+                .to_string()
+                .contains("failed to deserialize changed row addresses"),
+            "unexpected error message: {open_err}"
+        );
+
+        let corrupt_inner_proto = pb::FragmentReuseIndexDetails {
+            content: Some(pb::fragment_reuse_index_details::Content::Inline(
+                (&details).into(),
+            )),
+        };
+        let corrupt_inner_entry = IndexMetadata {
+            index_details: Some(Arc::new(prost_types::Any {
+                type_url: "/lance.table.FragmentReuseIndexDetails".into(),
+                value: corrupt_inner_proto.encode_to_vec(),
+            })),
+            ..inner_fri
+        };
+        let patched_inner = vec![corrupt_inner_entry];
+        reader_tests::persist_fixture(&mut inner_dataset, patched_inner).await;
+        let inner_err = cleanup_frag_reuse_index(&mut inner_dataset)
+            .await
+            .expect_err("corrupt changed_row_addrs must return an error during cleanup");
+        assert!(
+            matches!(inner_err, Error::Index { .. }),
+            "expected Error::Index, got: {inner_err}"
+        );
+        assert!(
+            inner_err
+                .to_string()
+                .contains("failed to deserialize changed row addresses"),
+            "unexpected error message: {inner_err}"
+        );
+
+        // Case 2: Corrupt outer protobuf bytes must surface as an error from cleanup.
+        let (mut dataset, indices, fri_entry) = deferred_dataset_with_fri().await;
+        let corrupt_outer_entry = IndexMetadata {
+            index_details: Some(Arc::new(prost_types::Any {
+                type_url: "/lance.table.FragmentReuseIndexDetails".into(),
+                value: vec![0xff],
+            })),
+            ..fri_entry
+        };
+        let patched_outer = indices
+            .into_iter()
+            .map(|idx| {
+                if idx.name == FRAG_REUSE_INDEX_NAME {
+                    corrupt_outer_entry.clone()
+                } else {
+                    idx
+                }
+            })
+            .collect();
+        reader_tests::persist_fixture(&mut dataset, patched_outer).await;
+
+        let err = cleanup_frag_reuse_index(&mut dataset)
+            .await
+            .expect_err("corrupt FRI protobuf must return an error");
+        assert!(
+            matches!(err, Error::IO { .. }),
+            "expected Error::IO, got: {err}"
+        );
+        assert!(
+            err.to_string().contains("failed to decode"),
+            "unexpected error message: {err}"
+        );
+    }
+
+    #[tokio::test]
     async fn test_v0_remapped_listing_cached_per_snapshot() {
         let test_dir = lance_core::utils::tempfile::TempStrDir::default();
         let mut dataset = lance_datagen::gen_batch()
@@ -2940,7 +3162,6 @@ pub(crate) mod tests {
                     }
                 }
 
-                let mut saw_corrupt = false;
                 let mut needs_version = false;
                 for index in indices {
                     if is_system_index(index) {
@@ -2953,28 +3174,24 @@ pub(crate) mod tests {
                     }
                     if index.dataset_version <= version.dataset_version {
                         needs_version = true;
-                        continue;
+                        break;
                     }
                     let Some(bitmap) = &index.fragment_bitmap else {
                         continue;
                     };
-                    for group in &version.groups {
-                        let hits = group
-                            .old_frags
-                            .iter()
-                            .filter(|f| contains(bitmap, f.id))
-                            .count();
-                        if hits > 0 {
-                            if hits != group.old_frags.len() {
-                                saw_corrupt = true;
-                            } else {
-                                needs_version = true;
-                            }
-                            break;
-                        }
+                    // Both full and straddling old-fragment overlap retain the
+                    // legacy version (the load path tolerates and heals
+                    // straddling groups).
+                    if version
+                        .groups
+                        .iter()
+                        .any(|group| group.old_frags.iter().any(|f| contains(bitmap, f.id)))
+                    {
+                        needs_version = true;
+                        break;
                     }
                 }
-                if !saw_corrupt && needs_version {
+                if needs_version {
                     retained[*element] = true;
                 }
             }

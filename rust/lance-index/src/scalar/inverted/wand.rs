@@ -36,7 +36,7 @@ mod phrase;
 mod posting;
 
 pub(super) use bounds::{
-    CompetitiveFloorMode, outward_f32_upper_bound, score_sum_cannot_compete,
+    CompetitiveFloorMode, outward_f32_upper_bound, score_sum_upper_bound,
     score_sum_upper_bound_factor,
 };
 pub(super) use cursor::WandCursor;
@@ -634,10 +634,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 mode.enabled_for(self.lead.len())
                     || (mode == BulkAndMode::Auto
                         && self.lead.len() >= 4
-                        && self.lead.iter().all(|posting| {
-                            matches!(&posting.list, PostingList::Compressed(list)
-                                if list.block_size == MAX_POSTING_BLOCK_SIZE && list.impacts.is_some())
-                        }))
+                        && self.lead.iter().all(|posting| posting.has_impacts()))
             }
         {
             #[cfg(test)]

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use lance_core::cache::{CacheMetricsKind, LanceCache, QuickCacheBackend, QuickCacheShardPolicy};
 use lance_io::object_store::ObjectStoreRegistry;
+use lance_io::spill::{LocalSpillStore, SpillStore};
 use lance_table::format::{IndexMetadata, Manifest};
 
 use crate::caches::GlobalMetadataCache;
@@ -32,6 +33,8 @@ pub struct TableSession {
     metadata_cache: GlobalMetadataCache,
     index_cache: LanceCache,
     store_registry: Arc<ObjectStoreRegistry>,
+    spill_store: Arc<dyn SpillStore>,
+    pub(crate) require_manifest_etag: bool,
     unregistered_external_blob_policy: UnregisteredExternalBlobPolicy,
     index_metadata_observer: Option<fn(&Manifest, &[IndexMetadata])>,
 }
@@ -51,8 +54,40 @@ impl TableSession {
             metadata_cache: GlobalMetadataCache(metadata_cache),
             index_cache,
             store_registry,
+            spill_store: Arc::new(LocalSpillStore::default()),
+            require_manifest_etag: false,
             unregistered_external_blob_policy: UnregisteredExternalBlobPolicy::Allow,
             index_metadata_observer: None,
+        }
+    }
+
+    /// Scope both caches to a snapshot identity. An unknown identity disables
+    /// caching for this handle, so discovery cannot evict reusable entries.
+    /// A scoped manifest read also needs an ETag to distinguish two commits
+    /// when a namespace deletes and republishes the same version.
+    ///
+    /// ```
+    /// use lance_table_runtime::session::TableSession;
+    /// let session = TableSession::default();
+    /// let branch = session.with_cache_identity(Some("generation-1"));
+    /// assert!(std::sync::Arc::ptr_eq(&session.store_registry(), &branch.store_registry()));
+    /// ```
+    pub fn with_cache_identity(&self, identity: Option<&str>) -> Self {
+        let scope = |cache: &LanceCache, role| match identity {
+            Some(key) => cache.with_key_prefix(key),
+            None => LanceCache::with_backend_and_metrics_kind(
+                Arc::new(QuickCacheBackend::with_capacity(0)),
+                role,
+            ),
+        };
+        Self {
+            require_manifest_etag: identity.is_some(),
+            metadata_cache: GlobalMetadataCache(scope(
+                self.metadata_cache.cache(),
+                CacheMetricsKind::Metadata,
+            )),
+            index_cache: scope(&self.index_cache, CacheMetricsKind::Index),
+            ..self.clone()
         }
     }
 
@@ -100,6 +135,24 @@ impl TableSession {
     /// The registry used to resolve primary and additional object stores.
     pub fn store_registry(&self) -> Arc<ObjectStoreRegistry> {
         self.store_registry.clone()
+    }
+
+    /// Supply the temporary storage used for operations requiring an immutable snapshot.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use lance_io::spill::LocalSpillStore;
+    /// use lance_table_runtime::session::TableSession;
+    /// let mut session = TableSession::default();
+    /// session.set_spill_store(Arc::new(LocalSpillStore::with_cap(1 << 20).unwrap()));
+    /// ```
+    pub fn set_spill_store(&mut self, store: Arc<dyn SpillStore>) {
+        self.spill_store = store;
+    }
+
+    /// Borrow the shared spill store configured by [Self::set_spill_store].
+    pub fn spill_store(&self) -> &dyn SpillStore {
+        self.spill_store.as_ref()
     }
 
     /// Set the policy for external blob descriptors without a registered base.

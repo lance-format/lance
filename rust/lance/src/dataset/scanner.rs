@@ -13,8 +13,12 @@
 mod aggregate;
 mod builder;
 pub(crate) mod fts;
+mod fts_metadata;
+mod fts_selection;
 mod list_structure;
+mod metadata;
 mod minhash;
+mod ordered;
 mod plan;
 mod source;
 #[cfg(test)]
@@ -22,9 +26,14 @@ pub mod test_dataset;
 mod vector;
 
 pub use aggregate::{AggregateExpr, AggregateExprBuilder};
+pub use metadata::{
+    HitRelation, MetadataAccessError, MetadataExecutionError, MetadataHandle, MetadataRequest,
+    QueryMetadata, QueryResult, TotalHits, TrackTotalHits,
+};
+pub use ordered::{OrderedIndexDecline, OrderedIndexMode};
 pub use source::TakeOperation;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
@@ -41,10 +50,13 @@ use datafusion_expr::ExprSchemable;
 use futures::stream::{Stream, StreamExt};
 use lance_core::datatypes::BlobHandling;
 use lance_datafusion::aggregate::Aggregate;
-use lance_datafusion::projection::ProjectionPlan;
+use lance_datafusion::projection::{
+    ProjectionPlan, inline_derived_columns, parse_schema_with_derived_columns,
+};
 use lance_file::reader::FileReaderOptions;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::DocumentGranularity;
+use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_index::scalar::inverted::query::{FtsQuery, FtsQueryNode, fill_fts_query_column};
 use lance_index::scalar::minhash_lsh::MinHashQuery;
 use lance_index::vector::{ProbeParams, Query};
@@ -74,10 +86,12 @@ pub use lance_datafusion::exec::{ExecutionStatsCallback, ExecutionSummaryCounts}
 use lance_datafusion::substrait::parse_substrait;
 
 use lance_table_runtime::fragment::read_defaults::parse_env_var;
-pub(crate) use lance_table_runtime::fragment::read_defaults::validate_batch_size;
 pub use lance_table_runtime::fragment::read_defaults::{
     BATCH_SIZE_FALLBACK, DEFAULT_FRAGMENT_READAHEAD, DEFAULT_IO_BUFFER_SIZE,
     LEGACY_DEFAULT_FRAGMENT_READAHEAD, get_default_batch_size, get_default_io_buffer_size_override,
+};
+pub(crate) use lance_table_runtime::fragment::read_defaults::{
+    default_io_buffer_size, validate_batch_size,
 };
 
 const DEFAULT_XTR_OVERFETCH_VALUE: u32 = 10;
@@ -349,11 +363,31 @@ impl ExprFilter {
     #[allow(unused)]
     #[instrument(level = "trace", name = "filter_to_df", skip_all)]
     pub fn to_datafusion(&self, dataset_schema: &Schema, full_schema: &Schema) -> Result<Expr> {
+        self.to_datafusion_with_derived_columns(dataset_schema, full_schema, &HashMap::new())
+    }
+
+    #[cfg_attr(not(feature = "substrait"), allow(unused_variables))]
+    #[instrument(level = "trace", name = "filter_to_df", skip_all)]
+    pub fn to_datafusion_with_derived_columns(
+        &self,
+        dataset_schema: &Schema,
+        full_schema: &Schema,
+        derived_columns: &HashMap<String, Expr>,
+    ) -> Result<Expr> {
         match self {
             Self::Sql(sql) => {
                 let schema = Arc::new(ArrowSchema::from(full_schema));
                 let planner = Planner::new(schema.clone());
-                let filter = planner.parse_filter_with_schema(sql, full_schema)?;
+                let filter = if derived_columns.is_empty() {
+                    planner.parse_filter_with_schema(sql, full_schema)?
+                } else {
+                    let parse_schema =
+                        parse_schema_with_derived_columns(full_schema, derived_columns)?;
+                    let parse_planner = Planner::new(Arc::new(ArrowSchema::from(&parse_schema)));
+                    let parsed = parse_planner.parse_filter_with_schema(sql, &parse_schema)?;
+                    let inlined = inline_derived_columns(parsed, derived_columns)?;
+                    lance_datafusion::logical_expr::resolve_expr(&inlined, full_schema)?
+                };
 
                 let df_schema = DFSchema::try_from(schema)?;
                 let ret_field = filter.to_field(&df_schema)?.1;
@@ -374,7 +408,6 @@ impl ExprFilter {
                 use lance_datafusion::exec::{LanceExecutionOptions, get_session_context};
 
                 let ctx = get_session_context(&LanceExecutionOptions::default());
-                let state = ctx.state();
                 let schema = Arc::new(ArrowSchema::from(dataset_schema));
                 let expr = parse_substrait(expr, schema.clone(), &ctx.state())
                     .now_or_never()
@@ -390,7 +423,7 @@ impl ExprFilter {
             Self::Substrait(_) => Err(Error::not_supported_source(
                 "Substrait filter is not supported in this build".into(),
             )),
-            Self::Datafusion(expr) => Ok(expr.clone()),
+            Self::Datafusion(expr) => Ok(inline_derived_columns(expr.clone(), derived_columns)?),
         }
     }
 }
@@ -453,6 +486,9 @@ pub struct Scanner {
     /// Optional full text search query
     full_text_query: Option<FullTextSearchQuery>,
 
+    /// Logical FTS binding, cached independently of the segments searched by a plan.
+    fts_index_selection: Option<Arc<fts_selection::FtsIndexSelection>>,
+
     /// MinHash similarity search. The scan source is the index lookup and the
     /// output gains a `_distance` column.
     minhash_query: Option<MinHashQuery>,
@@ -487,7 +523,8 @@ pub struct Scanner {
     /// will be sorted by the next column, and so on.
     ///
     /// If this is Some then the value of `ordered` is ignored.  The scan
-    /// will always be unordered since we are just going to reorder it anyways.
+    /// is unordered since we are just going to reorder it anyways, unless an
+    /// ordered index read serves the ordering by reading rows in key order.
     ordering: Option<Vec<ColumnOrdering>>,
 
     nearest: Option<Query>,
@@ -513,6 +550,8 @@ pub struct Scanner {
     /// Scalar indices that must not participate in expression-filter planning.
     ignored_scalar_index_names: HashSet<String>,
 
+    ordered_index: OrderedIndexMode,
+
     /// Whether to use statistics to optimize the scan (default: true)
     ///
     /// This is used for debugging or benchmarking purposes.
@@ -522,6 +561,7 @@ pub struct Scanner {
     ///
     /// This field is ignored if `ordering` is defined
     ordered: bool,
+    ordered_results: bool,
 
     /// If set, this scanner serves only these fragments.
     fragments: Option<Vec<Fragment>>,
@@ -542,6 +582,9 @@ pub struct Scanner {
 
     /// If true, the scanner will emit deleted rows
     include_deleted_rows: bool,
+
+    /// Additional output for consumers that tag rows with source fragments.
+    fragment_id_column: Option<String>,
 
     /// If set, this callback will be called after the scan with summary statistics
     scan_stats_callback: Option<ExecutionStatsCallback>,
@@ -659,8 +702,6 @@ impl Dataset {
                 )));
             }
 
-            let mut selected_segments = Vec::with_capacity(segment_uuids.len());
-            let mut selected_coverage = RoaringBitmap::new();
             for segment_uuid in segment_uuids {
                 let segment = all_indices
                     .iter()
@@ -676,6 +717,22 @@ impl Dataset {
                         segment.name
                     )));
                 }
+            }
+
+            let effective_segments = self
+                .load_indices_with_verified_legacy_json_coverage(index_name)
+                .await?;
+            let mut selected_segments = Vec::with_capacity(segment_uuids.len());
+            let mut selected_coverage = RoaringBitmap::new();
+            for segment_uuid in segment_uuids {
+                let segment = effective_segments
+                    .iter()
+                    .find(|segment| segment.uuid == *segment_uuid)
+                    .ok_or_else(|| {
+                        Error::invalid_input(format!(
+                            "Scalar index segment {segment_uuid} does not exist"
+                        ))
+                    })?;
                 let Some(&field_id) = segment.keyed_fields().first() else {
                     return Err(Error::invalid_input(format!(
                         "Scalar index '{index_name}' segment {segment_uuid} has no keyed field"
@@ -721,7 +778,7 @@ impl Dataset {
             // the requested UUIDs would publish that scope and then under-count.
             reject_incomplete_segment_contributors(
                 index_name,
-                all_indices.as_ref(),
+                &effective_segments,
                 &selected_uuid_set,
                 &selected_coverage,
             )?;
@@ -777,7 +834,7 @@ impl Dataset {
     }
 }
 
-/// Reject a UUID selection whose advertised fragments still depend on an unselected segment.
+/// Reject a UUID selection whose covered fragments still depend on an unselected segment.
 fn reject_incomplete_segment_contributors(
     index_name: &str,
     indices: &[IndexMetadata],
@@ -825,7 +882,7 @@ async fn fts_indexed_columns(dataset: Arc<Dataset>) -> Result<Vec<String>> {
         let details =
             crate::index::scalar::fetch_index_details(dataset.as_ref(), &preliminary_path, index)
                 .await?;
-        if !details.type_url.ends_with("InvertedIndexDetails") {
+        if !is_inverted_details_type(&details.type_url) {
             continue;
         }
         let details = lance_index::pbold::InvertedIndexDetails::decode(details.value.as_slice())
@@ -896,128 +953,150 @@ impl From<DatasetRecordBatchStream> for SendableRecordBatchStream {
 
 #[cfg(test)]
 mod tests {
+    use arrow_array::{BooleanArray, RecordBatchIterator, record_batch};
+    use arrow_select::{concat::concat_batches, filter::filter_record_batch};
+    use lance_file::{version::LanceFileVersion, writer::FileWriterOptions};
+    use rstest::rstest;
+
     use super::*;
+    use crate::utils::test::rerun_in_child_process;
 
-    #[test]
-    fn test_env_var_parsing() {
-        // Test that invalid environment variable values don't panic
+    #[rstest]
+    #[case::explicit_batch_size(false)]
+    #[case::filtered_scan(true)]
+    #[tokio::test]
+    async fn repeated_variable_values_scan_across_pages(#[case] filtered: bool) {
+        let batches = (0..4)
+            .map(|page| {
+                let ids = page * 128..(page + 1) * 128;
+                let values = ids.clone().map(|id| {
+                    (id % 17 != 0).then_some(match (page % 2, id % 2) {
+                        (0, _) => "constant page value",
+                        (_, 0) => "",
+                        _ => "dictionary value β",
+                    })
+                });
+                record_batch!(
+                    ("id", UInt32, ids.collect::<Vec<_>>()),
+                    ("payload", Utf8, values.collect::<Vec<_>>())
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let schema = batches[0].schema();
+        let expected = concat_batches(&schema, &batches).unwrap();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new(batches.into_iter().map(Ok), schema),
+            "memory://",
+            Some(crate::dataset::WriteParams {
+                max_rows_per_file: 512,
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                file_writer_options: Some(FileWriterOptions {
+                    data_cache_bytes: Some(1),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.get_fragments().len(), 1);
+        let mut scan = dataset.scan();
+        scan.batch_size(512).batch_readahead(1).scan_in_order(true);
+        let expected = if filtered {
+            scan.filter("id % 4 != 1").unwrap();
+            filter_record_batch(
+                &expected,
+                &BooleanArray::from((0..512).map(|id| id % 4 != 1).collect::<Vec<_>>()),
+            )
+            .unwrap()
+        } else {
+            expected
+        };
+        let actual = scan.try_into_batch().await.unwrap();
+        assert_eq!(actual.columns(), expected.columns());
+    }
 
-        // Test invalid LANCE_DEFAULT_BATCH_SIZE
-        unsafe {
-            std::env::set_var("LANCE_DEFAULT_BATCH_SIZE", "not_a_number");
+    // Invalid values of LANCE_DEFAULT_BATCH_SIZE must not panic.
+    #[rstest]
+    #[case::invalid(Some("not_a_number"), None)]
+    #[case::valid(Some("2048"), Some(2048))]
+    #[case::unset(None, None)]
+    fn test_env_var_parsing(#[case] value: Option<&str>, #[case] expected: Option<usize>) {
+        if rerun_in_child_process(&[("LANCE_DEFAULT_BATCH_SIZE", value)]) {
+            return;
         }
-        let result = get_default_batch_size();
-        assert_eq!(result, None, "Should return None for invalid batch size");
-
-        // Test valid LANCE_DEFAULT_BATCH_SIZE
-        unsafe {
-            std::env::set_var("LANCE_DEFAULT_BATCH_SIZE", "2048");
-        }
-        let result = get_default_batch_size();
-        assert_eq!(result, Some(2048), "Should parse valid batch size");
-
-        // Test unset LANCE_DEFAULT_BATCH_SIZE
-        unsafe {
-            std::env::remove_var("LANCE_DEFAULT_BATCH_SIZE");
-        }
-        let result = get_default_batch_size();
-        assert_eq!(result, None, "Should return None when env var is not set");
+        assert_eq!(get_default_batch_size(), expected);
     }
 
     #[test]
     fn test_parse_env_var() {
-        // Test parse_env_var with different types to ensure full coverage
-
-        // Test with a unique env var name to avoid conflicts
-        let test_var = "LANCE_TEST_PARSE_ENV_VAR_USIZE";
-
-        // Test valid usize parsing
-        unsafe {
-            std::env::set_var(test_var, "12345");
+        // Test parse_env_var with different types to ensure full coverage. Every
+        // check reads its own variable, so one child process covers them all.
+        if rerun_in_child_process(&[
+            ("LANCE_TEST_PARSE_ENV_VAR_USIZE", Some("12345")),
+            (
+                "LANCE_TEST_PARSE_ENV_VAR_USIZE_INVALID",
+                Some("not_a_number"),
+            ),
+            ("LANCE_TEST_PARSE_ENV_VAR_USIZE_UNSET", None),
+            ("LANCE_TEST_PARSE_ENV_VAR_U32", Some("42")),
+            ("LANCE_TEST_PARSE_ENV_VAR_U32_INVALID", Some("invalid")),
+            ("LANCE_TEST_PARSE_ENV_VAR_U64", Some("9999999999")),
+            ("LANCE_TEST_PARSE_ENV_VAR_U64_NEGATIVE", Some("-1")),
+        ]) {
+            return;
         }
-        let result: Option<usize> = parse_env_var(test_var, "Using default.");
+
+        let result: Option<usize> =
+            parse_env_var("LANCE_TEST_PARSE_ENV_VAR_USIZE", "Using default.");
         assert_eq!(result, Some(12345));
-
-        // Test invalid usize parsing (triggers warning log)
-        unsafe {
-            std::env::set_var(test_var, "not_a_number");
-        }
-        let result: Option<usize> = parse_env_var(test_var, "Using default.");
+        // An invalid value logs a warning and yields None.
+        let result: Option<usize> =
+            parse_env_var("LANCE_TEST_PARSE_ENV_VAR_USIZE_INVALID", "Using default.");
+        assert_eq!(result, None);
+        let result: Option<usize> =
+            parse_env_var("LANCE_TEST_PARSE_ENV_VAR_USIZE_UNSET", "Using default.");
         assert_eq!(result, None);
 
-        // Test unset env var
-        unsafe {
-            std::env::remove_var(test_var);
-        }
-        let result: Option<usize> = parse_env_var(test_var, "Using default.");
-        assert_eq!(result, None);
-
-        // Test with u32 type
-        let test_var_u32 = "LANCE_TEST_PARSE_ENV_VAR_U32";
-        unsafe {
-            std::env::set_var(test_var_u32, "42");
-        }
-        let result: Option<u32> = parse_env_var(test_var_u32, "Using default value.");
+        let result: Option<u32> =
+            parse_env_var("LANCE_TEST_PARSE_ENV_VAR_U32", "Using default value.");
         assert_eq!(result, Some(42));
-
-        unsafe {
-            std::env::set_var(test_var_u32, "invalid");
-        }
-        let result: Option<u32> = parse_env_var(test_var_u32, "Using default value.");
+        let result: Option<u32> = parse_env_var(
+            "LANCE_TEST_PARSE_ENV_VAR_U32_INVALID",
+            "Using default value.",
+        );
         assert_eq!(result, None);
 
-        unsafe {
-            std::env::remove_var(test_var_u32);
-        }
-
-        // Test with u64 type
-        let test_var_u64 = "LANCE_TEST_PARSE_ENV_VAR_U64";
-        unsafe {
-            std::env::set_var(test_var_u64, "9999999999");
-        }
-        let result: Option<u64> = parse_env_var(test_var_u64, "Using default value.");
+        let result: Option<u64> =
+            parse_env_var("LANCE_TEST_PARSE_ENV_VAR_U64", "Using default value.");
         assert_eq!(result, Some(9999999999));
-
-        unsafe {
-            std::env::set_var(test_var_u64, "-1");
-        }
-        let result: Option<u64> = parse_env_var(test_var_u64, "Using default value.");
+        let result: Option<u64> = parse_env_var(
+            "LANCE_TEST_PARSE_ENV_VAR_U64_NEGATIVE",
+            "Using default value.",
+        );
         assert_eq!(result, None);
-
-        unsafe {
-            std::env::remove_var(test_var_u64);
-        }
     }
 
-    // The env var key scopes serial_test's lock so this test only blocks others
-    // that touch LANCE_DEFAULT_IO_BUFFER_SIZE — unrelated tests still run in
-    // parallel.
-    #[test]
-    #[serial_test::serial(LANCE_DEFAULT_IO_BUFFER_SIZE)]
-    fn test_default_io_buffer_size_override_env_var() {
-        // Force the sibling LazyLock to evaluate before we mutate the env var.
-        // It caches forever on first read, so another test concurrently reading
-        // *DEFAULT_IO_BUFFER_SIZE during our mutation window would otherwise
-        // cache one of our test values and poison the rest of the suite.
-        let _ = *DEFAULT_IO_BUFFER_SIZE;
-
-        // FilteredReadExec consults this when no explicit io_buffer_size was set
-        // on the scanner, so the LANCE_DEFAULT_IO_BUFFER_SIZE env var takes
-        // precedence over the max_bandwidth fallback.
-        unsafe {
-            std::env::set_var("LANCE_DEFAULT_IO_BUFFER_SIZE", "4096");
+    // FilteredReadExec consults this when no explicit io_buffer_size was set on
+    // the scanner, so the LANCE_DEFAULT_IO_BUFFER_SIZE env var takes precedence
+    // over the scheduler's automatic budget.
+    #[rstest]
+    #[case::valid(Some("4096"), Some(4096))]
+    #[case::invalid(Some("not_a_number"), None)]
+    #[case::unset(None, None)]
+    fn test_default_io_buffer_size_override_env_var(
+        #[case] value: Option<&str>,
+        #[case] expected: Option<u64>,
+    ) {
+        if rerun_in_child_process(&[("LANCE_DEFAULT_IO_BUFFER_SIZE", value)]) {
+            return;
         }
-        assert_eq!(get_default_io_buffer_size_override(), Some(4096));
-
-        unsafe {
-            std::env::set_var("LANCE_DEFAULT_IO_BUFFER_SIZE", "not_a_number");
-        }
-        assert_eq!(get_default_io_buffer_size_override(), None);
-
-        unsafe {
-            std::env::remove_var("LANCE_DEFAULT_IO_BUFFER_SIZE");
-        }
-        assert_eq!(get_default_io_buffer_size_override(), None);
+        assert_eq!(get_default_io_buffer_size_override(), expected);
+        assert_eq!(
+            *DEFAULT_IO_BUFFER_SIZE,
+            expected.unwrap_or_else(lance_io::scheduler::SchedulerConfig::default_io_buffer_bytes)
+        );
     }
 
     mod multi_column_planner {

@@ -10,15 +10,18 @@ use std::{
 use arrow_array::types::Int32Type;
 use arrow_array::{Int32Array, Int64Array, RecordBatch, RecordBatchIterator};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
-use futures::future::join_all;
+use futures::future::{BoxFuture, join_all};
 use lance_arrow::FixedSizeListArrayExt;
 use lance_core::Error;
 use lance_core::datatypes::{Field, LANCE_UNENFORCED_PRIMARY_KEY, Schema};
 use lance_core::utils::tempfile::TempStrDir;
 use lance_datagen::{BatchCount, RowCount, array, gen_batch};
+use lance_index::scalar::ScalarIndexParams;
 use lance_index::{IndexType, metrics::NoOpMetricsCollector};
+use lance_io::object_writer::WriteResult;
 use lance_linalg::distance::MetricType;
 use lance_table::format::{IndexMetadata, pb};
+use lance_table::io::commit::write_manifest_file_to_path;
 use lance_table::io::commit::{
     CommitConfig, CommitError, CommitLease, CommitLock, ManifestWriter, RenameCommitHandler,
     UnsafeCommitHandler, commit_handler_from_url,
@@ -41,32 +44,116 @@ use crate::dataset::{
 };
 use crate::index::vector::VectorIndexParams;
 use crate::index::{DatasetIndexExt, DatasetIndexInternalExt};
+use crate::session::caches::ManifestTransactionKey;
 use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 
+#[rstest::rstest]
+#[case::merge(false, "not-a-number")]
+#[case::replace(true, "-1")]
 #[tokio::test]
-async fn test_auto_cleanup_failure_preserves_successful_commit() {
+async fn test_invalid_auto_cleanup_interval_does_not_publish(
+    #[case] replace: bool,
+    #[case] value: &str,
+) {
+    let key = "lance.auto_cleanup.interval";
+    let dir = TempStrDir::default();
     let mut dataset = gen_batch()
         .col("id", array::step::<Int32Type>())
-        .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(2))
+        .into_dataset(&dir, FragmentCount::from(2), FragmentRowCount::from(2))
         .await
         .unwrap();
     dataset
-        .update_config([("lance.auto_cleanup.interval", "invalid")])
+        .update_config([(key, "100"), ("owner", "analytics")])
         .await
         .unwrap();
+    let version = dataset.version_id();
+    let config = dataset.manifest.config.clone();
 
-    dataset.checkout_latest().await.unwrap();
-    assert_eq!(dataset.version().version, 2);
-    assert_eq!(
-        dataset.manifest.config["lance.auto_cleanup.interval"],
-        "invalid"
+    let update = dataset.update_config([(key, value), ("other", "unpublished")]);
+    let error = if replace {
+        update.replace().await.unwrap_err()
+    } else {
+        update.await.unwrap_err()
+    };
+    assert!(matches!(error, Error::InvalidInput { .. }));
+    let message = error.to_string();
+    assert!(
+        message.contains(key) && message.contains(value),
+        "{message}"
     );
+    assert!(message.contains("unsigned 64-bit integer"), "{message}");
+    assert_eq!(dataset.version_id(), version);
+    assert_eq!(dataset.manifest.config, config);
+
+    let reopened = Dataset::open(&dir).await.unwrap();
+    assert_eq!(reopened.version_id(), version);
+    assert_eq!(reopened.manifest.config, config);
+}
+
+#[rstest::rstest]
+#[case::set_valid(Some("+00010"))]
+#[case::remove(None)]
+#[tokio::test]
+async fn test_inherited_invalid_auto_cleanup_interval_can_be_repaired(
+    #[case] repair: Option<&str>,
+) {
+    let key = "lance.auto_cleanup.interval";
+    let dir = TempStrDir::default();
+    let dataset = gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .into_dataset(&dir, FragmentCount::from(2), FragmentRowCount::from(2))
+        .await
+        .unwrap();
+    // Persist a configuration an older writer could publish.
+    let mut manifest = dataset.manifest().clone();
+    manifest.config.insert(key.into(), "invalid".into());
+    let store = dataset.object_store(None).await.unwrap();
+    write_manifest_file_to_path(
+        &store,
+        &mut manifest,
+        None,
+        &dataset.manifest_location().path,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let mut dataset = Dataset::open(&dir).await.unwrap();
+    assert_eq!(dataset.manifest.config[key], "invalid");
     assert_eq!(dataset.count_rows(None).await.unwrap(), 4);
+    let error = dataset.update_config([(key, "invalid")]).await.unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }));
+    assert_eq!(dataset.version_id(), 1);
+
+    dataset
+        .update_config([("owner", "analytics")])
+        .await
+        .unwrap();
+    dataset
+        .append(
+            gen_batch()
+                .col("id", array::step::<Int32Type>())
+                .into_reader_rows(RowCount::from(2), BatchCount::from(1)),
+            None,
+        )
+        .await
+        .unwrap();
+    let mut dataset = Dataset::open(&dir).await.unwrap();
+    assert_eq!(dataset.version_id(), 3);
+    assert_eq!(dataset.manifest.config[key], "invalid");
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 6);
     let error = auto_cleanup_hook(&dataset, &dataset.manifest)
         .await
         .unwrap_err();
     assert!(matches!(error, Error::Cleanup { .. }));
-    assert!(error.to_string().contains("lance.auto_cleanup.interval"));
+    assert!(error.to_string().contains(key));
+
+    dataset.update_config([(key, repair)]).await.unwrap();
+    let dataset = Dataset::open(&dir).await.unwrap();
+    assert_eq!(dataset.version_id(), 4);
+    assert_eq!(dataset.manifest.config.get(key).map(String::as_str), repair);
+    assert_eq!(dataset.manifest.config["owner"], "analytics");
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 6);
 }
 
 #[rstest::rstest]
@@ -1082,7 +1169,6 @@ async fn test_roundtrip_transaction_file() {
         &object_store,
         &base_path,
         &pb::Transaction::try_from(&transaction).unwrap(),
-        None,
     )
     .await
     .unwrap();
@@ -1581,9 +1667,7 @@ async fn test_bad_concurrent_config_writes() {
     }
 }
 
-/// A CommitHandler that always fails with OtherError, used to simulate
-/// a manifest write failure so we can verify orphaned transaction files
-/// are cleaned up.
+/// The caller sees an I/O error and an absent target manifest.
 #[derive(Debug)]
 struct FailingCommitHandler;
 
@@ -1617,7 +1701,7 @@ fn count_txn_files(uri: &str) -> usize {
 }
 
 #[tokio::test]
-async fn test_transaction_file_cleanup_on_commit_failure() {
+async fn test_absent_manifest_leaves_transaction_file_for_gc() {
     let tmp = TempStrDir::default();
     let uri = tmp.as_str();
 
@@ -1647,14 +1731,7 @@ async fn test_transaction_file_cleanup_on_commit_failure() {
     let result = Dataset::write(reader, uri, Some(params)).await;
     assert!(result.is_err(), "expected commit to fail");
 
-    // The failed commit must not leave any extra transaction files behind.
-    let txn_files_after = count_txn_files(uri);
-    assert_eq!(
-        txn_files_after,
-        txn_files_before,
-        "failed commit left {extra} orphaned transaction file(s)",
-        extra = txn_files_after.saturating_sub(txn_files_before),
-    );
+    assert_eq!(count_txn_files(uri), txn_files_before + 1);
 }
 
 #[tokio::test]
@@ -1898,10 +1975,9 @@ async fn test_append_idempotency_after_recreate_at_same_uri(
     let uri = tmp.as_str();
     let original = create_append_test_dataset(uri).await;
     let old_append = stage_append(original.clone(), -1, "old-job").await;
-    let old_uuid = old_append.uuid.clone();
     let original = CommitBuilder::new(original)
         .with_append_idempotency_property(APPEND_KEY_PROPERTY)
-        .execute(old_append)
+        .execute(old_append.clone())
         .await
         .unwrap();
     let session = original.session.clone();
@@ -1909,8 +1985,10 @@ async fn test_append_idempotency_after_recreate_at_same_uri(
 
     let recreated = create_append_test_dataset(uri).await;
     let mut new_append = stage_append(recreated.clone(), 1, "new-job").await;
-    // A spilled transaction is not prefetched when version 2 is loaded.
-    // This leaves the original table's cached version 2 in the session.
+    let new_uuid = new_append.uuid.clone();
+    assert_ne!(old_append.uuid, new_uuid);
+    // The cold generation must read the spilled transaction from storage.
+    // Manifest loading cannot prefetch it.
     Arc::make_mut(new_append.transaction_properties.as_mut().unwrap())
         .insert("padding".into(), "x".repeat(MAX_INLINE_TRANSACTION_BYTES));
     let recreated = CommitBuilder::new(recreated)
@@ -1929,13 +2007,26 @@ async fn test_append_idempotency_after_recreate_at_same_uri(
             .await
             .unwrap(),
     );
-    let (_, cached) = load_and_sort_new_transactions(&base, TransactionReadSource::SessionCache)
-        .await
-        .unwrap();
+    let (current, cached) =
+        load_and_sort_new_transactions(&base, TransactionReadSource::SessionCache)
+            .await
+            .unwrap();
     assert_eq!(cached.len(), 1);
     assert_eq!(cached[0].0, 2);
-    assert_eq!(cached[0].1.uuid, old_uuid);
+    assert_eq!(cached[0].1.uuid, new_uuid);
 
+    // Even a conflicting entry under the current generation's key must not
+    // affect idempotency, which makes its decision from the recorded history.
+    let cache_key = ManifestTransactionKey::new(
+        &current.table_state.object_store,
+        current.manifest_location(),
+    )
+    .unwrap();
+    current
+        .table_state
+        .metadata_cache
+        .insert_with_key(&cache_key, Arc::new(old_append))
+        .await;
     let append = stage_append(base.clone(), 2, key).await;
     let result = CommitBuilder::new(base)
         .with_append_idempotency_property(APPEND_KEY_PROPERTY)
@@ -2194,12 +2285,10 @@ async fn test_commit_verifies_inline_transaction_without_transaction_file() {
     assert!(manifest.transaction_section.is_some());
 }
 
-/// A commit that errors without landing keeps today's behavior:
-/// verification finds no manifest at the target version, the original
-/// error propagates (not status-unknown), and the orphaned transaction
-/// file is cleaned up.
+/// A delayed PUT can publish a manifest whose only transaction copy lives
+/// in a sidecar, after verification has already returned NotFound.
 #[tokio::test]
-async fn test_commit_definite_failure_cleans_up_and_keeps_error() {
+async fn test_late_manifest_keeps_external_transaction_and_original_error() {
     use crate::utils::test::{AmbiguousCommitHandler, AmbiguousFailure};
 
     let tmp = TempStrDir::default();
@@ -2218,10 +2307,14 @@ async fn test_commit_definite_failure_cleans_up_and_keeps_error() {
     Dataset::write(reader, uri, Some(params)).await.unwrap();
     let txn_files_before = count_txn_files(uri);
 
-    handler.fail_next(AmbiguousFailure::FailOutright);
+    handler.fail_next(AmbiguousFailure::LandAfterError);
     let params = WriteParams {
         mode: WriteMode::Append,
         commit_handler: Some(handler.clone()),
+        transaction_properties: Some(Arc::new(HashMap::from([(
+            "padding".into(),
+            "x".repeat(MAX_INLINE_TRANSACTION_BYTES),
+        )]))),
         ..Default::default()
     };
     let reader = RecordBatchIterator::new(
@@ -2229,16 +2322,22 @@ async fn test_commit_definite_failure_cleans_up_and_keeps_error() {
         schema.clone(),
     );
     let result = Dataset::write(reader, uri, Some(params)).await;
-    let err = result.expect_err("commit that did not land must fail");
-    assert!(
-        !err.is_commit_status_unknown(),
-        "a verified-absent commit is a definite failure, got: {:?}",
-        err
-    );
+    let err = result.expect_err("the original timeout must propagate");
+    assert!(err.to_string().contains("simulated manifest write timeout"));
+    assert_eq!(count_txn_files(uri), txn_files_before + 1);
+    let location = handler.land_delayed_write().await;
+    let committed = DatasetBuilder::from_uri(uri)
+        .with_session(Arc::default())
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(committed.version_id(), location.version);
+    assert!(committed.manifest.transaction_section.is_none());
+    let transaction = committed.read_transaction().await.unwrap().unwrap();
+    assert!(matches!(transaction.operation, Operation::Append { .. }));
     assert_eq!(
-        count_txn_files(uri),
-        txn_files_before,
-        "orphaned transaction file of a definitely-failed commit must be cleaned up"
+        transaction.transaction_properties.unwrap()["padding"].len(),
+        MAX_INLINE_TRANSACTION_BYTES
     );
 }
 
@@ -2672,4 +2771,281 @@ async fn test_commit_manifests_match_fresh_encoding() {
     assert_committed_manifest_matches(&dataset).await;
 
     assert_eq!(dataset.count_rows(None).await.unwrap(), 24);
+}
+/// Cleanup must re-read the latest manifest and keep a directory it
+/// references, even when the caller claims the directory was minted by
+/// the failed call.
+#[tokio::test]
+async fn test_cleanup_keeps_index_dir_referenced_by_latest_manifest() {
+    let tmp = TempStrDir::default();
+    let uri = tmp.as_str();
+    let schema = simple_schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(simple_batch(&schema, vec![1, 2, 3]))], schema),
+        uri,
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["x"],
+            IndexType::Scalar,
+            Some("x_idx".into()),
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    let index = dataset.load_index_by_name("x_idx").await.unwrap().unwrap();
+    let index_dir = dataset.indices_dir().join(index.uuid.to_string());
+    assert!(
+        !dataset
+            .table_state
+            .object_store
+            .read_dir(index_dir.clone())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let transaction = Transaction::new(
+        dataset.manifest.version,
+        Operation::CreateIndex {
+            new_indices: vec![index],
+            removed_indices: vec![],
+        },
+        None,
+    );
+    let error = commit_transaction(
+        &dataset,
+        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.commit_handler.as_ref(),
+        &transaction,
+        CommitTransactionOptions::new(
+            &Default::default(),
+            &Default::default(),
+            dataset.table_state.manifest_location.naming_scheme,
+        )
+        .with_expected_latest_version(transaction.read_version + 1)
+        .with_reclaim_on_loss(ReclaimOnLoss::MintedIndexDirs),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("does not match the transaction read version")
+    );
+
+    assert!(
+        !dataset
+            .table_state
+            .object_store
+            .read_dir(index_dir)
+            .await
+            .unwrap()
+            .is_empty(),
+        "an index directory referenced by the latest manifest must survive cleanup"
+    );
+}
+
+#[derive(Debug)]
+struct ConflictOnFailedWrite;
+
+#[async_trait::async_trait]
+impl CommitLock for ConflictOnFailedWrite {
+    type Lease = Self;
+
+    async fn lock(&self, _: u64) -> std::result::Result<Self::Lease, CommitError> {
+        Ok(Self)
+    }
+}
+
+#[async_trait::async_trait]
+impl CommitLease for ConflictOnFailedWrite {
+    async fn release(&self, success: bool) -> std::result::Result<(), CommitError> {
+        assert!(!success);
+        Err(CommitError::CommitConflict)
+    }
+}
+
+fn delayed_manifest_path(path: &Path) -> Path {
+    Path::from(format!("{path}.delayed-test"))
+}
+
+#[derive(Debug)]
+struct LockWithDelayedManifestWrite;
+
+#[async_trait::async_trait]
+impl CommitHandler for LockWithDelayedManifestWrite {
+    fn is_version_not_found_definitive(&self) -> bool {
+        ConflictOnFailedWrite.is_version_not_found_definitive()
+    }
+
+    async fn commit(
+        &self,
+        manifest: &mut Manifest,
+        indices: Option<Vec<IndexMetadata>>,
+        base_path: &Path,
+        object_store: &ObjectStore,
+        _: ManifestWriter,
+        naming_scheme: ManifestNamingScheme,
+        transaction: Option<lance_table::format::Transaction>,
+    ) -> std::result::Result<ManifestLocation, CommitError> {
+        fn time_out_manifest_write<'a>(
+            store: &'a ObjectStore,
+            manifest: &'a mut Manifest,
+            indices: Option<Vec<IndexMetadata>>,
+            path: &'a Path,
+            transaction: Option<lance_table::format::Transaction>,
+        ) -> BoxFuture<'a, Result<WriteResult>> {
+            Box::pin(async move {
+                write_manifest_file_to_path(
+                    store,
+                    manifest,
+                    indices,
+                    &delayed_manifest_path(path),
+                    transaction,
+                )
+                .await
+                .unwrap();
+                Err(Error::io("simulated manifest write timeout"))
+            })
+        }
+
+        ConflictOnFailedWrite
+            .commit(
+                manifest,
+                indices,
+                base_path,
+                object_store,
+                time_out_manifest_write,
+                naming_scheme,
+                transaction,
+            )
+            .await
+    }
+}
+
+#[rstest::rstest]
+#[case::foreign(false)]
+#[case::late_lock_write(true)]
+#[tokio::test]
+async fn test_minted_index_dir_after_commit_conflict(#[case] late_write: bool) {
+    let tmp = TempStrDir::default();
+    let uri = tmp.as_str();
+    let schema = simple_schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(simple_batch(&schema, vec![1, 2, 3]))], schema),
+        uri,
+        None,
+    )
+    .await
+    .unwrap();
+    let segment = dataset
+        .create_index_builder(&["x"], IndexType::Scalar, &ScalarIndexParams::default())
+        .name("x_idx".into())
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    let index_dir = dataset.indices_dir().join(segment.uuid.to_string());
+    assert!(
+        !dataset
+            .table_state
+            .object_store
+            .read_dir(index_dir.clone())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let target_version = dataset.manifest.version + 1;
+    let target = dataset
+        .table_state
+        .manifest_location
+        .naming_scheme
+        .manifest_path(&dataset.table_state.base, target_version);
+    let handler: Arc<dyn CommitHandler> = if late_write {
+        Arc::new(LockWithDelayedManifestWrite)
+    } else {
+        let mut foreign_manifest = dataset.manifest.as_ref().clone();
+        foreign_manifest.version = target_version;
+        let foreign_transaction = Transaction::new(
+            dataset.manifest.version,
+            Operation::ReserveFragments { num_fragments: 1 },
+            None,
+        );
+        inject_foreign_commit_handler(foreign_manifest, &foreign_transaction)
+    };
+
+    let transaction = Transaction::new(
+        segment.dataset_version,
+        Operation::CreateIndex {
+            new_indices: vec![segment],
+            removed_indices: vec![],
+        },
+        None,
+    );
+    let commit_config = CommitConfig {
+        num_retries: 1,
+        ..Default::default()
+    };
+    let error = commit_transaction(
+        &dataset,
+        dataset.table_state.object_store.as_ref(),
+        handler.as_ref(),
+        &transaction,
+        CommitTransactionOptions::new(
+            &Default::default(),
+            &commit_config,
+            dataset.table_state.manifest_location.naming_scheme,
+        )
+        .with_retry_timeout(DEFAULT_COMMIT_RETRY_TIMEOUT)
+        .with_reclaim_on_loss(ReclaimOnLoss::MintedIndexDirs),
+    )
+    .await
+    .expect_err("a commit that lost the version must fail");
+    assert!(matches!(error, Error::CommitConflict { .. }), "{error}");
+
+    if late_write {
+        assert_eq!(
+            Dataset::open(uri).await.unwrap().version().version,
+            dataset.version().version
+        );
+        assert!(
+            !dataset
+                .table_state
+                .object_store
+                .read_dir(index_dir)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the timed-out manifest write must keep its index directory"
+        );
+        dataset
+            .table_state
+            .object_store
+            .rename_if_not_exists(&delayed_manifest_path(&target), &target)
+            .await
+            .unwrap();
+        let latest = Dataset::open(uri).await.unwrap();
+        assert_eq!(latest.version().version, dataset.version().version + 1);
+        let mut scan = latest.scan();
+        scan.filter("x = 2").unwrap().use_scalar_index(true);
+        let plan = scan.explain_plan(false).await.unwrap();
+        assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+        assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), 1);
+    } else {
+        assert!(
+            dataset
+                .table_state
+                .object_store
+                .read_dir(index_dir)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the index directory of a verified-foreign attempt must be reclaimed"
+        );
+    }
 }

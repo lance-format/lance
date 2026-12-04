@@ -324,16 +324,16 @@ pub fn stable_v0_trimmable_versions<'a>(
 /// required by `indices`, aligned with input positions.
 ///
 /// Seeds are computed per version via [`is_index_remap_caught_up`] against each
-/// version's own reach. If an index's coverage splits a rewrite group
-/// ([`Error::InvalidInput`]), that version is not seeded on its own (matching
-/// legacy v0 seed handling and [`compute_tagged_retention`]). Final retention
-/// is the forward closure of all seeds along producer-to-consumer edges
-/// (`new_frags` -> `old_frags`) in `dataset_version` order at whole-version
-/// granularity: an index committed from a pre-compaction snapshot can still
-/// hold raw source fragment IDs whose row addresses must translate through
-/// every downstream hop to reach live fragments (so a retained predecessor
-/// still retains its downstream hops even if another index straddled a later
-/// group), while unrelated later versions remain eligible for cleanup.
+/// version's own reach. A version is seeded whenever an overlapping index is
+/// behind it (`Ok(false)`) or straddles one of its rewrite groups
+/// ([`Error::InvalidInput`]), because the load path tolerates and recovers
+/// straddling groups (matching [`compute_tagged_retention`] and
+/// [`stable_v0_trimmable_versions`]). Final retention is the forward closure of
+/// all seeds along producer-to-consumer edges (`new_frags` -> `old_frags`) in
+/// `dataset_version` order at whole-version granularity: an index committed
+/// from a pre-compaction snapshot can still hold raw source fragment IDs whose
+/// row addresses must translate through every downstream hop to reach live
+/// fragments, while unrelated later versions remain eligible for cleanup.
 ///
 /// # Example
 ///
@@ -388,7 +388,6 @@ pub fn compute_v0_retention(versions: &[FragReuseVersion], indices: &[IndexMetad
     }
 
     let reach_index = ReuseVersionReachIndex::new(versions.iter());
-    let mut saw_invalid = vec![false; versions.len()];
     let mut retained = vec![false; versions.len()];
 
     // Evaluate each index via boolean reach propagation without materializing
@@ -402,7 +401,7 @@ pub fn compute_v0_retention(versions: &[FragReuseVersion], indices: &[IndexMetad
             .as_ref()
             .map(|bitmap| reach_index.versions_overlapping_bitmap(bitmap));
         for (idx, version) in versions.iter().enumerate() {
-            if saw_invalid[idx] {
+            if retained[idx] {
                 continue;
             }
             if overlaps.as_ref().is_some_and(|hits| !hits[idx]) {
@@ -410,11 +409,10 @@ pub fn compute_v0_retention(versions: &[FragReuseVersion], indices: &[IndexMetad
             }
             match index_postdates_rewrite(version, index) {
                 Ok(true) => {}
-                Ok(false) => retained[idx] = true,
-                Err(Error::InvalidInput { .. }) => {
-                    saw_invalid[idx] = true;
-                    retained[idx] = false;
-                }
+                // A straddling index is tolerated and recovered on load, so
+                // keep the reuse version rather than dropping history that
+                // this or another index may still need.
+                Ok(false) | Err(Error::InvalidInput { .. }) => retained[idx] = true,
                 Err(_) => unreachable!("index_postdates_rewrite only returns InvalidInput"),
             }
         }
@@ -873,7 +871,6 @@ pub fn compute_tagged_retention(
 
     let mut retained = vec![false; elements.len()];
     if !legacy_entries.is_empty() {
-        let mut saw_invalid = vec![false; legacy_entries.len()];
         for index in indices {
             if is_system_index(index) {
                 continue;
@@ -883,7 +880,7 @@ pub fn compute_tagged_retention(
                 .as_ref()
                 .map(|bitmap| legacy_reach_index.versions_overlapping_bitmap(bitmap));
             for (legacy_idx, &(position, version)) in legacy_entries.iter().enumerate() {
-                if saw_invalid[legacy_idx] {
+                if retained[position] {
                     continue;
                 }
                 if overlaps.as_ref().is_some_and(|hits| !hits[legacy_idx]) {
@@ -891,11 +888,10 @@ pub fn compute_tagged_retention(
                 }
                 match index_postdates_rewrite(version, index) {
                     Ok(true) => {}
-                    Ok(false) => retained[position] = true,
-                    Err(Error::InvalidInput { .. }) => {
-                        saw_invalid[legacy_idx] = true;
-                        retained[position] = false;
-                    }
+                    // A straddling index is tolerated and recovered on load, so
+                    // keep the legacy version rather than dropping history that
+                    // this or another index may still need.
+                    Ok(false) | Err(Error::InvalidInput { .. }) => retained[position] = true,
                     Err(_) => unreachable!("index_postdates_rewrite only returns InvalidInput"),
                 }
             }
@@ -951,6 +947,42 @@ pub fn compute_tagged_retention(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::system_index::frag_reuse::{FragDigest, FragReuseGroup};
+    use uuid::Uuid;
+
+    fn frag_digest(id: u64) -> FragDigest {
+        FragDigest {
+            id,
+            physical_rows: 100,
+            num_deleted_rows: 0,
+        }
+    }
+
+    fn pb_frag_digest(id: u64) -> pb_fri::FragmentDigest {
+        pb_fri::FragmentDigest {
+            id,
+            physical_rows: 100,
+            num_deleted_rows: 0,
+        }
+    }
+
+    fn user_index(name: &str, dataset_version: u64, fragments: &[u32]) -> IndexMetadata {
+        IndexMetadata {
+            uuid: Uuid::new_v4(),
+            fields: vec![0],
+            covering_fields: Vec::new(),
+            name: name.to_string(),
+            dataset_version,
+            fragment_bitmap: Some(fragments.iter().copied().collect()),
+            index_details: None,
+            index_version: 0,
+            created_at: None,
+            base_id: None,
+            files: None,
+            clustering_id: None,
+            metadata: HashMap::new(),
+        }
+    }
 
     fn node(
         sources: impl IntoIterator<Item = u64>,
@@ -1020,14 +1052,6 @@ mod tests {
                 .iter()
                 .all(|verdict| *verdict == Some(Verdict::Pinned))
         );
-    }
-
-    fn frag_digest(id: u64) -> super::super::FragDigest {
-        super::super::FragDigest {
-            id,
-            physical_rows: 100,
-            num_deleted_rows: 0,
-        }
     }
 
     fn reuse_group(old: &[u64], new: &[u64]) -> super::super::FragReuseGroup {
@@ -1347,25 +1371,89 @@ mod tests {
     }
 
     #[test]
-    fn test_compute_v0_retention_straddled_downstream_stays_when_predecessor_pinned() {
+    fn test_compute_v0_retention_straddled_version_retains_downstream_and_drops_disjoint() {
         let v1 = reuse_version(10, &[1], &[2]);
         let v2 = reuse_version(20, &[2, 3], &[4]);
+        let v3 = reuse_version(30, &[4], &[5]);
+        let v4 = reuse_version(40, &[8], &[9]);
         // Post-v2 index straddles v2's old_frags [2, 3] (covers only [2]),
         // causing `is_index_remap_caught_up` on v2 to return `InvalidInput`.
         let straddling = index_meta("straddling", 25, &[2]);
 
-        // Without a pinned predecessor, v2 is not seeded on its own.
+        // Straddled v2 is retained on its own and forward closure retains
+        // downstream v3, while caught-up v1 and disjoint v4 are dropped.
         assert_eq!(
-            compute_v0_retention(&[v1.clone(), v2.clone()], std::slice::from_ref(&straddling)),
-            vec![false, false]
+            compute_v0_retention(
+                &[v1.clone(), v2.clone(), v3.clone(), v4.clone()],
+                std::slice::from_ref(&straddling),
+            ),
+            vec![false, true, true, false]
         );
 
-        // When a stale index pins v1 on raw [1], forward closure retains v2 so
-        // v1's mapping chain is not truncated at retired fragment [2].
+        // When a stale index also pins v1 on raw [1], v1..=v3 are retained
+        // while disjoint v4 still drops.
         let stale_raw = index_meta("stale_raw", 5, &[1]);
         assert_eq!(
-            compute_v0_retention(&[v1, v2], &[straddling, stale_raw]),
+            compute_v0_retention(&[v1, v2, v3, v4], &[straddling, stale_raw]),
+            vec![true, true, true, false]
+        );
+    }
+
+    #[test]
+    fn straddling_legacy_version_is_retained_with_downstream_transition() {
+        let legacy = FragReuseVersion {
+            dataset_version: 5,
+            groups: vec![
+                FragReuseGroup {
+                    changed_row_addrs: Vec::new(),
+                    old_frags: vec![frag_digest(1), frag_digest(2)],
+                    new_frags: vec![frag_digest(10)],
+                },
+                FragReuseGroup {
+                    changed_row_addrs: Vec::new(),
+                    old_frags: vec![frag_digest(3)],
+                    new_frags: vec![frag_digest(11)],
+                },
+            ],
+        };
+        let downstream = pb_fri::Transition {
+            sources: vec![pb_frag_digest(11)],
+            destinations: vec![pb_frag_digest(21)],
+            mapping: None,
+        };
+        let elements = vec![
+            TrimElement {
+                raw: Vec::new(),
+                record: TrimRecord::LegacyVersion(legacy.clone()),
+            },
+            TrimElement {
+                raw: Vec::new(),
+                record: TrimRecord::Transition(downstream),
+            },
+        ];
+        let live_fragments: RoaringBitmap = [10u32, 21u32].into_iter().collect();
+
+        // Covers only fragment 1 of Group A's [1, 2] rewrite at a newer dataset version,
+        // so it straddles without touching Group B's source 3.
+        let straddling = user_index("i_idx", 6, &[1]);
+        let chain = reuse_chain_frag_bitmap(std::slice::from_ref(&legacy));
+        assert!(matches!(
+            is_index_remap_caught_up(&legacy, &straddling, &chain),
+            Err(Error::InvalidInput { .. })
+        ));
+        assert_eq!(
+            compute_tagged_retention(&elements, &[straddling], &live_fragments, |_| true),
             vec![true, true]
+        );
+
+        let caught_up = user_index("i_idx", 6, &[10, 21]);
+        assert!(matches!(
+            is_index_remap_caught_up(&legacy, &caught_up, &chain),
+            Ok(true)
+        ));
+        assert_eq!(
+            compute_tagged_retention(&elements, &[caught_up], &live_fragments, |_| true),
+            vec![false, false]
         );
     }
 }

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::{BlockingDataset, NATIVE_DATASET, clone_dataset};
+use crate::arrow_compat::widen_batch_for_java;
 use crate::block_on;
 use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
@@ -550,6 +551,22 @@ fn inner_count_rows(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeReferencedBlobObjectBytes(
+    mut env: JNIEnv,
+    java_dataset: JObject,
+) -> jlong {
+    let result = clone_dataset(&mut env, &java_dataset).and_then(|dataset| {
+        let bytes = block_on(dataset.inner.referenced_blob_object_bytes())?;
+        jlong::try_from(bytes).map_err(|_| {
+            Error::runtime_error(format!(
+                "Referenced Blob object bytes {bytes} exceed Long.MAX_VALUE"
+            ))
+        })
+    });
+    ok_or_throw_with_return!(env, result, -1)
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_lance_Dataset_nativeGetDataStatistics<'local>(
     mut env: JNIEnv<'local>,
     java_dataset: JObject,
@@ -772,6 +789,7 @@ fn inner_take(
         }
     };
 
+    let result = widen_batch_for_java(result)?;
     let mut buffer = Vec::new();
     {
         let mut writer = StreamWriter::try_new(&mut buffer, &result.schema())?;
@@ -822,6 +840,7 @@ fn inner_take_rows(
         }
     };
 
+    let result = widen_batch_for_java(result)?;
     let mut buffer = Vec::new();
     {
         let mut writer = StreamWriter::try_new(&mut buffer, &result.schema())?;
@@ -878,6 +897,7 @@ fn inner_sample(
         }
     };
 
+    let result = widen_batch_for_java(result)?;
     let mut buffer = Vec::new();
     {
         let mut writer = StreamWriter::try_new(&mut buffer, &result.schema())?;

@@ -461,8 +461,13 @@ fn pairwise_and_matches_classic(
     #[case] shape: &str,
     #[values(4, 5, 8, 16)] num_clauses: usize,
     #[values(0.0, 0.1)] initial_floor: f32,
+    #[values(
+        crate::scalar::inverted::tokenizer::DEFAULT_BLOCK_SIZE,
+        MAX_POSTING_BLOCK_SIZE
+    )]
+    block_size: usize,
 ) {
-    let posting_len = MAX_POSTING_BLOCK_SIZE * 3 + 7;
+    let posting_len = block_size * 3 + 7;
     let docs = CostOnlyDocuments {
         total_docs: posting_len * 2 + num_clauses,
         visible_cost_upper_bound: posting_len * 2 + num_clauses,
@@ -496,7 +501,7 @@ fn pairwise_and_matches_classic(
                         doc_ids,
                         frequencies,
                         vec![1; posting_len],
-                        MAX_POSTING_BLOCK_SIZE,
+                        block_size,
                     ),
                     docs.len(),
                 )
@@ -517,7 +522,11 @@ fn pairwise_and_matches_classic(
             .map(|hit| (hit.document, hit.doc_length, hit.freqs))
             .collect::<Vec<_>>();
         rows.sort_unstable();
-        if mode == BulkAndMode::On {
+        assert_eq!(
+            wand.bulk_and_searches,
+            usize::from(mode != BulkAndMode::Off)
+        );
+        if mode != BulkAndMode::Off {
             assert_eq!(
                 wand.and_window_stats.pairwise_intersections > 0,
                 initial_floor == 0.0
@@ -645,7 +654,7 @@ fn pairwise_and_preserves_phrase_and_visibility(
 }
 
 #[rstest]
-fn pairwise_and_requires_current_posting_blocks(
+fn pairwise_and_requires_impact_data(
     #[values(BulkAndMode::On, BulkAndMode::Auto)] mode: BulkAndMode,
     #[values(2, 3, 4, 16)] num_clauses: usize,
     #[values(crate::scalar::inverted::LEGACY_BLOCK_SIZE, MAX_POSTING_BLOCK_SIZE)] block_size: usize,
@@ -695,14 +704,11 @@ fn pairwise_and_requires_current_posting_blocks(
     assert_eq!(hits.len(), 5);
     assert_eq!(
         wand.and_window_stats.pairwise_intersections > 0,
-        num_clauses >= 4
-            && block_size == MAX_POSTING_BLOCK_SIZE
-            && has_impacts
-            && !has_grouped_terms
+        num_clauses >= 4 && has_impacts && !has_grouped_terms
     );
-    if has_grouped_terms {
-        assert_eq!(wand.bulk_and_searches, 0);
-    }
+    let uses_bulk = !has_grouped_terms
+        && (mode == BulkAndMode::On || matches!(num_clauses, 2 | 3) || has_impacts);
+    assert_eq!(wand.bulk_and_searches, usize::from(uses_bulk));
 }
 
 #[rstest]

@@ -39,6 +39,8 @@ pub use spill::write::{
 };
 pub use spill::{read_spilled_row_ids, read_spilled_versions};
 pub(crate) use take::resolve_take_row_ids;
+#[doc(hidden)]
+pub use take::try_resolve_point_take_row_id;
 pub use validate::validate_stable_row_ids;
 
 /// Load a row id sequence from the fragment's metadata and table files.
@@ -231,19 +233,11 @@ pub async fn get_row_id_index_with_cache(
     if !table.manifest.uses_stable_row_ids() {
         return Ok(None);
     }
-    // The cache is shared by every dataset opened at this URI, and one dropped
-    // and recreated there restarts at version 1. Without a token for this
-    // manifest generation a cached index could be the old generation's, so
-    // build a private one instead of sharing.
-    let Some(e_tag) = table.state.manifest_location.e_tag.as_deref() else {
-        return Ok(Some(Arc::new(
-            load_row_id_index(table, with_deletions).await?,
-        )));
-    };
+    let (cache, e_tag) = table.state.row_visibility_cache(&table.manifest, cache);
     let key = RowIdIndexKey {
         version: table.manifest.version,
         with_deletions,
-        e_tag: Some(e_tag),
+        e_tag,
     };
     let index = cache
         .get_or_insert_with_key(key, || load_row_id_index(table, with_deletions))

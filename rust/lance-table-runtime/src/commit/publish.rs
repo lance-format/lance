@@ -28,6 +28,7 @@ use crate::frag_reuse::{
     apply_frag_reuse_with_stable_row_ids_flag, validate_stable_row_id_fri_shape,
 };
 use crate::paths::TRANSACTIONS_DIR;
+use crate::write::schema::validate_decimal32_and_decimal64;
 
 use super::CommitHooks;
 use super::conflict_resolver::AppendIdempotencyKey;
@@ -127,8 +128,8 @@ pub(super) enum CommitOutcome {
     },
     /// A manifest exists at the version and belongs to another writer.
     Foreign { duplicate_append: bool },
-    /// No manifest exists at the version: this attempt definitely did not
-    /// land.
+    /// No manifest was visible at verification time. An outstanding write
+    /// may still complete after this observation.
     Absent,
     /// The verification reads themselves kept failing; whether the commit
     /// landed cannot be determined. Callers must not run destructive cleanup
@@ -259,7 +260,7 @@ async fn read_manifest_transaction(
     if let Some(position) = manifest.transaction_section {
         let reader = if let Some(size) = location.size {
             object_store
-                .open_with_size(&location.path, size as usize)
+                .open_with_size_u64(&location.path, size)
                 .await?
         } else {
             object_store.open(&location.path).await?
@@ -300,17 +301,16 @@ async fn try_read_manifest_at(
 }
 
 /// Write a transaction to a file and return the relative path.
+///
+/// Each call writes a new file. The same transaction can be submitted more
+/// than once, and a failed attempt deletes its file, so sharing a name would
+/// let it delete a committed version's transaction record.
 pub async fn write_transaction_file(
     object_store: &ObjectStore,
     base_path: &Path,
     transaction: &pb::Transaction,
-    attempt_id: Option<uuid::Uuid>,
 ) -> Result<String> {
-    let file_name = if let Some(attempt_id) = attempt_id {
-        format!("{}-{attempt_id}.txn", transaction.read_version)
-    } else {
-        format!("{}-{}.txn", transaction.read_version, transaction.uuid)
-    };
+    let file_name = format!("{}-{}.txn", transaction.read_version, uuid::Uuid::new_v4());
     let path = base_path
         .clone()
         .join(TRANSACTIONS_DIR)
@@ -399,6 +399,9 @@ pub async fn write_manifest_file(
     if let Some(indices) = &indices {
         lance_table::feature_flags::apply_row_addr_index_feature_flag(manifest, indices);
     }
+    // The schema spec requires both bits on every commit whose schema holds such
+    // a field, so this runs even when the caller skips the flag recomputation.
+    lance_table::feature_flags::apply_decimal32_and_decimal64_feature_flag(manifest);
     // After the flag reset, so it judges the flags being published. Here rather
     // than in `build_manifest`, which restore and clone bypass.
     let index_metadata = indices.as_deref().unwrap_or_default();
@@ -419,6 +422,20 @@ pub async fn write_manifest_file(
 
     validate_non_reusable_field_id_flags(manifest).map_err(CommitError::OtherError)?;
     finalize_manifest_storage_version(manifest)?;
+    // Adding an all-null column writes no data file, so no file writer checks it.
+    // This runs after finalizing, which can raise a legacy default to the files'
+    // version, so it checks the version being published.
+    if may_change_schema {
+        validate_decimal32_and_decimal64(
+            &manifest.schema,
+            manifest.data_storage_format.lance_file_format(),
+        )
+        .map_err(CommitError::OtherError)?;
+    }
+    // After the user-facing check above, so a schema change on an older version
+    // still reports the caller's mistake rather than a corrupt manifest.
+    lance_table::feature_flags::validate_decimal32_and_decimal64_manifest(manifest)
+        .map_err(CommitError::OtherError)?;
 
     manifest.set_timestamp(
         config

@@ -64,7 +64,14 @@ pub fn upload_memory_bound_bytes(total_bytes: u64, constant_upload_size: bool) -
 /// `EntityTooLarge`, so we clamp `LANCE_INITIAL_UPLOAD_SIZE` one byte
 /// below that threshold to keep the buffer-fills-to-clamp single-PUT
 /// path safe. See lance#6750 for the related txn-file write fix.
-const MAX_UPLOAD_PART_SIZE: usize = 1024 * 1024 * 1024 * 5 - 1;
+const MAX_UPLOAD_PART_SIZE: usize = {
+    let s3_max = 5_u64 * 1024 * 1024 * 1024 - 1;
+    if s3_max < isize::MAX as u64 {
+        s3_max as usize
+    } else {
+        isize::MAX as usize
+    }
+};
 
 /// Clamps a requested upload part size to the valid [5MB, 5GB] range.
 /// Returns the clamped value and whether clamping was necessary.
@@ -550,8 +557,14 @@ impl AsyncWrite for ObjectWriter {
             // Fill buffer up to remaining capacity.
             let remaining_capacity = self.buffer.capacity() - self.buffer.len();
             let bytes_to_write = std::cmp::min(remaining_capacity, buf.len());
+            let next = self.cursor.checked_add(bytes_to_write).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::FileTooLarge,
+                    format!("object size exceeds usize::MAX at offset {}", self.cursor),
+                )
+            })?;
             self.buffer.extend_from_slice(&buf[..bytes_to_write]);
-            self.cursor += bytes_to_write;
+            self.cursor = next;
 
             // Rust needs a little help to borrow self mutably and immutably at the same time
             // through a Pin.
@@ -579,7 +592,6 @@ impl AsyncWrite for ObjectWriter {
                         });
                         self.state = UploadState::CreatingUpload(fut);
                     }
-                    // TODO: Make max concurrency configurable from storage options.
                     UploadState::InProgress {
                         upload,
                         part_idx,
@@ -777,7 +789,7 @@ pub struct LocalWriter {
 static INJECTED_CLOSE_FAILURE: std::sync::Mutex<Option<std::path::PathBuf>> =
     std::sync::Mutex::new(None);
 
-fn close_file(file: std::fs::File, path: &std::path::Path) -> io::Result<()> {
+pub(crate) fn close_file(file: std::fs::File, path: &std::path::Path) -> io::Result<()> {
     #[cfg(not(test))]
     let _ = path;
 
@@ -963,6 +975,12 @@ impl AsyncWrite for LocalWriter {
         buf: &[u8],
     ) -> Poll<std::result::Result<usize, std::io::Error>> {
         if let LocalWriteState::Writing(state) = &mut self.state {
+            if buf.len() > usize::MAX - state.cursor {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::FileTooLarge,
+                    format!("file size exceeds usize::MAX at offset {}", state.cursor),
+                )));
+            }
             let poll = Pin::new(&mut state.writer).poll_write(cx, buf);
             if let Poll::Ready(Ok(n)) = &poll {
                 state.cursor += *n;
@@ -1873,6 +1891,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn writer_rejects_unrepresentable_destination_before_accepting_bytes() {
+        let store = LanceObjectStore::memory();
+        let mut writer = ObjectWriter::new(&store, &Path::from("too-large"))
+            .await
+            .unwrap();
+        writer.cursor = usize::MAX;
+        let error = writer.write_all(b"x").await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+        assert!(writer.buffer.is_empty());
+        assert_eq!(writer.cursor, usize::MAX);
+
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let path = Path::from_filesystem_path(temp.path()).unwrap();
+        let (file, temp_path) = temp.into_parts();
+        let mut writer = LocalWriter::new(
+            tokio::fs::File::from_std(file),
+            path,
+            temp_path,
+            Arc::default(),
+        );
+        let LocalWriteState::Writing(state) = &mut writer.state else {
+            unreachable!()
+        };
+        state.cursor = usize::MAX;
+        let error = writer.write_all(b"x").await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+        assert_eq!(writer.tell().await.unwrap(), usize::MAX);
+    }
+
+    #[tokio::test]
     async fn test_abort_write() {
         let store = LanceObjectStore::memory();
 
@@ -2058,6 +2106,7 @@ mod tests {
     /// (exactly 5 GiB, Pucheng's setting) caused a single-PUT of 5 GiB on
     /// shutdown — which S3 rejects with `EntityTooLarge`. After tightening
     /// `MAX_UPLOAD_PART_SIZE` to 5 GiB - 1, raw 5 GiB must clamp DOWN.
+    #[cfg(target_pointer_width = "64")]
     #[test]
     fn clamp_initial_upload_size_at_5gib_clamps_down() {
         let exactly_5_gib: usize = 5 * 1024 * 1024 * 1024;

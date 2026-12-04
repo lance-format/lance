@@ -6,13 +6,14 @@ use lance_core::utils::parse::str_is_truthy;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use std::borrow::Cow;
 use std::collections::{BinaryHeap, HashMap};
-use std::ops::Sub;
+use std::ops::{Add, Sub};
 use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicU64, Ordering},
 };
 
 use arrow::array::AsArray;
+use arrow::buffer::{MutableBuffer, ScalarBuffer};
 use arrow::datatypes::{Float16Type, Float32Type, Float64Type, UInt8Type, UInt64Type};
 use arrow_array::{
     Array, ArrayRef, FixedSizeListArray, Float32Array, RecordBatch, UInt8Array, UInt32Array,
@@ -61,11 +62,13 @@ use crate::vector::bq::prune::{PRUNE_LANES, ScaledLowerBoundTerms, scaled_prune_
 use crate::vector::bq::rotation::{
     apply_fast_rotation, apply_fast_rotation_in_place, fast_rotation_signs_len,
 };
+#[cfg(target_arch = "x86_64")]
+use crate::vector::bq::sign_unpack::{SIGN_BYTES_512, unpack_512_blocks};
 use crate::vector::bq::transform::{
     ADD_FACTORS_COLUMN, ERROR_FACTORS_COLUMN, EX_ADD_FACTORS_COLUMN, EX_SCALE_FACTORS_COLUMN,
     SCALE_FACTORS_COLUMN,
 };
-use crate::vector::bq::walk::{OneBitWalk, sign_words};
+use crate::vector::bq::walk::OneBitWalk;
 use crate::vector::bq::{
     RQRotationType, rabit_binary_code_bytes, rabit_ex_bits, rabit_ex_code_bytes,
     validate_rq_num_bits,
@@ -601,6 +604,9 @@ pub struct RabitQuantizationStorage {
 
     // helper fields
     row_ids: UInt64Array,
+    /// A directly constructed sign view can retain deleted slots. The Fast
+    /// loader clears this after checking its translated partition layout.
+    pub(in crate::vector) sign_rows_may_have_tombstones: bool,
     codes: FixedSizeListArray,
     add_factors: Float32Array,
     scale_factors: Float32Array,
@@ -613,8 +619,9 @@ pub struct RabitQuantizationStorage {
     packed_ex_codes: Option<FixedSizeListArray>,
     ex_add_factors: Option<Float32Array>,
     ex_scale_factors: Option<Float32Array>,
-    /// [`sign_words`] for the 1-bit walk, set by [`VectorStore::for_graph_search`].
-    walk_signs: Option<UInt64Array>,
+    /// The 1-bit walk signs, with each row padded to a word boundary. On
+    /// little-endian hosts, whole-word rows also back the batch's sign column.
+    walk_signs: Option<ScalarBuffer<u64>>,
     /// Rows staged by [`VectorStore::with_centroid`] for the [`RQPairScorer`].
     pairs: Option<Arc<(RQPairScorer, RecordBatch)>>,
 }
@@ -628,9 +635,10 @@ impl DeepSizeOf for RabitQuantizationStorage {
                 .as_ref()
                 .map(|codes| (codes as &dyn Array).deep_size_of_children(context))
                 .unwrap_or_default()
-            + self.walk_signs.as_ref().map_or(0, |signs| {
-                (signs as &dyn Array).deep_size_of_children(context)
-            })
+            + self
+                .walk_signs
+                .as_ref()
+                .map_or(0, |signs| signs.deep_size_of_children(context))
             + self
                 .pairs
                 .as_ref()
@@ -641,6 +649,10 @@ impl DeepSizeOf for RabitQuantizationStorage {
 impl RabitQuantizationStorage {
     fn code_dim(&self) -> usize {
         self.metadata.code_dim()
+    }
+
+    fn has_row_major_codes(&self) -> bool {
+        self.walk_signs.is_some() && can_share_walk_signs(&self.codes)
     }
 
     fn residual_query_factor(&self, dist_q_c: f32) -> f32 {
@@ -793,7 +805,8 @@ impl RabitQuantizationStorage {
         );
         calculator.add_factor_scale = query_factors.add_scale;
         calculator.add_factor_offset = query_factors.add_offset;
-        if self.ex_codes.is_none() && self.metadata.num_bits > 1 {
+        calculator.has_row_major_codes = self.has_row_major_codes();
+        if self.sign_rows_may_have_tombstones {
             calculator.sign_row_ids = Some(self.row_ids.values());
         }
         calculator.with_raw_query_context(raw_query)
@@ -1001,6 +1014,29 @@ struct RawQueryTopkContext<'a> {
     query_upper_bound: f32,
 }
 
+/// Consume selected offsets in storage order, returning one eligibility word
+/// for the current group. A full contiguous group only needs its last offset
+/// checked because the caller proved the offsets strictly increasing.
+fn take_eligible_lanes(offsets: &mut &[u32], group: usize) -> u16 {
+    let end = (group + 1) * PRUNE_LANES;
+    if offsets
+        .get(PRUNE_LANES - 1)
+        .is_some_and(|&id| (id as usize) < end)
+    {
+        *offsets = &offsets[PRUNE_LANES..];
+        return u16::MAX;
+    }
+    let mut lanes = 0;
+    while let Some((&id, rest)) = offsets.split_first() {
+        if id as usize >= end {
+            break;
+        }
+        lanes |= 1 << (id as usize % PRUNE_LANES);
+        *offsets = rest;
+    }
+    lanes
+}
+
 /// Pick the query slice the ex-dot kernels consume: the rotated query itself
 /// when the dim is block-aligned, otherwise a zero-padded copy.
 fn kernel_query<'a>(rotated_query: &'a [f32], padded: &'a [f32]) -> &'a [f32] {
@@ -1015,8 +1051,9 @@ pub struct RabitDistCalculator<'a> {
     dim: usize,
     num_bits: u8,
     query_estimator: RabitQueryEstimator,
-    // n * d / 8 binary-code bytes
+    // n * d / 8 binary-code bytes, in row-major order when shared with the walk
     codes: &'a [u8],
+    has_row_major_codes: bool,
     // per-row ex codes in the blocked kernel layout
     ex_codes: Option<&'a [u8]>,
     // bytes per ex-code row; legacy rows for layout-compatible widths may be
@@ -1083,6 +1120,7 @@ impl<'a> RabitDistCalculator<'a> {
             num_bits,
             query_estimator,
             codes,
+            has_row_major_codes: false,
             ex_codes,
             ex_code_len,
             dist_table,
@@ -1137,13 +1175,7 @@ impl<'a> RabitDistCalculator<'a> {
             .iter_mut()
             .enumerate()
             .for_each(|(id, dist)| {
-                dist.write(compute_single_rq_distance(
-                    self.codes,
-                    id,
-                    n,
-                    code_len,
-                    &self.dist_table,
-                ));
+                dist.write(self.binary_ip(id, code_len));
             });
         // Every reserved slot was initialized above.
         unsafe { dists.set_len(n) };
@@ -1198,8 +1230,16 @@ impl<'a> RabitDistCalculator<'a> {
         let simd_len = n - remainder;
         // Past `SAFE_U16_CODE_LEN` a full-range LUT overflows the `u16`
         // accumulator; the wide sum is what the narrow one would have produced.
-        let is_wide = code_len > simd::dist_table::SAFE_U16_CODE_LEN;
-        if is_wide {
+        let is_wide = code_len > simd::dist_table::SAFE_U16_CODE_LEN || self.has_row_major_codes;
+        if self.has_row_major_codes {
+            hacc_quantized_dists.clear();
+            hacc_quantized_dists.extend(
+                self.codes
+                    .chunks_exact(code_len)
+                    .take(simd_len)
+                    .map(|row| row_major_rq_ip::<_, u32>(row, dist_table)),
+            );
+        } else if is_wide {
             hacc_quantized_dists.clear();
             hacc_quantized_dists.reserve(simd_len);
             simd::dist_table::sum_4bit_dist_table_u32_uninit(
@@ -1250,24 +1290,22 @@ impl<'a> RabitDistCalculator<'a> {
             .iter_mut()
             .enumerate()
             .for_each(|(id, dist)| {
-                dist.write(compute_single_rq_distance(
-                    self.codes,
-                    simd_len + id,
-                    n,
-                    code_len,
-                    &self.dist_table,
-                ));
+                dist.write(self.binary_ip(simd_len + id, code_len));
             });
         // Both the SIMD reconstruction and scalar remainder initialized their slots.
         unsafe { dists.set_len(n) };
         self.adjust_remapped_binary_tail(n, code_len, dists, |id| {
-            let sum: u32 = get_rq_code(self.codes, id, n, code_len)
-                .enumerate()
-                .map(|(byte, code)| {
-                    u32::from(dist_table[byte * 32 + usize::from(code & 15)])
-                        + u32::from(dist_table[byte * 32 + 16 + usize::from(code >> 4)])
-                })
-                .sum();
+            let sum: u32 = if self.has_row_major_codes {
+                row_major_rq_ip(self.row_major_code(id, code_len), dist_table)
+            } else {
+                get_rq_code(self.codes, id, n, code_len)
+                    .enumerate()
+                    .map(|(byte, code)| {
+                        u32::from(dist_table[byte * 32 + usize::from(code & 15)])
+                            + u32::from(dist_table[byte * 32 + 16 + usize::from(code >> 4)])
+                    })
+                    .sum()
+            };
             sum as f32 * range + sum_min
         });
         simd_len
@@ -1310,16 +1348,25 @@ impl<'a> RabitDistCalculator<'a> {
         let remainder = n % BATCH_SIZE;
         let simd_len = n - remainder;
         quantized_dists.clear();
-        quantized_dists.reserve(simd_len);
-        simd::dist_table::sum_4bit_hacc_dist_table_uninit(
-            simd_len,
-            code_len,
-            self.codes,
-            hacc_dist_table,
-            &mut quantized_dists.spare_capacity_mut()[..simd_len],
-        );
-        // SAFETY: the high-accuracy kernel initialized every SIMD output slot.
-        unsafe { quantized_dists.set_len(simd_len) };
+        if self.has_row_major_codes {
+            quantized_dists.extend(
+                self.codes
+                    .chunks_exact(code_len)
+                    .take(simd_len)
+                    .map(|row| hacc_rq_ip(row.iter().copied(), hacc_dist_table)),
+            );
+        } else {
+            quantized_dists.reserve(simd_len);
+            simd::dist_table::sum_4bit_hacc_dist_table_uninit(
+                simd_len,
+                code_len,
+                self.codes,
+                hacc_dist_table,
+                &mut quantized_dists.spare_capacity_mut()[..simd_len],
+            );
+            // SAFETY: the high-accuracy kernel initialized every SIMD output slot.
+            unsafe { quantized_dists.set_len(simd_len) };
+        }
 
         let range = (qmax - qmin) / u16::MAX as f32;
         let sum_min = num_tables as f32 * qmin;
@@ -1337,31 +1384,19 @@ impl<'a> RabitDistCalculator<'a> {
             .iter_mut()
             .enumerate()
             .for_each(|(id, dist)| {
-                dist.write(compute_single_rq_distance(
-                    self.codes,
-                    simd_len + id,
-                    n,
-                    code_len,
-                    &self.dist_table,
-                ));
+                dist.write(self.binary_ip(simd_len + id, code_len));
             });
         // Both the SIMD reconstruction and scalar remainder initialized their slots.
         unsafe { dists.set_len(n) };
         self.adjust_remapped_binary_tail(n, code_len, dists, |id| {
-            let sum: u32 = get_rq_code(self.codes, id, n, code_len)
-                .enumerate()
-                .map(|(byte, code)| {
-                    let low = byte * 64 + usize::from(code & 15);
-                    let high = byte * 64 + 16 + usize::from(code >> 4);
-                    u32::from(u16::from_le_bytes([
-                        hacc_dist_table[low],
-                        hacc_dist_table[low + 32],
-                    ])) + u32::from(u16::from_le_bytes([
-                        hacc_dist_table[high],
-                        hacc_dist_table[high + 32],
-                    ]))
-                })
-                .sum();
+            let sum = if self.has_row_major_codes {
+                hacc_rq_ip(
+                    self.row_major_code(id, code_len).iter().copied(),
+                    hacc_dist_table,
+                )
+            } else {
+                hacc_rq_ip(get_rq_code(self.codes, id, n, code_len), hacc_dist_table)
+            };
             sum as f32 * range + sum_min
         });
         simd_len
@@ -1398,7 +1433,7 @@ impl<'a> RabitDistCalculator<'a> {
                 dists[offset] = if live_position < live_simd {
                     quantized(offset)
                 } else {
-                    compute_single_rq_distance(self.codes, offset, n, code_len, &self.dist_table)
+                    self.binary_ip(offset, code_len)
                 };
             }
             live_position += 1;
@@ -1461,7 +1496,12 @@ impl<'a> RabitDistCalculator<'a> {
         let code_scale = (1u32 << ex_bits) as f32;
         let code_bias = -(code_scale - 0.5);
 
-        let fastscan_len = if simd_len > 0 && supports_ex_fastscan(ex_bits) {
+        // Each code byte contributes two lookups. Past this limit, even a
+        // LUT capped at one overflows u16; use the exact ex-dot kernels instead.
+        let fastscan_len = if simd_len > 0
+            && supports_ex_fastscan(ex_bits)
+            && self.ex_code_len <= u16::MAX as usize / 2
+        {
             self.packed_ex_codes
                 .map(|packed_ex_codes| {
                     let fastscan_len = simd_len;
@@ -1768,6 +1808,7 @@ impl<'a> RabitDistCalculator<'a> {
         k: usize,
         lower_bound: Option<f32>,
         upper_bound: Option<f32>,
+        mut eligible_lanes: impl FnMut(usize) -> u16,
         row_id: impl Fn(u32) -> Option<u64>,
         res: &mut BinaryHeap<OrderedNode<u64>>,
         dists: &mut Vec<f32>,
@@ -1816,7 +1857,11 @@ impl<'a> RabitDistCalculator<'a> {
         for (group, (dist16, scale16, add16, error16)) in
             izip!(dist_groups, scale_groups, add_groups, error_groups).enumerate()
         {
-            counters.candidates += PRUNE_LANES;
+            let eligible = eligible_lanes(group);
+            if eligible == 0 {
+                continue;
+            }
+            counters.candidates += eligible.count_ones() as usize;
             // The heap threshold only ever tightens, so this group-start
             // snapshot can only over-select survivors (which the per-row
             // processing below re-checks against live values), never prune a
@@ -1833,9 +1878,14 @@ impl<'a> RabitDistCalculator<'a> {
                 ctx.query_upper_bound,
                 heap_threshold,
             );
+            let (pruned_upper_bound, pruned_heap) = if eligible == u16::MAX {
+                (pruned_upper_bound, pruned_heap)
+            } else {
+                (eligible & pruned_upper_bound, eligible & pruned_heap)
+            };
             counters.pruned_upper_bound += pruned_upper_bound.count_ones() as usize;
             counters.pruned_heap += pruned_heap.count_ones() as usize;
-            let mut survivors = !(pruned_upper_bound | pruned_heap);
+            let mut survivors = eligible & !(pruned_upper_bound | pruned_heap);
             while survivors != 0 {
                 let lane = survivors.trailing_zeros() as usize;
                 survivors &= survivors - 1;
@@ -1855,7 +1905,11 @@ impl<'a> RabitDistCalculator<'a> {
         }
 
         let tail_start = ctx.n - dist_tail.len();
+        let tail_lanes = eligible_lanes(dist_groups.len());
         for (offset, binary_ip) in dist_tail.iter().copied().enumerate() {
+            if tail_lanes & (1 << offset) == 0 {
+                continue;
+            }
             let id = tail_start + offset;
             counters.candidates += 1;
             self.accumulate_raw_query_multi_bit_row(
@@ -2142,14 +2196,27 @@ pub(crate) fn load_blocked_ex_codes(
 }
 
 impl RabitDistCalculator<'_> {
+    #[inline]
+    fn row_major_code(&self, id: usize, code_len: usize) -> &[u8] {
+        &self.codes[id * code_len..(id + 1) * code_len]
+    }
+
+    #[inline]
+    fn binary_ip(&self, id: usize, code_len: usize) -> f32 {
+        if self.has_row_major_codes {
+            row_major_rq_ip(self.row_major_code(id, code_len), &self.dist_table)
+        } else {
+            let num_vectors = self.codes.len() / code_len;
+            compute_single_rq_distance(self.codes, id, num_vectors, code_len, &self.dist_table)
+        }
+    }
+
     /// The score of `id` from its full codes, as [`VectorStore::rerank`] assigns.
     #[inline(always)]
     fn code_distance(&self, id: u32) -> f32 {
         let id = id as usize;
         let code_len = rabit_binary_code_bytes(self.dim);
-        let num_vectors = self.codes.len() / code_len;
-        let dist =
-            compute_single_rq_distance(self.codes, id, num_vectors, code_len, &self.dist_table);
+        let dist = self.binary_ip(id, code_len);
 
         match self.query_estimator {
             RabitQueryEstimator::ResidualQuery => {
@@ -2345,12 +2412,99 @@ impl DistCalculator for RabitDistCalculator<'_> {
             k,
             lower_bound,
             upper_bound,
+            |_| u16::MAX,
             eligible_row,
             res,
             dists,
             quantized_dists,
             quantized_dists_table,
             hacc_quantized_dists,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate_selected_topk_with_scratch(
+        &self,
+        k: usize,
+        lower_bound: Option<f32>,
+        upper_bound: Option<f32>,
+        offsets: &[u32],
+        row_id: impl Fn(u32) -> u64,
+        res: &mut BinaryHeap<OrderedNode<u64>>,
+        dists: &mut Vec<f32>,
+        u16_scratch: &mut Vec<u16>,
+        u8_scratch: &mut Vec<u8>,
+        u32_scratch: &mut Vec<u32>,
+    ) {
+        if k == 0 {
+            return;
+        }
+        let n = self.codes.len() / rabit_binary_code_bytes(self.dim);
+        let bypass = self.raw_query_lower_bound_gating_disabled_reason();
+        if offsets.is_empty() {
+            if let Some(reason) = bypass {
+                record_rabit_prune_bypass(reason);
+            } else if n != 0 {
+                record_rabit_prune_stats(&RabitPruneCounters::default());
+            }
+            return;
+        }
+        if bypass.is_none()
+            && offsets.len() > n / PRUNE_LANES
+            && offsets.last().is_some_and(|&last| (last as usize) < n)
+            && offsets.is_sorted_by(|a, b| a < b)
+        {
+            // These unique offsets are the exact visibility result in this
+            // partition, including deletions and ownership. Equal cardinality
+            // proves all-pass without a second lookup of the partition IDs.
+            if offsets.len() == n {
+                self.accumulate_topk_with_scratch(
+                    k,
+                    lower_bound,
+                    upper_bound,
+                    row_id,
+                    res,
+                    dists,
+                    u16_scratch,
+                    u8_scratch,
+                    u32_scratch,
+                );
+                return;
+            }
+            // At the same selectivity, clustered matches can fill SIMD groups
+            // while scattered matches leave only one or two lanes per group.
+            let occupied_groups = 1 + offsets
+                .windows(2)
+                .filter(|pair| pair[0] / PRUNE_LANES as u32 != pair[1] / PRUNE_LANES as u32)
+                .count();
+            if offsets.len() / occupied_groups >= 4 {
+                let mut remaining = offsets;
+                self.accumulate_raw_query_multi_bit_topk_dense_with_scratch(
+                    k,
+                    lower_bound,
+                    upper_bound,
+                    |group| take_eligible_lanes(&mut remaining, group),
+                    |offset| Some(row_id(offset)),
+                    res,
+                    dists,
+                    u16_scratch,
+                    u8_scratch,
+                    u32_scratch,
+                );
+                return;
+            }
+        }
+        self.accumulate_filtered_topk_with_scratch(
+            k,
+            lower_bound,
+            upper_bound,
+            offsets.iter().map(|&offset| (offset, row_id(offset))),
+            |_| true,
+            res,
+            dists,
+            u16_scratch,
+            u8_scratch,
+            u32_scratch,
         );
     }
 
@@ -2497,7 +2651,22 @@ impl VectorStore for RabitQuantizationStorage {
     }
 
     fn to_batches(&self) -> Result<impl Iterator<Item = RecordBatch> + Send> {
-        Ok(std::iter::once(self.batch.clone()))
+        // On disk and in the partition cache codec, the sign column uses
+        // FastScan's packed layout.
+        let batch = if self.has_row_major_codes() {
+            let (field, size, _, nulls) = self.codes.clone().into_parts();
+            let packed = FixedSizeListArray::try_new(
+                field,
+                size,
+                Arc::new(pack_code_values(&self.codes)),
+                nulls,
+            )?;
+            self.batch
+                .replace_column_by_name(RABIT_CODE_COLUMN, Arc::new(packed))?
+        } else {
+            self.batch.clone()
+        };
+        Ok(std::iter::once(batch))
     }
 
     fn append_batch(&self, _batch: RecordBatch, _vector_column: &str) -> Result<Self> {
@@ -2701,18 +2870,37 @@ impl VectorStore for RabitQuantizationStorage {
     ) -> Self::DistanceCalculator<'_> {
         let mut calc = self.dist_calculator(query, dist_q_c);
         if let Some(signs) = &self.walk_signs {
-            calc.walk = Some(OneBitWalk::new(signs.values(), &calc.ex_query[..calc.dim]));
+            calc.walk = Some(OneBitWalk::new(signs, &calc.ex_query[..calc.dim]));
         }
         calc
     }
 
     fn for_graph_search(mut self) -> Self {
         // The walk wraps its inner products with the raw-query factors.
-        if self.metadata.query_estimator == RabitQueryEstimator::RawQuery {
-            let codes = unpack_codes(&self.codes);
-            let code_len = codes.value_length() as usize;
-            let codes = codes.values().as_primitive::<UInt8Type>().values();
-            self.walk_signs = Some(UInt64Array::from(sign_words(codes, code_len)));
+        if self.metadata.query_estimator == RabitQueryEstimator::RawQuery
+            && self.walk_signs.is_none()
+        {
+            let code_len = self.codes.value_length() as usize;
+            let row_stride = code_len.next_multiple_of(size_of::<u64>());
+            let mut signs = MutableBuffer::from_len_zeroed(self.codes.len() * row_stride);
+            unpack_code_bytes(&self.codes, row_stride, &mut signs);
+            #[cfg(target_endian = "big")]
+            for word in signs.typed_data_mut::<u64>() {
+                *word = u64::from_le(*word);
+            }
+
+            let signs = ScalarBuffer::<u64>::from(signs);
+            if can_share_walk_signs(&self.codes) {
+                let codes = UInt8Array::new(ScalarBuffer::from(signs.inner().clone()), None);
+                let (field, size, _, nulls) = self.codes.into_parts();
+                self.codes = FixedSizeListArray::try_new(field, size, Arc::new(codes), nulls)
+                    .expect("unpacked signs preserve the code column type and length");
+                self.batch = self
+                    .batch
+                    .replace_column_by_name(RABIT_CODE_COLUMN, Arc::new(self.codes.clone()))
+                    .expect("the unpacked sign column matches the original schema");
+            }
+            self.walk_signs = Some(signs);
         }
         self
     }
@@ -2734,8 +2922,10 @@ impl VectorStore for RabitQuantizationStorage {
     }
 
     fn with_centroid(mut self, centroid: &dyn Array) -> Result<Self> {
+        let mut metadata = self.metadata.clone();
+        metadata.packed = !self.has_row_major_codes();
         let rq: RabitQuantizer =
-            RabitQuantizer::from_metadata(&self.metadata, self.distance_type)?.try_into()?;
+            RabitQuantizer::from_metadata(&metadata, self.distance_type)?.try_into()?;
         let scorer = RQPairScorer::new(&rq, make_array(centroid.to_data()), self.distance_type)?;
         let rows = RecordBatch::try_from_iter(
             scorer
@@ -2772,6 +2962,10 @@ fn get_column(
 }
 
 pub fn pack_codes(codes: &FixedSizeListArray) -> FixedSizeListArray {
+    FixedSizeListArray::try_new_from_values(pack_code_values(codes), codes.value_length()).unwrap()
+}
+
+fn pack_code_values(codes: &FixedSizeListArray) -> UInt8Array {
     let code_len = codes.value_length() as usize;
 
     // round up num of vectors to multiple of batch size (32)
@@ -2837,29 +3031,75 @@ pub fn pack_codes(codes: &FixedSizeListArray) -> FixedSizeListArray {
     }
 
     assert_eq!(blocks.len(), codes.values().len());
-    FixedSizeListArray::try_new_from_values(UInt8Array::from(blocks), code_len as i32).unwrap()
+    UInt8Array::from(blocks)
 }
 
 // Inverse of pack_codes
 pub fn unpack_codes(codes: &FixedSizeListArray) -> FixedSizeListArray {
+    let code_len = codes.value_length();
+    let mut unpacked = vec![0u8; codes.values().len()];
+    unpack_code_bytes(codes, code_len as usize, &mut unpacked);
+
+    FixedSizeListArray::try_new_from_values(UInt8Array::from(unpacked), code_len).unwrap()
+}
+
+fn can_share_walk_signs(codes: &FixedSizeListArray) -> bool {
+    // The packed column's child validity is in FastScan order.
+    cfg!(target_endian = "little")
+        && (codes.value_length() as usize).is_multiple_of(size_of::<u64>())
+        && codes.values().null_count() == 0
+}
+
+/// Decode FastScan's packed signs directly into the caller's row-major buffer.
+/// Rows may include zero padding for a native word view.
+fn unpack_code_bytes(codes: &FixedSizeListArray, row_stride: usize, unpacked: &mut [u8]) {
     let code_len = codes.value_length() as usize;
     let num_vectors = codes.len();
-
-    // Calculate number of complete batches
-    let num_blocks = num_vectors / BATCH_SIZE;
-    let num_packed_vectors = num_blocks * BATCH_SIZE;
-
-    let mut unpacked = vec![0u8; codes.values().len()];
-
+    let num_packed_vectors = num_vectors / BATCH_SIZE * BATCH_SIZE;
     let codes_values = codes.values().as_primitive::<UInt8Type>().values();
+    let (packed, tail) = codes_values.split_at(num_packed_vectors * code_len);
+    let (rows, tail_rows) = unpacked.split_at_mut(num_packed_vectors * row_stride);
 
-    // Unpack complete batches
-    for batch_idx in 0..num_blocks {
+    unpack_code_blocks(packed, code_len, row_stride, rows);
+
+    // Transpose the column-major remainder back to row-major order.
+    let remainder = num_vectors - num_packed_vectors;
+    for row in 0..remainder {
+        for col in 0..code_len {
+            tail_rows[row * row_stride + col] = tail[col * remainder + row];
+        }
+    }
+}
+
+fn unpack_code_blocks(packed: &[u8], code_len: usize, row_stride: usize, unpacked: &mut [u8]) {
+    if packed.is_empty() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if code_len == SIGN_BYTES_512
+        && row_stride == SIGN_BYTES_512
+        && is_x86_feature_detected!("avx2")
+    {
+        // SAFETY: the gate verifies AVX2, and the caller split both slices
+        // after the same number of full batches.
+        unsafe { unpack_512_blocks(packed, unpacked) };
+        return;
+    }
+    unpack_code_blocks_scalar(packed, code_len, row_stride, unpacked);
+}
+
+fn unpack_code_blocks_scalar(
+    packed: &[u8],
+    code_len: usize,
+    row_stride: usize,
+    unpacked: &mut [u8],
+) {
+    for batch_idx in 0..packed.len() / (code_len * BATCH_SIZE) {
         let block_start = batch_idx * code_len * BATCH_SIZE;
 
         for i in 0..code_len {
             let block_offset = block_start + i * BATCH_SIZE;
-            let block = &codes_values[block_offset..block_offset + BATCH_SIZE];
+            let block = &packed[block_offset..block_offset + BATCH_SIZE];
 
             // Reverse the permutation
             for j in 0..16 {
@@ -2874,27 +3114,11 @@ pub fn unpack_codes(codes: &FixedSizeListArray) -> FixedSizeListArray {
                 let vec_idx_0 = batch_idx * BATCH_SIZE + PERM0[j];
                 let vec_idx_1 = batch_idx * BATCH_SIZE + PERM0[j] + 16;
 
-                unpacked[vec_idx_0 * code_len + i] = low_0 | (low_1 << 4);
-                unpacked[vec_idx_1 * code_len + i] = high_0 | (high_1 << 4);
+                unpacked[vec_idx_0 * row_stride + i] = low_0 | (low_1 << 4);
+                unpacked[vec_idx_1 * row_stride + i] = high_0 | (high_1 << 4);
             }
         }
     }
-
-    // Transpose back the remainder
-    if num_packed_vectors < num_vectors {
-        let remainder = num_vectors - num_packed_vectors;
-        let offset = num_packed_vectors * code_len;
-        let transposed_data = &codes_values[offset..];
-
-        // Transpose from column-major back to row-major
-        for row in 0..remainder {
-            for col in 0..code_len {
-                unpacked[offset + row * code_len + col] = transposed_data[col * remainder + row];
-            }
-        }
-    }
-
-    FixedSizeListArray::try_new_from_values(UInt8Array::from(unpacked), code_len as i32).unwrap()
 }
 
 /// Build a row-id remapping for the rows present in this partition from a
@@ -3092,6 +3316,7 @@ impl QuantizerStorage for RabitQuantizationStorage {
             packed_ex_codes,
             ex_add_factors,
             ex_scale_factors,
+            sign_rows_may_have_tombstones: false,
             walk_signs: None,
             pairs: None,
         };
@@ -3126,20 +3351,17 @@ impl QuantizerStorage for RabitQuantizationStorage {
         let mut new_row_ids = Vec::with_capacity(num_vectors);
         let mut new_codes = Vec::with_capacity(codes.len());
 
-        let row_ids = self.row_ids.values();
-        for (i, row_id) in row_ids.iter().enumerate() {
-            match mapping.get(*row_id) {
-                Some(Some(new_id)) => {
-                    indices.push(i as u32);
-                    new_row_ids.push(new_id);
-                    new_codes.extend(get_rq_code(codes, i, num_vectors, num_code_bytes));
-                }
-                Some(None) => {}
-                None => {
-                    indices.push(i as u32);
-                    new_row_ids.push(*row_id);
-                    new_codes.extend(get_rq_code(codes, i, num_vectors, num_code_bytes));
-                }
+        let has_row_major_codes = self.has_row_major_codes();
+        for (i, &row_id) in self.row_ids.values().iter().enumerate() {
+            let Some(new_id) = mapping.get(row_id).unwrap_or(Some(row_id)) else {
+                continue;
+            };
+            indices.push(i as u32);
+            new_row_ids.push(new_id);
+            if has_row_major_codes {
+                new_codes.extend_from_slice(&codes[i * num_code_bytes..(i + 1) * num_code_bytes]);
+            } else {
+                new_codes.extend(get_rq_code(codes, i, num_vectors, num_code_bytes));
             }
         }
 
@@ -3199,10 +3421,48 @@ impl QuantizerStorage for RabitQuantizationStorage {
             ex_add_factors,
             ex_scale_factors,
             row_ids: new_row_ids,
+            sign_rows_may_have_tombstones: false,
             walk_signs: None,
             pairs: None,
         })
     }
+}
+
+/// Sum one sign row through either the floating-point or quantized LUT.
+#[inline]
+fn row_major_rq_ip<T: Copy, Sum: Add<Output = Sum> + Default + From<T>>(
+    row: &[u8],
+    dist_table: &[T],
+) -> Sum {
+    let tables = dist_table.as_chunks::<{ 2 * SEGMENT_NUM_CODES }>().0;
+    row.iter()
+        .zip(tables)
+        .fold(Sum::default(), |sum, (&signs, table)| {
+            // Keep the two nibble lookups paired to match packed f32 reranking.
+            let low = Sum::from(table[(signs & 0xF) as usize]);
+            let high = Sum::from(table[SEGMENT_NUM_CODES + (signs >> 4) as usize]);
+            sum + (low + high)
+        })
+}
+
+/// Sum one sign row using the transferred Accurate LUT, with low and high
+/// bytes of the two nibble tables stored separately.
+#[inline]
+fn hacc_rq_ip(row: impl Iterator<Item = u8>, dist_table: &[u8]) -> u32 {
+    let tables = dist_table.as_chunks::<{ 4 * SEGMENT_NUM_CODES }>().0;
+    row.zip(tables)
+        .map(|(code, table)| {
+            let low = usize::from(code & 15);
+            let high = SEGMENT_NUM_CODES + usize::from(code >> 4);
+            let lookup = |offset| {
+                u32::from(u16::from_le_bytes([
+                    table[offset],
+                    table[offset + 2 * SEGMENT_NUM_CODES],
+                ]))
+            };
+            lookup(low) + lookup(high)
+        })
+        .sum()
 }
 
 /// Compute the raw distance for a single vector without allocating.
@@ -3332,6 +3592,7 @@ mod tests {
     use crate::vector::hnsw::HNSW;
     use crate::vector::hnsw::builder::{HnswBuildParams, HnswQueryParams};
     use crate::vector::quantizer::{Quantization, QuantizerStorage};
+    use crate::vector::storage::QueryScratch;
     use crate::vector::transform::Transformer;
     use crate::vector::v3::subindex::IvfSubIndex;
     use crate::vector::{CENTROID_DIST_COLUMN, DIST_COL, PART_ID_COLUMN, RqGraphScoring};
@@ -3488,25 +3749,17 @@ mod tests {
         assert_eq!(calc.distance_all(0), expected);
     }
 
-    #[test]
-    fn test_pack_unpack_codes() {
+    #[rstest]
+    #[case::small(8)]
+    #[case::dim_512(64)]
+    fn test_pack_unpack_codes(#[case] code_len: i32) {
+        let mut rng = SmallRng::seed_from_u64(19);
         // Test with multiple batch sizes to cover both packed and transposed sections
         for num_vectors in [10, 32, 50, 64, 100] {
-            let code_len = 8;
-
-            // Create test data with known pattern
-            let mut codes_data = Vec::new();
-            for i in 0..num_vectors {
-                for j in 0..code_len {
-                    codes_data.push((i * code_len + j) as u8);
-                }
-            }
-
-            let original_codes = FixedSizeListArray::try_new_from_values(
-                UInt8Array::from(codes_data.clone()),
-                code_len,
-            )
-            .unwrap();
+            let codes_data: Vec<u8> = (0..num_vectors * code_len).map(|_| rng.random()).collect();
+            let original_codes =
+                FixedSizeListArray::try_new_from_values(UInt8Array::from(codes_data), code_len)
+                    .unwrap();
 
             // Pack and then unpack
             let packed = pack_codes(&original_codes);
@@ -3524,6 +3777,18 @@ mod tests {
                 "Mismatch for num_vectors={}",
                 num_vectors
             );
+
+            let code_len = code_len as usize;
+            let packed_len = num_vectors as usize / BATCH_SIZE * BATCH_SIZE * code_len;
+            let packed_values = packed.values().as_primitive::<UInt8Type>().values();
+            let mut scalar = vec![0; packed_len];
+            unpack_code_blocks_scalar(
+                &packed_values[..packed_len],
+                code_len,
+                code_len,
+                &mut scalar,
+            );
+            assert_eq!(&unpacked_values[..packed_len], scalar);
         }
     }
 
@@ -3556,6 +3821,141 @@ mod tests {
             .unwrap()
             .as_fixed_size_list()
             .clone()
+    }
+
+    #[rstest]
+    #[case::empty(512, 0, 1)]
+    #[case::tail_only(512, 7, 1)]
+    #[case::full_and_tail(512, 67, 5)]
+    #[case::partial_word(200, 67, 1)]
+    fn test_graph_sign_storage_preserves_packed_scores(
+        #[case] dim: usize,
+        #[case] rows: usize,
+        #[case] num_bits: u8,
+    ) {
+        let sign_codes = make_test_codes(rows, dim as i32);
+        let batch = if num_bits == 1 {
+            make_test_batch(sign_codes.clone())
+        } else {
+            make_test_batch_with_ex(sign_codes.clone(), make_test_ex_codes(rows, dim, num_bits))
+        };
+        let mut metadata = make_test_metadata(dim);
+        metadata.num_bits = num_bits;
+        let packed =
+            RabitQuantizationStorage::try_from_batch(batch, &metadata, DistanceType::L2, None)
+                .unwrap();
+        let serialized = packed.to_batches().unwrap().next().unwrap();
+        let graph = RabitQuantizationStorage::try_from_batch(
+            serialized.clone(),
+            packed.metadata(),
+            DistanceType::L2,
+            None,
+        )
+        .unwrap()
+        .for_graph_search()
+        .for_graph_search();
+
+        let words = graph.walk_signs.as_ref().unwrap();
+        let code_len = dim / 8;
+        assert_eq!(words.len(), rows * code_len.div_ceil(8));
+        let original = sign_codes.values().as_primitive::<UInt8Type>().values();
+        for (decoded, expected) in words
+            .chunks_exact(code_len.div_ceil(8))
+            .zip(original.chunks_exact(code_len))
+        {
+            let decoded: Vec<u8> = decoded.iter().flat_map(|word| word.to_le_bytes()).collect();
+            assert_eq!(&decoded[..code_len], expected);
+            assert!(decoded[code_len..].iter().all(|byte| *byte == 0));
+        }
+        if can_share_walk_signs(&packed.codes) {
+            let signs = graph.codes.values().as_primitive::<UInt8Type>().values();
+            assert_eq!(words.inner().as_ptr(), signs.as_ptr());
+            assert_eq!(graph.deep_size_of(), packed.deep_size_of());
+        }
+        assert_eq!(graph.to_batches().unwrap().next().unwrap(), serialized);
+
+        let (query, dist_q_c) = residual_query_array(dim);
+        let raw_query = metadata.prepare_raw_query_context(query.as_ref()).unwrap();
+        let prepared = QueryResidual::RabitRawQuery {
+            rotated_centroid: None,
+            query: Some(&raw_query),
+        };
+        for residual in [None, Some(prepared)] {
+            for mode in [ApproxMode::Normal, ApproxMode::Fast, ApproxMode::Accurate] {
+                let mut before_scratch = Vec::new();
+                let mut after_scratch = Vec::new();
+                let options = DistanceCalculatorOptions { approx_mode: mode };
+                let before = packed.dist_calculator_with_scratch(
+                    query.clone(),
+                    dist_q_c,
+                    residual,
+                    &mut before_scratch,
+                    options,
+                );
+                let after = graph.dist_calculator_with_scratch(
+                    query.clone(),
+                    dist_q_c,
+                    residual,
+                    &mut after_scratch,
+                    options,
+                );
+                for row in 0..rows as u32 {
+                    assert_eq!(
+                        after.distance(row).to_bits(),
+                        before.distance(row).to_bits()
+                    );
+                }
+                assert!(
+                    after
+                        .distance_all(0)
+                        .iter()
+                        .map(|d| d.to_bits())
+                        .eq(before.distance_all(0).iter().map(|d| d.to_bits()))
+                );
+            }
+        }
+
+        let mapping = RowAddrRemap::direct(HashMap::from([
+            (0, None),
+            (rows.saturating_sub(1) as u64, Some(900)),
+        ]));
+        let remapped = |store: &RabitQuantizationStorage| {
+            store
+                .remap(&mapping)
+                .unwrap()
+                .to_batches()
+                .unwrap()
+                .next()
+                .unwrap()
+        };
+        assert_eq!(remapped(&packed), remapped(&graph));
+    }
+
+    #[test]
+    fn test_graph_sign_storage_preserves_packed_child_nulls() {
+        let dim = 512;
+        let codes = pack_codes(&make_test_codes(35, dim));
+        let (field, size, child, nulls) = codes.into_parts();
+        let values = child.as_primitive::<UInt8Type>().values().clone();
+        let validity = (0..values.len()).map(|i| i != 17).collect::<Vec<_>>();
+        let child = UInt8Array::new(values, Some(arrow::buffer::NullBuffer::from(validity)));
+        let codes = FixedSizeListArray::try_new(field, size, Arc::new(child), nulls).unwrap();
+        let input = make_test_batch(codes);
+        let mut metadata = make_test_metadata(dim as usize);
+        metadata.packed = true;
+        let graph = RabitQuantizationStorage::try_from_batch(
+            input.clone(),
+            &metadata,
+            DistanceType::L2,
+            None,
+        )
+        .unwrap()
+        .for_graph_search();
+
+        assert!(graph.walk_signs.is_some());
+        assert!(!graph.has_row_major_codes());
+        assert_eq!(graph.to_batches().unwrap().next().unwrap(), input);
+        assert!(graph.codes.values().is_null(17));
     }
 
     fn make_test_metadata(code_dim: usize) -> RabitQuantizationMetadata {
@@ -3644,7 +4044,7 @@ mod tests {
                 .collect::<Vec<_>>(),
         ));
         let raw = metadata.prepare_raw_query_context(query.as_ref()).unwrap();
-        let prepare = |storage: &RabitQuantizationStorage| {
+        let prepare = |storage: &RabitQuantizationStorage, scalar| {
             let mut scratch = Vec::new();
             let calc = storage.dist_calculator_with_scratch(
                 query.clone(),
@@ -3657,12 +4057,21 @@ mod tests {
                 DistanceCalculatorOptions { approx_mode: mode },
             );
             let mut stage = SignStage::default();
-            calc.full_sign_stage_with_scratch(
-                &mut stage,
-                &mut Vec::new(),
-                &mut Vec::new(),
-                &mut Vec::new(),
-            )
+            if scalar {
+                calc.filtered_partition_sign_stage_with_scratch(
+                    &mut stage,
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                )
+            } else {
+                calc.full_sign_stage_with_scratch(
+                    &mut stage,
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                )
+            }
             .unwrap();
             let mut scalar = SignStage::default();
             calc.filtered_partition_sign_stage_with_scratch(
@@ -3715,19 +4124,39 @@ mod tests {
             }
             stage
         };
-        let actual = prepare(&sign);
-        let expected = prepare(&eager);
-        for (position, &original_offset) in eager.row_ids.values().iter().enumerate() {
-            assert_eq!(
-                actual.binary_ips[original_offset as usize].to_bits(),
-                expected.binary_ips[position].to_bits(),
-                "row {original_offset}"
-            );
-            assert_eq!(
-                actual.lower_bounds[original_offset as usize].to_bits(),
-                expected.lower_bounds[position].to_bits(),
-                "row {original_offset}"
-            );
+        let graph = sign.clone().for_graph_search();
+        assert!(!sign.has_row_major_codes());
+        assert_eq!(
+            graph.has_row_major_codes(),
+            can_share_walk_signs(&sign.codes)
+        );
+        for scalar in [false, true] {
+            let actual = prepare(&sign, scalar);
+            let graph_stage = prepare(&graph, scalar);
+            let expected = prepare(&eager, scalar);
+            for (position, &original_offset) in eager.row_ids.values().iter().enumerate() {
+                let offset = original_offset as usize;
+                assert_eq!(
+                    actual.binary_ips[offset].to_bits(),
+                    expected.binary_ips[position].to_bits(),
+                    "row {original_offset}"
+                );
+                assert_eq!(
+                    actual.lower_bounds[offset].to_bits(),
+                    expected.lower_bounds[position].to_bits(),
+                    "row {original_offset}"
+                );
+                assert_eq!(
+                    graph_stage.binary_ips[offset].to_bits(),
+                    actual.binary_ips[offset].to_bits(),
+                    "row {original_offset}"
+                );
+                assert_eq!(
+                    graph_stage.lower_bounds[offset].to_bits(),
+                    actual.lower_bounds[offset].to_bits(),
+                    "row {original_offset}"
+                );
+            }
         }
     }
 
@@ -4588,6 +5017,96 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::two_ex_bits_before_overflow(3, 131_008)]
+    #[case::two_ex_bits_overflow(3, 131_072)]
+    #[case::four_ex_bits_before_overflow(5, 65_472)]
+    #[case::four_ex_bits_overflow(5, 65_536)]
+    #[case::eight_ex_bits_before_overflow(9, 65_472)]
+    #[case::eight_ex_bits_overflow(9, 65_536)]
+    fn test_raw_query_multi_bit_fastscan_preserves_high_dim_distances(
+        #[case] num_bits: u8,
+        #[case] dim: usize,
+        #[values(ApproxMode::Normal, ApproxMode::Accurate)] approx_mode: ApproxMode,
+    ) {
+        let rows = BATCH_SIZE + 1;
+        let ex_bits = num_bits - 1;
+        let ex_code_len = blocked_ex_code_bytes(dim, ex_bits);
+        // With an all-ones query these codes select only LUT endpoints, so
+        // quantization is exact. For eight ex bits, leave the low nibble zero.
+        let max_code = if ex_bits == 8 {
+            0xf0
+        } else {
+            ((1u16 << ex_bits) - 1) as u8
+        };
+        let mut ex_codes = vec![0; rows * ex_code_len];
+        let mut ex_values = vec![max_code; dim];
+        crate::vector::bq::ex_dot::pack_blocked_row(
+            &ex_values,
+            ex_bits,
+            &mut ex_codes[..ex_code_len],
+        );
+        ex_values[dim / 2..].fill(0);
+        crate::vector::bq::ex_dot::pack_blocked_row(
+            &ex_values,
+            ex_bits,
+            &mut ex_codes[ex_code_len..2 * ex_code_len],
+        );
+        let ex_codes =
+            FixedSizeListArray::try_new_from_values(UInt8Array::from(ex_codes), ex_code_len as i32)
+                .unwrap();
+        let packed_ex_codes = pack_codes(&ex_codes);
+        let query = vec![1.0; dim];
+        let mut dist_table = vec![0.0; dim * 4];
+        build_dist_table_direct_into::<Float32Type>(&query, &mut dist_table);
+        let codes = vec![0; rows * rabit_binary_code_bytes(dim)];
+        let add_factors = vec![0.0; rows];
+        let scale_factors = vec![1.0; rows];
+        let ex_scale_factors = vec![-1.0; rows];
+        let calc = RabitDistCalculator::new(
+            dim,
+            num_bits,
+            RabitQueryEstimator::RawQuery,
+            Cow::Borrowed(&dist_table),
+            Cow::Borrowed(&query),
+            dim as f32,
+            &codes,
+            Some(ex_codes.values().as_primitive::<UInt8Type>().values()),
+            ex_code_len,
+            &add_factors,
+            &scale_factors,
+            None,
+            Some(&add_factors),
+            Some(&ex_scale_factors),
+            Some(
+                packed_ex_codes
+                    .values()
+                    .as_primitive::<UInt8Type>()
+                    .values(),
+            ),
+            0.0,
+            0.0,
+            approx_mode,
+        );
+
+        let distances = calc.distance_all(0);
+        assert_eq!(distances.len(), rows);
+        let code_bias = (1u32 << ex_bits) as f32 - 0.5;
+        for (id, &distance) in distances.iter().enumerate() {
+            let ex_dot = match id {
+                0 => max_code as f32 * dim as f32,
+                1 => max_code as f32 * (dim / 2) as f32,
+                _ => 0.0,
+            };
+            let expected = code_bias * dim as f32 - ex_dot;
+            assert_eq!(calc.distance(id as u32), expected);
+            assert_eq!(
+                distance, expected,
+                "num_bits={num_bits}, dim={dim}, row={id}: FastScan differs from the exact score"
+            );
+        }
+    }
+
     /// A dist table whose `num_tables`-scaled reconstruction overflows `f32`
     /// must fall back to exact distances rather than the affine dequant's
     /// `0 * inf = NaN`. Covers both the u8 (Normal) and u16 (Accurate) LUT
@@ -4985,6 +5504,89 @@ mod tests {
                             "n={n} selected={selected:?} k={k} mode={approx_mode:?} planes={sign_planes}"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    #[rstest]
+    fn test_selected_topk_matches_scalar(
+        #[values(ApproxMode::Normal, ApproxMode::Accurate)] mode: ApproxMode,
+    ) {
+        const ROWS: usize = 117;
+        let mut rng = SmallRng::seed_from_u64(962);
+        let distances = (0..ROWS)
+            .map(|i| ((i * 17) % 23) as f32)
+            .collect::<Vec<_>>();
+        let mut data = CraftedTopkData::new(&distances, &[0.0; ROWS], vec![0.0; ROWS], &mut rng);
+        // NaN bounds must fall through to exact scoring on either side of a
+        // SIMD boundary. NaN exact scores keep the scalar heap's ordering.
+        data.add_factors[15] = f32::NAN;
+        data.add_factors[16] = f32::NAN;
+        data.ex_add_factors[17] = f32::NAN;
+        let calc = data.calculator(mode);
+        // Offsets, including those of reused/deleted rows, are in storage
+        // order. Returned IDs can be non-monotonic and above the u32 range.
+        let row_id = |offset: u32| u64::from(offset.reverse_bits()) + (1 << 36);
+        let all = (0..ROWS as u32).collect::<Vec<_>>();
+        let mut duplicate = all.clone();
+        duplicate[1] = 0;
+        let mut reordered = all.clone();
+        reordered.swap(0, 1);
+        for selected in [
+            vec![],
+            (0..ROWS as u32).step_by(16).collect(),
+            (0..ROWS as u32).step_by(6).collect(),
+            // Alternating mixed, full, empty and mixed groups plus a partial tail.
+            all.iter()
+                .copied()
+                .filter(|i| match (i / 16) % 4 {
+                    0 => i % 3 != 0,
+                    1 => true,
+                    2 => false,
+                    _ => i % 2 == 0,
+                })
+                .collect(),
+            duplicate,
+            reordered,
+            all,
+        ] {
+            for k in [1, 7, ROWS + 1] {
+                for (lower, upper) in [(None, None), (Some(2.0), Some(16.0))] {
+                    let seed = BinaryHeap::from([OrderedNode::new(99, OrderedFloat(13.0))]);
+                    let mut scalar = seed.clone();
+                    let mut actual = seed;
+                    let mut scratch = QueryScratch::new();
+                    take_captured_prune_counters();
+                    calc.accumulate_filtered_topk_with_scratch(
+                        k,
+                        lower,
+                        upper,
+                        selected.iter().map(|&id| (id, row_id(id))),
+                        |_| true,
+                        &mut scalar,
+                        &mut scratch.distances,
+                        &mut scratch.u16,
+                        &mut scratch.u8,
+                        &mut scratch.u32,
+                    );
+                    let scalar_counters = take_captured_prune_counters();
+                    calc.accumulate_selected_topk_with_scratch(
+                        k,
+                        lower,
+                        upper,
+                        &selected,
+                        row_id,
+                        &mut actual,
+                        &mut scratch.distances,
+                        &mut scratch.u16,
+                        &mut scratch.u8,
+                        &mut scratch.u32,
+                    );
+                    assert_eq!(canonical_heap_rows(actual), canonical_heap_rows(scalar));
+                    let counters = take_captured_prune_counters();
+                    assert_eq!(counters, scalar_counters);
+                    assert_eq!(counters[0].candidates, selected.len());
                 }
             }
         }

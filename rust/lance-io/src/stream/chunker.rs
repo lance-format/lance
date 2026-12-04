@@ -6,7 +6,7 @@ use std::pin::Pin;
 
 use arrow_array::RecordBatch;
 use futures::{Stream, StreamExt, TryStreamExt};
-use lance_core::Result;
+use lance_core::{Error, Result};
 
 use super::BatchStream;
 
@@ -39,9 +39,14 @@ impl BatchReaderChunker {
     }
 
     async fn fill_buffer(&mut self, output_size: usize) -> Result<()> {
-        while self.buffered_len() < output_size {
+        // Count each incoming batch once instead of repeatedly scanning the buffer.
+        let mut rows_remaining = output_size.saturating_sub(self.buffered_len());
+        while rows_remaining > 0 {
             match self.inner.next().await {
-                Some(Ok(batch)) => self.buffered.push_back(batch),
+                Some(Ok(batch)) => {
+                    rows_remaining = rows_remaining.saturating_sub(batch.num_rows());
+                    self.buffered.push_back(batch);
+                }
                 Some(Err(e)) => return Err(e),
                 None => break,
             }
@@ -180,7 +185,8 @@ impl BreakStreamState {
 
 /// Insert a batch boundary every `max_chunk_size` rows without combining batches.
 ///
-/// The chunk size must be positive. Empty batches are skipped.
+/// The chunk size must be positive. A zero chunk size yields one
+/// `InvalidInput` error and then ends the stream. Empty batches are skipped.
 ///
 /// # Example
 ///
@@ -193,6 +199,12 @@ impl BreakStreamState {
 /// # }
 /// ```
 pub fn break_stream(stream: BatchStream, max_chunk_size: usize) -> BatchStream {
+    if max_chunk_size == 0 {
+        return futures::stream::once(std::future::ready(Err(Error::invalid_input(
+            "Chunk size must be greater than zero",
+        ))))
+        .boxed();
+    }
     let mut rows_already_seen = 0;
     stream
         .map_ok(move |batch| {
@@ -219,7 +231,8 @@ pub fn break_stream(stream: BatchStream, max_chunk_size: usize) -> BatchStream {
 /// `chunk_size`.
 ///
 /// The final chunk may have fewer than `chunk_size` rows. Empty batches are
-/// skipped.
+/// skipped. A zero `chunk_size` yields one `InvalidInput` error and then ends
+/// the stream.
 ///
 /// # Example
 ///
@@ -234,6 +247,12 @@ pub fn chunk_stream(
     stream: BatchStream,
     chunk_size: usize,
 ) -> Pin<Box<dyn Stream<Item = Result<Vec<RecordBatch>>> + Send>> {
+    if chunk_size == 0 {
+        return futures::stream::once(std::future::ready(Err(lance_core::Error::invalid_input(
+            "Chunk size must be greater than zero",
+        ))))
+        .boxed();
+    }
     let chunker = BatchReaderChunker::new(stream, chunk_size);
     futures::stream::unfold(chunker, |mut chunker| async move {
         match chunker.next().await {
@@ -459,8 +478,110 @@ mod tests {
 
     use arrow_array::record_batch;
     use futures::{StreamExt, TryStreamExt};
+    use rstest::rstest;
 
     use crate::stream::{RecordBatchStreamAdapter, SendableRecordBatchStream};
+
+    #[tokio::test]
+    async fn test_break_stream_rejects_zero_chunk_size() {
+        let batch = record_batch!(("value", Int32, [1, 2, 3])).unwrap();
+        let input = futures::stream::iter([Ok::<_, crate::Error>(batch)]).boxed();
+
+        let mut chunks = super::break_stream(input, 0);
+        let error = chunks.try_next().await.unwrap_err();
+        assert!(matches!(error, crate::Error::InvalidInput { .. }));
+        assert!(chunks.try_next().await.unwrap().is_none());
+    }
+
+    #[rstest]
+    #[case::one_row(1)]
+    #[case::small_batches(3)]
+    #[case::sliced_remainder(17)]
+    #[tokio::test]
+    async fn test_chunkers_small_batches(#[case] input_size: usize) {
+        let batch = record_batch!(("value", Int32, (0..51).collect::<Vec<_>>())).unwrap();
+        let make_stream = || {
+            let batches = (0..batch.num_rows())
+                .step_by(input_size)
+                .flat_map(|offset| {
+                    [
+                        batch.slice(offset, input_size.min(batch.num_rows() - offset)),
+                        batch.slice(0, 0),
+                    ]
+                });
+            futures::stream::iter(batches.collect::<Vec<_>>())
+                .then(|batch| async move {
+                    tokio::task::yield_now().await;
+                    Ok(batch)
+                })
+                .boxed()
+        };
+
+        for (mut chunks, expected_sizes) in [
+            (
+                super::chunk_stream(make_stream(), 8),
+                vec![8, 8, 8, 8, 8, 8, 3],
+            ),
+            (
+                super::chunk_stream_with_sizes(make_stream(), [8, 5, 18, 20]),
+                vec![8, 5, 18, 20],
+            ),
+        ] {
+            let mut offset = 0;
+            for expected_size in expected_sizes {
+                let chunk = chunks.try_next().await.unwrap().unwrap();
+                assert_eq!(
+                    chunk.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+                    expected_size
+                );
+                for output in chunk {
+                    assert_eq!(output, batch.slice(offset, output.num_rows()));
+                    assert_eq!(
+                        output.column(0).to_data().buffers()[0].data_ptr(),
+                        batch.column(0).to_data().buffers()[0].data_ptr()
+                    );
+                    offset += output.num_rows();
+                }
+            }
+            assert_eq!(offset, batch.num_rows());
+            assert!(chunks.try_next().await.unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_chunker_fill_resumes_after_error() {
+        let batch = record_batch!(("value", Int32, [0, 1, 2, 3, 4, 5])).unwrap();
+        let input = futures::stream::iter([
+            Ok(batch.slice(0, 2)),
+            Err(lance_core::Error::invalid_input("source error")),
+            Ok(batch.slice(2, 4)),
+        ])
+        .boxed();
+        let mut chunks = super::chunk_stream(input, 4);
+        let error = chunks.try_next().await.unwrap_err();
+        assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("source error"));
+
+        let first = chunks.try_next().await.unwrap().unwrap();
+        assert_eq!(first, vec![batch.slice(0, 2), batch.slice(2, 2)]);
+        assert_eq!(
+            chunks.try_next().await.unwrap().unwrap(),
+            vec![batch.slice(4, 2)]
+        );
+        assert!(chunks.try_next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_chunk_stream_rejects_zero_chunk_size() {
+        let batch = record_batch!(("value", Int32, [0, 1, 2])).unwrap();
+        let input = futures::stream::iter([Ok::<_, lance_core::Error>(batch)]).boxed();
+
+        let mut chunks = super::chunk_stream(input, 0);
+        let error = chunks.try_next().await.unwrap_err();
+        assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("greater than zero"));
+        assert!(chunks.try_next().await.unwrap().is_none());
+    }
 
     #[tokio::test]
     async fn test_chunkers() {

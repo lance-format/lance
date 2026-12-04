@@ -352,7 +352,12 @@ fn may_be_same_location(
     if !same_store {
         return false;
     }
-    let is_local = |scheme: &str| matches!(scheme, "file" | "file-object-store" | "file+uring");
+    let is_local = |scheme: &str| {
+        matches!(
+            scheme,
+            "file" | "file-object-store" | "file+uring" | "file+direct"
+        )
+    };
     if !is_local(store.scheme()) || !is_local(url.scheme()) {
         return path == *base;
     }
@@ -1600,7 +1605,7 @@ impl<'a> CleanupTask<'a> {
         let deletes_files = self.action.deletes_files();
         let removes_empty_dirs = matches!(
             self.dataset.table_state.object_store.scheme(),
-            "file" | "file+uring" | "file-object-store"
+            "file" | "file+uring" | "file+direct" | "file-object-store"
         );
         let indices_dir = self.dataset.indices_dir();
         let data_dir = self.dataset.data_dir();
@@ -1637,22 +1642,28 @@ impl<'a> CleanupTask<'a> {
                 .table_state
                 .object_store
                 .read_dir_all(&dir, unmodified_since)
-                .map_ok(|obj| stream::once(future::ready(Ok(obj))).boxed())
-                .or_else(|e| {
-                    // If the directory doesn't exist then we can just return an empty stream.
-                    if e.is_not_found() {
-                        future::ready(Ok(stream::empty::<Result<ObjectMeta>>().boxed()))
-                    } else {
-                        future::ready(Err(e))
-                    }
+                // A directory that does not exist contributes no candidates.
+                // Collapse that into a `None` item instead of rebuilding the
+                // stream type, so the common path stays a plain `map` over the
+                // listing.
+                .map(|result| match result {
+                    Ok(obj_meta) => Ok(Some(obj_meta)),
+                    Err(error) if error.is_not_found() => Ok(None),
+                    Err(error) => Err(error),
                 })
-                .try_flatten()
-                .try_filter_map(move |obj_meta| {
+                // No per-object `stream::once(..).boxed()`: that boxes and
+                // heap-allocates once per listed object, which on a table with
+                // millions of files dominates the listing phase.
+                .try_filter_map(move |obj_meta| async move {
+                    let Some(obj_meta) = obj_meta else {
+                        return Ok(None);
+                    };
                     // If a file is new-ish then it might be part of an ongoing operation and so we only
                     // delete it if we can verify it is part of an old version.
                     let maybe_in_progress = !self.policy.delete_unverified
                         && obj_meta.last_modified >= verification_threshold;
                     self.cleanup_file_if_not_referenced(obj_meta, maybe_in_progress, inspection_ref)
+                        .await
                 })
                 .boxed()
         };
@@ -1701,7 +1712,7 @@ impl<'a> CleanupTask<'a> {
                 None,
             ));
         }
-        let unreferenced_files = stream::iter(streams).flatten().boxed();
+        let unreferenced_files = stream::select_all(streams).boxed();
 
         // LocalFileSystem hides its staging files from object listings. They can
         // never be referenced, even inside a retained index or blob directory.
@@ -2487,13 +2498,9 @@ impl<'a> CleanupTask<'a> {
             .ok_or_else(|| Error::index("Index details is not for the fragment reuse index"))?;
         let content =
             crate::index::frag_reuse::extract_raw_frag_reuse_content(details, |file| async move {
-                let end = file
-                    .offset
-                    .checked_add(file.size)
-                    .and_then(|n| usize::try_from(n).ok())
-                    .ok_or_else(|| {
-                        Error::corrupt_file_named("FRI details", "external FRI range overflow")
-                    })?;
+                let end = file.offset.checked_add(file.size).ok_or_else(|| {
+                    Error::corrupt_file_named("FRI details", "external FRI range overflow")
+                })?;
                 let (store, indices_dir) = match entry.base_id {
                     None => (None, branch_root.clone().join(crate::dataset::INDICES_DIR)),
                     Some(id) => {
@@ -2538,7 +2545,7 @@ impl<'a> CleanupTask<'a> {
                 store
                     .open(&path)
                     .await?
-                    .get_range(file.offset as usize..end)
+                    .get_range_u64(file.offset..end)
                     .await
                     .map_err(Error::from)
             })
@@ -3106,7 +3113,15 @@ async fn build_cleanup_operation<'a>(
                 });
             }
         };
-        let timestamp = utc_now() - TimeDelta::from_std(std_older_than).unwrap_or(TimeDelta::MAX);
+        let timestamp = TimeDelta::from_std(std_older_than)
+            .ok()
+            .and_then(|age| utc_now().checked_sub_signed(age))
+            .ok_or_else(|| Error::Cleanup {
+                message: format!(
+                    "lance.auto_cleanup.older_than={older_than:?} reaches past the earliest \
+                     representable timestamp"
+                ),
+            })?;
         builder = builder.before_timestamp(timestamp);
     }
     if let Some(retain_versions) = manifest.config.get("lance.auto_cleanup.retain_versions") {
@@ -3244,6 +3259,7 @@ mod tests {
             WriteParams, builder::DatasetBuilder,
         },
         index::vector::VectorIndexParams,
+        session::Session,
     };
     use all_asserts::assert_gt;
     use arrow::compute;
@@ -5215,7 +5231,15 @@ mod tests {
     }
 
     async fn clean_every_old_version(uri: &str) {
-        let dataset = Dataset::open(uri).await.unwrap();
+        clean_every_old_version_with_session(uri, Arc::new(Session::default())).await;
+    }
+
+    async fn clean_every_old_version_with_session(uri: &str, session: Arc<Session>) {
+        let dataset = DatasetBuilder::from_uri(uri)
+            .with_session(session)
+            .load()
+            .await
+            .unwrap();
         cleanup_old_versions(
             &dataset,
             CleanupPolicy {
@@ -5437,16 +5461,32 @@ mod tests {
     }
 
     #[rstest]
-    #[case::data_base(false)]
-    #[case::dataset_root(true)]
+    #[case::data_base(false, "file")]
+    #[case::dataset_root(true, "file")]
+    #[cfg_attr(target_os = "linux", case::data_base_direct(false, "file+direct"))]
+    #[cfg_attr(target_os = "linux", case::dataset_root_direct(true, "file+direct"))]
     #[tokio::test]
-    async fn cleanup_keeps_nested_root_added_on_child(#[case] is_dataset_root: bool) {
+    async fn cleanup_keeps_nested_root_added_on_child(
+        #[case] is_dataset_root: bool,
+        #[case] blob_scheme: &str,
+    ) {
+        // `file+direct` is opt-in, so the sessions must register it explicitly.
+        let registry = Arc::new(ObjectStoreRegistry::default());
+        #[cfg(target_os = "linux")]
+        registry.insert(
+            "file+direct",
+            Arc::new(lance_io::object_store::providers::local::FileStoreProvider),
+        );
+        let session = Arc::new(Session::new(0, 0, registry));
         let uri = TempStrDir::default();
         let rows = arrow_array::record_batch!(("id", Int32, [0])).unwrap();
         let mut parent = Dataset::write(
             RecordBatchIterator::new([Ok(rows.clone())], rows.schema()),
             uri.as_str(),
-            None,
+            Some(WriteParams {
+                session: Some(session.clone()),
+                ..Default::default()
+            }),
         )
         .await
         .unwrap();
@@ -5463,7 +5503,7 @@ mod tests {
             .add_bases(
                 vec![BasePath::new(
                     7,
-                    blob_dir,
+                    format!("{blob_scheme}://{blob_dir}"),
                     Some("main".to_string()),
                     is_dataset_root,
                 )],
@@ -5490,6 +5530,7 @@ mod tests {
                 Some(WriteParams {
                     mode: WriteMode::Overwrite,
                     data_storage_version: Some(lance_file::version::LanceFileVersion::V2_2),
+                    session: Some(session.clone()),
                     ..Default::default()
                 }),
             )
@@ -5503,7 +5544,7 @@ mod tests {
         );
         parent.update_config([("revision", "2")]).await.unwrap();
         parent.update_config([("revision", "3")]).await.unwrap();
-        clean_every_old_version(uri.as_str()).await;
+        clean_every_old_version_with_session(uri.as_str(), session.clone()).await;
         let receipt = parent
             .table_state
             .base
@@ -5520,7 +5561,9 @@ mod tests {
             "parent cleanup deleted a live blob registered only on its child"
         );
         let child = Arc::new(
-            Dataset::open(uri.as_str())
+            DatasetBuilder::from_uri(uri.as_str())
+                .with_session(session.clone())
+                .load()
                 .await
                 .unwrap()
                 .checkout_branch("child")
@@ -5533,9 +5576,13 @@ mod tests {
             b"receipt"
         );
 
-        let mut parent = Dataset::open(uri.as_str()).await.unwrap();
+        let mut parent = DatasetBuilder::from_uri(uri.as_str())
+            .with_session(session.clone())
+            .load()
+            .await
+            .unwrap();
         parent.delete_branch("child").await.unwrap();
-        clean_every_old_version(uri.as_str()).await;
+        clean_every_old_version_with_session(uri.as_str(), session).await;
         assert!(
             !parent
                 .table_state
@@ -6852,6 +6899,14 @@ mod tests {
         let mut fixture = MockDatasetFixture::try_new().unwrap();
         fixture.create_some_data().await.unwrap();
 
+        let expected = fixture
+            .open()
+            .await
+            .unwrap()
+            .scan()
+            .try_into_batch()
+            .await
+            .unwrap();
         // The failed write is newer than every manifest, so a retained-manifest
         // listing cutoff must not hide it from the age and policy checks.
         MockClock::set_system_time(TimeDelta::try_days(1).unwrap().to_std().unwrap());
@@ -6862,8 +6917,8 @@ mod tests {
         let before_count = fixture.count_files().await.unwrap();
         assert_eq!(before_count.num_data_files, 2);
         assert_eq!(before_count.num_manifest_files, 1);
-        // Only 1 txn file: the failed commit's txn file was already cleaned up.
-        assert_eq!(before_count.num_tx_files, 1);
+        // An absent manifest at write verification leaves its transaction for GC.
+        assert_eq!(before_count.num_tx_files, 2);
 
         let removed = fixture
             .run_cleanup_with_override(
@@ -6877,6 +6932,7 @@ mod tests {
         let after_count = fixture.count_files().await.unwrap();
         assert_eq!(removed.old_versions, 0);
         assert_eq!(removed.data_files_removed, 1);
+        assert_eq!(removed.transaction_files_removed, 1);
         assert_eq!(
             removed.bytes_removed,
             before_count.num_bytes - after_count.num_bytes
@@ -6885,6 +6941,22 @@ mod tests {
         assert_eq!(after_count.num_data_files, 1);
         assert_eq!(after_count.num_manifest_files, 1);
         assert_eq!(after_count.num_tx_files, 1);
+        let surviving = fixture.open().await.unwrap();
+        assert_eq!(surviving.scan().try_into_batch().await.unwrap(), expected);
+        let live_transaction = surviving
+            .table_state
+            .base
+            .clone()
+            .join(TRANSACTIONS_DIR)
+            .join(surviving.manifest.transaction_file.as_deref().unwrap());
+        assert!(
+            surviving
+                .table_state
+                .object_store
+                .exists(&live_transaction)
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]
@@ -9047,14 +9119,11 @@ mod tests {
         /// Draining through `optimize_indices` merge on a tagged table. A
         /// provenance-only segment still owning translated coverage is opened
         /// through the translating loader, so the merged file holds live
-        /// addresses. The merged segment commits the UNION of the selected
-        /// segments' stored bitmaps (provenance, retired sources included):
-        /// the tagged reader treats a segment's bitmap as provenance, stops
-        /// translating at a live fragment, and derives coverage of a
-        /// destination whenever every contributing source is present, so the
-        /// merged segment keeps the translated destination coverage instead
-        /// of degrading to scan fallback, and the transition it still names
-        /// stays retained.
+        /// addresses. The merged segment commits the live coverage its file
+        /// is written for (both destinations), so every holder of the
+        /// transition is merged into a segment that covers its destinations
+        /// directly, and the trim releases the transition while queries keep
+        /// answering through the index.
         ///
         /// A provenance-only segment whose translated coverage is fully taken
         /// over by siblings is excluded from the query listing by
@@ -9063,7 +9132,7 @@ mod tests {
         /// (`delta_drain_stages_partial_then_full`).
         #[tokio::test]
         #[serial_test::serial(frag_reuse_maintenance)]
-        async fn merge_keeps_translated_coverage_on_tagged_tables() {
+        async fn merge_commits_live_coverage_on_tagged_tables() {
             use lance_index::optimize::OptimizeOptions;
 
             let fixture = MockDatasetFixture::try_new().unwrap();
@@ -9080,18 +9149,17 @@ mod tests {
                 .await
                 .unwrap();
 
-            // One merged segment; its stored bitmap is provenance: the retired
-            // sources of the old segment plus the delta's direct coverage.
+            // One merged segment; its stored bitmap is the live coverage of
+            // the old segment (11) plus the delta's direct coverage (10).
             let merged = stored_segments(&dataset, "i_idx").await;
             assert_eq!(merged.len(), 1, "{merged:?}");
-            let stored = merged[0].fragment_bitmap.clone().unwrap();
-            assert!(
-                stored.contains(0) && stored.contains(1) && stored.contains(10),
-                "{stored:?}"
+            assert_eq!(
+                merged[0].fragment_bitmap.clone().unwrap(),
+                roaring::RoaringBitmap::from_iter([10u32, 11]),
             );
 
-            // The reader derives coverage of BOTH destinations from that
-            // provenance, so nothing falls back to scan.
+            // The reader derives coverage of BOTH destinations, so nothing
+            // falls back to scan.
             let derived = derived_coverage(&dataset, "i_idx").await;
             assert_eq!(
                 derived,
@@ -9102,18 +9170,19 @@ mod tests {
             assert_eq!(dataset.count_rows(None).await.unwrap(), all_rows);
             assert_eq!(counts_with_index(&dataset).await, scan_counts);
 
-            // Trim keeps the transition: the merged segment's provenance still
-            // names its sources and destination 11 has no direct coverage.
+            // Trim releases the transition: no segment names its sources and
+            // both destinations are covered directly.
             cleanup_frag_reuse_index(&mut dataset).await.unwrap();
             assert!(
                 dataset
                     .load_index_by_name(FRAG_REUSE_INDEX_NAME)
                     .await
                     .unwrap()
-                    .is_some(),
-                "the merged segment still depends on the transition"
+                    .is_none(),
+                "every holder of the transition was merged, so nothing needs it"
             );
             assert_eq!(stored_segments(&dataset, "i_idx").await.len(), 1);
+            assert_index_used(&dataset).await;
             assert_eq!(counts_with_index(&dataset).await, scan_counts);
         }
 
@@ -9121,13 +9190,13 @@ mod tests {
         /// destination must not strip the unselected sibling of its coverage.
         /// Two per-fragment segments S1 (fragment 0) and S2 (fragment 1) both
         /// contribute to destinations 10 and 11 after the recluster. Merging
-        /// S2 with newly appended data produces M whose provenance still names
-        /// fragment 1, so the reader keeps resolving 10 and 11 from {S1, M}.
-        /// With a `stored ∩ live` bitmap M would drop fragment 1 and S1 would
-        /// lose both destinations.
+        /// S2 alone would take its share of 10 and 11 from S1, so the merge
+        /// is declined: S1 and S2 stay as committed, the newly appended data
+        /// is indexed as its own segment, and the reader keeps resolving 10
+        /// and 11 from {S1, S2}.
         #[tokio::test]
         #[serial_test::serial(frag_reuse_maintenance)]
-        async fn merge_keeps_unselected_sibling_coverage_on_tagged_tables() {
+        async fn partial_merge_keeps_unselected_sibling_coverage_on_tagged_tables() {
             use lance_index::optimize::OptimizeOptions;
 
             let fixture = MockDatasetFixture::try_new().unwrap();
@@ -9139,6 +9208,10 @@ mod tests {
                 .find(|s| s.fragment_bitmap.as_ref().unwrap().contains(0))
                 .unwrap()
                 .uuid;
+            let before: Vec<(uuid::Uuid, Option<roaring::RoaringBitmap>)> = segments
+                .iter()
+                .map(|s| (s.uuid, s.fragment_bitmap.clone()))
+                .collect();
 
             // New data so a one-segment merge has something to fold in.
             let appended = arrow_array::record_batch!(("i", Int32, [8, 9, 10, 11])).unwrap();
@@ -9162,12 +9235,38 @@ mod tests {
                 .unwrap();
 
             let after = stored_segments(&dataset, "i_idx").await;
-            assert_eq!(after.len(), 2, "{after:?}");
+            assert_eq!(after.len(), 3, "{after:?}");
             assert!(after.iter().any(|s| s.uuid == s1), "S1 was not selected");
-            // Both destinations are still derived for S1 and for the merged
-            // segment, and every live fragment is covered.
+            for (uuid, bitmap) in &before {
+                let kept = after.iter().find(|s| s.uuid == *uuid);
+                assert_eq!(
+                    kept.map(|s| &s.fragment_bitmap),
+                    Some(bitmap),
+                    "S1 and S2 stay as committed"
+                );
+            }
+            let added = after
+                .iter()
+                .find(|s| before.iter().all(|(uuid, _)| *uuid != s.uuid))
+                .unwrap();
+            let appended_fragments: roaring::RoaringBitmap = dataset
+                .fragments()
+                .iter()
+                .map(|f| f.id as u32)
+                .filter(|id| !(10..=11).contains(id))
+                .collect();
+            assert_eq!(
+                added.fragment_bitmap.as_ref(),
+                Some(&appended_fragments),
+                "the new segment covers the appended data alone"
+            );
+            // Both destinations are still derived for S1 and S2, and every
+            // live fragment is covered.
             let derived = dataset.load_indices().await.unwrap();
-            for segment in derived.iter().filter(|s| s.name == "i_idx") {
+            for segment in derived
+                .iter()
+                .filter(|s| s.name == "i_idx" && s.uuid != added.uuid)
+            {
                 let coverage = segment.fragment_bitmap.as_ref().unwrap();
                 assert!(
                     coverage.contains(10) && coverage.contains(11),
