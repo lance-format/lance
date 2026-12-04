@@ -12,6 +12,7 @@ use crate::system_index::mem_wal::MEM_WAL_INDEX_NAME;
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::{Error, Result};
 use roaring::RoaringBitmap;
+use std::collections::HashMap;
 use std::num::NonZero;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -87,6 +88,14 @@ pub struct AddIndexSegment {
     /// read version, so that accepting a segment built from an older snapshot
     /// later needs no format change -- see the TODO on `reflected_version`.
     pub dataset_version: Option<u64>,
+    /// The non-zero id of the clustering definition used to build this
+    /// segment. It must exist in the manifest being committed on top of.
+    /// `None` makes no clustering claim; replay does not remap the id.
+    pub clustering_id: Option<u32>,
+    /// Generic metadata supplied by the writer, preserved without interpreting
+    /// its keys. Empty means no metadata; replacement segments do not inherit
+    /// entries from their sources.
+    pub metadata: Arc<HashMap<String, String>>,
     /// See [`AddFragment::data_change`](super::AddFragment::data_change).
     pub data_change: bool,
 }
@@ -132,8 +141,8 @@ impl AddIndexSegment {
             created_at: self.created_at,
             base_id,
             files: (!self.files.is_empty()).then(|| self.files.clone()),
-            clustering_id: None,
-            metadata: Default::default(),
+            clustering_id: self.clustering_id,
+            metadata: self.metadata.as_ref().clone(),
         };
         // Belt and braces: `lower_covering` builds the legacy form by
         // construction, so a failure here means the two have drifted apart.
@@ -317,6 +326,7 @@ impl DeepSizeOf for AddIndexSegment {
             + index_details
             + self.covered_fragments.deep_size_of_children(context)
             + self.files.deep_size_of_children(context)
+            + self.metadata.deep_size_of_children(context)
     }
 }
 
@@ -356,8 +366,8 @@ impl From<&AddIndexSegment> for pb_actions::AddIndexSegment {
                 .created_at
                 .map(|created_at| created_at.timestamp_millis() as u64),
             dataset_version: value.dataset_version,
-            clustering_id: None,
-            metadata: Default::default(),
+            clustering_id: value.clustering_id,
+            metadata: value.metadata.as_ref().clone(),
         }
     }
 }
@@ -419,6 +429,8 @@ impl TryFrom<pb_actions::AddIndexSegment> for AddIndexSegment {
             created_at,
             dataset_version: message.dataset_version,
             data_change: !message.data_unchanged,
+            clustering_id: message.clustering_id,
+            metadata: Arc::new(message.metadata),
         })
     }
 }
@@ -426,7 +438,8 @@ impl TryFrom<pb_actions::AddIndexSegment> for AddIndexSegment {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::{BasePath, DataFile};
+    use crate::feature_flags::FLAG_OBJECT_METADATA;
+    use crate::format::{BasePath, ClusteringDefinition, DataFile};
     use crate::transaction::action::test_support::{
         added_field, apply_with_indices, backed_manifest, footprint, nested_schema,
         replace_field_data,
@@ -455,14 +468,39 @@ mod tests {
             base: None,
             created_at: None,
             dataset_version: None,
+            clustering_id: None,
+            metadata: Default::default(),
             data_change: false,
         }
     }
 
-    #[test]
-    fn test_add_index_segment_records_coverage_and_the_version_it_describes() {
-        let manifest = backed_manifest();
+    #[rstest]
+    #[case::plain(None, false)]
+    #[case::clustering(Some(7), false)]
+    #[case::metadata(None, true)]
+    #[case::both(Some(7), true)]
+    fn test_add_index_segment_records_coverage_and_the_version_it_describes(
+        #[case] clustering_id: Option<u32>,
+        #[case] has_metadata: bool,
+    ) {
+        let mut manifest = backed_manifest();
+        if let Some(id) = clustering_id {
+            manifest.clustering.push(ClusteringDefinition {
+                id,
+                columns: vec![0],
+                provider: "org.example.cluster".into(),
+                version: 1,
+            });
+            manifest.max_clustering_id = id;
+        }
+        let metadata = if has_metadata {
+            HashMap::from([("org.example.unknown".into(), "segment".into())])
+        } else {
+            HashMap::new()
+        };
         let action = AddIndexSegment {
+            clustering_id,
+            metadata: Arc::new(metadata.clone()),
             files: vec![IndexFile {
                 path: "index.idx".into(),
                 size_bytes: 1024,
@@ -489,6 +527,13 @@ mod tests {
         // operation read, so replaying it elsewhere restamps it.
         assert_eq!(index.dataset_version, manifest.version);
         assert!(index.dataset_version < next.version);
+        assert_eq!(index.clustering_id, clustering_id);
+        assert_eq!(index.metadata, metadata);
+        assert_eq!(
+            next.writer_feature_flags & FLAG_OBJECT_METADATA != 0,
+            clustering_id.is_some() || has_metadata
+        );
+        assert_eq!(next.reader_feature_flags & FLAG_OBJECT_METADATA, 0);
     }
 
     /// A segment that does not say what it reflects reflects the version its
@@ -704,12 +749,22 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_a_second_segment_extends_the_same_index() {
+    #[rstest]
+    #[case::plain(false)]
+    #[case::metadata(true)]
+    fn test_a_second_segment_extends_the_same_index(#[case] has_metadata: bool) {
         let manifest = two_fragment_manifest();
-        let existing = sample_index_metadata("by_a");
+        let mut existing = sample_index_metadata("by_a");
+        existing
+            .metadata
+            .insert("org.example.unknown".into(), "old".into());
         let added = AddIndexSegment {
             covered_fragments: Some(vec![Ref::Committed(1)]),
+            metadata: Arc::new(if has_metadata {
+                HashMap::from([("org.example.unknown".into(), "new".into())])
+            } else {
+                HashMap::new()
+            }),
             ..segment("by_a", vec![FieldRef::Committed(0)])
         };
 
@@ -726,6 +781,15 @@ mod tests {
         let uuids = indices.iter().map(|index| index.uuid).collect::<Vec<_>>();
         assert!(uuids.contains(&existing.uuid));
         assert!(uuids.contains(&added.uuid));
+        assert_eq!(
+            indices.iter().find(|index| index.uuid == existing.uuid),
+            Some(&existing)
+        );
+        let new_segment = indices
+            .iter()
+            .find(|index| index.uuid == added.uuid)
+            .unwrap();
+        assert_eq!(&new_segment.metadata, added.metadata.as_ref());
     }
 
     fn two_fragment_manifest() -> crate::format::Manifest {
@@ -937,6 +1001,8 @@ mod tests {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 }),
                 Action::AddDataFile(AddDataFile {
@@ -1184,6 +1250,8 @@ mod tests {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 }),
                 Action::AddIndexSegment(AddIndexSegment {

@@ -185,8 +185,10 @@ mod tests {
     use chrono::DateTime;
     use lance_core::datatypes::Field;
     use lance_file::version::ConcreteFileVersion;
+    use prost::Message;
     use roaring::RoaringBitmap;
     use rstest::rstest;
+    use std::collections::HashMap;
     use std::sync::Arc;
     use uuid::Uuid;
 
@@ -194,7 +196,10 @@ mod tests {
         DataFile::new_unstarted("data/1.lance", ConcreteFileVersion::V2_0)
     }
 
-    fn all_actions() -> Vec<Action> {
+    fn all_actions(
+        clustering_id: Option<u32>,
+        metadata: Arc<HashMap<String, String>>,
+    ) -> Vec<Action> {
         vec![
             Action::AddFragment(AddFragment {
                 id: Ref::Local(0),
@@ -204,6 +209,8 @@ mod tests {
                     [4u8, 5].as_slice(),
                 ))),
                 created_at_version_meta: None,
+                clustering_id,
+                metadata: metadata.clone(),
                 data_change: true,
             }),
             Action::AddDataFile(AddDataFile {
@@ -295,6 +302,8 @@ mod tests {
                 base: Some(Ref::Local(1)),
                 created_at: DateTime::from_timestamp_millis(1_700_000_000_000),
                 dataset_version: Some(3),
+                clustering_id,
+                metadata,
                 data_change: false,
             }),
             Action::RemoveIndexSegment(RemoveIndexSegment {
@@ -363,14 +372,33 @@ mod tests {
         ]
     }
 
-    #[test]
-    fn test_composite_operation_round_trips() {
+    #[rstest]
+    #[case::plain(None, false)]
+    #[case::clustering(Some(7), false)]
+    #[case::metadata(None, true)]
+    #[case::both(Some(7), true)]
+    #[case::zero(Some(0), true)]
+    #[case::maximum(Some(u32::MAX), true)]
+    fn test_composite_operation_round_trips(
+        #[case] clustering_id: Option<u32>,
+        #[case] has_metadata: bool,
+    ) {
+        let metadata = if has_metadata {
+            HashMap::from([
+                ("org.example.unknown".into(), "layout 🦀\0v1".into()),
+                ("".into(), "".into()),
+            ])
+        } else {
+            HashMap::new()
+        };
         let operation = CompositeOperation::new(vec![
-            UserStep::new("everything", all_actions()),
+            UserStep::new("everything", all_actions(clustering_id, Arc::new(metadata))),
             UserStep::new("nothing", vec![]),
         ]);
 
         let message = pb_actions::CompositeOperation::from(&operation);
+        let encoded = message.encode_to_vec();
+        let message = pb_actions::CompositeOperation::decode(encoded.as_slice()).unwrap();
         let round_tripped = CompositeOperation::try_from(message).unwrap();
 
         assert_eq!(round_tripped, operation);
