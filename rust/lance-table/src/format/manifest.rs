@@ -1437,7 +1437,8 @@ pub fn pb_manifest_without_fragments(m: &Manifest) -> pb::Manifest {
         branch: m.branch.clone(),
         clustering: m.clustering.iter().map(pb::Clustering::from).collect(),
         max_clustering_id: m.max_clustering_id,
-        // Lease-aware writes are gated by the unsupported writer capability.
+        // Never drops real leases: decoding a manifest with listed leases sets
+        // FLAG_RETENTION_LEASES, which this build refuses to write.
         retention_leases: Vec::new(),
         writer_version: m
             .writer_version
