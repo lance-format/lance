@@ -92,6 +92,9 @@ impl<'de> Deserializer<'de> {
     }
 
     fn read_array_jentries(&mut self, header_len: usize) -> Result<VecDeque<JEntry>> {
+        if !self.raw.entry_count_fits(self.index - 4, header_len) {
+            return Err(Error::InvalidJsonb);
+        }
         let mut jentries = VecDeque::with_capacity(header_len);
         for _ in 0..header_len {
             let jentry = self.read_jentry()?;
@@ -104,6 +107,9 @@ impl<'de> Deserializer<'de> {
         &mut self,
         header_len: usize,
     ) -> Result<(VecDeque<JEntry>, VecDeque<JEntry>)> {
+        if !self.raw.entry_count_fits(self.index - 4, header_len) {
+            return Err(Error::InvalidJsonb);
+        }
         let mut key_jentries = VecDeque::with_capacity(header_len);
         for _ in 0..header_len {
             let jentry = self.read_jentry()?;
