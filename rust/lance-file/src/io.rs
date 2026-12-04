@@ -297,6 +297,7 @@ mod tests {
         assert_eq!(scheduler.stats().iops, expected_iops);
     }
 
+    #[cfg(target_os = "linux")]
     fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
         std::env::var(name)
             .ok()
@@ -304,6 +305,7 @@ mod tests {
             .unwrap_or(default)
     }
 
+    #[cfg(target_os = "linux")]
     fn cpu_seconds() -> f64 {
         // SAFETY: `usage` is a plain-old-data out-parameter that getrusage fills.
         let usage = unsafe {
@@ -329,6 +331,7 @@ mod tests {
     // default 1 GiB), LANCE_BENCH_CHUNK (read_chunk_size override, bytes). The
     // file's cached pages are dropped first with posix_fadvise(DONTNEED) so
     // every run starts cold.
+    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "benchmark; needs LANCE_BENCH_FILE"]
     #[allow(clippy::print_stdout)]
