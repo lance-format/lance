@@ -247,6 +247,9 @@ class LanceDataset(pa.dataset.Dataset):
         default_scan_options: Optional[Dict[str, Any]],
         read_params: Optional[Dict[str, Any]] = None,
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        namespace_client: Optional["LanceNamespace"] = None,
+        table_id: Optional[List[str]] = None,
+        namespace_client_managed_versioning: bool = False,
     ):
         return cls(
             uri,
@@ -256,6 +259,9 @@ class LanceDataset(pa.dataset.Dataset):
             default_scan_options=default_scan_options,
             read_params=read_params,
             base_store_params=base_store_params,
+            namespace_client=namespace_client,
+            table_id=table_id,
+            namespace_client_managed_versioning=namespace_client_managed_versioning,
         )
 
     @classmethod
@@ -308,7 +314,10 @@ class LanceDataset(pa.dataset.Dataset):
         return write_dataset(table, uri, mode=mode, **kwargs)
 
     def __reduce__(self):
-        return type(self).__deserialize__, (
+        return type(self).__deserialize__, self.__getstate__()
+
+    def __getstate__(self):
+        state = (
             self.uri,
             self._storage_options,
             self._ds.version(),
@@ -317,16 +326,15 @@ class LanceDataset(pa.dataset.Dataset):
             self._read_params,
             self._base_store_params,
         )
-
-    def __getstate__(self):
-        return (
-            self.uri,
-            self._storage_options,
-            self._ds.version(),
-            self._ds.serialized_manifest(),
-            self._default_scan_options,
-            self._read_params,
-            self._base_store_params,
+        if self._namespace_client is None:
+            return state
+        # The namespace client supplies credential refresh and, when it manages
+        # versioning, the commit handler. Dropping it would make a restored
+        # dataset commit straight to storage and bypass the namespace.
+        return state + (
+            self._namespace_client,
+            self._table_id,
+            self._namespace_client_managed_versioning,
         )
 
     def __setstate__(self, state):

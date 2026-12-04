@@ -14,6 +14,7 @@ and a CustomNamespace wrapper to verify Python-Rust binding works correctly for
 custom namespace implementations.
 """
 
+import pickle
 import posixpath
 import shutil
 import subprocess
@@ -1804,3 +1805,98 @@ def test_import_lance_does_not_load_namespace_client():
         "assert 'lance_namespace' in sys.modules"
     )
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+class _PicklableProvider(lance.namespace.DynamicContextProvider):
+    def provide_context(self, info):
+        return {}
+
+
+def _open_managed_dataset(tmp_path):
+    ns_client = lance.namespace.DirectoryNamespace(
+        root=str(tmp_path),
+        table_version_tracking_enabled="true",
+        manifest_enabled="true",
+        ops_metrics_enabled="true",
+    )
+    ns_client.create_namespace(CreateNamespaceRequest(id=["workspace"]))
+    table_id = ["workspace", "test_table"]
+    lance.write_dataset(
+        pa.table({"a": [1, 2]}),
+        namespace_client=ns_client,
+        table_id=table_id,
+        mode="create",
+    )
+    ds = lance.dataset(namespace_client=ns_client, table_id=table_id)
+    return ns_client, table_id, ds
+
+
+def test_pickled_dataset_keeps_namespace_managed_versioning(tmp_path):
+    ns_client, table_id, ds = _open_managed_dataset(tmp_path)
+
+    restored = pickle.loads(pickle.dumps(ds))
+
+    assert restored._table_id == table_id
+    assert restored._namespace_client_managed_versioning is True
+    # The restored dataset must commit through the namespace, not straight to
+    # storage.
+    restored.insert(pa.table({"a": [3]}))
+    assert _get_ops_metric(restored._namespace_client, "create_table_version") == 1
+    latest = lance.dataset(namespace_client=ns_client, table_id=table_id)
+    assert latest.version == 2
+    assert latest.count_rows() == 3
+
+
+def test_pickled_fragment_keeps_namespace(tmp_path):
+    _, table_id, ds = _open_managed_dataset(tmp_path)
+
+    fragment = pickle.loads(pickle.dumps(ds.get_fragments()[0]))
+
+    assert fragment._ds._table_id == table_id
+    assert fragment._ds._namespace_client_managed_versioning is True
+
+
+def test_pickle_state_without_namespace_is_unchanged(tmp_path):
+    ds = lance.write_dataset(pa.table({"a": [1, 2]}), str(tmp_path / "plain"))
+
+    # Older readers unpack exactly seven fields.
+    assert len(ds.__getstate__()) == 7
+
+    restored = pickle.loads(pickle.dumps(ds))
+    assert restored._namespace_client is None
+    assert restored.count_rows() == 2
+
+
+@pytest.mark.parametrize("with_provider", [False, True], ids=["plain", "provider"])
+def test_directory_namespace_pickle_roundtrip(tmp_path, with_provider):
+    kwargs = {"context_provider": _PicklableProvider()} if with_provider else {}
+    ns_client = lance.namespace.DirectoryNamespace(root=str(tmp_path), **kwargs)
+    ns_client.create_namespace(CreateNamespaceRequest(id=["workspace"]))
+
+    restored = pickle.loads(pickle.dumps(ns_client))
+
+    assert restored.namespace_id() == ns_client.namespace_id()
+    response = restored.list_namespaces(ListNamespacesRequest(id=[]))
+    assert "workspace" in response.namespaces
+
+
+class _UnpicklableNamespace(CustomNamespace):
+    def __init__(self, inner):
+        super().__init__(inner)
+        self.lock = Lock()
+
+
+def test_pickling_dataset_with_unpicklable_namespace_fails(tmp_path):
+    inner = lance.namespace.DirectoryNamespace(root=str(tmp_path))
+    ns_client = _UnpicklableNamespace(inner)
+    table_id = ["test_table"]
+    lance.write_dataset(
+        pa.table({"a": [1]}),
+        namespace_client=ns_client,
+        table_id=table_id,
+        mode="create",
+    )
+    ds = lance.dataset(namespace_client=ns_client, table_id=table_id)
+
+    with pytest.raises(TypeError, match="pickle"):
+        pickle.dumps(ds)
