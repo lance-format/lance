@@ -145,6 +145,35 @@ __all__ = [
 ]
 
 
+def _latest_version_before(ds, ts_cutoff, is_aware):
+    """Return the newest version whose timestamp is earlier than the cutoff.
+
+    Versions are read newest first, one growing page at a time, and the first
+    match is the answer. That is the largest matching version whatever the
+    order of the timestamps, so a recent cutoff reads only the newest manifests
+    instead of the whole history.
+    """
+    offset, size, seen = 0, 16, None
+    while True:
+        page = ds.versions(offset=offset, limit=size, descending=True)
+        for v in page:
+            # A commit that lands between pages shifts the history and repeats
+            # an entry already seen.
+            if seen is not None and v["version"] >= seen:
+                continue
+            seen = v["version"]
+            # Version timestamps are naive local times. An aware cutoff is
+            # compared as an instant, which their fold keeps exact even in a
+            # repeated local hour.
+            ts = v["timestamp"].astimezone() if is_aware else v["timestamp"]
+            if ts < ts_cutoff:
+                return v["version"]
+        if len(page) < size:
+            return None
+        offset += size
+        size = min(size * 2, 4096)
+
+
 def dataset(
     uri: Optional[Union[str, Path]] = None,
     version: Optional[int | str] = None,
@@ -339,18 +368,7 @@ def dataset(
         # A tzinfo whose utcoffset() is None does not make the cutoff aware:
         # Python still compares such datetimes as naive local times.
         is_aware = ts_cutoff.utcoffset() is not None
-        ver_cutoff = max(
-            [
-                v["version"]
-                for v in ds.versions()
-                # Version timestamps are naive local times. An aware cutoff is
-                # compared as an instant, which their fold keeps exact even in a
-                # repeated local hour.
-                if (v["timestamp"].astimezone() if is_aware else v["timestamp"])
-                < ts_cutoff
-            ],
-            default=None,
-        )
+        ver_cutoff = _latest_version_before(ds, ts_cutoff, is_aware)
         if ver_cutoff is None:
             raise ValueError(
                 f"{ts_cutoff} is earlier than the first version of this dataset"

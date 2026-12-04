@@ -820,6 +820,83 @@ def test_asof_checkout(tmp_path: Path):
     assert lance.dataset(base_dir, version=1, asof=pd.NaT).version == 1
 
 
+def test_asof_recent_cutoff_does_not_list_every_version(tmp_path: Path, monkeypatch):
+    base_dir = tmp_path / "test"
+    table = pa.table({"a": [1]})
+    lance.write_dataset(table, base_dir)
+    for _ in range(39):
+        lance.write_dataset(table, base_dir, mode="append")
+    cutoff = datetime.now() + timedelta(days=1)
+
+    requested = []
+    original = lance.LanceDataset.versions
+
+    def spy(self, *args, **kwargs):
+        versions = original(self, *args, **kwargs)
+        requested.append(len(versions))
+        return versions
+
+    monkeypatch.setattr(lance.LanceDataset, "versions", spy)
+
+    assert lance.dataset(base_dir, asof=cutoff).version == 40
+    assert sum(requested) <= 16
+
+    # A cutoff older than every version still pages through the whole history.
+    first_ts = original(lance.dataset(base_dir), limit=1)[0]["timestamp"]
+    assert (
+        lance.dataset(base_dir, asof=first_ts + timedelta(microseconds=1)).version == 1
+    )
+    with pytest.raises(ValueError, match="earlier than the first version"):
+        lance.dataset(base_dir, asof=first_ts)
+
+
+class _FakeVersions:
+    """A history whose commit timestamps are out of order, paged like versions()."""
+
+    def __init__(self, stamps, on_page=None):
+        self.stamps = stamps  # stamps[i] is the timestamp of version i + 1
+        self.on_page = on_page
+        self.pages = 0
+
+    def versions(self, offset=0, limit=None, descending=False):
+        self.pages += 1
+        if self.on_page is not None:
+            self.on_page(self)
+        rows = [{"version": i + 1, "timestamp": ts} for i, ts in enumerate(self.stamps)]
+        rows.sort(key=lambda v: v["version"], reverse=descending)
+        return rows[offset : offset + limit]
+
+
+@pytest.mark.parametrize("aware", [False, True], ids=["naive", "aware"])
+@pytest.mark.parametrize("concurrent_commit", [False, True])
+def test_asof_latest_version_before_matches_full_scan(aware, concurrent_commit):
+    from lance import _latest_version_before
+
+    base = datetime(2026, 1, 1)
+    # 100 versions with scrambled commit times, spanning several pages.
+    offsets = [(i * 37) % 100 for i in range(100)]
+    stamps = [base + timedelta(minutes=m) for m in offsets]
+
+    def add_version(fake):
+        if concurrent_commit and fake.pages == 2:
+            fake.stamps.append(base + timedelta(days=30))
+
+    for cutoff_minutes in (-1, 0, 1, 50, 99, 100, 1000):
+        cutoff = base + timedelta(minutes=cutoff_minutes)
+        if aware:
+            cutoff = cutoff.astimezone(timezone.utc)
+        fake = _FakeVersions(list(stamps), add_version)
+        expected = max(
+            (
+                i + 1
+                for i, ts in enumerate(stamps)
+                if (ts.astimezone() if aware else ts) < cutoff
+            ),
+            default=None,
+        )
+        assert _latest_version_before(fake, cutoff, aware) == expected
+
+
 class _NoOffsetTzInfo(tzinfo):
     """A tzinfo without a UTC offset; Python treats such datetimes as naive."""
 
@@ -908,7 +985,13 @@ def test_asof_aware_cutoff_in_repeated_local_hour(tmp_path: Path, monkeypatch):
                 start=1,
             )
         ]
-        monkeypatch.setattr(lance.LanceDataset, "versions", lambda self: versions)
+        monkeypatch.setattr(
+            lance.LanceDataset,
+            "versions",
+            lambda self, offset=None, limit=None, descending=False: (
+                versions[::-1] if descending else versions
+            )[offset or 0 :][:limit],
+        )
 
         cutoff = datetime(2026, 11, 1, 5, 45, tzinfo=timezone.utc)
         assert lance.dataset(tmp_path, asof=cutoff).version == 2
