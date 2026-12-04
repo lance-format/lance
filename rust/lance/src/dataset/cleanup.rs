@@ -352,7 +352,12 @@ fn may_be_same_location(
     if !same_store {
         return false;
     }
-    let is_local = |scheme: &str| matches!(scheme, "file" | "file-object-store" | "file+uring");
+    let is_local = |scheme: &str| {
+        matches!(
+            scheme,
+            "file" | "file-object-store" | "file+uring" | "file+direct"
+        )
+    };
     if !is_local(store.scheme()) || !is_local(url.scheme()) {
         return path == *base;
     }
@@ -5447,10 +5452,15 @@ mod tests {
     }
 
     #[rstest]
-    #[case::data_base(false)]
-    #[case::dataset_root(true)]
+    #[case::data_base(false, "file")]
+    #[case::dataset_root(true, "file")]
+    #[cfg_attr(target_os = "linux", case::data_base_direct(false, "file+direct"))]
+    #[cfg_attr(target_os = "linux", case::dataset_root_direct(true, "file+direct"))]
     #[tokio::test]
-    async fn cleanup_keeps_nested_root_added_on_child(#[case] is_dataset_root: bool) {
+    async fn cleanup_keeps_nested_root_added_on_child(
+        #[case] is_dataset_root: bool,
+        #[case] blob_scheme: &str,
+    ) {
         let uri = TempStrDir::default();
         let rows = arrow_array::record_batch!(("id", Int32, [0])).unwrap();
         let mut parent = Dataset::write(
@@ -5473,7 +5483,7 @@ mod tests {
             .add_bases(
                 vec![BasePath::new(
                     7,
-                    blob_dir,
+                    format!("{blob_scheme}://{blob_dir}"),
                     Some("main".to_string()),
                     is_dataset_root,
                 )],
