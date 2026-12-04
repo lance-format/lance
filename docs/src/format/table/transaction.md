@@ -628,10 +628,9 @@ same id, name, or path.
 ## Retention Lease Transactions
 
 `AcquireLease` (field 117), `RenewLease` (118), and `ReleaseLease` (119) update the
-current lease list. An ordinary commit whose `Transaction.uuid`, parsed as a UUID,
-equals a listed lease ID removes that lease atomically. Detached commits cannot
-use lease operations. The [Retention Leases specification](retention_leases.md)
-defines their behavior.
+current lease list. Detached commits cannot use lease operations. The
+[Retention Leases specification](retention_leases.md) defines their behavior,
+including how publishing a transaction releases a lease.
 
 ### Directional conflict rules
 

@@ -46,7 +46,8 @@ Acquiring lease U creates version 10, the leased version. Cleanup may remove
 version 9, but must keep versions 10 through the head. The holder reads
 version 10 and later publishes its result in a transaction whose UUID is U.
 Until then, FRI trimming must keep both compaction transitions so that results
-computed against fragment 4 can be translated to fragment 7.
+computed against fragment 4 can be translated to fragment 7. Publishing at
+version 13 removes the lease, so versions 10 through 12 are no longer retained.
 
 ## Lease records
 
@@ -90,9 +91,9 @@ is never used.
 
 - **AcquireLease** adds a lease with `version` set to the version the commit
   creates. Its `expires_at` must be in the future. It is idempotent by ID: if
-  the ID is already listed, it returns the stored record unchanged. The holder **must not read** the leased version until
-  the acquisition commit succeeds, since a rebase can change which version it
-  creates.
+  the ID is already listed, it returns the stored record unchanged. The holder
+  **must not read** the leased version until the acquisition commit succeeds,
+  since a rebase can change which version it creates.
 - **RenewLease** extends `expires_at` of a listed, unexpired lease. An absent or
   expired target is an error; a requested time not later than the current
   `expires_at` is a no-op.
@@ -106,9 +107,8 @@ is never used.
 
 A lease request whose derived list equals its predecessor's creates no
 version. A request that would otherwise be a no-op still commits if it removes
-expired records, so releasing an expired lease frees what it retained. An
-expired lease remains listed, and still retains resources, until the next
-commit removes it. Cleanup does not commit, so it never judges expiration by
+expired records, so releasing an expired lease frees what it retained.
+Cleanup does not commit, so it never judges expiration by
 its own clock.
 
 ## Retention
@@ -133,7 +133,9 @@ version references.
 A holder's staged output, such as index segments, is unreferenced until
 publication. While leases are listed, cleanup **must not delete** an
 unreferenced file whose last-modified time is at or after the earliest
-`created_at` among listed leases, less a margin for clock skew between writers and storage.
+`created_at` among listed leases, less a margin for clock skew between writers
+and storage. A holder fixes `created_at` before acquiring, so it writes staged
+output only after that time.
 
 ### Required transitions
 
@@ -142,8 +144,10 @@ Each listed lease requires the FRI entries that
 version, and FRI trimming **must retain** them. Compaction **must record** the
 transitions listed leases require, even when no index needs them. If the table
 has no FRI, compaction creates one following the [FRI rules](../index/system/frag_reuse.md).
-A rewrite of lease-required fragments whose transitions cannot be recorded, such
-as while an index that stores stable row IDs exists, conflicts. Every rewrite
+If a rewrite replaces fragments a listed lease requires but cannot record their
+transitions, for example because an index that stores stable row IDs
+[cannot coexist with an FRI](../index/system/frag_reuse.md#stable-row-ids), it
+conflicts and must be replanned. Every rewrite
 or FRI trim **must recheck** these requirements against its predecessor before
 committing, including after conflicts.
 

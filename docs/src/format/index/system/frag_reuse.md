@@ -202,12 +202,12 @@ An FRI history may be trimmed to reduce its size. Trimming must retain every
 entry required by an index or by a
 [retention lease](../../table/retention_leases.md#required-transitions):
 
-* **Index version 1:** an index requires the transitions reachable from the
-  fragments it covers, and a lease those reachable from its leased version's
-  fragments. A transition is reachable if its sources intersect that set or the
+* **FRI index version 1:** an index requires the transitions reachable from
+  the fragments it covers. A lease requires the transitions reachable from its
+  leased version's fragments. A transition is reachable if its sources intersect that set or the
   destinations of another reachable transition. A reachable legacy reuse
   version contributes every group's destinations.
-* **Index version 0:** a lease requires the reuse versions whose
+* **FRI index version 0:** a lease requires the reuse versions whose
   `dataset_version` is at or after its leased version.
 
 For example, consider:
