@@ -1519,11 +1519,11 @@ impl InvertedPartition {
                 .await?
         };
 
-        let needs_union = loaded_postings
+        let has_same_position = loaded_postings
             .windows(2)
             .any(|window| window[0].2 == window[1].2);
         if (is_and_query || is_phrase_query)
-            && !needs_union
+            && !has_same_position
             && loaded_postings
                 .iter()
                 .any(|(_, _, _, posting)| posting.is_empty())
@@ -1531,7 +1531,9 @@ impl InvertedPartition {
             return Ok(None);
         }
 
-        let docs_for_union = if needs_union {
+        // Only AND and phrase merge same-position postings; OR scores each
+        // expansion separately and never needs union lengths.
+        let docs_for_union = if has_same_position && (is_and_query || is_phrase_query) {
             Some(match &self.docs {
                 PartitionDocumentStore::Legacy(docs) => LoadedDocLengths::Legacy(docs.clone()),
                 PartitionDocumentStore::Modern(documents) => {
@@ -1652,12 +1654,51 @@ impl InvertedPartition {
         Ok(hits)
     }
 
+    pub(in crate::scalar::inverted) fn remap_format(
+        &self,
+        segment_format: InvertedListFormatVersion,
+        segment_block_size: usize,
+    ) -> Result<InvertedListFormatVersion> {
+        // Old distributed builds could copy partitions with different physical formats.
+        // Remap rewrites each independently and can preserve its encoding.
+        if self.inverted_list.posting_tail_codec() == segment_format.posting_tail_codec()
+            && self.inverted_list.block_size() == segment_block_size
+        {
+            Ok(segment_format)
+        } else {
+            self.inverted_list.reader.format_version()
+        }
+    }
+
+    /// Load this partition into a builder using the source posting file's format.
+    /// Use [`Self::into_builder_for_format`] to select a target format explicitly.
+    #[deprecated(note = "use into_builder_for_format(format_version)")]
     pub async fn into_builder(self) -> Result<InnerBuilder> {
-        Ok(self.into_builder_chunked(None, None).await?.0)
+        let source_format = self.inverted_list.reader.format_version()?;
+        self.into_builder_for_format(source_format).await
+    }
+
+    /// Load this partition into a builder using a target posting format compatible
+    /// with its encoded postings.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the target format does not support the partition's
+    /// block size or requires a different posting tail codec. For example,
+    /// a V1 partition cannot be rewritten as V2 because their tail codecs differ.
+    pub async fn into_builder_for_format(
+        self,
+        format_version: InvertedListFormatVersion,
+    ) -> Result<InnerBuilder> {
+        Ok(self
+            .into_builder_chunked(format_version, None, None)
+            .await?
+            .0)
     }
 
     async fn into_builder_chunked(
         self,
+        format_version: InvertedListFormatVersion,
         chunk_tokens_override: Option<usize>,
         max_list_children_override: Option<u64>,
     ) -> Result<(InnerBuilder, usize)> {
@@ -1670,12 +1711,23 @@ impl InvertedPartition {
             .store
             .io_parallelism()
             .clamp(1, MAX_LEGACY_POSITION_MERGE_CONCURRENCY);
-        let mut builder = InnerBuilder::new_with_posting_tail_codec_and_block_size(
+        let block_size = self.inverted_list.block_size();
+        validate_format_version_block_size(format_version, block_size)?;
+        // Each posting list retains its source codec when converted back to a builder.
+        let source_codec = self.inverted_list.posting_tail_codec();
+        let target_codec = format_version.posting_tail_codec();
+        if source_codec != target_codec {
+            return Err(Error::index(format!(
+                "cannot rewrite FTS partition {}: incompatible posting tail codec {source_codec:?}; target format {format_version:?} requires {target_codec:?}",
+                self.id
+            )));
+        }
+        let mut builder = InnerBuilder::new_with_format_version_and_block_size(
             self.id,
             self.inverted_list.has_positions(),
             self.token_set_format,
-            self.inverted_list.posting_tail_codec(),
-            self.inverted_list.block_size(),
+            format_version,
+            block_size,
         );
         builder.tokens = TokenDictionary::try_from_token_set(Arc::unwrap_or_clone(self.tokens))?;
         builder.docs = self.docs.load_build_docset().await?;
@@ -1711,7 +1763,8 @@ impl InvertedPartition {
         chunk_tokens: usize,
         max_list_children: u64,
     ) -> Result<(InnerBuilder, usize)> {
-        self.into_builder_chunked(Some(chunk_tokens), Some(max_list_children))
+        let format_version = self.inverted_list.reader.format_version()?;
+        self.into_builder_chunked(format_version, Some(chunk_tokens), Some(max_list_children))
             .await
     }
 }
@@ -1729,14 +1782,49 @@ pub(super) struct FetchedPostings {
     is_and_query: bool,
     is_phrase_query: bool,
     exact_scoring_required: bool,
-    /// Scoring lengths for unioning same-position postings, when any exist.
+    /// Scoring lengths for unioning same-position postings. Present only for
+    /// AND and phrase leaves that have same-position postings.
     docs_for_union: Option<LoadedDocLengths>,
 }
 
 impl FetchedPostings {
+    /// Fast O(1) byte-weight estimate for scoring-batch scheduling, avoiding
+    /// per-partition `deepsize::Context` `HashSet` allocations on warm queries.
+    pub(super) fn approx_retained_bytes(&self) -> usize {
+        self.postings
+            .iter()
+            .fold(0usize, |total, (_, _, _, posting)| {
+                let bytes = match posting {
+                    PostingList::Plain(posting) => posting.row_ids.len().saturating_mul(12),
+                    PostingList::Compressed(posting) => {
+                        let positions = match &posting.positions {
+                            Some(CompressedPositionStorage::LegacyPerDoc(positions)) => {
+                                positions.get_buffer_memory_size()
+                            }
+                            Some(CompressedPositionStorage::SharedStream(positions)) => {
+                                positions.size()
+                            }
+                            None => 0,
+                        };
+                        let impacts = posting
+                            .impacts
+                            .as_ref()
+                            .map_or(0, |impacts| impacts.entries().get_buffer_memory_size());
+                        posting
+                            .blocks
+                            .get_buffer_memory_size()
+                            .saturating_add(positions)
+                            .saturating_add(impacts)
+                    }
+                };
+                total.saturating_add(bytes)
+            })
+    }
+
     /// Approximate the cache-backed payload held until this partition is scored.
     /// Group slices can retain whole Arrow allocations. Shared position streams
     /// already track the capacity accepted by their ownership checks.
+    #[cfg(test)]
     pub(super) fn retained_bytes(&self) -> usize {
         let mut context = lance_core::deepsize::Context::default();
         self.postings
@@ -1781,7 +1869,10 @@ impl FetchedPostings {
             exact_scoring_required,
             docs_for_union,
         } = self;
-        if docs_for_union.is_none() {
+        let has_same_position = loaded_postings
+            .windows(2)
+            .any(|pair| pair[0].2 == pair[1].2);
+        if !has_same_position {
             let impact_safe = loaded_postings
                 .iter()
                 .all(|(_, _, _, posting)| posting.has_impacts());
@@ -1839,6 +1930,52 @@ impl FetchedPostings {
                     )?;
                 }
             }
+        }
+
+        // OR does not require every expansion. Score each one as its own
+        // posting so MAXSCORE can skip blocks. AND and phrase still merge,
+        // because a missing alternative must not fail the whole position.
+        // Expansions get consecutive term indices, so WAND and the final
+        // rescore both fold them left to right in the same order.
+        if !is_and_query && !is_phrase_query {
+            let mut postings = Vec::with_capacity(loaded_postings.len());
+            let mut has_no_impact_posting = false;
+            for (token_id, token_index, _, posting) in loaded_postings {
+                if posting.is_empty() {
+                    continue;
+                }
+                let term_index = u32::try_from(postings.len()).map_err(|_| {
+                    Error::index(format!(
+                        "OR expansion count {} exceeds the u32 term index range",
+                        postings.len()
+                    ))
+                })?;
+                let token = tokens.get_token(token_index);
+                let needs_scorer_upper_bound = !posting.has_impacts();
+                has_no_impact_posting |= needs_scorer_upper_bound;
+                let query_weight = impact_scorer.query_weight(token);
+                let posting = PostingIterator::with_query_weight(
+                    token.to_owned(),
+                    token_id,
+                    term_index,
+                    query_weight,
+                    posting,
+                    num_docs,
+                );
+                postings.push(if needs_scorer_upper_bound {
+                    posting.with_scorer_upper_bound()
+                } else {
+                    posting
+                });
+            }
+            return Ok(LoadedPostings {
+                postings,
+                grouped_expansions: Vec::new(),
+                impact_safe: !has_no_impact_posting,
+                exact_scoring_required: exact_scoring_required || has_no_impact_posting,
+                #[cfg(test)]
+                no_impact_fallback: has_no_impact_posting,
+            });
         }
 
         // WAND's AND mode treats every iterator as required, so expansions from

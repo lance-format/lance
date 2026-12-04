@@ -3,6 +3,9 @@
 
 //! IVF - Inverted File index.
 
+use super::builder::pipeline::{
+    BuildInput, BuildOptions, VectorInput, build_ivf_index, uses_fixed_partitions,
+};
 use super::details::target_partition_size_from_details;
 use super::{
     LogicalIvfView, derive_hnsw_params,
@@ -899,6 +902,74 @@ pub(crate) async fn optimize_vector_indices(
     Ok((new_uuid, merged, vec![file]))
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn optimize_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
+    dataset: &Dataset,
+    column: &str,
+    index_dir: Path,
+    distance_type: DistanceType,
+    shuffler: Box<dyn lance_index::vector::v3::shuffler::Shuffler>,
+    sub_index_params: S::BuildParams,
+    frag_reuse_index: Option<Arc<lance_index::frag_reuse::CompactFragReuseIndex>>,
+    options: &OptimizeOptions,
+    target_partition_size: Option<usize>,
+    ivf: IvfModel,
+    quantizer: Q,
+    existing_sources: Vec<ExistingIndex>,
+    unindexed: Option<impl RecordBatchStream + Unpin + 'static>,
+) -> Result<super::builder::VectorIndexBuildSummary> {
+    if uses_fixed_partitions(options) {
+        let count = options.num_indices_to_merge.unwrap_or(0);
+        let sources = existing_sources[existing_sources.len().saturating_sub(count)..].to_vec();
+        let input = match unindexed {
+            Some(stream) => VectorInput::Stream(stream.boxed()),
+            None => VectorInput::Prepared(Arc::new(lance_index::vector::v3::shuffler::EmptyReader)),
+        };
+        let build_options = BuildOptions::<S, Q> {
+            progress: options.progress.clone(),
+            ..BuildOptions::new(
+                dataset.clone(),
+                column.to_owned(),
+                index_dir,
+                distance_type,
+                shuffler,
+                None,
+                None,
+                sub_index_params,
+                frag_reuse_index,
+            )
+        };
+        return build_ivf_index(
+            &build_options,
+            &mut BuildInput {
+                ivf: Some(ivf),
+                quantizer: Some(quantizer),
+                vectors: input,
+            },
+            sources,
+        )
+        .await;
+    }
+    IvfIndexBuilder::<S, Q>::new_incremental(
+        dataset.clone(),
+        column.to_owned(),
+        index_dir,
+        distance_type,
+        shuffler,
+        sub_index_params,
+        frag_reuse_index,
+        options.clone(),
+    )?
+    .with_ivf(ivf)
+    .with_quantizer(quantizer)
+    .with_existing_index_sources(existing_sources)
+    .with_progress(options.progress.clone())
+    .with_target_partition_size(target_partition_size)
+    .shuffle_data_input(unindexed)
+    .build()
+    .await
+}
+
 pub(crate) async fn optimize_vector_indices_v2(
     dataset: &Dataset,
     unindexed: Option<impl RecordBatchStream + Unpin + 'static>,
@@ -934,252 +1005,228 @@ pub(crate) async fn optimize_vector_indices_v2(
         // IVF_FLAT
         (SubIndexType::Flat, QuantizationType::Flat) => {
             if element_type == DataType::UInt8 {
-                IvfIndexBuilder::<FlatIndex, FlatBinQuantizer>::new_incremental(
-                    dataset.clone(),
-                    vector_column.to_owned(),
+                optimize_partitions::<FlatIndex, FlatBinQuantizer>(
+                    dataset,
+                    vector_column,
                     index_dir,
                     distance_type,
                     shuffler,
                     (),
                     frag_reuse_index,
-                    options.clone(),
-                )?
-                .with_ivf(ivf_model.clone())
-                .with_quantizer(quantizer.try_into()?)
-                .with_existing_index_sources(existing_indices.clone())
-                .with_progress(options.progress.clone())
-                .with_target_partition_size(target_partition_size)
-                .shuffle_data_input(unindexed)
-                .build()
+                    options,
+                    target_partition_size,
+                    ivf_model.clone(),
+                    quantizer.try_into()?,
+                    existing_indices,
+                    unindexed,
+                )
                 .await?
             } else {
-                IvfIndexBuilder::<FlatIndex, FlatQuantizer>::new_incremental(
-                    dataset.clone(),
-                    vector_column.to_owned(),
+                optimize_partitions::<FlatIndex, FlatQuantizer>(
+                    dataset,
+                    vector_column,
                     index_dir,
                     distance_type,
                     shuffler,
                     (),
                     frag_reuse_index,
-                    options.clone(),
-                )?
-                .with_ivf(ivf_model.clone())
-                .with_quantizer(quantizer.try_into()?)
-                .with_existing_index_sources(existing_indices.clone())
-                .with_progress(options.progress.clone())
-                .with_target_partition_size(target_partition_size)
-                .shuffle_data_input(unindexed)
-                .build()
+                    options,
+                    target_partition_size,
+                    ivf_model.clone(),
+                    quantizer.try_into()?,
+                    existing_indices,
+                    unindexed,
+                )
                 .await?
             }
         }
         // IVF_FLAT (binary vectors)
         (SubIndexType::Flat, QuantizationType::FlatBin) => {
-            IvfIndexBuilder::<FlatIndex, FlatBinQuantizer>::new_incremental(
-                dataset.clone(),
-                vector_column.to_owned(),
+            optimize_partitions::<FlatIndex, FlatBinQuantizer>(
+                dataset,
+                vector_column,
                 index_dir,
                 distance_type,
                 shuffler,
                 (),
                 frag_reuse_index,
-                options.clone(),
-            )?
-            .with_ivf(ivf_model.clone())
-            .with_quantizer(quantizer.try_into()?)
-            .with_existing_index_sources(existing_indices.clone())
-            .with_progress(options.progress.clone())
-            .with_target_partition_size(target_partition_size)
-            .shuffle_data_input(unindexed)
-            .build()
+                options,
+                target_partition_size,
+                ivf_model.clone(),
+                quantizer.try_into()?,
+                existing_indices,
+                unindexed,
+            )
             .await?
         }
         // IVF_PQ
         (SubIndexType::Flat, QuantizationType::Product) => {
-            IvfIndexBuilder::<FlatIndex, ProductQuantizer>::new_incremental(
-                dataset.clone(),
-                vector_column.to_owned(),
+            optimize_partitions::<FlatIndex, ProductQuantizer>(
+                dataset,
+                vector_column,
                 index_dir,
                 distance_type,
                 shuffler,
                 (),
                 frag_reuse_index,
-                options.clone(),
-            )?
-            .with_ivf(ivf_model.clone())
-            .with_quantizer(quantizer.try_into()?)
-            .with_existing_index_sources(existing_indices.clone())
-            .with_progress(options.progress.clone())
-            .with_target_partition_size(target_partition_size)
-            .shuffle_data_input(unindexed)
-            .build()
+                options,
+                target_partition_size,
+                ivf_model.clone(),
+                quantizer.try_into()?,
+                existing_indices,
+                unindexed,
+            )
             .await?
         }
         // IVF_SQ
         (SubIndexType::Flat, QuantizationType::Scalar) => {
-            IvfIndexBuilder::<FlatIndex, ScalarQuantizer>::new_incremental(
-                dataset.clone(),
-                vector_column.to_owned(),
+            optimize_partitions::<FlatIndex, ScalarQuantizer>(
+                dataset,
+                vector_column,
                 index_dir,
                 distance_type,
                 shuffler,
                 (),
                 frag_reuse_index,
-                options.clone(),
-            )?
-            .with_ivf(ivf_model.clone())
-            .with_quantizer(quantizer.try_into()?)
-            .with_existing_index_sources(existing_indices.clone())
-            .with_progress(options.progress.clone())
-            .with_target_partition_size(target_partition_size)
-            .shuffle_data_input(unindexed)
-            .build()
+                options,
+                target_partition_size,
+                ivf_model.clone(),
+                quantizer.try_into()?,
+                existing_indices,
+                unindexed,
+            )
             .await?
         }
         (SubIndexType::Flat, QuantizationType::Rabit) => {
-            IvfIndexBuilder::<FlatIndex, RabitQuantizer>::new_incremental(
-                dataset.clone(),
-                vector_column.to_owned(),
+            optimize_partitions::<FlatIndex, RabitQuantizer>(
+                dataset,
+                vector_column,
                 index_dir,
                 distance_type,
                 shuffler,
                 (),
                 frag_reuse_index,
-                options.clone(),
-            )?
-            .with_ivf(ivf_model.clone())
-            .with_quantizer(quantizer.try_into()?)
-            .with_existing_index_sources(existing_indices.clone())
-            .with_progress(options.progress.clone())
-            .with_target_partition_size(target_partition_size)
-            .shuffle_data_input(unindexed)
-            .build()
+                options,
+                target_partition_size,
+                ivf_model.clone(),
+                quantizer.try_into()?,
+                existing_indices,
+                unindexed,
+            )
             .await?
         }
         // IVF_HNSW_FLAT
         (SubIndexType::Hnsw, QuantizationType::Flat) => {
             if element_type == DataType::UInt8 {
-                IvfIndexBuilder::<HNSW, FlatBinQuantizer>::new_incremental(
-                    dataset.clone(),
-                    vector_column.to_owned(),
+                optimize_partitions::<HNSW, FlatBinQuantizer>(
+                    dataset,
+                    vector_column,
                     index_dir,
                     distance_type,
                     shuffler,
                     derive_hnsw_params(reference_index.as_ref()),
                     frag_reuse_index,
-                    options.clone(),
-                )?
-                .with_ivf(ivf_model.clone())
-                .with_quantizer(quantizer.try_into()?)
-                .with_existing_index_sources(existing_indices.clone())
-                .with_progress(options.progress.clone())
-                .with_target_partition_size(target_partition_size)
-                .shuffle_data_input(unindexed)
-                .build()
+                    options,
+                    target_partition_size,
+                    ivf_model.clone(),
+                    quantizer.try_into()?,
+                    existing_indices,
+                    unindexed,
+                )
                 .await?
             } else {
-                IvfIndexBuilder::<HNSW, FlatQuantizer>::new_incremental(
-                    dataset.clone(),
-                    vector_column.to_owned(),
+                optimize_partitions::<HNSW, FlatQuantizer>(
+                    dataset,
+                    vector_column,
                     index_dir,
                     distance_type,
                     shuffler,
                     derive_hnsw_params(reference_index.as_ref()),
                     frag_reuse_index,
-                    options.clone(),
-                )?
-                .with_ivf(ivf_model.clone())
-                .with_quantizer(quantizer.try_into()?)
-                .with_existing_index_sources(existing_indices.clone())
-                .with_progress(options.progress.clone())
-                .with_target_partition_size(target_partition_size)
-                .shuffle_data_input(unindexed)
-                .build()
+                    options,
+                    target_partition_size,
+                    ivf_model.clone(),
+                    quantizer.try_into()?,
+                    existing_indices,
+                    unindexed,
+                )
                 .await?
             }
         }
         // IVF_HNSW_FLAT (binary vectors)
         (SubIndexType::Hnsw, QuantizationType::FlatBin) => {
-            IvfIndexBuilder::<HNSW, FlatBinQuantizer>::new_incremental(
-                dataset.clone(),
-                vector_column.to_owned(),
+            optimize_partitions::<HNSW, FlatBinQuantizer>(
+                dataset,
+                vector_column,
                 index_dir,
                 distance_type,
                 shuffler,
                 derive_hnsw_params(reference_index.as_ref()),
                 frag_reuse_index,
-                options.clone(),
-            )?
-            .with_ivf(ivf_model.clone())
-            .with_quantizer(quantizer.try_into()?)
-            .with_existing_index_sources(existing_indices.clone())
-            .with_progress(options.progress.clone())
-            .with_target_partition_size(target_partition_size)
-            .shuffle_data_input(unindexed)
-            .build()
+                options,
+                target_partition_size,
+                ivf_model.clone(),
+                quantizer.try_into()?,
+                existing_indices,
+                unindexed,
+            )
             .await?
         }
         // IVF_HNSW_SQ
         (SubIndexType::Hnsw, QuantizationType::Scalar) => {
-            IvfIndexBuilder::<HNSW, ScalarQuantizer>::new_incremental(
-                dataset.clone(),
-                vector_column.to_owned(),
+            optimize_partitions::<HNSW, ScalarQuantizer>(
+                dataset,
+                vector_column,
                 index_dir,
                 distance_type,
                 shuffler,
                 derive_hnsw_params(reference_index.as_ref()),
                 frag_reuse_index,
-                options.clone(),
-            )?
-            .with_ivf(ivf_model.clone())
-            .with_quantizer(quantizer.try_into()?)
-            .with_existing_index_sources(existing_indices.clone())
-            .with_progress(options.progress.clone())
-            .with_target_partition_size(target_partition_size)
-            .shuffle_data_input(unindexed)
-            .build()
+                options,
+                target_partition_size,
+                ivf_model.clone(),
+                quantizer.try_into()?,
+                existing_indices,
+                unindexed,
+            )
             .await?
         }
         // IVF_HNSW_PQ
         (SubIndexType::Hnsw, QuantizationType::Product) => {
-            IvfIndexBuilder::<HNSW, ProductQuantizer>::new_incremental(
-                dataset.clone(),
-                vector_column.to_owned(),
+            optimize_partitions::<HNSW, ProductQuantizer>(
+                dataset,
+                vector_column,
                 index_dir,
                 distance_type,
                 shuffler,
                 derive_hnsw_params(reference_index.as_ref()),
                 frag_reuse_index,
-                options.clone(),
-            )?
-            .with_ivf(ivf_model.clone())
-            .with_quantizer(quantizer.try_into()?)
-            .with_existing_index_sources(existing_indices.clone())
-            .with_progress(options.progress.clone())
-            .with_target_partition_size(target_partition_size)
-            .shuffle_data_input(unindexed)
-            .build()
+                options,
+                target_partition_size,
+                ivf_model.clone(),
+                quantizer.try_into()?,
+                existing_indices,
+                unindexed,
+            )
             .await?
         }
         // IVF_HNSW_RQ
         (SubIndexType::Hnsw, QuantizationType::Rabit) => {
-            IvfIndexBuilder::<HNSW, RabitQuantizer>::new_incremental(
-                dataset.clone(),
-                vector_column.to_owned(),
+            optimize_partitions::<HNSW, RabitQuantizer>(
+                dataset,
+                vector_column,
                 index_dir,
                 distance_type,
                 shuffler,
                 derive_hnsw_params(reference_index.as_ref()),
                 frag_reuse_index,
-                options.clone(),
-            )?
-            .with_ivf(ivf_model.clone())
-            .with_quantizer(quantizer.try_into()?)
-            .with_existing_index_sources(existing_indices.clone())
-            .with_progress(options.progress.clone())
-            .with_target_partition_size(target_partition_size)
-            .shuffle_data_input(unindexed)
-            .build()
+                options,
+                target_partition_size,
+                ivf_model.clone(),
+                quantizer.try_into()?,
+                existing_indices,
+                unindexed,
+            )
             .await?
         }
     };

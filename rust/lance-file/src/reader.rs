@@ -35,7 +35,7 @@ use prost::Message;
 use lance_core::{
     Error, Result,
     cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache},
-    datatypes::{BLOB_V2_DESC_LANCE_FIELD, Field, Schema},
+    datatypes::{BLOB_V2_DESC_LANCE_FIELD, Field, Schema, first_decimal32_or_decimal64_field},
 };
 use lance_encoding::format::pb as pbenc;
 use lance_encoding::format::pb21 as pbenc21;
@@ -1176,7 +1176,10 @@ impl FileReader {
         Ok(gbo_table)
     }
 
-    fn decode_schema(schema_bytes: Bytes) -> Result<(u64, lance_core::datatypes::Schema)> {
+    fn decode_schema(
+        schema_bytes: Bytes,
+        version: ConcreteFileVersion,
+    ) -> Result<(u64, lance_core::datatypes::Schema)> {
         let file_descriptor = pb::FileDescriptor::decode(schema_bytes)?;
         let pb_schema = file_descriptor.schema.ok_or_else(|| {
             Error::corrupt_file_named("file_descriptor", "File descriptor is missing its schema")
@@ -1187,7 +1190,33 @@ impl FileReader {
             metadata: pb_schema.metadata,
         };
         let schema = normalize_blob_footer_schema(Schema::try_from(fields_with_meta)?);
+        if let Some(message) = Self::decimal32_and_decimal64_violation(&schema, version) {
+            return Err(Error::corrupt_file_named("file_descriptor", message));
+        }
         Ok((num_rows, schema))
+    }
+
+    /// The schema spec makes a file below version 2.3 whose schema holds a
+    /// `decimal:32` or `decimal:64` field, at any depth, invalid. Returns the error
+    /// message for such a file, so each caller can name the file it knows about.
+    fn decimal32_and_decimal64_violation(
+        schema: &Schema,
+        version: ConcreteFileVersion,
+    ) -> Option<String> {
+        match version {
+            ConcreteFileVersion::V2_3 => None,
+            ConcreteFileVersion::V1
+            | ConcreteFileVersion::V2_0
+            | ConcreteFileVersion::V2_1
+            | ConcreteFileVersion::V2_2 => first_decimal32_or_decimal64_field(schema).map(|field| {
+                format!(
+                    "File version {version} has field '{}' of logical type '{}', which requires \
+                     file version 2.3 or later",
+                    field.name,
+                    field.logical_type.as_str()
+                )
+            }),
+        }
     }
 
     pub(crate) async fn read_raw_metadata_for_dispatch(
@@ -1243,7 +1272,7 @@ impl FileReader {
             ));
         }
         let schema_bytes = all_metadata_bytes.slice(0..schema_size);
-        let (num_rows, schema) = Self::decode_schema(schema_bytes)?;
+        let (num_rows, schema) = Self::decode_schema(schema_bytes, version)?;
 
         if footer.column_meta_start < schema_start {
             return Err(Error::corrupt_file_named(
@@ -1319,6 +1348,7 @@ impl FileReader {
         tail: &Bytes,
         file_len: u64,
         buffer: &BufferDescriptor,
+        version: ConcreteFileVersion,
     ) -> Result<(u64, Schema)> {
         let bytes = Self::read_range_from_tail_or_scheduler(
             tail,
@@ -1327,7 +1357,7 @@ impl FileReader {
             buffer.checked_range(0, file_len)?,
         )
         .await?;
-        Self::decode_schema(bytes)
+        Self::decode_schema(bytes, version)
     }
 
     async fn read_current_footer(
@@ -1373,8 +1403,9 @@ impl FileReader {
                 minor,
             ));
         }
-        let (_, _, buffers) = Self::read_current_footer(scheduler, &tail, file_len).await?;
-        let (_, schema) = Self::read_schema_buffer(scheduler, &tail, file_len, &buffers[0]).await?;
+        let (_, version, buffers) = Self::read_current_footer(scheduler, &tail, file_len).await?;
+        let (_, schema) =
+            Self::read_schema_buffer(scheduler, &tail, file_len, &buffers[0], version).await?;
         Ok((schema, buffers))
     }
 
@@ -1387,11 +1418,28 @@ impl FileReader {
         let (footer, file_version, gbo_table) =
             Self::read_current_footer(scheduler, &tail_bytes, file_len).await?;
         let (file_schema, num_rows) = match known_schema {
-            Some((file_schema, num_rows)) => (file_schema, num_rows),
+            Some((file_schema, num_rows)) => {
+                // The caller's schema skips the file's descriptor, so apply the
+                // same file version rule `decode_schema` applies to it.
+                if let Some(message) =
+                    Self::decimal32_and_decimal64_violation(&file_schema, file_version)
+                {
+                    return Err(Error::corrupt_file(
+                        scheduler.reader().path().clone(),
+                        message,
+                    ));
+                }
+                (file_schema, num_rows)
+            }
             None => {
-                let (num_rows, schema) =
-                    Self::read_schema_buffer(scheduler, &tail_bytes, file_len, &gbo_table[0])
-                        .await?;
+                let (num_rows, schema) = Self::read_schema_buffer(
+                    scheduler,
+                    &tail_bytes,
+                    file_len,
+                    &gbo_table[0],
+                    file_version,
+                )
+                .await?;
                 (Arc::new(schema), num_rows)
             }
         };
@@ -2750,6 +2798,10 @@ impl EncodedBatchReaderExt for EncodedBatch {
         let footer = FileReader::decode_footer(&bytes)?;
         let file_version = FileReader::current_file_version(&footer)?;
         FileReader::validate_footer(&footer, bytes.len() as u64)?;
+        // The file has no descriptor of its own, so check the caller's schema.
+        if let Some(message) = FileReader::decimal32_and_decimal64_violation(schema, file_version) {
+            return Err(Error::corrupt_file_named("mini-lance file", message));
+        }
         let projection = versions::reader_projection_from_whole_schema(schema, file_version);
 
         // Next, read the metadata for the columns
@@ -2798,7 +2850,7 @@ impl EncodedBatchReaderExt for EncodedBatch {
         let schema_end = schema_range.end as usize;
 
         let schema_bytes = bytes.slice(schema_start..schema_end);
-        let (_, schema) = FileReader::decode_schema(schema_bytes)?;
+        let (_, schema) = FileReader::decode_schema(schema_bytes, file_version)?;
         let projection = versions::reader_projection_from_whole_schema(&schema, file_version);
 
         // Next, read the metadata for the columns
@@ -2833,11 +2885,12 @@ mod tests {
     };
 
     use arrow_array::{
-        Array, ArrayRef, Date32Array, Date64Array, DictionaryArray, DurationNanosecondArray,
-        FixedSizeListArray, Float32Array, Int8Array, Int16Array, Int32Array, Int64Array,
-        LargeBinaryArray, ListArray, RecordBatch, RecordBatchIterator, StringArray, StructArray,
-        Time32SecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
-        TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+        Array, ArrayRef, Date32Array, Date64Array, Decimal32Array, DictionaryArray,
+        DurationNanosecondArray, FixedSizeListArray, Float32Array, Int8Array, Int16Array,
+        Int32Array, Int64Array, LargeBinaryArray, ListArray, RecordBatch, RecordBatchIterator,
+        StringArray, StructArray, Time32SecondArray, Time64NanosecondArray,
+        TimestampMicrosecondArray, TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array,
+        UInt64Array,
         builder::{ListBuilder, StringBuilder},
         cast::AsArray,
         types::{Float64Type, Int8Type, Int32Type, UInt8Type, UInt32Type, UInt64Type},
@@ -2868,6 +2921,7 @@ mod tests {
         ReadBatchParams, scheduler::IoStats, stream::RecordBatchStream, utils::CachedFileSize,
     };
     use log::debug;
+    use prost::Message;
     use rstest::rstest;
     use tokio::sync::mpsc;
 
@@ -7572,11 +7626,255 @@ mod tests {
             length: 0,
             schema: None,
         };
-        let error = FileReader::decode_schema(Bytes::from(descriptor.encode_to_vec()))
-            .expect_err("a file descriptor without a schema must fail");
+        let error = FileReader::decode_schema(
+            Bytes::from(descriptor.encode_to_vec()),
+            ConcreteFileVersion::V2_1,
+        )
+        .expect_err("a file descriptor without a schema must fail");
         assert!(
             error.to_string().contains("missing its schema"),
             "unexpected error: {error}"
+        );
+    }
+
+    /// The schema spec makes a file below version 2.3 whose schema holds a
+    /// `decimal:32` or `decimal:64` field, at any depth, invalid.
+    #[rstest]
+    #[case::v2_0(ConcreteFileVersion::V2_0, true)]
+    #[case::v2_2(ConcreteFileVersion::V2_2, true)]
+    #[case::v2_3(ConcreteFileVersion::V2_3, false)]
+    fn test_decode_schema_rejects_decimal32_and_decimal64_below_v2_3(
+        #[case] version: ConcreteFileVersion,
+        #[case] is_rejected: bool,
+    ) {
+        let item = Arc::new(Field::new("item", DataType::Decimal32(9, 2), true));
+        let schema = Schema::try_from(&ArrowSchema::new(vec![Field::new(
+            "d",
+            DataType::FixedSizeList(item, 2),
+            true,
+        )]))
+        .unwrap();
+        let fields_with_meta = crate::datatypes::FieldsWithMeta::from(&schema);
+        let descriptor = crate::format::pb::FileDescriptor {
+            length: 0,
+            schema: Some(crate::format::pb::Schema {
+                fields: fields_with_meta.fields.0,
+                metadata: fields_with_meta.metadata,
+            }),
+        };
+        let result = FileReader::decode_schema(Bytes::from(descriptor.encode_to_vec()), version);
+        if is_rejected {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error, lance_core::Error::CorruptFile { .. }),
+                "{version}: {error}"
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains("which requires file version 2.3 or later"),
+                "{version}: {error}"
+            );
+        } else {
+            result.unwrap();
+        }
+    }
+
+    /// A caller-supplied schema, taken from the manifest, skips the file's own
+    /// descriptor, so the file version rule has to apply to it as well.
+    #[rstest]
+    #[case::v2_2(ConcreteFileVersion::V2_2, true)]
+    #[case::v2_3(ConcreteFileVersion::V2_3, false)]
+    #[tokio::test]
+    async fn test_known_schema_rejects_decimal32_and_decimal64_below_v2_3(
+        #[case] version: ConcreteFileVersion,
+        #[case] is_rejected: bool,
+    ) {
+        // A 2.2 file cannot hold Decimal32, so that case writes Int32 values and only
+        // the known schema says Decimal32.
+        let values: ArrayRef = match version {
+            ConcreteFileVersion::V2_3 => Arc::new(
+                Decimal32Array::from(vec![1, 2, 3])
+                    .with_precision_and_scale(9, 2)
+                    .unwrap(),
+            ),
+            _ => Arc::new(Int32Array::from(vec![1, 2, 3])),
+        };
+        let batch = RecordBatch::try_from_iter([("d", values)]).unwrap();
+        let fs = FsFixture::default();
+        write_lance_file(
+            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+            &fs,
+            version,
+            FileWriterOptions::default(),
+        )
+        .await;
+        let known_schema = Arc::new(
+            Schema::try_from(&ArrowSchema::new(vec![Field::new(
+                "d",
+                DataType::Decimal32(9, 2),
+                true,
+            )]))
+            .unwrap(),
+        );
+        let file_scheduler = fs
+            .scheduler
+            .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+            .await
+            .unwrap();
+        let result =
+            FileReader::read_metadata_index_with_schema(&file_scheduler, known_schema, 3).await;
+        if !is_rejected {
+            result.unwrap();
+            return;
+        }
+        let error = result.expect_err("a 2.2 file cannot hold a Decimal32 field");
+        assert!(
+            matches!(error, lance_core::Error::CorruptFile { .. }),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("which requires file version 2.3 or later"),
+            "{error}"
+        );
+    }
+
+    /// Every entry point that decodes a file's own schema passes that file's footer version
+    /// to the Decimal32/Decimal64 rule: a 2.3 file relabelled 2.2 is rejected by each.
+    #[rstest]
+    #[case::read_all_metadata("read_all_metadata")]
+    #[case::read_schema("read_schema")]
+    #[case::read_metadata_index("read_metadata_index")]
+    #[case::self_described_lance("self_described_lance")]
+    #[tokio::test]
+    async fn test_file_version_from_footer_rejects_decimal32_below_v2_3(#[case] entry: &str) {
+        let values: ArrayRef = Arc::new(
+            Decimal32Array::from(vec![1, 2, 3])
+                .with_precision_and_scale(9, 2)
+                .unwrap(),
+        );
+        let batch = RecordBatch::try_from_iter([("d", values)]).unwrap();
+        let fs = FsFixture::default();
+        write_lance_file(
+            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+            &fs,
+            ConcreteFileVersion::V2_3,
+            FileWriterOptions::default(),
+        )
+        .await;
+        // The footer ends with the major and minor version (u16 each) and the magic.
+        let mut bytes = fs
+            .object_store
+            .read_one_all(&fs.tmp_path)
+            .await
+            .unwrap()
+            .to_vec();
+        let minor = bytes.len() - 6;
+        assert_eq!(u16::from_le_bytes([bytes[minor], bytes[minor + 1]]), 3);
+        bytes[minor..minor + 2].copy_from_slice(&2_u16.to_le_bytes());
+        fs.object_store.put(&fs.tmp_path, &bytes).await.unwrap();
+
+        let scheduler = fs
+            .scheduler
+            .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+            .await
+            .unwrap();
+        let error = match entry {
+            "read_all_metadata" => FileReader::read_all_metadata(&scheduler).await.err(),
+            "read_schema" => FileReader::read_schema(&scheduler).await.err(),
+            "read_metadata_index" => FileReader::read_metadata_index(&scheduler).await.err(),
+            "self_described_lance" => {
+                EncodedBatch::try_from_self_described_lance(Bytes::from(bytes.clone())).err()
+            }
+            other => panic!("unknown entry point {other}"),
+        }
+        .expect("a 2.2 footer cannot carry a Decimal32 field");
+        assert!(
+            matches!(error, lance_core::Error::CorruptFile { .. }),
+            "{entry}: {error}"
+        );
+        assert!(
+            error.to_string().contains("File version 2.2 has field 'd'"),
+            "{entry}: {error}"
+        );
+    }
+
+    /// An out-of-range or non-canonical `decimal:32` stored by another writer fails to
+    /// open with a schema error rather than a panic in `Field::data_type`.
+    #[rstest]
+    #[case::precision_beyond_width("decimal:32:10:2")]
+    #[case::signed_width("decimal:+32:9:2")]
+    fn test_decode_schema_rejects_invalid_decimal32_logical_type(#[case] logical_type: &str) {
+        let schema = Schema::try_from(&ArrowSchema::new(vec![Field::new(
+            "d",
+            DataType::Decimal32(9, 2),
+            true,
+        )]))
+        .unwrap();
+        let mut fields_with_meta = crate::datatypes::FieldsWithMeta::from(&schema);
+        fields_with_meta.fields.0[0].logical_type = logical_type.to_string();
+        let descriptor = crate::format::pb::FileDescriptor {
+            length: 0,
+            schema: Some(crate::format::pb::Schema {
+                fields: fields_with_meta.fields.0,
+                metadata: fields_with_meta.metadata,
+            }),
+        };
+        let error = FileReader::decode_schema(
+            Bytes::from(descriptor.encode_to_vec()),
+            ConcreteFileVersion::V2_3,
+        )
+        .expect_err("an invalid Decimal32 logical type must fail to open");
+        assert!(
+            matches!(error, lance_core::Error::Schema { .. }),
+            "{logical_type}: {error}"
+        );
+        assert!(
+            error.to_string().contains("Invalid logical type"),
+            "{logical_type}: {error}"
+        );
+    }
+
+    /// A mini-lance file has no schema of its own, so the caller's schema gets the
+    /// file version rule.
+    #[tokio::test]
+    async fn test_mini_lance_rejects_decimal32_and_decimal64_below_v2_3() {
+        let data = arrow_array::record_batch!(("d", Int32, [1, 2, 3])).unwrap();
+        let int_schema = Arc::new(Schema::try_from(data.schema().as_ref()).unwrap());
+        let encoding_options = EncodingOptions {
+            cache_bytes_per_column: 4096,
+            max_page_bytes: 32 * 1024 * 1024,
+            keep_original_array: true,
+            buffer_alignment: 64,
+        };
+        let encoded_batch = encode_batch(
+            &data,
+            int_schema,
+            crate::versions::v2_0::encoding_strategy().as_ref(),
+            &encoding_options,
+        )
+        .await
+        .unwrap();
+        let bytes = versions::encode_mini_batch(ConcreteFileVersion::V2_0, &encoded_batch).unwrap();
+        let decimal_schema = Schema::try_from(&ArrowSchema::new(vec![Field::new(
+            "d",
+            DataType::Decimal32(9, 2),
+            true,
+        )]))
+        .unwrap();
+        let error = EncodedBatch::try_from_mini_lance(bytes, &decimal_schema)
+            .expect_err("a 2.0 file cannot hold a Decimal32 field");
+        assert!(
+            matches!(error, lance_core::Error::CorruptFile { .. }),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("which requires file version 2.3 or later"),
+            "{error}"
         );
     }
 

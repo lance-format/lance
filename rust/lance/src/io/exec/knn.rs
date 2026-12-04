@@ -94,8 +94,8 @@ mod adaptive_probe;
 mod batch;
 mod batch_probe;
 mod refine;
-mod unordered;
-pub use unordered::UnorderedAnnTopK;
+mod topk;
+pub use topk::AnnTopK;
 pub mod warp;
 
 pub use batch::{ANNIvfBatchExec, new_knn_batch_exec};
@@ -1594,6 +1594,16 @@ pub struct ANNIvfSubIndexExec {
 }
 
 impl ANNIvfSubIndexExec {
+    /// Whether this ANN node applies a filter and reads only IVF_RQ segments.
+    pub(crate) fn is_filtered_ivf_rq(&self) -> bool {
+        (!matches!(self.prefilter_source, PreFilterSource::None) || self.external_mask.is_some())
+            && self.indices.iter().all(|index| {
+                index.index_details.as_ref().is_some_and(|details| {
+                    crate::index::vector::details::derive_vector_index_type(details) == "IVF_RQ"
+                })
+            })
+    }
+
     pub fn try_new(
         input: Arc<dyn ExecutionPlan>,
         dataset: Arc<Dataset>,

@@ -22,7 +22,7 @@ use async_recursion::async_recursion;
 use futures::{Future, FutureExt, StreamExt, TryStreamExt, stream};
 use lance_arrow::*;
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache};
-use lance_core::datatypes::{Field, Schema};
+use lance_core::datatypes::{Field, Schema, first_decimal32_or_decimal64_field};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 use lance_io::stream::{RecordBatchStream, RecordBatchStreamAdapter};
@@ -122,6 +122,23 @@ impl<T: StableStringCacheValue> CacheKey for StringCacheKey<'_, T> {
     }
 }
 
+/// The legacy file format predates `decimal:32` / `decimal:64`, so a file whose schema
+/// holds one must be rejected.
+fn reject_decimal32_and_decimal64(path: &Path, schema: &Schema) -> Result<()> {
+    if let Some(field) = first_decimal32_or_decimal64_field(schema) {
+        return Err(Error::corrupt_file(
+            path.clone(),
+            format!(
+                "File version V1 has field '{}' of logical type '{}', which requires \
+                 file version 2.3 or later",
+                field.name,
+                field.logical_type.as_str()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 impl FileReader {
     /// Open file reader
     ///
@@ -173,6 +190,9 @@ impl FileReader {
         max_field_id: i32,
         session: Option<&LanceCache>,
     ) -> Result<Self> {
+        // The legacy format predates `decimal:32` / `decimal:64`; a file whose schema
+        // holds one is invalid regardless of which implementation wrote it.
+        reject_decimal32_and_decimal64(path, &schema)?;
         let metadata = match metadata {
             Some(metadata) => metadata,
             None => Self::read_metadata(object_reader.as_ref(), session).await?,
@@ -607,13 +627,13 @@ fn read_null_array(
                 ReadBatchParams::RangeFrom(r) => (r.start, page_info.length),
                 _ => unreachable!(),
             };
-            if idx_end > page_info.length {
+            // Reject reversed ranges and ranges starting past the page as well:
+            // either would otherwise underflow `idx_end - idx_start` (panicking
+            // in debug and wrapping into an enormous allocation in release).
+            if idx_start > idx_end || idx_end > page_info.length {
                 return Err(Error::invalid_input(format!(
                     "NullArray Reader: request([{}..{}]) out of range: [0..{}]",
-                    // and wrap it in here.
-                    idx_start,
-                    idx_end,
-                    page_info.length
+                    idx_start, idx_end, page_info.length
                 )));
             }
             idx_end - idx_start
@@ -823,6 +843,28 @@ mod tests {
     };
     use arrow_array::{BooleanArray, Int32Array};
     use arrow_schema::{Field as ArrowField, Fields as ArrowFields, Schema as ArrowSchema};
+
+    #[test]
+    fn rejects_decimal32_and_decimal64_schemas() {
+        for data_type in [DataType::Decimal32(9, 2), DataType::Decimal64(18, 2)] {
+            let arrow_schema =
+                ArrowSchema::new(vec![ArrowField::new("d", data_type.clone(), true)]);
+            let schema = Schema::try_from(&arrow_schema).unwrap();
+            let error =
+                reject_decimal32_and_decimal64(&Path::from("/legacy"), &schema).unwrap_err();
+            assert!(
+                error.to_string().contains("requires file version 2.3"),
+                "{data_type}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_legacy_schemas_without_narrow_decimals() {
+        let arrow_schema = ArrowSchema::new(vec![ArrowField::new("i", DataType::Int32, true)]);
+        let schema = Schema::try_from(&arrow_schema).unwrap();
+        reject_decimal32_and_decimal64(&Path::from("/legacy"), &schema).unwrap();
+    }
     use lance_io::object_store::ObjectStoreParams;
 
     #[test]
@@ -1238,6 +1280,28 @@ mod tests {
             &params,
         );
         assert!(arr.await.is_err());
+
+        // A reversed range and a range starting past the page must error instead
+        // of underflowing the requested length.
+        let (start, end) = (25, 10);
+        for params in [
+            ReadBatchParams::Range(start..end),
+            ReadBatchParams::RangeFrom(200..),
+        ] {
+            let result = read_array(
+                &reader,
+                &schema.fields[1],
+                0,
+                reader.page_table.as_ref(),
+                &params,
+            )
+            .await;
+            let Err(error) = result else {
+                panic!("expected an out-of-range error for {params:?}");
+            };
+            assert!(matches!(error, Error::InvalidInput { .. }));
+            assert!(error.to_string().contains("out of range"), "{error}");
+        }
     }
 
     #[tokio::test]

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::{BlockingDataset, NATIVE_DATASET, clone_dataset};
+use crate::arrow_compat::widen_batch_for_java;
 use crate::block_on;
 use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
@@ -788,6 +789,7 @@ fn inner_take(
         }
     };
 
+    let result = widen_batch_for_java(result)?;
     let mut buffer = Vec::new();
     {
         let mut writer = StreamWriter::try_new(&mut buffer, &result.schema())?;
@@ -838,6 +840,7 @@ fn inner_take_rows(
         }
     };
 
+    let result = widen_batch_for_java(result)?;
     let mut buffer = Vec::new();
     {
         let mut writer = StreamWriter::try_new(&mut buffer, &result.schema())?;
@@ -894,6 +897,7 @@ fn inner_sample(
         }
     };
 
+    let result = widen_batch_for_java(result)?;
     let mut buffer = Vec::new();
     {
         let mut writer = StreamWriter::try_new(&mut buffer, &result.schema())?;

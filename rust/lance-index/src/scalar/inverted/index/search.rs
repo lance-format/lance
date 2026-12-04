@@ -158,7 +158,12 @@ impl InvertedIndex {
                 terms.push(token.to_string());
             }
         }
-        let (total_tokens, num_docs, dfs) = self.bm25_stats_for_terms(&terms, metrics).await?;
+        let (total_tokens, num_docs, dfs) =
+            if let Some(loaded) = self.bm25_stats_for_terms_if_loaded(&terms)? {
+                loaded.stats
+            } else {
+                self.bm25_stats_for_terms(&terms, metrics).await?
+            };
         let token_docs = terms.into_iter().zip(dfs).collect();
         Ok(MemBM25Scorer::new(total_tokens, num_docs, token_docs))
     }
@@ -1033,9 +1038,6 @@ impl InvertedIndex {
             initial_score_floor.unwrap_or(f32::NEG_INFINITY).to_bits(),
         ));
         let shared_norm_addends = SharedNormAddends::default();
-        let search_guard = super::scheduling::MODERN_SEARCHES.enter();
-        let workers = get_num_compute_intensive_cpus().min(32);
-        let io_parallelism = self.store.io_parallelism();
         let is_phrase_query = params.phrase_slop.is_some();
         // With dictionary lookups already resolved, drop partitions that
         // cannot satisfy the leaf before building any per-partition state.
@@ -1057,6 +1059,12 @@ impl InvertedIndex {
                 )
             })
             .collect::<Vec<_>>();
+        if searched_partitions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let search_guard = super::scheduling::MODERN_SEARCHES.enter();
+        let workers = get_num_compute_intensive_cpus().min(32);
+        let io_parallelism = self.store.io_parallelism();
         let chunk_size = search_guard.chunk_size(searched_partitions.len(), workers);
         let buffered_chunks = super::scheduling::buffered_search_chunks(
             searched_partitions.len(),
@@ -1145,13 +1153,13 @@ impl InvertedIndex {
                         .buffer_unordered(io_parallelism)
                         .try_filter_map(|loaded| async move { Ok(loaded) });
 
-                    // Iterators are built here rather than during the load so
-                    // their decode buffers are allocated and freed by the same
-                    // thread that runs WAND.
+                    // A single partition can still require a full phrase scan.
+                    // Build iterators and score on the CPU pool, where their
+                    // decode buffers are allocated and freed on the same thread.
                     let results = super::scheduling::score_ready_partitions(
                         loads,
                         chunk_size,
-                        |(_, _, _, _, postings)| postings.retained_bytes(),
+                        |(_, _, _, _, postings)| postings.approx_retained_bytes(),
                         move |loaded| {
                             let mut results = Vec::with_capacity(loaded.len());
                             for (partition_ordinal, part, lengths, visibility, postings) in loaded {

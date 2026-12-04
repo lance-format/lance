@@ -29,7 +29,7 @@ use datafusion_common::ScalarValue;
 use datafusion_execution::SendableRecordBatchStream;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{StreamExt, TryStreamExt, stream};
-use lance_core::utils::tempfile::TempObjDir;
+use lance_core::utils::{address::RowAddress, tempfile::TempObjDir};
 use lance_core::{
     ROW_ADDR,
     cache::{LanceCache, WeakLanceCache},
@@ -52,8 +52,9 @@ use crate::scalar::{
         HarvestedZoneSeed, ReusedZones, SEED_NULL_BITMAP_META_KEY, SEED_VERSION_META_KEY,
         SeedOutcome, ZONEMAP_FILENAME, ZONEMAP_SIZE_META_KEY, ZoneMapIndex,
         ZoneMapIndexBuilderParams, ZoneMapProcessor, ZoneMapSeedVersion, ZoneMapSeedWriter,
-        ZoneMapSegmentBase, build_zonemap_segment, merge_seeds_for_binary_copy,
-        merge_zonemap_indices, parse_seed_for_binary_copy, place_records, remap_zone,
+        ZoneMapSegmentBase, build_zonemap_segment, collect_zonemap_sources,
+        merge_seeds_for_binary_copy, merge_zonemap_indices, parse_seed_for_binary_copy,
+        place_records, remap_zone, train_zonemap_scan,
     },
 };
 use arrow_array::Int32Array;
@@ -3049,6 +3050,219 @@ async fn test_zone_map_seed_writer_empty() {
     let mut writer = ZoneMapSeedWriter::new("col", 8, DataType::Int32).unwrap();
     let result = writer.finish().unwrap();
     assert!(result.is_none(), "empty fragment should return None");
+}
+
+/// Every type configured seed collection covers builds a seed; a type outside
+/// the list is not covered.
+#[rstest::rstest]
+#[case::boolean(DataType::Boolean)]
+#[case::int8(DataType::Int8)]
+#[case::int16(DataType::Int16)]
+#[case::int32(DataType::Int32)]
+#[case::int64(DataType::Int64)]
+#[case::uint8(DataType::UInt8)]
+#[case::uint16(DataType::UInt16)]
+#[case::uint32(DataType::UInt32)]
+#[case::uint64(DataType::UInt64)]
+#[case::float16(DataType::Float16)]
+#[case::float32(DataType::Float32)]
+#[case::float64(DataType::Float64)]
+#[case::date32(DataType::Date32)]
+#[case::date64(DataType::Date64)]
+#[case::time32_s(DataType::Time32(arrow_schema::TimeUnit::Second))]
+#[case::time32_ms(DataType::Time32(arrow_schema::TimeUnit::Millisecond))]
+#[case::time64_us(DataType::Time64(arrow_schema::TimeUnit::Microsecond))]
+#[case::time64_ns(DataType::Time64(arrow_schema::TimeUnit::Nanosecond))]
+#[case::timestamp_s(DataType::Timestamp(arrow_schema::TimeUnit::Second, None))]
+#[case::timestamp_us(DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None))]
+#[case::timestamp_ns_utc(DataType::Timestamp(
+    arrow_schema::TimeUnit::Nanosecond,
+    Some("UTC".into())
+))]
+#[case::duration_s(DataType::Duration(arrow_schema::TimeUnit::Second))]
+#[case::duration_ms(DataType::Duration(arrow_schema::TimeUnit::Millisecond))]
+#[case::duration_us(DataType::Duration(arrow_schema::TimeUnit::Microsecond))]
+#[case::duration_ns(DataType::Duration(arrow_schema::TimeUnit::Nanosecond))]
+#[case::utf8(DataType::Utf8)]
+#[case::large_utf8(DataType::LargeUtf8)]
+#[case::binary(DataType::Binary)]
+#[case::large_binary(DataType::LargeBinary)]
+#[case::fixed_size_binary(DataType::FixedSizeBinary(4))]
+#[case::decimal128(DataType::Decimal128(38, 4))]
+#[case::decimal256(DataType::Decimal256(50, 4))]
+fn test_zone_map_seed_writer_supported_types(#[case] data_type: DataType) {
+    assert!(ZoneMapSeedWriter::supports(&data_type), "{data_type}");
+    let values = seed_test_array(&data_type);
+    assert_eq!(values.data_type(), &data_type);
+    let mut writer = ZoneMapSeedWriter::new("c", 4, data_type.clone()).unwrap();
+    writer.observe_batch(&values).unwrap();
+    let bytes = writer.finish().unwrap().expect("a seed");
+    let (zones, _) = ZoneMapSeedWriter::deserialize_seed(0, &bytes).unwrap();
+    assert_eq!(
+        zones
+            .iter()
+            .map(|zone| (zone.bound.start, zone.bound.length))
+            .collect::<Vec<_>>(),
+        vec![(0, 4), (4, 4), (8, 2)],
+        "{data_type}"
+    );
+    for (zone_idx, zone) in zones.iter().enumerate() {
+        let slice = values.slice(zone.bound.start as usize, zone.bound.length);
+        let (min, max) = expected_min_max(&slice);
+        assert_eq!(zone.min, min, "{data_type} zone {zone_idx} min");
+        assert_eq!(zone.max, max, "{data_type} zone {zone_idx} max");
+        assert_eq!(
+            zone.null_count as usize,
+            slice.null_count(),
+            "{data_type} zone {zone_idx} null count"
+        );
+    }
+}
+
+/// Ten values of `data_type` in a fixed shuffled order with nulls in rows 1
+/// and 6, so every zone of four rows has a different min and max. Signed
+/// types hold a negative value; string and binary values sort differently by
+/// bytes than by the numbers they spell.
+fn seed_test_array(data_type: &DataType) -> ArrayRef {
+    use arrow::datatypes::i256;
+    use arrow_array::{
+        BinaryArray, BooleanArray, Decimal128Array, Decimal256Array, FixedSizeBinaryArray,
+        Float16Array, LargeBinaryArray, LargeStringArray,
+    };
+    use half::f16;
+
+    const STRINGS: [Option<&str>; 10] = [
+        Some("7"),
+        None,
+        Some("10"),
+        Some("9"),
+        Some("0"),
+        Some("5"),
+        None,
+        Some("30"),
+        Some("8"),
+        Some("100"),
+    ];
+    let signed = matches!(
+        data_type,
+        DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::Float16
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Decimal128(_, _)
+            | DataType::Decimal256(_, _)
+    );
+    let ints: Vec<Option<i64>> = [7, -1, if signed { -4 } else { 2 }, 9, 0, 5, -1, 3, 8, 1]
+        .into_iter()
+        .enumerate()
+        .map(|(row, value)| (row != 1 && row != 6).then_some(value))
+        .collect();
+    let bytes = |s: Option<&'static str>| s.map(str::as_bytes);
+    match data_type {
+        DataType::Boolean => Arc::new(BooleanArray::from(vec![
+            Some(true),
+            None,
+            Some(true),
+            Some(true),
+            Some(false),
+            Some(true),
+            None,
+            Some(true),
+            Some(true),
+            Some(false),
+        ])),
+        DataType::Float16 => Arc::new(Float16Array::from(
+            ints.iter()
+                .map(|v| v.map(|v| f16::from_f32(v as f32 + 0.5)))
+                .collect::<Vec<_>>(),
+        )),
+        DataType::Utf8 => Arc::new(StringArray::from(STRINGS.to_vec())),
+        DataType::LargeUtf8 => Arc::new(LargeStringArray::from(STRINGS.to_vec())),
+        DataType::Binary => Arc::new(BinaryArray::from(
+            STRINGS.iter().map(|s| bytes(*s)).collect::<Vec<_>>(),
+        )),
+        DataType::LargeBinary => Arc::new(LargeBinaryArray::from(
+            STRINGS.iter().map(|s| bytes(*s)).collect::<Vec<_>>(),
+        )),
+        DataType::FixedSizeBinary(4) => Arc::new(
+            FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                [
+                    Some([0x7f, 0, 0, 0]),
+                    None,
+                    Some([0x80, 0, 0, 0]),
+                    Some([0x01, 0xff, 0, 0]),
+                    Some([0, 0, 0, 9]),
+                    Some([0xff, 0, 0, 0]),
+                    None,
+                    Some([0, 1, 0, 0]),
+                    Some([0x10, 0, 0, 1]),
+                    Some([0x10, 0, 0, 0]),
+                ]
+                .into_iter(),
+                4,
+            )
+            .unwrap(),
+        ),
+        DataType::Decimal128(precision, scale) => Arc::new(
+            Decimal128Array::from(
+                ints.iter()
+                    .map(|v| v.map(|v| v as i128 * 12_345))
+                    .collect::<Vec<_>>(),
+            )
+            .with_precision_and_scale(*precision, *scale)
+            .unwrap(),
+        ),
+        DataType::Decimal256(precision, scale) => Arc::new(
+            Decimal256Array::from(
+                ints.iter()
+                    .map(|v| v.map(|v| i256::from_i128(v as i128 * 12_345)))
+                    .collect::<Vec<_>>(),
+            )
+            .with_precision_and_scale(*precision, *scale)
+            .unwrap(),
+        ),
+        _ => {
+            let source: ArrayRef = Arc::new(arrow_array::Int64Array::from(ints));
+            // Arrow casts Date32 and Time32 only from 32-bit integers.
+            let source = if matches!(data_type, DataType::Date32 | DataType::Time32(_)) {
+                arrow::compute::cast(&source, &DataType::Int32).unwrap()
+            } else {
+                source
+            };
+            let cast = arrow::compute::cast(&source, data_type).unwrap();
+            assert_eq!(cast.null_count(), 2, "{data_type}");
+            cast
+        }
+    }
+}
+
+/// Min and max of the non-null values of `values` by `ScalarValue` ordering;
+/// both null when every value is null.
+fn expected_min_max(values: &ArrayRef) -> (ScalarValue, ScalarValue) {
+    let mut non_null = (0..values.len())
+        .filter(|&row| values.is_valid(row))
+        .map(|row| ScalarValue::try_from_array(values, row).unwrap());
+    let Some(first) = non_null.next() else {
+        let null = ScalarValue::try_from(values.data_type()).unwrap();
+        return (null.clone(), null);
+    };
+    non_null.fold((first.clone(), first), |(min, max), value| {
+        let below_min = value.partial_cmp(&min).expect("comparable") == std::cmp::Ordering::Less;
+        let above_max = value.partial_cmp(&max).expect("comparable") == std::cmp::Ordering::Greater;
+        (
+            if below_min { value.clone() } else { min },
+            if above_max { value } else { max },
+        )
+    })
+}
+
+#[test]
+fn test_zone_map_seed_writer_supports_rejects_list() {
+    let list = DataType::List(Arc::new(Field::new("item", DataType::Int32, true)));
+    assert!(!ZoneMapSeedWriter::supports(&list));
 }
 
 #[test]
@@ -7069,6 +7283,68 @@ async fn test_build_segment_update_folds_seeds_and_scan_into_target_zones() {
     .err()
     .expect("reuse without positions must be rejected");
     assert!(err.to_string().contains("without null positions"), "{err}");
+}
+
+#[tokio::test]
+async fn test_merge_drops_withdrawn_zones_without_losing_exact_null_positions() {
+    let mut withdrawn = train_and_load::<Int32Type>(vec![vec![Some(-1), None]]).await;
+    // The withdrawn source has mixed-null zones but no exact NULL positions.
+    Arc::get_mut(&mut withdrawn).unwrap().null_rows = None;
+    assert!(withdrawn.store_null_bitmap());
+    let retained = train_and_load::<Int32Type>(vec![vec![], vec![None, Some(3)]]).await;
+    let builder = collect_zonemap_sources(&[
+        (&withdrawn, &RoaringBitmap::new()),
+        (&retained, &RoaringBitmap::from_iter([1])),
+    ])
+    .unwrap();
+    let keep_positions = builder.keeps_null_positions();
+
+    let refreshed = record_batch!(
+        (VALUE_COLUMN_NAME, Int32, [None, Some(2)]),
+        (ROW_ADDR, UInt64, [0, 1])
+    )
+    .unwrap();
+    let scan = Box::pin(RecordBatchStreamAdapter::new(
+        refreshed.schema(),
+        stream::iter([Ok(refreshed)]),
+    ));
+    let scanned = train_zonemap_scan(
+        builder.value_type(),
+        builder.rows_per_zone(),
+        keep_positions,
+        HashMap::from([(0, 2)]),
+        scan,
+    )
+    .await
+    .unwrap();
+
+    let dest = TempObjDir::default();
+    let store = local_store(&dest);
+    builder
+        .write_with_new_zones(ReusedZones::new(keep_positions), scanned, store.as_ref())
+        .await
+        .unwrap();
+
+    let merged = ZoneMapIndex::load(
+        store,
+        None,
+        &LanceCache::no_cache(),
+        false,
+        ZoneMapIndexVersion::V1,
+    )
+    .await
+    .unwrap();
+    let result = merged
+        .search(&SargableQuery::IsNull(), &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert_eq!(
+        result,
+        SearchResult::exact(RowAddrTreeMap::from_iter([
+            u64::from(RowAddress::first_row(0)),
+            u64::from(RowAddress::first_row(1)),
+        ]))
+    );
 }
 
 /// The low-level plugin entry reuses only seeds whose every record fits

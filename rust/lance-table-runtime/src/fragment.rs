@@ -107,10 +107,19 @@ impl FileFragment {
     }
 
     /// Get the number of rows after applying the fragment's deletions.
+    /// Returns a corruption error if deletions exceed the physical row count.
     pub async fn live_rows(&self) -> Result<usize> {
         let (physical_rows, deleted_rows) =
             future::try_join(self.physical_rows(), self.count_deletions()).await?;
-        Ok(physical_rows - deleted_rows)
+        physical_rows.checked_sub(deleted_rows).ok_or_else(|| {
+            Error::corrupt_file(
+                self.table.manifest_location().path.clone(),
+                format!(
+                    "Fragment {} has {deleted_rows} deleted rows but only {physical_rows} physical rows",
+                    self.id()
+                ),
+            )
+        })
     }
 
     /// Get the number of rows that have been deleted in this fragment.
