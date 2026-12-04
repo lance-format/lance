@@ -117,7 +117,9 @@ impl Metadata {
 
     /// Get the length of the batch.
     pub fn get_batch_length(&self, batch_id: i32) -> Option<i32> {
-        self.get_offset(batch_id + 1)
+        // `batch_id + 1` would overflow for `i32::MAX`; such a batch never exists.
+        let next_batch_id = batch_id.checked_add(1)?;
+        self.get_offset(next_batch_id)
             .map(|o| o - self.get_offset(batch_id).unwrap_or_default())
     }
 
@@ -231,6 +233,12 @@ mod tests {
                 }
             ]
         );
+
+        assert_eq!(metadata.get_batch_length(0), Some(20));
+        assert_eq!(metadata.get_batch_length(1), Some(20));
+        assert_eq!(metadata.get_batch_length(2), None);
+        // Resolving the next offset must not overflow for the largest batch id.
+        assert_eq!(metadata.get_batch_length(i32::MAX), None);
     }
 
     #[test]
