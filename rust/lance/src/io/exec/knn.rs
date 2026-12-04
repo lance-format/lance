@@ -3347,6 +3347,9 @@ impl ExecutionPlan for MultivectorScoringExec {
 }
 
 #[cfg(test)]
+mod routing_tests;
+
+#[cfg(test)]
 mod tests {
     use super::adaptive_probe::AutoProbeConfig;
     use super::*;

@@ -1,0 +1,531 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+use std::fmt::{Display, Formatter};
+use std::future::Future;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use datafusion::execution::TaskContext;
+use futures::stream::BoxStream;
+use lance_core::utils::tempfile::TempStrDir;
+use lance_datagen::{BatchCount, RowCount, array};
+use lance_index::vector::ivf::IvfBuildParams;
+use lance_io::object_store::WrappingObjectStore;
+use object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as StoreResult,
+    list::PaginatedListStore, path::Path,
+};
+use rstest::rstest;
+use tokio::sync::{Semaphore, mpsc};
+use tokio::time::timeout;
+
+use super::*;
+use crate::dataset::WriteParams;
+use crate::index::DatasetIndexExt;
+use crate::index::vector::VectorIndexParams;
+
+#[derive(Debug)]
+struct OpenGate {
+    claimed: AtomicBool,
+    release: Semaphore,
+    fail: AtomicBool,
+}
+
+#[derive(Debug)]
+struct ColdOpens {
+    gates: HashMap<Uuid, OpenGate>,
+    started: mpsc::UnboundedSender<Uuid>,
+    active: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+struct ActiveOpen<'a>(&'a AtomicUsize);
+
+impl Drop for ActiveOpen<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[derive(Debug)]
+struct ColdOpenWrapper(Arc<ColdOpens>);
+
+impl WrappingObjectStore for ColdOpenWrapper {
+    fn wrap(&self, _: &str, target: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+        Arc::new(ColdOpenStore {
+            target,
+            opens: self.0.clone(),
+        })
+    }
+
+    fn wrap_paginated(
+        &self,
+        _: &str,
+        original: Arc<dyn PaginatedListStore>,
+    ) -> Option<Arc<dyn PaginatedListStore>> {
+        Some(original)
+    }
+}
+
+#[derive(Debug)]
+struct ColdOpenStore {
+    target: Arc<dyn ObjectStore>,
+    opens: Arc<ColdOpens>,
+}
+
+impl Display for ColdOpenStore {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ColdOpenStore({})", self.target)
+    }
+}
+
+// Unlike the shared fixed-delay/proxy utilities, this wrapper suspends a
+// selected segment's first read without blocking an executor thread.
+#[async_trait]
+impl ObjectStore for ColdOpenStore {
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> StoreResult<GetResult> {
+        let uuid = location
+            .parts()
+            .find_map(|part| Uuid::parse_str(part.as_ref()).ok());
+        if let Some(uuid) = uuid
+            && let Some(gate) = self.opens.gates.get(&uuid)
+            && !gate.claimed.swap(true, Ordering::SeqCst)
+        {
+            let active = self.opens.active.fetch_add(1, Ordering::SeqCst) + 1;
+            let _active = ActiveOpen(&self.opens.active);
+            self.opens.peak.fetch_max(active, Ordering::SeqCst);
+            self.opens.started.send(uuid).unwrap();
+            gate.release.acquire().await.unwrap().forget();
+            if gate.fail.load(Ordering::SeqCst) {
+                return Err(object_store::Error::Generic {
+                    store: "ColdOpenStore",
+                    source: format!("injected open failure for {uuid}").into(),
+                });
+            }
+            return self.target.get_opts(location, options).await;
+        }
+        self.target.get_opts(location, options).await
+    }
+
+    async fn put_opts(
+        &self,
+        path: &Path,
+        payload: PutPayload,
+        options: PutOptions,
+    ) -> StoreResult<PutResult> {
+        self.target.put_opts(path, payload, options).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        path: &Path,
+        options: PutMultipartOptions,
+    ) -> StoreResult<Box<dyn MultipartUpload>> {
+        self.target.put_multipart_opts(path, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, StoreResult<Path>>,
+    ) -> BoxStream<'static, StoreResult<Path>> {
+        self.target.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StoreResult<ObjectMeta>> {
+        self.target.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {
+        self.target.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> StoreResult<()> {
+        self.target.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> StoreResult<()> {
+        self.target.rename_opts(from, to, options).await
+    }
+}
+
+struct Fixture {
+    _dir: TempStrDir,
+    dataset: Arc<Dataset>,
+    indices: Vec<IndexMetadata>,
+    opens: Arc<ColdOpens>,
+    started: mpsc::UnboundedReceiver<Uuid>,
+}
+
+impl Fixture {
+    async fn new(models: [usize; 3]) -> Self {
+        let dir = TempStrDir::default();
+        let reader = lance_datagen::gen_batch()
+            .col("vector", array::rand_vec::<Float32Type>(2.into()))
+            .into_reader_rows(RowCount::from(8), BatchCount::from(3));
+        let mut dataset = Dataset::write(
+            reader,
+            dir.as_str(),
+            Some(WriteParams {
+                max_rows_per_file: 8,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let mut indices = Vec::new();
+        for (fragment, model) in dataset.get_fragments().iter().zip(models) {
+            let values = if model == 0 {
+                vec![1.0, 0.0, -1.0, 0.0]
+            } else {
+                vec![-1.0, 0.0, 1.0, 0.0]
+            };
+            let centroids =
+                arrow_array::FixedSizeListArray::try_new_from_values(Float32Array::from(values), 2)
+                    .unwrap();
+            let params = VectorIndexParams::with_ivf_flat_params(
+                DistanceType::L2,
+                IvfBuildParams::try_with_centroids(2, Arc::new(centroids)).unwrap(),
+            );
+            indices.push(
+                dataset
+                    .create_index_builder(&["vector"], IndexType::Vector, &params)
+                    .name("vector_idx".to_owned())
+                    .fragments(vec![fragment.id() as u32])
+                    .execute_uncommitted()
+                    .await
+                    .unwrap(),
+            );
+        }
+        crate::index::frag_reuse_reader::tests::persist_fixture(&mut dataset, indices.clone())
+            .await;
+        let dataset = Dataset::open(dir.as_str()).await.unwrap();
+        let (started_tx, started) = mpsc::unbounded_channel();
+        let opens = Arc::new(ColdOpens {
+            gates: indices
+                .iter()
+                .map(|index| {
+                    (
+                        index.uuid,
+                        OpenGate {
+                            claimed: AtomicBool::new(false),
+                            release: Semaphore::new(0),
+                            fail: AtomicBool::new(false),
+                        },
+                    )
+                })
+                .collect(),
+            started: started_tx,
+            active: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+        });
+        let dataset =
+            Arc::new(dataset.with_object_store_wrappers([
+                Arc::new(ColdOpenWrapper(opens.clone())) as Arc<dyn WrappingObjectStore>,
+            ]));
+        Self {
+            _dir: dir,
+            dataset,
+            indices,
+            opens,
+            started,
+        }
+    }
+
+    fn exec(&self) -> ANNIvfPartitionExec {
+        let query = Query {
+            column: "vector".to_owned(),
+            key: Arc::new(Float32Array::from(vec![0.4, 0.6])),
+            k: 3,
+            lower_bound: None,
+            upper_bound: None,
+            minimum_nprobes: 2,
+            maximum_nprobes: Some(2),
+            search_effort: 0.5,
+            ef: None,
+            refine_factor: None,
+            metric_type: Some(DistanceType::L2),
+            use_index: true,
+            query_parallelism: 1,
+            dist_q_c: 0.0,
+            approx_mode: Default::default(),
+            segment_ef: Default::default(),
+            rq_graph_scoring: Default::default(),
+        };
+        ANNIvfPartitionExec::try_new(self.dataset.clone(), &self.indices, query).unwrap()
+    }
+
+    fn release(&self, segment: usize) {
+        self.opens.gates[&self.indices[segment].uuid]
+            .release
+            .add_permits(1);
+    }
+
+    async fn assert_recall(&self) {
+        let query = Float32Array::from(vec![0.4, 0.6]);
+        let actual = self
+            .dataset
+            .scan()
+            .nearest("vector", &query, 3)
+            .unwrap()
+            .minimum_nprobes(2)
+            .maximum_nprobes(2)
+            .project(&Vec::<String>::new())
+            .unwrap()
+            .with_row_id()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let expected = self
+            .dataset
+            .scan()
+            .nearest("vector", &query, 3)
+            .unwrap()
+            .use_index(false)
+            .project(&Vec::<String>::new())
+            .unwrap()
+            .with_row_id()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(actual.num_rows(), 3);
+        assert_eq!(
+            actual[ROW_ID].as_primitive::<UInt64Type>().values(),
+            expected[ROW_ID].as_primitive::<UInt64Type>().values()
+        );
+        for (actual, expected) in actual[DIST_COL]
+            .as_primitive::<Float32Type>()
+            .values()
+            .iter()
+            .zip(expected[DIST_COL].as_primitive::<Float32Type>().values())
+        {
+            assert!((actual - expected).abs() <= 1e-5);
+        }
+    }
+}
+
+fn context(concurrency: usize) -> Arc<TaskContext> {
+    Arc::new(
+        TaskContext::default()
+            .with_session_config(SessionConfig::new().with_target_partitions(concurrency)),
+    )
+}
+
+// Drive the actual ANN stream while waiting for an observable I/O event.
+// The timeout is a hang guard, never the assertion of relative performance.
+async fn while_pending<T>(
+    stream: &mut SendableRecordBatchStream,
+    event: impl Future<Output = T>,
+) -> T {
+    timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            value = event => value,
+            item = stream.next() => panic!("unexpected output while a preceding segment is blocked: {item:?}"),
+        }
+    }).await.expect("ANN stream did not reach the expected event")
+}
+
+fn metric(exec: &ANNIvfPartitionExec, name: &str) -> usize {
+    exec.metrics()
+        .unwrap()
+        .sum_by_name(name)
+        .map(|value| value.as_usize())
+        .unwrap_or(0)
+}
+
+fn batch_uuid(batch: &RecordBatch) -> Uuid {
+    Uuid::parse_str(batch[INDEX_UUID_COLUMN].as_string::<i32>().value(0)).unwrap()
+}
+
+#[rstest]
+#[case::shared_serial([0, 0, 0], 1)]
+#[case::shared_parallel([0, 0, 0], 2)]
+#[case::interleaved_serial([0, 1, 0], 1)]
+#[case::interleaved_parallel([0, 1, 0], 2)]
+#[tokio::test]
+async fn cold_opens_are_bounded_and_emit_before_the_group_finishes(
+    #[case] models: [usize; 3],
+    #[case] concurrency: usize,
+) {
+    let mut fixture = Fixture::new(models).await;
+    let exec = fixture.exec();
+    let mut stream = exec.execute(0, context(concurrency)).unwrap();
+    let mut started = HashSet::new();
+    for _ in 0..concurrency {
+        started.insert(
+            while_pending(&mut stream, fixture.started.recv())
+                .await
+                .unwrap(),
+        );
+    }
+    assert_eq!(
+        started,
+        fixture.indices[..concurrency]
+            .iter()
+            .map(|index| index.uuid)
+            .collect()
+    );
+    assert!(fixture.started.try_recv().is_err());
+    // In particular, segment 0 must emit without releasing the other members.
+    for i in 0..3 {
+        fixture.release(i);
+        let batch = timeout(Duration::from_secs(5), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch_uuid(&batch), fixture.indices[i].uuid);
+    }
+    assert!(stream.next().await.is_none());
+    assert_eq!(fixture.opens.active.load(Ordering::SeqCst), 0);
+    assert!(fixture.opens.peak.load(Ordering::SeqCst) <= concurrency);
+    let ranked = if models[1] == 0 { 2 } else { 4 };
+    assert_eq!(metric(&exec, PARTITIONS_RANKED_METRIC), ranked);
+
+    // Executing the same plan again must get fresh routing state, even warm.
+    let batches = exec
+        .execute(0, context(concurrency))
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(batches.len(), 3);
+    assert_eq!(metric(&exec, PARTITIONS_RANKED_METRIC), 2 * ranked);
+    fixture.assert_recall().await;
+}
+
+#[tokio::test]
+async fn cold_opens_preserve_segment_order_when_a_later_member_ranks_first() {
+    let mut fixture = Fixture::new([0, 0, 0]).await;
+    let exec = fixture.exec();
+    let mut stream = exec.execute(0, context(2)).unwrap();
+    for _ in 0..2 {
+        while_pending(&mut stream, fixture.started.recv())
+            .await
+            .unwrap();
+    }
+    fixture.release(1);
+    while_pending(&mut stream, async {
+        while metric(&exec, FIND_PARTITIONS_ELAPSED_METRIC) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(futures::poll!(stream.next()).is_pending());
+    fixture.release(0);
+    fixture.release(2);
+    let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(
+        batches.iter().map(batch_uuid).collect::<Vec<_>>(),
+        fixture
+            .indices
+            .iter()
+            .map(|index| index.uuid)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(metric(&exec, PARTITIONS_RANKED_METRIC), 2);
+    fixture.assert_recall().await;
+}
+
+#[tokio::test]
+async fn cold_open_failure_is_not_silently_skipped() {
+    let fixture = Fixture::new([0, 0, 0]).await;
+    let failed = fixture.indices[1].uuid;
+    fixture.opens.gates[&failed]
+        .fail
+        .store(true, Ordering::SeqCst);
+    for i in 0..3 {
+        fixture.release(i);
+    }
+    let error = fixture
+        .exec()
+        .execute(0, context(2))
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap_err();
+    assert!(matches!(error, DataFusionError::External(_)));
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("injected open failure for {failed}"))
+    );
+    assert_eq!(fixture.opens.active.load(Ordering::SeqCst), 0);
+    fixture.opens.gates[&failed]
+        .fail
+        .store(false, Ordering::SeqCst);
+    fixture.assert_recall().await;
+}
+
+#[tokio::test]
+async fn routing_errors_are_shared_without_retry_and_do_not_escape_the_execution() {
+    let fixture = Fixture::new([0, 0, 0]).await;
+    for i in 0..3 {
+        fixture.release(i);
+    }
+    let mut exec = fixture.exec();
+    exec.query.key = Arc::new(Float32Array::from(vec![0.4]));
+    let mut stream = exec.execute(0, context(2)).unwrap();
+    let mut first_error = None;
+    for _ in 0..3 {
+        let error = timeout(Duration::from_secs(5), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        let DataFusionError::Shared(error) = error else {
+            panic!("expected shared routing error: {error}");
+        };
+        assert!(matches!(error.as_ref(), DataFusionError::Execution(_)));
+        assert!(error.to_string().contains("different dimensions"));
+        if let Some(first) = &first_error {
+            assert!(Arc::ptr_eq(first, &error));
+        } else {
+            first_error = Some(error);
+        }
+    }
+    assert_eq!(metric(&exec, PARTITIONS_RANKED_METRIC), 2);
+    drop(stream);
+    exec.query.key = Arc::new(Float32Array::from(vec![0.4, 0.6]));
+    assert_eq!(
+        exec.execute(0, context(2))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(metric(&exec, PARTITIONS_RANKED_METRIC), 4);
+    fixture.assert_recall().await;
+}
+
+#[tokio::test]
+async fn dropping_the_stream_releases_blocked_cold_opens() {
+    let mut fixture = Fixture::new([0, 0, 0]).await;
+    let exec = fixture.exec();
+    let mut stream = exec.execute(0, context(2)).unwrap();
+    for _ in 0..2 {
+        while_pending(&mut stream, fixture.started.recv())
+            .await
+            .unwrap();
+    }
+    assert_eq!(fixture.opens.active.load(Ordering::SeqCst), 2);
+    drop(stream);
+    assert_eq!(fixture.opens.active.load(Ordering::SeqCst), 0);
+    for i in 0..3 {
+        fixture.release(i);
+    }
+    assert_eq!(
+        exec.execute(0, context(2))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(metric(&exec, PARTITIONS_RANKED_METRIC), 2);
+    fixture.assert_recall().await;
+}
