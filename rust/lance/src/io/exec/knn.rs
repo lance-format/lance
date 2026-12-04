@@ -69,7 +69,7 @@ use lance_linalg::distance::DistanceType;
 use lance_linalg::kernels::normalize_arrow;
 use lance_select::{RowAddrMask, RowAddrTreeMap};
 use lance_table::format::IndexMetadata;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OnceCell};
 use uuid::Uuid;
 
 use crate::dataset::Dataset;
@@ -157,7 +157,7 @@ async fn find_partitions_on_cpu(
         .map_err(|e| DataFusionError::Execution(format!("Failed to find partitions: {}", e)))
 }
 
-/// Holds the segments of one search to the contract of the first one opened:
+/// Holds the segments of one search to the contract of the first segment listed:
 /// merging distances ranked by different metrics or index types would rank
 /// part of the data by the wrong one, whichever path left them under one name.
 fn check_segment_contract(
@@ -194,7 +194,6 @@ fn normalize_query_for_index(index: &dyn VectorIndex, query: Query) -> DataFusio
 
 #[derive(Clone, Debug, PartialEq)]
 struct IvfRoutingGroup {
-    representative_uuid: Uuid,
     member_uuids: Vec<Uuid>,
 }
 
@@ -206,7 +205,6 @@ fn routing_groups(indices: &[IndexMetadata]) -> Vec<IvfRoutingGroup> {
     for index in indices {
         let Some(fingerprint) = CoarseQuantizerFingerprint::from_metadata(index) else {
             groups.push(IvfRoutingGroup {
-                representative_uuid: index.uuid,
                 member_uuids: vec![index.uuid],
             });
             continue;
@@ -217,7 +215,6 @@ fn routing_groups(indices: &[IndexMetadata]) -> Vec<IvfRoutingGroup> {
         } else {
             group_by_fingerprint.insert(fingerprint, groups.len());
             groups.push(IvfRoutingGroup {
-                representative_uuid: index.uuid,
                 member_uuids: vec![index.uuid],
             });
         }
@@ -1516,14 +1513,38 @@ impl ExecutionPlan for ANNIvfPartitionExec {
         let target_partitions = context.session_config().target_partitions();
         let query = self.query.clone();
         let ds = self.dataset.clone();
-        let routing_groups = self.routing_groups.clone();
         let metrics = Arc::new(AnnPartitionMetrics::new(&self.metrics, partition));
         metrics.deltas_searched.add(self.index_uuids.len());
         let metrics_clone = metrics.clone();
 
-        let concurrency = routing_groups.len().min(target_partitions).max(1);
-        let stream = stream::iter(routing_groups)
-            .map(move |group| {
+        // Share ranking, not index opens. Keep cells local to this execution so
+        // another query (or execution of this plan) cannot reuse its routing.
+        let mut routing_by_uuid = HashMap::with_capacity(self.index_uuids.len());
+        for group in &self.routing_groups {
+            let routing = Arc::new(OnceCell::new());
+            for uuid in &group.member_uuids {
+                routing_by_uuid.insert(*uuid, routing.clone());
+            }
+        }
+        let output_metrics = metrics.clone();
+        let segments = self
+            .index_uuids
+            .iter()
+            .map(|uuid| {
+                routing_by_uuid
+                    .get(uuid)
+                    .cloned()
+                    .map(|routing| (*uuid, routing))
+                    .ok_or_else(|| {
+                        DataFusionError::Internal(format!(
+                            "Missing IVF routing state for segment {uuid}"
+                        ))
+                    })
+            })
+            .collect::<DataFusionResult<Vec<_>>>()?;
+        let concurrency = self.index_uuids.len().min(target_partitions).max(1);
+        let stream = stream::iter(segments)
+            .map(move |(uuid, routing)| {
                 let query = query.clone();
                 let ds = ds.clone();
                 let metrics = metrics.clone();
@@ -1531,53 +1552,41 @@ impl ExecutionPlan for ANNIvfPartitionExec {
                     let index = {
                         let _open_timer =
                             IndexTimer::new(&metrics.index_metrics, IndexTiming::IndexOpen);
-                        ds.open_vector_index(
-                            &query.column,
-                            &group.representative_uuid,
-                            &metrics.index_metrics,
-                        )
-                        .await?
+                        ds.open_vector_index(&query.column, &uuid, &metrics.index_metrics)
+                            .await?
                     };
+                    // Routing identity does not establish index-type compatibility.
                     let contract = VectorQueryContract::of_index(index.as_ref());
-                    // Normalize cosine queries once before partition ranking.
-                    let query = normalize_query_for_index(index.as_ref(), query.clone())?;
-
-                    metrics.partitions_ranked.add(index.total_partitions());
-
-                    let (partitions, dist_q_c) = {
-                        let _timer = metrics.find_partitions_elapsed.timer();
-                        find_partitions_on_cpu(index, query.clone()).await?
-                    };
-
-                    let mut batches = Vec::with_capacity(group.member_uuids.len());
-                    for uuid in group.member_uuids {
-                        // A routing fingerprint does not establish index-type compatibility.
-                        let contract = if uuid == group.representative_uuid {
-                            contract
-                        } else {
-                            let _open_timer =
-                                IndexTimer::new(&metrics.index_metrics, IndexTiming::IndexOpen);
-                            let member = ds
-                                .open_vector_index(&query.column, &uuid, &metrics.index_metrics)
-                                .await?;
-                            VectorQueryContract::of_index(member.as_ref())
-                        };
-                        let batch = partition_batch(uuid, &partitions, &dist_q_c)?;
-                        metrics.baseline_metrics.record_output(batch.num_rows());
-                        batches.push((batch, uuid, contract));
-                    }
-                    Ok::<_, DataFusionError>(batches)
+                    // The first opened member computes routing; cache errors too
+                    // so waiting members do not retry a failed ranking.
+                    let (partitions, dist_q_c) = routing
+                        .get_or_init(|| {
+                            async {
+                                let query = normalize_query_for_index(index.as_ref(), query)?;
+                                metrics.partitions_ranked.add(index.total_partitions());
+                                let _timer = metrics.find_partitions_elapsed.timer();
+                                find_partitions_on_cpu(index, query).await
+                            }
+                            .map_err(Arc::new)
+                        })
+                        .await
+                        .as_ref()
+                        .map_err(|error| DataFusionError::Shared(error.clone()))?;
+                    let batch = partition_batch(uuid, partitions, dist_q_c)?;
+                    Ok::<_, DataFusionError>((batch, uuid, contract))
                 }
             })
             .buffered(concurrency)
-            .map_ok(|batches| stream::iter(batches.into_iter().map(Ok::<_, DataFusionError>)))
-            .try_flatten()
             .map({
-                // The first routing group starts with the first segment listed.
+                // Preserve the original segment order and contract baseline,
+                // without waiting for every member of a routing group.
                 let mut first = None;
                 move |opened| {
                     let (batch, uuid, contract) = opened?;
                     check_segment_contract(&mut first, uuid, contract)?;
+                    output_metrics
+                        .baseline_metrics
+                        .record_output(batch.num_rows());
                     Ok(batch)
                 }
             })
@@ -3528,7 +3537,6 @@ mod tests {
         let groups = routing_groups(&indices);
 
         assert_eq!(groups.len(), 4);
-        assert_eq!(groups[0].representative_uuid, first_uuid);
         assert_eq!(groups[0].member_uuids, vec![first_uuid, second_uuid]);
         assert_eq!(groups[1].member_uuids, vec![third_uuid]);
         assert_eq!(groups[2].member_uuids, vec![fourth_uuid]);
