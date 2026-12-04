@@ -996,6 +996,12 @@ impl Field {
                 DataType::Dictionary(other_key, other_value),
             ) if self_key == other_key && self_value == other_value => Ok(self.clone()),
             (DataType::Null, DataType::Null) => Ok(self.clone()),
+            // Unions are read whole, so they project as a unit like a leaf.
+            (self_dt @ DataType::Union(..), other_dt @ DataType::Union(..))
+                if self_dt == other_dt =>
+            {
+                Ok(self.clone())
+            }
             (DataType::FixedSizeBinary(self_width), DataType::FixedSizeBinary(other_width))
                 if self_width == other_width =>
             {
