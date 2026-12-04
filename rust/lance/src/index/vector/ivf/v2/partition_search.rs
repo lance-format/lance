@@ -168,18 +168,23 @@ where
     }
 }
 
+/// Score small single-task chunks inline instead of paying CPU-pool dispatch
+/// overhead (~100-600us on large-core-count machines).
+const INLINE_SCORING_BYTES: usize = 512 * 1024;
+
 /// Scores `chunk` into `heap` on the CPU pool. A chunk holding enough
 /// prepared bytes (see [`SCORING_TASK_BYTES`]) is split over concurrent
 /// tasks with heaps of their own, merged back to the `heap_capacity` best.
 async fn score_chunk(
     chunk: Vec<Box<dyn PreparedPartition>>,
-    heap: BinaryHeap<OrderedNode<u64>>,
+    mut heap: BinaryHeap<OrderedNode<u64>>,
     heap_capacity: usize,
     max_tasks: usize,
     scratch_pool: Arc<QueryScratchPool>,
     metrics: Arc<dyn MetricsCollector>,
 ) -> Result<BinaryHeap<OrderedNode<u64>>> {
     let bytes: Vec<usize> = chunk.iter().map(|prepared| prepared.size_bytes()).collect();
+    let total_bytes: usize = bytes.iter().sum();
     let task_bytes = *SCORING_TASK_BYTES;
     #[cfg(test)]
     let task_bytes = test_observation::current()
@@ -189,6 +194,15 @@ async fn score_chunk(
     #[cfg(test)]
     test_observation::record_chunk(&chunk, &ranges);
     if ranges.is_empty() {
+        return Ok(heap);
+    }
+    if ranges.len() == 1 && total_bytes <= INLINE_SCORING_BYTES {
+        scratch_pool.with_scratch(|scratch| -> Result<()> {
+            for prepared in chunk {
+                prepared.accumulate_topk(&mut heap, scratch, metrics.as_ref())?;
+            }
+            Ok(())
+        })?;
         return Ok(heap);
     }
     #[cfg(test)]

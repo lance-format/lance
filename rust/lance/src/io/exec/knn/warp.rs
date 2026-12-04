@@ -232,7 +232,7 @@ pub async fn warp_select(
     let indices = try_join_all(
         segments
             .iter()
-            .map(|segment| dataset.open_vector_index(column, &segment.uuid, metrics)),
+            .map(|segment| dataset.open_vector_index_for_query(column, &segment.uuid, metrics)),
     )
     .await?;
     // Each segment's centroids, cast to f32 once, and their squared norms.
