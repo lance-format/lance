@@ -338,24 +338,65 @@ impl Scanner {
     ) -> BoxFuture<'_, Result<DatasetRecordBatchStream>> {
         // Future intentionally boxed here to avoid large futures on the stack
         async move {
-            let plan = self.create_native_plan().await?;
-            // The scanner's optimized plan already owns its offsets and search limits.
-            // Cap the merged output so a limit pushed into a source cannot replace them.
-            let plan: Arc<dyn ExecutionPlan> = match output_limit {
-                None => plan,
-                Some(0) => Arc::new(EmptyExec::new(plan.schema())),
-                Some(cap) => Arc::new(GlobalLimitExec::new(
-                    into_single_partition(plan),
-                    0,
-                    Some(cap),
-                )),
-            };
-            Ok(DatasetRecordBatchStream::new(execute_plan(
-                plan,
-                self.execution_options(),
-            )?))
+            self.validate_options()?;
+            if let Some(batch) = self.try_direct_vector_search(output_limit).await? {
+                let schema = batch.schema();
+                let stream: SendableRecordBatchStream = match self.batch_size {
+                    Some(max_rows) if batch.num_rows() > max_rows => {
+                        let lazy_slices = futures::stream::unfold(
+                            (batch, 0usize),
+                            move |(batch, offset)| async move {
+                                let num_rows = batch.num_rows();
+                                if offset >= num_rows {
+                                    return None;
+                                }
+                                let len = max_rows.min(num_rows - offset);
+                                let slice = batch.slice(offset, len);
+                                Some((Ok(slice), (batch, offset + len)))
+                            },
+                        );
+                        Box::pin(
+                            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                                schema,
+                                lazy_slices,
+                            ),
+                        )
+                    }
+                    _ => Box::pin(
+                        datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                            schema,
+                            futures::stream::once(async move { Ok(batch) }),
+                        ),
+                    ),
+                };
+                return Ok(DatasetRecordBatchStream::new(stream));
+            }
+            self.try_into_planned_stream_with_output_limit(output_limit)
+                .await
         }
         .boxed()
+    }
+
+    pub(super) async fn try_into_planned_stream_with_output_limit(
+        &self,
+        output_limit: Option<usize>,
+    ) -> Result<DatasetRecordBatchStream> {
+        let plan = self.create_native_plan().await?;
+        // The scanner's optimized plan already owns its offsets and search limits.
+        // Cap the merged output so a limit pushed into a source cannot replace them.
+        let plan: Arc<dyn ExecutionPlan> = match output_limit {
+            None => plan,
+            Some(0) => Arc::new(EmptyExec::new(plan.schema())),
+            Some(cap) => Arc::new(GlobalLimitExec::new(
+                into_single_partition(plan),
+                0,
+                Some(cap),
+            )),
+        };
+        Ok(DatasetRecordBatchStream::new(execute_plan(
+            plan,
+            self.execution_options(),
+        )?))
     }
 
     pub(crate) async fn try_into_dfstream(
@@ -381,7 +422,11 @@ impl Scanner {
     }
 
     pub async fn try_into_batch(&self) -> Result<RecordBatch> {
-        let stream = self.try_into_stream().await?;
+        self.validate_options()?;
+        if let Some(batch) = self.try_direct_vector_search(None).await? {
+            return Ok(batch);
+        }
+        let stream = self.try_into_planned_stream_with_output_limit(None).await?;
         let schema = stream.schema();
         let batches = stream.try_collect::<Vec<_>>().await?;
         Ok(concat_batches(&schema, &batches)?)

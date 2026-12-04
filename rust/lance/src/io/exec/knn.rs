@@ -151,7 +151,7 @@ impl AnnIndexMetrics {
 /// wakeup latency (~200-600us on large multi-core hosts).
 const INLINE_FIND_PARTITIONS_ELEMENTS: usize = 262_144;
 
-async fn find_partitions_on_cpu(
+pub async fn find_partitions_on_cpu(
     index: Arc<dyn VectorIndex>,
     query: Query,
 ) -> DataFusionResult<(UInt32Array, Float32Array)> {
@@ -163,6 +163,17 @@ async fn find_partitions_on_cpu(
     spawn_cpu(move || index.find_partitions(&query))
         .await
         .map_err(|e| DataFusionError::Execution(format!("Failed to find partitions: {}", e)))
+}
+
+pub async fn apply_auto_probe_policy(
+    query: &mut Query,
+    index: &dyn VectorIndex,
+    prefilter: &dyn PreFilter,
+    q_c_dists: &[f32],
+) -> DataFusionResult<()> {
+    let policy = AutoProbePolicy::from_env(query, index, prefilter, prefilter).await?;
+    policy.apply(query, q_c_dists, index.metric_type());
+    Ok(())
 }
 
 /// Holds the segments of one search to the contract of the first one opened:
@@ -187,7 +198,7 @@ fn check_segment_contract(
     }
 }
 
-fn normalize_query_for_index(index: &dyn VectorIndex, query: Query) -> DataFusionResult<Query> {
+pub fn normalize_query_for_index(index: &dyn VectorIndex, query: Query) -> DataFusionResult<Query> {
     if index.metric_type() != DistanceType::Cosine {
         return Ok(query);
     }
