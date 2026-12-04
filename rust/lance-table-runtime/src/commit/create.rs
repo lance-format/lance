@@ -88,13 +88,16 @@ pub async fn commit_new_dataset(
         let source_manifest_location = commit_handler
             .resolve_version_location(&source_base_path, *ref_version, &source_store.inner)
             .await?;
-        let source_manifest = Table::load_manifest(
+        let mut source_manifest = Table::load_manifest(
             source_store,
             &source_manifest_location,
             ref_path.as_str(),
             &session,
         )
         .await?;
+        // A clone starts with no leases, so the source's neither carry over
+        // nor gate the clone.
+        source_manifest.set_retention_leases(Vec::new());
         ensure_can_write_manifest(&source_manifest)?;
 
         // Prepare the cloned index metadata now: an uncloneable tagged FRI

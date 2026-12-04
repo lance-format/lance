@@ -10,7 +10,7 @@ use lance_table::feature_flags::ensure_can_write_manifest;
 use lance_table::format::{DETACHED_VERSION_MASK, Manifest, operation_may_change_schema, pb};
 use lance_table::io::commit::{CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme};
 use lance_table::transaction::{
-    FragReuseUpdate, Operation, Transaction, canonicalize_non_reusable_field_ids,
+    FragReuseUpdate, ManifestBuild, Operation, Transaction, canonicalize_non_reusable_field_ids,
     validate_detached_non_reusable_field_ids, validate_non_reusable_field_id_transition,
     validate_operation,
 };
@@ -74,6 +74,18 @@ async fn do_commit_detached_transaction(
              fragment reuse entry; commit the rewrite on the main version chain",
         ));
     }
+    if matches!(
+        transaction.operation,
+        Operation::AcquireLease { .. }
+            | Operation::RenewLease { .. }
+            | Operation::ReleaseLease { .. }
+    ) {
+        return Err(Error::invalid_input(format!(
+            "{} cannot be committed detached: retention leases live only on the main \
+             version chain",
+            transaction.operation.name()
+        )));
+    }
     let pb_transaction = pb::Transaction::try_from(transaction)?;
     let inline_transaction = hooks.inlines_transaction(
         pb_transaction.encoded_len(),
@@ -130,15 +142,23 @@ async fn do_commit_detached_transaction(
                     hooks.index,
                 )
                 .await?;
-                let (manifest, mut indices) = transaction.build_manifest_prepared(
-                    Some(dataset.manifest.as_ref()),
-                    prepared,
-                    &transaction_file,
-                    &attempt_build_config,
-                    None,
-                )?;
+                let ManifestBuild::Write(manifest, mut indices) = transaction
+                    .build_manifest_prepared(
+                        Some(dataset.manifest.as_ref()),
+                        prepared,
+                        &transaction_file,
+                        &attempt_build_config,
+                        None,
+                    )?
+                else {
+                    return Err(Error::internal(format!(
+                        "detached {} built no manifest; only lease operations, which are \
+                         refused above, can leave the manifest unchanged",
+                        transaction.operation.name()
+                    )));
+                };
                 finish_built_manifest(dataset, transaction, &mut indices).await?;
-                (manifest, indices)
+                (*manifest, indices)
             }
         };
 
@@ -162,6 +182,9 @@ async fn do_commit_detached_transaction(
         .await?;
 
         manifest.version = random_version;
+        // Detached manifests are outside the retention window, so they
+        // neither carry leases nor fence writers with the lease flag.
+        manifest.set_retention_leases(Vec::new());
 
         // recompute_stats is always false so far because detached manifests are newer than
         // the old stats bug.
