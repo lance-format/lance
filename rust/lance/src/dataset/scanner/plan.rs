@@ -321,6 +321,16 @@ impl Scanner {
     ) -> BoxFuture<'_, Result<DatasetRecordBatchStream>> {
         // Future intentionally boxed here to avoid large futures on the stack
         async move {
+            if let Some(batch) = self.try_direct_vector_search(output_limit).await? {
+                let schema = batch.schema();
+                let stream = Box::pin(
+                    datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                        schema,
+                        futures::stream::once(async move { Ok(batch) }),
+                    ),
+                );
+                return Ok(DatasetRecordBatchStream::new(stream));
+            }
             let plan = self.create_native_plan().await?;
             // The scanner's optimized plan already owns its offsets and search limits.
             // Cap the merged output so a limit pushed into a source cannot replace them.
@@ -364,6 +374,9 @@ impl Scanner {
     }
 
     pub async fn try_into_batch(&self) -> Result<RecordBatch> {
+        if let Some(batch) = self.try_direct_vector_search(None).await? {
+            return Ok(batch);
+        }
         let stream = self.try_into_stream().await?;
         let schema = stream.schema();
         let batches = stream.try_collect::<Vec<_>>().await?;

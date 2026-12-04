@@ -7036,6 +7036,7 @@ async fn test_hnsw_prefix_graph_loads_without_dropped_rows() {
         original.raw_cache.clone(),
         original.io_parallelism,
         original.rq_search_cache.clone(),
+        None,
         original.origin_latency,
     )
     .unwrap();
