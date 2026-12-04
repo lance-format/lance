@@ -16,9 +16,11 @@ use lance_index::scalar::inverted::query::{
     FtsQuery, FtsSearchParams, Operator, Tokens, uses_fuzzy_expansion,
 };
 use lance_index::scalar::inverted::{
-    DOC_INDEX_COL, InvertedIndex, MemBM25Scorer, PreparedBm25Query, SCORE_COL, prepare_bm25_query,
+    DOC_INDEX_COL, InvertedIndex, MemBM25Scorer, PreparedBm25Query, SCORE_COL,
+    prepare_bm25_query_with_operator,
 };
 
+use super::segments::RowAddrToRowId;
 use super::selection::FtsIndexMetrics;
 
 #[derive(Clone)]
@@ -38,7 +40,15 @@ impl PreparedMatch {
         base_scorer: Option<Arc<MemBM25Scorer>>,
     ) -> Result<Self> {
         let query = Arc::new(
-            prepare_bm25_query(indices, tokens, &params, Some(metrics), base_scorer).await?,
+            prepare_bm25_query_with_operator(
+                indices,
+                tokens,
+                &params,
+                operator,
+                Some(metrics),
+                base_scorer,
+            )
+            .await?,
         );
         Ok(Self {
             query,
@@ -50,8 +60,34 @@ impl PreparedMatch {
 
 pub(super) fn scored_documents_batch(
     schema: SchemaRef,
-    documents: Vec<ScoredDoc>,
+    mut documents: Vec<ScoredDoc>,
+    row_addr_to_row_id: Option<&RowAddrToRowId>,
+    limit: Option<usize>,
 ) -> Result<RecordBatch> {
+    if let Some(translate) = row_addr_to_row_id {
+        documents.retain_mut(|document| match translate(document.row_id) {
+            Some(row_id) => {
+                document.row_id = row_id;
+                true
+            }
+            None => false,
+        });
+        // Selection ranked ties by stored row address; the plan above orders by
+        // `_rowid`. Restore that order before applying the caller's limit, or
+        // paging a tie skips and repeats rows -- see
+        // `finalize_row_ids_and_scores` for the full account.
+        documents.sort_by(|left, right| {
+            right
+                .score
+                .0
+                .partial_cmp(&left.score.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| left.row_id.cmp(&right.row_id))
+        });
+        if let Some(limit) = limit {
+            documents.truncate(limit);
+        }
+    }
     let row_ids = UInt64Array::from_iter_values(documents.iter().map(|document| document.row_id));
     let scores = Float32Array::from_iter_values(documents.iter().map(|document| document.score.0));
     let mut columns = vec![Arc::new(row_ids) as Arc<dyn Array>];
@@ -151,6 +187,8 @@ pub(super) fn batch_scored_document_keys_sum_scores(
 pub(super) fn document_key_scores_batch(
     schema: SchemaRef,
     values: impl IntoIterator<Item = (DocumentKey, f32)>,
+    row_addr_to_row_id: Option<&RowAddrToRowId>,
+    limit: Option<usize>,
 ) -> Result<RecordBatch> {
     scored_documents_batch(
         schema,
@@ -158,6 +196,8 @@ pub(super) fn document_key_scores_batch(
             .into_iter()
             .map(|(key, score)| ScoredDoc::with_doc_index(key.row_id, key.doc_index, score))
             .collect(),
+        row_addr_to_row_id,
+        limit,
     )
 }
 

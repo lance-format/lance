@@ -43,6 +43,8 @@ use url::Url;
 
 use super::local::LocalObjectReader;
 #[cfg(target_os = "linux")]
+use crate::direct::DirectObjectReader;
+#[cfg(target_os = "linux")]
 use crate::uring::{UringCurrentThreadReader, UringReader};
 pub mod copy_diagnostics;
 #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
@@ -119,6 +121,8 @@ pub const DEFAULT_LOCAL_IO_PARALLELISM: usize = 8;
 // Cloud disks often need many many threads to saturate the network
 pub const DEFAULT_CLOUD_IO_PARALLELISM: usize = 64;
 
+const LIST_MAX_RETRIES: usize = 5;
+
 /// State observed for one bulk copy. Streamed byte counts advance after the
 /// destination writer accepts a chunk, which may still be buffered locally.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -166,6 +170,15 @@ const DEFAULT_LOCAL_BLOCK_SIZE: usize = 4 * 1024; // 4KB block size
     feature = "goosefs",
 ))]
 const DEFAULT_CLOUD_BLOCK_SIZE: usize = 64 * 1024; // 64KB block size
+
+/// Minimum IOP size for `file+direct://` stores, so that a data page up to this
+/// size is read as a single zero-copy read instead of being split.
+///
+/// A page is about as large as the arrays the writer hands a column: file
+/// format 2.0 splits them at `max_page_bytes` (32 MiB by default), while
+/// 2.1 and later produced 64 MiB pages from 64 MiB write batches. 64 MiB covers
+/// what we observed; larger pages are split as on any other store.
+pub const DIRECT_IO_MIN_IOP_SIZE: u64 = 64 * 1024 * 1024;
 
 pub static DEFAULT_MAX_IOP_SIZE: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
     std::env::var("LANCE_MAX_IOP_SIZE")
@@ -1285,7 +1298,7 @@ impl ObjectStore {
 
     /// Returns true if the object store pointed to a local file system.
     pub fn is_local(&self) -> bool {
-        self.scheme == "file" || self.scheme == "file+uring"
+        self.scheme == "file" || self.scheme == "file+uring" || self.scheme == "file+direct"
     }
 
     /// Returns true when object paths directly encode absolute local filesystem paths.
@@ -1465,6 +1478,13 @@ impl ObjectStore {
         true
     }
 
+    /// Whether reads from this store use direct I/O (`file+direct://`): each
+    /// read is one `O_DIRECT` read returned as a zero-copy buffer, so
+    /// splitting a request into smaller reads only adds a reassembly copy.
+    pub fn is_direct_io(&self) -> bool {
+        self.scheme == "file+direct"
+    }
+
     /// Whether this object store prefers the lite scheduler.
     ///
     /// The lite scheduler is designed for backends like io_uring where
@@ -1542,7 +1562,17 @@ impl ObjectStore {
     pub fn io_parallelism(&self) -> usize {
         self.io_parallelism
             .override_value()
-            .unwrap_or(self.io_parallelism.default)
+            .unwrap_or(self.default_io_parallelism())
+    }
+
+    /// Return the provider's default I/O parallelism before store and environment overrides.
+    ///
+    /// ```
+    /// # use lance_io::object_store::{ObjectStore, DEFAULT_LOCAL_IO_PARALLELISM};
+    /// assert_eq!(ObjectStore::local().default_io_parallelism(), DEFAULT_LOCAL_IO_PARALLELISM);
+    /// ```
+    pub fn default_io_parallelism(&self) -> usize {
+        self.io_parallelism.default
     }
 
     pub(crate) fn scheduler_error_mode(&self) -> SchedulerErrorMode {
@@ -1683,6 +1713,17 @@ impl ObjectStore {
                 .await
             }
             #[cfg(target_os = "linux")]
+            "file+direct" if self.has_direct_local_paths() => {
+                DirectObjectReader::open_with_tracker(
+                    path,
+                    self.block_size,
+                    None,
+                    Arc::new(self.io_tracker.clone()),
+                    io_parallelism,
+                )
+                .await
+            }
+            #[cfg(target_os = "linux")]
             "file+uring" if self.has_direct_local_paths() => {
                 // Check if current-thread mode enabled
                 let use_current_thread = std::env::var("LANCE_URING_CURRENT_THREAD")
@@ -1728,11 +1769,31 @@ impl ObjectStore {
     /// This size may either have been retrieved from a list operation or
     /// cached metadata. By passing in the known size, we can skip a HEAD / metadata
     /// call.
+    #[deprecated(note = "Use `open_with_size_u64` to pass the full file length")]
     pub async fn open_with_size(&self, path: &Path, known_size: usize) -> Result<Box<dyn Reader>> {
+        self.open_with_size_u64(path, known_size as u64).await
+    }
+
+    /// Open a reader using the known byte length, including files larger than the address space.
+    ///
+    /// ```
+    /// # use lance_io::object_store::ObjectStore;
+    /// # use object_store::path::Path;
+    /// # async fn example(store: &ObjectStore, path: &Path) -> lance_core::Result<()> {
+    /// let reader = store.open_with_size_u64(path, (1u64 << 32) + 8).await?;
+    /// let tail = reader.get_range_u64((1u64 << 32)..(1u64 << 32) + 8).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn open_with_size_u64(
+        &self,
+        path: &Path,
+        known_size: u64,
+    ) -> Result<Box<dyn Reader>> {
         let io_parallelism = self.io_parallelism();
         // If we know the file is really small, we can read the whole thing
         // as a single request.
-        if known_size <= self.block_size {
+        if known_size <= self.block_size.min(isize::MAX as usize) as u64 {
+            let known_size = known_size as usize;
             let reader = if self.is_cloud() {
                 SmallReader::new_with_transport_stats(
                     self.inner.clone(),
@@ -1754,6 +1815,17 @@ impl ObjectStore {
         match self.scheme.as_str() {
             "file" if self.has_direct_local_paths() => {
                 LocalObjectReader::open_with_tracker(
+                    path,
+                    self.block_size,
+                    Some(known_size),
+                    Arc::new(self.io_tracker.clone()),
+                    io_parallelism,
+                )
+                .await
+            }
+            #[cfg(target_os = "linux")]
+            "file+direct" if self.has_direct_local_paths() => {
+                DirectObjectReader::open_with_tracker(
                     path,
                     self.block_size,
                     Some(known_size),
@@ -1790,7 +1862,7 @@ impl ObjectStore {
                 }
             }
             _ => Ok(Box::new(
-                CloudObjectReader::new(
+                CloudObjectReader::new_with_size_u64(
                     self.inner.clone(),
                     path.clone(),
                     self.block_size,
@@ -1814,7 +1886,7 @@ impl ObjectStore {
     /// # use object_store::path::Path;
     /// # async fn example(store: &ObjectStore, path: &Path) -> lance_core::Result<()> {
     /// let reader = store.open_with_expected_size(path, 1024).await?;
-    /// let bytes = reader.get_range(0..16).await?;
+    /// let bytes = reader.get_range_u64(0..16).await?;
     /// # Ok(())
     /// # }
     /// ```
@@ -1824,7 +1896,7 @@ impl ObjectStore {
         expected_size: u64,
     ) -> Result<Box<dyn Reader>> {
         self.io_parallelism();
-        if expected_size <= self.block_size as u64 {
+        if expected_size <= self.block_size.min(isize::MAX as usize) as u64 {
             let reader = SmallReader::open_with_expected_size(
                 self.inner.clone(),
                 path.clone(),
@@ -1840,12 +1912,7 @@ impl ObjectStore {
                 "object at '{path}' has {actual_size} bytes, checkpoint expects {expected_size}"
             )));
         }
-        let size = usize::try_from(actual_size).map_err(|_| {
-            Error::invalid_input(format!(
-                "object at '{path}' is too large for this platform: {actual_size} bytes"
-            ))
-        })?;
-        self.open_with_size(path, size).await
+        self.open_with_size_u64(path, actual_size).await
     }
 
     /// Create an [ObjectWriter] from local [std::path::Path]
@@ -1925,6 +1992,33 @@ impl ObjectStore {
     /// Read an object directly, preserving request and body errors separately.
     pub async fn read_object(&self, path: &Path) -> object_store::Result<object_store::GetResult> {
         self.inner.get(path).await
+    }
+
+    /// Open a validated byte range and its metadata from the same response.
+    /// A failed body resumes within the configured retry budget when a
+    /// supported object validator can pin the remaining bytes.
+    ///
+    /// ```
+    /// # use lance_io::object_store::ObjectStore;
+    /// # use object_store::path::Path;
+    /// # async fn read(store: &ObjectStore, path: &Path) -> object_store::Result<()> {
+    /// let (meta, range, body) = store.read_object_stream(path, Default::default()).await?;
+    /// assert_eq!(range, 0..meta.size);
+    /// # drop(body);
+    /// # Ok(()) }
+    /// ```
+    pub async fn read_object_stream(
+        &self,
+        path: &Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<(ObjectMeta, Range<u64>, crate::traits::ByteStream)> {
+        crate::object_reader::read_stream_with_meta(
+            self.inner.clone(),
+            path,
+            options,
+            self.download_retry_count,
+        )
+        .await
     }
 
     /// Publish a payload without buffering it through a Lance writer.
@@ -2475,7 +2569,9 @@ impl ObjectStore {
             stream_copy_error("source open", source_path, destination_path, source)
         })?;
         let source_size = diagnostics
-            .run(CopyOperation::SourceMetadata, reader.size())
+            .run(CopyOperation::SourceMetadata, async {
+                crate::traits::checked_usize(reader.size_u64().await?)
+            })
             .await
             .map_err(|source| {
                 stream_copy_error("source metadata", source_path, destination_path, source)
@@ -2510,7 +2606,7 @@ impl ObjectStore {
                         start: range.start,
                         end: range.end,
                     },
-                    reader.get_range(range),
+                    reader.get_range_u64(range.start as u64..range.end as u64),
                 )
             };
             let mut current_bytes = read_range(first_range).await.map_err(|source| {
@@ -2673,9 +2769,10 @@ impl ObjectStore {
             // and the streamed copy, avoiding a separate HEAD request.
             let reader = self.open(from).await?;
             let size = diagnostics
-                .run(CopyOperation::SourceMetadata, reader.size())
-                .await? as u64;
+                .run(CopyOperation::SourceMetadata, reader.size_u64())
+                .await?;
             if size > max_single_copy {
+                crate::traits::checked_usize(size)?;
                 let mut writer = self.create_with_diagnostics(to, diagnostics).await?;
                 copy_reader_with_progress(
                     writer.as_mut(),
@@ -2738,7 +2835,7 @@ impl ObjectStore {
         path: Option<Path>,
     ) -> Pin<Box<dyn Stream<Item = Result<ObjectMeta>> + Send>> {
         Box::pin(
-            ListRetryStream::new(self.inner.clone(), path, 5)
+            ListRetryStream::new(self.inner.clone(), path, LIST_MAX_RETRIES)
                 .with_lexical_ordering(self.list_is_lexically_ordered)
                 .map(|m| m.map_err(|e| e.into())),
         )
@@ -2914,10 +3011,12 @@ impl ObjectStore {
     /// Convenience function open a reader and make a single request
     ///
     /// If you will be making multiple requests to the path it is more efficient to call [`Self::open`]
-    /// and then call [`Reader::get_range`] multiple times.
+    /// and then call [`Reader::get_range_u64`] multiple times.
     pub async fn read_one_range(&self, path: &Path, range: Range<usize>) -> Result<Bytes> {
         let reader = self.open(path).await?;
-        Ok(reader.get_range(range).await?)
+        Ok(reader
+            .get_range_u64(range.start as u64..range.end as u64)
+            .await?)
     }
 }
 
@@ -3802,8 +3901,8 @@ mod tests {
 
     async fn read_from_store(store: &ObjectStore, path: &Path) -> Result<String> {
         let test_file_store = store.open(path).await.unwrap();
-        let size = test_file_store.size().await.unwrap();
-        let bytes = test_file_store.get_range(0..size).await.unwrap();
+        let size = test_file_store.size_u64().await.unwrap();
+        let bytes = test_file_store.get_range_u64(0..size).await.unwrap();
         let contents = String::from_utf8(bytes.to_vec()).unwrap();
         Ok(contents)
     }
@@ -4003,7 +4102,7 @@ mod tests {
         );
         assert_eq!(
             mem_store
-                .open_with_size(&path, 1024 * 1024)
+                .open_with_size_u64(&path, 1024 * 1024)
                 .await
                 .unwrap()
                 .io_parallelism(),
@@ -4054,7 +4153,7 @@ mod tests {
                     store.open(&path).await.unwrap();
                 }
                 "small_reader" => {
-                    store.open_with_size(&path, 1).await.unwrap();
+                    store.open_with_size_u64(&path, 1).await.unwrap();
                 }
                 "verified_small_reader" => {
                     store.open_with_expected_size(&path, 1).await.unwrap();
@@ -4117,7 +4216,7 @@ mod tests {
         assert_eq!(store.open(&path).await.unwrap().io_parallelism(), 3);
         assert_eq!(
             store
-                .open_with_size(&path, store.block_size() + 1)
+                .open_with_size_u64(&path, store.block_size() as u64 + 1)
                 .await
                 .unwrap()
                 .io_parallelism(),
@@ -4679,7 +4778,7 @@ mod tests {
                 b"wrapped".as_slice()
             );
             assert_eq!(
-                view.open_with_size(&source, 7)
+                view.open_with_size_u64(&source, 7)
                     .await
                     .unwrap()
                     .get_all()
@@ -4905,7 +5004,7 @@ mod tests {
                 .open(&path)
                 .await
                 .unwrap()
-                .get_range(0..4)
+                .get_range_u64(0..4)
                 .await
                 .unwrap()
                 .as_ref(),
@@ -5001,7 +5100,7 @@ mod tests {
         Writer::shutdown(&mut writer).await.unwrap();
 
         let reader = ObjectStore::open_local(&file_path).await.unwrap();
-        let buf = reader.get_range(0..5).await.unwrap();
+        let buf = reader.get_range_u64(0..5).await.unwrap();
         assert_eq!(buf.as_ref(), b"LOCAL");
     }
 

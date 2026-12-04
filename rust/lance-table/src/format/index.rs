@@ -203,7 +203,11 @@ impl IndexDetailsType {
             ZoneMap | BloomFilter | Fm | ListElement => Some(0),
             BTree | Bitmap | NGram | RTree | MinHashLsh | Json => Some(1),
             LabelList => Some(2),
-            Inverted | Vector => None,
+            // Inverted's versions 1-3 are posting-list format capability
+            // bumps unrelated to domain; see
+            // `lance_index::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION`.
+            Inverted => Some(4),
+            Vector => None,
         }
     }
 }
@@ -382,7 +386,7 @@ impl IndexMetadata {
     /// fragments, rather than just losing coverage of them until rebuilt.
     ///
     /// Of the address-domain types, BTree, Bitmap, LabelList, ListElement, NGram,
-    /// RTree and MinHash LSH's indexes support this today
+    /// RTree, MinHash LSH and Inverted's indexes support this today
     /// (`ScalarIndexPlugin::can_remap`); ZoneMap, BloomFilter and FM cannot remap. This gate recognizes the
     /// supported built-in address-domain formats without opening index files.
     pub fn supports_eager_remap(&self) -> bool {
@@ -398,6 +402,7 @@ impl IndexMetadata {
                         | IndexDetailsType::NGram
                         | IndexDetailsType::RTree
                         | IndexDetailsType::MinHashLsh
+                        | IndexDetailsType::Inverted
                 )
             ) && kind
                 .and_then(IndexDetailsType::row_address_version)
@@ -1497,7 +1502,6 @@ mod tests {
     #[case::bitmap_alias("type.googleapis.com/LANCE.INDEX.PB.BITMAPINDEXDETAILS", false, true)]
     #[case::label_list("type.googleapis.com/lance.table.LabelListIndexDetails", false, true)]
     #[case::ngram("type.googleapis.com/lance.table.NGramIndexDetails", false, true)]
-    #[case::inverted("type.googleapis.com/lance.table.InvertedIndexDetails", false, true)]
     #[case::vector("type.googleapis.com/lance.index.pb.VectorIndexDetails", false, true)]
     #[case::vector_legacy("type.googleapis.com/lance.index.VectorIndexDetails", false, true)]
     #[case::json_without_target(
@@ -1541,6 +1545,7 @@ mod tests {
     #[case::minhash_lsh("type.googleapis.com/lance.index.pb.MinHashLshIndexDetails", 1, true)]
     #[case::bitmap("type.googleapis.com/lance.table.BitmapIndexDetails", 1, true)]
     #[case::label_list("type.googleapis.com/lance.table.LabelListIndexDetails", 2, true)]
+    #[case::inverted("type.googleapis.com/lance.table.InvertedIndexDetails", 4, true)]
     fn test_results_are_row_addrs_is_version_gated(
         #[case] type_url: &str,
         #[case] addr_domain_version: i32,
