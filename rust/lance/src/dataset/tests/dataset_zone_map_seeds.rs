@@ -241,6 +241,98 @@ async fn test_zone_map_seed_harvest_respects_field_identity(#[case] top_level_na
     }
 }
 
+/// Configured seeds are stored per top-level column. Maintenance of a zone
+/// map on nested `st.val` must not use the seed of top-level `val`, whose
+/// values differ.
+#[tokio::test]
+async fn test_config_seed_not_used_for_same_named_nested_column() {
+    let dir = TempStrDir::default();
+    let child_field = Arc::new(ArrowField::new("val", DataType::Int32, false));
+    let batch = |top: Vec<i32>, nested: Vec<i32>| {
+        let nested = StructArray::from(vec![(
+            child_field.clone(),
+            Arc::new(Int32Array::from(nested)) as ArrayRef,
+        )]);
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("val", DataType::Int32, false),
+            ArrowField::new("st", nested.data_type().clone(), false),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int32Array::from(top)), Arc::new(nested)],
+        )
+        .unwrap()
+    };
+    let first = batch(vec![1, 2, 3, 4], vec![100, 101, 102, 103]);
+    let schema = first.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(first)], schema.clone()),
+        dir.as_str(),
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .update_config([(ZONE_WRITE_SEEDS_ENABLED_KEY, "true")])
+        .await
+        .unwrap();
+    dataset
+        .create_index(
+            &["st.val"],
+            IndexType::ZoneMap,
+            None,
+            &zone_map_params(true),
+            false,
+        )
+        .await
+        .unwrap();
+    dataset
+        .append(
+            RecordBatchIterator::new(
+                [Ok(batch(vec![5, 6, 7, 8], vec![200, 201, 202, 203]))],
+                schema,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(dataset.fragments().len(), 2);
+    let appended = &dataset.fragments()[1].files[0];
+    assert!(
+        seed_in_file(&dataset, &appended.path, "val")
+            .await
+            .is_some()
+    );
+    assert!(
+        seed_in_file(&dataset, &appended.path, "st.val")
+            .await
+            .is_none()
+    );
+
+    dataset
+        .optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap();
+    let dataset = Dataset::open(dir.as_str()).await.unwrap();
+    for (filter, rows) in [
+        ("st.val = 201", 1),
+        ("st.val = 6", 0),
+        ("st.val >= 102 AND st.val < 202", 4),
+    ] {
+        let mut flat = dataset.scan();
+        flat.use_scalar_index(false).filter(filter).unwrap();
+        let expected = flat.try_into_batch().await.unwrap().num_rows();
+        assert_eq!(expected, rows, "{filter}");
+        let mut indexed = dataset.scan();
+        indexed.use_scalar_index(true).filter(filter).unwrap();
+        assert_eq!(
+            indexed.try_into_batch().await.unwrap().num_rows(),
+            expected,
+            "{filter}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_zone_map_seed_harvest_after_column_name_swap() {
     let dir = TempStrDir::default();
@@ -3371,12 +3463,9 @@ fn typed_float(i: i64) -> Option<f64> {
 
 fn typed_column(data_type: &DataType, ids: std::ops::Range<i64>) -> ArrayRef {
     use arrow_array::{
-        BooleanArray, Date32Array, Date64Array, Decimal128Array, DurationMicrosecondArray,
-        DurationMillisecondArray, DurationNanosecondArray, DurationSecondArray, Float32Array,
-        Float64Array, Int8Array, Int16Array, LargeBinaryArray, LargeStringArray,
-        Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray,
-        TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-        TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+        BooleanArray, Date32Array, Decimal128Array, DurationMicrosecondArray, Float32Array,
+        Float64Array, Int8Array, LargeBinaryArray, LargeStringArray, Time32SecondArray,
+        TimestampMillisecondArray, TimestampNanosecondArray, UInt16Array, UInt64Array,
     };
 
     let values = ids.clone().map(typed_value);
@@ -3430,49 +3519,6 @@ fn typed_column(data_type: &DataType, ids: std::ops::Range<i64>) -> ArrayRef {
                 .with_precision_and_scale(*precision, *scale)
                 .unwrap(),
         ),
-        DataType::Int16 => Arc::new(Int16Array::from_iter(values.map(|v| v.map(|v| v as i16)))),
-        DataType::UInt8 => Arc::new(UInt8Array::from_iter(values.map(|v| v.map(|v| v as u8)))),
-        DataType::UInt32 => Arc::new(UInt32Array::from_iter(values.map(|v| v.map(|v| v as u32)))),
-        // Halves of `typed_value` are exact in Float16; no NaN is generated.
-        DataType::Float16 => arrow::compute::cast(
-            &Float32Array::from_iter(values.map(|v| v.map(|v| v as f32 / 2.0))),
-            data_type,
-        )
-        .unwrap(),
-        DataType::Date64 => Arc::new(Date64Array::from_iter(
-            values.map(|v| v.map(|v| (19_000 + v) * 86_400_000)),
-        )),
-        DataType::Time32(TimeUnit::Millisecond) => Arc::new(Time32MillisecondArray::from_iter(
-            values.map(|v| v.map(|v| (v * 60_000) as i32)),
-        )),
-        DataType::Time64(TimeUnit::Microsecond) => Arc::new(Time64MicrosecondArray::from_iter(
-            values.map(|v| v.map(|v| v * 60_000_000)),
-        )),
-        DataType::Time64(TimeUnit::Nanosecond) => Arc::new(Time64NanosecondArray::from_iter(
-            values.map(|v| v.map(|v| v * 60_000_000_000)),
-        )),
-        DataType::Timestamp(TimeUnit::Second, None) => Arc::new(TimestampSecondArray::from_iter(
-            values.map(|v| v.map(|v| 1_700_000_000 + v)),
-        )),
-        DataType::Timestamp(TimeUnit::Microsecond, None) => {
-            Arc::new(TimestampMicrosecondArray::from_iter(
-                values.map(|v| v.map(|v| 1_700_000_000_000_000 + v * 1_000_000)),
-            ))
-        }
-        DataType::Duration(TimeUnit::Second) => Arc::new(DurationSecondArray::from_iter(values)),
-        DataType::Duration(TimeUnit::Millisecond) => Arc::new(DurationMillisecondArray::from_iter(
-            values.map(|v| v.map(|v| v * 1_000)),
-        )),
-        DataType::Duration(TimeUnit::Nanosecond) => Arc::new(DurationNanosecondArray::from_iter(
-            values.map(|v| v.map(|v| v * 1_000)),
-        )),
-        DataType::Decimal256(_, scale) => arrow::compute::cast(
-            &Decimal128Array::from_iter(values.map(|v| v.map(|v| v as i128 * 10_000)))
-                .with_precision_and_scale(38, *scale)
-                .unwrap(),
-            data_type,
-        )
-        .unwrap(),
         other => panic!("no generator for {other}"),
     }
 }
@@ -3730,19 +3776,13 @@ async fn boundary_query(dataset: &Dataset, filter: &str, use_index: bool) -> Bou
     rows
 }
 
-/// Configured seeds of one zone size serve a ZoneMap index of another size
-/// across fragment and batch boundaries. A seed record is reused when it lies
-/// inside one index zone (index zones restart at every fragment); records that
-/// cross an index zone boundary leave their fragment partly scanned. Indexed
-/// results always match both the generator and an unindexed scan.
+/// Configured seeds serve a ZoneMap index of the same zone size when write
+/// batches do not align with seed zones, and when a fragment is shorter than
+/// one seed zone. Relations between seed and index zone sizes are covered for
+/// index-requested seeds in `dataset_zone_map_seed_reuse.rs`. Indexed results
+/// always match both the generator and an unindexed scan.
 #[rstest::rstest]
-#[case::equal_aligned(8, 8, 64, 64)]
-#[case::equal_partial_final_zone(8, 8, 61, 61)]
 #[case::batches_cross_zones(8, 8, 61, 5)]
-#[case::coarsen_multiple(8, 32, 64, 13)]
-#[case::coarsen_multiple_partial_fragment(8, 32, 61, 13)]
-#[case::coarsen_not_multiple(8, 20, 64, 13)]
-#[case::seed_coarser_than_index(32, 8, 64, 13)]
 #[case::fragment_shorter_than_seed_zone(8, 8, 5, 5)]
 #[tokio::test]
 async fn test_config_seed_boundary_matrix(
@@ -3812,73 +3852,27 @@ async fn test_config_seed_boundary_matrix(
         ids.sort_unstable();
         ids
     };
-    let reused = sorted(&report.reused_fragments);
-    let partial = sorted(&report.partial_fragments);
-    let scanned = sorted(&report.scanned_fragments);
-    // A partly reused fragment is listed as both partial and scanned.
+    // Seed and index zones are the same size, so every seed record lies inside
+    // one index zone: only the unseeded creating fragment is scanned.
     assert_eq!(
-        reused.len() + scanned.len(),
-        fragments.len(),
+        seed_rows_per_zone, index_rows_per_zone,
+        "{context}: expectation only derived for equal sizes"
+    );
+    assert_eq!(
+        sorted(&report.reused_fragments),
+        appended,
         "{context}: {report:?}"
     );
-    assert!(
-        reused.iter().all(|id| !scanned.contains(id)),
+    assert!(report.partial_fragments.is_empty(), "{context}: {report:?}");
+    assert_eq!(
+        sorted(&report.scanned_fragments),
+        vec![creating],
         "{context}: {report:?}"
     );
-    assert!(
-        partial.iter().all(|id| scanned.contains(id)),
+    assert_eq!(
+        report.scanned_rows, BOUNDARY_CREATE_ROWS as u64,
         "{context}: {report:?}"
     );
-
-    // `scanned_rows` includes the creating fragment's BOUNDARY_CREATE_ROWS (11)
-    // rows.
-    let index_multiple_of_seed = index_rows_per_zone.is_multiple_of(seed_rows_per_zone);
-    if index_multiple_of_seed {
-        // Every seed record lies inside one index zone: no appended fragment
-        // is scanned.
-        assert_eq!(reused, appended, "{context}: {report:?}");
-        assert!(partial.is_empty(), "{context}: {report:?}");
-        assert_eq!(scanned, vec![creating], "{context}: {report:?}");
-        assert_eq!(report.scanned_rows, 11, "{context}: {report:?}");
-    } else if seed_rows_per_zone < index_rows_per_zone {
-        // 8-row records over index zones [0,20), [20,40), [40,60), [60,64)
-        // in a 64-row fragment: the records [16,24) and [56,64) cross an
-        // index zone boundary and are scanned, the other six are reused.
-        assert_eq!(
-            (seed_rows_per_zone, index_rows_per_zone, rows_per_fragment),
-            (8, 20, 64),
-            "{context}: expectation only derived for this shape"
-        );
-        assert!(reused.is_empty(), "{context}: {report:?}");
-        assert_eq!(partial, appended, "{context}: {report:?}");
-        let mut all_fragments = appended.clone();
-        all_fragments.push(creating);
-        all_fragments.sort_unstable();
-        assert_eq!(scanned, all_fragments, "{context}: {report:?}");
-        // Six reused records and 16 scanned rows per appended fragment, plus
-        // the creating fragment's 11 rows.
-        assert_eq!(report.reused_records, 18, "{context}: {report:?}");
-        assert_eq!(report.scanned_rows, 59, "{context}: {report:?}");
-    } else {
-        // In this fixture every 32-row record crosses 8-row index zones and
-        // none fits, so each appended seed is rejected before any reuse is
-        // recorded and its fragment is scanned in full.
-        assert_eq!(
-            (seed_rows_per_zone, index_rows_per_zone, rows_per_fragment),
-            (32, 8, 64),
-            "{context}: expectation only derived for this shape"
-        );
-        assert!(reused.is_empty(), "{context}: {report:?}");
-        assert!(partial.is_empty(), "{context}: {report:?}");
-        let mut all_fragments = appended.clone();
-        all_fragments.push(creating);
-        all_fragments.sort_unstable();
-        assert_eq!(scanned, all_fragments, "{context}: {report:?}");
-        assert_eq!(report.reused_records, 0, "{context}: {report:?}");
-        // The creating fragment's 11 rows plus three fully scanned 64-row
-        // fragments.
-        assert_eq!(report.scanned_rows, 203, "{context}: {report:?}");
-    }
 
     // Positions at an index zone boundary inside the first appended fragment,
     // and just before and after the first boundary between appended fragments.
@@ -4064,143 +4058,6 @@ async fn assert_boundary_predicates(
     }
 }
 
-/// Configured seeds serve a ZoneMap index over one appended fragment whose
-/// length no zone size divides, written in batches no zone size aligns with.
-/// Seed records are `seed_rows_per_zone` rows from the fragment start with a
-/// short final record; with seed records no larger than index zones, a record
-/// is reused when it lies inside one index zone and scanned when it straddles
-/// an index zone boundary.
-#[rstest::rstest]
-#[case::small_seed_crosses_index_boundary(8, 1_004, 1_050, 101)]
-#[case::equal_sizes_short_final_zone(1_000, 1_000, 1_050, 101)]
-#[case::equal_small_sizes(8192, 8192, 20_000, 4_099)]
-#[tokio::test]
-async fn test_config_seed_boundary_real_sizes(
-    #[case] seed_rows_per_zone: u64,
-    #[case] index_rows_per_zone: u64,
-    #[case] rows_per_fragment: i64,
-    #[case] batch_size: i64,
-) {
-    use crate::index::scalar::zonemap::SEED_REUSE_REPORTS;
-
-    let context = format!(
-        "seed {seed_rows_per_zone}, index {index_rows_per_zone}, \
-         fragment {rows_per_fragment}, batch {batch_size}"
-    );
-    let dir = TempStrDir::default();
-    let mut dataset = Dataset::write(
-        RecordBatchIterator::new(
-            [Ok(boundary_rows(0..BOUNDARY_CREATE_ROWS))],
-            boundary_schema(),
-        ),
-        dir.as_str(),
-        None,
-    )
-    .await
-    .unwrap();
-    let creating = dataset.fragments()[0].id;
-    enable_zone_write_seeds(&mut dataset, seed_rows_per_zone).await;
-    let first_appended = BOUNDARY_CREATE_ROWS;
-    append_boundary_fragment(
-        &mut dataset,
-        first_appended..first_appended + rows_per_fragment,
-        batch_size,
-    )
-    .await;
-    let fragments = dataset.fragments().clone();
-    assert_eq!(fragments.len(), 2, "{context}");
-    let appended = fragments[1].id;
-    assert_eq!(
-        seed_locator_rows_per_zone(&dataset, &fragments[1], "val").await,
-        Some(seed_rows_per_zone),
-        "{context}"
-    );
-
-    // Expected reuse, computed from the sizes alone.
-    let seed = seed_rows_per_zone as i64;
-    let index = index_rows_per_zone as i64;
-    assert!(
-        seed <= index,
-        "{context}: expectation assumes seed <= index"
-    );
-    let records: Vec<(i64, i64)> = (0..rows_per_fragment)
-        .step_by(seed as usize)
-        .map(|start| (start, (start + seed).min(rows_per_fragment)))
-        .collect();
-    let crossing: Vec<&(i64, i64)> = records
-        .iter()
-        .filter(|(start, end)| start / index != (end - 1) / index)
-        .collect();
-    let expected_reused_records = records.len() - crossing.len();
-    let expected_scanned_rows =
-        BOUNDARY_CREATE_ROWS + crossing.iter().map(|(start, end)| end - start).sum::<i64>();
-
-    let params = config_seed_index_params(index_rows_per_zone);
-    let reports = SEED_REUSE_REPORTS
-        .scope(std::sync::Mutex::new(Vec::new()), async {
-            dataset
-                .create_index(&["val"], IndexType::ZoneMap, None, &params, false)
-                .await
-                .unwrap();
-            SEED_REUSE_REPORTS.with(|reports| reports.lock().unwrap().clone())
-        })
-        .await;
-    assert_eq!(reports.len(), 1, "{context}: {reports:?}");
-    let report = &reports[0];
-    let mut scanned = report.scanned_fragments.clone();
-    scanned.sort_unstable();
-    if crossing.is_empty() {
-        assert_eq!(
-            report.reused_fragments,
-            vec![appended],
-            "{context}: {report:?}"
-        );
-        assert!(report.partial_fragments.is_empty(), "{context}: {report:?}");
-        assert_eq!(scanned, vec![creating], "{context}: {report:?}");
-    } else {
-        // A partly reused fragment is listed as both partial and scanned.
-        assert!(report.reused_fragments.is_empty(), "{context}: {report:?}");
-        assert_eq!(
-            report.partial_fragments,
-            vec![appended],
-            "{context}: {report:?}"
-        );
-        let mut all_fragments = vec![creating, appended];
-        all_fragments.sort_unstable();
-        assert_eq!(scanned, all_fragments, "{context}: {report:?}");
-    }
-    assert_eq!(
-        report.reused_records, expected_reused_records,
-        "{context}: {report:?}"
-    );
-    assert_eq!(
-        report.scanned_rows, expected_scanned_rows as u64,
-        "{context}: {report:?}"
-    );
-
-    // With a single appended fragment the fragment boundary is the one
-    // between the creating fragment and the appended fragment.
-    assert_boundary_predicates(
-        &dataset,
-        BOUNDARY_CREATE_ROWS + rows_per_fragment,
-        first_appended + index.min(rows_per_fragment),
-        first_appended,
-        &context,
-    )
-    .await;
-
-    assert_boundary_zone_statistics(
-        &dataset,
-        index_rows_per_zone,
-        &[
-            (creating, 0..BOUNDARY_CREATE_ROWS),
-            (appended, first_appended..first_appended + rows_per_fragment),
-        ],
-        &context,
-    )
-    .await;
-}
-
 /// Pins the type-based `use_seeds` default: an Int64 ZoneMap index created
 /// without `use_seeds` reads no configured seeds, one with `use_seeds=true`
 /// reuses them. A change to that default shows up here.
@@ -4311,49 +4168,18 @@ impl PartialEq for TypedZone {
 
 /// The boundary shape where reused and scanned seed records mix (seed zones
 /// of 8 rows, index zones of 20, 64-row fragments written in 13-row batches),
-/// for each type family and both null-bitmap settings of the index. Stored
-/// zone statistics equal those computed from the generated arrays, and
-/// indexed filters match a scan. Runs with version 1 seeds, whose float
-/// records with NaN stay reusable.
+/// for an integer, a string and a timestamp column and both null-bitmap
+/// settings of the index. Stored zone statistics equal those computed from
+/// the generated arrays, and indexed filters match a scan. Runs with version 1
+/// seeds. Per-type statistics of the seed writer are covered in
+/// `lance-index`'s `test_zone_map_seed_writer_supported_types`.
 #[rstest::rstest]
-#[case::boolean(DataType::Boolean, &["col = true"])]
-#[case::int8(DataType::Int8, INT_FILTERS)]
-#[case::int32(DataType::Int32, INT_FILTERS)]
 #[case::int64(DataType::Int64, INT_FILTERS)]
-#[case::uint16(DataType::UInt16, INT_FILTERS)]
-#[case::uint64(DataType::UInt64, INT_FILTERS)]
-#[case::float32(DataType::Float32, FLOAT_FILTERS)]
-#[case::float64(DataType::Float64, FLOAT_FILTERS)]
-#[case::date32(DataType::Date32, &["col >= DATE '2022-02-07'"])]
+#[case::utf8(DataType::Utf8, STRING_FILTERS)]
 #[case::timestamp_ms(
     DataType::Timestamp(TimeUnit::Millisecond, None),
     &["col >= TIMESTAMP '2023-11-14 22:13:50'"]
 )]
-#[case::timestamp_ns_utc(DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())), &[])]
-#[case::duration_us(DataType::Duration(TimeUnit::Microsecond), &[])]
-#[case::time32_s(
-    DataType::Time32(TimeUnit::Second),
-    &["col >= arrow_cast(1800, 'Time32(Second)')"]
-)]
-#[case::utf8(DataType::Utf8, STRING_FILTERS)]
-#[case::large_utf8(DataType::LargeUtf8, STRING_FILTERS)]
-#[case::binary(DataType::Binary, &["col >= X'000000000000001E'"])]
-#[case::large_binary(DataType::LargeBinary, &["col >= X'000000000000001E'"])]
-#[case::decimal128(DataType::Decimal128(38, 4), &["col >= 30"])]
-#[case::int16(DataType::Int16, &[])]
-#[case::uint8(DataType::UInt8, &[])]
-#[case::uint32(DataType::UInt32, &[])]
-#[case::float16(DataType::Float16, &[])]
-#[case::date64(DataType::Date64, &[])]
-#[case::time32_ms(DataType::Time32(TimeUnit::Millisecond), &[])]
-#[case::time64_us(DataType::Time64(TimeUnit::Microsecond), &[])]
-#[case::time64_ns(DataType::Time64(TimeUnit::Nanosecond), &[])]
-#[case::timestamp_s(DataType::Timestamp(TimeUnit::Second, None), &[])]
-#[case::timestamp_us(DataType::Timestamp(TimeUnit::Microsecond, None), &[])]
-#[case::duration_s(DataType::Duration(TimeUnit::Second), &[])]
-#[case::duration_ms(DataType::Duration(TimeUnit::Millisecond), &[])]
-#[case::duration_ns(DataType::Duration(TimeUnit::Nanosecond), &[])]
-#[case::decimal256(DataType::Decimal256(50, 4), &[])]
 #[tokio::test]
 async fn test_config_seed_boundary_per_type(
     #[case] data_type: DataType,

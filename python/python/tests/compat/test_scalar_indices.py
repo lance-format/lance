@@ -1073,6 +1073,68 @@ class ZonemapBloomfilterIndex(UpgradeDowngradeTest):
         return version.startswith("0.")
 
 
+@compat_test(min_version="14.0.0")
+class ZonemapConfigSeedNestedNameIndex(UpgradeDowngradeTest):
+    """Test a ZONEMAP index on a nested column named like a top-level column.
+
+    With `lance.zone_write_seeds.enabled`, writers store a seed for top-level
+    `val` but none for nested `st.val`. Index maintenance must not use the
+    seed of `val` for the index on `st.val`. Maintenance clients before
+    14.0.0 resolved seeds by leaf name, so those versions are excluded.
+    """
+
+    FILTERS = [
+        "st.val == 2005",
+        "st.val == 5",
+        "st.val >= 1990 AND st.val < 2010",
+    ]
+
+    def __init__(self, path: Path):
+        self.path = path
+
+    @staticmethod
+    def _table(ids):
+        return pa.table(
+            {
+                "val": pa.array(ids, type=pa.int32()),
+                "st": pa.StructArray.from_arrays(
+                    [pa.array([2000 + i for i in ids], type=pa.int32())],
+                    names=["val"],
+                ),
+            }
+        )
+
+    def create(self):
+        """Create the dataset, enable configured seeds and index `st.val`."""
+        shutil.rmtree(self.path, ignore_errors=True)
+        dataset = lance.write_dataset(
+            self._table(range(10)),
+            self.path,
+            data_storage_version=safe_data_storage_version(self.compat_version),
+        )
+        if not self._running_in_old_venv:
+            dataset.update_config({"lance.zone_write_seeds.enabled": "true"})
+        dataset.create_scalar_index("st.val", "ZONEMAP")
+
+    def _check_filters(self):
+        ds = lance.dataset(self.path)
+        for filter in self.FILTERS:
+            expected = ds.to_table(filter=filter, use_scalar_index=False).num_rows
+            assert ds.to_table(filter=filter).num_rows == expected, filter
+
+    def check_read(self):
+        """Indexed filters on `st.val` match a scan."""
+        self._check_filters()
+
+    def check_write(self):
+        """Append rows, let this version optimize, and compare with a scan."""
+        ds = lance.dataset(self.path)
+        start = ds.count_rows()
+        ds.insert(self._table(range(start, start + 10)))
+        ds.optimize.optimize_indices()
+        self._check_filters()
+
+
 @compat_test(min_version="0.36.0")
 class JsonIndex(UpgradeDowngradeTest):
     """Test JSON index compatibility (introduced in 0.36.0)."""
