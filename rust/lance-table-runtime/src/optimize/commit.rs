@@ -675,6 +675,7 @@ async fn commit_rewrites(
                 new_index_details: rewritten.index_details,
                 new_index_version: rewritten.index_version,
                 new_index_files: rewritten.files,
+                new_format_generation: None,
             })
             .collect()
     } else if !options.defer_index_remap && !has_address_style {
