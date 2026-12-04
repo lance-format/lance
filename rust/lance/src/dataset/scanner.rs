@@ -1379,7 +1379,7 @@ mod tests {
             let mut scanner = dataset.scan();
             scanner.with_row_id();
             let read = scanner
-                .filtered_read_source(&mut filter_plan, None)
+                .filtered_read_source(&mut filter_plan, false, None)
                 .await
                 .unwrap();
             let scan_plan = datafusion::physical_plan::displayable(read.plan.as_ref())

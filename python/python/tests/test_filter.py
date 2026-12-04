@@ -630,3 +630,20 @@ def test_row_offset_filter_with_deletions(tmp_path: Path):
     ds = lance.write_dataset(pa.table({"x": [10, 20, 30, 40, 50, 60]}), tmp_path)
     ds.delete("x = 20")
     assert ds.to_table(filter="_rowoffset > 2")["x"].to_pylist() == [50, 60]
+
+
+@pytest.mark.parametrize(
+    "predicate,limit,offset,expected",
+    [
+        ("_rowoffset > 2", 2, None, [40, 50]),
+        ("_rowoffset > 1", 2, 1, [40, 50]),
+        ("x > 20 AND _rowoffset > 2", 1, None, [40]),
+        ("_rowoffset > 2", 1, 1, [50]),
+    ],
+)
+def test_row_offset_filter_applies_limit_after_filter(
+    tmp_path: Path, predicate, limit, offset, expected
+):
+    ds = lance.write_dataset(pa.table({"x": [10, 20, 30, 40, 50]}), tmp_path)
+    result = ds.to_table(filter=predicate, limit=limit, offset=offset)
+    assert result["x"].to_pylist() == expected

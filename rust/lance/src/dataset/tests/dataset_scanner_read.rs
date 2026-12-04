@@ -37,6 +37,7 @@ use lance_file::reader::{FileReader, FileReaderOptions};
 use lance_file::version::LanceFileVersion;
 use lance_index::IndexType;
 use lance_index::scalar::inverted::query::MatchQuery;
+use lance_index::scalar::minhash_lsh::MinHashQuery;
 use lance_index::scalar::{FullTextSearchQuery, ScalarIndexParams};
 use lance_index::vector::ApproxMode;
 use lance_index::vector::hnsw::builder::HnswBuildParams;
@@ -3509,4 +3510,154 @@ async fn test_row_offset_filter_with_deletions() {
         .unwrap();
 
     assert_eq!(result["x"].as_primitive::<Int32Type>().values(), &[50, 60]);
+}
+
+#[tokio::test]
+async fn test_row_offset_filter_precedes_ordered_limit() {
+    let batch = arrow_array::record_batch!(("x", Int32, [10, 20, 30, 40, 50])).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["x"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+
+    let mut scan = dataset.scan();
+    scan.filter("x >= 10 AND _rowoffset > 2")
+        .unwrap()
+        .order_by(Some(vec![ColumnOrdering::asc_nulls_last("x".into())]))
+        .unwrap()
+        .limit(Some(2), None)
+        .unwrap();
+
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert!(!plan.contains("OrderedIndexScan"), "{plan}");
+
+    let result = scan.try_into_batch().await.unwrap();
+    assert_eq!(result["x"].as_primitive::<Int32Type>().values(), &[40, 50]);
+}
+
+#[tokio::test]
+async fn test_row_offset_filter_rejects_vector_search() {
+    let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+        (0..5).map(|i| Some([Some(i as f32), Some(0.0)])),
+        2,
+    );
+    let batch = RecordBatch::try_from_iter(vec![
+        (
+            "x",
+            Arc::new(Int32Array::from(vec![10, 20, 30, 40, 50])) as ArrayRef,
+        ),
+        ("vec", Arc::new(vectors) as ArrayRef),
+    ])
+    .unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let mut scan = dataset.scan();
+    scan.nearest("vec", &Float32Array::from(vec![0.0, 0.0]), 2)
+        .unwrap()
+        .use_index(false)
+        .prefilter(true)
+        .filter("_rowoffset > 2")
+        .unwrap();
+
+    let error = scan.create_plan().await.unwrap_err();
+    assert!(
+        error.to_string().contains("cannot be combined with vector"),
+        "{error}"
+    );
+}
+
+#[rstest]
+#[case::full_text("full_text")]
+#[case::minhash("minhash")]
+#[tokio::test]
+async fn test_row_offset_filter_rejects_ranked_search(#[case] kind: &str) {
+    let mut fixture = TestVectorDataset::new(LanceFileVersion::Stable, false)
+        .await
+        .unwrap();
+    fixture.make_fts_index().await.unwrap();
+
+    let mut scan = fixture.dataset.scan();
+    scan.filter("_rowoffset > 2")
+        .unwrap()
+        .limit(Some(2), None)
+        .unwrap();
+    match kind {
+        "full_text" => {
+            scan.full_text_search(FullTextSearchQuery::new("s-1".into()))
+                .unwrap();
+        }
+        "minhash" => {
+            scan.minhash_search(MinHashQuery::new("s-1", "s")).unwrap();
+        }
+        _ => unreachable!(),
+    }
+
+    let error = scan.create_plan().await.unwrap_err();
+    assert!(
+        error.to_string().contains("cannot be combined with"),
+        "{error}"
+    );
+}
+
+#[rstest]
+#[case::limit("_rowoffset > 2", Some(2), None, false, vec![40, 50])]
+#[case::limit_and_offset("_rowoffset > 1", Some(2), Some(1), false, vec![40, 50])]
+#[case::mixed_predicate("x > 20 AND _rowoffset > 2", Some(1), None, false, vec![40])]
+#[case::offset_only("_rowoffset > 2", Some(1), Some(1), false, vec![50])]
+#[case::multi_fragment("_rowoffset > 2", Some(2), None, true, vec![40, 50])]
+#[tokio::test]
+async fn test_row_offset_filter_applies_limit_after_filter(
+    #[case] predicate: &str,
+    #[case] limit: Option<i64>,
+    #[case] offset: Option<i64>,
+    #[case] multi_fragment: bool,
+    #[case] expected: Vec<i32>,
+) {
+    let batch = arrow_array::record_batch!(("x", Int32, [10, 20, 30, 40, 50])).unwrap();
+    let params = multi_fragment.then(|| WriteParams {
+        max_rows_per_file: 2,
+        ..Default::default()
+    });
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        params,
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .filter(predicate)
+        .unwrap()
+        .limit(limit, offset)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        result["x"].as_primitive::<Int32Type>().values(),
+        expected.as_slice(),
+        "predicate: {predicate}, limit: {limit:?}, offset: {offset:?}"
+    );
 }
