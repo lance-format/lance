@@ -14,9 +14,9 @@ use lance_index::frag_reuse::CompactFragReuseIndex;
 use lance_index::progress::{IndexBuildProgress, NoopIndexBuildProgress};
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::zonemap::{
-    HarvestedZoneSeed, ReusedZones, ScannedZones, SeedOutcome, ZoneMapIndex,
-    ZoneMapIndexBuilderParams, ZoneMapIndexVersion, ZoneMapSegmentBase,
-    merge_zonemap_indices_with_filters, train_zonemap_scan, write_zonemap_segment,
+    HarvestedZoneSeed, ReusedZones, ScannedZones, SeedOutcome, ZoneMapIndex, ZoneMapIndexBuilder,
+    ZoneMapIndexBuilderParams, ZoneMapIndexVersion, ZoneMapSegmentBase, collect_zonemap_sources,
+    merge_zonemap_indices_with_filters, train_zonemap_scan,
 };
 use lance_index::scalar::{
     BuiltinIndexType, CreatedIndex, IndexStore, ScalarIndex, ScalarIndexParams, TrainingCriteria,
@@ -87,6 +87,42 @@ pub(in crate::index) async fn merge_segments(
         fragment_bitmap,
         created_index,
     ))
+}
+
+/// Combine existing zones with the ones trained for this task's fragments in one write.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::index) async fn open_and_merge_segments(
+    dataset: &Dataset,
+    segments: &[&IndexMetadata],
+    reference: &IndexMetadata,
+    column: &str,
+    fragments: &[Fragment],
+    criteria: &TrainingCriteria,
+    harvest: bool,
+    store: &dyn IndexStore,
+    progress: &dyn IndexBuildProgress,
+) -> Result<CreatedIndex> {
+    let refreshed = RoaringBitmap::from_iter(fragments.iter().map(|fragment| fragment.id as u32));
+    let mut coverages = effective_coverage(dataset, segments)?;
+    for coverage in &mut coverages {
+        *coverage -= &refreshed;
+    }
+    let opened = open_dyn_sources(dataset, column, segments, None).await?;
+    let source_indices = downcast_sources::<ZoneMapIndex>(&opened, segments, "ZoneMap")?;
+    let sources: Vec<_> = source_indices.into_iter().zip(&coverages).collect();
+    let builder = collect_zonemap_sources(&sources)?;
+    let harvester = if harvest {
+        reference
+            .keyed_field()
+            .and_then(|field_id| SeedHarvester::for_field_id(dataset, field_id))
+    } else {
+        None
+    };
+
+    assemble_segment(
+        dataset, column, builder, fragments, harvester, criteria, store, progress,
+    )
+    .await
 }
 
 /// What a seed-aware segment build reused and scanned, recorded for tests.
@@ -380,16 +416,16 @@ fn scan_batch<'a>(
 async fn assemble_segment(
     dataset: &Dataset,
     column: &str,
-    base: ZoneMapSegmentBase<'_>,
-    data_type: &DataType,
+    builder: ZoneMapIndexBuilder,
     fragments: &[Fragment],
     harvester: Option<SeedHarvester<'_>>,
     criteria: &TrainingCriteria,
     store: &dyn IndexStore,
     progress: &dyn IndexBuildProgress,
 ) -> Result<CreatedIndex> {
-    let rows_per_zone = base.rows_per_zone();
-    let keep_positions = base.keeps_null_positions();
+    let rows_per_zone = builder.rows_per_zone();
+    let keep_positions = builder.keeps_null_positions();
+    let data_type = builder.value_type();
     let legacy_storage = dataset.manifest.data_storage_format.lance_file_format()
         == lance_file::version::ConcreteFileVersion::V1;
     let counters = HarvestCounters::default();
@@ -484,12 +520,10 @@ async fn assemble_segment(
             masked,
         })
     });
-    let refreshed: Vec<u64> = fragments.iter().map(|fragment| fragment.id).collect();
     progress
         .stage_start("write_zonemap_index", None, "files")
         .await?;
-    let created =
-        write_zonemap_segment(base, data_type, reused, scanned, &refreshed, store).await?;
+    let created = builder.write_with_new_zones(reused, scanned, store).await?;
     progress.stage_complete("write_zonemap_index").await?;
     Ok(created)
 }
@@ -535,8 +569,7 @@ pub(in crate::index) async fn build_segment_with_seeds(
     assemble_segment(
         dataset,
         column,
-        ZoneMapSegmentBase::New(params),
-        data_type,
+        ZoneMapSegmentBase::New(params).into_builder(data_type, &[])?,
         &fragments,
         harvester,
         criteria,
@@ -603,12 +636,13 @@ pub(in crate::index) async fn update_segment(
     } else {
         None
     };
-    let data_type = zone_map.value_type().clone();
+    let refreshed: Vec<u64> = unindexed.iter().map(|fragment| fragment.id).collect();
+    let builder =
+        ZoneMapSegmentBase::Update(zone_map).into_builder(zone_map.value_type(), &refreshed)?;
     assemble_segment(
         dataset,
         column,
-        ZoneMapSegmentBase::Update(zone_map),
-        &data_type,
+        builder,
         unindexed,
         harvester,
         criteria,

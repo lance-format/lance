@@ -1156,6 +1156,18 @@ async fn merge_scalar_indices<'a>(
             .iter()
             .any(|segment| migrated_to_row_addrs(segment) && !segment.results_are_row_addrs());
 
+    // Leave tagged and pending-remap maintenance on the existing update/rebuild path.
+    let zonemap_merges_by_zones = index_type == IndexType::ZoneMap
+        && !is_remappable
+        && tagged_coverage.is_none()
+        && !effective_old_frags.is_empty()
+        && selected_old_indices
+            .iter()
+            .all(|segment| segment.fragment_bitmap.is_some())
+        && !frag_reuse_index.as_ref().is_some_and(|reuse| {
+            fragment_reuse_affects_segments(reuse, selected_old_indices.iter().copied())
+        });
+
     let zonemap_requires_rebuild = if index_type == IndexType::ZoneMap
         && let [segment] = selected_old_indices.as_slice()
     {
@@ -1172,6 +1184,9 @@ async fn merge_scalar_indices<'a>(
         } else {
             false
         }
+    } else if zonemap_merges_by_zones {
+        zonemap::requires_rebuild_from_metadata(&dataset, reference_idx, &selected_old_indices)
+            .await?
     } else {
         false
     };
@@ -1223,9 +1238,8 @@ async fn merge_scalar_indices<'a>(
     //   - `update_criteria` only requires the newly appended data. Indexes that
     //     need old data must rebuild over `frag_bitmap` so the scanned rows
     //     exactly match the segment coverage being committed.
-    //   - `has_segment_merge_primitive` or `is_bloomfilter_mergeable` (an N:1
-    //     segment merge applies) OR `selected_old_indices.len() == 1` (any
-    //     scalar type can `update` one).
+    //   - An N:1 segment merge applies, or only one segment is selected
+    //     and can be updated.
     // Otherwise (e.g. ≥2 selected segments of a type without an N:1 merge
     // primitive) the index is rebuilt from scratch over `frag_bitmap`.
     let can_merge_segments = !effective_old_frags.is_empty()
@@ -1236,6 +1250,7 @@ async fn merge_scalar_indices<'a>(
         && !label_list_requires_rebuild
         && (has_segment_merge_primitive(index_type)
             || is_bloomfilter_mergeable
+            || zonemap_merges_by_zones
             || selected_old_indices.len() == 1);
 
     // The committed bitmap names the fragments whose addresses the file
@@ -1283,7 +1298,22 @@ async fn merge_scalar_indices<'a>(
         // Only open data files looking for seeds when the plugin confirms this
         // index type and configuration can actually produce them, and never when
         // overlaid rows must be read: a seed predates any overlay.
-        let maybe_created = if index_type == IndexType::ZoneMap && stale_rows.is_empty() {
+        let maybe_created = if zonemap_merges_by_zones {
+            Some(
+                zonemap::open_and_merge_segments(
+                    dataset.as_ref(),
+                    &selected_old_indices,
+                    reference_idx,
+                    field_path,
+                    unindexed,
+                    &update_criteria.data_criteria,
+                    plugin.might_use_seeds(&index_details),
+                    &new_store,
+                    options.progress.as_ref(),
+                )
+                .await?,
+            )
+        } else if index_type == IndexType::ZoneMap && stale_rows.is_empty() {
             // Zone maps go through the metadata-aware builder: zones are cut
             // at the configured physical boundaries, seeds (when the index
             // collects them) cover what they can, and the rest is scanned,

@@ -1435,14 +1435,11 @@ async fn pack_split_index(
         }
         let (plan_id, read_version) = (plan.plan_id, plan.read_version);
         let group = plan.merges.len() as u32;
-        // ZoneMap builds only read their assigned fragments. Their merge
-        // can combine the resulting segments with the old ones directly.
-        let (absorbed_by_task, absorbed_by_merge) =
-            if builds.len() == 1 && !segment_has_zonemap_details(&reference) {
-                (absorbed, Vec::new())
-            } else {
-                (Vec::new(), absorbed)
-            };
+        let (absorbed_by_task, absorbed_by_merge) = if builds.len() == 1 {
+            (absorbed, Vec::new())
+        } else {
+            (Vec::new(), absorbed)
+        };
         for fragments in builds {
             plan.tasks.push(OptimizeIndexTask {
                 plan_id,
@@ -2952,13 +2949,16 @@ mod tests {
         let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
         assert_eq!(plan.tasks.len(), appended_rows / 4);
         assert_eq!(plan.merges.len(), expected_segments);
-        assert!(plan.tasks.iter().all(|task| task.old_segments.is_empty()));
+        let fused = plan.tasks.len() == 1;
+        for task in &plan.tasks {
+            assert_eq!(task.old_segments.len(), if fused { 2 } else { 0 });
+        }
         let merge_sources = plan
             .merges
             .iter()
             .map(|merge| merge.old_segments.len())
             .sum::<usize>();
-        assert_eq!(merge_sources, 2);
+        assert_eq!(merge_sources, if fused { 0 } else { 2 });
         let results = SEED_REUSE_REPORTS
             .scope(std::sync::Mutex::new(Vec::new()), async {
                 let results = execute_plan(&dataset, &plan).await;
@@ -3179,9 +3179,14 @@ mod tests {
         let options = OptimizeOptions::merge(4).max_rows_per_task(Some(task_limit));
         let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
         assert_eq!(plan.tasks.len(), if task_limit == 1 { 2 } else { 1 });
-        assert!(plan.tasks.iter().all(|task| task.old_segments.is_empty()));
         assert_eq!(plan.merges.len(), 1);
-        assert!(plan.merges[0].old_segments.len() >= 2);
+        if task_limit == 1 {
+            assert!(plan.tasks.iter().all(|task| task.old_segments.is_empty()));
+            assert!(plan.merges[0].old_segments.len() >= 2);
+        } else {
+            assert!(plan.tasks[0].old_segments.len() >= 2);
+            assert!(plan.merges[0].old_segments.is_empty());
+        }
         let results = execute_plan(&dataset, &plan).await;
         commit_optimize_indices(&mut dataset, results, &options)
             .await
@@ -3258,10 +3263,10 @@ mod tests {
         let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
         assert_eq!(plan.tasks.len(), 1);
         assert_eq!(plan.merges.len(), 1);
-        assert!(plan.tasks[0].old_segments.is_empty());
-        let old_segments = &plan.merges[0].old_segments;
+        let old_segments = &plan.tasks[0].old_segments;
         assert_eq!(old_segments.len(), 1);
         assert_eq!(old_segments[0].uuid, local);
+        assert!(plan.merges[0].old_segments.is_empty());
         let results = execute_plan(&dataset, &plan).await;
         commit_optimize_indices(&mut dataset, results, &options)
             .await
