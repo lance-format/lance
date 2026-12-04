@@ -95,7 +95,7 @@ mod batch;
 mod batch_probe;
 mod refine;
 mod topk;
-pub(crate) use topk::AnnTopK;
+pub use topk::AnnTopK;
 pub mod warp;
 
 pub use batch::{ANNIvfBatchExec, new_knn_batch_exec};

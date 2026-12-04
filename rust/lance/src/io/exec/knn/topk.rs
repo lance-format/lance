@@ -53,7 +53,7 @@ fn select_page(rows: &mut Vec<Candidate>, k: usize) {
 /// Selects a bounded page from narrow ANN candidates. A shared-heap index already emits
 /// at most k rows when it searches a single segment in one pass.
 #[derive(Debug)]
-pub(crate) struct AnnTopK {
+pub struct AnnTopK {
     input: Arc<dyn ExecutionPlan>,
     k: usize,
     ordering: LexOrdering,
