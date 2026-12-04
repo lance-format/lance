@@ -1105,7 +1105,7 @@ mod tests {
             builder.append_value(doc);
         }
         // A regular JSONB value, to pin that the fast path is unchanged.
-        builder.append_value(&create_test_jsonb(r#"{"x":2}"#));
+        builder.append_value(create_test_jsonb(r#"{"x":2}"#));
         builder.append_value(b"");
         builder.append_null();
         let docs = Arc::new(builder.finish()) as ArrayRef;
