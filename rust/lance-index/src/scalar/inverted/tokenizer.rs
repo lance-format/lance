@@ -32,8 +32,75 @@ pub use lance_tokenizer::Language;
 use lance_tokenizer::{
     AsciiFoldingFilter, CodeLexTokenizer, IcuTokenizer, LowerCaser, NgramTokenizer, RawTokenizer,
     RemoveLongFilter, SimpleTokenizer, Stemmer, StopWordFilter, TextAnalyzer, TextAnalyzerBuilder,
-    WhitespaceTokenizer, WordDelimiterFilter,
+    Token, TokenFilter, TokenStream, Tokenizer, WhitespaceTokenizer, WordDelimiterFilter,
 };
+
+/// Static optional token filter combinator that avoids per-layer `BoxTokenStream`
+/// allocations and virtual dispatch between filters in the tokenizer pipeline.
+#[derive(Clone)]
+struct OptionalFilter<F>(Option<F>);
+
+#[derive(Clone)]
+enum EitherTokenizer<T, U> {
+    Passthrough(T),
+    Filtered(U),
+}
+
+enum EitherTokenStream<A, B> {
+    Passthrough(A),
+    Filtered(B),
+}
+
+impl<A: TokenStream, B: TokenStream> TokenStream for EitherTokenStream<A, B> {
+    #[inline]
+    fn advance(&mut self) -> bool {
+        match self {
+            Self::Passthrough(stream) => stream.advance(),
+            Self::Filtered(stream) => stream.advance(),
+        }
+    }
+
+    #[inline]
+    fn token(&self) -> &Token {
+        match self {
+            Self::Passthrough(stream) => stream.token(),
+            Self::Filtered(stream) => stream.token(),
+        }
+    }
+
+    #[inline]
+    fn token_mut(&mut self) -> &mut Token {
+        match self {
+            Self::Passthrough(stream) => stream.token_mut(),
+            Self::Filtered(stream) => stream.token_mut(),
+        }
+    }
+}
+
+impl<T: Tokenizer, U: Tokenizer> Tokenizer for EitherTokenizer<T, U> {
+    type TokenStream<'a> = EitherTokenStream<T::TokenStream<'a>, U::TokenStream<'a>>;
+
+    #[inline]
+    fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
+        match self {
+            Self::Passthrough(tokenizer) => {
+                EitherTokenStream::Passthrough(tokenizer.token_stream(text))
+            }
+            Self::Filtered(tokenizer) => EitherTokenStream::Filtered(tokenizer.token_stream(text)),
+        }
+    }
+}
+
+impl<F: TokenFilter> TokenFilter for OptionalFilter<F> {
+    type Tokenizer<T: Tokenizer> = EitherTokenizer<T, F::Tokenizer<T>>;
+
+    fn transform<T: Tokenizer>(self, tokenizer: T) -> Self::Tokenizer<T> {
+        match self.0 {
+            Some(filter) => EitherTokenizer::Filtered(filter.transform(tokenizer)),
+            None => EitherTokenizer::Passthrough(tokenizer),
+        }
+    }
+}
 
 /// Posting block size for indexes whose metadata predates configurable block sizes.
 ///
@@ -1110,23 +1177,7 @@ impl InvertedIndexParams {
 
     pub fn build(&self) -> Result<Box<dyn LanceTokenizer>> {
         self.validate(None)?;
-        let mut builder = self.build_base_tokenizer()?;
-        if let Some(max_token_length) = self.max_token_length {
-            builder = builder.filter_dynamic(RemoveLongFilter::limit(max_token_length));
-        }
-        if self.lower_case {
-            builder = builder.filter_dynamic(LowerCaser);
-        }
-        if self.stem {
-            builder = builder.filter_dynamic(Stemmer::new(self.language));
-        }
-        if self.remove_stop_words {
-            builder = builder.filter_dynamic(self.stop_word_filter()?);
-        }
-        if self.ascii_folding {
-            builder = builder.filter_dynamic(AsciiFoldingFilter);
-        }
-        let tokenizer = builder.build();
+        let tokenizer = self.build_text_analyzer()?;
 
         match self.lance_tokenizer.as_deref() {
             Some("text") | None => {
@@ -1141,6 +1192,95 @@ impl InvertedIndexParams {
                 "unknown lance tokenizer {}",
                 self.lance_tokenizer.as_ref().unwrap()
             ))),
+        }
+    }
+
+    fn apply_standard_filters<T: lance_tokenizer::Tokenizer>(
+        &self,
+        base: T,
+    ) -> Result<TextAnalyzer> {
+        let stop_words = if self.remove_stop_words {
+            Some(self.stop_word_filter()?)
+        } else {
+            None
+        };
+        Ok(TextAnalyzer::builder(base)
+            .filter(OptionalFilter(
+                self.max_token_length.map(RemoveLongFilter::limit),
+            ))
+            .filter(OptionalFilter(self.lower_case.then_some(LowerCaser)))
+            .filter(OptionalFilter(
+                self.stem.then(|| Stemmer::new(self.language)),
+            ))
+            .filter(OptionalFilter(stop_words))
+            .filter(OptionalFilter(
+                self.ascii_folding.then_some(AsciiFoldingFilter),
+            ))
+            .build())
+    }
+
+    fn build_text_analyzer(&self) -> Result<TextAnalyzer> {
+        match self.base_tokenizer.as_str() {
+            "simple" => self.apply_standard_filters(SimpleTokenizer::default()),
+            "whitespace" => self.apply_standard_filters(WhitespaceTokenizer::default()),
+            "raw" => self.apply_standard_filters(RawTokenizer::default()),
+            "code" => {
+                let base = CodeLexTokenizer::new(self.index_operators);
+                let delimiter = self.split_identifiers.then(|| {
+                    WordDelimiterFilter::new(self.preserve_original, self.split_on_numerics)
+                });
+                let stop_words = if self.remove_stop_words {
+                    Some(self.stop_word_filter()?)
+                } else {
+                    None
+                };
+                Ok(TextAnalyzer::builder(base)
+                    .filter(OptionalFilter(delimiter))
+                    .filter(OptionalFilter(
+                        self.max_token_length.map(RemoveLongFilter::limit),
+                    ))
+                    .filter(OptionalFilter(self.lower_case.then_some(LowerCaser)))
+                    .filter(OptionalFilter(
+                        self.stem.then(|| Stemmer::new(self.language)),
+                    ))
+                    .filter(OptionalFilter(stop_words))
+                    .filter(OptionalFilter(
+                        self.ascii_folding.then_some(AsciiFoldingFilter),
+                    ))
+                    .build())
+            }
+            "icu" => self.apply_standard_filters(IcuTokenizer::default().into_streaming()),
+            "icu/split" => self.apply_standard_filters(
+                IcuTokenizer::default().with_simple_split().into_streaming(),
+            ),
+            "ngram" => {
+                let tokenizer = NgramTokenizer::new(
+                    self.min_ngram_length as usize,
+                    self.max_ngram_length as usize,
+                    self.prefix_only,
+                )
+                .map_err(|e| Error::invalid_input(e.to_string()))?;
+                self.apply_standard_filters(tokenizer)
+            }
+            _ => {
+                let mut builder = self.build_base_tokenizer()?;
+                if let Some(max_token_length) = self.max_token_length {
+                    builder = builder.filter_dynamic(RemoveLongFilter::limit(max_token_length));
+                }
+                if self.lower_case {
+                    builder = builder.filter_dynamic(LowerCaser);
+                }
+                if self.stem {
+                    builder = builder.filter_dynamic(Stemmer::new(self.language));
+                }
+                if self.remove_stop_words {
+                    builder = builder.filter_dynamic(self.stop_word_filter()?);
+                }
+                if self.ascii_folding {
+                    builder = builder.filter_dynamic(AsciiFoldingFilter);
+                }
+                Ok(builder.build())
+            }
         }
     }
 
