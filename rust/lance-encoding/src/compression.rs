@@ -45,7 +45,10 @@ use crate::{
     encodings::{
         logical::primitive::{
             fullzip::PerValueCompressor,
-            miniblock::{MAX_MINIBLOCK_VALUES, MiniBlockCompressionContext, MiniBlockCompressor},
+            miniblock::{
+                MAX_MINIBLOCK_VALUES, MiniBlockCompressed, MiniBlockCompressionContext,
+                MiniBlockCompressor,
+            },
         },
         physical::{
             alp::{AlpMiniBlockDecompressor, AlpMiniBlockEncoder, should_use_alp},
@@ -236,6 +239,52 @@ fn try_bss_for_mini_block(
     None
 }
 
+#[derive(Debug)]
+struct AlpWithFallbackCompressor {
+    alp: AlpMiniBlockEncoder,
+    fallback: Box<dyn MiniBlockCompressor>,
+    compare_fallback: bool,
+}
+
+impl AlpWithFallbackCompressor {
+    fn total_cost(compressed: &MiniBlockCompressed) -> usize {
+        let payload: usize = compressed.data.iter().map(|b| b.len()).sum();
+        payload.saturating_add(compressed.chunks.len().saturating_mul(8))
+    }
+}
+
+impl MiniBlockCompressor for AlpWithFallbackCompressor {
+    fn compress(
+        &self,
+        context: MiniBlockCompressionContext,
+        page: DataBlock,
+    ) -> Result<(MiniBlockCompressed, CompressiveEncoding)> {
+        let DataBlock::FixedWidth(data) = page else {
+            return Err(Error::invalid_input(
+                "ALP encoding only supports FixedWidth data blocks",
+            ));
+        };
+        if data.num_values == 0 {
+            return self.alp.compress(context, DataBlock::FixedWidth(data));
+        }
+        let Some(alp_encoded) =
+            self.alp
+                .try_compress_rows(&data, AlpMiniBlockEncoder::VALUES_PER_CHUNK as usize, 1)?
+        else {
+            return self.fallback.compress(context, DataBlock::FixedWidth(data));
+        };
+        if self.compare_fallback {
+            let fallback_encoded = self
+                .fallback
+                .compress(context, DataBlock::FixedWidth(data))?;
+            if Self::total_cost(&fallback_encoded.0) < Self::total_cost(&alp_encoded.0) {
+                return Ok(fallback_encoded);
+            }
+        }
+        Ok(alp_encoded)
+    }
+}
+
 fn try_alp_for_mini_block(
     field: &Field,
     data: &FixedWidthDataBlock,
@@ -259,11 +308,47 @@ fn try_alp_for_mini_block(
     if !should_use_alp(data, mode) {
         return None;
     }
-    match (field.data_type(), data.bits_per_value) {
-        (DataType::Float32, 32) => Some(Box::new(AlpMiniBlockEncoder::new(32))),
-        (DataType::Float64, 64) => Some(Box::new(AlpMiniBlockEncoder::new(64))),
-        _ => None,
+    let alp = match (field.data_type(), data.bits_per_value) {
+        (DataType::Float32, 32) => AlpMiniBlockEncoder::new(32),
+        (DataType::Float64, 64) => AlpMiniBlockEncoder::new(64),
+        _ => return None,
+    };
+
+    if mode == AlpMode::Auto
+        && params.bss != Some(BssMode::On)
+        && let Some((rle_compressor, rle_bytes)) =
+            try_child_rle_for_mini_block_with_estimate(data, params)
+    {
+        // Non-constant 1024-value ALP chunks require >= 1 bit/value plus packet headers,
+        // and constant 1024-value chunks use U16 RLE (6-10B) < ALP packet header (12-20B).
+        // When RLE is already < 1 bit/value on a full chunk+, skip the ALP scan outright.
+        if data.num_values >= AlpMiniBlockEncoder::VALUES_PER_CHUNK
+            && rle_bytes < (data.num_values as u128) / 8
+        {
+            return Some(rle_compressor);
+        }
+        return Some(Box::new(AlpWithFallbackCompressor {
+            alp,
+            fallback: rle_compressor,
+            compare_fallback: true,
+        }));
     }
+
+    let fallback = try_bss_for_mini_block(data, params)
+        .or_else(|| try_child_rle_for_mini_block(data, params))
+        .or_else(|| {
+            try_bitpack_for_mini_block_with_target(
+                &DataBlock::FixedWidth(data.clone()),
+                params,
+                BitpackWidths::WithU128,
+            )
+        })
+        .unwrap_or_else(|| Box::new(ValueEncoder::default()));
+    Some(Box::new(AlpWithFallbackCompressor {
+        alp,
+        fallback,
+        compare_fallback: false,
+    }))
 }
 
 pub(crate) fn rle_is_applicable(
@@ -386,7 +471,22 @@ fn try_child_rle_for_mini_block(
     data: &FixedWidthDataBlock,
     params: &CompressionFieldParams,
 ) -> Option<Box<dyn MiniBlockCompressor>> {
+    try_child_rle_for_mini_block_with_estimate(data, params).map(|(compressor, _)| compressor)
+}
+
+fn try_child_rle_for_mini_block_with_estimate(
+    data: &FixedWidthDataBlock,
+    params: &CompressionFieldParams,
+) -> Option<(Box<dyn MiniBlockCompressor>, u128)> {
     let raw_bytes = rle_is_applicable(data, params)?;
+    let child_compression = rle_child_compression_config(params);
+    // Without child block compression, RLE cannot beat raw/bitpacking if even one
+    // U8 entry per run already meets or exceeds raw/bitpacking size.
+    if child_compression.is_none()
+        && !rle_beats_raw_and_bitpacking(data, rle_payload_lower_bound(data), raw_bytes)
+    {
+        return None;
+    }
     // Plain u8 runs retain full blocks. Composite RLE uses smaller blocks to
     // bound child materialization during random reads; estimate both in one pass.
     let (run_length_width, estimated_bytes, max_values) = select_miniblock_run_length_width(
@@ -395,7 +495,6 @@ fn try_child_rle_for_mini_block(
         (*MAX_MINIBLOCK_VALUES).min(2048),
     )
     .ok()?;
-    let child_compression = rle_child_compression_config(params);
     let encoder = RleEncoder::with_child_encoding(
         run_length_width,
         child_compression,
@@ -429,7 +528,12 @@ fn try_child_rle_for_mini_block(
         estimated_bytes
     };
 
-    rle_beats_raw_and_bitpacking(data, selected_bytes, raw_bytes).then(|| Box::new(encoder) as _)
+    rle_beats_raw_and_bitpacking(data, selected_bytes, raw_bytes).then(|| {
+        (
+            Box::new(encoder) as Box<dyn MiniBlockCompressor>,
+            selected_bytes,
+        )
+    })
 }
 
 fn rle_child_compression_config(params: &CompressionFieldParams) -> Option<CompressionConfig> {

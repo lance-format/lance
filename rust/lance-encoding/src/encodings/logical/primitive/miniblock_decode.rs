@@ -23,6 +23,7 @@ use lance_core::Result;
 use lance_core::cache::{Context, DeepSizeOf, LanceCache};
 use lance_core::error::Error;
 use lance_core::utils::bit::pad_bytes;
+use lance_core::utils::tokio::spawn_cpu;
 
 use super::structure::{StructuralMetadataIo, StructuralProjection};
 use crate::EncodingsIo;
@@ -2313,13 +2314,29 @@ impl StructuralPageScheduler for MiniBlockScheduler {
             // decode dictionary
             let dictionary = match (self.dictionary.as_ref(), dictionary_bytes) {
                 (Some(dictionary), Some(dictionary_data)) => {
-                    Some(Arc::new(dictionary.dictionary_decompressor.decompress(
-                        Some(LanceBuffer::from_bytes(
-                            dictionary_data,
-                            dictionary.dictionary_data_alignment,
-                        )),
-                        dictionary.num_dictionary_items,
-                    )?))
+                    // Dispatch large dictionary decompression (>= 16 KiB compressed,
+                    // ~100us+ CPU) onto the CPU pool so multi-column projections
+                    // decompress dictionaries concurrently instead of serially on one
+                    // async task; keep small dictionaries inline to avoid pool overhead.
+                    const ASYNC_DICTIONARY_DECODE_MIN_BYTES: usize = 16 * 1024;
+                    let decompressor = dictionary.dictionary_decompressor.clone();
+                    let alignment = dictionary.dictionary_data_alignment;
+                    let num_items = dictionary.num_dictionary_items;
+                    let decoded = if dictionary_data.len() >= ASYNC_DICTIONARY_DECODE_MIN_BYTES {
+                        spawn_cpu(move || {
+                            decompressor.decompress(
+                                Some(LanceBuffer::from_bytes(dictionary_data, alignment)),
+                                num_items,
+                            )
+                        })
+                        .await?
+                    } else {
+                        decompressor.decompress(
+                            Some(LanceBuffer::from_bytes(dictionary_data, alignment)),
+                            num_items,
+                        )?
+                    };
+                    Some(Arc::new(decoded))
                 }
                 (_, None) if self.structural_projection.is_some() => None,
                 (None, None) => None,
