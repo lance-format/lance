@@ -24,7 +24,7 @@ use crate::scalar::registry::TrainingCriteria;
 use crate::{Index, IndexType};
 use crate::{
     pbold,
-    scalar::btree::flat::{FlatIndex, PageMatches},
+    scalar::btree::flat::{FlatIndex, PageMatches, PreparedPageQuery},
 };
 use crate::{
     progress::{IndexBuildProgress, noop_progress, stage_until_first_batch},
@@ -82,7 +82,7 @@ use lance_datafusion_exec::{
     exec::{LanceExecutionOptions, OneShotExec, execute_plan},
 };
 use lance_io::scheduler::SchedulerConfig;
-use lance_select::{NullableRowAddrSet, RowAddrTreeMap, RowSetOps};
+use lance_select::{NullableRowAddrSet, RowSetOps};
 use log::{debug, warn};
 use object_store::Error as ObjectStoreError;
 use rangemap::RangeInclusiveMap;
@@ -95,6 +95,7 @@ mod lookup;
 mod ordered;
 mod page_reader;
 mod result_cache;
+mod sorted_col;
 
 use lookup::LookupPage;
 use page_reader::LazyIndexReader;
@@ -857,6 +858,11 @@ enum Matches {
     All(u32),
 }
 
+fn dedup_matches(pages: &mut Vec<Matches>) {
+    pages.sort_unstable_by_key(|m| (m.page_id(), matches!(m, Matches::Some(_))));
+    pages.dedup_by_key(|m| m.page_id());
+}
+
 trait PageQuery: Copy + Send + Sync + 'static {
     fn page_id(&self) -> u32;
 }
@@ -965,33 +971,43 @@ impl BTreeLookup {
     // All pages that could have a value equal to val
     fn pages_eq(&self, query: &OrderableScalarValue) -> Result<Vec<Matches>> {
         if query.0.is_null() {
-            Ok(self.pages_null())
-        } else {
-            let query_arr = query.0.to_array_of_size(1)?;
-            let pages = self.candidate_pages_for_values(query_arr.as_ref())?;
-            Ok(pages.into_iter().map(Matches::Some).collect())
+            return Ok(self.pages_null());
         }
+        let mins = self.batch.column(0).as_ref();
+        let maxs = self.batch.column(1).as_ref();
+        let page_ids = self.page_numbers()?.values();
+        if let Some(matches) =
+            sorted_col::pages_eq_sorted(mins, maxs, page_ids, self.search_start, &query.0)
+        {
+            return Ok(matches);
+        }
+        let query_arr = query.0.to_array_of_size(1)?;
+        self.candidate_matches_for_values(query_arr.as_ref())
     }
 
     // All pages that could have a value equal to one of the values
     fn pages_in(&self, values: &dyn Array) -> Result<Vec<Matches>> {
-        let mut pages = self.candidate_pages_for_values(values)?;
+        let mut pages = self.candidate_matches_for_values(values)?;
         if values.logical_null_count() > 0 {
-            pages.extend(self.pages_null().into_iter().map(|page| page.page_id()));
-            pages.sort_unstable();
-            pages.dedup();
+            pages.extend(
+                self.pages_null()
+                    .into_iter()
+                    .map(|page| Matches::Some(page.page_id())),
+            );
+            dedup_matches(&mut pages);
         }
-        Ok(pages.into_iter().map(Matches::Some).collect())
+        Ok(pages)
     }
 
-    /// Candidate page numbers (deduped, ascending) for an equality search against
-    /// every non-null value in `query`. A page is a candidate when its `[min, max]` range
-    /// could contain the value, i.e. `min <= value <= max`.
-    ///
-    /// The comparators are built once over the whole `query` array and reused for
-    /// each value, so an N-value `IN` costs three comparator constructions instead
-    /// of three per value.
     fn candidate_pages_for_values(&self, query: &dyn Array) -> Result<Vec<u32>> {
+        Ok(self
+            .candidate_matches_for_values(query)?
+            .into_iter()
+            .map(|m| m.page_id())
+            .collect())
+    }
+
+    fn candidate_matches_for_values(&self, query: &dyn Array) -> Result<Vec<Matches>> {
         let num_rows = self.batch.num_rows();
         if self.search_start >= num_rows || query.logical_null_count() == query.len() {
             return Ok(vec![]);
@@ -1008,22 +1024,13 @@ impl BTreeLookup {
         }
         let page_ids = self.page_numbers()?.values();
 
-        // Compare against the page columns with a native, monomorphized comparator
-        // that inlines, rather than the boxed `DynComparator` from `make_comparator`
-        // (one vtable call per comparison). Logical types that share a physical
-        // storage type route to one path via a zero-copy reinterpret, so e.g. every
-        // date/time/timestamp/duration type reuses the `i32`/`i64` path instead of
-        // generating its own. Types with no native path (intervals with struct
-        // natives, booleans, ...) take the `make_comparator` fallback.
         use DataType::*;
         match query.data_type() {
             Int8 => self.scan_native::<Int8Type>(mins, maxs, query, page_ids),
             Int16 => self.scan_native::<Int16Type>(mins, maxs, query, page_ids),
-            // i32-backed: Int32, Date32, Time32, Decimal32, year-month intervals.
             Int32 | Date32 | Time32(_) | Decimal32(_, _) | Interval(IntervalUnit::YearMonth) => {
                 self.scan_native::<Int32Type>(mins, maxs, query, page_ids)
             }
-            // i64-backed: Int64, Date64, Time64, Timestamp, Duration, Decimal64.
             Int64 | Date64 | Time64(_) | Timestamp(_, _) | Duration(_) | Decimal64(_, _) => {
                 self.scan_native::<Int64Type>(mins, maxs, query, page_ids)
             }
@@ -1070,22 +1077,20 @@ impl BTreeLookup {
         }
     }
 
-    /// Native-comparator equality scan for a primitive physical type `K`. The page
-    /// columns and `query` are reinterpreted to `PrimitiveArray<K>` (zero-copy when
-    /// already that type) and compared with [`primitive_cmp`].
     fn scan_native<K: ArrowPrimitiveType>(
         &self,
         mins: &dyn Array,
         maxs: &dyn Array,
         query: &dyn Array,
         page_ids: &[u32],
-    ) -> Result<Vec<u32>> {
+    ) -> Result<Vec<Matches>> {
         let mins = reinterpret_primitive::<K>(mins)?;
         let maxs = reinterpret_primitive::<K>(maxs)?;
         let query = reinterpret_primitive::<K>(query)?;
         Ok(self.scan_equality_pages(
             &query,
             page_ids,
+            true,
             |idx| maxs.is_null(idx),
             primitive_cmp(&mins, &query),
             primitive_cmp(&maxs, &query),
@@ -1093,21 +1098,20 @@ impl BTreeLookup {
         ))
     }
 
-    /// Floating-point variant of [`Self::scan_native`] that treats both signed
-    /// zero encodings as equal, matching DataFusion's comparison semantics.
     fn scan_float<K: ArrowPrimitiveType>(
         &self,
         mins: &dyn Array,
         maxs: &dyn Array,
         query: &dyn Array,
         page_ids: &[u32],
-    ) -> Result<Vec<u32>> {
+    ) -> Result<Vec<Matches>> {
         let mins = reinterpret_primitive::<K>(mins)?;
         let maxs = reinterpret_primitive::<K>(maxs)?;
         let query = reinterpret_primitive::<K>(query)?;
         Ok(self.scan_equality_pages(
             &query,
             page_ids,
+            false,
             |idx| maxs.is_null(idx),
             primitive_float_cmp(&mins, &query),
             primitive_float_cmp(&maxs, &query),
@@ -1115,10 +1119,7 @@ impl BTreeLookup {
         ))
     }
 
-    /// Native-comparator equality scan for byte-like columns (`Utf8`/`Binary`/
-    /// `FixedSizeBinary` and their large variants), compared lexicographically via
-    /// [`accessor_cmp`].
-    fn scan_accessor<T, A>(&self, mins: A, maxs: A, query: A, page_ids: &[u32]) -> Vec<u32>
+    fn scan_accessor<T, A>(&self, mins: A, maxs: A, query: A, page_ids: &[u32]) -> Vec<Matches>
     where
         T: Ord,
         A: ArrayAccessor<Item = T> + Copy,
@@ -1126,6 +1127,7 @@ impl BTreeLookup {
         self.scan_equality_pages(
             &query,
             page_ids,
+            true,
             |idx| maxs.is_null(idx),
             accessor_cmp(mins, query),
             accessor_cmp(maxs, query),
@@ -1133,17 +1135,13 @@ impl BTreeLookup {
         )
     }
 
-    /// Fallback equality scan for types without a native path (intervals with struct
-    /// natives, booleans, ...), using arrow's boxed `make_comparator`.
     fn scan_fallback(
         &self,
         mins: &dyn Array,
         maxs: &dyn Array,
         query: &dyn Array,
         page_ids: &[u32],
-    ) -> Result<Vec<u32>> {
-        // The batch is sorted ascending by `min` with NULLs first; compare the query
-        // values the same way so the binary searches stay consistent.
+    ) -> Result<Vec<Matches>> {
         let opts = SortOptions {
             descending: false,
             nulls_first: true,
@@ -1154,6 +1152,7 @@ impl BTreeLookup {
         Ok(self.scan_equality_pages(
             query,
             page_ids,
+            true,
             |idx| maxs.is_null(idx),
             cmp_min,
             cmp_max,
@@ -1161,36 +1160,24 @@ impl BTreeLookup {
         ))
     }
 
-    /// Binary-search + forward-scan the page batch for equality candidates.
-    ///
-    /// Monomorphized over the comparator closures so a typed-native comparator
-    /// inlines (no per-call vtable dispatch). The closures encode NULLs-first,
-    /// ascending order:
-    ///   * `max_is_null(i)` — whether page `i`'s `max` is null (an all-null page)
-    ///   * `cmp_min(i, j)` — page `i`'s `min` vs query value `j`
-    ///   * `cmp_max(i, j)` — page `i`'s `max` vs query value `j`
-    ///   * `cmp_min_min(i, anchor)` — two page `min`s, to expand left onto a straddle
+    #[allow(clippy::too_many_arguments)]
     fn scan_equality_pages(
         &self,
         query: &dyn Array,
         page_ids: &[u32],
+        allow_all: bool,
         max_is_null: impl Fn(usize) -> bool,
         cmp_min: impl Fn(usize, usize) -> Ordering,
         cmp_max: impl Fn(usize, usize) -> Ordering,
         cmp_min_min: impl Fn(usize, usize) -> Ordering,
-    ) -> Vec<u32> {
+    ) -> Vec<Matches> {
         let num_rows = self.batch.num_rows();
-        // High-cardinality lookups hit ~one page per value; presize to avoid the
-        // element-by-element `RawVec` growth that profiling flagged.
         let mut pages = Vec::with_capacity(query.len());
         let nulls = query.logical_nulls();
         for j in 0..query.len() {
             if nulls.as_ref().is_some_and(|nulls| nulls.is_null(j)) {
                 continue;
             }
-            // Start row: peek a little to the left of the value. A query for 7 must
-            // still reach a page like [5, 10], so we include every page whose `min`
-            // equals the largest `min` strictly less than the value.
             let p = partition_point(0, num_rows, |i| cmp_min(i, j) == Ordering::Less);
             let start = if p == 0 {
                 self.search_start
@@ -1200,34 +1187,29 @@ impl BTreeLookup {
             }
             .max(self.search_start);
 
-            // End row: pages whose `min` exceeds the value cannot match.
             let end = partition_point(start, num_rows, |i| cmp_min(i, j) != Ordering::Greater);
 
-            // The window splits at `p` (first row with `min >= value`):
-            //   * `[start, p)` — the peek-left/straddle region (`min < value`). A page
-            //     here matches only if its `max` reaches the value, so it needs the
-            //     filter, and it may include a null-`min`/null-`max` straddle page.
-            //   * `[p, end)` — rows with `min == value`. These always match (`max >=
-            //     min == value`) and can't have a null `max` (all-null pages sort to
-            //     the front, before `search_start <= start`), so we copy them in one
-            //     slice instead of pushing per row.
             let bulk_start = p.max(start);
             for (offset, &page_id) in page_ids[start..bulk_start].iter().enumerate() {
                 let idx = start + offset;
-                // All-null pages are only matched by IS NULL queries.
                 if max_is_null(idx) {
                     continue;
                 }
-                // Candidate when the page's `max` reaches the value (`max >= value`).
                 if cmp_max(idx, j) != Ordering::Less {
-                    pages.push(page_id);
+                    pages.push(Matches::Some(page_id));
                 }
             }
-            pages.extend_from_slice(&page_ids[bulk_start..end]);
+            for (offset, &page_id) in page_ids[bulk_start..end].iter().enumerate() {
+                let idx = bulk_start + offset;
+                if allow_all && cmp_max(idx, j) == Ordering::Equal {
+                    pages.push(Matches::All(page_id));
+                } else {
+                    pages.push(Matches::Some(page_id));
+                }
+            }
         }
 
-        pages.sort_unstable();
-        pages.dedup();
+        dedup_matches(&mut pages);
         pages
     }
 
@@ -1237,7 +1219,6 @@ impl BTreeLookup {
         range: (Bound<&OrderableScalarValue>, Bound<&OrderableScalarValue>),
     ) -> Result<Vec<Matches>> {
         let num_rows = self.batch.num_rows();
-        // No searchable (non-all-null) pages.
         if self.search_start >= num_rows {
             return Ok(vec![]);
         }
@@ -1245,6 +1226,27 @@ impl BTreeLookup {
         let mins = self.batch.column(0).as_ref();
         let maxs = self.batch.column(1).as_ref();
         let page_numbers = self.page_numbers()?;
+
+        let lower_scalar = match range.0 {
+            Bound::Unbounded => Bound::Unbounded,
+            Bound::Included(v) => Bound::Included(&v.0),
+            Bound::Excluded(v) => Bound::Excluded(&v.0),
+        };
+        let upper_scalar = match range.1 {
+            Bound::Unbounded => Bound::Unbounded,
+            Bound::Included(v) => Bound::Included(&v.0),
+            Bound::Excluded(v) => Bound::Excluded(&v.0),
+        };
+        if let Some(matches) = sorted_col::pages_between_sorted(
+            mins,
+            maxs,
+            page_numbers.values(),
+            self.search_start,
+            lower_scalar,
+            upper_scalar,
+        ) {
+            return Ok(matches);
+        }
 
         // The batch is sorted ascending by `min` with NULLs first; compare bounds
         // the same way so the binary searches and the null `min` of a straddling
@@ -2240,9 +2242,14 @@ impl BTreeIndex {
                         }
                         let (subindex, was_cached) = self
                             .index_cache
-                            .get_or_insert_with_key_hit(BTreePageKey { page_number }, move || {
-                                self.build_page(page_number, serialized_page, metrics)
-                            })
+                            .get_or_insert_with_key_hit(
+                                BTreePageKey { page_number },
+                                move || async move {
+                                    let compacted =
+                                        FlatIndex::compact_batch_for_cache(serialized_page)?;
+                                    self.build_page(page_number, compacted, metrics).await
+                                },
+                            )
                             .await?;
                         if was_cached {
                             metrics.record_index_cache_hit();
@@ -2477,19 +2484,13 @@ impl BTreeIndex {
         subindex: &FlatIndex,
         matches: Matches,
         query: &SargableQuery,
-        prebuilt: Option<&Arc<dyn PhysicalExpr>>,
+        prepared: &PreparedPageQuery<'_>,
         track_nulls: bool,
         metrics: &dyn MetricsCollector,
     ) -> Result<PageMatches> {
         match matches {
-            // For a large IsIn the predicate is compiled once (see `search`) and
-            // reused here, instead of rebuilding the whole IN-list per page.
-            Matches::Some(_) => match prebuilt {
-                Some(expr) => subindex.search_prebuilt_matches(expr, track_nulls, metrics),
-                None => subindex.search_matches(query, track_nulls, metrics),
-            },
+            Matches::Some(_) => subindex.search_prepared_matches(prepared, track_nulls, metrics),
             Matches::All(_) => match query {
-                // This means we hit an all-null page so just grab all row ids as true
                 SargableQuery::IsNull() => Ok(subindex.all_ignore_nulls_matches()),
                 _ if track_nulls => subindex.all_matches(),
                 _ => subindex.all_non_null_matches(),
@@ -3177,11 +3178,10 @@ impl BTreeIndex {
             && self.batch_remapper.is_none()
             && !matches!(query, SargableQuery::IsNull());
 
-        // Single-page fast path (covers point lookups and narrow ranges without
-        // allocating a `BoxStream` or intermediate `Vec<PageMatches>`).
         if pages.len() == 1 {
             let m = pages[0];
             let page_id = m.page_id();
+            let prepared = PreparedPageQuery::new(query, &self.data_type, false);
             if cache_enabled
                 && let Some(page) = self
                     .index_cache
@@ -3189,8 +3189,15 @@ impl BTreeIndex {
                     .await
             {
                 metrics.record_index_cache_hit();
-                return Self::evaluate_page_matches(&page, m, query, None, track_nulls, metrics)?
-                    .into_row_addr_set();
+                return Self::evaluate_page_matches(
+                    &page,
+                    m,
+                    query,
+                    &prepared,
+                    track_nulls,
+                    metrics,
+                )?
+                .into_row_addr_set();
             }
             let page_reader = self.page_reader();
             if can_project_all_ids
@@ -3211,7 +3218,7 @@ impl BTreeIndex {
             }
             let mut results = self
                 .evaluate_missing_pages(&[m], &page_reader, metrics, &mut |subindex, m| {
-                    Self::evaluate_page_matches(subindex, m, query, None, track_nulls, metrics)
+                    Self::evaluate_page_matches(subindex, m, query, &prepared, track_nulls, metrics)
                 })
                 .await?;
             return results
@@ -3220,13 +3227,13 @@ impl BTreeIndex {
                 .into_row_addr_set();
         }
 
-        // Compile a large IsIn predicate once and reuse it across every page;
-        // rebuilding the full IN-list per page is O(pages * values) and dominates
-        // the lookup for sets with many values.
-        let prebuilt = match query {
-            SargableQuery::IsIn(_) => Some(self.compile_predicate(query)?),
-            _ => None,
-        };
+        let multi_some_pages = pages
+            .iter()
+            .filter(|m| matches!(m, Matches::Some(_)))
+            .take(2)
+            .count()
+            > 1;
+        let prepared = PreparedPageQuery::new(query, &self.data_type, multi_some_pages);
 
         let mut results = Vec::with_capacity(pages.len());
         let mut missing: Vec<Matches> = Vec::new();
@@ -3243,7 +3250,7 @@ impl BTreeIndex {
                     &page,
                     m,
                     query,
-                    prebuilt.as_ref(),
+                    &prepared,
                     track_nulls,
                     metrics,
                 )?);
@@ -3277,7 +3284,7 @@ impl BTreeIndex {
                             subindex,
                             m,
                             query,
-                            prebuilt.as_ref(),
+                            &prepared,
                             track_nulls,
                             metrics,
                         )
@@ -3290,24 +3297,7 @@ impl BTreeIndex {
             results.append(&mut full_results);
         }
 
-        // Assemble the result once. A page holds rows sorted by value, so its
-        // ids are scattered across fragments; a per-page `RowAddrTreeMap`
-        // would be `pages x fragments` tiny bitmaps to allocate and then
-        // union. Instead each page's sorted id array is bucketed by fragment
-        // and one bitmap is built per fragment.
-        //
-        // Every row lives on exactly one page, so a row that is TRUE on its
-        // page is never NULL on another; the union of the per-page null sets
-        // is therefore already the final null set and needs no subtraction
-        // (which is what `NullableRowAddrSet::union_all` would otherwise do).
-        let selected = RowAddrTreeMap::from_sorted_runs(results.iter().map(PageMatches::selected));
-        let nulls = if options.track_nulls() {
-            RowAddrTreeMap::from_sorted_runs(results.iter().map(PageMatches::nulls))
-        } else {
-            RowAddrTreeMap::new()
-        };
-
-        Ok(NullableRowAddrSet::new(selected, nulls))
+        Ok(PageMatches::assemble_row_addr_set(&results, track_nulls))
     }
 }
 
@@ -8318,7 +8308,7 @@ mod tests {
         assert_eq!(lookup.pages_eq(&osv(15)).unwrap(), vec![Matches::Some(1)]);
         assert_eq!(
             lookup.pages_eq(&osv(20)).unwrap(),
-            vec![Matches::Some(1), Matches::Some(2), Matches::Some(3)]
+            vec![Matches::Some(1), Matches::All(2), Matches::Some(3)]
         );
         assert!(lookup.pages_eq(&osv(35)).unwrap().is_empty());
 
@@ -8601,11 +8591,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             lookup.pages_eq(&OrderableScalarValue(equivalent)).unwrap(),
-            [Matches::Some(0)]
+            [Matches::All(0)]
         );
         assert_eq!(
             lookup.pages_in(in_list.as_ref()).unwrap(),
-            [Matches::Some(0)]
+            [Matches::All(0)]
         );
         let error = lookup.pages_in(incompatible.as_ref()).unwrap_err();
         assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
@@ -8629,7 +8619,13 @@ mod tests {
         let matched = page
             .search_matches(&SargableQuery::IsIn(in_list), true, &NoOpMetricsCollector)
             .unwrap();
-        assert_eq!(matched.selected(), &[17]);
+        assert_eq!(
+            matched.into_row_addr_set().unwrap(),
+            lance_select::NullableRowAddrSet::new(
+                lance_select::RowAddrTreeMap::from_iter([17]),
+                lance_select::RowAddrTreeMap::new()
+            ),
+        );
     }
 
     /// Exercises the remaining physical-type dispatch arms that the temporal and
