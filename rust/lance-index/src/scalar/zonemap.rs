@@ -3593,7 +3593,8 @@ impl ZoneMapSegmentBase<'_> {
         }
     }
 
-    /// Whether the output can keep exact null positions for all its zones.
+    /// Whether the built segment keeps exact null positions: a new index
+    /// configured with a bitmap, or an existing index that already has one.
     pub fn keeps_null_positions(&self) -> bool {
         match self {
             Self::New(params) => params.store_null_bitmap,

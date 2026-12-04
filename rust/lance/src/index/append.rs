@@ -839,7 +839,7 @@ async fn rebuild_scalar_segment(
             Some(fragment_ids),
             &update_criteria.data_criteria,
             &index_store,
-            &NoopIndexBuildProgress,
+            progress.as_ref(),
         )
         .await;
     }
@@ -1759,43 +1759,6 @@ pub async fn index_field_path(
         .map(|resolved| resolved.canonical_path.clone())
         .unwrap_or(raw_field_path);
     Ok((field_path, resolved_fts))
-}
-
-/// Build a ZoneMap over just this task's fragments. The reference supplies
-/// settings, so loading the old zones and null bitmap would be wasted work.
-pub(super) async fn append_zonemap_segment(
-    dataset: &Dataset,
-    field_path: &str,
-    reference: &IndexMetadata,
-    fragments: &[Fragment],
-    progress: Arc<dyn IndexBuildProgress>,
-) -> Result<IndexMergeResults<'static>> {
-    let params = zonemap::load_build_parameters(dataset, field_path, reference).await?;
-    let new_fragment_bitmap: RoaringBitmap = fragments
-        .iter()
-        .map(|fragment| fragment.id as u32)
-        .collect();
-    let new_uuid = Uuid::new_v4();
-    let created = super::scalar::build_scalar_index(
-        dataset,
-        field_path,
-        new_uuid,
-        &params,
-        true,
-        Some(new_fragment_bitmap.iter().collect()),
-        None,
-        progress,
-    )
-    .await?;
-    Ok(IndexMergeResults {
-        new_uuid,
-        removed_indices: Vec::new(),
-        new_fragment_bitmap,
-        new_dataset_version: dataset.manifest.version,
-        new_index_version: created.index_version as i32,
-        new_index_details: created.index_details,
-        files: index_files_to_table(created.files),
-    })
 }
 
 /// Build one new vector segment over `fragments`, encoded against the model

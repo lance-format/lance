@@ -694,3 +694,61 @@ async fn test_staged_version_1_intermediates_merge_beside_version_0_coverage() {
         [12]
     );
 }
+
+#[tokio::test]
+async fn test_split_zonemap_appends_with_dormant_v0_reference() {
+    let values = [Some(1.0), None, Some(3.0), Some(4.0)].repeat(3);
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(float_rows(0..12, &values))], float_schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 4,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap)
+        .with_params(&serde_json::json!({"rows_per_zone": 4, "use_seeds": false}));
+    let v1 = dataset
+        .create_index_builder(&["val"], IndexType::ZoneMap, &params)
+        .name(INDEX_NAME.to_string())
+        .fragments(vec![0])
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    let v0 = write_v0_segment(&dataset, &v1, &[1], &values[4..8]).await;
+    let (v1_uuid, v0_uuid) = (v1.uuid, v0.uuid);
+    let transaction = Transaction::new(
+        dataset.manifest.version,
+        Operation::CreateIndex {
+            new_indices: vec![v1, v0],
+            removed_indices: vec![],
+        },
+        None,
+    );
+    dataset
+        .apply_commit(transaction, &Default::default(), &Default::default())
+        .await
+        .unwrap();
+    dataset.delete("id >= 4 AND id < 8").await.unwrap();
+
+    let options = OptimizeOptions::merge(2).max_rows_per_task(Some(4));
+    let plan = crate::index::optimize::plan_optimize_indices(&dataset, &options)
+        .await
+        .unwrap();
+    assert_eq!(plan.tasks.len(), 1);
+    assert_eq!(plan.tasks[0].reference.uuid, v0_uuid);
+    assert!(plan.tasks[0].old_segments.is_empty());
+    assert_eq!(plan.tasks[0].fragments, [2]);
+
+    dataset.optimize_indices(&options).await.unwrap();
+    let segments = segments_named(&raw_manifest_indices(&dataset).await);
+    assert_eq!(segments.len(), 2);
+    assert_eq!(segments[0].uuid, v1_uuid);
+    assert_eq!(segments[1].index_version, 1);
+    assert_eq!(
+        assert_query_agrees(&dataset, "val IS NULL", true).await,
+        [1, 9]
+    );
+}

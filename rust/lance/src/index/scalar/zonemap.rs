@@ -18,18 +18,14 @@ use lance_index::scalar::zonemap::{
     ZoneMapIndexBuilderParams, ZoneMapIndexVersion, ZoneMapSegmentBase, collect_zonemap_sources,
     merge_zonemap_indices_with_filters, train_zonemap_scan,
 };
-use lance_index::scalar::{
-    BuiltinIndexType, CreatedIndex, IndexStore, ScalarIndex, ScalarIndexParams, TrainingCriteria,
-};
+use lance_index::scalar::{CreatedIndex, IndexStore, ScalarIndex, TrainingCriteria};
 use lance_select::RowAddrTreeMap;
 use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 
 use super::segment_merge::{SegmentMerge, downcast_sources, effective_coverage, open_dyn_sources};
 use crate::index::append::SeedHarvester;
-use crate::index::scalar::{
-    IndexDetails, TrainingRows, TrainingScanOptions, fetch_index_details, scan_training_data,
-};
+use crate::index::scalar::{TrainingRows, TrainingScanOptions, scan_training_data};
 use crate::{Dataset, Error, Result, dataset::index::LanceIndexStoreExt};
 
 /// Whether the sources need rebuilding to match the current format and reference settings.
@@ -44,9 +40,11 @@ pub(in crate::index) async fn requires_rebuild_from_metadata(
     {
         return Ok(true);
     }
-    if segments
-        .iter()
-        .all(|segment| segment.uuid == reference.uuid)
+    // A legacy reference outside the sources only supplies append settings.
+    if reference.index_version != ZoneMapIndexVersion::CURRENT as i32
+        || segments
+            .iter()
+            .all(|segment| segment.uuid == reference.uuid)
     {
         return Ok(false);
     }
@@ -660,26 +658,6 @@ pub(in crate::index) async fn stored_merge_parameters(
 ) -> Result<(u64, bool)> {
     let store = LanceIndexStore::from_dataset_for_existing(dataset, index).await?;
     ZoneMapIndex::load_merge_parameters(&store).await
-}
-
-/// Restore the reference settings without opening the stored zones.
-pub(in crate::index) async fn load_build_parameters(
-    dataset: &Dataset,
-    column: &str,
-    reference: &IndexMetadata,
-) -> Result<ScalarIndexParams> {
-    let (rows_per_zone, store_null_bitmap) = stored_merge_parameters(dataset, reference).await?;
-    let details = fetch_index_details(dataset, column, reference).await?;
-    let use_seeds = IndexDetails(details.clone())
-        .get_plugin()?
-        .might_use_seeds(&details);
-    Ok(
-        ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap).with_params(&serde_json::json!({
-            "rows_per_zone": rows_per_zone,
-            "store_null_bitmap": store_null_bitmap,
-            "use_seeds": use_seeds,
-        })),
-    )
 }
 
 /// The persisted null-position policy of a ZoneMap segment, read from its

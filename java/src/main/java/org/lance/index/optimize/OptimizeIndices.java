@@ -56,9 +56,8 @@ import java.util.stream.Collectors;
  * <p>LabelList segments must match the identifier domain written by the dataset. Incompatible
  * groups use one unsplit task.
  *
- * <p>Split ZoneMap builds use the newest segment's settings and merge compatible v1 segments.
- * Selected v0 or incompatible segments use one task so the single-process optimize can rebuild
- * them.
+ * <p>Split ZoneMap optimize merges compatible v1 segments. Selected v0 or incompatible segments
+ * stay in one task so the single-process optimize can rebuild them.
  *
  * <p>An ordinary commit publishes every merged segment in one transaction anchored at the plan's
  * read version, so conflict detection covers everything committed since the plan was made. Results

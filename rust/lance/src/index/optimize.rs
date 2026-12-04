@@ -25,7 +25,7 @@
 //! tasks build one uncommitted segment each over a group of fragments, encoded
 //! against the model of a reference segment; merges combine the task results
 //! that carry their `group` with the committed segments they list into one
-//! segment. A task that is the only input of its merge can fold those old
+//! segment. A task that is the only input of its merge folds those old
 //! segments in itself, in one pass. Separately, a scalar kind that moved to the
 //! row-address domain while a committed segment still stores row ids (an
 //! RTree segment written by a release before the move, say) stays unsplit:
@@ -39,9 +39,9 @@
 //! single-process optimize, so they stay one task, as does a BloomFilter
 //! index whose segments do not merge by their zones.
 //!
-//! Split ZoneMap builds use the newest segment's settings and merge compatible
-//! v1 segments. Selected v0 or incompatible segments stay in one task so the
-//! single-process optimize can rebuild them.
+//! Split ZoneMap optimize merges compatible v1 segments. Selected v0 or
+//! incompatible segments stay in one task so the single-process optimize can
+//! rebuild them.
 //!
 //! [`OptimizeOptions::consolidate`] instead selects a suffix of complete vector
 //! segments within a physical-row budget, leaving unindexed fragments alone.
@@ -116,10 +116,10 @@ use uuid::Uuid;
 
 use super::DatasetIndexExt;
 use super::append::{
-    append_vector_segment, append_zonemap_segment, expects_definition_only,
-    fragment_reuse_affects_segments, index_field_path, is_definition_only_segment,
-    merge_indices_with_unindexed_frags, partition_dormant_vector_segments,
-    select_scalar_segments_to_optimize, select_segments_to_merge, tagged_segment_coverage,
+    append_vector_segment, expects_definition_only, fragment_reuse_affects_segments,
+    index_field_path, is_definition_only_segment, merge_indices_with_unindexed_frags,
+    partition_dormant_vector_segments, select_scalar_segments_to_optimize,
+    select_segments_to_merge, tagged_segment_coverage,
 };
 use super::frag_reuse::{
     MissingCoverageReason, OpenPurpose, SegmentRemappingPlan, segment_coverage_reason,
@@ -375,7 +375,6 @@ pub struct OptimizeIndexTask {
     /// The committed segments this task may fold into its output. For an
     /// unsplit index these are all of its segments; for a split one, the
     /// segments its merge absorbs when this task is the merge's only input.
-    /// Split ZoneMap tasks leave existing segments to the merge.
     #[serde(with = "index_metadata_hex::vec")]
     pub old_segments: Vec<IndexMetadata>,
     /// How many of `old_segments` to fold in, as
@@ -1106,12 +1105,7 @@ async fn plan_split_scalar_index(
         })
         .map(|segment| segment.uuid)
         .collect();
-    let absorbed = if segment_has_zonemap_details(last) {
-        let live = live_maintenance_candidates(dataset, selected);
-        unblocked_maintenance_candidates(dataset, name, live).await?
-    } else {
-        absorbable(dataset, name, last, selected).await?
-    };
+    let absorbed = absorbable(dataset, name, last, selected).await?;
     Ok(Some(SplitInputs {
         reference: last.clone(),
         fragments,
@@ -1275,14 +1269,6 @@ async fn train_model_segment(
     })
 }
 
-fn live_maintenance_candidates(
-    dataset: &Dataset,
-    mut selected: Vec<IndexMetadata>,
-) -> Vec<IndexMetadata> {
-    selected.retain(|segment| has_live_coverage(dataset, segment));
-    selected
-}
-
 fn has_live_coverage(dataset: &Dataset, segment: &IndexMetadata) -> bool {
     segment
         .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
@@ -1296,20 +1282,24 @@ async fn absorbable(
     dataset: &Dataset,
     name: &str,
     reference: &IndexMetadata,
-    absorbed: Vec<IndexMetadata>,
+    mut absorbed: Vec<IndexMetadata>,
 ) -> Result<Vec<IndexMetadata>> {
-    let live = live_maintenance_candidates(dataset, absorbed);
-    if live
+    absorbed.retain(|segment| has_live_coverage(dataset, segment));
+    let reason = if absorbed
         .iter()
         .any(|segment| segment.index_version != reference.index_version)
     {
-        let reason = "their on-disk index versions differ";
+        Some("their on-disk index versions differ")
+    } else {
+        split_maintenance_blocker(dataset, absorbed.iter()).await?
+    };
+    if let Some(reason) = reason {
         log::warn!(
             "Index '{name}': appending new segments without merging existing ones because {reason}"
         );
         return Ok(Vec::new());
     }
-    unblocked_maintenance_candidates(dataset, name, live).await
+    Ok(absorbed)
 }
 
 /// A base-backed segment or pending remap blocks the group from split maintenance.
@@ -1328,20 +1318,6 @@ async fn split_maintenance_blocker<'a>(
         return Ok(Some("a segment has a pending compaction remap"));
     }
     Ok(None)
-}
-
-async fn unblocked_maintenance_candidates(
-    dataset: &Dataset,
-    name: &str,
-    selected: Vec<IndexMetadata>,
-) -> Result<Vec<IndexMetadata>> {
-    if let Some(reason) = split_maintenance_blocker(dataset, selected.iter()).await? {
-        log::warn!(
-            "Index '{name}': appending new segments without merging existing ones because {reason}"
-        );
-        return Ok(Vec::new());
-    }
-    Ok(selected)
 }
 
 /// Pack one split index's inputs into tasks and merges and append them to
@@ -1435,6 +1411,7 @@ async fn pack_split_index(
         }
         let (plan_id, read_version) = (plan.plan_id, plan.read_version);
         let group = plan.merges.len() as u32;
+        // A single task folds the old segments in itself, in one pass.
         let (absorbed_by_task, absorbed_by_merge) = if builds.len() == 1 {
             (absorbed, Vec::new())
         } else {
@@ -1519,22 +1496,6 @@ impl OptimizeIndexTask {
                     &index,
                     &fragments,
                     &options,
-                )
-                .await?,
-            )
-        } else if self.old_segments.is_empty() && segment_has_zonemap_details(&self.reference) {
-            if fragments.is_empty() {
-                return Ok(None);
-            }
-            let field = keyed_field(&dataset, &self.reference)?;
-            let field_path = dataset.schema().field_path(field.id)?;
-            Some(
-                append_zonemap_segment(
-                    &dataset,
-                    &field_path,
-                    &self.reference,
-                    &fragments,
-                    options.progress.clone(),
                 )
                 .await?,
             )
