@@ -47,10 +47,7 @@ message RetentionLease {
    */
   UUID id = 1;
   /* The leased version: the version created by the successful acquisition commit.
-   * Absent or zero is invalid. Renewal never changes it. Listed leases retain
-   * complete versions from the oldest leased version through the
-   * current branch head, including their transactions, as specified in
-   * Retention Leases.
+   * Absent or zero is invalid. Renewal never changes it.
    */
   optional uint64 version = 2;
   /* Creation time chosen before the first acquisition attempt, in UTC.
@@ -362,13 +359,10 @@ message Manifest {
    */
   uint32 max_clustering_id = 26;
 
-  /* The authoritative lease list when this is the current manifest.
-   * Absent/empty means no listed leases. Order is insignificant; IDs must be
-   * unique. Writer bit 24 is set exactly when this list is nonempty. Commits
-   * remove expired leases.
-   * Restore and overwrite remove all leases; new clones and branches start
-   * with an empty list. Detached manifests neither carry nor change
-   * leases. No reader capability is required solely for leases.
+  /* The authoritative lease list when this is the current manifest; see the
+   * Retention Leases specification. Absent/empty means no listed leases. Order
+   * is insignificant; IDs must be unique. Writer bit 24 is set exactly when
+   * this list is nonempty.
    */
   repeated RetentionLease retention_leases = 27;
 

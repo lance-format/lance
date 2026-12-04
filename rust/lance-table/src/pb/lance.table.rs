@@ -823,10 +823,7 @@ pub struct RetentionLease {
     #[prost(message, optional, tag = "1")]
     pub id: ::core::option::Option<Uuid>,
     /// The leased version: the version created by the successful acquisition commit.
-    /// Absent or zero is invalid. Renewal never changes it. Listed leases retain
-    /// complete versions from the oldest leased version through the
-    /// current branch head, including their transactions, as specified in
-    /// Retention Leases.
+    /// Absent or zero is invalid. Renewal never changes it.
     #[prost(uint64, optional, tag = "2")]
     pub version: ::core::option::Option<u64>,
     /// Creation time chosen before the first acquisition attempt, in UTC.
@@ -1075,13 +1072,10 @@ pub struct Manifest {
     /// u32::MAX exhausts the ID space. A nonzero value requires FLAG_OBJECT_METADATA.
     #[prost(uint32, tag = "26")]
     pub max_clustering_id: u32,
-    /// The authoritative lease list when this is the current manifest.
-    /// Absent/empty means no listed leases. Order is insignificant; IDs must be
-    /// unique. Writer bit 24 is set exactly when this list is nonempty. Commits
-    /// remove expired leases.
-    /// Restore and overwrite remove all leases; new clones and branches start
-    /// with an empty list. Detached manifests neither carry nor change
-    /// leases. No reader capability is required solely for leases.
+    /// The authoritative lease list when this is the current manifest; see the
+    /// Retention Leases specification. Absent/empty means no listed leases. Order
+    /// is insignificant; IDs must be unique. Writer bit 24 is set exactly when
+    /// this list is nonempty.
     #[prost(message, repeated, tag = "27")]
     pub retention_leases: ::prost::alloc::vec::Vec<RetentionLease>,
 }
