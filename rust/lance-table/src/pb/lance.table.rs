@@ -1077,7 +1077,7 @@ pub struct Manifest {
     pub max_clustering_id: u32,
     /// The authoritative lease list when this is the current manifest.
     /// Absent/empty means no listed leases. Order is insignificant; IDs must be
-    /// unique. Writer bit 20 is set exactly when this list is nonempty. Commits
+    /// unique. Writer bit 24 is set exactly when this list is nonempty. Commits
     /// remove expired leases.
     /// Restore and overwrite remove all leases; new clones and branches start
     /// with an empty list. Detached manifests neither carry nor change
