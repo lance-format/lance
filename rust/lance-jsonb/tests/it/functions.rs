@@ -497,6 +497,26 @@ fn test_array_elements_stops_after_a_decode_error() {
 }
 
 #[test]
+fn test_json_text_is_not_decoded_as_jsonb() {
+    // A JSON document starting with `"` or a digit lands inside the JSONB
+    // scalar header range. Its jentry is not a valid scalar entry, so these
+    // bytes are rejected instead of decoded as false/true/null.
+    for text in [
+        br#""2024-01-01""#.as_slice(),
+        b"12345678".as_slice(),
+        b"1234\n\n\n\n".as_slice(),
+    ] {
+        let raw_jsonb = RawJsonb::new(text);
+        assert!(raw_jsonb.try_to_string().is_err(), "{raw_jsonb:?}");
+        assert_eq!(
+            raw_jsonb.to_string(),
+            String::from_utf8_lossy(text),
+            "{raw_jsonb:?}"
+        );
+    }
+}
+
+#[test]
 fn test_invalid_utf8_is_rejected() {
     fn with_invalid_utf8(json: &str, payload_offset: usize) -> OwnedJsonb {
         let mut data = json.parse::<OwnedJsonb>().unwrap().to_vec();
