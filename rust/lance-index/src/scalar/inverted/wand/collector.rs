@@ -70,10 +70,32 @@ impl FrequencySlots {
 /// How many candidates tying the k-th score a collector may hold past `limit`
 /// when tie retention is on. See [`TopKCollector::retaining_ties`].
 ///
-/// It bounds how large a tie can be and still be ordered exactly, rather than
-/// promising to order one of any size: past it the partition falls back to its
-/// own doc-id order for that tie, which is what every partition did before
-/// retention existed.
+/// **Why there is a cap at all.** Retention needs the competitive floor to be
+/// inclusive, which stops pruning documents that score exactly at the cutoff,
+/// so every tied document reaches `insert`. Holding all of them is unbounded
+/// in the one direction this whole path exists to avoid: a query whose matches
+/// all score alike -- a single term over documents of equal length and term
+/// frequency, say -- would retain the entire match set, each entry carrying
+/// its own `(term, frequency)` list. That is the candidate materialization
+/// being removed, reintroduced by another route. The cap keeps a collector's
+/// memory at `limit + TIE_RETENTION_LIMIT` whatever the corpus or query does.
+///
+/// **What the size buys.** The two guarantees retention provides cost very
+/// different amounts:
+///
+///   - *Pagination stays consistent* -- a wider `limit` extends the narrower
+///     answer rather than reshuffling it -- from **one** slot of slack,
+///     whatever the size of the tie. One spare candidate is enough for the
+///     caller's re-cut to advance by a row per page. This is the property a
+///     user notices, and it survives ties of any size.
+///   - *The k kept are the lowest k by the caller's own key* only while the
+///     tie fits in the budget. Past it the partition falls back to its own
+///     posting order for that tie, which is what every partition did before
+///     retention existed.
+///
+/// So this constant is a comfortable margin for the second guarantee on
+/// ordinary ties, not a threshold the first depends on. Lowering it degrades
+/// exactness for large ties; it does not reintroduce the paging bug.
 pub(super) const TIE_RETENTION_LIMIT: usize = 32;
 
 /// One retained tie, owning its `(term, frequency)` pairs rather than a slot.
