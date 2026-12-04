@@ -20,14 +20,16 @@ use lance_table::io::commit::{
 };
 use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
 use lance_table::transaction::{
-    FragReuseUpdate, Operation, PreparedIndices, Transaction, canonicalize_non_reusable_field_ids,
-    has_writer_placed_lineage, validate_non_reusable_field_id_transition, validate_operation,
+    FragReuseUpdate, ManifestBuild, Operation, PreparedIndices, Transaction,
+    canonicalize_non_reusable_field_ids, has_writer_placed_lineage,
+    validate_non_reusable_field_id_transition, validate_operation,
 };
 use prost::Message;
 use uuid::Uuid;
 
 use crate::Table;
 use crate::caches::{IndexMetadataKey, ManifestTransactionKey};
+use crate::frag_reuse::ensure_rewrite_records_lease_transitions;
 use crate::frag_reuse::history::{ReadSnapshot, validate_frag_reuse_history};
 use crate::rowids::load_spilled_row_lineage;
 
@@ -650,6 +652,11 @@ pub async fn check_versions_since_read(
 }
 
 /// Attempt to commit a transaction, with retries and conflict resolution.
+///
+/// Returns the manifest that is current once the commit is done: the one
+/// written, or, for a retention lease request that changes nothing against
+/// the latest manifest (see [`ManifestBuild::Unchanged`]), that manifest,
+/// with no version written.
 pub async fn commit_transaction(
     dataset: &Table,
     object_store: &ObjectStore,
@@ -870,6 +877,11 @@ async fn commit_transaction_inner(
         } else {
             ensure_can_write_manifest(&dataset.manifest)?;
         }
+        Box::pin(ensure_rewrite_records_lease_transitions(
+            &dataset,
+            &transaction,
+        ))
+        .await?;
 
         // Migration can rename manifests without advancing the version, leaving
         // idle writers' cached V1 locations stale. Reuse catch-up's authoritative
@@ -962,15 +974,27 @@ async fn commit_transaction_inner(
                     hooks.index,
                 )
                 .await?;
-                let (manifest, mut indices) = attempt_transaction.build_manifest_prepared(
+                let build = attempt_transaction.build_manifest_prepared(
                     Some(dataset.manifest.as_ref()),
                     prepared,
                     transaction_file,
                     &attempt_build_config,
                     read_version_state,
                 )?;
+                let ManifestBuild::Write(manifest, mut indices) = build else {
+                    cleanup_transaction_file(
+                        object_store,
+                        &dataset.state.base,
+                        &current_transaction_file,
+                    )
+                    .await;
+                    return Ok((
+                        dataset.manifest.as_ref().clone(),
+                        dataset.state.manifest_location.clone(),
+                    ));
+                };
                 finish_built_manifest(&dataset, &attempt_transaction, &mut indices).await?;
-                (manifest, indices)
+                (*manifest, indices)
             }
         };
 

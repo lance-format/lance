@@ -1878,9 +1878,10 @@ async fn test_managed_tag_checkout_branch_replacement(#[case] recreate_branch: b
         }
         barrier.wait().await;
     };
-    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        tokio::join!(reader.load(), replace)
-    })
+    let (result, ()) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        Box::pin(async { tokio::join!(reader.load(), replace) }),
+    )
     .await
     .unwrap();
     match result {

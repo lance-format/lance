@@ -167,6 +167,8 @@ pub(super) struct VersionExpiry {
     read_version: u64,
     tagged: HashSet<u64>,
     branch_held: HashSet<u64>,
+    /// Versions at or above this are retained for a retention lease holder.
+    lease_floor: Option<u64>,
 }
 
 impl VersionExpiry {
@@ -232,6 +234,7 @@ impl VersionExpiry {
             read_version,
             tagged: HashSet::new(),
             branch_held: HashSet::new(),
+            lease_floor: None,
         })
     }
 
@@ -244,6 +247,17 @@ impl VersionExpiry {
     pub(super) fn with_branch_held(mut self, branch_held: HashSet<u64>) -> Self {
         self.branch_held = branch_held;
         self
+    }
+
+    /// The oldest version a retention lease retains; it and every later version
+    /// are kept.
+    pub(super) fn with_lease_floor(mut self, lease_floor: Option<u64>) -> Self {
+        self.lease_floor = lease_floor;
+        self
+    }
+
+    fn is_leased(&self, version: u64) -> bool {
+        self.lease_floor.is_some_and(|floor| version >= floor)
     }
 
     fn is_hard_expired(&self, timestamp: DateTime<Utc>) -> bool {
@@ -272,6 +286,19 @@ impl VersionExpiry {
     }
 
     pub(super) fn classify(&self, version: u64, timestamp: DateTime<Utc>) -> Verdict {
+        if self.is_leased(version) {
+            return Verdict::Retained;
+        }
+        self.classify_ignoring_leases(version, timestamp)
+    }
+
+    /// True when the version would expire but a retention lease keeps it.
+    pub(super) fn is_expired_but_leased(&self, version: u64, timestamp: DateTime<Utc>) -> bool {
+        self.is_leased(version)
+            && self.classify_ignoring_leases(version, timestamp) == Verdict::Expired
+    }
+
+    fn classify_ignoring_leases(&self, version: u64, timestamp: DateTime<Utc>) -> Verdict {
         // Versions at or above the read version are current, in progress, or
         // committed since this cleanup started. Detached versions set the high
         // bit, so they are above any attached read version and never expire.
@@ -315,6 +342,7 @@ impl VersionExpiry {
             && version < self.read_version
             && !self.tagged.contains(&version)
             && !self.branch_held.contains(&version)
+            && !self.is_leased(version)
             && self.legacy_policy.matches_version_filters(version)
     }
 }

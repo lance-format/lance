@@ -10,6 +10,7 @@ mod clone;
 mod coverage;
 mod deletions;
 pub mod history;
+mod leases;
 mod rewrite;
 mod stable_row_ids;
 mod storage;
@@ -18,6 +19,10 @@ mod trim;
 pub use clone::{CloneBaseRemap, collect_tagged_row_map_paths, relocate_tagged_entry_for_clone};
 pub use coverage::{undeferrable_rewrite_segments, undeferrable_segments_covering};
 pub use deletions::{live_source_row_addrs, normalize_source_fragments};
+pub use leases::{
+    ensure_rewrite_records_lease_transitions, lease_requirement, leased_fragments,
+    oldest_leased_version, record_lineages,
+};
 pub use rewrite::{
     AddedRecords, build_frag_reuse_rewrite_entry, legacy_version_transitions, records_added_since,
 };

@@ -70,7 +70,10 @@ impl<'a> TransactionRebase<'a> {
             // An action set can modify fragments, but conflicts against it are
             // settled by comparing footprints, which are derived from the
             // actions rather than from collected rebase state.
-            | Operation::CompositeOperation(_) => {
+            | Operation::CompositeOperation(_)
+            | Operation::AcquireLease { .. }
+            | Operation::RenewLease { .. }
+            | Operation::ReleaseLease { .. } => {
                 let is_create_index =
                     matches!(transaction.operation, Operation::CreateIndex { .. });
                 let is_composite =
