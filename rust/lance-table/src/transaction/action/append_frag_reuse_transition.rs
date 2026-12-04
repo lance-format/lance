@@ -410,6 +410,10 @@ mod tests {
         |_: &mut Manifest, actions: &mut Vec<Action>| {
             if let Action::AddFragment(add) = &mut actions[2] {
                 *add = AddFragment::new_unchecked(AddFragmentParts {
+                    clustering_id: None,
+
+                    metadata: Default::default(),
+
                     data_change: true,
                     ..add.parts().clone()
                 });
