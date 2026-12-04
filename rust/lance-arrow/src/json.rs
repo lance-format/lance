@@ -2105,7 +2105,7 @@ mod tests {
         // Valid JSONB is borrowed unchanged: the fast path readers rely on.
         let jsonb = encode_json(r#"{"key": "value"}"#).unwrap();
         match normalize_jsonb(&jsonb) {
-            Cow::Borrowed(bytes) => assert_eq!(bytes, &jsonb[..]),
+            Ok(Cow::Borrowed(bytes)) => assert_eq!(bytes, &jsonb[..]),
             _ => panic!("valid JSONB must be borrowed"),
         }
 
