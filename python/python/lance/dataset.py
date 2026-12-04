@@ -302,7 +302,7 @@ class LanceDataset(pa.dataset.Dataset):
             uri = re.sub(r"(?<!^)(?=[A-Z])", "_", model_class.__name__).lower()
         from .pydantic import pydantic_to_schema
 
-        dicts = [model_to_dict(item) for item in data]
+        dicts = [model_to_dict(item, use_field_names=True) for item in data]
         schema = pydantic_to_schema(model_class)
         table = pa.Table.from_pylist(dicts, schema=schema)
         return write_dataset(table, uri, mode=mode, **kwargs)
