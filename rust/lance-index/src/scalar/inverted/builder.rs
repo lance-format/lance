@@ -736,24 +736,72 @@ impl InvertedIndexBuilder {
         src_store: Arc<dyn IndexStore>,
         dest_store: &dyn IndexStore,
     ) -> Result<Vec<IndexFile>> {
-        let mut files = Vec::new();
-        for part in self.partitions.iter() {
-            let part = InvertedPartition::load(
-                src_store.clone(),
-                *part,
-                None,
-                &LanceCache::no_cache(),
-                self.token_set_format,
-            )
-            .await?;
-            let mut builder = part.into_builder().await?;
-            builder.remap_with(mapping).await?;
-            files.extend(
-                builder
-                    .write_to(dest_store, self.partition_write_target())
-                    .await?,
-            );
-        }
+        let target = self.partition_write_target();
+        let token_set_format = self.token_set_format;
+        let concurrency = src_store.io_parallelism().clamp(1, 8);
+        let part_files: Vec<Vec<IndexFile>> =
+            futures::stream::iter(self.partitions.iter().copied())
+                .map(|part_id| {
+                    let src_store = src_store.clone();
+                    async move {
+                        // Fast path: load only `docs.lance` first and check whether
+                        // any document was removed. Compaction remaps with zero
+                        // deletions only rewrite row addresses in `docs.lance`;
+                        // `invert.lance` and `tokens.lance` are byte-identical and
+                        // can be copied verbatim without decoding postings or FSTs.
+                        let doc_src_path = doc_file_path(part_id);
+                        let doc_reader = src_store.open_index_file(&doc_src_path).await?;
+                        let mut docs = DocSet::load(doc_reader, false, None).await?;
+                        let resolved = mapping.resolve(docs.row_ids().iter().copied()).await?;
+                        let removed = docs.remap(&resolved);
+                        if removed.is_empty() {
+                            let posting_src = posting_file_path(part_id);
+                            let token_src = token_file_path(part_id);
+                            let posting_dst = target.posting_path(part_id);
+                            let token_dst = target.token_path(part_id);
+                            let doc_dst = target.doc_path(part_id);
+                            let identity_column = docs.identity_column();
+                            let total_tokens = docs.total_tokens_num().to_string();
+                            let batch = docs.to_batch(identity_column)?;
+                            let (posting_file, token_file, doc_file) = tokio::try_join!(
+                                src_store.copy_index_file_to(
+                                    &posting_src,
+                                    &posting_dst,
+                                    dest_store
+                                ),
+                                src_store.copy_index_file_to(&token_src, &token_dst, dest_store),
+                                async {
+                                    let mut writer =
+                                        dest_store.new_index_file(&doc_dst, batch.schema()).await?;
+                                    writer.write_record_batch(batch).await?;
+                                    writer
+                                        .finish_with_metadata(HashMap::from([(
+                                            super::documents::TOTAL_TOKENS_KEY.to_owned(),
+                                            total_tokens,
+                                        )]))
+                                        .await
+                                }
+                            )?;
+                            return Result::Ok(vec![posting_file, token_file, doc_file]);
+                        }
+
+                        let part = InvertedPartition::load(
+                            src_store,
+                            part_id,
+                            None,
+                            &LanceCache::no_cache(),
+                            token_set_format,
+                        )
+                        .await?;
+                        let mut builder = part.into_builder().await?;
+                        builder.remap_with(mapping).await?;
+                        builder.write_to(dest_store, target).await
+                    }
+                })
+                .buffered(concurrency)
+                .try_collect()
+                .await?;
+        let mut files: Vec<IndexFile> = part_files.into_iter().flatten().collect();
         if self.fragment_mask.is_none() {
             files.push(self.write_metadata(dest_store, &self.partitions).await?);
         } else {

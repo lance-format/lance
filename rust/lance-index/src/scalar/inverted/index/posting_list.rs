@@ -681,6 +681,39 @@ impl EncodedBlocks {
         (start, end)
     }
 
+    pub(super) fn push_shifted_full_block(
+        &mut self,
+        block: &[u8],
+        doc_id_offset: u32,
+        block_size: usize,
+    ) -> Result<()> {
+        let prefix_len = super::super::encoding::posting_block_score_prefix_len(block_size);
+        if block.len() < prefix_len + 4 {
+            return Err(Error::index(format!(
+                "compressed posting block too short ({} bytes) for header shift",
+                block.len()
+            )));
+        }
+        let start = self.bytes.len();
+        self.offsets.push(start as u32);
+        self.bytes.extend_from_slice(block);
+        if doc_id_offset != 0 {
+            let first_off = start + prefix_len;
+            let first = u32::from_le_bytes(
+                self.bytes[first_off..first_off + 4]
+                    .try_into()
+                    .expect("4-byte slice"),
+            );
+            let shifted = first.checked_add(doc_id_offset).ok_or_else(|| {
+                Error::index(format!(
+                    "posting block first doc id {first} + offset {doc_id_offset} overflows u32"
+                ))
+            })?;
+            self.bytes[first_off..first_off + 4].copy_from_slice(&shifted.to_le_bytes());
+        }
+        Ok(())
+    }
+
     pub(super) fn set_block_score(&mut self, index: usize, score: f32) {
         let (start, _) = self.block_range(index);
         self.bytes[start..start + 4].copy_from_slice(&score.to_le_bytes());
