@@ -209,8 +209,8 @@ impl ExecutionPlan for AnnTopK {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        // Reserve the candidate vector and the outgoing nullable Arrow columns
-        // before polling input. Under pressure the original sort can spill.
+        // Reserve the candidate vector and the outgoing Arrow columns before
+        // polling input. On rejection, let the original sort handle its own budget.
         let bytes = self
             .k
             .checked_mul(2 * std::mem::size_of::<Candidate>() + 16);
