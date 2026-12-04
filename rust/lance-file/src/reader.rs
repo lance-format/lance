@@ -815,7 +815,7 @@ impl FileReader {
     }
 
     async fn read_tail(scheduler: &FileScheduler) -> Result<(Bytes, u64)> {
-        let file_size = scheduler.reader().size().await? as u64;
+        let file_size = scheduler.reader().size_u64().await?;
         if file_size == 0 {
             return Err(Error::corrupt_file(
                 scheduler.reader().path().clone(),
@@ -1084,16 +1084,19 @@ impl FileReader {
                 )
                 .into(),
             )
+        })?;
+        let num_bytes_needed = isize::try_from(num_bytes_needed).map_err(|_| {
+            Error::invalid_input(format!(
+                "File tail {start_pos}..{file_len} exceeds the maximum buffer size"
+            ))
         })? as usize;
         if data.len() >= num_bytes_needed {
             Ok(data.slice((data.len() - num_bytes_needed)..))
         } else {
-            let num_bytes_missing = (num_bytes_needed - data.len()) as u64;
-            let start = file_len - num_bytes_needed as u64;
             let missing_bytes = scheduler
-                .submit_single(start..start + num_bytes_missing, 0)
+                .submit_single(start_pos..file_len - data.len() as u64, 0)
                 .await?;
-            let mut combined = BytesMut::with_capacity(data.len() + num_bytes_missing as usize);
+            let mut combined = BytesMut::with_capacity(num_bytes_needed);
             // `extend` with a `Bytes` iterator copies one byte at a time.
             combined.extend_from_slice(&missing_bytes);
             combined.extend_from_slice(data);
@@ -2847,6 +2850,7 @@ mod tests {
     use lance_arrow::{BLOB_META_KEY, RecordBatchExt};
     use lance_core::{ArrowResult, datatypes::Schema};
     use lance_datagen::{ArrayGeneratorExt, BatchCount, ByteCount, RowCount, array, gen_batch};
+    use lance_encoding::format::pb23::{self, compressive_encoding::Compression};
     use lance_encoding::{
         constants::{
             STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY,
@@ -3736,6 +3740,438 @@ mod tests {
                 assert_eq!(request.method, "head");
             }
         }
+    }
+
+    /// A nullable list of nullable lists whose inner list is long enough to cross chunks.
+    fn dense_repetition_index_batch(long_list_len: i32) -> RecordBatch {
+        let metadata = HashMap::from([
+            (
+                STRUCTURAL_ENCODING_META_KEY.to_owned(),
+                STRUCTURAL_ENCODING_MINIBLOCK.to_owned(),
+            ),
+            ("lance-encoding:compression".to_owned(), "none".to_owned()),
+        ]);
+        let values =
+            Int32Array::from_iter((0..long_list_len + 6).map(|i| (i % 41 != 0).then_some(i)));
+        let inner = ListArray::new(
+            Arc::new(Field::new("item", DataType::Int32, true).with_metadata(metadata.clone())),
+            OffsetBuffer::new(
+                vec![
+                    0,
+                    0,
+                    2,
+                    long_list_len + 2,
+                    long_list_len + 2,
+                    long_list_len + 3,
+                    long_list_len + 6,
+                ]
+                .into(),
+            ),
+            Arc::new(values),
+            Some(NullBuffer::from(vec![false, true, true, true, true, true])),
+        );
+        let inner_field = Arc::new(Field::new("item", inner.data_type().clone(), true));
+        let lists = ListArray::new(
+            inner_field,
+            OffsetBuffer::new(vec![0, 0, 1, 2, 4, 4, 5, 6].into()),
+            Arc::new(inner),
+            Some(NullBuffer::from(vec![
+                false, true, true, true, true, true, true,
+            ])),
+        );
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("lists", lists.data_type().clone(), true).with_metadata(metadata),
+        ]));
+        RecordBatch::try_new(schema, vec![Arc::new(lists)]).unwrap()
+    }
+
+    #[rstest]
+    #[case::flat_fallback(ConcreteFileVersion::V2_3, 2201, false)]
+    #[case::packed(ConcreteFileVersion::V2_3, 19003, true)]
+    #[case::stable_v2_1(ConcreteFileVersion::V2_1, 19003, false)]
+    #[case::stable_v2_2(ConcreteFileVersion::V2_2, 19003, false)]
+    #[tokio::test]
+    async fn test_dense_repetition_index_nested_file_reads(
+        #[case] version: ConcreteFileVersion,
+        #[case] long_list_len: i32,
+        #[case] is_packed: bool,
+    ) {
+        let batch = dense_repetition_index_batch(long_list_len);
+        let fs = FsFixture::default();
+        write_lance_file(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            &fs,
+            version,
+            FileWriterOptions::default(),
+        )
+        .await;
+        let reader = FileReader::try_open(
+            fs.scheduler
+                .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+                .await
+                .unwrap(),
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &test_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        let pages = &reader.metadata().column_infos[0].page_infos;
+        assert_eq!(pages.len(), 1);
+        let page = &pages[0];
+        let chunk_word_bytes = if version == ConcreteFileVersion::V2_1 {
+            2
+        } else {
+            4
+        };
+        let num_chunks = page.buffer_offsets_and_sizes[0].1 / chunk_word_bytes;
+        assert!(num_chunks > 1, "the long list must cross chunks");
+        let index_size = page.buffer_offsets_and_sizes[2].1;
+        match &page.encoding {
+            PageEncoding::Planar(layout) => {
+                let Some(pb23::value_plane::Codec::Chunked(chunked)) =
+                    layout.values.as_ref().unwrap().codec.as_ref()
+                else {
+                    panic!("expected Dense MiniBlock");
+                };
+                let levels = chunked.levels.as_ref().unwrap();
+                assert_eq!(levels.repetition_index_depth, 1);
+                assert_eq!(levels.repetition_index.is_some(), is_packed);
+                let execution = layout.dense_execution_layout().unwrap();
+                let Some(metadata::page_layout::Layout::MiniBlockLayout(miniblock)) =
+                    execution.layout
+                else {
+                    panic!("expected dense MiniBlock execution metadata");
+                };
+                assert_eq!(
+                    miniblock.repetition_index.as_deref(),
+                    levels.repetition_index.as_ref()
+                );
+            }
+            PageEncoding::Structural(layout) => {
+                let Some(metadata::page_layout::Layout::MiniBlockLayout(levels)) =
+                    layout.layout.as_ref()
+                else {
+                    panic!("expected stable MiniBlock");
+                };
+                assert_eq!(levels.repetition_index_depth, 1);
+                assert!(levels.repetition_index.is_none());
+            }
+            _ => panic!("expected a mini-block page"),
+        }
+        if is_packed {
+            assert!((1..num_chunks * 16).contains(&index_size));
+        } else {
+            assert_eq!(index_size, num_chunks * 16);
+        }
+
+        // The long list at row 3 crosses both trailer and preamble boundaries.
+        // Range and take must preserve its contents, null inner lists and empty lists.
+        let indices = arrow_array::PrimitiveArray::<UInt32Type>::from(vec![0, 1, 3, 4, 6]);
+        for (selection, expected) in [
+            (ReadBatchParams::RangeFull, batch.clone()),
+            (ReadBatchParams::Range(3..5), batch.slice(3, 2)),
+            (
+                ReadBatchParams::Indices(indices.clone()),
+                arrow_select::take::take_record_batch(&batch, &indices).unwrap(),
+            ),
+        ] {
+            let actual = reader
+                .read_stream(selection, 2, 2, FilterExpression::no_filter())
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(
+                &concat_batches(&actual[0].schema(), &actual).unwrap()["lists"],
+                &expected["lists"]
+            );
+        }
+    }
+
+    /// Corrupts the flat repetition index of a written file in place and reopens it.
+    ///
+    /// Patching the on-disk bytes keeps the real page layout, buffer alignment and file
+    /// size, so the reader is exercised against a file a writer could have produced.
+    async fn read_corrupt_flat_index_file(
+        corrupt_index: impl FnOnce(&mut Vec<u64>, u64),
+    ) -> lance_core::Error {
+        let batch = dense_repetition_index_batch(2201);
+        let fs = FsFixture::default();
+        write_lance_file(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            &fs,
+            ConcreteFileVersion::V2_3,
+            FileWriterOptions::default(),
+        )
+        .await;
+        let reader = FileReader::try_open(
+            fs.scheduler
+                .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+                .await
+                .unwrap(),
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &test_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        let pages = &reader.metadata().column_infos[0].page_infos;
+        assert_eq!(pages.len(), 1);
+        let page = &pages[0];
+        let PageEncoding::Planar(layout) = &page.encoding else {
+            panic!("expected Planar metadata");
+        };
+        let Some(pb23::value_plane::Codec::Chunked(values)) =
+            layout.values.as_ref().unwrap().codec.as_ref()
+        else {
+            panic!("expected dense MiniBlock metadata");
+        };
+        let levels = values.levels.as_ref().unwrap();
+        assert_eq!(levels.repetition_index_depth, 1);
+        // The fixture keeps the flat u64 index, so its stride is depth + 1.
+        assert!(levels.repetition_index.is_none());
+        assert!(values.dictionary.is_none());
+        let buffers = &page.buffer_offsets_and_sizes;
+        let num_chunks = buffers[0].1 / 4;
+        let (index_start, index_bytes) = buffers[2];
+        assert!(num_chunks >= 2);
+        assert_eq!(index_bytes, num_chunks * 16);
+
+        let mut file = fs
+            .object_store
+            .read_one_all(&fs.tmp_path)
+            .await
+            .unwrap()
+            .to_vec();
+        let mut words = file[index_start as usize..(index_start + index_bytes) as usize]
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .copied()
+            .map(u64::from_le_bytes)
+            .collect::<Vec<_>>();
+        corrupt_index(&mut words, page.num_rows);
+        for (position, word) in words.iter().enumerate() {
+            let offset = index_start as usize + position * 8;
+            file[offset..offset + 8].copy_from_slice(&word.to_le_bytes());
+        }
+        fs.object_store
+            .put(&fs.tmp_path, &Bytes::from(file))
+            .await
+            .unwrap();
+
+        let reader = FileReader::try_open(
+            fs.scheduler
+                .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+                .await
+                .unwrap(),
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &test_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        async {
+            reader
+                .read_stream(
+                    ReadBatchParams::RangeFull,
+                    8,
+                    1,
+                    FilterExpression::no_filter(),
+                )
+                .await?
+                .try_collect::<Vec<_>>()
+                .await
+        }
+        .await
+        .expect_err("a corrupt flat repetition index must fail")
+    }
+
+    #[rstest]
+    #[case::zero_row_chunk(
+        |words: &mut Vec<u64>, _| {
+            words.fill(0);
+            words[0] = 1;
+        },
+        "invalid row mapping for chunk 1"
+    )]
+    #[case::row_end_overflow(
+        |words: &mut Vec<u64>, _| {
+            words.fill(0);
+            words[..2].copy_from_slice(&[u64::MAX, 1]);
+        },
+        "invalid row mapping for chunk 0"
+    )]
+    #[case::prefix_overflow(
+        |words: &mut Vec<u64>, _| {
+            words.fill(0);
+            words[0] = 1;
+            words[2] = u64::MAX;
+        },
+        "invalid row mapping for chunk 1"
+    )]
+    #[case::preamble_underflow(
+        |words: &mut Vec<u64>, _| {
+            words.fill(0);
+            words[1] = 1;
+        },
+        "invalid row mapping for chunk 1"
+    )]
+    #[case::final_trailer(
+        |words: &mut Vec<u64>, rows| {
+            // Every chunk continues the previous list, so every chunk still starts a
+            // row, but the page ends inside a list instead of on a row boundary.
+            words.fill(0);
+            for word in words.chunks_mut(2) {
+                word[1] = 1;
+            }
+            words[0] = rows - 1;
+        },
+        "final trailer=true"
+    )]
+    #[tokio::test]
+    async fn test_dense_repetition_index_rejects_corrupt_flat_index(
+        #[case] corrupt_index: fn(&mut Vec<u64>, u64),
+        #[case] expected_error: &str,
+    ) {
+        let error = read_corrupt_flat_index_file(corrupt_index).await;
+        assert!(
+            matches!(error, lance_core::Error::CorruptFile { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains(expected_error), "{error}");
+    }
+
+    #[rstest]
+    #[case::dictionary(true)]
+    #[case::max_levels_with_empty_lists(false)]
+    #[tokio::test]
+    async fn test_dense_repetition_index_metadata_only(#[case] has_dictionary: bool) {
+        let (num_rows, offsets, values): (_, _, arrow_array::ArrayRef) = if has_dictionary {
+            let num_rows = 8192;
+            let values = StringArray::from_iter_values(
+                (0..num_rows).map(|i| ["spring", "summer", "autumn", "winter"][i as usize % 4]),
+            );
+            (
+                num_rows,
+                (0..=num_rows).collect::<Vec<_>>(),
+                Arc::new(values),
+            )
+        } else {
+            // Every row contributes a repetition level, even empty lists. Two
+            // different values keep the page on the dense value path.
+            let num_rows = i32::from(u16::MAX);
+            let mut offsets = vec![0; (num_rows - 1) as usize];
+            offsets.extend([1, 2]);
+            (num_rows, offsets, Arc::new(Int32Array::from(vec![7, 13])))
+        };
+        let field = Arc::new(Field::new("item", values.data_type().clone(), false));
+        let lists = ListArray::new(field, OffsetBuffer::new(offsets.into()), values, None);
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("lists", lists.data_type().clone(), false).with_metadata(HashMap::from([(
+                STRUCTURAL_ENCODING_META_KEY.to_owned(),
+                STRUCTURAL_ENCODING_MINIBLOCK.to_owned(),
+            )])),
+        ]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(lists)]).unwrap();
+        let fs = FsFixture::default();
+        write_lance_file(
+            RecordBatchIterator::new([Ok(batch.clone())], schema),
+            &fs,
+            ConcreteFileVersion::V2_3,
+            FileWriterOptions::default(),
+        )
+        .await;
+        // Use the normal local reader directly so a small fixture does not
+        // arrive in its entirety during file open.
+        let scheduler = fs
+            .scheduler
+            .open_reader(fs.object_store.open(&fs.tmp_path).await.unwrap().into());
+        let reader = FileReader::try_open(
+            scheduler,
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &test_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        let pages = &reader.metadata().column_infos[0].page_infos;
+        assert_eq!(pages.len(), 1);
+        let page = &pages[0];
+        let PageEncoding::Planar(layout) = &page.encoding else {
+            panic!("expected Planar");
+        };
+        let Some(pb23::value_plane::Codec::Chunked(chunked)) =
+            layout.values.as_ref().unwrap().codec.as_ref()
+        else {
+            panic!("expected Dense MiniBlock");
+        };
+        let levels = chunked.levels.as_ref().unwrap();
+        assert_eq!(chunked.dictionary.is_some(), has_dictionary);
+        assert_eq!(levels.repetition_index_depth, 1);
+        let num_chunks = page.buffer_offsets_and_sizes[0].1 / 4;
+        if has_dictionary {
+            assert!(num_chunks > 1);
+            assert!(page.buffer_offsets_and_sizes[2].1 > 0);
+        } else {
+            assert_eq!(num_chunks, 1);
+        }
+        let Some(Compression::Constant(constant)) = levels
+            .repetition_index
+            .as_ref()
+            .unwrap()
+            .compression
+            .as_ref()
+        else {
+            panic!("expected metadata-only Constant");
+        };
+        let expected = (num_rows as u32 / num_chunks as u32).to_le_bytes();
+        assert_eq!(constant.value.as_deref().unwrap(), expected);
+        let index_ordinal = 2 + usize::from(has_dictionary);
+        assert_eq!(page.buffer_offsets_and_sizes.len(), index_ordinal + 1);
+        assert_eq!(page.buffer_offsets_and_sizes[index_ordinal].1, 0);
+
+        fs.object_store.io_stats_incremental();
+        let start = num_rows as usize - 3;
+        let actual = reader
+            .read_stream(
+                ReadBatchParams::Range(start..num_rows as usize),
+                3,
+                1,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(&actual[0]["lists"], &batch.slice(start, 3)["lists"]);
+        let stats = fs.object_store.io_stats_incremental();
+        let reads_buffer = |ordinal: usize| {
+            let (offset, size) = page.buffer_offsets_and_sizes[ordinal];
+            stats.requests.iter().any(|request| {
+                request
+                    .range
+                    .as_ref()
+                    .is_some_and(|range| range.start <= offset && offset + size <= range.end)
+            })
+        };
+        assert!(reads_buffer(0), "cold read must initialize chunk metadata");
+        if has_dictionary {
+            assert!(reads_buffer(2), "cold read must initialize the dictionary");
+        }
+        assert!(
+            stats
+                .requests
+                .iter()
+                .all(|req| req.range.as_ref().is_none_or(|r| !r.is_empty()))
+        );
     }
 
     #[rstest]
@@ -4832,20 +5268,24 @@ mod tests {
 
         let WrittenFile { data, .. } = create_some_file(&fs, ConcreteFileVersion::V2_0).await;
 
-        let file_size = fs.object_store.size(&fs.tmp_path).await.unwrap() as usize;
+        let file_size = fs.object_store.size(&fs.tmp_path).await.unwrap();
         let footer = fs
             .object_store
             .open(&fs.tmp_path)
             .await
             .unwrap()
-            .get_range(file_size - 8..file_size)
+            .get_range_u64(file_size - 8..file_size)
             .await
             .unwrap();
         assert_eq!(footer_version(&footer), (0, 3));
         assert_eq!(
-            crate::determine_file_version(&fs.object_store, &fs.tmp_path, Some(file_size))
-                .await
-                .unwrap(),
+            crate::determine_file_version(
+                &fs.object_store,
+                &fs.tmp_path,
+                Some(usize::try_from(file_size).unwrap())
+            )
+            .await
+            .unwrap(),
             ConcreteFileVersion::V2_0
         );
 

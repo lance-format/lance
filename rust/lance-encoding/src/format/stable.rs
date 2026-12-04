@@ -251,14 +251,47 @@ message!(
     boxed: [],
     repeated: []
 );
-message!(
-    pb21::MiniBlockLayout,
-    metadata::MiniBlockLayout,
-    direct: [num_dictionary_items, layers, num_buffers, repetition_index_depth, num_items, has_large_chunk],
-    optional: [rep_compression, def_compression, value_compression, dictionary],
-    boxed: [],
-    repeated: []
-);
+impl From<pb21::MiniBlockLayout> for metadata::MiniBlockLayout {
+    fn from(value: pb21::MiniBlockLayout) -> Self {
+        Self {
+            rep_compression: value.rep_compression.map(Into::into),
+            def_compression: value.def_compression.map(Into::into),
+            value_compression: value.value_compression.map(Into::into),
+            dictionary: value.dictionary.map(Into::into),
+            num_dictionary_items: value.num_dictionary_items,
+            layers: value.layers,
+            num_buffers: value.num_buffers,
+            repetition_index_depth: value.repetition_index_depth,
+            repetition_index: None,
+            num_items: value.num_items,
+            has_large_chunk: value.has_large_chunk,
+        }
+    }
+}
+
+impl TryFrom<metadata::MiniBlockLayout> for pb21::MiniBlockLayout {
+    type Error = Error;
+
+    fn try_from(value: metadata::MiniBlockLayout) -> Result<Self> {
+        if value.repetition_index.is_some() {
+            return Err(Error::invalid_input(
+                "Packed mini-block repetition indices are not part of the stable encoding grammar",
+            ));
+        }
+        Ok(Self {
+            rep_compression: value.rep_compression.map(TryInto::try_into).transpose()?,
+            def_compression: value.def_compression.map(TryInto::try_into).transpose()?,
+            value_compression: value.value_compression.map(TryInto::try_into).transpose()?,
+            dictionary: value.dictionary.map(TryInto::try_into).transpose()?,
+            num_dictionary_items: value.num_dictionary_items,
+            layers: value.layers,
+            num_buffers: value.num_buffers,
+            repetition_index_depth: value.repetition_index_depth,
+            num_items: value.num_items,
+            has_large_chunk: value.has_large_chunk,
+        })
+    }
+}
 message!(
     pb21::FullZipLayout,
     metadata::FullZipLayout,

@@ -453,8 +453,12 @@ impl LanceExecutionOptions {
     /// must be sized for that effective partition count, not for a single
     /// partition, or sort-heavy plans exhaust the pool.
     fn effective_target_partition(&self) -> u64 {
-        self.target_partition
-            .unwrap_or_else(get_available_parallelism) as u64
+        // DataFusion treats zero as "use the default", so the pool must use the
+        // same effective partition count instead of sizing itself to zero bytes.
+        match self.target_partition {
+            Some(partitions) if partitions > 0 => partitions as u64,
+            _ => get_available_parallelism() as u64,
+        }
     }
 
     pub fn mem_pool_size(&self) -> u64 {
@@ -1447,6 +1451,21 @@ mod tests {
                 .map(|default| default.0),
             Some(default_config.target_partitions())
         );
+
+        let zero_target_partition = LanceExecutionOptions {
+            use_spilling: true,
+            target_partition: Some(0),
+            ..Default::default()
+        };
+        let task_ctx = new_task_context(&zero_target_partition).unwrap();
+        assert_eq!(
+            task_ctx.session_config().target_partitions(),
+            get_available_parallelism()
+        );
+        assert!(matches!(
+            task_ctx.memory_pool().memory_limit(),
+            MemoryLimit::Finite(limit) if limit > 0
+        ));
 
         let zero_batch_size = LanceExecutionOptions {
             batch_size: Some(0),
