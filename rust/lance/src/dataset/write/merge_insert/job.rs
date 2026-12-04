@@ -36,17 +36,21 @@ use crate::{
     },
     index::loading::DatasetIndexInternalExt,
     io::exec::{
-        RowAddrMaskFilterExec, project,
+        RowAddrMaskFilterExec, column_width, project,
         scalar_index::{IndexLookup, MapIndexExec},
+        utils::{estimated_projected_bytes_per_row, schema_fixes_width},
     },
 };
 use arrow_array::{RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field, Schema, SortOptions};
-use datafusion::common::NullEquality;
+use datafusion::common::{
+    NullEquality,
+    tree_node::{Transformed, TreeNode, TreeNodeRecursion},
+};
 use datafusion::error::DataFusionError;
 use datafusion::{
     catalog::{TableProvider, streaming::StreamingTable},
-    datasource::MemTable,
+    datasource::{MemTable, provider_as_source, source_as_provider},
     execution::context::{SessionConfig, SessionContext},
     logical_expr::{self, Expr, Extension, JoinType, LogicalPlan},
     physical_plan::{
@@ -102,6 +106,10 @@ use uuid::Uuid;
 mod source_stats;
 
 const MIN_TARGET_ROWS_FOR_SOURCE_STATS: usize = 1_000_000;
+
+/// A decoded projection this large can make even a sub-million-row target an
+/// expensive hash build. Use the same bounded source probe as for large row counts.
+const MIN_TARGET_BYTES_FOR_SOURCE_STATS: f64 = (512 * 1024 * 1024) as f64;
 
 // Set only when an eligible attempt has probed its replay stream. A miss keeps
 // subsequent attempts on the original replay provider.
@@ -1172,14 +1180,12 @@ impl MergeInsertJob {
         {
             target_provider = target_provider.with_row_created_at_version()?;
         }
-        let scan = session_ctx.read_table(Arc::new(target_provider))?;
+        let target_provider: Arc<dyn TableProvider> = Arc::new(target_provider);
+        let scan = session_ctx.read_table(target_provider.clone())?;
         let dataset_schema: Schema = self.dataset.schema().into();
         // Parse conditions before probing a reader that can only be consumed once.
         let update_condition = parse_update_condition(&self.params, &dataset_schema)?;
         let delete_condition = parse_delete_condition(&self.params)?;
-        let provider = self
-            .prepare_streaming_source(provider, source_mode, prepared_source)
-            .await?;
         // Wrap column names in double quotes to preserve case (DataFusion lowercases unquoted identifiers)
         let on_cols = self
             .params
@@ -1208,7 +1214,7 @@ impl MergeInsertJob {
             )?);
             session_ctx.read_table(deduplicated_provider)?
         } else {
-            session_ctx.read_table(provider)?
+            session_ctx.read_table(provider.clone())?
         };
         // Capture the source field names *before* aliasing / joining so we
         // can tell which dataset columns are missing from the source and
@@ -1328,6 +1334,15 @@ impl MergeInsertJob {
         });
 
         let logical_plan = session_state.optimize(&logical_plan)?;
+        let logical_plan = self
+            .prepare_streaming_source(
+                logical_plan,
+                provider,
+                &target_provider,
+                source_mode,
+                prepared_source,
+            )
+            .await?;
 
         let planner =
             DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(MergeInsertPlanner {
@@ -1601,10 +1616,12 @@ impl MergeInsertJob {
     /// optimizer compare actual source statistics with those of the target.
     async fn prepare_streaming_source(
         &self,
+        plan: LogicalPlan,
         provider: Arc<dyn TableProvider>,
+        target_provider: &Arc<dyn TableProvider>,
         source_mode: SourceProviderMode,
         prepared_source: Option<&PreparedSource>,
-    ) -> Result<Arc<dyn TableProvider>> {
+    ) -> Result<LogicalPlan> {
         if !matches!(
             source_mode,
             SourceProviderMode::OneShot | SourceProviderMode::RetryReplay
@@ -1615,39 +1632,89 @@ impl MergeInsertJob {
                 .on
                 .iter()
                 .all(|key| provider.schema().column_with_name(key).is_some())
-            || self
-                .dataset
-                .fragments()
-                .iter()
-                .filter_map(Fragment::num_rows)
-                .sum::<usize>()
-                < MIN_TARGET_ROWS_FOR_SOURCE_STATS
         {
-            return Ok(provider);
+            return Ok(plan);
         }
 
-        if let Some(prepared) = prepared_source.and_then(PreparedSource::get) {
-            return match prepared {
-                Some(table) => Ok(table.clone()),
-                None => Ok(provider),
+        let target_rows: usize = self
+            .dataset
+            .fragments()
+            .iter()
+            .filter_map(Fragment::num_rows)
+            .sum();
+        let mut source_scan = None;
+        let mut target_projection = None;
+        plan.apply(|node| {
+            if let LogicalPlan::TableScan(scan) = node
+                && let Ok(scan_provider) = source_as_provider(&scan.source)
+            {
+                if Arc::ptr_eq(&scan_provider, &provider) {
+                    source_scan = Some(scan.source.clone());
+                } else if Arc::ptr_eq(&scan_provider, target_provider) {
+                    target_projection = Some(scan.projected_schema.clone());
+                }
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        let Some(source_scan) = source_scan else {
+            return Ok(plan);
+        };
+        if target_rows < MIN_TARGET_ROWS_FOR_SOURCE_STATS {
+            let Some(projection) = target_projection else {
+                return Ok(plan);
             };
+            // Use the projection DataFusion chose for this merge, including the
+            // target provider's blob representation and any system columns.
+            let schema = projection.as_arrow();
+            let measured = column_width::resolve(
+                &self.dataset.table_state.metadata_cache,
+                self.dataset.manifest().version,
+                self.dataset.table_state.manifest_location.e_tag.as_deref(),
+                schema
+                    .fields()
+                    .iter()
+                    .map(AsRef::as_ref)
+                    .filter(|field| !schema_fixes_width(field.data_type())),
+            )
+            .await;
+            let width = estimated_projected_bytes_per_row(schema, self.dataset.schema(), &measured);
+            if width * (target_rows as f64) < MIN_TARGET_BYTES_FOR_SOURCE_STATS {
+                return Ok(plan);
+            }
         }
 
-        match source_stats::probe(provider_to_stream(provider).await?).await? {
-            source_stats::ProbedSource::Complete(table) => {
-                let table = Arc::new(table);
-                if let Some(prepared_source) = prepared_source {
-                    let _ = prepared_source.set(Some(table.clone()));
+        let replacement: Arc<dyn TableProvider> =
+            match prepared_source.and_then(PreparedSource::get) {
+                Some(Some(table)) => table.clone(),
+                Some(None) => return Ok(plan),
+                None => match source_stats::probe(provider_to_stream(provider).await?).await? {
+                    source_stats::ProbedSource::Complete(table) => {
+                        let table = Arc::new(table);
+                        if let Some(prepared_source) = prepared_source {
+                            let _ = prepared_source.set(Some(table.clone()));
+                        }
+                        table
+                    }
+                    source_stats::ProbedSource::Streaming(stream) => {
+                        if let Some(prepared_source) = prepared_source {
+                            let _ = prepared_source.set(None);
+                        }
+                        one_shot_provider(stream)?
+                    }
+                },
+            };
+        // The replacement preserves the original schema and supplies statistics
+        // (on EOF) before physical join selection. Keep the optimized projection.
+        let replacement = provider_as_source(replacement);
+        Ok(plan
+            .transform_up(|node| match node {
+                LogicalPlan::TableScan(mut scan) if Arc::ptr_eq(&scan.source, &source_scan) => {
+                    scan.source = replacement.clone();
+                    Ok(Transformed::yes(LogicalPlan::TableScan(scan)))
                 }
-                Ok(table)
-            }
-            source_stats::ProbedSource::Streaming(stream) => {
-                if let Some(prepared_source) = prepared_source {
-                    let _ = prepared_source.set(None);
-                }
-                one_shot_provider(stream)
-            }
-        }
+                node => Ok(Transformed::no(node)),
+            })?
+            .data)
     }
 
     /// Build the uncommitted merge-insert transaction, using the v2 plan when
@@ -2090,7 +2157,9 @@ impl MergeInsertJob {
             Some(s) => s.clone(),
             None => arrow_schema::Schema::from(self.dataset.schema()),
         };
-        let schema = TableRepresentation::try_new(
+        // The source is converted the way `execute` converts it, so the plan
+        // is explained against the schema the join sees.
+        let schema = TableRepresentation::try_new_with_json(
             &schema,
             self.dataset.schema(),
             self.dataset

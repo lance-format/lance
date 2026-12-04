@@ -55,7 +55,7 @@ use tokio::io::AsyncWrite;
 use lance_core::{Error, Result};
 
 use crate::object_writer::WriteResult;
-use crate::traits::{ByteStream, Reader, Writer};
+use crate::traits::{ByteStream, Reader, Writer, buffer_length, checked_usize, range_length};
 
 #[cfg(feature = "metrics")]
 struct AggregateUsage {
@@ -886,8 +886,7 @@ impl Spill for LocalSpill {
         // The blocking task owns the backing even if opening is cancelled.
         tokio::task::spawn_blocking(move || {
             let file = File::open(&backing.fs_path)?;
-            let size = usize::try_from(file.metadata()?.len())
-                .map_err(|err| Error::invalid_input(format!("spill size exceeds usize: {err}")))?;
+            let size = file.metadata()?.len();
             Ok(Box::new(SpillReader {
                 file: Arc::new(SpillReadFile {
                     file: Arc::new(file),
@@ -911,19 +910,20 @@ struct SpillReadFile {
 impl SpillReadFile {
     fn read_range(
         self: Arc<Self>,
-        range: Range<usize>,
+        range: Range<u64>,
     ) -> BoxFuture<'static, object_store::Result<Bytes>> {
         Box::pin(async move {
+            let len = buffer_length(&range)?;
             crate::local::join_local_io(tokio::task::spawn_blocking(move || {
                 // Keep both the file and quota in the blocking closure, whose
                 // lifetime can exceed the future awaiting its result.
-                let mut bytes = vec![0; range.len()];
+                let mut bytes = vec![0; len];
                 let start = Instant::now();
                 #[cfg(unix)]
-                let result = self.file.read_exact_at(&mut bytes, range.start as u64);
+                let result = self.file.read_exact_at(&mut bytes, range.start);
                 #[cfg(windows)]
                 let result =
-                    crate::local::read_exact_at(self.file.clone(), &mut bytes, range.start as u64);
+                    crate::local::read_exact_at(self.file.clone(), &mut bytes, range.start);
                 let elapsed = start.elapsed();
                 self._backing
                     .metrics
@@ -945,12 +945,12 @@ impl SpillReadFile {
         })
     }
 
-    fn stream(self: Arc<Self>, range: Range<usize>, chunk_size: usize) -> ByteStream {
+    fn stream(self: Arc<Self>, range: Range<u64>, chunk_size: usize) -> ByteStream {
         futures::stream::try_unfold((self, range), move |(file, range)| async move {
             if range.is_empty() {
                 return Ok(None);
             }
-            let end = range.start.saturating_add(chunk_size).min(range.end);
+            let end = range.start.saturating_add(chunk_size as u64).min(range.end);
             let bytes = file.clone().read_range(range.start..end).await?;
             Ok(Some((bytes, (file, end..range.end))))
         })
@@ -962,7 +962,7 @@ impl SpillReadFile {
 struct SpillReader {
     file: Arc<SpillReadFile>,
     path: Path,
-    size: usize,
+    size: u64,
 }
 
 impl DeepSizeOf for SpillReader {
@@ -986,30 +986,47 @@ impl Reader for SpillReader {
     }
 
     fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+        Box::pin(async move { checked_usize(self.size) })
+    }
+
+    fn size_u64(&self) -> BoxFuture<'_, object_store::Result<u64>> {
         Box::pin(async move { Ok(self.size) })
     }
 
     fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, object_store::Result<Bytes>> {
+        self.get_range_u64(range.start as u64..range.end as u64)
+    }
+
+    fn get_range_u64(&self, range: Range<u64>) -> BoxFuture<'static, object_store::Result<Bytes>> {
         self.file.clone().read_range(range)
     }
 
     fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
-        self.get_range(0..self.size)
+        self.get_range_u64(0..self.size)
     }
 
     fn get_stream(&self) -> BoxFuture<'_, object_store::Result<ByteStream>> {
-        self.get_range_stream(0..self.size)
+        self.get_range_stream_u64(0..self.size)
     }
 
     fn get_range_stream(
         &self,
         range: Range<usize>,
     ) -> BoxFuture<'_, object_store::Result<ByteStream>> {
-        let stream = self
-            .file
-            .clone()
-            .stream(range, self.block_size().max(8 * 1024));
-        Box::pin(async move { Ok(stream) })
+        self.get_range_stream_u64(range.start as u64..range.end as u64)
+    }
+
+    fn get_range_stream_u64(
+        &self,
+        range: Range<u64>,
+    ) -> BoxFuture<'_, object_store::Result<ByteStream>> {
+        Box::pin(async move {
+            range_length(&range)?;
+            Ok(self
+                .file
+                .clone()
+                .stream(range, self.block_size().max(8 * 1024)))
+        })
     }
 }
 
@@ -1133,7 +1150,7 @@ mod tests {
             .unwrap();
         let reader = spill.reader().await.unwrap();
         assert_eq!(reader.get_all().await.unwrap().as_ref(), b"hello");
-        assert_eq!(reader.get_range(1..4).await.unwrap().as_ref(), b"ell");
+        assert_eq!(reader.get_range_u64(1..4).await.unwrap().as_ref(), b"ell");
         let usage = metrics.snapshot();
         assert_eq!(usage.accepted_bytes, 5);
         assert_eq!(usage.bytes_written, 5);
@@ -1631,9 +1648,9 @@ mod tests {
         drop(spill);
         assert_eq!(quota.used.load(Ordering::Relaxed), 8);
         let mut stream = match kind {
-            0 => futures::stream::once(reader.get_range(0..8)).boxed(),
+            0 => futures::stream::once(reader.get_range_u64(0..8)).boxed(),
             1 => reader.get_stream().await.unwrap(),
-            _ => reader.get_range_stream(0..8).await.unwrap(),
+            _ => reader.get_range_stream_u64(0..8).await.unwrap(),
         };
         drop(reader);
         assert_eq!(quota.used.load(Ordering::Relaxed), 8);
@@ -1648,7 +1665,7 @@ mod tests {
         let (writer, spill) = store.new_spill().await.unwrap();
         finish_writer(writer, &[0; 100]).await.unwrap();
         let reader = spill.reader().await.unwrap();
-        let read = reader.get_range(0..100);
+        let read = reader.get_range_u64(0..100);
         drop(reader);
         drop(spill);
         assert_eq!(
@@ -1686,9 +1703,9 @@ mod tests {
             });
             ready.await.unwrap();
             let mut stream = if is_stream {
-                reader.get_range_stream(0..100).await.unwrap()
+                reader.get_range_stream_u64(0..100).await.unwrap()
             } else {
-                futures::stream::once(reader.get_range(0..100)).boxed()
+                futures::stream::once(reader.get_range_u64(0..100)).boxed()
             };
             let mut read = stream.next();
             // Polling queues the read behind the blocker, so cancellation is

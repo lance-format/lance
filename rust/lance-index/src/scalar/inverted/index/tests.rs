@@ -4,6 +4,7 @@
 use crate::scalar::inverted::document_tokenizer::DocType;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::stream;
+use lance_core::ROW_ADDR;
 use lance_core::cache::{LanceCache, QuickCacheBackend};
 use lance_core::utils::tempfile::TempObjDir;
 use lance_io::object_store::ObjectStore;
@@ -48,15 +49,29 @@ async fn write_single_partition_index(
     token_set_format: TokenSetFormat,
     token: &str,
     row_id: u64,
+    results_are_row_addresses: bool,
 ) -> Result<Arc<InvertedIndex>> {
     let block_size = params.posting_block_size();
     let format_version = params.resolved_format_version();
+    // The fixture is loaded below in the domain `results_are_row_addresses`
+    // names, so its docs file has to carry that domain's column -- a segment
+    // whose file and declared version disagree is rejected at load, which is
+    // the point of writing it coherently here.
     let mut partition = InnerBuilder::new_with_format_version_and_block_size(
         0,
         false,
         token_set_format,
         format_version,
         block_size,
+    )
+    .with_identity_column(
+        crate::scalar::inverted::InvertedIndexPlugin::identity_column_for_version(
+            if results_are_row_addresses {
+                crate::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION
+            } else {
+                0
+            },
+        ),
     );
     partition.tokens.get_or_add(token);
     let mut posting_list = PostingListBuilder::new_with_posting_tail_codec_and_block_size(
@@ -94,13 +109,20 @@ async fn write_single_partition_index(
         .await?;
     writer.finish_with_metadata(metadata).await?;
 
-    InvertedIndex::load(store, None, &LanceCache::no_cache()).await
+    let cache = LanceCache::no_cache();
+    let load = InvertedIndex::load(store, None, &cache);
+    if results_are_row_addresses {
+        load
+    } else {
+        load.in_legacy_row_id_domain()
+    }
+    .await
 }
 
 fn empty_doc_stream() -> SendableRecordBatchStream {
     let schema = Arc::new(Schema::new(vec![
         Field::new("doc", DataType::Utf8, true),
-        Field::new(ROW_ID, DataType::UInt64, false),
+        Field::new(ROW_ADDR, DataType::UInt64, false),
     ]));
     Box::pin(RecordBatchStreamAdapter::new(
         schema,

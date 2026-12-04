@@ -7,6 +7,8 @@ use super::{
     BlockDecompressor, DecompressionStrategy, FixedPerValueDecompressor, MiniBlockDecompressor,
     VariablePerValueDecompressor,
 };
+#[cfg(feature = "bitpacking")]
+use crate::encodings::physical::bitpacking::out_of_line_payload_byte_lengths;
 use crate::encodings::physical::{
     block::CompressionConfig,
     fixed_size_list::{
@@ -125,6 +127,14 @@ impl DecompressionStrategy for PlanarDecompressionStrategy<'_> {
         &self,
         description: &CompressiveEncoding,
     ) -> Result<Box<dyn BlockDecompressor>> {
+        #[cfg(feature = "bitpacking")]
+        if let Some(Compression::OutOfLineBitpacking(bits)) = &description.compression {
+            out_of_line_payload_byte_lengths(
+                0,
+                bits.uncompressed_bits_per_value,
+                bits.packed_width()?,
+            )?;
+        }
         self.base.create_block_decompressor(description)
     }
 }

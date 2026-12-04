@@ -103,8 +103,7 @@ pub struct WriteParams<S> {
     /// This limit is checked after writing each group, so if max_rows_per_group
     /// is set to a large value, this limit may be exceeded by a large amount.
     ///
-    /// The default is 90 GB. If you are using an object store such as S3, we
-    /// currently have a hard 100 GB limit.
+    /// The default is 90 GiB, or 90% of the writer's size limit on 32-bit platforms.
     pub max_bytes_per_file: usize,
 
     /// Write mode
@@ -279,12 +278,12 @@ pub struct WriteParams<S> {
 
 impl<S> Default for WriteParams<S> {
     fn default() -> Self {
+        // Leave room to finish the last group and footer under both writer limits.
+        let max_object_size = (100_u64 << 30).min(usize::MAX as u64);
         Self {
             max_rows_per_file: 1024 * 1024, // 1 million
             max_rows_per_group: 1024,
-            // object-store has a 100GB limit, so we should at least make sure
-            // we are under that.
-            max_bytes_per_file: 90 * 1024 * 1024 * 1024, // 90 GB
+            max_bytes_per_file: (max_object_size * 9 / 10) as usize,
             mode: WriteMode::Create,
             store_params: None,
             base_store_params: None,
