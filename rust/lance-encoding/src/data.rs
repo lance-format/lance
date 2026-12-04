@@ -2666,6 +2666,13 @@ fn arrow_dictionary_to_data_block(arrays: &[ArrayRef], validity: Option<NullBuff
     })
 }
 
+#[derive(Clone, Copy)]
+enum DataBlockStats {
+    Eager,
+    DeferredBitWidth,
+    None,
+}
+
 enum Nullability {
     None,
     All,
@@ -2778,16 +2785,24 @@ impl DataBlock {
     }
 
     pub fn from_arrays(arrays: &[ArrayRef], num_values: u64) -> Self {
-        Self::from_arrays_impl(arrays, num_values, true)
+        Self::from_arrays_impl(arrays, num_values, DataBlockStats::Eager)
+    }
+
+    /// Build a block for a writer that may choose a layout without segment widths.
+    pub(crate) fn from_arrays_with_deferred_bit_width(
+        arrays: &[ArrayRef],
+        num_values: u64,
+    ) -> Self {
+        Self::from_arrays_impl(arrays, num_values, DataBlockStats::DeferredBitWidth)
     }
 
     /// Rewrap decoded Arrow buffers without collecting encoder statistics.
     pub(crate) fn from_decoded_array(array: ArrayRef) -> Self {
         let len = array.len() as u64;
-        Self::from_arrays_impl(&[array], len, false)
+        Self::from_arrays_impl(&[array], len, DataBlockStats::None)
     }
 
-    fn from_arrays_impl(arrays: &[ArrayRef], num_values: u64, encoding: bool) -> Self {
+    fn from_arrays_impl(arrays: &[ArrayRef], num_values: u64, stats: DataBlockStats) -> Self {
         if num_values == 0 {
             return Self::AllNull(AllNullDataBlock { num_values: 0 });
         }
@@ -2887,7 +2902,7 @@ impl DataBlock {
                         .iter()
                         .map(|s| s.column(child_idx).clone())
                         .collect::<Vec<_>>();
-                    children.push(Self::from_arrays_impl(&child_vec, num_values, encoding));
+                    children.push(Self::from_arrays_impl(&child_vec, num_values, stats));
                 }
 
                 // Extract validity for the struct array
@@ -2909,7 +2924,7 @@ impl DataBlock {
                     .map(|arr| arr.as_fixed_size_list().values().clone())
                     .collect::<Vec<_>>();
                 let child_block =
-                    Self::from_arrays_impl(&children, num_values * *dim as u64, encoding);
+                    Self::from_arrays_impl(&children, num_values * *dim as u64, stats);
                 Self::FixedSizeList(FixedSizeListBlock {
                     child: Box::new(child_block),
                     dimension: *dim as u64,
@@ -2929,9 +2944,12 @@ impl DataBlock {
             }
         };
 
-        // compute statistics
-        if encoding {
-            encoded.compute_stat();
+        match (stats, &mut encoded) {
+            (DataBlockStats::None, _) => {}
+            (DataBlockStats::DeferredBitWidth, Self::FixedWidth(fixed)) => {
+                fixed.compute_stat_with_deferred_bit_width();
+            }
+            _ => encoded.compute_stat(),
         }
 
         if !matches!(data_type, DataType::Dictionary(_, _)) {

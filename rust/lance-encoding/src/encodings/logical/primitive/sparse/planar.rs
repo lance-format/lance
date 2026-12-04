@@ -274,15 +274,24 @@ pub(in crate::encodings::logical::primitive) fn encode(
         PrimitiveStructuralEncoder::find_constant_scalar(&arrays, Some(&validity))?
             .and_then(|scalar| lance_arrow::scalar::try_inline_value(&scalar))
     };
-    let wide_fixed = super::super::planar::fixed_width_bytes(&ctx.field.data_type())
-        .is_some_and(|width| width >= 256);
+    let data_type = ctx.field.data_type();
+    let wide_fixed =
+        super::super::planar::fixed_width_bytes(&data_type).is_some_and(|width| width >= 256);
+    let is_fsl = matches!(data_type, DataType::FixedSizeList(_, _));
+    let build_block = |arrays: &[ArrayRef], num_values| {
+        if is_fsl {
+            DataBlock::from_arrays_with_deferred_bit_width(arrays, num_values)
+        } else {
+            DataBlock::from_arrays(arrays, num_values)
+        }
+    };
     // Avoid materializing wide tensor pages for a probe with too few valid rows.
-    let probe_vectors = matches!(ctx.field.data_type(), DataType::FixedSizeList(_, _))
-        && positions.len() >= PrimitiveStructuralEncoder::dictionary_min_values();
+    let probe_vectors =
+        is_fsl && positions.len() >= PrimitiveStructuralEncoder::dictionary_min_values();
     let data = if (wide_fixed && !probe_vectors) || scalar.is_some() || positions.is_empty() {
         None
     } else {
-        let data = DataBlock::from_arrays(&arrays, plan.num_visible_items);
+        let data = build_block(&arrays, plan.num_visible_items);
         Some(match data {
             DataBlock::AllNull(_) => data,
             other => other.remove_outer_validity(),
@@ -336,23 +345,36 @@ pub(in crate::encodings::logical::primitive) fn encode(
         let repdef = SerializedRepDefs::empty(vec![DefinitionInterpretation::AllValidItem]);
         let bitpack =
             cfg!(feature = "bitpacking") && compression.default_integer_fsl_bitpacking(&ctx.field);
-        // A sparse probe only needs the new codecs when the all-slot block has
-        // already been materialized for dictionary selection or narrow values.
-        let try_leaf_codecs = matches!(&data, Some(DataBlock::FixedSizeList(_)))
+        let list_page = FixedSizeListPage {
+            column_idx: ctx.column_idx,
+            field: &ctx.field,
+            strategy: compression.as_ref(),
+            repdef: &repdef,
+            row_number,
+            num_rows,
+            buffer_alignment: ctx.buffer_alignment,
+            layouts: FixedSizeListLayouts::Auto { flat_is_chunked },
+            is_sparse: true,
+        };
+        let has_omitted_slots = positions.len() != plan.num_visible_items;
+        // The wide Auto layout uses compact values whenever it omits slots.
+        let allows_chunked = list_page.allows_chunked_candidates(has_omitted_slots);
+        let try_leaf_codecs = allows_chunked
+            && matches!(&data, Some(DataBlock::FixedSizeList(_)))
             && compression
                 .fixed_size_list_miniblock_params(&ctx.field)
                 .is_some();
         let (list_page, compact) = if dictionary.is_none() && (bitpack || try_leaf_codecs) {
             let all_slots;
-            let slots = if let Some(data) = data.as_ref() {
-                data
+            let slots = if !allows_chunked {
+                None
+            } else if let Some(data) = data.as_ref() {
+                Some(data)
             } else {
-                all_slots =
-                    DataBlock::from_arrays(&arrays, plan.num_visible_items).remove_outer_validity();
-                &all_slots
+                all_slots = build_block(&arrays, plan.num_visible_items).remove_outer_validity();
+                Some(&all_slots)
             };
-            let has_omitted_slots = positions.len() != plan.num_visible_items;
-            let validity = if bitpack && has_omitted_slots {
+            let validity = if bitpack && allows_chunked && has_omitted_slots {
                 let mut validity = BooleanBufferBuilder::new(usize_from_u64(
                     plan.num_visible_items,
                     "FSL terminal slots",
@@ -366,24 +388,13 @@ pub(in crate::encodings::logical::primitive) fn encode(
             } else {
                 None
             };
-            let compact = if has_omitted_slots && (bitpack || !flat_is_chunked) {
+            let compact = if has_omitted_slots && bitpack {
                 let materialized = gather_materialized_values(&arrays, &positions)?;
-                Some(DataBlock::from(materialized).remove_outer_validity())
+                Some(build_block(&[materialized], positions.len()).remove_outer_validity())
             } else {
                 None
             };
-            let list_page = FixedSizeListPage {
-                column_idx: ctx.column_idx,
-                field: &ctx.field,
-                strategy: compression.as_ref(),
-                repdef: &repdef,
-                row_number,
-                num_rows,
-                buffer_alignment: ctx.buffer_alignment,
-                layouts: FixedSizeListLayouts::Auto { flat_is_chunked },
-                is_sparse: true,
-            }
-            .try_encode(slots, compact.as_ref(), validity.as_ref())?;
+            let list_page = list_page.try_encode(slots, compact.as_ref(), validity.as_ref())?;
             (list_page, compact)
         } else {
             (None, None)
@@ -422,7 +433,7 @@ pub(in crate::encodings::logical::primitive) fn encode(
                 data
             } else {
                 let array = gather_materialized_values(&arrays, &positions)?;
-                DataBlock::from(array).remove_outer_validity()
+                build_block(&[array], positions.len()).remove_outer_validity()
             };
             PrimitiveStructuralEncoder::encode_full_zip(
                 ctx.column_idx,

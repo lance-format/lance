@@ -42,7 +42,6 @@ use std::collections::{HashMap, HashSet};
 
 use std::sync::Arc;
 
-use arrow_schema::DataType;
 use async_trait::async_trait;
 use lance_core::Result;
 use lance_core::datatypes::{Field, Schema};
@@ -338,34 +337,7 @@ fn config_seed_supports(field: &Field) -> bool {
     if field.is_blob() || field.is_blob_v2() || field.extension_name().is_some() {
         return false;
     }
-    matches!(
-        field.data_type(),
-        DataType::Boolean
-            | DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Float16
-            | DataType::Float32
-            | DataType::Float64
-            | DataType::Date32
-            | DataType::Date64
-            | DataType::Time32(_)
-            | DataType::Time64(_)
-            | DataType::Timestamp(_, _)
-            | DataType::Duration(_)
-            | DataType::Utf8
-            | DataType::LargeUtf8
-            | DataType::Binary
-            | DataType::LargeBinary
-            | DataType::FixedSizeBinary(_)
-            | DataType::Decimal128(_, _)
-            | DataType::Decimal256(_, _)
-    )
+    ZoneMapSeedWriter::supports(&field.data_type())
 }
 
 #[cfg(test)]
