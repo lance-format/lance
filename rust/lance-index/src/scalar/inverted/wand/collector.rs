@@ -2,6 +2,12 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 //! Top-k result collection with reusable (term, frequency) slots.
+//!
+//! This is cut 1 of the four a bounded FTS query passes through. Before
+//! changing what it keeps or discards, read "Ordering and cutoffs in a
+//! bounded search" in the [`inverted`](crate::scalar::inverted) module docs:
+//! this collector never compares a row identity, so what it does with a tie
+//! constrains every level above it.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
