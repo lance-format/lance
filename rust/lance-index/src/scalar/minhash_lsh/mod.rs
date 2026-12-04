@@ -45,6 +45,7 @@
 
 mod builder;
 mod index;
+pub use index::{MinHashScanSummary, read_minhash_scan_summary};
 #[cfg(test)]
 mod tests;
 

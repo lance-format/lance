@@ -584,9 +584,11 @@ impl<'a> Parser<'a> {
                     // Convert to appropriate number type based on size
                     if negative {
                         // Handle negative values
+                        // `i64::MAX as u128 + 1` is 2^63, which negates to
+                        // `i64::MIN`; negating through i64 overflows on it.
                         if value <= (i64::MAX as u128 + 1) {
-                            let i_val = -(value as i64);
-                            return Ok(JsonAst::Number(Number::Int64(i_val)));
+                            let i_val = -(value as i128);
+                            return Ok(JsonAst::Number(Number::Int64(i_val as i64)));
                         }
                         {
                             return Ok(JsonAst::Number(Number::Float64(-(value as f64))));
@@ -811,7 +813,7 @@ impl<'a> Parser<'a> {
         self.must_is(&b'[')?;
 
         let mut first = true;
-        let mut values = Vec::with_capacity(8);
+        let mut values = Vec::new();
 
         // Parse array elements until closing bracket is found
         loop {
@@ -876,7 +878,7 @@ impl<'a> Parser<'a> {
         self.must_is(&b'{')?;
 
         let mut first = true;
-        let mut obj = Vec::with_capacity(16);
+        let mut obj = Vec::new();
 
         // Parse key-value pairs until closing brace is found
         loop {
@@ -1243,5 +1245,20 @@ mod tests {
                 assert_eq!(source, res3);
             }
         }
+    }
+
+    #[test]
+    fn test_containers_do_not_reserve_capacity_up_front() {
+        // Every container used to reserve room for 8 or 16 elements before
+        // reading its first one, and each slot is dozens of bytes, so a
+        // document made of many small objects held hundreds of times its own
+        // size in unused capacity.
+        let JsonAst::Array(values) = Parser::new(b"[{},[],[1]]").parse().unwrap() else {
+            panic!("expected an array");
+        };
+        assert_eq!(values.capacity(), 4);
+        assert!(matches!(&values[0], JsonAst::Object(entries) if entries.capacity() == 0));
+        assert!(matches!(&values[1], JsonAst::Array(elements) if elements.capacity() == 0));
+        assert!(matches!(&values[2], JsonAst::Array(elements) if elements.capacity() < 8));
     }
 }

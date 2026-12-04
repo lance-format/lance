@@ -102,9 +102,10 @@ pub use planner::{
 };
 pub use remapping::{IgnoreRemap, IndexRemapper, IndexRemapperOptions, RemappedIndex};
 pub use runtime::{
-    COMPACTION_CONFIG_PREFIX, CompactionGroup, CompactionMetrics, CompactionMode,
-    CompactionOptions, CompactionScope, CompactionTaskKind, IndexRemapMode, RepackedFiles,
-    RewriteResult, SourceBudgetLimit, SourceBudgetMode, SourceBudgetSummary, TaskData,
+    COMPACTION_CONFIG_PREFIX, CompactionCommitError, CompactionGroup, CompactionMetrics,
+    CompactionMode, CompactionOptions, CompactionPhaseOutcome, CompactionScope, CompactionTaskKind,
+    IndexRemapMode, RepackedFiles, RewriteResult, SourceBudgetLimit, SourceBudgetMode,
+    SourceBudgetSummary, TaskData,
 };
 
 use hooks::LanceCompactionHooks;
@@ -194,9 +195,41 @@ pub async fn commit_compaction(
     remap_options: Arc<dyn IndexRemapperOptions>,
     options: &CompactionOptions,
 ) -> Result<CompactionMetrics> {
+    commit_compaction_with_outcome(dataset, completed_tasks, remap_options, options)
+        .await
+        .map_err(|error| error.source)
+}
+
+/// Commit distributed tasks and report each data phase's publication if the call fails.
+///
+/// Use this when the coordinator must account for a rewrite that published before
+/// a repack failed. Only published phases carry a version and completed metrics.
+/// Replan against a fresh snapshot after a conflict or an unknown outcome.
+///
+/// ```
+/// # use std::sync::Arc;
+/// # use lance::Dataset;
+/// # use lance::dataset::{index::DatasetIndexRemapperOptions, optimize::*};
+/// # async fn example(dataset: &mut Dataset, tasks: Vec<RewriteResult>) -> lance::Result<()> {
+/// let remapper = Arc::new(DatasetIndexRemapperOptions::default());
+/// if let Err(error) = commit_compaction_with_outcome(dataset, tasks, remapper, &Default::default()).await {
+///     if let CompactionPhaseOutcome::Published { version, .. } = error.rewrite {
+///         tracing::info!(version, "fragment rewrites published");
+///     }
+///     return Err(error.source);
+/// }
+/// # Ok(())
+/// # }
+/// ```
+pub async fn commit_compaction_with_outcome(
+    dataset: &mut Dataset,
+    completed_tasks: Vec<RewriteResult>,
+    remap_options: Arc<dyn IndexRemapperOptions>,
+    options: &CompactionOptions,
+) -> std::result::Result<CompactionMetrics, Box<CompactionCommitError>> {
     let mut table = dataset.table_view().to_table();
     let bindings = LanceCompactionHooks::new(dataset, Some(remap_options.as_ref()));
-    let result = runtime::commit_compaction_with_hooks(
+    let result = runtime::commit_compaction_with_outcome(
         &mut table,
         completed_tasks,
         options,

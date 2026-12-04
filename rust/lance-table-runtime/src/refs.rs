@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::ops::Range;
-
 use chrono::{DateTime, Utc};
 use futures::stream::{StreamExt, TryStreamExt};
 use itertools::Itertools;
@@ -24,6 +22,7 @@ use crate::paths::{BLOBS_DIR, DATA_DIR, FRAG_REUSE_DIR, INDICES_DIR, TRANSACTION
 use crate::refs::Ref::{Tag, Version, VersionNumber};
 use lance_core::{Error, Result};
 use serde::de::DeserializeOwned;
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -190,7 +189,7 @@ impl Tags<'_> {
             else {
                 continue;
             };
-            let name = listed_tag_name(stem)?;
+            let name = tag_name_from_selector(stem)?.into_owned();
             *name_counts.entry(name.clone()).or_default() += 1;
             records.push((stem.to_owned(), name, file.location));
         }
@@ -225,8 +224,8 @@ impl Tags<'_> {
     /// List tag names and the contents of their stored records.
     ///
     /// If historical records decode to the same name, the record addressed by
-    /// [`Self::get`] takes that name. Other records use percent-escaped listing keys
-    /// so that all tagged versions remain visible to cleanup.
+    /// [`Self::get`] takes that name. Other records use percent-escaped read
+    /// selectors so all tagged versions remain addressable and visible to cleanup.
     pub async fn list(&self) -> Result<HashMap<String, TagContents>> {
         self.fetch_tags()
             .await
@@ -254,6 +253,21 @@ impl Tags<'_> {
         self.get(tag).await.map(|tag| tag.version)
     }
 
+    pub(crate) async fn confirm_checkout(&self, name: &str, target: &TagContents) -> Result<()> {
+        // A namespace can prune and republish a version without recreating its branch.
+        let current = self.get(name).await?;
+        if current.branch != target.branch
+            || current.version != target.version
+            || current.created_at != target.created_at
+            || current.updated_at != target.updated_at
+        {
+            return Err(Error::RefConflict {
+                message: format!("tag {name} changed during checkout"),
+            });
+        }
+        Ok(())
+    }
+
     fn tag_path(&self, tag: &str) -> Result<Path> {
         check_valid_tag(tag)?;
         Ok(tag_path(&self.refs.root()?.path, tag))
@@ -266,17 +280,49 @@ impl Tags<'_> {
         Ok(())
     }
 
+    /// Read one tag record by name or by an escaped selector from [`Self::list`].
+    ///
+    /// Escaped selectors address a specific spelling through the current storage
+    /// adapter. For example, a native S3 reader can open `"%C3%A9"` for a tag
+    /// named `"é"` written with OpenDAL. Mutations require the original tag name.
     pub async fn get(&self, tag: &str) -> Result<TagContents> {
-        let path = self.tag_path(tag)?;
-        TagContents::from_path(&path, self.object_store())
-            .await
-            .map_err(|error| {
-                if error.is_not_found() {
-                    tag_not_found(tag)
-                } else {
-                    error
-                }
-            })
+        let name = tag_name_from_selector(tag)?;
+        let base = self.refs.root()?.path;
+        let path = if tag == name {
+            tag_path(&base, tag)
+        } else {
+            // Invert fetch_tags' collision keys: the once-escaped selector
+            // denotes the raw filename, the twice-escaped one denotes itself.
+            let stem = if PathPart::from(name.as_ref()).as_ref() == tag {
+                name.as_ref()
+            } else {
+                tag
+            };
+            let filename = format!("{stem}.json");
+            let part = PathPart::parse(&filename).map_err(|err| Error::InvalidRef {
+                message: format!("Invalid tag selector '{tag}': {err}"),
+            })?;
+            base_tags_path(&base).join(part)
+        };
+        let store = self.object_store();
+        TagContents::from_path(&path, store).await.map_err(|error| {
+            if !error.is_not_found() {
+                return error;
+            }
+            if tag == name && !tag.is_ascii() && matches!(store.scheme(), "s3" | "s3+ddb") {
+                let raw = PathPart::from(tag);
+                let escaped = PathPart::from(raw.as_ref());
+                return Error::RefNotFound {
+                    message: format!(
+                        "tag {tag} does not exist at its usual location. After switching S3 adapters, \
+                         historical records can be read with selectors '{}' or '{}'",
+                        raw.as_ref(),
+                        escaped.as_ref()
+                    ),
+                };
+            }
+            tag_not_found(tag)
+        })
     }
 
     pub async fn create(&self, tag: &str, reference: impl Into<Ref>) -> Result<()> {
@@ -1679,10 +1725,18 @@ pub fn tag_path(base_path: &Path, branch: &str) -> Path {
     base_tags_path(base_path).join(format!("{}.json", branch))
 }
 
-// A listed key can carry an escaping layer from tag_path and another from the
-// storage adapter. A literal percent sign is not a valid tag character.
-fn listed_tag_name(stem: &str) -> Result<String> {
-    let mut name = stem.to_owned();
+/// Validate a tag read selector and return its logical name.
+///
+/// A listed key can carry an escaping layer from [`tag_path`] and another
+/// from the storage adapter. A literal percent sign is not a valid tag character.
+///
+/// ```
+/// # use lance_table_runtime::refs::tag_name_from_selector;
+/// assert_eq!(tag_name_from_selector("%25C3%25A9")?.as_ref(), "é");
+/// # Ok::<(), lance_core::Error>(())
+/// ```
+pub fn tag_name_from_selector(stem: &str) -> Result<Cow<'_, str>> {
+    let mut name = Cow::Borrowed(stem);
     for _ in 0..2 {
         if !name.contains('%') {
             break;
@@ -1695,7 +1749,7 @@ fn listed_tag_name(stem: &str) -> Result<String> {
                 message: format!("Unexpected encoding in tag filename '{stem}.json'"),
             });
         }
-        name = String::from(decoded);
+        name = Cow::Owned(String::from(decoded));
     }
     check_valid_tag(&name)?;
     Ok(name)
@@ -1727,14 +1781,7 @@ async fn from_path<T>(path: &Path, object_store: &ObjectStore) -> Result<T>
 where
     T: DeserializeOwned,
 {
-    let tag_reader = object_store.open(path).await?;
-    let tag_bytes = tag_reader
-        .get_range(Range {
-            start: 0,
-            end: tag_reader.size().await?,
-        })
-        .await?;
-    parse_ref_json(path, &tag_bytes)
+    parse_ref_json(path, &object_store.read_one_all(path).await?)
 }
 
 fn parse_ref_json<T: DeserializeOwned>(path: &Path, bytes: &[u8]) -> Result<T> {
@@ -2059,7 +2106,59 @@ mod tests {
     #[case::escaped_unicode("caf%C3%A9", "café")]
     #[case::adapter_escaped_unicode("caf%25C3%25A9", "café")]
     fn test_listed_tag_name(#[case] stem: &str, #[case] expected: &str) {
-        assert_eq!(listed_tag_name(stem).unwrap(), expected);
+        assert_eq!(tag_name_from_selector(stem).unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn test_get_tag_written_with_other_spelling() {
+        let (store, base) = ObjectStore::from_uri("memory:///table").await.unwrap();
+        let root = BranchLocation {
+            path: base.clone(),
+            uri: "memory:///table".into(),
+            branch: None,
+        };
+        let refs = Refs::new(store.clone(), Arc::new(ConditionalPutCommitHandler), root);
+        let tags = refs.tags();
+        let dir = base_tags_path(&base);
+        let records = [
+            ("é.json", "%C3%A9", 1),
+            ("%C3%A9.json", "é", 2),
+            ("%25C3%25A9.json", "%25C3%25A9", 3),
+        ];
+        for (filename, _, version) in records {
+            let path = dir.clone().join(PathPart::parse(filename).unwrap());
+            let json = format!(r#"{{"version":{version},"manifestSize":12}}"#);
+            store.put(&path, json.as_bytes()).await.unwrap();
+        }
+        let listed = tags.list().await.unwrap();
+        assert_eq!(listed.len(), records.len());
+        for (_, selector, expected) in records {
+            assert_eq!(listed[selector].version, expected);
+            assert_eq!(tags.get_version(selector).await.unwrap(), expected);
+        }
+        tags.delete("é").await.unwrap();
+        assert!(matches!(
+            tags.get("é").await,
+            Err(Error::RefNotFound { .. })
+        ));
+        assert!(matches!(
+            tags.delete("é").await,
+            Err(Error::RefNotFound { .. })
+        ));
+        for selector in ["%C3%A9", "%25C3%25A9"] {
+            for result in [
+                tags.create(selector, 1).await,
+                tags.update(selector, 1).await,
+                tags.replace_metadata(selector, HashMap::new()).await,
+                tags.delete(selector).await,
+            ] {
+                assert!(matches!(result, Err(Error::InvalidRef { .. })));
+            }
+            assert_eq!(
+                tags.get(selector).await.unwrap().version,
+                listed[selector].version
+            );
+        }
     }
 
     #[rstest]
@@ -2068,7 +2167,7 @@ mod tests {
     #[case::extra_escape_layer("caf%2525C3%2525A9")]
     fn test_reject_invalid_tag_filename(#[case] stem: &str) {
         assert!(matches!(
-            listed_tag_name(stem),
+            tag_name_from_selector(stem),
             Err(Error::InvalidRef { .. })
         ));
     }
@@ -2302,7 +2401,7 @@ mod tests {
     #[tokio::test]
     async fn test_branch_synthetic_uuid_is_stable() {
         let legacy_json = r#"{"parentBranch":"main","parentVersion":42,"createAt":1234567890,"manifestSize":1024}"#;
-        let store = ObjectStore::memory();
+        let (store, _) = ObjectStore::from_uri("memory:///").await.unwrap();
         let base_path = Path::from("dataset");
         let first_path = branch_contents_path(&base_path, "legacy_branch");
         store
@@ -2315,9 +2414,11 @@ mod tests {
             .await
             .unwrap();
 
+        store.io_stats_incremental();
         let first = BranchContents::from_path(&first_path, &store, "legacy_branch")
             .await
             .unwrap();
+        assert_eq!(store.io_stats_incremental().read_iops, 1);
         let second = BranchContents::from_path(&first_path, &store, "legacy_branch")
             .await
             .unwrap();

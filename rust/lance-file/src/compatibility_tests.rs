@@ -289,7 +289,7 @@ async fn write_current_fixture(
         .open(&fs.tmp_path)
         .await
         .unwrap()
-        .get_range(0..summary.size_bytes as usize)
+        .get_range_u64(0..summary.size_bytes)
         .await
         .unwrap()
         .to_vec()
@@ -500,7 +500,7 @@ async fn v1_writer_and_reader_are_wire_compatible() {
         .open(&fs.tmp_path)
         .await
         .unwrap()
-        .get_range(0..summary.size_bytes as usize)
+        .get_range_u64(0..summary.size_bytes)
         .await
         .unwrap();
     assert_wire_bytes_equal(actual.as_ref(), expected);
