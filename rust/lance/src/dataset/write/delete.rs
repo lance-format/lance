@@ -310,20 +310,19 @@ impl RetryExecutor<Dataset> for DeleteJob {
                     let trust_metadata = self.dataset.manifest.writer_version.is_some();
                     let mut deleted_fragment_ids = Vec::with_capacity(fragments.len());
                     let mut num_deleted_rows = 0_u64;
-                    let mut need_io = Vec::new();
+                    let mut fragments_to_count = Vec::new();
                     for fragment in fragments {
                         deleted_fragment_ids.push(fragment.id() as u64);
                         if trust_metadata && let Some(rows) = fragment.metadata().num_rows() {
                             num_deleted_rows += rows as u64;
                         } else {
-                            need_io.push(fragment);
+                            fragments_to_count.push(fragment);
                         }
                     }
 
-                    // Legacy fragments may have missing or untrustworthy counts.
-                    // Resolve them before preparing a transaction for this snapshot.
-                    if !need_io.is_empty() {
-                        num_deleted_rows = futures::stream::iter(need_io)
+                    // Resolve missing or untrustworthy counts before preparing the transaction.
+                    if !fragments_to_count.is_empty() {
+                        num_deleted_rows = futures::stream::iter(fragments_to_count)
                             .map(|fragment| async move { fragment.count_rows(None).await })
                             .buffer_unordered(16)
                             .try_fold(num_deleted_rows, |total, rows| async move {
@@ -508,6 +507,44 @@ mod tests {
         assert!(error.is_not_found(), "{error}");
         assert!(error.to_string().contains(&relative_path), "{error}");
         assert_eq!(dataset.latest_version_id().await.unwrap(), version);
+    }
+
+    #[rstest]
+    #[case::missing_physical_count(None)]
+    #[case::contradictory_manifest_counts(Some(3))]
+    #[tokio::test]
+    async fn test_delete_true_invalid_fragment_counts_do_not_commit(
+        #[case] physical_rows: Option<usize>,
+    ) {
+        let tmp_dir = TempStrDir::default();
+        let mut dataset = InsertBuilder::new(tmp_dir.as_str())
+            .execute(vec![record_batch!(("i", Int32, [1, 2, 3])).unwrap()])
+            .await
+            .unwrap();
+        dataset.delete("i = 1").await.unwrap();
+        let version = dataset.version().version;
+        let manifest = Arc::make_mut(&mut dataset.manifest);
+        let fragment = &mut Arc::make_mut(&mut manifest.fragments)[0];
+        fragment.physical_rows = physical_rows;
+        fragment.deletion_file.as_mut().unwrap().num_deleted_rows = Some(4);
+
+        let staged_error = DeleteBuilder::new(Arc::new(dataset.clone()), "true")
+            .execute_uncommitted()
+            .await
+            .unwrap_err();
+        let committed_error = dataset.delete("true").await.unwrap_err();
+        for error in [staged_error, committed_error] {
+            assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("Fragment 0 has 4 deleted rows but only 3 physical rows"),
+                "{error}"
+            );
+        }
+        let reopened = Dataset::open(tmp_dir.as_str()).await.unwrap();
+        assert_eq!(reopened.version().version, version);
+        assert_eq!(reopened.count_rows(None).await.unwrap(), 2);
     }
 
     #[tokio::test]
