@@ -633,7 +633,16 @@ class LanceFragment(pa.dataset.Fragment):
             scan is complete.  Errors raised by the callback will be logged but not
             re-raised.
         """
-        from ._dataset.scanner import LanceScanner, _serialize_expression
+        from ._dataset.scanner import (
+            LanceScanner,
+            _check_non_negative,
+            _check_positive,
+            _serialize_expression,
+        )
+
+        _check_positive("batch_size", batch_size)
+        _check_non_negative("batch_size_bytes", batch_size_bytes)
+        _check_non_negative("io_buffer_size", io_buffer_size)
 
         if isinstance(filter, pa.compute.Expression):
             filter_str = None
