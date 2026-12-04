@@ -1166,6 +1166,10 @@ impl LsmFtsSearchPlanner {
 
     /// Order a merged FTS result by `_score` descending, capped at `limit`.
     ///
+    /// The element scan's merged schema carries `_doc_index`, which breaks score
+    /// ties. `_rowid` is not a sort key: `project_to_canonical` fills it with a
+    /// typed NULL, so it ties for every row.
+    ///
     /// Per-partition sort with `fetch=k` so each upstream partition can
     /// early-terminate at k; the preserving merge then does a K-way heap merge
     /// also capped at k. Same pattern as `LsmVectorSearchPlanner`.
@@ -1183,13 +1187,33 @@ impl LsmFtsSearchPlanner {
             ))
         })?;
 
-        let sort_expr = vec![PhysicalSortExpr {
+        let mut sort_expr = vec![PhysicalSortExpr {
             expr: Arc::new(Column::new(SCORE_COLUMN, score_idx)),
             options: SortOptions {
                 descending: true,
                 nulls_first: false,
             },
         }];
+        for pk in &self.pk_columns {
+            if let Some((idx, _)) = merged.schema().column_with_name(pk) {
+                sort_expr.push(PhysicalSortExpr {
+                    expr: Arc::new(Column::new(pk, idx)),
+                    options: SortOptions {
+                        descending: false,
+                        nulls_first: false,
+                    },
+                });
+            }
+        }
+        if let Some((idx, _)) = merged.schema().column_with_name(DOC_INDEX_COL) {
+            sort_expr.push(PhysicalSortExpr {
+                expr: Arc::new(Column::new(DOC_INDEX_COL, idx)),
+                options: SortOptions {
+                    descending: false,
+                    nulls_first: false,
+                },
+            });
+        }
         let lex_ordering = LexOrdering::new(sort_expr).ok_or_else(|| {
             Error::internal("Failed to build LexOrdering for FTS _score sort".to_string())
         })?;
@@ -1444,9 +1468,13 @@ impl LsmFtsSearchPlanner {
         };
         let deferred_filter = matches!(&reconciliation, Some((_, Some(_))));
         let fetch = limit.filter(|&k| k == 0 || (can_bound && !deferred_filter));
+        let tie_complete_k = fetch.filter(|&k| k > 0 && overfetch.is_none());
         let budget = match (blocked, overfetch) {
             (Some(_), Some(factor)) => fetch.map(|k| ((k as f64) * factor).ceil() as usize),
-            _ => fetch,
+            _ => match tie_complete_k {
+                Some(k) => Some(k.saturating_add(1)),
+                None => fetch,
+            },
         };
         let search = SourceSearch {
             scanner,
@@ -1454,24 +1482,26 @@ impl LsmFtsSearchPlanner {
             reconciliation,
         };
         let first = Box::pin(search.plan(budget)).await?;
-        let Some(blocked) = blocked else {
-            return Ok(first);
-        };
-        if let Some(k) = fetch.filter(|&k| k > 0 && overfetch.is_none()) {
+        if let (Some(k), Some(initial_budget)) = (tie_complete_k, budget) {
+            let pk_filter = blocked.map(|b| (self.pk_columns.clone(), b.to_vec()));
             return Ok(Arc::new(FtsRefillExec::new(
                 first,
                 search,
                 k,
+                initial_budget,
                 self.pk_columns.clone(),
-                blocked.to_vec(),
+                pk_filter,
             )));
         }
-        Ok(Arc::new(PkBlockFilterExec::new(
-            first,
-            self.pk_columns.clone(),
-            blocked.to_vec(),
-            fetch.unwrap_or(0),
-        )))
+        match blocked {
+            Some(blocked) => Ok(Arc::new(PkBlockFilterExec::new(
+                first,
+                self.pk_columns.clone(),
+                blocked.to_vec(),
+                fetch.unwrap_or(0),
+            ))),
+            None => Ok(first),
+        }
     }
 
     /// The merged output schema and the physical columns each source must read.
@@ -2216,6 +2246,282 @@ mod tests {
         assert_eq!(hits, vec![(1, 0), (2, 1)]);
     }
 
+    /// Two memtable arms, one hit each, tied on `_score`. The earlier arm holds
+    /// the larger `_doc_index`, so a score-only merge orders the two hits wrong
+    /// and cuts at k on the wrong one.
+    #[tokio::test]
+    async fn element_document_score_ties_break_on_doc_index() {
+        use lance_index::scalar::inverted::InvertedIndexParams;
+
+        fn element_tags_batch(schema: &Arc<ArrowSchema>, id: i32, tags: &[&str]) -> RecordBatch {
+            let mut builder = ListBuilder::new(StringBuilder::new());
+            for tag in tags {
+                builder.values().append_value(*tag);
+            }
+            builder.append(true);
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(vec![id])),
+                    Arc::new(builder.finish()),
+                ],
+            )
+            .unwrap()
+        }
+
+        fn element_memtable(
+            schema: &Arc<ArrowSchema>,
+            batch: RecordBatch,
+            generation: u64,
+        ) -> InMemoryMemTableRef {
+            let batch_store = Arc::new(BatchStore::with_capacity(16));
+            let mut indexes = IndexStore::new();
+            indexes.enable_pk_index(&[("id".to_string(), 0)]);
+            indexes
+                .add_fts_with_params(
+                    "tags_list_element_fts".to_string(),
+                    1,
+                    "tags".to_string(),
+                    InvertedIndexParams::default()
+                        .document_granularity(DocumentGranularity::ListElement),
+                )
+                .unwrap();
+            let (_, row_offset, batch_position) = batch_store.append(batch.clone()).unwrap();
+            indexes
+                .insert_with_batch_position(&batch, row_offset, Some(batch_position))
+                .unwrap();
+            InMemoryMemTableRef {
+                batch_store,
+                index_store: Arc::new(indexes),
+                schema: schema.clone(),
+                generation,
+            }
+        }
+
+        async fn hits(
+            planner: &LsmFtsSearchPlanner,
+            limit: Option<usize>,
+            projection: &[String],
+        ) -> Vec<(i32, u32, f32)> {
+            let plan = planner
+                .plan_search(
+                    FullTextSearchQuery::new_query(IndexFtsQuery::Match(MatchQuery::new(
+                        "beta".to_string(),
+                    )))
+                    .with_column("tags".to_string())
+                    .unwrap(),
+                    limit,
+                    Some(projection),
+                )
+                .await
+                .unwrap();
+            let ctx = datafusion::prelude::SessionContext::new();
+            let batches: Vec<RecordBatch> = plan
+                .execute(0, ctx.task_ctx())
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let mut hits = Vec::new();
+            for batch in batches {
+                let ids = batch["id"].as_any().downcast_ref::<Int32Array>().unwrap();
+                let coordinates = batch[DOC_INDEX_COL]
+                    .as_any()
+                    .downcast_ref::<ListArray>()
+                    .unwrap();
+                let scores = batch[SCORE_COLUMN]
+                    .as_any()
+                    .downcast_ref::<Float32Array>()
+                    .unwrap();
+                for row in 0..batch.num_rows() {
+                    let coordinate = coordinates
+                        .value(row)
+                        .as_any()
+                        .downcast_ref::<UInt32Array>()
+                        .unwrap()
+                        .value(0);
+                    hits.push((ids.value(row), coordinate, scores.value(row)));
+                }
+            }
+            hits
+        }
+
+        let mut id_meta = HashMap::new();
+        id_meta.insert(
+            "lance-schema:unenforced-primary-key".to_string(),
+            "true".to_string(),
+        );
+        let id_field = Field::new("id", DataType::Int32, false).with_metadata(id_meta);
+        let list_type = DataType::List(Arc::new(Field::new("item", DataType::Utf8, true)));
+        let schema = Arc::new(ArrowSchema::new(vec![
+            id_field,
+            Field::new("tags", list_type, true),
+        ]));
+        // Each document holds "beta" once in a two-element list, so both arms
+        // score their hit with the same corpus statistics.
+        let frozen = element_memtable(
+            &schema,
+            element_tags_batch(&schema, 1, &["other", "beta"]),
+            1,
+        );
+        let active = element_memtable(
+            &schema,
+            element_tags_batch(&schema, 2, &["beta", "other"]),
+            2,
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", tmp.path().to_str().unwrap());
+        let collector = LsmDataSourceCollector::without_base_table(base_uri, vec![])
+            .with_in_memory_memtables(
+                uuid::Uuid::new_v4(),
+                InMemoryMemTables {
+                    active,
+                    frozen: vec![frozen],
+                },
+            );
+        let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], schema.clone());
+        let projection = vec!["id".to_string()];
+
+        let merged = hits(&planner, Some(2), &projection).await;
+        assert_eq!(merged.len(), 2, "both arms answer the query");
+        let top_score = merged[0].2;
+        assert!(
+            merged.iter().all(|hit| (hit.2 - top_score).abs() < 1e-6),
+            "premise: both hits tie on score: {merged:?}"
+        );
+        assert_eq!(
+            merged
+                .iter()
+                .map(|(id, coordinate, _)| (*id, *coordinate))
+                .collect::<Vec<_>>(),
+            vec![(1, 1), (2, 0)],
+            "tied scores order by primary key then `_doc_index` ascending"
+        );
+
+        let kept = hits(&planner, Some(1), &projection).await;
+        assert_eq!(
+            kept.iter()
+                .map(|(id, coordinate, _)| (*id, *coordinate))
+                .collect::<Vec<_>>(),
+            vec![(1, 1)],
+            "the cut at k keeps the row the merge keeps"
+        );
+
+        // Single memtable with rows inserted in reverse primary-key order:
+        // memtable row_position order disagrees with primary-key order, yet
+        // LIMIT 1 must still be an ordered prefix of LIMIT 2.
+        for (first_id, first_tags, second_id, second_tags) in [
+            (1, ["other", "beta"], 2, ["beta", "other"]),
+            (2, ["beta", "other"], 1, ["other", "beta"]),
+        ] {
+            let batch = arrow::compute::concat_batches(
+                &schema,
+                &[
+                    element_tags_batch(&schema, first_id, &first_tags),
+                    element_tags_batch(&schema, second_id, &second_tags),
+                ],
+            )
+            .unwrap();
+            let active = element_memtable(&schema, batch, 1);
+            let collector = LsmDataSourceCollector::without_base_table(
+                format!("{}/single_{first_id}", tmp.path().display()),
+                vec![],
+            )
+            .with_in_memory_memtables(
+                uuid::Uuid::new_v4(),
+                InMemoryMemTables {
+                    active,
+                    frozen: vec![],
+                },
+            );
+            let planner =
+                LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], schema.clone());
+            let top_two = hits(&planner, Some(2), &projection).await;
+            let top_one = hits(&planner, Some(1), &projection).await;
+            assert_eq!(
+                top_two
+                    .iter()
+                    .map(|(id, coordinate, _)| (*id, *coordinate))
+                    .collect::<Vec<_>>(),
+                vec![(1, 1), (2, 0)],
+                "single memtable must order tied scores by pk then _doc_index"
+            );
+            assert_eq!(
+                top_one,
+                top_two[..1],
+                "single memtable LIMIT 1 must be a prefix of LIMIT 2"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tied_limit_fallback_streams_under_tight_memory_pool() {
+        use datafusion::execution::TaskContext;
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            fts_schema().field(0).clone(),
+            Field::new("text", DataType::Utf8, true),
+            Field::new("payload", DataType::Utf8, true),
+        ]));
+        const ROWS: usize = 1024;
+        let payload = "x".repeat(16 * 1024);
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from((0..ROWS as i32).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(vec!["lance"; ROWS])),
+                Arc::new(StringArray::from(vec![payload.as_str(); ROWS])),
+            ],
+        )
+        .unwrap();
+        let batch_store = Arc::new(BatchStore::with_capacity(16));
+        let mut indexes = IndexStore::new();
+        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.add_fts("text_fts".to_string(), 1, "text".to_string());
+        let (_, row_offset, batch_position) = batch_store.append(batch.clone()).unwrap();
+        indexes
+            .insert_with_batch_position(&batch, row_offset, Some(batch_position))
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let collector = LsmDataSourceCollector::without_base_table(
+            format!("{}/base", tmp.path().display()),
+            vec![],
+        )
+        .with_in_memory_memtables(
+            uuid::Uuid::new_v4(),
+            InMemoryMemTables {
+                active: InMemoryMemTableRef {
+                    batch_store,
+                    index_store: Arc::new(indexes),
+                    schema: schema.clone(),
+                    generation: 1,
+                },
+                frozen: vec![],
+            },
+        );
+        let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], schema);
+        let query = FullTextSearchQuery::new("lance".to_string())
+            .with_column("text".to_string())
+            .unwrap();
+        let plan = planner.plan_search(query, Some(1), None).await.unwrap();
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024)))
+            .build_arc()
+            .unwrap();
+        let ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+        let batches: Vec<RecordBatch> = plan.execute(0, ctx).unwrap().try_collect().await.unwrap();
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+        assert_eq!(
+            batches[0]["id"]
+                .as_primitive::<arrow_array::types::Int32Type>()
+                .value(0),
+            0
+        );
+    }
+
     #[tokio::test]
     async fn local_mode_unions_base_and_active_with_consistent_score_schema() {
         // Regression for the `_score` nullability mismatch between
@@ -2639,11 +2945,13 @@ mod tests {
         );
     }
 
+    // Initial budget is `k + 1` (= 2) so one lookahead row verifies whether a
+    // score tie straddles the cutoff before trusting the per-source cut.
     #[rstest::rstest]
-    #[case::unrelated_append(&[9], Some(1), 1)]
-    #[case::one_stale(&[1], Some(2), 3)]
-    #[case::two_stale(&[1, 2], Some(3), 7)]
-    #[case::all_stale(&[1, 2, 3, 4], None, 11)]
+    #[case::unrelated_append(&[9], Some(1), 2)]
+    #[case::one_stale(&[1], Some(2), 6)]
+    #[case::two_stale(&[1, 2], Some(3), 6)]
+    #[case::all_stale(&[1, 2, 3, 4], None, 10)]
     #[tokio::test]
     async fn bounded_base_fts_refills_after_shadowed_hits(
         #[case] newer_ids: &[i32],

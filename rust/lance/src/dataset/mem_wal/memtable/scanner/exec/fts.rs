@@ -3,7 +3,7 @@
 
 //! FtsIndexExec - Full-text search with MVCC visibility.
 
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
 
@@ -63,6 +63,7 @@ type MaterializedFtsRows = (
 );
 
 /// ExecutionPlan node that queries FTS index with MVCC visibility.
+#[derive(Clone)]
 pub struct FtsIndexExec {
     batch_store: Arc<BatchStore>,
     indexes: Arc<IndexStore>,
@@ -321,13 +322,30 @@ impl FtsIndexExec {
             .collect()
     }
 
-    /// Materialize rows from batch store preserving input order (for sorted results).
-    ///
-    /// This method processes results one at a time to preserve the score-sorted order,
-    /// then combines them into a single batch.
-    fn materialize_rows_sorted(&self, results: &[FtsHit]) -> DataFusionResult<Vec<RecordBatch>> {
-        if results.is_empty() {
-            return Ok(vec![]);
+    /// Target payload bytes per materialized chunk so unbounded scans stream
+    /// in bounded memory instead of gathering the whole matching payload at once.
+    fn materialize_chunk_rows(&self) -> usize {
+        const TARGET_CHUNK_BYTES: usize = 512 * 1024;
+        const MAX_CHUNK_ROWS: usize = 1024;
+        let max_row_bytes = (0..self.readable_count)
+            .filter_map(|i| self.batch_store.get(i))
+            .filter(|stored| stored.data.num_rows() > 0)
+            .map(|stored| stored.data.get_array_memory_size() / stored.data.num_rows())
+            .max()
+            .unwrap_or(0);
+        (TARGET_CHUNK_BYTES / max_row_bytes.max(1)).clamp(1, MAX_CHUNK_ROWS)
+    }
+
+    /// Materialize one chunk of sorted hits from the batch store, applying any
+    /// prefilter, PK freshness check, and remaining row limit.
+    fn materialize_rows_sorted(
+        &self,
+        results: &[FtsHit],
+        limit: Option<usize>,
+        newest_positions: Option<&HashSet<u64>>,
+    ) -> DataFusionResult<Option<RecordBatch>> {
+        if results.is_empty() || limit == Some(0) {
+            return Ok(None);
         }
 
         let mut row_indices = Vec::with_capacity(results.len());
@@ -359,7 +377,7 @@ impl FtsIndexExec {
         }
 
         let Some(first) = scan_batches.first() else {
-            return Ok(vec![]);
+            return Ok(None);
         };
         let final_columns = if first.num_columns() == 0 {
             Vec::new()
@@ -434,13 +452,14 @@ impl FtsIndexExec {
                 all_scores,
                 all_row_positions,
                 all_doc_indices,
+                newest_positions,
             )?;
 
         if all_scores.is_empty() {
-            return Ok(vec![]);
+            return Ok(None);
         }
 
-        if let Some(limit) = self.query.limit
+        if let Some(limit) = limit
             && all_scores.len() > limit
         {
             final_columns = final_columns
@@ -514,7 +533,23 @@ impl FtsIndexExec {
         }
 
         let batch = RecordBatch::try_new(self.output_schema.clone(), projected_columns)?;
-        Ok(vec![batch])
+        Ok(Some(batch))
+    }
+
+    fn compute_newest_positions(&self) -> DataFusionResult<Option<HashSet<u64>>> {
+        match (&self.pk_columns, self.max_readable_row) {
+            (Some(pk_columns), Some(max_readable_row))
+                if !pk_columns.is_empty() && !self.indexes.has_pk_index() =>
+            {
+                Ok(Some(newest_pk_positions(
+                    &self.batch_store,
+                    pk_columns,
+                    self.readable_count,
+                    max_readable_row,
+                )?))
+            }
+            _ => Ok(None),
+        }
     }
 
     fn filter_to_newest_pk(
@@ -523,6 +558,7 @@ impl FtsIndexExec {
         all_scores: Vec<f32>,
         all_row_positions: Vec<u64>,
         all_doc_indices: Vec<Option<Vec<u32>>>,
+        newest_positions: Option<&HashSet<u64>>,
     ) -> DataFusionResult<MaterializedFtsRows> {
         let Some(pk_columns) = &self.pk_columns else {
             return Ok((
@@ -564,23 +600,12 @@ impl FtsIndexExec {
                 all_doc_indices,
             ));
         };
-        let newest_positions = if self.indexes.has_pk_index() {
-            None
-        } else {
-            Some(newest_pk_positions(
-                &self.batch_store,
-                pk_columns,
-                self.readable_count,
-                max_readable_row,
-            )?)
-        };
-
         let data_batch =
             RecordBatch::try_new(scan_record_batch(&first.data)?.schema(), final_columns)?;
         let pk_indices = resolve_pk_indices(&data_batch, pk_columns)?;
         let keep = (0..data_batch.num_rows())
             .map(|row| {
-                Ok(match &newest_positions {
+                Ok(match newest_positions {
                     Some(newest) => newest.contains(&all_row_positions[row]),
                     None => {
                         let values: Vec<ScalarValue> = pk_indices
@@ -692,14 +717,49 @@ impl ExecutionPlan for FtsIndexExec {
 
         // Filter by visibility
         let mut visible_results = self.filter_by_visibility(results);
+        if visible_results.is_empty() || self.query.limit == Some(0) {
+            return Ok(Box::pin(RecordBatchStreamAdapter::new(
+                self.output_schema.clone(),
+                stream::empty().boxed(),
+            )));
+        }
 
         // Sort by score descending (best matches first)
         visible_results.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
 
-        // Materialize the rows (preserving sort order)
-        let batches = self.materialize_rows_sorted(&visible_results)?;
-
-        let stream = stream::iter(batches.into_iter().map(Ok)).boxed();
+        let newest_positions = self.compute_newest_positions()?;
+        let chunk_rows = self.materialize_chunk_rows();
+        let exec = self.clone();
+        let remaining = self.query.limit;
+        let stream = stream::unfold(
+            (exec, visible_results, 0usize, remaining, newest_positions),
+            move |(exec, hits, mut offset, mut remaining, newest_positions)| async move {
+                while offset < hits.len() && remaining != Some(0) {
+                    let end = (offset + chunk_rows).min(hits.len());
+                    let chunk = &hits[offset..end];
+                    offset = end;
+                    match exec.materialize_rows_sorted(chunk, remaining, newest_positions.as_ref())
+                    {
+                        Ok(Some(batch)) => {
+                            if let Some(rem) = remaining.as_mut() {
+                                *rem = rem.saturating_sub(batch.num_rows());
+                            }
+                            return Some((
+                                Ok(batch),
+                                (exec, hits, offset, remaining, newest_positions),
+                            ));
+                        }
+                        Ok(None) => continue,
+                        Err(err) => {
+                            let end = hits.len();
+                            return Some((Err(err), (exec, hits, end, Some(0), newest_positions)));
+                        }
+                    }
+                }
+                None
+            },
+        )
+        .boxed();
 
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             self.output_schema.clone(),
@@ -920,9 +980,11 @@ mod tests {
             (4, Some(vec![0]), 4.0),
         ];
 
-        let batches = exec.materialize_rows_sorted(&hits).unwrap();
-        assert_eq!(batches.len(), 1);
-        let batch = &batches[0];
+        let newest = exec.compute_newest_positions().unwrap();
+        let batch = exec
+            .materialize_rows_sorted(&hits, exec.query.limit, newest.as_ref())
+            .unwrap()
+            .unwrap();
         let ids = batch["id"].as_primitive::<arrow::datatypes::Int32Type>();
         let scores = batch[SCORE_COLUMN].as_primitive::<arrow::datatypes::Float32Type>();
         let coordinates = batch[DOC_INDEX_COL].as_list::<i32>();
@@ -1060,5 +1122,103 @@ mod tests {
     #[test]
     fn test_score_column_name() {
         assert_eq!(SCORE_COLUMN, "_score");
+    }
+
+    #[tokio::test]
+    async fn test_wide_rows_stream_in_bounded_chunks() {
+        const ROWS: usize = 128;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("text", DataType::Utf8, true),
+            Field::new("payload", DataType::Utf8, true),
+            Field::new("keep", DataType::Boolean, false),
+        ]));
+        let payload = "x".repeat(16 * 1024);
+        // First 40 rows fail `keep`, forcing the stream to skip an empty
+        // post-filter chunk before filling `limit = 5`.
+        let keep: Vec<bool> = (0..ROWS).map(|i| i >= 40).collect();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from((0..ROWS as i32).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(vec!["lance"; ROWS])),
+                Arc::new(StringArray::from(vec![payload.as_str(); ROWS])),
+                Arc::new(BooleanArray::from(keep)),
+            ],
+        )
+        .unwrap();
+        let batch_store = Arc::new(BatchStore::with_capacity(8));
+        let mut indexes = IndexStore::new();
+        indexes.add_fts("text_fts".to_string(), 1, "text".to_string());
+        indexes.insert(&batch, 0).unwrap();
+        batch_store.append(batch).unwrap();
+        let indexes = Arc::new(indexes);
+
+        // Unbounded scan streams multiple bounded chunks (~512 KiB each).
+        let exec = FtsIndexExec::new(
+            batch_store.clone(),
+            indexes.clone(),
+            FtsQuery::match_query("text", "lance"),
+            1,
+            None,
+            schema.clone(),
+            false,
+        )
+        .unwrap();
+        let batches: Vec<RecordBatch> = exec
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert!(
+            batches.len() > 1,
+            "wide rows must stream in multiple chunks"
+        );
+        assert!(
+            batches
+                .iter()
+                .all(|b| b.get_array_memory_size() <= 1024 * 1024),
+            "each materialized chunk must stay bounded"
+        );
+        let ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|b| {
+                b["id"]
+                    .as_primitive::<arrow::datatypes::Int32Type>()
+                    .values()
+            })
+            .copied()
+            .collect();
+        assert_eq!(ids, (0..ROWS as i32).collect::<Vec<_>>());
+
+        // Filtered + limited scan across chunks skips empty chunks and stops at limit.
+        let filtered = FtsIndexExec::new(
+            batch_store,
+            indexes,
+            FtsQuery::match_query("text", "lance").with_limit(Some(5)),
+            1,
+            None,
+            schema,
+            false,
+        )
+        .unwrap()
+        .with_filter(Some(Arc::new(Column::new("keep", 3))));
+        let batches: Vec<RecordBatch> = filtered
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|b| {
+                b["id"]
+                    .as_primitive::<arrow::datatypes::Int32Type>()
+                    .values()
+            })
+            .copied()
+            .collect();
+        assert_eq!(ids, vec![40, 41, 42, 43, 44]);
     }
 }

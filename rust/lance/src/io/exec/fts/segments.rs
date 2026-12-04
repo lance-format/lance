@@ -17,7 +17,9 @@ use lance_index::metrics::MetricsCollector;
 use lance_index::prefilter::PreFilter;
 use lance_index::scalar::inverted::builder::ScoredDoc;
 use lance_index::scalar::inverted::query::{FtsSearchParams, Operator, Tokens};
-use lance_index::scalar::inverted::{CombinedFieldColumn, InvertedIndex, MemBM25Scorer};
+use lance_index::scalar::inverted::{
+    CombinedFieldColumn, InvertedIndex, MemBM25Scorer, push_top_k_document,
+};
 use lance_table::format::IndexMetadata;
 
 use super::matches::PreparedMatch;
@@ -515,28 +517,17 @@ pub(super) async fn search_prepared_segments(
             let pre_filter = pre_filter.clone();
             let metrics = metrics.clone();
             async move {
-                if let Some(initial_score_floor) = initial_score_floor {
-                    index
-                        .bm25_search_prepared_documents_with_score_floor(
-                            prepared.query.clone(),
-                            prepared.params.clone(),
-                            prepared.operator,
-                            pre_filter,
-                            metrics,
-                            initial_score_floor,
-                        )
-                        .await
-                } else {
-                    index
-                        .bm25_search_prepared_documents(
-                            prepared.query.clone(),
-                            prepared.params.clone(),
-                            prepared.operator,
-                            pre_filter,
-                            metrics,
-                        )
-                        .await
-                }
+                index
+                    .bm25_search_prepared_documents_with_boost(
+                        prepared.query.clone(),
+                        prepared.params.clone(),
+                        prepared.operator,
+                        pre_filter,
+                        metrics,
+                        initial_score_floor,
+                        prepared.boost,
+                    )
+                    .await
             }
         })
         .collect::<Vec<_>>();
@@ -545,12 +536,7 @@ pub(super) async fn search_prepared_segments(
 
     while let Some(documents) = searches.try_next().await? {
         for document in documents {
-            if candidates.len() < limit {
-                candidates.push(std::cmp::Reverse(document));
-            } else if candidates.peek().unwrap().0.score < document.score {
-                candidates.pop();
-                candidates.push(std::cmp::Reverse(document));
-            }
+            push_top_k_document(&mut candidates, limit, document);
         }
     }
 
@@ -620,12 +606,7 @@ pub(super) async fn search_segments(
 
     while let Some(documents) = searches.try_next().await? {
         for document in documents {
-            if candidates.len() < limit {
-                candidates.push(std::cmp::Reverse(document));
-            } else if candidates.peek().unwrap().0.score < document.score {
-                candidates.pop();
-                candidates.push(std::cmp::Reverse(document));
-            }
+            push_top_k_document(&mut candidates, limit, document);
         }
     }
 

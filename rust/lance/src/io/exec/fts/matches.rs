@@ -28,6 +28,7 @@ pub(super) struct PreparedMatch {
     pub(super) query: Arc<PreparedBm25Query>,
     pub(super) params: Arc<FtsSearchParams>,
     pub(super) operator: Operator,
+    pub(super) boost: f32,
 }
 
 impl PreparedMatch {
@@ -36,6 +37,7 @@ impl PreparedMatch {
         tokens: Tokens,
         params: FtsSearchParams,
         operator: Operator,
+        boost: f32,
         metrics: &FtsIndexMetrics,
         base_scorer: Option<Arc<MemBM25Scorer>>,
     ) -> Result<Self> {
@@ -54,6 +56,7 @@ impl PreparedMatch {
             query,
             params: Arc::new(params),
             operator,
+            boost,
         })
     }
 }

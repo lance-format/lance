@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 mod composition;
+mod fts_topk_tiebreak;
 mod total_hits;
 
 #[path = "dataset_index_json_recovery.rs"]
@@ -31,7 +32,7 @@ use crate::dataset::write::{WriteMode, WriteParams};
 use crate::index::scalar::load_scalar_segment_params;
 use crate::index::{DatasetIndexExt, loading::DatasetIndexInternalExt};
 use arrow::array::{AsArray, GenericListBuilder, GenericStringBuilder};
-use arrow::datatypes::UInt64Type;
+use arrow::datatypes::{UInt32Type, UInt64Type};
 use arrow_array::RecordBatch;
 use arrow_array::{
     Array, BooleanArray, GenericStringArray, LargeListArray, ListArray, StructArray, UInt64Array,
@@ -59,7 +60,7 @@ use lance_index::optimize::OptimizeOptions;
 use lance_index::pb::VectorIndexDetails;
 use lance_index::scalar::btree::BTreeParameters;
 use lance_index::scalar::inverted::{
-    DocumentGranularity, InvertedIndex, InvertedListFormatVersion, SCORE_COL,
+    DOC_INDEX_COL, DocumentGranularity, InvertedIndex, InvertedListFormatVersion, SCORE_COL,
     query::{BooleanQuery, BoostQuery, MatchQuery, Occur, Operator, PhraseQuery},
     tokenizer::InvertedIndexParams,
 };
@@ -1571,11 +1572,14 @@ fn compound_match_query(term: &str, column: &str, boost: f32) -> FtsQuery {
         .into()
 }
 
-async fn compound_fts_results(
+/// `(row_id, coordinates, score)` per hit of an FTS scan, in result order.
+/// `coordinates` are the hit's `doc_index` values, empty when the plan has no
+/// `doc_index` column.
+async fn fts_hit_rows(
     dataset: &Dataset,
     query: FtsQuery,
     limit: Option<i64>,
-) -> Vec<(u64, f32)> {
+) -> Vec<(u64, Vec<u32>, f32)> {
     let mut scan = dataset.scan();
     scan.with_row_id()
         .full_text_search(FullTextSearchQuery::new_query(query))
@@ -1586,10 +1590,32 @@ async fn compound_fts_results(
     let batch = scan.try_into_batch().await.unwrap();
     let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>().values();
     let scores = batch[SCORE_COL].as_primitive::<Float32Type>().values();
-    row_ids
-        .iter()
-        .copied()
-        .zip(scores.iter().copied())
+    let doc_indices = batch
+        .column_by_name(DOC_INDEX_COL)
+        .map(|column| column.as_list::<i32>());
+    (0..batch.num_rows())
+        .map(|row| {
+            let coordinates = doc_indices.map_or_else(Vec::new, |coordinates| {
+                coordinates
+                    .value(row)
+                    .as_primitive::<UInt32Type>()
+                    .values()
+                    .to_vec()
+            });
+            (row_ids[row], coordinates, scores[row])
+        })
+        .collect()
+}
+
+async fn compound_fts_results(
+    dataset: &Dataset,
+    query: FtsQuery,
+    limit: Option<i64>,
+) -> Vec<(u64, f32)> {
+    fts_hit_rows(dataset, query, limit)
+        .await
+        .into_iter()
+        .map(|(row_id, _, score)| (row_id, score))
         .collect()
 }
 
@@ -1609,14 +1635,55 @@ fn compound_fts_result_bits(batch: &RecordBatch) -> Vec<(u64, u32)> {
         .collect()
 }
 
-async fn assert_compound_fts_top_k(dataset: &Dataset, query: FtsQuery, limit: usize) {
-    let exhaustive = compound_fts_results(dataset, query.clone(), None).await;
+/// top-k for each limit must be an ordered prefix of the exhaustive result, so
+/// paginating a tied result skips no row and repeats none.
+async fn assert_compound_fts_top_k(dataset: &Dataset, query: FtsQuery, limits: &[usize]) {
+    let exhaustive = fts_hit_rows(dataset, query.clone(), None).await;
+    assert_fts_top_k_prefix(dataset, query, limits, &exhaustive).await;
+}
+
+/// Each limit's result must equal the first `limit` hits of `expected`. Use it
+/// when an unlimited scan leaves the order undefined, so the caller supplies
+/// `expected`.
+async fn assert_fts_top_k_prefix(
+    dataset: &Dataset,
+    query: FtsQuery,
+    limits: &[usize],
+    expected: &[(u64, Vec<u32>, f32)],
+) {
+    let max_limit = *limits.iter().max().unwrap();
     assert!(
-        exhaustive.len() > limit,
+        expected.len() > max_limit,
         "the exhaustive result must contain candidates beyond k"
     );
-    let limited = compound_fts_results(dataset, query, Some(limit as i64)).await;
-    assert_eq!(limited, exhaustive[..limit]);
+    for &limit in limits {
+        let limited = fts_hit_rows(dataset, query.clone(), Some(limit as i64)).await;
+        assert_eq!(
+            limited,
+            expected[..limit],
+            "top-{limit} must be an ordered prefix of the expected result"
+        );
+    }
+}
+
+/// A `text` column with the same term in every row, so every hit ties on BM25
+/// and result order comes from the tiebreak alone. Segments are committed in
+/// reverse fragment order, so segment order and row_id order disagree.
+async fn tied_single_term_dataset(num_rows: usize, rows_per_fragment: usize) -> Dataset {
+    let batch = arrow_array::record_batch!(("text", Utf8, vec!["common"; num_rows])).unwrap();
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![batch].into_iter().map(Ok), schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: rows_per_fragment,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    create_fragmented_fts_index_with_order(&mut dataset, "text", false, true).await;
+    dataset
 }
 
 fn expected_must_score_sum(left: Vec<(u64, f32)>, right: Vec<(u64, f32)>) -> Vec<(u64, f32)> {
@@ -3957,7 +4024,7 @@ async fn test_nested_combined_fields_limit_propagation() {
             .any(|rows| rows[0].1 == rows[1].1 && rows[0].0 < rows[1].0),
         "the exhaustive result should include a deterministic score tie"
     );
-    assert_compound_fts_top_k(&dataset, must_query, 2).await;
+    assert_compound_fts_top_k(&dataset, must_query, &[2]).await;
 
     let should_query: FtsQuery = BooleanQuery::new([
         (Occur::Should, compound_combined_fields_query()),
@@ -3967,7 +4034,7 @@ async fn test_nested_combined_fields_limit_propagation() {
         ),
     ])
     .into();
-    assert_compound_fts_top_k(&dataset, should_query, 2).await;
+    assert_compound_fts_top_k(&dataset, should_query, &[2]).await;
 
     let boost_query: FtsQuery = BoostQuery::new(
         compound_combined_fields_query(),
@@ -3975,9 +4042,9 @@ async fn test_nested_combined_fields_limit_propagation() {
         Some(1.0),
     )
     .into();
-    assert_compound_fts_top_k(&dataset, boost_query, 2).await;
+    assert_compound_fts_top_k(&dataset, boost_query, &[2]).await;
 
-    assert_compound_fts_top_k(&dataset, compound_combined_fields_query(), 1).await;
+    assert_compound_fts_top_k(&dataset, compound_combined_fields_query(), &[1]).await;
 }
 
 #[tokio::test]
@@ -4029,7 +4096,7 @@ async fn test_same_column_compound_scorer_is_exact_and_bounded() {
     ])
     .into();
 
-    assert_compound_fts_top_k(&dataset, query.clone(), 2).await;
+    assert_compound_fts_top_k(&dataset, query.clone(), &[2]).await;
 
     let mut scanner = dataset.scan();
     scanner
@@ -4055,7 +4122,7 @@ async fn test_same_column_compound_scorer_is_exact_and_bounded() {
     .try_with_boosts(vec![1.0, 0.5])
     .unwrap()
     .into();
-    assert_compound_fts_top_k(&dataset, same_column_multimatch.clone(), 2).await;
+    assert_compound_fts_top_k(&dataset, same_column_multimatch.clone(), &[2]).await;
     let mut scanner = dataset.scan();
     scanner
         .with_row_id()
@@ -4207,31 +4274,19 @@ async fn test_compound_phrase_confirmation_short_circuit_is_exact() {
         (Occur::Must, phrase_query("cheap reject")),
     ])
     .into();
-    assert_compound_fts_top_k(&dataset, query.clone(), 10).await;
+    assert_compound_fts_top_k(&dataset, query.clone(), &[10]).await;
 
     let nested: FtsQuery = BooleanQuery::new([
         (Occur::Must, query.clone()),
         (Occur::Should, compound_match_query("bonus", "text", 1.0)),
     ])
     .into();
-    assert_compound_fts_top_k(&dataset, nested, 10).await;
+    assert_compound_fts_top_k(&dataset, nested, &[10]).await;
 }
 
 #[tokio::test]
 async fn test_compound_tie_uses_resolved_row_id() {
-    let batch = arrow_array::record_batch!(("text", Utf8, vec!["common"; 384])).unwrap();
-    let schema = batch.schema();
-    let mut dataset = Dataset::write(
-        RecordBatchIterator::new(vec![batch].into_iter().map(Ok), schema),
-        "memory://",
-        Some(WriteParams {
-            max_rows_per_file: 256,
-            ..Default::default()
-        }),
-    )
-    .await
-    .unwrap();
-    create_fragmented_fts_index_with_order(&mut dataset, "text", false, true).await;
+    let dataset = tied_single_term_dataset(384, 256).await;
 
     let query: FtsQuery = MultiMatchQuery::try_new(
         "common".to_owned(),

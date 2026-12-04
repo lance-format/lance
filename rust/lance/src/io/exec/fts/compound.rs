@@ -47,8 +47,7 @@ use lance_index::scalar::inverted::{
     DocumentGranularity, FTS_SCHEMA, InvertedIndex, MemBM25Scorer, PreparedBm25Query, SCORE_COL,
     Scorer, build_global_bm25_scorer, compound_search, compound_search_prepared_leaves,
     compound_search_prepared_match, compound_search_prepared_match_with_score_floor,
-    compound_search_with_base_scorer, cross_column_compound_search, exclusive_scaled_score_floor,
-    materialized_compound_top_k,
+    compound_search_with_base_scorer, cross_column_compound_search, materialized_compound_top_k,
 };
 use tracing::instrument;
 use uuid::Uuid;
@@ -969,13 +968,7 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                 .chain(residual_row_ids.into_iter().zip(residual_scores))
                 .map(|(row_id, score)| ScoredDoc::new(row_id, score))
                 .collect::<Vec<_>>();
-            documents.sort_unstable_by(|left, right| {
-                right
-                    .score
-                    .0
-                    .total_cmp(&left.score.0)
-                    .then_with(|| left.row_id.cmp(&right.row_id))
-            });
+            documents.sort_unstable_by(|left, right| right.cmp(left));
             // `limit` is the widened search bound (see `widen_limit_for_tie_rerank`);
             // what the caller asked for is `requested_limit`. Truncating to the
             // widened one would return up to the whole tie margin past `k` on a
@@ -1063,13 +1056,7 @@ fn classify_wand_exactness_certificate(
     {
         return WandExactnessCertificate::Ambiguous;
     }
-    documents.sort_unstable_by(|left, right| {
-        right
-            .score
-            .0
-            .total_cmp(&left.score.0)
-            .then_with(|| left.row_id.cmp(&right.row_id))
-    });
+    documents.sort_unstable_by(|left, right| right.cmp(left));
     if documents.len() < probe_limit {
         WandExactnessCertificate::Exhaustive
     } else if documents[limit - 1].score.0.total_cmp(
@@ -1370,6 +1357,7 @@ impl ExecutionPlan for CompoundQueryExec {
                         query: prepared_leaves[0].clone(),
                         params: Arc::new(wand_params),
                         operator: match_query.operator,
+                        boost: match_query.boost,
                     })
                 } else {
                     let first_index = indices.first().ok_or_else(|| {
@@ -1387,6 +1375,7 @@ impl ExecutionPlan for CompoundQueryExec {
                             tokens,
                             wand_params,
                             match_query.operator,
+                            match_query.boost,
                             metrics.as_ref(),
                             None,
                         )
@@ -1453,9 +1442,6 @@ impl ExecutionPlan for CompoundQueryExec {
                         false,
                     )
                     .await?;
-                    documents.iter_mut().for_each(|document| {
-                        document.score.0 *= match_query.boost;
-                    });
                     match classify_wand_exactness_certificate(&mut documents, limit, wand_limit) {
                         WandExactnessCertificate::Exhaustive => {
                             finish_wand_documents(documents, limit)
@@ -1482,21 +1468,17 @@ impl ExecutionPlan for CompoundQueryExec {
                                             .with_limit(Some(completion_limit)),
                                     ),
                                     operator: prepared.operator,
+                                    boost: prepared.boost,
                                 });
-                                let raw_score_floor =
-                                    exclusive_scaled_score_floor(score_floor, match_query.boost);
                                 let mut completion = search_prepared_segments(
                                     &indices,
                                     completion_prepared,
                                     prefilter.clone(),
                                     metrics.clone(),
-                                    raw_score_floor,
+                                    Some(score_floor),
                                     false,
                                 )
                                 .await?;
-                                completion.iter_mut().for_each(|document| {
-                                    document.score.0 *= match_query.boost;
-                                });
                                 match classify_wand_exactness_certificate(
                                     &mut completion,
                                     limit,

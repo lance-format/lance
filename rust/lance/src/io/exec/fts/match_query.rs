@@ -736,6 +736,7 @@ impl ExecutionPlan for MatchQueryExec {
                     query: prepared_query,
                     params: Arc::new(params),
                     operator: query.operator,
+                    boost: query.boost,
                 })
             } else {
                 let (base_scorer, shared_prepared) = match (preset_base_scorer, shared_scorer) {
@@ -751,6 +752,7 @@ impl ExecutionPlan for MatchQueryExec {
                         query: prepared_query,
                         params: Arc::new(params),
                         operator: query.operator,
+                        boost: query.boost,
                     })
                 } else {
                     if base_scorer.is_some() && scorer_only_fuzzy && !scorer_override_covers_all {
@@ -767,6 +769,7 @@ impl ExecutionPlan for MatchQueryExec {
                             tokens,
                             params,
                             query.operator,
+                            query.boost,
                             metrics.as_ref(),
                             base_scorer,
                         )
@@ -803,6 +806,7 @@ impl ExecutionPlan for MatchQueryExec {
                             query: prepared.query.clone(),
                             params: Arc::new(widened_params),
                             operator: prepared.operator,
+                            boost: prepared.boost,
                         })
                     }
                     _ => prepared,
@@ -842,6 +846,7 @@ impl ExecutionPlan for MatchQueryExec {
                         query: prepared.query.clone(),
                         params: Arc::new(exact_params),
                         operator: prepared.operator,
+                        boost: prepared.boost,
                     });
                     documents = search_prepared_segments(
                         &indices,
@@ -854,9 +859,6 @@ impl ExecutionPlan for MatchQueryExec {
                     .await?;
                 }
             }
-            documents.iter_mut().for_each(|document| {
-                document.score.0 *= query.boost;
-            });
             metrics.baseline_metrics.record_output(documents.len());
 
             let batch = scored_documents_batch(
