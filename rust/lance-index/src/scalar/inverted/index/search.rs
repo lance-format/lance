@@ -1084,97 +1084,6 @@ impl InvertedIndex {
         if searched_partitions.is_empty() {
             return Ok(Vec::new());
         }
-        if searched_partitions.len() == 1 {
-            let (partition_ordinal, part) = searched_partitions[0];
-            let documents = part.docs.modern().ok_or_else(|| {
-                Error::internal("modern index contains legacy partition documents")
-            })?;
-            let materialize_selected = operator == Operator::Or
-                && mask.max_len().is_some_and(|selected| {
-                    u128::from(selected).saturating_mul(100)
-                        <= u128::from(*FLAT_SEARCH_PERCENT_THRESHOLD)
-                            .saturating_mul(documents.len() as u128)
-                });
-            let visibility =
-                match documents.immediate_visibility(mask.clone(), materialize_selected) {
-                    Some(visibility) => visibility,
-                    None => {
-                        documents
-                            .visibility(mask.clone(), materialize_selected)
-                            .await?
-                    }
-                };
-            if !visibility.may_match().await? {
-                return Ok(Vec::new());
-            }
-            let partition_term_ids = term_ids.map(|term_ids| term_ids.partition(partition_ordinal));
-            let (postings, lengths) = tokio::try_join!(
-                part.fetch_posting_lists(
-                    tokens.as_ref(),
-                    params.as_ref(),
-                    operator,
-                    metrics.as_ref(),
-                    PostingLoadOptions::cache_aware_exact(),
-                    partition_term_ids,
-                ),
-                async {
-                    match documents.cached_lengths() {
-                        Some(lengths) => Ok(lengths),
-                        None => documents.lengths().await,
-                    }
-                }
-            )?;
-            let Some(postings) = postings else {
-                return Ok(Vec::new());
-            };
-            let LoadedPostings {
-                postings,
-                grouped_expansions,
-                impact_safe,
-                exact_scoring_required,
-                ..
-            } = postings.into_loaded(tokens.as_ref(), impact_scorer.as_ref())?;
-            if postings.is_empty() {
-                return Ok(Vec::new());
-            }
-            let use_global_scorer = impact_safe || exact_scoring_required;
-            let threshold = if use_global_scorer {
-                impact_shared_threshold
-            } else {
-                Arc::new(AtomicU32::new(f32::NEG_INFINITY.to_bits()))
-            };
-            let wand_scorer = use_global_scorer.then(|| impact_scorer.clone());
-            let idf_by_position = idf_by_position(&postings, impact_scorer.as_ref());
-            let candidates = part.bm25_search_modern(
-                lengths.as_ref(),
-                &visibility,
-                params.as_ref(),
-                operator,
-                postings,
-                wand_scorer,
-                shared_norm_addends,
-                metrics.as_ref(),
-                threshold,
-            )?;
-            let scored = rescore_partition_candidates(
-                PartitionCandidates {
-                    idf_by_position,
-                    grouped_expansions,
-                    candidates,
-                },
-                impact_scorer.as_ref(),
-            );
-            let mut ranked = BinaryHeap::with_capacity(scored.len().min(limit));
-            for (doc_id, score) in scored {
-                push_scored_partition_doc(
-                    &mut ranked,
-                    limit,
-                    PartitionDocId::try_new(partition_ordinal, doc_id)?,
-                    score,
-                );
-            }
-            return Ok(ranked.into_sorted_vec());
-        }
         let search_guard = super::scheduling::MODERN_SEARCHES.enter();
         let workers = get_num_compute_intensive_cpus().min(32);
         let io_parallelism = self.store.io_parallelism();
@@ -1264,9 +1173,9 @@ impl InvertedIndex {
                         .buffer_unordered(io_parallelism)
                         .try_filter_map(|loaded| async move { Ok(loaded) });
 
-                    // Iterators are built here rather than during the load so
-                    // their decode buffers are allocated and freed by the same
-                    // thread that runs WAND.
+                    // A single partition can still require a full phrase scan.
+                    // Build iterators and score on the CPU pool, where their
+                    // decode buffers are allocated and freed on the same thread.
                     let results = super::scheduling::score_ready_partitions(
                         loads,
                         chunk_size,

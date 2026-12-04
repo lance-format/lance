@@ -545,34 +545,28 @@ pub(super) async fn search_prepared_segments(
             let pre_filter = pre_filter.clone();
             let metrics = metrics.clone();
             async move {
-                // Spawn each segment onto the runtime so multi-segment queries
-                // run single-partition segments in parallel across cores.
-                tokio::spawn(async move {
-                    if let Some(initial_score_floor) = initial_score_floor {
-                        index
-                            .bm25_search_prepared_documents_with_score_floor(
-                                prepared.query.clone(),
-                                prepared.params.clone(),
-                                prepared.operator,
-                                pre_filter,
-                                metrics,
-                                initial_score_floor,
-                            )
-                            .await
-                    } else {
-                        index
-                            .bm25_search_prepared_documents(
-                                prepared.query.clone(),
-                                prepared.params.clone(),
-                                prepared.operator,
-                                pre_filter,
-                                metrics,
-                            )
-                            .await
-                    }
-                })
-                .await
-                .map_err(|err| Error::internal(format!("FTS segment search task failed: {err}")))?
+                if let Some(initial_score_floor) = initial_score_floor {
+                    index
+                        .bm25_search_prepared_documents_with_score_floor(
+                            prepared.query.clone(),
+                            prepared.params.clone(),
+                            prepared.operator,
+                            pre_filter,
+                            metrics,
+                            initial_score_floor,
+                        )
+                        .await
+                } else {
+                    index
+                        .bm25_search_prepared_documents(
+                            prepared.query.clone(),
+                            prepared.params.clone(),
+                            prepared.operator,
+                            pre_filter,
+                            metrics,
+                        )
+                        .await
+                }
             }
         })
         .collect::<Vec<_>>();
@@ -656,34 +650,30 @@ pub(super) async fn search_segments(
             let metrics = metrics.clone();
             let base_scorer = base_scorer.clone();
             async move {
-                tokio::spawn(async move {
-                    if let Some(initial_score_floor) = initial_score_floor {
-                        index
-                            .bm25_search_documents_with_score_floor(
-                                tokens,
-                                params,
-                                operator,
-                                pre_filter,
-                                metrics,
-                                Some(base_scorer.as_ref()),
-                                initial_score_floor,
-                            )
-                            .await
-                    } else {
-                        index
-                            .bm25_search_documents(
-                                tokens,
-                                params,
-                                operator,
-                                pre_filter,
-                                metrics,
-                                Some(base_scorer.as_ref()),
-                            )
-                            .await
-                    }
-                })
-                .await
-                .map_err(|err| Error::internal(format!("FTS segment search task failed: {err}")))?
+                if let Some(initial_score_floor) = initial_score_floor {
+                    index
+                        .bm25_search_documents_with_score_floor(
+                            tokens,
+                            params,
+                            operator,
+                            pre_filter,
+                            metrics,
+                            Some(base_scorer.as_ref()),
+                            initial_score_floor,
+                        )
+                        .await
+                } else {
+                    index
+                        .bm25_search_documents(
+                            tokens,
+                            params,
+                            operator,
+                            pre_filter,
+                            metrics,
+                            Some(base_scorer.as_ref()),
+                        )
+                        .await
+                }
             }
         })
         .collect::<Vec<_>>();
