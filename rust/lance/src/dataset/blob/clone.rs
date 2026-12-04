@@ -24,7 +24,7 @@ use uuid::Uuid;
 use super::locate::{BlobV2DescriptorColumns, join_base_and_relative_path};
 use super::managed::{field_contains_blob, managed_references};
 use crate::dataset::optimize::BlobV2BatchRewritePlan;
-use crate::dataset::{Dataset, deep_clone_copy_parallelism_for_stores};
+use crate::dataset::{BLOBS_DIR, Dataset, deep_clone_copy_parallelism_for_stores};
 
 pub type BlobCopies = HashMap<(Option<u32>, String), String>;
 
@@ -229,7 +229,7 @@ async fn copy_managed_blobs(
             let target_uri = if id.is_none() {
                 uri.clone()
             } else {
-                format!("_blobs/{}.blob", Uuid::new_v4())
+                format!("{BLOBS_DIR}/{}.blob", Uuid::new_v4())
             };
             let target_path = join_base_and_relative_path(target_base, &target_uri)?;
             source

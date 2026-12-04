@@ -122,6 +122,8 @@ print(ds.branches.list_ordered(order="desc"))
 # {'new-experiment': {'parent_branch': 'experiment', 'parent_version': 2, 'create_at': ..., 'manifest_size': ...}, ...}
 ```
 
+If a local branch deletion reports a path conflict and the branch is still listed, resolve the conflicting path and retry the delete. If cleanup failed after Lance removed the branch reference, ordinary deletion reports that the branch does not exist. To finish cleanup from Rust, resolve the conflict, coordinate with other writers to keep the name unused, verify that the branch is still absent, then call `Dataset::force_delete_branch`.
+
 !!! note
 
     Branches hold references to data files. Lance ensures that cleanup does not delete files still referenced by any branch.
