@@ -1496,7 +1496,7 @@ impl ExecutionPlan for ANNIvfPartitionExec {
                     let index = {
                         let _open_timer =
                             IndexTimer::new(&metrics.index_metrics, IndexTiming::IndexOpen);
-                        ds.open_vector_index(&query.column, &uuid, &metrics.index_metrics)
+                        ds.open_vector_index_for_query(&query.column, &uuid, &metrics.index_metrics)
                             .await?
                     };
                     if let Some(cache) = &opened_indices
@@ -3018,7 +3018,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             index
                         } else {
                             let _open_timer = IndexTimer::new(&metrics.index_metrics, IndexTiming::IndexOpen);
-                            ds.open_vector_index(&column, &index_uuid, &metrics.index_metrics).await?
+                            ds.open_vector_index_for_query(&column, &index_uuid, &metrics.index_metrics).await?
                         };
                         let result_cache = if let Some(options) = cache_options.filter(|_| cache_eligible && matches!(raw_index.index_type(), IndexType::IvfRq | IndexType::IvfSq | IndexType::IvfHnswSq)) {
                             QuantizedRefinementCache::for_segment(&ds, index_metadata, &query, options).await?

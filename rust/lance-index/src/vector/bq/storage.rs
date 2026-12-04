@@ -58,7 +58,10 @@ use crate::vector::bq::ex_dot::{
     padded_query_len, repack_sequential_row, sequential_matches_blocked,
 };
 use crate::vector::bq::pairwise::{RQKernel, RQPairScorer};
-use crate::vector::bq::prune::{PRUNE_LANES, ScaledLowerBoundTerms, scaled_prune_mask_kernel};
+use crate::vector::bq::prune::{
+    PRUNE_LANES, ScaledLowerBoundTerms, dequant_u16_to_f32, dequant_u32_to_f32,
+    scaled_prune_mask_kernel,
+};
 use crate::vector::bq::rotation::{
     apply_fast_rotation, apply_fast_rotation_in_place, fast_rotation_signs_len,
 };
@@ -1647,9 +1650,7 @@ impl<'a> RabitDistCalculator<'a> {
                 let q_slice = unsafe {
                     std::slice::from_raw_parts(tile_u32.as_ptr().cast::<u32>(), tile_len)
                 };
-                for (dst, &q) in tile_f32[..tile_len].iter_mut().zip(q_slice.iter()) {
-                    *dst = (q as f32) * range + sum_min;
-                }
+                dequant_u32_to_f32(q_slice, range, sum_min, &mut tile_f32[..tile_len]);
             } else if is_wide {
                 simd::dist_table::sum_4bit_dist_table_u32_uninit(
                     tile_len,
@@ -1661,9 +1662,7 @@ impl<'a> RabitDistCalculator<'a> {
                 let q_slice = unsafe {
                     std::slice::from_raw_parts(tile_u32.as_ptr().cast::<u32>(), tile_len)
                 };
-                for (dst, &q) in tile_f32[..tile_len].iter_mut().zip(q_slice.iter()) {
-                    *dst = (q as f32) * range + sum_min;
-                }
+                dequant_u32_to_f32(q_slice, range, sum_min, &mut tile_f32[..tile_len]);
             } else {
                 simd::dist_table::sum_4bit_dist_table_uninit(
                     tile_len,
@@ -1675,9 +1674,7 @@ impl<'a> RabitDistCalculator<'a> {
                 let q_slice = unsafe {
                     std::slice::from_raw_parts(tile_u16.as_ptr().cast::<u16>(), tile_len)
                 };
-                for (dst, &q) in tile_f32[..tile_len].iter_mut().zip(q_slice.iter()) {
-                    *dst = (q as f32) * range + sum_min;
-                }
+                dequant_u16_to_f32(q_slice, range, sum_min, &mut tile_f32[..tile_len]);
             }
             if !is_exact_lut && tile_start + tile_len > simd_cutoff {
                 let adj_start = simd_cutoff.saturating_sub(tile_start);
@@ -1947,9 +1944,7 @@ impl<'a> RabitDistCalculator<'a> {
                 let q_slice = unsafe {
                     std::slice::from_raw_parts(tile_u32.as_ptr().cast::<u32>(), tile_len)
                 };
-                for (dst, &q) in tile_f32[..tile_len].iter_mut().zip(q_slice.iter()) {
-                    *dst = (q as f32) * range + sum_min;
-                }
+                dequant_u32_to_f32(q_slice, range, sum_min, &mut tile_f32[..tile_len]);
             } else {
                 simd::dist_table::sum_4bit_dist_table_uninit(
                     tile_len,
@@ -1961,9 +1956,7 @@ impl<'a> RabitDistCalculator<'a> {
                 let q_slice = unsafe {
                     std::slice::from_raw_parts(tile_u16.as_ptr().cast::<u16>(), tile_len)
                 };
-                for (dst, &q) in tile_f32[..tile_len].iter_mut().zip(q_slice.iter()) {
-                    *dst = (q as f32) * range + sum_min;
-                }
+                dequant_u16_to_f32(q_slice, range, sum_min, &mut tile_f32[..tile_len]);
             }
             if !is_exact_lut && tile_start + tile_len > simd_cutoff {
                 let adj_start = simd_cutoff.saturating_sub(tile_start);
@@ -7891,5 +7884,31 @@ mod tests {
             "{context}"
         );
         assert_eq!(row_ids.contains(&target), reranked_in_range, "{context}");
+    }
+
+    #[test]
+    fn test_f32_ordered_u32_roundtrip_and_monotonicity() {
+        let samples = [
+            f32::NEG_INFINITY,
+            -1e20,
+            -1.0,
+            -f32::MIN_POSITIVE,
+            -0.0,
+            0.0,
+            f32::MIN_POSITIVE,
+            1.0,
+            1e20,
+            f32::INFINITY,
+        ];
+        let mut prev = None;
+        for &v in &samples {
+            let enc = f32_to_ordered_u32(v);
+            let dec = ordered_u32_to_f32(enc);
+            assert_eq!(dec.to_bits(), v.to_bits(), "roundtrip failed for {v}");
+            if let Some(p) = prev {
+                assert!(enc > p, "ordering failed for {v}");
+            }
+            prev = Some(enc);
+        }
     }
 }

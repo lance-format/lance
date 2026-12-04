@@ -9,8 +9,9 @@
 use super::field_dependencies::input_field_ids;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(test)]
 use std::ffi::OsString;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, RwLock, Weak};
 use std::time::Instant;
 
 use arrow_schema::{DataType, Field as ArrowField, Fields};
@@ -87,18 +88,27 @@ pub(crate) struct OpenedVectorIndexKey {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OpenedVectorIndexEnvKey {
+    #[cfg(test)]
     origin_latency: Option<OsString>,
+    #[cfg(test)]
     resident_columns: Option<OsString>,
+    #[cfg(test)]
     resident_lifetime: Option<OsString>,
+    #[cfg(test)]
     entry_columns: Option<OsString>,
 }
 
 impl OpenedVectorIndexEnvKey {
+    #[inline]
     fn current() -> Self {
         Self {
+            #[cfg(test)]
             origin_latency: std::env::var_os("LANCE_RQ_ORIGIN_LATENCY"),
+            #[cfg(test)]
             resident_columns: std::env::var_os("LANCE_RQ_RESIDENT_COLUMNS"),
+            #[cfg(test)]
             resident_lifetime: std::env::var_os("LANCE_RQ_RESIDENT_LIFETIME"),
+            #[cfg(test)]
             entry_columns: std::env::var_os("LANCE_RQ_ENTRY_COLUMNS"),
         }
     }
@@ -107,13 +117,16 @@ impl OpenedVectorIndexEnvKey {
 pub(crate) struct OpenedVectorIndexEntry {
     index: Arc<dyn VectorIndex>,
     state_weak: Weak<IvfStateEntryBox>,
+    manifest_ptr: usize,
+    manifest_version: u64,
+    object_store_ptr: usize,
     session_ptr: usize,
     index_cache_ptr: usize,
     env: OpenedVectorIndexEnvKey,
 }
 
 pub(crate) type OpenedVectorIndexCache =
-    Arc<Mutex<HashMap<OpenedVectorIndexKey, OpenedVectorIndexEntry>>>;
+    Arc<RwLock<HashMap<OpenedVectorIndexKey, OpenedVectorIndexEntry>>>;
 
 // Cache keys for different index types
 #[derive(Debug, Clone)]
@@ -1251,6 +1264,40 @@ impl Dataset {
             .await
     }
 
+    /// Query-path open that reuses a live reconstructed `Arc<dyn VectorIndex>`
+    /// handle cached on this [`Dataset`] snapshot, avoiding per-query
+    /// `ScanScheduler` spawning and file reopening on warm searches.
+    pub(crate) async fn open_vector_index_for_query(
+        &self,
+        column: &str,
+        uuid: &Uuid,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<Arc<dyn VectorIndex>> {
+        let index_meta = self
+            .load_index_with_purpose(uuid, frag_reuse::OpenPurpose::Query)
+            .await?
+            .ok_or_else(|| Error::index(format!("Index with id {} does not exist", uuid)))?;
+        self.open_vector_index_from_metadata_for_query(column, &index_meta, metrics)
+            .await
+    }
+
+    pub(crate) async fn open_vector_index_from_metadata_for_query(
+        &self,
+        column: &str,
+        index_meta: &IndexMetadata,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<Arc<dyn VectorIndex>> {
+        self.open_vector_index_from_metadata_with_plan_inner(
+            column,
+            index_meta,
+            None,
+            frag_reuse::OpenPurpose::Query,
+            metrics,
+            true,
+        )
+        .await
+    }
+
     /// [`Self::open_vector_index_from_metadata`] with the reuse translation
     /// settled by the caller: `staged` is the plan of a segment the manifest
     /// does not list (its merge planned it), `None` looks the segment up in
@@ -1263,8 +1310,24 @@ impl Dataset {
         purpose: frag_reuse::OpenPurpose,
         metrics: &dyn MetricsCollector,
     ) -> Result<Arc<dyn VectorIndex>> {
+        self.open_vector_index_from_metadata_with_plan_inner(
+            column, index_meta, staged, purpose, metrics, false,
+        )
+        .await
+    }
+
+    async fn open_vector_index_from_metadata_with_plan_inner(
+        &self,
+        column: &str,
+        index_meta: &IndexMetadata,
+        staged: Option<&frag_reuse::SegmentRemappingPlan>,
+        purpose: frag_reuse::OpenPurpose,
+        metrics: &dyn MetricsCollector,
+        reuse_live: bool,
+    ) -> Result<Arc<dyn VectorIndex>> {
         let uuid = &index_meta.uuid;
-        let can_reuse_live = purpose == frag_reuse::OpenPurpose::Query
+        let can_reuse_live = reuse_live
+            && purpose == frag_reuse::OpenPurpose::Query
             && staged.is_none()
             && self.index_cache.capacity_bytes() != Some(0);
         let live_key = OpenedVectorIndexKey {
@@ -1273,20 +1336,37 @@ impl Dataset {
         };
         if can_reuse_live {
             let env = OpenedVectorIndexEnvKey::current();
+            let manifest_ptr = Arc::as_ptr(&self.manifest) as usize;
+            let manifest_version = self.manifest.version;
+            let object_store_ptr = Arc::as_ptr(&self.table_state.object_store) as usize;
             let session_ptr = Arc::as_ptr(&self.session) as usize;
             let index_cache_ptr = Arc::as_ptr(&self.index_cache) as usize;
-            let mut guard = self
-                .opened_vector_indices
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(cached) = guard.get(&live_key) {
-                if cached.state_weak.strong_count() > 0
-                    && cached.session_ptr == session_ptr
-                    && cached.index_cache_ptr == index_cache_ptr
-                    && cached.env == env
-                {
-                    return Ok(cached.index.clone());
+            let stale = {
+                let guard = self
+                    .opened_vector_indices
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(cached) = guard.get(&live_key) {
+                    if cached.state_weak.strong_count() > 0
+                        && cached.manifest_ptr == manifest_ptr
+                        && cached.manifest_version == manifest_version
+                        && cached.object_store_ptr == object_store_ptr
+                        && cached.session_ptr == session_ptr
+                        && cached.index_cache_ptr == index_cache_ptr
+                        && cached.env == env
+                    {
+                        return Ok(cached.index.clone());
+                    }
+                    true
+                } else {
+                    false
                 }
+            };
+            if stale {
+                let mut guard = self
+                    .opened_vector_indices
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
                 guard.remove(&live_key);
             }
         }
@@ -1362,13 +1442,16 @@ impl Dataset {
             if can_reuse_live {
                 let mut guard = self
                     .opened_vector_indices
-                    .lock()
+                    .write()
                     .unwrap_or_else(|e| e.into_inner());
                 guard.insert(
                     live_key,
                     OpenedVectorIndexEntry {
                         index: index.clone(),
                         state_weak: Arc::downgrade(&entry),
+                        manifest_ptr: Arc::as_ptr(&self.manifest) as usize,
+                        manifest_version: self.manifest.version,
+                        object_store_ptr: Arc::as_ptr(&self.table_state.object_store) as usize,
                         session_ptr: Arc::as_ptr(&self.session) as usize,
                         index_cache_ptr: Arc::as_ptr(&self.index_cache) as usize,
                         env: OpenedVectorIndexEnvKey::current(),
@@ -1683,9 +1766,29 @@ impl Dataset {
             io_stats.add_scan_stats(&open_stats);
         }
         if let Some(ivf_entry) = ivf_entry {
+            let entry_arc = Arc::new(ivf_entry);
             state_cache
-                .insert_with_key(&state_key, Arc::new(ivf_entry))
+                .insert_with_key(&state_key, entry_arc.clone())
                 .await;
+            if can_reuse_live {
+                let mut guard = self
+                    .opened_vector_indices
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.insert(
+                    live_key,
+                    OpenedVectorIndexEntry {
+                        index: index.clone(),
+                        state_weak: Arc::downgrade(&entry_arc),
+                        manifest_ptr: Arc::as_ptr(&self.manifest) as usize,
+                        manifest_version: self.manifest.version,
+                        object_store_ptr: Arc::as_ptr(&self.table_state.object_store) as usize,
+                        session_ptr: Arc::as_ptr(&self.session) as usize,
+                        index_cache_ptr: Arc::as_ptr(&self.index_cache) as usize,
+                        env: OpenedVectorIndexEnvKey::current(),
+                    },
+                );
+            }
         } else {
             self.index_cache
                 .insert_with_key(&cache_key, Arc::new(CachedLegacyVectorIndex(index.clone())))

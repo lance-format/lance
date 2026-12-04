@@ -674,6 +674,29 @@ mod x86 {
     use crate::simd::x86::hsum256_ps;
     use crate::simd::{FloatSimd, SIMD};
 
+    /// 4-way horizontal sum of four `__m512` accumulators into one `__m128`.
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn hsum4_512_ps(a0: __m512, a1: __m512, a2: __m512, a3: __m512) -> __m128 {
+        let b0 = _mm256_add_ps(_mm512_castps512_ps256(a0), _mm512_extractf32x8_ps::<1>(a0));
+        let b1 = _mm256_add_ps(_mm512_castps512_ps256(a1), _mm512_extractf32x8_ps::<1>(a1));
+        let b2 = _mm256_add_ps(_mm512_castps512_ps256(a2), _mm512_extractf32x8_ps::<1>(a2));
+        let b3 = _mm256_add_ps(_mm512_castps512_ps256(a3), _mm512_extractf32x8_ps::<1>(a3));
+        let c0 = _mm_add_ps(_mm256_castps256_ps128(b0), _mm256_extractf128_ps::<1>(b0));
+        let c1 = _mm_add_ps(_mm256_castps256_ps128(b1), _mm256_extractf128_ps::<1>(b1));
+        let c2 = _mm_add_ps(_mm256_castps256_ps128(b2), _mm256_extractf128_ps::<1>(b2));
+        let c3 = _mm_add_ps(_mm256_castps256_ps128(b3), _mm256_extractf128_ps::<1>(b3));
+        let t0 = _mm_unpacklo_ps(c0, c1);
+        let t1 = _mm_unpackhi_ps(c0, c1);
+        let t2 = _mm_unpacklo_ps(c2, c3);
+        let t3 = _mm_unpackhi_ps(c2, c3);
+        let r0 = _mm_movelh_ps(t0, t2);
+        let r1 = _mm_movehl_ps(t2, t0);
+        let r2 = _mm_movelh_ps(t1, t3);
+        let r3 = _mm_movehl_ps(t3, t1);
+        _mm_add_ps(_mm_add_ps(r0, r1), _mm_add_ps(r2, r3))
+    }
+
     lance_core::target_kernel! {
         #[target_features("avx512f")]
         #[candidate(pub(super) DOT_F32_BATCH_WIDE_AVX512: BatchKernel)]
@@ -684,43 +707,102 @@ mod x86 {
             dimension: usize,
             output: &mut [f32],
         ) {
-            let unrolled_len = (dimension / 16) * 16;
             let num_rows = output.len();
             let mut row = 0;
-            while row + 4 <= num_rows {
-                let mut acc0 = _mm512_setzero_ps();
-                let mut acc1 = _mm512_setzero_ps();
-                let mut acc2 = _mm512_setzero_ps();
-                let mut acc3 = _mm512_setzero_ps();
-                let y0 = &batch[row * dimension..(row + 1) * dimension];
-                let y1 = &batch[(row + 1) * dimension..(row + 2) * dimension];
-                let y2 = &batch[(row + 2) * dimension..(row + 3) * dimension];
-                let y3 = &batch[(row + 3) * dimension..(row + 4) * dimension];
-                for i in (0..unrolled_len).step_by(16) {
+
+            if dimension == 128 {
+                let (q0, q1, q2, q3, q4, q5, q6, q7) = unsafe {
+                    let xp = x.as_ptr();
+                    (
+                        _mm512_loadu_ps(xp),
+                        _mm512_loadu_ps(xp.add(16)),
+                        _mm512_loadu_ps(xp.add(32)),
+                        _mm512_loadu_ps(xp.add(48)),
+                        _mm512_loadu_ps(xp.add(64)),
+                        _mm512_loadu_ps(xp.add(80)),
+                        _mm512_loadu_ps(xp.add(96)),
+                        _mm512_loadu_ps(xp.add(112)),
+                    )
+                };
+                let bp = batch.as_ptr();
+                while row + 4 <= num_rows {
                     unsafe {
-                        let q = _mm512_loadu_ps(x.as_ptr().add(i));
-                        acc0 = _mm512_fmadd_ps(q, _mm512_loadu_ps(y0.as_ptr().add(i)), acc0);
-                        acc1 = _mm512_fmadd_ps(q, _mm512_loadu_ps(y1.as_ptr().add(i)), acc1);
-                        acc2 = _mm512_fmadd_ps(q, _mm512_loadu_ps(y2.as_ptr().add(i)), acc2);
-                        acc3 = _mm512_fmadd_ps(q, _mm512_loadu_ps(y3.as_ptr().add(i)), acc3);
+                        let p0 = bp.add(row * 128);
+                        let p1 = p0.add(128);
+                        let p2 = p0.add(256);
+                        let p3 = p0.add(384);
+                        let mut acc0 = _mm512_mul_ps(q0, _mm512_loadu_ps(p0));
+                        let mut acc1 = _mm512_mul_ps(q0, _mm512_loadu_ps(p1));
+                        let mut acc2 = _mm512_mul_ps(q0, _mm512_loadu_ps(p2));
+                        let mut acc3 = _mm512_mul_ps(q0, _mm512_loadu_ps(p3));
+                        for (off, q) in [
+                            (16, q1),
+                            (32, q2),
+                            (48, q3),
+                            (64, q4),
+                            (80, q5),
+                            (96, q6),
+                            (112, q7),
+                        ] {
+                            acc0 = _mm512_fmadd_ps(q, _mm512_loadu_ps(p0.add(off)), acc0);
+                            acc1 = _mm512_fmadd_ps(q, _mm512_loadu_ps(p1.add(off)), acc1);
+                            acc2 = _mm512_fmadd_ps(q, _mm512_loadu_ps(p2.add(off)), acc2);
+                            acc3 = _mm512_fmadd_ps(q, _mm512_loadu_ps(p3.add(off)), acc3);
+                        }
+                        _mm_storeu_ps(
+                            output.as_mut_ptr().add(row),
+                            hsum4_512_ps(acc0, acc1, acc2, acc3),
+                        );
                     }
+                    row += 4;
                 }
-                let mut s0 = _mm512_reduce_add_ps(acc0);
-                let mut s1 = _mm512_reduce_add_ps(acc1);
-                let mut s2 = _mm512_reduce_add_ps(acc2);
-                let mut s3 = _mm512_reduce_add_ps(acc3);
-                for i in unrolled_len..dimension {
-                    let q = x[i];
-                    s0 += q * y0[i];
-                    s1 += q * y1[i];
-                    s2 += q * y2[i];
-                    s3 += q * y3[i];
+            } else {
+                let unrolled_len = (dimension / 16) * 16;
+                let has_tail = unrolled_len < dimension;
+                while row + 4 <= num_rows {
+                    let mut acc0 = _mm512_setzero_ps();
+                    let mut acc1 = _mm512_setzero_ps();
+                    let mut acc2 = _mm512_setzero_ps();
+                    let mut acc3 = _mm512_setzero_ps();
+                    let y0 = &batch[row * dimension..(row + 1) * dimension];
+                    let y1 = &batch[(row + 1) * dimension..(row + 2) * dimension];
+                    let y2 = &batch[(row + 2) * dimension..(row + 3) * dimension];
+                    let y3 = &batch[(row + 3) * dimension..(row + 4) * dimension];
+                    for i in (0..unrolled_len).step_by(16) {
+                        unsafe {
+                            let q = _mm512_loadu_ps(x.as_ptr().add(i));
+                            acc0 = _mm512_fmadd_ps(q, _mm512_loadu_ps(y0.as_ptr().add(i)), acc0);
+                            acc1 = _mm512_fmadd_ps(q, _mm512_loadu_ps(y1.as_ptr().add(i)), acc1);
+                            acc2 = _mm512_fmadd_ps(q, _mm512_loadu_ps(y2.as_ptr().add(i)), acc2);
+                            acc3 = _mm512_fmadd_ps(q, _mm512_loadu_ps(y3.as_ptr().add(i)), acc3);
+                        }
+                    }
+                    if !has_tail {
+                        unsafe {
+                            _mm_storeu_ps(
+                                output.as_mut_ptr().add(row),
+                                hsum4_512_ps(acc0, acc1, acc2, acc3),
+                            );
+                        }
+                    } else {
+                        let mut sums = [0.0f32; 4];
+                        unsafe {
+                            _mm_storeu_ps(
+                                sums.as_mut_ptr(),
+                                hsum4_512_ps(acc0, acc1, acc2, acc3),
+                            );
+                        }
+                        for i in unrolled_len..dimension {
+                            let q = x[i];
+                            sums[0] += q * y0[i];
+                            sums[1] += q * y1[i];
+                            sums[2] += q * y2[i];
+                            sums[3] += q * y3[i];
+                        }
+                        output[row..row + 4].copy_from_slice(&sums);
+                    }
+                    row += 4;
                 }
-                output[row] = s0;
-                output[row + 1] = s1;
-                output[row + 2] = s2;
-                output[row + 3] = s3;
-                row += 4;
             }
             for (distance, y) in output[row..]
                 .iter_mut()

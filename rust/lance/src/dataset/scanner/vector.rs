@@ -223,38 +223,37 @@ impl Scanner {
         };
 
         let chosen_name = chosen.name.as_str();
-        let index_segments = self.retain_relevant_index_segments(
-            indices
-                .iter()
-                .filter(|idx| idx.name == chosen_name)
-                .cloned()
-                .collect(),
-        );
-        if index_segments.len() != 1 || is_definition_only_segment(&index_segments[0]) {
+        // `self.fragments` and `self.index_segments` are both `None` here, so we
+        // can verify single-segment full-dataset coverage directly without cloning
+        // `IndexMetadata` or `RoaringBitmap` or calling `load_indices()` a second time.
+        let mut matched_segment: Option<&IndexMetadata> = None;
+        for idx in indices.iter() {
+            if idx.name == chosen_name {
+                if matched_segment.is_some() {
+                    return Ok(None);
+                }
+                matched_segment = Some(idx);
+            }
+        }
+        let Some(segment) = matched_segment else {
+            return Ok(None);
+        };
+        if is_definition_only_segment(segment) {
             return Ok(None);
         }
-        let segment = &index_segments[0];
-        let index_frags = self.get_indexed_frags(&index_segments);
-        if index_frags.is_empty() {
+        let all_frags = self.dataset.table_state.fragment_bitmap.as_ref();
+        if all_frags.is_empty() {
+            return Ok(None);
+        }
+        // Require the single segment's bitmap to match the full dataset fragment
+        // bitmap exactly: this simultaneously proves non-empty index coverage,
+        // zero unindexed fallback fragments, and no per-segment ownership mask.
+        if segment.fragment_bitmap.as_ref() != Some(all_frags) {
             return Ok(None);
         }
 
-        let stale_rows = self.overlay_stale_vector_rows(&index_segments)?;
+        let stale_rows = self.overlay_stale_vector_rows(std::slice::from_ref(segment))?;
         if !stale_rows.is_empty() {
-            return Ok(None);
-        }
-        if !self.fast_search {
-            let fallback_fragments = self
-                .fragments_missing_from_index_segments(chosen_name, &index_segments)
-                .await?;
-            if !fallback_fragments.is_empty() {
-                return Ok(None);
-            }
-        }
-        // If segment bitmap omits dataset fragments, a per-segment ownership mask is needed.
-        if let Some(seg_bm) = &segment.fragment_bitmap
-            && seg_bm != self.dataset.table_state.fragment_bitmap.as_ref()
-        {
             return Ok(None);
         }
 
@@ -280,7 +279,7 @@ impl Scanner {
 
         let index = self
             .dataset
-            .open_vector_index_from_metadata(&q.column, segment, &NoOpMetricsCollector)
+            .open_vector_index_from_metadata_for_query(&q.column, segment, &NoOpMetricsCollector)
             .await?;
         if !index.supports_prepared_partition_search() || index.auto_query_parallelism(2) != 1 {
             return Ok(None);
@@ -353,18 +352,43 @@ impl Scanner {
         let dist_arr: ArrayRef = Arc::new(Float32Array::from(dists_vec));
         let row_id_arr: ArrayRef = Arc::new(UInt64Array::from(row_ids_vec));
 
-        let mut fields = Vec::with_capacity(output_cols.len());
-        let mut columns = Vec::with_capacity(output_cols.len());
-        for &(src, dst) in &output_cols {
-            if src == ROW_ID {
-                fields.push(Field::new(dst, DataType::UInt64, true));
-                columns.push(row_id_arr.clone());
-            } else {
-                fields.push(Field::new(dst, DataType::Float32, true));
-                columns.push(dist_arr.clone());
+        static ROWID_DIST_SCHEMA: std::sync::LazyLock<Arc<ArrowSchema>> =
+            std::sync::LazyLock::new(|| {
+                Arc::new(ArrowSchema::new(vec![
+                    Field::new(ROW_ID, DataType::UInt64, true),
+                    Field::new(DIST_COL, DataType::Float32, true),
+                ]))
+            });
+        static DIST_ROWID_SCHEMA: std::sync::LazyLock<Arc<ArrowSchema>> =
+            std::sync::LazyLock::new(|| {
+                Arc::new(ArrowSchema::new(vec![
+                    Field::new(DIST_COL, DataType::Float32, true),
+                    Field::new(ROW_ID, DataType::UInt64, true),
+                ]))
+            });
+
+        let batch = match output_cols.as_slice() {
+            [(ROW_ID, ROW_ID), (DIST_COL, DIST_COL)] => {
+                RecordBatch::try_new(ROWID_DIST_SCHEMA.clone(), vec![row_id_arr, dist_arr])?
             }
-        }
-        let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns)?;
+            [(DIST_COL, DIST_COL), (ROW_ID, ROW_ID)] => {
+                RecordBatch::try_new(DIST_ROWID_SCHEMA.clone(), vec![dist_arr, row_id_arr])?
+            }
+            _ => {
+                let mut fields = Vec::with_capacity(output_cols.len());
+                let mut columns = Vec::with_capacity(output_cols.len());
+                for &(src, dst) in &output_cols {
+                    if src == ROW_ID {
+                        fields.push(Field::new(dst, DataType::UInt64, true));
+                        columns.push(row_id_arr.clone());
+                    } else {
+                        fields.push(Field::new(dst, DataType::Float32, true));
+                        columns.push(dist_arr.clone());
+                    }
+                }
+                RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns)?
+            }
+        };
         Ok(Some(batch))
     }
 

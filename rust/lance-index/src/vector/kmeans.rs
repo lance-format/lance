@@ -2299,6 +2299,26 @@ pub fn kmeans_find_partitions_arrow_array(
     }
 }
 
+#[inline]
+fn f32_to_total_order_u32(v: f32) -> u32 {
+    let bits = v.to_bits();
+    if bits & 0x8000_0000 != 0 {
+        !bits
+    } else {
+        bits ^ 0x8000_0000
+    }
+}
+
+#[inline]
+fn total_order_u32_to_f32(bits: u32) -> f32 {
+    let raw = if bits & 0x8000_0000 != 0 {
+        bits ^ 0x8000_0000
+    } else {
+        !bits
+    };
+    f32::from_bits(raw)
+}
+
 /// KMeans finds N nearest partitions.
 ///
 /// Parameters:
@@ -2315,22 +2335,46 @@ fn smallest_nprobes(
             Float32Array::from(Vec::<f32>::new()),
         ));
     }
-    let mut pairs: Vec<(f32, u32)> = dists
-        .into_iter()
-        .enumerate()
-        .map(|(idx, d)| (d, idx as u32))
-        .collect();
-    let cmp = |a: &(f32, u32), b: &(f32, u32)| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1));
-    if k < n {
-        pairs.select_nth_unstable_by(k - 1, cmp);
-        pairs.truncate(k);
-    }
-    pairs.sort_unstable_by(cmp);
+    let pack = |d: f32, idx: usize| -> u64 {
+        ((f32_to_total_order_u32(d) as u64) << 32) | (idx as u32 as u64)
+    };
+    let sorted_keys: Vec<u64> = if k <= 64 && k.saturating_mul(8) < n {
+        // Bounded max-heap scan: avoids allocating an O(n) pair buffer and
+        // rejects ~98% of centroids with a single predicted-not-taken u64 compare.
+        let mut heap = std::collections::BinaryHeap::with_capacity(k);
+        for (idx, &d) in dists[..k].iter().enumerate() {
+            heap.push(pack(d, idx));
+        }
+        let mut worst = *heap.peek().expect("k > 0");
+        for (offset, &d) in dists[k..].iter().enumerate() {
+            let key = pack(d, k + offset);
+            if key < worst {
+                if let Some(mut top) = heap.peek_mut() {
+                    *top = key;
+                }
+                worst = *heap.peek().expect("k > 0");
+            }
+        }
+        heap.into_sorted_vec()
+    } else {
+        let mut keys: Vec<u64> = dists
+            .into_iter()
+            .enumerate()
+            .map(|(idx, d)| pack(d, idx))
+            .collect();
+        if k < n {
+            keys.select_nth_unstable(k - 1);
+            keys.truncate(k);
+        }
+        keys.sort_unstable();
+        keys
+    };
+
     let mut indices = Vec::with_capacity(k);
     let mut sorted_dists = Vec::with_capacity(k);
-    for (d, idx) in pairs {
-        indices.push(idx);
-        sorted_dists.push(d);
+    for key in sorted_keys {
+        indices.push(key as u32);
+        sorted_dists.push(total_order_u32_to_f32((key >> 32) as u32));
     }
     Ok((UInt32Array::from(indices), Float32Array::from(sorted_dists)))
 }
@@ -4523,5 +4567,42 @@ mod tests {
             first.centroids.as_primitive::<Float32Type>().values(),
             second.centroids.as_primitive::<Float32Type>().values()
         );
+    }
+
+    #[test]
+    fn test_smallest_nprobes_matches_total_cmp_across_paths() {
+        let mut dists: Vec<f32> = (0..1024)
+            .map(|i| ((i * 7919) % 1024) as f32 * 0.25 - 50.0)
+            .collect();
+        dists[10] = -0.0;
+        dists[11] = 0.0;
+        dists[12] = -0.0;
+        dists[13] = f32::NEG_INFINITY;
+        dists[14] = f32::INFINITY;
+        dists[15] = f32::NAN;
+        dists[16] = dists[100]; // tie
+
+        let mut expected: Vec<(f32, u32)> = dists
+            .iter()
+            .enumerate()
+            .map(|(i, &d)| (d, i as u32))
+            .collect();
+        expected.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        // Exercises bounded max-heap (k=1, 20, 64), select_nth (k=200), and full sort (k=1024).
+        for k in [0, 1, 20, 64, 200, 1024, 2000] {
+            let (ids, vals) = smallest_nprobes(dists.clone(), k).unwrap();
+            let want = k.min(dists.len());
+            assert_eq!(ids.len(), want);
+            assert_eq!(vals.len(), want);
+            for i in 0..want {
+                assert_eq!(ids.value(i), expected[i].1, "k={k} pos={i}");
+                assert_eq!(
+                    vals.value(i).to_bits(),
+                    expected[i].0.to_bits(),
+                    "k={k} pos={i}"
+                );
+            }
+        }
     }
 }

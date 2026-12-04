@@ -2633,6 +2633,19 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
         }
     }
 
+    /// Synchronous fast-path lookup for cached translated FRI row IDs.
+    pub fn try_get_translated_row_ids_immediate(
+        &self,
+        part_id: usize,
+    ) -> Option<Arc<TranslatedRowAddresses>> {
+        let addresses = self
+            .row_address_cache
+            .as_ref()?
+            .try_get_immediate_with_key(&TranslatedRowAddressesKey(part_id))?;
+        scan_stats::counters().row_address_cache_hits.incr();
+        Some(addresses)
+    }
+
     /// Translate the resident `_rowid` values of partition `part_id` through
     /// the active FRI remapper, caching the translated array in
     /// `row_address_cache` so repeated hits never unpack or repack codes.
