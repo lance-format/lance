@@ -2945,10 +2945,14 @@ async fn test_fts_mixed_domain_within_one_index_is_rejected_at_commit() {
 /// truncating them at an arbitrary address made the one-row pages return
 /// `[1, 2, 2]`. The cutoff tie has to be completed exactly instead.
 #[rstest]
-#[case::within_budget(8)]
-#[case::exceeds_budget(131)]
+#[case::within_budget(8, 1.0)]
+#[case::exceeds_budget(131, 1.0)]
+#[case::exceeds_budget_zero_boost(131, 0.0)]
 #[tokio::test]
-async fn test_fts_combined_fields_tied_pagination_completes_large_ties(#[case] rows: i32) {
+async fn test_fts_combined_fields_tied_pagination_completes_large_ties(
+    #[case] rows: i32,
+    #[case] boost: f32,
+) {
     let dir = TempStrDir::default();
     let ds = write_fts_dataset(
         &dir,
@@ -2984,22 +2988,29 @@ async fn test_fts_combined_fields_tied_pagination_completes_large_ties(#[case] r
     )
     .await;
 
+    let query =
+        CombinedFieldsQuery::try_new("alpha beta".into(), vec!["title".into(), "body".into()])
+            .unwrap()
+            .with_operator(Operator::And)
+            .try_with_boost(boost)
+            .unwrap();
     let mut pages = Vec::new();
     for offset in 0..3 {
         let batch = ds
             .scan()
             .project(&["id"])
             .unwrap()
-            .full_text_search(FullTextSearchQuery::new_query(combined_query(
-                "alpha beta",
-                Operator::And,
-            )))
+            .full_text_search(FullTextSearchQuery::new_query(query.clone().into()))
             .unwrap()
             .limit(Some(1), Some(offset))
             .unwrap()
             .try_into_batch()
             .await
             .unwrap();
+        if boost == 0.0 {
+            let scores = batch["_score"].as_primitive::<Float32Type>();
+            assert_eq!(scores.value(0).to_bits(), 0.0_f32.to_bits());
+        }
         pages.extend(
             batch["id"]
                 .as_primitive::<Int32Type>()

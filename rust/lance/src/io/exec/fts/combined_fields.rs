@@ -785,7 +785,7 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
                         &columns,
                         &tokens,
                         &exact_params,
-                        query.operator(),
+                        &query,
                         scorer.as_ref(),
                         pre_filter,
                         metrics.as_ref(),

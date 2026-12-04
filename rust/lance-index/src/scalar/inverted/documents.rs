@@ -352,7 +352,18 @@ impl AddressDocIdLookup {
         start: u64,
         end: u64,
     ) -> Range<usize> {
+        let len = self.len(projection);
         let first = self.partition_point(projection, |address| address < start);
+        if start == end {
+            if first >= len || self.address_at(projection, first) != start {
+                return first..first;
+            }
+            let mut last = first + 1;
+            while last < len && self.address_at(projection, last) == start {
+                last += 1;
+            }
+            return first..last;
+        }
         let after_last = self.partition_point(projection, |address| address <= end);
         first..after_last
     }
@@ -1450,6 +1461,31 @@ impl AddressKeyedDocuments {
             AddressKeyedSource::Modern { projection, .. } => projection
                 .address(DocId::new(doc_id))
                 .unwrap_or(RowAddress::TOMBSTONE_ROW),
+        }
+    }
+
+    /// Closed `(min_address, max_address)` bounds of live documents in this
+    /// partition when known in O(1), or `None` for legacy DocSets.
+    /// Returns `Some((1, 0))` (an empty range) for an empty modern partition.
+    #[inline]
+    pub(crate) fn address_bounds(&self) -> Option<(u64, u64)> {
+        match &self.0 {
+            AddressKeyedSource::Legacy(_) => None,
+            AddressKeyedSource::Modern {
+                projection,
+                doc_ids_by_address,
+                ..
+            } => {
+                let len = doc_ids_by_address.len(projection);
+                if len == 0 {
+                    Some((1, 0))
+                } else {
+                    Some((
+                        doc_ids_by_address.address_at(projection, 0),
+                        doc_ids_by_address.address_at(projection, len - 1),
+                    ))
+                }
+            }
         }
     }
 

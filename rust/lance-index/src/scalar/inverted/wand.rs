@@ -158,10 +158,7 @@ struct HeadPosting {
 
 impl HeadPosting {
     fn new(posting: Box<PostingIterator>) -> Self {
-        let doc_id = posting
-            .doc()
-            .map(|doc| doc.doc_id())
-            .unwrap_or(TERMINATED_DOC_ID);
+        let doc_id = posting.current_doc_id().unwrap_or(TERMINATED_DOC_ID);
         Self { doc_id, posting }
     }
 
