@@ -125,9 +125,17 @@ async fn test_json_index_builds_and_searches_json_text_stored_in_lance_json_colu
             .filter("json_get_int(meta, 'x') = 1")
             .unwrap()
             .use_scalar_index(indexed);
+        let plan = scan.explain_plan(false).await.unwrap();
         if indexed {
-            let plan = scan.explain_plan(false).await.unwrap();
-            assert!(plan.contains("@json_x("), "{plan}");
+            assert!(
+                plan.lines().any(
+                    |line| line.trim_start().starts_with("ScalarIndexQuery: query=")
+                        && line.contains("@json_x(")
+                ),
+                "{plan}"
+            );
+        } else {
+            assert!(!plan.contains("ScalarIndexQuery:"), "{plan}");
         }
         let rows = scan.try_into_batch().await.unwrap();
         let mut ids = rows[ROW_ID]

@@ -517,9 +517,7 @@ fn test_json_text_is_not_decoded_as_jsonb() {
 }
 
 #[test]
-fn test_validate_accepts_encoded_values_and_rejects_text() {
-    // Every value the encoder writes validates, so stored JSONB takes the
-    // borrow path and is never re-encoded as text.
+fn test_check_root_header_distinguishes_jsonb_from_text() {
     for text in [
         r#"{"a": [1, "two", null, true, {}, []], "b": 2.5}"#,
         r#"[0, -1, 3.25, 1e300]"#,
@@ -529,20 +527,20 @@ fn test_validate_accepts_encoded_values_and_rejects_text() {
         "{}",
     ] {
         let owned: OwnedJsonb = text.parse().unwrap();
-        assert!(owned.as_raw().validate().is_ok(), "{text}");
+        assert!(owned.as_raw().check_root_header().is_ok(), "{text}");
     }
 
-    // JSON text stored where JSONB is expected does not validate, including
-    // the documents whose bytes decode as a boolean or null without the
-    // strict scalar rules.
+    // '[' overlaps the object header range. Whitespace, quotes and digits
+    // overlap the scalar header range.
     for text in [
         br#"{"a": 1}"#.as_slice(),
         b"[1, 2, 3]".as_slice(),
+        b"    null".as_slice(),
         br#""2024-01-01""#.as_slice(),
         b"12345678".as_slice(),
         b"1234\n\n\n\n".as_slice(),
     ] {
-        assert!(RawJsonb::new(text).validate().is_err(), "{text:?}");
+        assert!(RawJsonb::new(text).check_root_header().is_err(), "{text:?}");
     }
 }
 

@@ -1106,9 +1106,11 @@ mod tests {
         }
         // A regular JSONB value, to pin that the fast path is unchanged.
         builder.append_value(&create_test_jsonb(r#"{"x":2}"#));
+        builder.append_value(b"");
+        builder.append_null();
         let docs = Arc::new(builder.finish()) as ArrayRef;
 
-        let paths = |path: &str| Arc::new(StringArray::from(vec![Some(path); 6])) as ArrayRef;
+        let paths = |path: &str| Arc::new(StringArray::from(vec![path])) as ArrayRef;
 
         // json_extract('$') returns the whole document.
         let extracted = json_extract_impl(&[docs.clone(), paths("$")]).unwrap();
@@ -1120,17 +1122,19 @@ mod tests {
             "12345678",
             "1234",
             r#"{"x":2}"#,
+            "null",
         ];
         for (index, document) in documents.iter().enumerate() {
             assert_eq!(extracted.value(index), *document, "row {index}");
         }
+        assert!(extracted.is_null(7));
 
         // json_extract and json_get_int see the field on the object rows only.
         let extracted = json_extract_impl(&[docs.clone(), paths("$.x")]).unwrap();
         let extracted = extracted.as_string::<i32>();
         assert_eq!(extracted.value(0), "1");
         assert_eq!(extracted.value(5), "2");
-        for index in 1..5 {
+        for index in [1, 2, 3, 4, 6, 7] {
             assert!(extracted.is_null(index), "row {index}");
         }
 
@@ -1138,7 +1142,7 @@ mod tests {
         let got = got.as_primitive::<arrow_array::types::Int64Type>();
         assert_eq!(got.value(0), 1);
         assert_eq!(got.value(5), 2);
-        for index in 1..5 {
+        for index in [1, 2, 3, 4, 6, 7] {
             assert!(got.is_null(index), "row {index}");
         }
 
@@ -1147,7 +1151,7 @@ mod tests {
         let got = got.as_binary::<i64>();
         assert_eq!(got.value(0), create_test_jsonb("1").as_slice());
         assert_eq!(got.value(5), create_test_jsonb("2").as_slice());
-        for index in 1..5 {
+        for index in [1, 2, 3, 4, 6, 7] {
             assert!(got.is_null(index), "row {index}");
         }
 
@@ -1156,17 +1160,20 @@ mod tests {
         let exists = exists.as_boolean();
         assert!(exists.value(0));
         assert!(exists.value(5));
-        for index in 1..5 {
-            assert!(!exists.value(index), "row {index}");
+        for index in [1, 2, 3, 4, 6] {
+            assert!(
+                exists.is_valid(index) && !exists.value(index),
+                "row {index}"
+            );
         }
+        assert!(exists.is_null(7));
 
         // json_array_length('$') sees the array row only.
         let lengths = json_array_length_impl(&[docs, paths("$")]).unwrap();
         let lengths = lengths.as_primitive::<arrow_array::types::Int64Type>();
         assert!(lengths.is_null(0));
         assert_eq!(lengths.value(1), 3);
-        assert!(lengths.is_null(5));
-        for index in 2..5 {
+        for index in 2..8 {
             assert!(lengths.is_null(index), "row {index}");
         }
     }
@@ -1560,13 +1567,14 @@ mod tests {
         ];
 
         for (json, expected) in cases {
-            let bytes = create_test_jsonb(json);
-            let mut binary_builder = LargeBinaryBuilder::new();
-            binary_builder.append_value(&bytes);
-            let jsonb_array: ArrayRef = Arc::new(binary_builder.finish());
-            let path_array: ArrayRef = Arc::new(StringArray::from(vec![Some("$.v")]));
+            let jsonb = create_test_jsonb(json);
+            let documents: ArrayRef = Arc::new(LargeBinaryArray::from(vec![
+                Some(jsonb.as_slice()),
+                Some(json.as_bytes()),
+            ]));
+            let path: ArrayRef = Arc::new(StringArray::from(vec!["$.v"]));
 
-            let result = json_extract_with_type_impl(&[jsonb_array, path_array])?;
+            let result = json_extract_with_type_impl(&[documents, path])?;
             let struct_array = result.as_any().downcast_ref::<StructArray>().unwrap();
             let type_tags = struct_array
                 .column_by_name("type_tag")
@@ -1574,7 +1582,14 @@ mod tests {
                 .as_any()
                 .downcast_ref::<UInt8Array>()
                 .unwrap();
-            assert_eq!(type_tags.value(0), expected.as_u8());
+            assert_eq!(type_tags.value(0), expected.as_u8(), "{json}");
+            assert_eq!(type_tags.value(1), expected.as_u8(), "{json}");
+            let values = struct_array
+                .column_by_name("value")
+                .unwrap()
+                .as_binary::<i64>();
+            assert!(values.is_valid(0) && values.is_valid(1), "{json}");
+            assert_eq!(values.value(0), values.value(1), "{json}");
         }
 
         Ok(())
@@ -1583,30 +1598,38 @@ mod tests {
     /// A selected value whose bytes do not decode is an error. Returned with
     /// a type tag, index training would pick a target type from bytes that
     /// no reader can read.
-    #[tokio::test]
-    async fn test_json_extract_with_type_rejects_undecodable_value() -> Result<()> {
+    #[rstest::rstest]
+    #[case::unknown_number_type(0x80)]
+    #[case::truncated_float(0x60)]
+    #[case::zero_with_payload(0x00)]
+    fn test_json_extract_with_type_rejects_undecodable_value(#[case] number_type: u8) {
         // {"v": X}. X sits behind a container jentry, so the selector hands
-        // it over unread, but it holds a scalar number whose payload tag no
-        // decoder knows.
-        let document = [
+        // it over unread. The typed reader must report the malformed number.
+        let mut document = vec![
             0x40, 0x00, 0x00, 0x01, // object header, one entry
             0x10, 0x00, 0x00, 0x01, // key jentry: a string of one byte
             0x50, 0x00, 0x00, 0x0A, // value jentry: a container of ten bytes
             b'v', 0x20, 0x00, 0x00, 0x00, // X: scalar header
             0x20, 0x00, 0x00, 0x02, // X: number jentry of two bytes
-            0x80, 0x01, // X: a number payload with an unknown tag
         ];
+        document.extend_from_slice(&[number_type, 0x01]);
         let jsonb_array: ArrayRef =
             Arc::new(LargeBinaryArray::from(vec![Some(document.as_slice())]));
         let path_array: ArrayRef = Arc::new(StringArray::from(vec![Some("$.v")]));
 
-        let result =
-            json_extract_with_type_impl(&[jsonb_array.clone(), path_array.clone()]).unwrap_err();
-        assert!(result.to_string().contains("$.v"), "{result}");
-        // The typed getter, which reads the same value by key, already refuses it.
+        let result = json_extract_with_type_impl(&[jsonb_array.clone(), path_array]).unwrap_err();
+        let message = result.to_string();
+        assert!(
+            message.contains("$.v") && message.contains("InvalidJsonbNumber"),
+            "{message}"
+        );
+        // The typed getter reads the same value by key.
         let key_array: ArrayRef = Arc::new(StringArray::from(vec![Some("v")]));
-        assert!(json_get_float_impl(&[jsonb_array, key_array]).is_err());
-        Ok(())
+        let result = json_get_float_impl(&[jsonb_array, key_array]).unwrap_err();
+        assert!(
+            result.to_string().contains("InvalidJsonbNumber"),
+            "{result}"
+        );
     }
 
     #[tokio::test]

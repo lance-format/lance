@@ -435,9 +435,14 @@ fn decode_json_value(jsonb_bytes: &[u8]) -> std::result::Result<String, lance_js
 fn decode_json_text(bytes: &[u8]) -> Option<&str> {
     let text = std::str::from_utf8(bytes).ok()?;
     serde_json::from_str::<serde::de::IgnoredAny>(text).ok()?;
+    Some(text)
+}
 
-    // IgnoredAny checks the syntax but has no nesting limit. Keep the input to
-    // the recursive JSONB encoder within the legacy text decoder's limit.
+/// Encode a complete JSON document already checked by the text reader.
+fn encode_stored_json_text(text: &str) -> Result<Vec<u8>, ArrowError> {
+    // The renderer returns the original text. Only conversion needs a limit
+    // because the JSONB parser and encoder recurse through the document.
+    const MAX_DEPTH: usize = 127;
     let mut depth = 0;
     let mut in_string = false;
     let mut iter = text.bytes();
@@ -449,21 +454,29 @@ fn decode_json_text(bytes: &[u8]) -> Option<&str> {
             b'"' => in_string = !in_string,
             b'{' | b'[' if !in_string => {
                 depth += 1;
-                if depth == 128 {
-                    return None;
+                if depth > MAX_DEPTH {
+                    return Err(ArrowError::InvalidArgumentError(format!(
+                        "Stored JSON text exceeds the maximum JSONB conversion depth of {MAX_DEPTH}"
+                    )));
                 }
             }
             b'}' | b']' if !in_string => depth -= 1,
             _ => {}
         }
     }
-    Some(text)
+    lance_jsonb::parse_value(text.as_bytes())
+        .map(|value| value.to_vec())
+        .map_err(|error| ArrowError::InvalidArgumentError(format!("Invalid JSON value: {error}")))
 }
 
 /// Read a stored Lance JSON value as JSONB.
 ///
-/// Valid JSONB is borrowed. A complete JSON document stored as text is encoded
-/// as JSONB, and empty bytes represent JSON null. Other bytes are an error.
+/// JSONB is borrowed after checking its root framing. Callers decode the
+/// payloads they need. A complete JSON document stored as text is encoded as
+/// JSONB, and empty bytes represent JSON null.
+///
+/// Returns an error if the input has neither JSONB framing nor convertible
+/// JSON text. Text conversion supports up to 127 levels of nesting.
 ///
 /// ```
 /// use lance_arrow::json::{normalize_jsonb, try_decode_json};
@@ -475,23 +488,19 @@ pub fn normalize_jsonb(bytes: &[u8]) -> Result<Cow<'_, [u8]>, ArrowError> {
     if bytes.is_empty() {
         return Ok(Cow::Owned(lance_jsonb::Value::Null.to_vec()));
     }
-    match RawJsonb::new(bytes).validate() {
+    match RawJsonb::new(bytes).check_root_header() {
         Ok(()) => Ok(Cow::Borrowed(bytes)),
         Err(error) => {
             let text = decode_json_text(bytes).ok_or_else(|| {
                 ArrowError::InvalidArgumentError(format!("Invalid JSON value: {error}"))
             })?;
-            let value = lance_jsonb::parse_value(text.as_bytes()).map_err(|error| {
-                ArrowError::InvalidArgumentError(format!("Invalid JSON value: {error}"))
-            })?;
-            Ok(Cow::Owned(value.to_vec()))
+            encode_stored_json_text(text).map(Cow::Owned)
         }
     }
 }
 
-/// Decode JSONB bytes to a JSON string, or an error when the bytes are neither
-/// JSONB nor a complete JSON document. Documents nested 128 levels or deeper
-/// are not accepted.
+/// Decode stored JSONB to a JSON string or return complete JSON text unchanged.
+/// Returns an error for bytes in neither format.
 pub fn try_decode_json(jsonb_bytes: &[u8]) -> Result<String, ArrowError> {
     decode_json_value(jsonb_bytes)
         .map_err(|e| ArrowError::InvalidArgumentError(format!("Invalid JSON value: {e}")))
@@ -2072,8 +2081,8 @@ mod tests {
         // unchanged; this is what earlier writers put in a `lance.json` column.
         assert_eq!(try_decode_json(br#"{"key": 1}"#).unwrap(), r#"{"key": 1}"#);
         assert_eq!(try_decode_json(b"[1, 2]").unwrap(), "[1, 2]");
-        // A leading `"` or digit falls in the JSONB scalar tag range, so these
-        // must be recognized as text before the JSONB decoder sees them.
+        // A leading `"` or digit falls in the JSONB scalar tag range, but
+        // neither forms a valid scalar header.
         assert_eq!(
             try_decode_json(br#""2024-01-01""#).unwrap(),
             r#""2024-01-01""#
@@ -2133,6 +2142,17 @@ mod tests {
         let null = normalize_jsonb(b"").unwrap();
         assert_eq!(try_decode_json(&null).unwrap(), "null");
 
+        // Nesting limits protect recursive conversion. Brackets and escaped
+        // quotes inside strings do not count as containers.
+        let string_value = format!(r#""\"{}""#, "[".repeat(128));
+        assert!(normalize_jsonb(string_value.as_bytes()).is_ok());
+        let nested = format!("{}0{}", "[".repeat(128), "]".repeat(128));
+        let error = normalize_jsonb(nested.as_bytes()).unwrap_err();
+        assert!(
+            matches!(&error, ArrowError::InvalidArgumentError(message) if message.contains("maximum JSONB conversion depth of 127")),
+            "{error}"
+        );
+
         // Text that is not a complete JSON document is an error.
         for invalid in [br#"{"key": 1"#.as_slice(), b"not json".as_slice()] {
             let error = normalize_jsonb(invalid).unwrap_err();
@@ -2143,12 +2163,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_select_json_path_skips_unselected_payload() {
+        let mut jsonb = encode_json(r#"{"a":1,"z":{"label":"x"}}"#).unwrap();
+        assert_eq!(jsonb.last(), Some(&b'x'));
+        *jsonb.last_mut().unwrap() = 0xff;
+
+        let path = parse_json_path("$.a").unwrap();
+        let value = select_json_path(&jsonb, &path).unwrap().unwrap();
+        assert_eq!(value.to_string(), "1");
+
+        let bad_path = parse_json_path("$.z.label").unwrap();
+        let error = select_json_path(&jsonb, &bad_path).unwrap_err();
+        assert!(
+            matches!(&error, ArrowError::InvalidArgumentError(message) if message.contains("InvalidUtf8")),
+            "{error}"
+        );
+    }
+
     /// A `lance.json` column that holds JSON text, as writers before the
     /// column was documented as JSONB produced, reads back as that text.
     /// Incomplete JSON still fails.
     #[test]
     fn test_convert_lance_json_to_arrow_reads_json_text() {
         let jsonb = encode_json(r#"{"a":1}"#).unwrap();
+        let deep_text = format!(" {}0{}\n", "[".repeat(256), "]".repeat(256));
         let batch_of = |values: Vec<Option<&[u8]>>| {
             let schema = Arc::new(Schema::new(vec![json_field("j", true)]));
             RecordBatch::try_new(
@@ -2164,6 +2203,8 @@ mod tests {
             Some(b"[1, 2]"),
             Some(br#""2024-01-01""#),
             Some(&[]),
+            Some(deep_text.as_bytes()),
+            None,
         ]))
         .unwrap();
         let texts = converted.column(0).as_string::<i32>();
@@ -2172,6 +2213,8 @@ mod tests {
         assert_eq!(texts.value(2), "[1, 2]");
         assert_eq!(texts.value(3), r#""2024-01-01""#);
         assert_eq!(texts.value(4), "null");
+        assert_eq!(texts.value(5), deep_text);
+        assert!(texts.is_null(6));
 
         // Text that is not a complete JSON document keeps failing.
         let err = convert_lance_json_to_arrow(&batch_of(vec![Some(br#"{"b": 2"#)])).unwrap_err();

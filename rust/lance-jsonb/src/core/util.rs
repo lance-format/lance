@@ -66,58 +66,35 @@ impl<'a> JsonbItem<'a> {
 }
 
 impl<'a> RawJsonb<'a> {
-    /// Validate one complete JSONB value without decoding it into another representation.
+    /// Check the root framing of a JSONB value.
+    ///
+    /// This distinguishes encoded JSONB from JSON text without walking the
+    /// entries. Decoders still check the payloads they read.
     ///
     /// ```
     /// use lance_jsonb::{OwnedJsonb, RawJsonb};
     ///
     /// let value: OwnedJsonb = r#"{"n":1}"#.parse().unwrap();
-    /// assert!(value.as_raw().validate().is_ok());
-    /// assert!(RawJsonb::new(b"12345678").validate().is_err());
+    /// assert!(value.as_raw().check_root_header().is_ok());
+    /// assert!(RawJsonb::new(b"12345678").check_root_header().is_err());
     /// ```
-    pub fn validate(&self) -> Result<()> {
-        // Stored JSONB can be deeply nested. Keep pending containers on the heap
-        // and leave flat values allocation-free.
-        let mut pending = Vec::new();
-        let mut raw = *self;
-        loop {
-            let (header_type, count) = raw.read_header(0)?;
-            if header_type == SCALAR_CONTAINER_TAG {
-                let (jentry, payload) = raw.read_scalar_payload(count)?;
-                validate_scalar_payload(jentry.type_code, payload)?;
-            } else {
-                let key_count = if header_type == OBJECT_CONTAINER_TAG {
-                    count
-                } else {
-                    0
-                };
-                let entry_count = key_count + count;
-                if !raw.entry_count_fits(0, entry_count) {
+    pub fn check_root_header(&self) -> Result<()> {
+        let (header_type, count) = self.read_header(0)?;
+        match header_type {
+            SCALAR_CONTAINER_TAG => self.read_scalar_payload(count).map(|_| ()),
+            ARRAY_CONTAINER_TAG if self.entry_count_fits(0, count) => Ok(()),
+            OBJECT_CONTAINER_TAG if self.entry_count_fits(0, 2 * count) => {
+                // '[' can look like the start of an object header. The first
+                // key entry of a nonempty object starts with a control byte
+                // that cannot appear in JSON text.
+                if self.data.starts_with(b"[")
+                    && self.read_u32(4)? & (JENTRY_IS_OFF_FLAG | JENTRY_TYPE_MASK) != STRING_TAG
+                {
                     return Err(Error::InvalidJsonb);
                 }
-                let mut payload_offset = 4 + 4 * entry_count;
-                for index in 0..entry_count {
-                    let (jentry, payload) =
-                        raw.read_jentry_and_data(4 + 4 * index, payload_offset)?;
-                    if index < key_count && jentry.type_code != STRING_TAG {
-                        return Err(Error::InvalidJsonb);
-                    }
-                    if jentry.type_code == CONTAINER_TAG {
-                        pending.push(Self::new(payload));
-                    } else {
-                        validate_scalar_payload(jentry.type_code, payload)?;
-                    }
-                    payload_offset += payload.len();
-                }
-                if payload_offset != raw.len() {
-                    return Err(Error::InvalidJsonb);
-                }
+                Ok(())
             }
-
-            let Some(next) = pending.pop() else {
-                return Ok(());
-            };
-            raw = next;
+            _ => Err(Error::InvalidJsonb),
         }
     }
 
@@ -269,14 +246,20 @@ impl<'a> RawJsonb<'a> {
     }
 
     pub(super) fn read_scalar_payload(&self, header_len: usize) -> Result<(JEntry, &'a [u8])> {
+        // Scalar headers carry no count. In particular, a text document
+        // starting with a space, double quote or digit is not such a header.
+        if header_len != 0 {
+            return Err(Error::InvalidJsonb);
+        }
         let jentry = self.read_jentry(4)?;
         let payload = self.data.get(8..).ok_or(Error::InvalidJsonb)?;
-        // Scalar headers carry no count, and the one JEntry covers the entire payload.
-        // The marker types must have an empty payload even when the lengths agree.
-        if header_len != 0
-            || payload.len() != jentry.length as usize
-            || (matches!(jentry.type_code, NULL_TAG | TRUE_TAG | FALSE_TAG) && !payload.is_empty())
-        {
+        let valid_length = match jentry.type_code {
+            NULL_TAG | TRUE_TAG | FALSE_TAG => payload.is_empty(),
+            NUMBER_TAG | EXTENSION_TAG => !payload.is_empty(),
+            STRING_TAG => true,
+            _ => false,
+        };
+        if payload.len() != jentry.length as usize || !valid_length {
             return Err(Error::InvalidJsonb);
         }
         Ok((jentry, payload))
@@ -299,23 +282,6 @@ impl<'a> RawJsonb<'a> {
         }
         Ok(&self.data[range])
     }
-}
-
-fn validate_scalar_payload(type_code: u32, payload: &[u8]) -> Result<()> {
-    match type_code {
-        NULL_TAG | TRUE_TAG | FALSE_TAG if payload.is_empty() => {}
-        NUMBER_TAG => {
-            Number::decode(payload)?;
-        }
-        STRING_TAG => {
-            std::str::from_utf8(payload)?;
-        }
-        EXTENSION_TAG => {
-            ExtensionValue::decode(payload)?;
-        }
-        _ => return Err(Error::InvalidJsonb),
-    }
-    Ok(())
 }
 
 impl OwnedJsonb {
