@@ -628,6 +628,14 @@ def test_blob_by_indices(tmp_path, dataset_with_blobs):
             assert f1.read() == f2.read()
 
 
+@pytest.mark.parametrize("selection_kind", ["ids", "addresses", "indices"])
+def test_take_blobs_rejects_negative_selection(dataset_with_blobs, selection_kind):
+    match = f"{selection_kind} must be non-negative integers, got -1"
+    for values in ([0, -1], pa.array([0, -1], pa.int64())):
+        with pytest.raises(ValueError, match=match):
+            dataset_with_blobs.take_blobs("blobs", **{selection_kind: values})
+
+
 @pytest.mark.parametrize(
     ("selection_kind", "selection_values", "expected"),
     [
