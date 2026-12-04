@@ -1478,6 +1478,32 @@ public class Dataset implements Closeable {
   private native void nativeRestore();
 
   /**
+   * Restore the currently checked out version of the dataset as the latest version, but only if
+   * {@code expectedLatestVersion} is still the latest version. The argument is a fence, not the
+   * version to restore from: the version restored is the one this dataset is checked out at.
+   *
+   * <p>Unlike {@link #restore()}, this never rebases over commits that landed after the caller
+   * inspected the table. If the latest version has advanced, or another writer publishes while the
+   * restore is being committed, a {@link RuntimeException} reporting a retryable commit conflict is
+   * thrown and this dataset is left unchanged. Reload the latest version, validate it again and
+   * retry. The restore is published through the commit handler of this dataset, including
+   * namespace-managed version registration.
+   *
+   * @param expectedLatestVersion the latest version the caller observed and validated before
+   *     deciding to restore; must not be negative
+   * @throws IllegalArgumentException if {@code expectedLatestVersion} is negative
+   * @throws RuntimeException if the latest version is not {@code expectedLatestVersion}
+   */
+  public void restoreFrom(long expectedLatestVersion) {
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      nativeRestoreFrom(expectedLatestVersion);
+    }
+  }
+
+  private native void nativeRestoreFrom(long expectedLatestVersion);
+
+  /**
    * Creates a new index on the dataset
    *
    * @param columns the columns to index from
