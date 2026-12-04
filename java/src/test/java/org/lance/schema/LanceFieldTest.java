@@ -19,6 +19,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 import java.util.Collections;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
@@ -51,5 +52,33 @@ public class LanceFieldTest {
     Field item = field.asArrowField().getChildren().get(0);
 
     assertEquals(new ArrowType.Decimal(precision, scale, bitWidth), item.getType());
+  }
+
+  @ParameterizedTest
+  @CsvSource({"decimal:32:9:2, 9, 2, 32", "decimal:64:18:3, 18, 3, 64"})
+  void nestedFixedSizeListOfDecimalHasADecimalLeaf(
+      String leafLogicalType, int precision, int scale, int bitWidth) {
+    LanceField field =
+        new LanceField(
+            0,
+            -1,
+            "v",
+            true,
+            "fixed_size_list:fixed_size_list:" + leafLogicalType + ":4:2",
+            new ArrowType.FixedSizeList(2),
+            null,
+            Collections.emptyMap(),
+            Collections.emptyList(),
+            false,
+            0,
+            false,
+            0);
+
+    List<Field> outer = field.asArrowField().getChildren();
+
+    assertEquals(1, outer.size());
+    assertEquals(new ArrowType.FixedSizeList(4), outer.get(0).getType());
+    Field leaf = outer.get(0).getChildren().get(0);
+    assertEquals(new ArrowType.Decimal(precision, scale, bitWidth), leaf.getType());
   }
 }
