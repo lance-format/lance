@@ -154,6 +154,14 @@ index when its pages support bounded point reads. Other page encodings,
 additional projected columns, postfilters, and rows outside index coverage
 can require reads from the table.
 
+With a finite DataFusion query memory pool, Lance can use a covered field
+only if the session's metadata cache already contains a verified binding for
+that field ID, the index's source snapshot, and the current table manifest.
+If a read-only session starts without that binding and always uses a finite
+pool, even a query projecting a single covered ID uses `Take` to fetch it
+from the table. Repeated queries still read the table, including after
+`prewarm_index` or with a larger index cache.
+
 Enabling `covering_columns` activates independent covering metadata for the
 dataset snapshot. Lance v14.0.3 and earlier releases that lack this feature
 cannot open that snapshot, even for an ordinary table scan. Before enabling
