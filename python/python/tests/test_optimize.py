@@ -1952,3 +1952,72 @@ def test_compaction_while_the_handle_is_borrowed(tmp_path: Path):
     assert ds.version > version_before
     assert len(ds.get_fragments()) == 1
     assert sorted(ds.to_table()["a"].to_pylist()) == list(range(40))
+
+
+def test_cleanup_frag_reuse_index(tmp_path: Path):
+    base_dir = tmp_path / "dataset"
+    data = pa.table({"i": range(6_000), "val": range(6_000)})
+    dataset = lance.write_dataset(data, base_dir, max_rows_per_file=1_000)
+    dataset.create_scalar_index("i", "BTREE")
+    dataset.delete("i < 500")
+    dataset.optimize.compact_files(
+        target_rows_per_fragment=2_000, defer_index_remap=True, num_threads=1
+    )
+    assert dataset.stats.index_stats("__lance_frag_reuse")["num_versions"] == 1
+
+    # Before indices catch up, cleanup must retain the generation and be a no-op.
+    version_before_catchup = dataset.version
+    dataset.optimize.cleanup_frag_reuse_index()
+    assert dataset.version == version_before_catchup
+    assert dataset.stats.index_stats("__lance_frag_reuse")["num_versions"] == 1
+    assert dataset.to_table(filter="i = 2500")["i"].to_pylist() == [2500]
+
+    # Catch the scalar index up, then prune obsolete generations.
+    dataset.create_scalar_index("i", "BTREE", replace=True)
+    assert dataset.stats.index_stats("__lance_frag_reuse")["num_versions"] == 1
+    dataset.optimize.cleanup_frag_reuse_index()
+    assert dataset.stats.index_stats("__lance_frag_reuse")["num_versions"] == 0
+    assert dataset.to_table(filter="i = 2500")["i"].to_pylist() == [2500]
+
+    # Running cleanup again when already at zero versions is a no-op.
+    version_after_prune = dataset.version
+    dataset.optimize.cleanup_frag_reuse_index()
+    assert dataset.version == version_after_prune
+
+
+def test_cleanup_frag_reuse_index_no_fri_is_noop(tmp_path: Path):
+    base_dir = tmp_path / "dataset"
+    dataset = lance.write_dataset(pa.table({"i": range(100)}), base_dir)
+    version_before = dataset.version
+
+    dataset.optimize.cleanup_frag_reuse_index()
+
+    assert dataset.version == version_before
+    assert not any(
+        idx.name == "__lance_frag_reuse" for idx in dataset.describe_indices()
+    )
+
+
+def test_cleanup_frag_reuse_index_concurrent_conflict(tmp_path: Path):
+    base_dir = tmp_path / "dataset"
+    data = pa.table({"i": range(6_000), "val": range(6_000)})
+    dataset = lance.write_dataset(data, base_dir, max_rows_per_file=1_000)
+    dataset.create_scalar_index("i", "BTREE")
+    dataset.optimize.compact_files(
+        target_rows_per_fragment=2_000, defer_index_remap=True, num_threads=1
+    )
+    dataset.create_scalar_index("i", "BTREE", replace=True)
+    assert dataset.stats.index_stats("__lance_frag_reuse")["num_versions"] == 1
+
+    stale = lance.dataset(base_dir)
+    dataset.optimize.cleanup_frag_reuse_index()
+    assert dataset.stats.index_stats("__lance_frag_reuse")["num_versions"] == 0
+
+    with pytest.raises(CommitConflictError) as exc_info:
+        stale.optimize.cleanup_frag_reuse_index()
+    assert exc_info.value.retryable is True
+
+    stale.checkout_latest()
+    version_latest = stale.version
+    stale.optimize.cleanup_frag_reuse_index()
+    assert stale.version == version_latest
