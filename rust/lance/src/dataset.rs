@@ -17,6 +17,7 @@ use crate::session::index_caches::DSIndexCache;
 use itertools::Itertools;
 use lance_core::ROW_ADDR;
 use lance_core::datatypes::{OnMissing, OnTypeMismatch, Projectable, Projection};
+use lance_core::memory::ObservedOperation;
 use lance_core::traits::DatasetTakeRows;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tracing::{
@@ -42,7 +43,7 @@ use lance_table::io::commit::{
 };
 
 use crate::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
-use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
+use lance_table::io::manifest::read_manifest;
 use lance_table_runtime::base::has_any_entry;
 pub(crate) use lance_table_runtime::paths::{DATA_DIR, INDICES_DIR, TRANSACTIONS_DIR};
 use lance_table_runtime::{Table, TableState, TableView};
@@ -71,6 +72,7 @@ pub mod delta;
 pub mod expire;
 pub mod files;
 pub mod fragment;
+mod fragment_pruning;
 pub(crate) mod fragment_slice;
 mod hash_joiner;
 pub mod index;
@@ -137,7 +139,7 @@ use crate::dataset::cleanup::{CleanupOperation, CleanupPolicy, CleanupPolicyBuil
 use crate::dataset::refs::{BranchContents, BranchIdentifier, BranchReservation, Branches, Tags};
 use crate::dataset::sql::SqlQueryBuilder;
 use crate::datatypes::Schema;
-use crate::index::memory_progress::{ObservedBuild, ObservedOperation};
+use crate::index::memory_progress::ObservedBuild;
 use crate::io::commit::{
     CommitTransactionOptions, ReclaimOnLoss, commit_transaction, detect_overlapping_fragments,
     fix_schema,
@@ -1112,22 +1114,21 @@ impl Dataset {
     /// Read the transaction (if any) and commit timestamp of a version of the
     /// dataset. `version` is a version number on this dataset's current branch.
     ///
-    /// When `version` is the version this handle is checked out at, the
-    /// in-memory manifest is used and the transaction is read directly from
-    /// storage, so no manifest download is needed. Otherwise the version's
-    /// manifest is read transiently: no historical `Dataset` is constructed,
-    /// no `IndexSection` is decoded, and no session cache is written, so
-    /// scanning many historical versions does not fill the shared caches. A
-    /// manifest that the session cache already holds (for example after
-    /// `checkout_version`) is reused instead of being downloaded again.
+    /// On the main branch, the held version uses the in-memory manifest without
+    /// looking up its location. On a named branch, even the held version is
+    /// resolved again. A manifest cached with that location's ETag can be reused.
+    /// On a cache miss the manifest is read transiently. A lookup constructs no
+    /// `Dataset`, decodes no `IndexSection`, and writes no session cache entries.
     ///
-    /// Neither path consults or populates the session's transaction cache
-    /// (unlike [`Self::read_transaction`]): that cache is keyed only by
-    /// version number, which is not safe to reuse across a dataset dropped
-    /// and recreated at the same URI within the same session (see #8916).
+    /// The transaction is read from storage without using the session's
+    /// transaction cache.
+    ///
+    /// On a handle opened through a named-branch tag, numbered reads resolve
+    /// the current version record in storage. The timestamp and transaction
+    /// describe the same publication. Recreating the branch invalidates these reads.
     ///
     /// Returns an error if the version does not exist (for example, if it has
-    /// been cleaned up).
+    /// been cleaned up) or the handle's branch has been deleted and recreated.
     ///
     /// # Example
     ///
@@ -1529,7 +1530,10 @@ impl Dataset {
         .await
     }
 
-    async fn apply_commit_with_expected_latest_version(
+    /// [`Self::apply_commit`] that lands only on `expected_latest_version`:
+    /// one attempt, no rebase, and a retryable conflict when a newer version
+    /// was committed first.
+    pub(crate) async fn apply_commit_with_expected_latest_version(
         &mut self,
         transaction: Transaction,
         build_config: &ManifestBuildConfig,
@@ -1998,17 +2002,44 @@ impl Dataset {
                 })?;
                 let offsets = sample_row_offsets(&mut rand::rng(), num_rows, n);
 
-                let row_addrs = row_offsets_to_row_addresses(&selected_fragments, &offsets).await?;
-                let dataset = Arc::new(self.clone());
-                let projection = Arc::new(
-                    ProjectionRequest::from(projection.clone())
-                        .into_projection_plan(dataset.clone())?,
-                );
-                TakeBuilder::try_new_from_addresses(dataset, row_addrs, projection)?
-                    .execute()
+                self.take_offsets_in_fragments(&selected_fragments, &offsets, projection)
                     .await
             }
         }
+    }
+
+    /// The rows at `offsets`, counted over the live rows of `fragment_ids`, or
+    /// of the whole dataset when `None`.
+    pub(crate) async fn take_offsets(
+        &self,
+        offsets: &[u64],
+        projection: &Schema,
+        fragment_ids: Option<&[u32]>,
+    ) -> Result<RecordBatch> {
+        match fragment_ids {
+            None => self.take(offsets, projection.clone()).await,
+            Some(fragment_ids) => {
+                let fragments = self.get_fragments_from_ids(fragment_ids)?;
+                self.take_offsets_in_fragments(&fragments, offsets, projection)
+                    .await
+            }
+        }
+    }
+
+    async fn take_offsets_in_fragments(
+        &self,
+        fragments: &[FileFragment],
+        offsets: &[u64],
+        projection: &Schema,
+    ) -> Result<RecordBatch> {
+        let row_addrs = row_offsets_to_row_addresses(fragments, offsets).await?;
+        let dataset = Arc::new(self.clone());
+        let projection = Arc::new(
+            ProjectionRequest::from(projection.clone()).into_projection_plan(dataset.clone())?,
+        );
+        TakeBuilder::try_new_from_addresses(dataset, row_addrs, projection)?
+            .execute()
+            .await
     }
 
     /// Delete rows based on a predicate.
@@ -2116,9 +2147,9 @@ impl Dataset {
         };
         if let Some(session) = session {
             ds.index_cache = Arc::new(session.index_cache.for_dataset(&ds.table_state.uri));
-            ds.table_state.metadata_cache =
-                Arc::new(session.metadata_cache().for_dataset(ds.uri()));
-            ds.table_state.set_session(session.table_session.clone());
+            ds.table_state
+                .reconfigure_session(&ds.manifest, session.table_session.clone())
+                .await;
             ds.session = session;
         }
 
@@ -3655,12 +3686,7 @@ impl Dataset {
             }
         }
 
-        let indices = read_manifest_indexes(
-            self.table_state.object_store.as_ref(),
-            &self.table_state.manifest_location,
-            &self.manifest,
-        )
-        .await?;
+        let indices = self.table_state.read_index_metadata(&self.manifest).await?;
 
         for index in &indices {
             if lance_table::system_index::frag_reuse::metadata::is_tagged(index) {
@@ -3706,6 +3732,7 @@ impl Dataset {
     /// Run a SQL query against the dataset.
     /// The underlying SQL engine is DataFusion.
     /// Please refer to the DataFusion documentation for supported SQL syntax.
+    /// The [`hybrid`](crate::dataset::udtf::HybridQueryUDTF) table function searches this snapshot.
     pub fn sql(&self, sql: &str) -> SqlQueryBuilder {
         SqlQueryBuilder::new(self.clone(), sql)
     }
@@ -3764,6 +3791,10 @@ impl Dataset {
     ///
     /// For a caller that must not write anything until the whole projection
     /// is known to be valid against this revision.
+    ///
+    /// The one check left to [`Self::drop_columns`] is its refusal to drop a
+    /// primary key column on a table with a MemWAL attached, which needs an
+    /// index read.
     pub fn plan_drop_columns(&self, columns: &[&str]) -> Result<Schema> {
         schema_evolution::plan_drop_columns(self, columns)
     }
@@ -4098,7 +4129,9 @@ impl Dataset {
     ///     .update(12, [("key", "value")])?
     ///     .await?;
     ///
-    /// // Clear field metadata
+    /// // Clear field metadata. This is refused for a packed or blob field,
+    /// // whose replace must restate those keys: see
+    /// // `UpdateFieldMetadataBuilder::replace`.
     /// dataset.update_field_metadata()
     ///     .replace("path.to_field", [] as [UpdateMapEntry; 0])?
     ///     .replace(12, [] as [UpdateMapEntry; 0])?

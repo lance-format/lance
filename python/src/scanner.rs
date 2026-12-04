@@ -219,13 +219,26 @@ impl Scanner {
         Ok((batches.into_iter().map(PyArrowType).collect(), matched))
     }
 
+    fn _with_fragment_id(&self) -> PyResult<(Self, String)> {
+        let mut scanner = self.clone();
+        let name = Arc::make_mut(&mut scanner.scanner)
+            .with_fragment_id()
+            .infer_error()?;
+        Ok((scanner, name))
+    }
+
+    #[pyo3(signature = (output_limit=None))]
     fn to_pyarrow(
         self_: PyRef<'_, Self>,
+        output_limit: Option<usize>,
     ) -> PyResult<PyArrowType<Box<dyn RecordBatchReader + Send>>> {
         let scanner = self_.scanner.clone();
         let reader = rt()
             .spawn(Some(self_.py()), async move {
-                LanceReader::try_new(scanner).await
+                scanner
+                    .try_into_stream_with_output_limit(output_limit)
+                    .await
+                    .map(LanceReader::from_stream)
             })?
             .map_err(|err| PyValueError::new_err(err.to_string()))?;
 
@@ -667,16 +680,18 @@ pub(crate) fn vector_query_params_from_dict(
 #[derive(Debug, Clone)]
 pub struct PySearchFilter {
     pub(crate) inner: QueryFilter,
+    pub(crate) index_name: Option<String>,
 }
 
 #[pymethods]
 impl PySearchFilter {
     /// Create a search filter from a full text query.
     #[staticmethod]
-    #[pyo3(signature = (query))]
-    fn from_full_text_query(query: PyFullTextQuery) -> PyResult<Self> {
+    #[pyo3(signature = (query, index_name=None))]
+    fn from_full_text_query(query: PyFullTextQuery, index_name: Option<String>) -> PyResult<Self> {
         Ok(Self {
             inner: QueryFilter::Fts(FullTextSearchQuery::new_query(query.inner.clone())),
+            index_name,
         })
     }
 
@@ -729,6 +744,7 @@ impl PySearchFilter {
             approx_mode,
             rq_graph_scoring,
             search_effort,
+            segment_ef: Default::default(),
         };
         vector_query
             .validate_search_effort()
@@ -736,6 +752,7 @@ impl PySearchFilter {
 
         Ok(Self {
             inner: QueryFilter::Vector(vector_query),
+            index_name: None,
         })
     }
 }

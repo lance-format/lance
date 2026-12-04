@@ -19,11 +19,12 @@ use super::planning::{
     validate_fragment_groups_preserve_index_boundaries,
 };
 use super::{CompactionHooks, remapping};
-use crate::commit::ReclaimOnLoss;
+use crate::commit::{ManifestPublication, ReclaimOnLoss};
 use crate::frag_reuse::{
     build_new_frag_reuse_index, frag_reuse_entry_appending, normalize_source_fragments,
 };
 use crate::{CommitBuilder, Table};
+use lance_core::memory::{ObservedOperation, OperationScope, StageReporter};
 use lance_core::utils::row_addr_remap::{GroupInput, RowAddrRemap};
 use lance_core::{Error, Result};
 use lance_table::format::{Fragment, pb::fragment_reuse_index_details as pb_fri};
@@ -36,20 +37,80 @@ use lance_table::transaction::{
 };
 use roaring::{RoaringBitmap, RoaringTreemap};
 
+/// Evidence about a single data phase of this commit invocation. It excludes
+/// fragment ID reservations and says nothing about previous invocations.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub enum CompactionPhaseOutcome {
+    /// No data manifest from this phase was published by this call.
+    #[default]
+    NotPublished,
+    /// An attempted manifest write could still have landed.
+    Unknown,
+    /// The phase published these changes at this version.
+    Published {
+        /// Version of the rewrite or repack, even if another writer advanced the table.
+        version: u64,
+        /// Changes introduced by this phase alone.
+        metrics: CompactionMetrics,
+    },
+}
+
+/// Failure of a distributed compaction commit, with the evidence available for each phase.
+#[derive(Debug)]
+pub struct CompactionCommitError {
+    /// Original commit failure.
+    pub source: Error,
+    /// Publication of the fragment rewrites.
+    pub rewrite: CompactionPhaseOutcome,
+    /// Publication of the column repacks.
+    pub repack: CompactionPhaseOutcome,
+}
+
+#[derive(Default)]
+pub(super) struct CompactionPublication {
+    rewrite: CompactionPhaseOutcome,
+    repack: CompactionPhaseOutcome,
+}
+
+impl std::fmt::Display for CompactionCommitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.source, f)
+    }
+}
+
+impl std::error::Error for CompactionCommitError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
 pub(super) async fn publish_compaction(
     table: &Table,
     transaction: Transaction,
     hooks: &CompactionHooks<'_>,
     reclaim_on_loss: ReclaimOnLoss,
+    phase: Option<(&mut CompactionPhaseOutcome, &CompactionMetrics)>,
 ) -> Result<Table> {
     let mut builder = CommitBuilder::new(table).with_timeout(None);
     builder.reclaim_on_loss = reclaim_on_loss;
     if let Some(hook) = &hooks.commit_index {
         builder = builder.with_index_hook(hook.clone());
     }
-    builder
-        .execute_with_lifecycle(transaction, hooks.commit_lifecycle)
-        .await
+    let mut publication = ManifestPublication::NotPublished;
+    let result = builder
+        .execute_with_publication(transaction, hooks.commit_lifecycle, Some(&mut publication))
+        .await;
+    if let Some((outcome, metrics)) = phase {
+        *outcome = match publication {
+            ManifestPublication::NotPublished => CompactionPhaseOutcome::NotPublished,
+            ManifestPublication::Unknown => CompactionPhaseOutcome::Unknown,
+            ManifestPublication::Published(version) => CompactionPhaseOutcome::Published {
+                version,
+                metrics: metrics.clone(),
+            },
+        };
+    }
+    result
 }
 
 /// Reserve IDs without advancing the supplied snapshot. Returns the reservation version.
@@ -67,7 +128,8 @@ pub async fn reserve_fragment_ids(
         Operation::ReserveFragments { num_fragments },
         None,
     );
-    let committed = publish_compaction(dataset, transaction, hooks, Default::default()).await?;
+    let committed =
+        publish_compaction(dataset, transaction, hooks, Default::default(), None).await?;
     let manifest = &committed.manifest;
 
     // Need +1 since max_fragment_id is inclusive in this case and ranges are exclusive
@@ -163,6 +225,54 @@ pub async fn commit_compaction_with_hooks(
     options: &CompactionOptions,
     hooks: &CompactionHooks<'_>,
 ) -> Result<CompactionMetrics> {
+    commit_compaction_with_outcome(dataset, completed_tasks, options, hooks)
+        .await
+        .map_err(|error| error.source)
+}
+
+/// Commit distributed results, preserving the publication evidence if a phase fails.
+///
+/// When publication is unknown, reopen the table and replan. A rejected replay
+/// of serialized tasks cannot establish whether an earlier invocation published.
+pub async fn commit_compaction_with_outcome(
+    dataset: &mut Table,
+    completed_tasks: Vec<RewriteResult>,
+    options: &CompactionOptions,
+    hooks: &CompactionHooks<'_>,
+) -> std::result::Result<CompactionMetrics, Box<CompactionCommitError>> {
+    let mut publication = CompactionPublication::default();
+    let result = async {
+        let scope = OperationScope::start(ObservedOperation::Compaction, || None)?;
+        let metrics = commit_compaction_inner(
+            dataset,
+            completed_tasks,
+            options,
+            hooks,
+            &scope.stages(),
+            &mut publication,
+        )
+        .await?;
+        scope.finish();
+        Ok(metrics)
+    }
+    .await;
+    result.map_err(|source| {
+        Box::new(CompactionCommitError {
+            source,
+            rewrite: publication.rewrite,
+            repack: publication.repack,
+        })
+    })
+}
+
+pub(super) async fn commit_compaction_inner(
+    dataset: &mut Table,
+    completed_tasks: Vec<RewriteResult>,
+    options: &CompactionOptions,
+    hooks: &CompactionHooks<'_>,
+    stages: &StageReporter,
+    publication: &mut CompactionPublication,
+) -> Result<CompactionMetrics> {
     let (repacks, rewrites): (Vec<_>, Vec<_>) = completed_tasks
         .into_iter()
         .partition(|task| task.repacked_files.is_some());
@@ -187,9 +297,25 @@ pub async fn commit_compaction_with_hooks(
     // committing from it would load that version's manifest back, and it may
     // have been expired since.
     let repack_base = dataset.clone();
-    let mut metrics = Box::pin(commit_rewrites(dataset, rewrites, options, hooks)).await?;
-    metrics +=
-        super::repack::commit_repacked_files(dataset, repack_base, repacks, options, hooks).await?;
+    let mut metrics = Box::pin(commit_rewrites(
+        dataset,
+        rewrites,
+        options,
+        hooks,
+        stages,
+        &mut publication.rewrite,
+    ))
+    .await?;
+    metrics += super::repack::commit_repacked_files(
+        dataset,
+        repack_base,
+        repacks,
+        options,
+        hooks,
+        stages,
+        &mut publication.repack,
+    )
+    .await?;
     Ok(metrics)
 }
 
@@ -198,6 +324,8 @@ async fn commit_rewrites(
     completed_tasks: Vec<RewriteResult>,
     options: &CompactionOptions,
     hooks: &CompactionHooks<'_>,
+    stages: &StageReporter,
+    outcome: &mut CompactionPhaseOutcome,
 ) -> Result<CompactionMetrics> {
     if completed_tasks.is_empty() {
         return Ok(CompactionMetrics::default());
@@ -308,7 +436,9 @@ async fn commit_rewrites(
             .collect();
         // A replayed result shares file paths with its earlier commit, so a failed
         // reservation cannot prove the files are unreferenced. Leave them for GC.
+        let reserve_stage = stages.start("reserve_fragments");
         reserved_version = Some(reserve_fragment_ids(dataset, frags.into_iter(), hooks).await?);
+        reserve_stage.complete();
     }
 
     let mut rewrite_groups = Vec::with_capacity(completed_tasks.len());
@@ -326,6 +456,10 @@ async fn commit_rewrites(
     // Trim reclaims such records once every index is disjoint from the chain
     // or postdates the rewrite.
 
+    // Building the row map is part of the memory needed for an eager remap.
+    let remap_stage = index_remapper
+        .as_ref()
+        .map(|_| stages.start("remap_indices"));
     for task in completed_tasks {
         metrics += task.metrics;
         // One source of truth: the deferred branch normalizes the source
@@ -488,12 +622,19 @@ async fn commit_rewrites(
             .flat_map(|group| group.new_fragments.iter_mut())
             .collect::<Vec<_>>();
         // As above, reservation failure does not make replayed files safe to delete.
+        let reserve_stage = stages.start("reserve_fragments");
         reserve_fragment_ids(dataset, new_fragments.into_iter(), hooks).await?;
+        reserve_stage.complete();
         Vec::new()
     } else {
         Vec::new()
     };
 
+    if let Some(stage) = remap_stage {
+        stage.complete();
+    }
+
+    let commit_stage = stages.start("commit");
     // A stable-row-id table always keeps a v0 record: recording is refused
     // before any rewrite where the table requires a tagged history.
     //
@@ -628,7 +769,15 @@ async fn commit_rewrites(
     .transaction_properties(options.transaction_properties.clone())
     .build();
 
-    match publish_compaction(dataset, transaction, hooks, reclaim_on_loss).await {
+    match publish_compaction(
+        dataset,
+        transaction,
+        hooks,
+        reclaim_on_loss,
+        Some((outcome, &metrics)),
+    )
+    .await
+    {
         Ok(committed) => *dataset = committed,
         Err(e) => {
             // RewriteResult is serializable and may be retried after an earlier
@@ -643,6 +792,7 @@ async fn commit_rewrites(
         }
     }
 
+    commit_stage.complete();
     Ok(metrics)
 }
 

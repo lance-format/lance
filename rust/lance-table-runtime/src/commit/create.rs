@@ -15,7 +15,7 @@ use lance_table::transaction::{Operation, Transaction, validate_operation};
 use object_store::path::Path;
 use prost::Message;
 
-use crate::caches::DSMetadataCache;
+use crate::caches::{DSMetadataCache, ManifestTransactionKey};
 use crate::{Table, TableSession};
 
 use super::CommitHooks;
@@ -164,7 +164,7 @@ pub async fn commit_new_dataset(
     };
 
     let transaction_file = if !build_config.disable_transaction_file() {
-        match write_transaction_file(object_store, base_path, &pb_transaction, None).await {
+        match write_transaction_file(object_store, base_path, &pb_transaction).await {
             Ok(transaction_file) => transaction_file,
             Err(err) => {
                 cleanup_spilled_clone_files(object_store, &spilled_clone_files).await;
@@ -274,8 +274,14 @@ pub async fn commit_new_dataset(
     // if there is a conflict.
     match result {
         Ok(manifest_location) => {
-            record_new_dataset_commit(metadata_cache, transaction, &manifest, &manifest_location)
-                .await;
+            record_new_dataset_commit(
+                metadata_cache,
+                object_store,
+                transaction,
+                &manifest,
+                &manifest_location,
+            )
+            .await;
             Ok((manifest, manifest_location))
         }
         Err(CommitError::CommitConflict) => {
@@ -300,6 +306,7 @@ pub async fn commit_new_dataset(
                     let committed_manifest = *committed_manifest;
                     record_new_dataset_commit(
                         metadata_cache,
+                        object_store,
                         transaction,
                         &committed_manifest,
                         &location,
@@ -340,6 +347,7 @@ pub async fn commit_new_dataset(
                     let committed_manifest = *committed_manifest;
                     record_new_dataset_commit(
                         metadata_cache,
+                        object_store,
                         transaction,
                         &committed_manifest,
                         &location,
@@ -369,16 +377,16 @@ pub async fn commit_new_dataset(
 /// direct-success and verified-own-commit paths of [`commit_new_dataset`].
 async fn record_new_dataset_commit(
     metadata_cache: &DSMetadataCache,
+    object_store: &ObjectStore,
     transaction: &Transaction,
     manifest: &Manifest,
     location: &ManifestLocation,
 ) {
-    let tx_key = crate::caches::TransactionKey {
-        version: manifest.version,
-    };
-    metadata_cache
-        .insert_with_key(&tx_key, Arc::new(transaction.clone()))
-        .await;
+    if let Some(key) = ManifestTransactionKey::new(object_store, location) {
+        metadata_cache
+            .insert_with_key(&key, Arc::new(transaction.clone()))
+            .await;
+    }
 
     let manifest_key = crate::caches::ManifestKey {
         version: location.version,

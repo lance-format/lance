@@ -16,7 +16,7 @@ use crate::{
         },
         lifecycle::build_index_metadata_from_segments,
         loading::{DatasetIndexInternalExt, load_all_indices, load_all_indices_by_name},
-        memory_progress::{ObservedBuild, ObservedOperation, index_type_label},
+        memory_progress::{ObservedBuild, index_type_label},
         scalar::{build_bitmap_index_segment, build_scalar_index},
         vector::details::{vector_index_details, vector_index_details_default},
         vector::{
@@ -27,6 +27,7 @@ use crate::{
 };
 use futures::{FutureExt, future::BoxFuture};
 use lance_core::datatypes::format_field_path;
+use lance_core::memory::ObservedOperation;
 use lance_index::progress::{IndexBuildProgress, NoopIndexBuildProgress};
 use lance_index::{
     IndexParams, IndexType, registry::plugin_name_from_details_url, scalar::CreatedIndex,
@@ -155,8 +156,8 @@ impl<'a> CreateIndexBuilder<'a> {
     }
 
     /// Train from rows already in the B-tree's shape: sorted by value, each
-    /// with its row address. An index that trains from another shape is
-    /// refused.
+    /// with its row address. An index that needs another order or other id
+    /// columns is refused; one that accepts any order takes these rows as is.
     pub fn preprocessed_data(self, reader: Box<dyn RecordBatchReader + Send + 'static>) -> Self {
         self.preprocessed_stream(
             reader_to_stream(reader),
@@ -180,8 +181,9 @@ impl<'a> CreateIndexBuilder<'a> {
         self
     }
 
-    /// Leaves the build out of memory observation, for a build that is only one
-    /// step of another operation.
+    /// Observes no build of its own, for a build that is only one step of
+    /// another operation: that operation reports the build's stages through the
+    /// progress it hands in (see `memory_progress::observing_progress`).
     pub(crate) fn without_memory_observation(mut self) -> Self {
         self.memory_operation = None;
         self
@@ -242,11 +244,9 @@ impl<'a> CreateIndexBuilder<'a> {
         // manifest carries: one this build cannot read still owns its name, and
         // handing that name out again commits two indices under it.
         let indices = load_all_indices(self.dataset).await?;
-        // These always store row ids, so refuse them before training.
+        // Vector indices always store row ids, so refuse them before training.
         let index_kind = if self.index_type.is_vector() {
             Some("vector")
-        } else if self.index_type == IndexType::Inverted || scalar_fts_request {
-            Some("full-text")
         } else {
             None
         };
@@ -1251,7 +1251,7 @@ mod tests {
 
     use super::*;
     use crate::dataset::{ColumnAlteration, WriteMode, WriteParams};
-    use crate::index::{DatasetIndexExt, IndexSegment};
+    use crate::index::{DatasetIndexExt, IndexScanStatisticsOptions, IndexSegment};
     use crate::utils::test::covering;
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
     use arrow::datatypes::{Float32Type, Int32Type, Int64Type};
@@ -3027,6 +3027,96 @@ mod tests {
         );
     }
 
+    /// Value-sorted rows still train a Boolean bitmap index, which itself
+    /// accepts unordered input.
+    #[tokio::test]
+    async fn test_preprocessed_sorted_data_trains_boolean_bitmap() {
+        use crate::dataset::scanner::ColumnOrdering;
+        use futures::TryStreamExt;
+
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "flag",
+            DataType::Boolean,
+            true,
+        )]));
+        let flags = arrow_array::BooleanArray::from(vec![
+            Some(true),
+            None,
+            Some(false),
+            Some(true),
+            Some(false),
+            None,
+            Some(true),
+        ]);
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(flags)]).unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+        let mut dataset = Dataset::write(reader, "memory://", None).await.unwrap();
+
+        let sorted_batches: Vec<RecordBatch> = {
+            let mut scan = dataset.scan();
+            scan.order_by(Some(vec![ColumnOrdering::asc_nulls_first(
+                "flag".to_string(),
+            )]))
+            .unwrap();
+            scan.with_row_address();
+            scan.project_with_transform(&[("value", "flag")]).unwrap();
+            scan.try_into_stream()
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap()
+        };
+        let train_schema = sorted_batches[0].schema();
+        let sorted_reader =
+            RecordBatchIterator::new(sorted_batches.into_iter().map(Ok), train_schema);
+
+        let params = ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::Bitmap);
+        let segment = CreateIndexBuilder::new(&mut dataset, &["flag"], IndexType::Bitmap, &params)
+            .name("flag_bitmap".to_string())
+            .preprocessed_data(Box::new(sorted_reader))
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        dataset
+            .commit_existing_index_segments("flag_bitmap", "flag", vec![segment])
+            .await
+            .unwrap();
+
+        let logical = crate::index::scalar_logical::open_named_scalar_index(
+            &dataset,
+            "flag",
+            "flag_bitmap",
+            &NoOpMetricsCollector,
+        )
+        .await
+        .unwrap();
+        for (query, expected) in [
+            (
+                SargableQuery::Equals(ScalarValue::Boolean(Some(true))),
+                vec![0, 3, 6],
+            ),
+            (
+                SargableQuery::Equals(ScalarValue::Boolean(Some(false))),
+                vec![2, 4],
+            ),
+            (SargableQuery::IsNull(), vec![1, 5]),
+        ] {
+            let mut matched: Vec<u64> =
+                match logical.search(&query, &NoOpMetricsCollector).await.unwrap() {
+                    SearchResult::Exact(rows) => rows
+                        .true_rows()
+                        .row_addrs()
+                        .unwrap()
+                        .map(u64::from)
+                        .collect(),
+                    other => panic!("expected exact result, got {other:?}"),
+                };
+            matched.sort_unstable();
+            assert_eq!(matched, expected, "{query:?}");
+        }
+    }
+
     #[tokio::test]
     async fn test_range_based_btree_index_create() {
         use crate::dataset::scanner::ColumnOrdering;
@@ -3862,6 +3952,18 @@ mod tests {
             logical_index.as_ivf().unwrap().num_partitions_per_segment(),
             vec![(metadata.uuid, expected_partitions)]
         );
+        let stats = dataset
+            .index_scan_statistics(
+                "vector_idx",
+                IndexScanStatisticsOptions::default().with_segment_stats(true),
+            )
+            .await
+            .unwrap();
+        let coverage = stats.coverage.unwrap();
+        assert_eq!(coverage.covered_fragment_live_rows, Some(0));
+        let ivf = stats.segments[0].ivf.as_ref().unwrap();
+        assert_eq!(ivf.indexed_vector_entries, 0);
+        assert_eq!(ivf.partition_entry_counts, vec![0; expected_partitions]);
     }
 
     #[tokio::test]
@@ -4695,9 +4797,9 @@ mod tests {
                     1,
                 ))]))
             }
-            IndexType::BloomFilter => Box::new(BloomFilterQuery::IsIn(
-                (0..4).map(|id| ScalarValue::Int32(Some(id))).collect(),
-            )),
+            IndexType::BloomFilter => Box::new(BloomFilterQuery::IsIn(Arc::new(
+                arrow_array::Int32Array::from_iter_values(0..4),
+            ))),
             _ => Box::new(SargableQuery::Range(
                 Bound::Included(ScalarValue::Int32(Some(0))),
                 Bound::Excluded(ScalarValue::Int32(Some(4))),

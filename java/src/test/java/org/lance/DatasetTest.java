@@ -38,6 +38,7 @@ import org.lance.schema.ColumnAlteration;
 import org.lance.schema.LanceField;
 import org.lance.schema.SqlExpressions;
 
+import com.sun.net.httpserver.HttpServer;
 import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.c.ArrowSchema;
 import org.apache.arrow.c.Data;
@@ -70,6 +71,7 @@ import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.io.UncheckedIOException;
+import java.net.InetSocketAddress;
 import java.net.URISyntaxException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -88,6 +90,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -890,6 +898,37 @@ public class DatasetTest {
   }
 
   @Test
+  void testMigrateToNonReusableFieldIds(@TempDir Path tempDir) {
+    String datasetPath = tempDir.resolve("testMigrateToNonReusableFieldIds").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+      dataset = testDataset.createEmptyDataset();
+      dataset.addColumns(
+          new SqlExpressions.Builder().withExpression("double_id", "id * 2").build(),
+          Optional.empty());
+
+      long versionBeforeMigration = dataset.version();
+      dataset.migrateToNonReusableFieldIds();
+      assertEquals(versionBeforeMigration + 1, dataset.version());
+      dataset.migrateToNonReusableFieldIds();
+      assertEquals(versionBeforeMigration + 1, dataset.version());
+
+      dataset.dropColumns(Collections.singletonList("double_id"));
+      dataset.addColumns(
+          new SqlExpressions.Builder().withExpression("triple_id", "id * 3").build(),
+          Optional.empty());
+      // Without the migration, triple_id would take double_id's dropped ID (2).
+      LanceField tripleId =
+          dataset.getLanceSchema().fields().stream()
+              .filter(f -> f.getName().equals("triple_id"))
+              .findFirst()
+              .orElseThrow(AssertionError::new);
+      assertEquals(3, tripleId.getId());
+    }
+  }
+
+  @Test
   void testAddColumnBySqlExpressions(@TempDir Path tempDir) {
     String testMethodName = new Object() {}.getClass().getEnclosingMethod().getName();
     String datasetPath = tempDir.resolve(testMethodName).toString();
@@ -1337,6 +1376,12 @@ public class DatasetTest {
 
       try (Dataset dataset2 = testDataset.write(1, 5)) {
         assertEquals(112, dataset2.calculateDataSize());
+        assertEquals(0, dataset2.getReferencedBlobObjectBytes());
+      }
+      String historicalPath =
+          Path.of("..", "test_data", "v11.0.0", "blob_sidecars").toAbsolutePath().toString();
+      try (Dataset historical = Dataset.open(historicalPath, allocator)) {
+        assertEquals(48, historical.getReferencedBlobObjectBytes());
       }
     }
   }
@@ -2509,6 +2554,112 @@ public class DatasetTest {
         assertEquals(suite.getSchema(), branch.getSchema());
         assertTrue(reader.loadNextBatch());
         assertEquals(2, reader.getVectorSchemaRoot().getRowCount());
+      }
+    }
+  }
+
+  @Test
+  void testDeepCloneAllowsSourceReads(@TempDir Path tempDir) throws Exception {
+    HttpServer target = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    CountDownLatch requestStarted = new CountDownLatch(1);
+    CountDownLatch releaseRequest = new CountDownLatch(1);
+    target.createContext(
+        "/",
+        exchange -> {
+          requestStarted.countDown();
+          try {
+            releaseRequest.await();
+            exchange.sendResponseHeaders(403, -1);
+          } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+          } finally {
+            exchange.close();
+          }
+        });
+    target.start();
+    ExecutorService executor = Executors.newFixedThreadPool(2);
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset source =
+            new TestUtils.SimpleTestDataset(allocator, tempDir.resolve("src").toString())
+                .createEmptyDataset()) {
+      Map<String, String> options =
+          Map.of(
+              "aws_endpoint", "http://127.0.0.1:" + target.getAddress().getPort(),
+              "allow_http", "true",
+              "aws_region", "us-east-1",
+              "client_max_retries", "0",
+              "aws_access_key_id", "test",
+              "aws_secret_access_key", "test");
+      Future<Dataset> clone =
+          executor.submit(() -> source.deepClone("s3://bucket/clone", Ref.ofMain(), options));
+      try {
+        assertTrue(requestStarted.await(10, TimeUnit.SECONDS), "clone did not reach destination");
+        Future<Long> rows = executor.submit(() -> source.countRows());
+        assertEquals(0L, rows.get(5, TimeUnit.SECONDS).longValue());
+      } finally {
+        releaseRequest.countDown();
+      }
+      ExecutionException failure =
+          assertThrows(ExecutionException.class, () -> clone.get(10, TimeUnit.SECONDS));
+      assertTrue(failure.getCause().getMessage().contains("403"), failure::toString);
+    } finally {
+      releaseRequest.countDown();
+      executor.shutdownNow();
+      target.stop(0);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testDeepClone(boolean callerOwnsResources, @TempDir Path tempDir) throws Exception {
+    String srcPath = tempDir.resolve("deep_clone_src").toString();
+    String dstPath = tempDir.resolve("deep_clone_dst").toString();
+
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+        Session session = Session.builder().build()) {
+      TestUtils.SimpleTestDataset suite = new TestUtils.SimpleTestDataset(allocator, srcPath);
+      try (Dataset empty = suite.createEmptyDataset()) {
+        assertEquals(1, empty.version());
+      }
+
+      suite.write(1, 5).close();
+      OpenDatasetBuilder open = Dataset.open().uri(srcPath);
+      if (callerOwnsResources) {
+        open.allocator(allocator).session(session);
+      }
+      try (Dataset src = open.build()) {
+        BufferAllocator cloneAllocator;
+        Session cloneSession;
+        try (Dataset clone = src.deepClone(dstPath, Ref.ofMain(src.version()))) {
+          assertEquals(dstPath, clone.uri());
+          cloneSession = clone.session();
+          assertNotNull(cloneSession);
+          cloneAllocator = clone.allocator();
+          try (Dataset checkout = clone.checkoutVersion(clone.version())) {
+            assertTrue(cloneSession.isSameAs(checkout.session()));
+          }
+          if (callerOwnsResources) {
+            assertSame(allocator, cloneAllocator);
+          }
+          src.close();
+          assertEquals(suite.getSchema().getFields(), clone.getSchema().getFields());
+          assertEquals(5, clone.countRows());
+        }
+        assertTrue(cloneSession.isClosed());
+        if (callerOwnsResources) {
+          allocator.assertOpen();
+          assertFalse(session.isClosed());
+        } else {
+          assertThrows(IllegalStateException.class, cloneAllocator::assertOpen);
+        }
+
+        // A deep clone owns its data files, unlike a shallow clone that references the source.
+        try (Stream<Path> files = Files.walk(Path.of(dstPath, "data"))) {
+          assertTrue(files.anyMatch(file -> file.toString().endsWith(".lance")));
+        }
+        try (Dataset opened = Dataset.open(allocator, dstPath, new ReadOptions.Builder().build())) {
+          assertEquals(5, opened.countRows());
+        }
       }
     }
   }

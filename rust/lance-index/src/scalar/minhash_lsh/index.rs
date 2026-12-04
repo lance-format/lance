@@ -267,6 +267,104 @@ fn check_index_file(
     Ok(index_version)
 }
 
+struct ValidatedFiles {
+    bands: Arc<dyn IndexReader>,
+    signatures: Arc<dyn IndexReader>,
+    signatures_version: u32,
+    page_rows: usize,
+    page_table_buffer: u32,
+    num_docs: usize,
+    params: MinHashLshIndexParams,
+}
+
+async fn open_validated_files(
+    store: &dyn IndexStore,
+    details: &prost_types::Any,
+) -> Result<ValidatedFiles> {
+    let params = MinHashLshIndexParams::from_details_any(details)?;
+    let (bands, signatures) = futures::try_join!(
+        store.open_index_file(BANDS_FILENAME),
+        store.open_index_file(SIGNATURES_FILENAME)
+    )?;
+
+    let bands_version = check_index_file(
+        bands.as_ref(),
+        BANDS_FILENAME,
+        |_| BANDS_SCHEMA.clone(),
+        &params,
+    )?;
+    let signatures_version = check_index_file(
+        signatures.as_ref(),
+        SIGNATURES_FILENAME,
+        |row_addr_domain| signatures_schema(params.num_hashes as i32, row_addr_domain),
+        &params,
+    )?;
+    if bands_version != signatures_version {
+        return Err(Error::corrupt_file_named(
+            SIGNATURES_FILENAME,
+            format!(
+                "format version {signatures_version} does not match {BANDS_FILENAME}'s version {bands_version}"
+            ),
+        ));
+    }
+
+    let metadata = &bands.schema().metadata;
+    let corrupt = |message: String| Error::corrupt_file_named(BANDS_FILENAME, message);
+    let page_rows: usize = metadata_value(metadata, BANDS_FILENAME, PAGE_ROWS_META_KEY)?
+        .parse()
+        .map_err(|err| corrupt(format!("invalid {PAGE_ROWS_META_KEY}: {err}")))?;
+    if page_rows == 0 {
+        return Err(corrupt(format!("{PAGE_ROWS_META_KEY} must be positive")));
+    }
+    let num_docs: usize = metadata_value(metadata, BANDS_FILENAME, NUM_DOCS_META_KEY)?
+        .parse()
+        .map_err(|err| corrupt(format!("invalid {NUM_DOCS_META_KEY}: {err}")))?;
+    if num_docs != signatures.num_rows() {
+        return Err(corrupt(format!(
+            "bands file records {num_docs} documents but {SIGNATURES_FILENAME} has {} rows",
+            signatures.num_rows()
+        )));
+    }
+    let page_table_buffer: u32 =
+        metadata_value(metadata, BANDS_FILENAME, PAGE_TABLE_BUFFER_META_KEY)?
+            .parse()
+            .map_err(|err| corrupt(format!("invalid {PAGE_TABLE_BUFFER_META_KEY}: {err}")))?;
+    Ok(ValidatedFiles {
+        bands,
+        signatures,
+        signatures_version,
+        page_rows,
+        page_table_buffer,
+        num_docs,
+        params,
+    })
+}
+
+/// Stored settings and signature count of a native MinHash LSH segment.
+pub struct MinHashScanSummary {
+    pub num_hashes: u64,
+    pub num_bands: u64,
+    pub shingle_size: u64,
+    pub num_signatures: u64,
+}
+
+/// Inspect validated file metadata without opening the band page table.
+pub async fn read_minhash_scan_summary(
+    store: &dyn IndexStore,
+    details: &prost_types::Any,
+) -> Result<Option<MinHashScanSummary>> {
+    let files = match open_validated_files(store, details).await {
+        Err(Error::NotSupported { .. }) => return Ok(None),
+        result => result?,
+    };
+    Ok(Some(MinHashScanSummary {
+        num_hashes: u64::from(files.params.num_hashes),
+        num_bands: u64::from(files.params.num_bands),
+        shingle_size: u64::from(files.params.shingle_size),
+        num_signatures: files.num_docs as u64,
+    }))
+}
+
 impl MinHashLshIndex {
     pub async fn load(
         store: Arc<dyn IndexStore>,
@@ -274,55 +372,17 @@ impl MinHashLshIndex {
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         cache: &LanceCache,
     ) -> Result<Arc<Self>> {
-        let params = MinHashLshIndexParams::from_details_any(details)?;
-        let (bands, signatures) = futures::try_join!(
-            store.open_index_file(BANDS_FILENAME),
-            store.open_index_file(SIGNATURES_FILENAME)
-        )?;
-
-        let bands_version = check_index_file(
-            bands.as_ref(),
-            BANDS_FILENAME,
-            |_| BANDS_SCHEMA.clone(),
-            &params,
-        )?;
-        let signatures_version = check_index_file(
-            signatures.as_ref(),
-            SIGNATURES_FILENAME,
-            |row_addr_domain| signatures_schema(params.num_hashes as i32, row_addr_domain),
-            &params,
-        )?;
-        if bands_version != signatures_version {
-            return Err(Error::corrupt_file_named(
-                SIGNATURES_FILENAME,
-                format!(
-                    "format version {signatures_version} does not match {BANDS_FILENAME}'s version {bands_version}"
-                ),
-            ));
-        }
+        let ValidatedFiles {
+            bands,
+            signatures,
+            signatures_version,
+            page_rows,
+            page_table_buffer,
+            num_docs,
+            params,
+        } = open_validated_files(store.as_ref(), details).await?;
         let results_are_row_addresses = signatures_version >= MINHASH_LSH_ROW_ADDR_DOMAIN_VERSION;
-
-        let metadata = &bands.schema().metadata;
         let corrupt = |message: String| Error::corrupt_file_named(BANDS_FILENAME, message);
-        let page_rows: usize = metadata_value(metadata, BANDS_FILENAME, PAGE_ROWS_META_KEY)?
-            .parse()
-            .map_err(|err| corrupt(format!("invalid {PAGE_ROWS_META_KEY}: {err}")))?;
-        if page_rows == 0 {
-            return Err(corrupt(format!("{PAGE_ROWS_META_KEY} must be positive")));
-        }
-        let num_docs: usize = metadata_value(metadata, BANDS_FILENAME, NUM_DOCS_META_KEY)?
-            .parse()
-            .map_err(|err| corrupt(format!("invalid {NUM_DOCS_META_KEY}: {err}")))?;
-        if num_docs != signatures.num_rows() {
-            return Err(corrupt(format!(
-                "bands file records {num_docs} documents but {SIGNATURES_FILENAME} has {} rows",
-                signatures.num_rows()
-            )));
-        }
-        let page_table_buffer: u32 =
-            metadata_value(metadata, BANDS_FILENAME, PAGE_TABLE_BUFFER_META_KEY)?
-                .parse()
-                .map_err(|err| corrupt(format!("invalid {PAGE_TABLE_BUFFER_META_KEY}: {err}")))?;
         let page_table = bands.read_global_buffer(page_table_buffer).await?;
         if page_table.len() % 8 != 0 {
             return Err(corrupt(format!(

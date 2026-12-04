@@ -14,13 +14,14 @@ use std::num::{NonZero, NonZeroU32};
 use std::ops::Range;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Instant;
 use tokio::sync::Notify;
 
 use lance_core::memory::{Component, register_component};
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::utils::parse::str_is_truthy;
+use lance_core::utils::request_planner::RequestPlanner;
 use lance_core::{Error, Result};
 
 use crate::object_store::ObjectStore;
@@ -611,6 +612,18 @@ struct IoTask {
     extra_stats: Option<Arc<dyn IoStatsRecorder>>,
 }
 
+fn validate_buffered_ranges(ranges: &[Range<u64>]) -> Result<()> {
+    if let Some(range) = ranges
+        .iter()
+        .find(|range| range.start > range.end || range.end - range.start > isize::MAX as u64)
+    {
+        return Err(Error::invalid_input(format!(
+            "I/O request range {range:?} cannot be read into a single buffer"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_read_length(
     file_path: &Path,
     requested_range: &Range<u64>,
@@ -674,13 +687,12 @@ impl IoTask {
         if to_read.start == to_read.end {
             Ok(Bytes::new())
         } else {
-            let range = to_read.start as usize..to_read.end as usize;
+            let range = to_read.clone();
             let bytes_fut = match extra_stats {
                 Some(stats) if stats.records_cloud_reader_attempts() => {
-                    reader.get_range_with_stats(range, stats)
+                    reader.get_range_with_stats_u64(range, stats)
                 }
-                None => reader.get_range(range),
-                Some(_) => reader.get_range(range),
+                _ => reader.get_range_u64(range),
             };
             IOPS_COUNTER.fetch_add(1, Ordering::Release);
             let num_bytes = to_read.end - to_read.start;
@@ -1044,9 +1056,42 @@ impl Drop for Response {
     }
 }
 
-/// Bytes [`SchedulerConfig::max_bandwidth`] allows per I/O thread, sized to hold one
-/// storage page of the largest size we write.
+/// One large storage page for callers explicitly sizing per-slot buffers.
 const MAX_BANDWIDTH_BYTES_PER_IO_THREAD: u64 = 32 * 1024 * 1024;
+
+fn automatic_io_buffer_bytes(memory_limit: Option<u64>) -> u64 {
+    // Leave room for concurrent reads, decode buffers, and caches. The lower
+    // bound admits a large page and the upper bound preserves the cloud scan
+    // window on machines with at least 64 GiB available to the process.
+    let mib = 1 << 20;
+    memory_limit.map_or(256 * mib, |limit| (limit / 32).clamp(32 * mib, 2048 * mib))
+}
+
+// A new scheduler reuses a recent observation. Read operations use the
+// budget stored in their scheduler and never consult the sampler.
+const BUDGET_SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[derive(Default)]
+struct AutomaticIoBudget(Mutex<Option<(Instant, u64)>>);
+
+impl AutomaticIoBudget {
+    fn get(
+        &self,
+        clock: impl FnOnce() -> Instant,
+        read_limit: impl FnOnce() -> Option<u64>,
+    ) -> u64 {
+        let mut sample = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = clock();
+        if let Some((sampled_at, bytes)) = *sample
+            && now.duration_since(sampled_at) < BUDGET_SAMPLE_INTERVAL
+        {
+            return bytes;
+        }
+        let bytes = automatic_io_buffer_bytes(read_limit());
+        *sample = Some((now, bytes));
+        bytes
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct SchedulerConfig {
@@ -1080,15 +1125,20 @@ impl SchedulerConfig {
         }
     }
 
-    /// Configuration that should generally maximize bandwidth (not trying to save RAM
-    /// at all).  We assume a max page size of 32MiB and then allow 32MiB per I/O thread
-    pub fn max_bandwidth(store: &ObjectStore) -> Self {
-        Self::new(Self::max_bandwidth_bytes(store.io_parallelism()))
+    /// Automatic read-ahead budget for a new scheduler. Calls within one
+    /// second reuse the most recent observation of the process's cgroup limit.
+    pub fn default_io_buffer_bytes() -> u64 {
+        static BUDGET: LazyLock<AutomaticIoBudget> = LazyLock::new(AutomaticIoBudget::default);
+        BUDGET.get(Instant::now, lance_core::memory::cgroup_memory_limit_bytes)
     }
 
-    /// The byte budget [`Self::max_bandwidth`] would give a store with this I/O parallelism,
-    /// for callers that must reason about it without holding the store — to divide it between
-    /// several schedulers, say.
+    /// Select the process default read-ahead budget.
+    pub fn max_bandwidth(_store: &ObjectStore) -> Self {
+        Self::new(Self::default_io_buffer_bytes())
+    }
+
+    /// An explicit per-slot budget allowing a large storage page per request.
+    /// Kept for callers that select both a slot count and its associated budget.
     pub fn max_bandwidth_bytes(io_parallelism: usize) -> u64 {
         MAX_BANDWIDTH_BYTES_PER_IO_THREAD
             .saturating_mul(io_parallelism.max(1) as u64)
@@ -1192,6 +1242,11 @@ impl ScanScheduler {
         scheduler
     }
 
+    /// Configured read-ahead budget in bytes, with zero disabling backpressure.
+    pub fn io_buffer_size(&self) -> u64 {
+        self.io_buffer_size
+    }
+
     /// Bytes this scheduler admitted for reading that its callers have not
     /// received yet. Priority reads can take it past the I/O buffer size, and
     /// reads that bypass backpressure are not counted. A scheduler without an
@@ -1232,7 +1287,7 @@ impl ScanScheduler {
         };
         let reader = self
             .object_store
-            .open_with_size(path, file_size_bytes as usize)
+            .open_with_size_u64(path, file_size_bytes)
             .await?;
         let block_size = self.object_store.block_size() as u64;
         let max_iop_size = self.object_store.max_iop_size();
@@ -1245,6 +1300,7 @@ impl ScanScheduler {
             bypass_backpressure: false,
             extra_stats: None,
             metadata_read_size: None,
+            request_planner: None,
         })
     }
 
@@ -1279,6 +1335,7 @@ impl ScanScheduler {
             bypass_backpressure: false,
             extra_stats: None,
             metadata_read_size: None,
+            request_planner: None,
         }
     }
 
@@ -1416,13 +1473,12 @@ impl ScanScheduler {
                     // admission even if BestEffort polls the result later.
                     IOPS_COUNTER.fetch_add(1, Ordering::Release);
                     let num_bytes = requested_range.end - requested_range.start;
-                    let range = requested_range.start as usize..requested_range.end as usize;
+                    let range = requested_range.clone();
                     let bytes_fut = match task_stats {
                         Some(stats) if stats.records_cloud_reader_attempts() => {
-                            reader.get_range_with_stats(range, stats)
+                            reader.get_range_with_stats_u64(range, stats)
                         }
-                        None => reader.get_range(range),
-                        Some(_) => reader.get_range(range),
+                        _ => reader.get_range_u64(range),
                     }
                     .inspect(move |_| {
                         BYTES_READ_COUNTER.fetch_add(num_bytes, Ordering::Release);
@@ -1502,7 +1558,16 @@ impl ScanScheduler {
         priority: u128,
         bypass_backpressure: bool,
     ) -> impl Future<Output = Result<Vec<Bytes>>> + Send + use<> {
-        self.submit_request_with_stats(reader, request, priority, bypass_backpressure, None)
+        match validate_buffered_ranges(&request) {
+            Ok(()) => Either::Right(self.submit_request_with_stats(
+                reader,
+                request,
+                priority,
+                bypass_backpressure,
+                None,
+            )),
+            Err(error) => Either::Left(std::future::ready(Err(error))),
+        }
     }
 
     pub fn stats(&self) -> ScanStats {
@@ -1549,6 +1614,9 @@ pub struct FileScheduler {
     /// scheduler's global totals.  Used to measure per-scope I/O.
     extra_stats: Option<Arc<dyn IoStatsRecorder>>,
     metadata_read_size: Option<NonZero<usize>>,
+    /// When set, a request's ranges become reads by this planner's plan
+    /// instead of by merging ranges at most `block_size` apart.
+    request_planner: Option<Arc<RequestPlanner>>,
 }
 
 fn is_close_together(range1: &Range<u64>, range2: &Range<u64>, block_size: u64) -> bool {
@@ -1559,6 +1627,52 @@ fn is_close_together(range1: &Range<u64>, range2: &Range<u64>, block_size: u64) 
 
 fn is_overlapping(range1: &Range<u64>, range2: &Range<u64>) -> bool {
     range1.start < range2.end && range2.start < range1.end
+}
+
+/// Merges sorted ranges that are at most `block_size` apart into one read.
+fn coalesce_requests(request: &[Range<u64>], block_size: u64) -> Vec<Range<u64>> {
+    let mut merged_requests = Vec::with_capacity(request.len());
+    if let Some((first, rest)) = request.split_first() {
+        let mut curr_interval = first.clone();
+        for req in rest {
+            if is_close_together(&curr_interval, req, block_size) {
+                curr_interval.end = curr_interval.end.max(req.end);
+            } else {
+                merged_requests.push(curr_interval);
+                curr_interval = req.clone();
+            }
+        }
+        merged_requests.push(curr_interval);
+    }
+    merged_requests
+}
+
+/// The reads `planner` plans for sorted ranges. Overlapping ranges share bytes
+/// at no cost, so they are planned as their union; touching ranges stay apart
+/// for the planner to decide. A request with an empty range, or one the
+/// planner rejects, falls back to [`coalesce_requests`].
+fn planned_requests(
+    planner: &RequestPlanner,
+    request: &[Range<u64>],
+    block_size: u64,
+) -> Vec<Range<u64>> {
+    if request.len() < 2 || request.iter().any(Range::is_empty) {
+        return coalesce_requests(request, block_size);
+    }
+    let mut intervals: Vec<Range<u64>> = Vec::with_capacity(request.len());
+    for range in request {
+        match intervals.last_mut() {
+            Some(last) if range.start < last.end => last.end = last.end.max(range.end),
+            _ => intervals.push(range.clone()),
+        }
+    }
+    match planner.plan(&intervals) {
+        Ok(plan) => plan.ranges,
+        Err(err) => {
+            log::warn!("request planner failed, coalescing ranges instead: {err}");
+            coalesce_requests(request, block_size)
+        }
+    }
 }
 
 impl FileScheduler {
@@ -1591,6 +1705,10 @@ impl FileScheduler {
         // The final priority is a combination of the row offset and the file number
         let priority = ((self.base_priority as u128) << 64) + priority as u128;
 
+        if let Err(error) = validate_buffered_ranges(&request) {
+            return Either::Left(std::future::ready(Err(error)));
+        }
+
         if let Some((range_index, ranges)) = request
             .windows(2)
             .enumerate()
@@ -1604,39 +1722,25 @@ impl FileScheduler {
             )))));
         }
 
-        let mut merged_requests = Vec::with_capacity(request.len());
-
-        if !request.is_empty() {
-            let mut curr_interval = request[0].clone();
-
-            for req in request.iter().skip(1) {
-                if is_close_together(&curr_interval, req, self.block_size) {
-                    curr_interval.end = curr_interval.end.max(req.end);
-                } else {
-                    merged_requests.push(curr_interval);
-                    curr_interval = req.clone();
-                }
-            }
-
-            merged_requests.push(curr_interval);
-        }
+        let merged_requests = match &self.request_planner {
+            Some(planner) => planned_requests(planner, &request, self.block_size),
+            None => coalesce_requests(&request, self.block_size),
+        };
 
         let mut updated_requests = Vec::with_capacity(merged_requests.len());
         for req in merged_requests {
             if req.is_empty() {
                 updated_requests.push(req);
             } else {
-                let num_requests = (req.end - req.start).div_ceil(self.max_iop_size);
-                let bytes_per_request = (req.end - req.start) / num_requests;
+                let len = req.end - req.start;
+                let num_requests = len.div_ceil(self.max_iop_size.min(isize::MAX as u64));
+                let bytes_per_request = len / num_requests;
+                let remainder = len % num_requests;
+                let mut start = req.start;
                 for i in 0..num_requests {
-                    let start = req.start + i * bytes_per_request;
-                    let end = if i == num_requests - 1 {
-                        // Last request is a bit bigger due to rounding
-                        req.end
-                    } else {
-                        start + bytes_per_request
-                    };
+                    let end = start + bytes_per_request + u64::from(i < remainder);
                     updated_requests.push(start..end);
+                    start = end;
                 }
             }
         }
@@ -1664,15 +1768,17 @@ impl FileScheduler {
             while (updated_index < updated_requests.len()) && (orig_index < request.len()) {
                 let updated_range = &updated_requests[updated_index];
                 let orig_range = &request[orig_index];
-                let byte_offset = updated_range.start as usize;
 
-                if is_overlapping(updated_range, orig_range) {
+                if orig_range.is_empty() {
+                    final_bytes.push(Bytes::new());
+                    orig_index += 1;
+                } else if is_overlapping(updated_range, orig_range) {
                     // We need to undo the coalescing and splitting done earlier
-                    let start = orig_range.start as usize - byte_offset;
+                    let start = (orig_range.start - updated_range.start) as usize;
                     if orig_range.end <= updated_range.end {
                         // The original range is fully contained in the updated range, can do
                         // zero-copy slice
-                        let end = orig_range.end as usize - byte_offset;
+                        let end = (orig_range.end - updated_range.start) as usize;
                         final_bytes.push(bytes_vec[updated_index].slice(start..end));
                     } else {
                         // The original read was split into multiple requests, need to copy
@@ -1723,6 +1829,7 @@ impl FileScheduler {
             bypass_backpressure: self.bypass_backpressure,
             extra_stats: self.extra_stats.clone(),
             metadata_read_size: self.metadata_read_size,
+            request_planner: self.request_planner.clone(),
         }
     }
 
@@ -1785,6 +1892,22 @@ impl FileScheduler {
         }
     }
 
+    /// Returns a copy of this scheduler that turns the ranges of each request
+    /// into the reads `planner` plans (see
+    /// [`lance_core::utils::request_planner`]) instead of merging ranges at
+    /// most `block_size` apart.
+    ///
+    /// As with [`Self::with_block_size`], every requested range still
+    /// receives exactly its bytes; only the number and size of the reads
+    /// change. Reads larger than the object store's maximum I/O size are still
+    /// split.
+    pub fn with_request_planner(&self, planner: Arc<RequestPlanner>) -> Self {
+        Self {
+            request_planner: Some(planner),
+            ..self.clone()
+        }
+    }
+
     /// Returns a copy of this scheduler that bypasses backpressure for all requests.
     ///
     /// This should be used for indirect I/O (e.g. fetching items after decoding offsets) where
@@ -1819,10 +1942,23 @@ impl FileScheduler {
     pub fn reader(&self) -> &Arc<dyn Reader> {
         &self.reader
     }
+
+    /// Largest single read this scheduler issues; larger requests are split.
+    pub fn max_iop_size(&self) -> u64 {
+        self.max_iop_size
+    }
+
+    /// Whether the underlying store reads with direct I/O. See
+    /// [`ObjectStore::is_direct_io`].
+    pub fn is_direct_io(&self) -> bool {
+        self.root.object_store.is_direct_io()
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::os::unix::fs::FileExt;
     use std::{
         collections::{HashMap, VecDeque},
         io,
@@ -1830,6 +1966,9 @@ mod tests {
     };
 
     use futures::poll;
+    use lance_core::utils::request_planner::{
+        RequestPlannerConfig, RequestTimeModel, RequestTimeSegment,
+    };
     use lance_core::utils::tempfile::TempObjFile;
     use rand::RngCore;
     use rstest::rstest;
@@ -1847,6 +1986,60 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn resampled_io_budget_tracks_limit_changes() {
+        let origin = Instant::now();
+        let sampler = AutomaticIoBudget::default();
+        let mib = 1 << 20;
+        let mut count = 0;
+        for (ms, limit, expected, samples) in [
+            (0, None, 256, 1),
+            (999, Some(4096 * mib), 256, 1),
+            (1000, Some(4096 * mib), 128, 2),
+            (2000, Some(2048 * mib), 64, 3),
+            (3000, Some(8192 * mib), 256, 4),
+            (4000, None, 256, 5),
+        ] {
+            let bytes = sampler.get(
+                || origin + Duration::from_millis(ms),
+                || {
+                    count += 1;
+                    limit
+                },
+            );
+            assert_eq!((bytes, count), (expected * mib, samples));
+        }
+    }
+
+    #[test]
+    fn resampled_io_budget_shares_one_refresh() {
+        let origin = Instant::now();
+        let sampler = AutomaticIoBudget::default();
+        let before = SchedulerConfig::new(sampler.get(|| origin, || Some(4 << 30)));
+        let start = std::sync::Barrier::new(16);
+        let probes = AtomicU64::new(0);
+        let poll_time = origin + BUDGET_SAMPLE_INTERVAL;
+        std::thread::scope(|s| {
+            for _ in 0..16 {
+                s.spawn(|| {
+                    start.wait();
+                    let bytes = sampler.get(
+                        || poll_time,
+                        || {
+                            probes.fetch_add(1, Ordering::Relaxed);
+                            Some(2 << 30)
+                        },
+                    );
+                    assert_eq!(SchedulerConfig::new(bytes).io_buffer_size_bytes, 64 << 20);
+                });
+            }
+        });
+        assert_eq!(probes.load(Ordering::Relaxed), 1);
+        assert_eq!(before.io_buffer_size_bytes, 128 << 20);
+        assert_eq!(SchedulerConfig::new(0).io_buffer_size_bytes, 0);
+        assert_eq!(SchedulerConfig::new(123).io_buffer_size_bytes, 123);
+    }
 
     fn make_task(priority: u128, bypass_backpressure: bool) -> IoTask {
         IoTask {
@@ -2267,8 +2460,56 @@ mod tests {
         }
         // The scheduler the gap was set on keeps the store's block size.
         let iops_before = scheduler.stats().iops;
-        file_scheduler.submit_request(reads, 0).await.unwrap();
+        file_scheduler
+            .submit_request(reads.clone(), 0)
+            .await
+            .unwrap();
         assert_eq!(scheduler.stats().iops - iops_before, 2);
+
+        // A request planner replaces gap coalescing. Under the S3 surrogate a
+        // read's fixed cost dwarfs 100KB of transfer, so one read wins. When
+        // each byte costs a millisecond, only the serial objective (P = 1)
+        // still merges the touching pair, which saves one fixed cost.
+        let byte_bound = RequestTimeModel::try_new(vec![RequestTimeSegment {
+            overhead_ms: 1.0,
+            ms_per_byte: 1.0,
+        }])
+        .unwrap();
+        for (config, expected_iops) in [
+            (RequestPlannerConfig::default(), 1),
+            (
+                RequestPlannerConfig {
+                    request_time: byte_bound.clone(),
+                    ..Default::default()
+                },
+                4,
+            ),
+            (
+                RequestPlannerConfig {
+                    parallelism: 1.0,
+                    request_time: byte_bound,
+                    ..Default::default()
+                },
+                3,
+            ),
+        ] {
+            let iops_before = scheduler.stats().iops;
+            let planner = Arc::new(RequestPlanner::try_new(config.clone()).unwrap());
+            let bytes = file_scheduler
+                .with_request_planner(planner)
+                .submit_request(reads.clone(), 0)
+                .await
+                .unwrap();
+            for (range, bytes) in reads.iter().zip(&bytes) {
+                let expected = &some_data[range.start as usize..range.end as usize];
+                assert_eq!(bytes, expected, "config={config:?} range={range:?}");
+            }
+            assert_eq!(
+                scheduler.stats().iops - iops_before,
+                expected_iops,
+                "config={config:?}"
+            );
+        }
     }
 
     #[rstest]
@@ -2282,6 +2523,10 @@ mod tests {
         #[case] ranges: Vec<Range<u64>>,
         #[values(0, 4, 256 * 1024, u64::MAX)] gap: u64,
         #[values(false, true)] use_lite_scheduler: bool,
+        // `Some(rate)` plans the reads with a 1 ms fixed cost and `rate` ms
+        // per byte instead of coalescing by `gap`: 0 merges every range into
+        // one read, 1 never reads a gap.
+        #[values(None, Some(0.0), Some(1.0))] planned_ms_per_byte: Option<f64>,
     ) {
         let path = Path::parse("overlapping-ranges").unwrap();
         let source = (0_u8..64).collect::<Vec<_>>();
@@ -2299,6 +2544,19 @@ mod tests {
             .await
             .unwrap()
             .with_block_size(gap);
+        if let Some(ms_per_byte) = planned_ms_per_byte {
+            let request_time = RequestTimeModel::try_new(vec![RequestTimeSegment {
+                overhead_ms: 1.0,
+                ms_per_byte,
+            }])
+            .unwrap();
+            let planner = RequestPlanner::try_new(RequestPlannerConfig {
+                request_time,
+                ..Default::default()
+            })
+            .unwrap();
+            file_scheduler = file_scheduler.with_request_planner(Arc::new(planner));
+        }
         // Preserve the production split/reassembly boundary with a tiny fixture.
         file_scheduler.max_iop_size = 16;
 
@@ -2324,6 +2582,92 @@ mod tests {
             last_slice.as_ref(),
             &source[first.start as usize + 1..first.end as usize]
         );
+    }
+
+    #[cfg(unix)]
+    #[rstest]
+    #[case::standard(false)]
+    #[case::lite(true)]
+    #[tokio::test]
+    async fn scheduled_ranges_cross_4gib(#[case] use_lite_scheduler: bool) {
+        let boundary = 1u64 << 32;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().write_all_at(b"HEAD", 0).unwrap();
+        file.as_file()
+            .write_all_at(b"abcdefghijk", boundary - 3)
+            .unwrap();
+        let (store, path) = ObjectStore::from_uri(file.path().to_str().unwrap())
+            .await
+            .unwrap();
+        let scheduler = ScanScheduler::new(
+            store,
+            SchedulerConfig {
+                use_lite_scheduler: Some(use_lite_scheduler),
+                ..SchedulerConfig::default_for_testing()
+            },
+        );
+        let stats = Arc::new(RangeTransformStats::default());
+        let mut file_scheduler = scheduler
+            .open_file(&path, &CachedFileSize::new(boundary + 8))
+            .await
+            .unwrap()
+            .with_io_stats(stats.clone());
+        assert_eq!(
+            file_scheduler.reader().size_u64().await.unwrap(),
+            boundary + 8
+        );
+        // Force both splitting and slicing a coalesced request across the boundary.
+        file_scheduler.max_iop_size = 4;
+        let bytes = file_scheduler
+            .submit_request(
+                vec![
+                    boundary - 3..boundary + 8,
+                    boundary..boundary,
+                    boundary..boundary + 2,
+                    boundary + 2..boundary + 5,
+                ],
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            bytes,
+            vec![
+                Bytes::from_static(b"abcdefghijk"),
+                Bytes::new(),
+                Bytes::from_static(b"de"),
+                Bytes::from_static(b"fgh")
+            ]
+        );
+        let physical = stats.physical.lock().unwrap();
+        assert_eq!(physical.len(), 3);
+        assert!(
+            physical.iter().all(|r| r.end - r.start <= 4),
+            "{physical:?}"
+        );
+    }
+
+    #[rstest]
+    #[case::reversed(Range { start: 42, end: 41 })]
+    #[case::too_large(0..isize::MAX as u64 + 1)]
+    #[tokio::test]
+    async fn invalid_buffered_range_is_rejected_before_scheduling(#[case] range: Range<u64>) {
+        let store = Arc::new(ObjectStore::memory());
+        let path = Path::from("test");
+        let reader: Arc<dyn Reader> = store.open(&path).await.unwrap().into();
+        let scheduler = ScanScheduler::new(store, SchedulerConfig::default_for_testing());
+        let file = scheduler.open_reader(reader.clone());
+        for error in [
+            file.submit_single(range.clone(), 0).await.unwrap_err(),
+            scheduler
+                .submit_request(reader, vec![range.clone()], 0, false)
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(matches!(error, Error::InvalidInput { .. }));
+            assert!(error.to_string().contains(&format!("{range:?}")), "{error}");
+        }
+        assert_eq!(scheduler.stats().iops, 0);
     }
 
     #[rstest]
@@ -3750,6 +4094,15 @@ mod tests {
             .expect("two reads should reach the barrier")
             .unwrap();
         assert_eq!(max_in_flight.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn automatic_io_budget_respects_container_memory() {
+        let mib = 1 << 20;
+        assert_eq!(automatic_io_buffer_bytes(None), 256 * mib);
+        assert_eq!(automatic_io_buffer_bytes(Some(256 * mib)), 32 * mib);
+        assert_eq!(automatic_io_buffer_bytes(Some(16 * 1024 * mib)), 512 * mib);
+        assert_eq!(automatic_io_buffer_bytes(Some(u64::MAX)), 2 * 1024 * mib);
     }
 
     #[tokio::test]

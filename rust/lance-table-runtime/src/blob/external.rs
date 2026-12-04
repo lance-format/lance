@@ -5,8 +5,8 @@ use std::{collections::HashSet, sync::Arc};
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
-use arrow_array::{Array, ArrayRef, RecordBatch};
-use arrow_buffer::ArrowNativeType;
+use arrow_array::{Array, ArrayRef, GenericListArray, OffsetSizeTrait, RecordBatch};
+use arrow_buffer::{BooleanBufferBuilder, NullBuffer};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField};
 use lance_arrow::FieldExt;
 use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry, uri_to_url};
@@ -125,6 +125,34 @@ pub(super) fn arrow_field_contains_blob_v2(field: &ArrowField) -> bool {
         }
         _ => false,
     }
+}
+
+/// The items of `list` that belong to a live, non-null row; items outside
+/// every such row's offsets are dead. `None` means every item is live.
+#[doc(hidden)]
+pub fn live_list_items<O: OffsetSizeTrait>(
+    list: &GenericListArray<O>,
+    live: Option<&NullBuffer>,
+) -> Option<NullBuffer> {
+    let rows = NullBuffer::union(live, list.nulls());
+    let offsets = list.offsets();
+    let items = list.values().len();
+    let first = offsets[0].as_usize();
+    let last = offsets[offsets.len() - 1].as_usize();
+    if rows.is_none() && first == 0 && last == items {
+        return None;
+    }
+    let mut builder = BooleanBufferBuilder::new(items);
+    builder.append_n(first, false);
+    for (row, bounds) in offsets.windows(2).enumerate() {
+        let row_live = match &rows {
+            Some(rows) => rows.is_valid(row),
+            None => true,
+        };
+        builder.append_n(bounds[1].as_usize() - bounds[0].as_usize(), row_live);
+    }
+    builder.append_n(items - last, false);
+    Some(NullBuffer::new(builder.finish()))
 }
 
 pub(super) fn collect_external_blob_uris(
@@ -247,14 +275,10 @@ pub(super) fn collect_external_blob_uris(
         }
         ArrowDataType::List(child) => {
             let list_array = array.as_list::<i32>();
-            let mut child_selection = vec![false; list_array.values().len()];
-            for (row_idx, is_selected) in selected_rows.iter().copied().enumerate() {
-                if is_selected && list_array.is_valid(row_idx) {
-                    let start = list_array.value_offsets()[row_idx].as_usize();
-                    let end = list_array.value_offsets()[row_idx + 1].as_usize();
-                    child_selection[start..end].fill(true);
-                }
-            }
+            let child_selection =
+                live_list_items(list_array, Some(&NullBuffer::from(selected_rows)))
+                    .map(|live| live.iter().collect::<Vec<_>>())
+                    .unwrap_or_else(|| vec![true; list_array.values().len()]);
             let child_path = format!("{}.{}", field_path, child.name());
             collect_external_blob_uris(
                 child,
@@ -266,14 +290,10 @@ pub(super) fn collect_external_blob_uris(
         }
         ArrowDataType::LargeList(child) => {
             let list_array = array.as_list::<i64>();
-            let mut child_selection = vec![false; list_array.values().len()];
-            for (row_idx, is_selected) in selected_rows.iter().copied().enumerate() {
-                if is_selected && list_array.is_valid(row_idx) {
-                    let start = list_array.value_offsets()[row_idx].as_usize();
-                    let end = list_array.value_offsets()[row_idx + 1].as_usize();
-                    child_selection[start..end].fill(true);
-                }
-            }
+            let child_selection =
+                live_list_items(list_array, Some(&NullBuffer::from(selected_rows)))
+                    .map(|live| live.iter().collect::<Vec<_>>())
+                    .unwrap_or_else(|| vec![true; list_array.values().len()]);
             let child_path = format!("{}.{}", field_path, child.name());
             collect_external_blob_uris(
                 child,
@@ -340,9 +360,21 @@ pub async fn validate_updated_external_blob_references(
 
     let mut validated_uris = HashSet::new();
     for (field_path, uri) in external_uris {
-        if validated_uris.insert(uri.clone())
-            && resolver.resolve_external_uri(&uri).await?.is_none()
-        {
+        if !validated_uris.insert(uri.clone()) {
+            continue;
+        }
+        let resolved = resolver
+            .resolve_external_uri(&uri)
+            .await
+            .map_err(|error| match error {
+                // Resolver input errors, such as an unknown scheme, do not name the URI.
+                Error::InvalidInput { .. } => Error::invalid_input(format!(
+                    "External blob URI '{}' in field '{}' cannot be resolved: {}",
+                    uri, field_path, error
+                )),
+                error => error,
+            })?;
+        if resolved.is_none() {
             return Err(Error::invalid_input(format!(
                 "External blob URI '{}' in field '{}' is outside registered external bases (dataset root is not allowed)",
                 uri, field_path
@@ -371,7 +403,9 @@ mod tests {
     use lance_table::format::BasePath;
 
     use super::*;
+    use arrow_array::Int32Array;
     use arrow_array::types::{UInt8Type, UInt32Type};
+    use arrow_buffer::{OffsetBuffer, ScalarBuffer};
     use arrow_schema::Schema;
     use async_trait::async_trait;
     use lance_core::{
@@ -658,5 +692,42 @@ mod tests {
             blobs[0].as_ref().unwrap().read().await.unwrap().as_ref(),
             b"outside"
         );
+    }
+
+    fn assert_live_list_items<O: OffsetSizeTrait>() {
+        let item = Arc::new(ArrowField::new("item", ArrowDataType::Int32, true));
+        let offsets = [0, 2, 4, 5, 7].map(O::usize_as).to_vec();
+        // Row 1 is null but keeps the non-empty range [2, 4).
+        let list = GenericListArray::<O>::new(
+            item,
+            OffsetBuffer::new(ScalarBuffer::from(offsets)),
+            Arc::new(Int32Array::from_iter_values(0..7)),
+            Some(NullBuffer::from(vec![true, false, true, true])),
+        );
+        let live = |nulls: Option<NullBuffer>| nulls.map(|nulls| nulls.iter().collect::<Vec<_>>());
+
+        assert_eq!(
+            live(live_list_items(&list, None)),
+            Some(vec![true, true, false, false, true, true, true])
+        );
+
+        // The slice keeps rows 1 and 2, so only the items of row 2 stay live.
+        let sliced = list.slice(1, 2);
+        assert_eq!(
+            live(live_list_items(&sliced, None)),
+            Some(vec![false, false, false, false, true, false, false])
+        );
+
+        let parent = NullBuffer::from(vec![true, true, false, true]);
+        assert_eq!(
+            live(live_list_items(&list, Some(&parent))),
+            Some(vec![true, true, false, false, false, true, true])
+        );
+    }
+
+    #[test]
+    fn test_live_list_items_marks_only_items_of_live_rows() {
+        assert_live_list_items::<i32>();
+        assert_live_list_items::<i64>();
     }
 }

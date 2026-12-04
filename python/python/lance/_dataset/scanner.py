@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import copy
 import operator
+import sys
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
     Dict,
+    Generator,
     Iterable,
     Iterator,
     List,
@@ -23,6 +25,7 @@ from typing import (
 )
 
 import pyarrow as pa
+import pyarrow.compute as pc
 from pyarrow import RecordBatch, Schema
 
 from ..dependencies import _check_for_numpy
@@ -162,7 +165,9 @@ def _snapshot_scanner_builder(builder: "ScannerBuilder") -> Dict[str, Any]:
             return value
 
     return {
-        key: snapshot_value(value)
+        key: tuple(value)
+        if key == "_fragments" and value is not None
+        else snapshot_value(value)
         for key, value in vars(builder).items()
         if key != "ds"
     }
@@ -573,17 +578,23 @@ def _build_vector_search_query(
     refine_factor: int, optional
         The refine factor for the search.
     quantized_refine_factor: int, optional
-        For an IVF_RQ flat index, overfetch this many one-bit candidates per
-        requested result and rerank them using the most accurate stored RQ data.
-        Indexed candidates do not read their original vectors. Unindexed fragments
-        and stale overlay rows still use flat fallback and may read original vectors.
-        With ``distance_range``, selected partitions use Accurate RQ search directly
-        so the range applies before top-k truncation.
+        Use stored IVF_RQ or SQ8 data without reading indexed original vectors.
+        IVF_RQ overfetches this many one-bit candidates per result and reranks
+        with its most accurate stored RQ data. IVF_SQ uses its native eight-bit
+        scan directly. IVF_HNSW_SQ expands the graph candidate pool and reuses
+        graph search distances at the native eight-bit precision. Explicit ``ef``
+        must cover ``k * quantized_refine_factor * refine_factor`` (missing factors
+        are 1). Its default grows with that budget. The factor must be positive.
+        Bounds apply before truncation. Exact refinement remains optional and
+        reads original vectors, as do unindexed fragments and stale overlays.
+        Legacy indices, other quantizers and multivectors are unsupported.
     use_index: bool, default True
         Whether to use the index for the search.
     ef: int, optional
         Beam width for HNSW search. Defaults to ``1.5 * k * refine_factor``,
         with a partition-size dependent floor, up to 256 for million-row graphs.
+        IVF_HNSW_SQ quantized refinement includes ``quantized_refine_factor``
+        in the candidate budget before applying the floor.
     query_parallelism: int, optional
         Maximum partition-search concurrency for a single vector query.
         The default is 0. Value 0 uses the automatic policy, which currently
@@ -598,7 +609,7 @@ def _build_vector_search_query(
         0.1, 0.25 and 0.5 target 80%, 90% and 95% mean partition-routing recall,
         respectively. Intermediate budgets interpolate geometrically between
         these anchors. These empirical targets do not guarantee end-to-end
-        Recall@k. Hamming and larger k retain uncalibrated interpolation.
+        Recall@k. Larger k extrapolates the float-metric probe budgets.
         Later expansion to find enough candidates is unchanged. This is
         independent of approx_mode, ef and refinement, and is not a recall
         guarantee. When supplied, effort ignores nprobes, including an explicit
@@ -792,7 +803,7 @@ class ScannerBuilder:
         self._batch_readahead: Optional[int] = None
         self._fragment_readahead: Optional[int] = None
         self._scan_in_order = True
-        self._fragments = None
+        self._fragments: Optional[list[LanceFragment]] = None
         self._index_segments = None
         self._with_row_id = False
         self._with_row_address = False
@@ -801,9 +812,11 @@ class ScannerBuilder:
         self._full_text_query = None
         self._use_scalar_index = None
         self._ignored_scalar_indices = None
+        self._ordered_index = None
         self._include_deleted_rows = None
         self._scan_stats_callback: Optional[Callable[[ScanStatistics], None]] = None
         self._strict_batch_size = False
+        self._ordered_results = True
         self._orderings = None
         self._disable_scoring_autoprojection = False
         self._substrait_aggregate = None
@@ -827,6 +840,13 @@ class ScannerBuilder:
             setter = getattr(self, key, None)
             if setter is None:
                 raise ValueError(f"Unknown option {key}")
+            if (
+                key == "filter"
+                and isinstance(value, dict)
+                and ("expr_filter" in value or "search_filter" in value)
+            ):
+                setter(value)
+                continue
             if isinstance(value, dict):
                 setter(**value)
             else:
@@ -940,19 +960,29 @@ class ScannerBuilder:
     def filter(
         self,
         filter: Union[
-            str, pa.compute.Expression, FullTextQuery, VectorSearchQuery, dict
+            str, pa.compute.Expression, FullTextQuery, VectorSearchQuery, dict[str, Any]
         ],
+        *,
+        index_name: Optional[str] = None,
     ) -> ScannerBuilder:
         """
         Add a filter to the scanner.
 
         :param filter: The filter to apply.  This can be a string, a pyarrow compute
             expression, a FullTextQuery, a VectorSearchQuery, or a dictionary.
+        :param index_name: Logical FTS index to use for a FullTextQuery filter.
+            A dictionary can supply this alongside ``search_filter``. The named
+            index must match every query field and its document granularity.
+            Omitting the name uses the default FTS index.
 
         :return: The scanner builder.
         """
+        if index_name is not None and not isinstance(filter, (FullTextQuery, dict)):
+            raise ValueError("index_name is only supported for a full-text filter")
         if isinstance(filter, FullTextQuery):
-            self._search_filter = PySearchFilter.from_full_text_query(filter.inner)
+            self._search_filter = PySearchFilter.from_full_text_query(
+                filter.inner, index_name=index_name
+            )
         elif isinstance(filter, VectorSearchQuery):
             self._search_filter = PySearchFilter.from_vector_search_query(
                 filter.inner()
@@ -962,13 +992,18 @@ class ScannerBuilder:
         elif isinstance(filter, pa.compute.Expression):
             self._substrait_filter = _serialize_expression(filter, self.ds._ds.schema)
         else:
+            if index_name is not None and filter.get("index_name") is not None:
+                raise ValueError("index_name must be supplied only once")
+            index_name = filter.get("index_name", index_name)
+            search_filter = filter.get("search_filter")
+            if index_name is not None and not isinstance(search_filter, FullTextQuery):
+                raise ValueError("index_name is only supported for a full-text filter")
             expr_filter = filter.get("expr_filter")
             if expr_filter is not None:
                 self.filter(expr_filter)
 
-            search_filter = filter.get("search_filter")
             if search_filter is not None:
-                self.filter(search_filter)
+                self.filter(search_filter, index_name=index_name)
 
         return self
 
@@ -1061,12 +1096,16 @@ class ScannerBuilder:
         return self
 
     def ignored_scalar_indices(self, index_names: Iterable[str]) -> ScannerBuilder:
-        """Ignore named scalar indices from expression-filter planning.
+        """Ignore named scalar indices from expression-filter planning and ordered
+        reads.
 
         Other scalar indices remain eligible, and the original filter is still
         evaluated. Names that do not identify an available scalar index have no
         effect. This option is ignored when scalar indices are disabled with
         :meth:`use_scalar_index`.
+
+        An ignored index never serves an ordered read for :meth:`order_by`. See
+        :meth:`ordered_index`.
 
         Inverted index names are also honored for expression filters such as
         ``contains_tokens``, which fall back to evaluating the function without
@@ -1085,6 +1124,28 @@ class ScannerBuilder:
         self._ignored_scalar_indices = index_names
         return self
 
+    def ordered_index(self, mode: str) -> ScannerBuilder:
+        """
+        Set whether a B-tree index may be read in key order to serve ``order_by``
+
+        With ``"auto"``, the default, a scan with a limit that orders by one column
+        with a B-tree index reads that index in key order and stops after
+        ``offset + limit`` live rows, instead of sorting every row.  This applies
+        when the scan has no filter or a filter that the same index answers
+        exactly.  An index named in :meth:`ignored_scalar_indices` never serves
+        the read.  ``"off"`` always sorts.  ``"required"`` plans as ``"auto"``
+        does, but when the scan cannot serve ``order_by`` from an index, it raises
+        ``ValueError`` instead of sorting.  The message says why, for example that
+        the scan has no limit.  Under ``"auto"`` and ``"off"``,
+        ``explain_plan(verbose=True)`` prints the same reason after the plan.
+        Under ``"required"``, ``explain_plan`` raises the same ``ValueError`` that
+        planning does.  A scan without ``order_by`` is not affected.
+        Names are case-insensitive, and the scanner rejects any other name with a
+        ``ValueError``.  Other uses of scalar indices are not affected.
+        """
+        self._ordered_index = mode
+        return self
+
     def with_fragments(
         self, fragments: Optional[Iterable[LanceFragment]]
     ) -> ScannerBuilder:
@@ -1097,19 +1158,14 @@ class ScannerBuilder:
         :meth:`nearest` and :meth:`with_index_segments`.
         See :meth:`LanceDataset.scanner` for a mixed-search example.
         """
-        if fragments is not None:
-            inner_fragments = []
-            for f in fragments:
-                if isinstance(f, LanceFragment):
-                    inner_fragments.append(f._fragment)
-                else:
-                    raise TypeError(
-                        f"fragments must be an iterable of LanceFragment. "
-                        f"Got {type(f)} instead."
-                    )
-            fragments = inner_fragments
-
-        self._fragments = fragments
+        scope = None if fragments is None else list(fragments)
+        for fragment in scope or ():
+            if not isinstance(fragment, LanceFragment):
+                raise TypeError(
+                    f"fragments must be an iterable of LanceFragment. "
+                    f"Got {type(fragment)} instead."
+                )
+        self._fragments = scope
         return self
 
     def with_index_segments(
@@ -1179,6 +1235,8 @@ class ScannerBuilder:
         ef: int, optional
             Beam width for HNSW search. Defaults to ``1.5 * k * refine_factor``,
             with a partition-size dependent floor, up to 256 for million-row graphs.
+            IVF_HNSW_SQ quantized refinement includes ``quantized_refine_factor``
+            in the candidate budget before applying the floor.
         query_parallelism: int, optional
             Maximum partition-search concurrency for a single vector query.
             The default is 0. Value 0 uses the automatic policy, which
@@ -1194,7 +1252,7 @@ class ScannerBuilder:
             0.1, 0.25 and 0.5 target 80%, 90% and 95% mean partition-routing recall,
             respectively. Intermediate budgets interpolate geometrically between
             these anchors. These empirical targets do not guarantee end-to-end
-            Recall@k. Hamming and larger k retain uncalibrated interpolation.
+            Recall@k. Larger k extrapolates the float-metric probe budgets.
             Later expansion to find enough candidates is unchanged. This is
             independent of approx_mode, ef and refinement, and is not a recall
             guarantee. When supplied, effort ignores nprobes, including an explicit
@@ -1209,15 +1267,17 @@ class ScannerBuilder:
             ``normal`` uses the default balance, and ``accurate`` favors higher
             recall and may increase latency.
         quantized_refine_factor: int, optional
-            For an IVF_RQ flat index, overfetch this many one-bit candidates per
-            requested result and rerank them with the index's most accurate stored
-            RQ representation. Unlike ``refine_factor``, indexed candidates do not
-            read their original vectors. Unindexed fragments and stale overlay rows
-            still use flat fallback and may read original vectors. The two stages can
-            be combined; exact refinement remains the final stage and reads original
-            vectors for its candidates. With ``distance_range``, selected partitions
-            use Accurate RQ search directly so the range applies before top-k
-            truncation.
+            Use stored IVF_RQ or SQ8 data without reading indexed original vectors.
+            IVF_RQ overfetches one-bit candidates and reranks with its most accurate
+            stored representation. IVF_SQ uses its native eight-bit scan directly.
+            IVF_HNSW_SQ expands the graph candidate pool and reuses graph search
+            distances at the native eight-bit precision. Explicit ``ef`` must cover
+            ``k * quantized_refine_factor * refine_factor`` (missing factors are 1).
+            The default grows with that budget. The factor must be positive.
+            Bounds apply before truncation. Combining with ``refine_factor`` adds
+            final exact refinement and reads original vectors for its candidates.
+            Unindexed fragments and stale overlays also read original vectors.
+            Other quantizers, legacy indices and multivectors are unsupported.
         refine_column, refine_q, refine_metric: optional
             Supply all three to rerank ``k * refine_factor`` coarse candidates
             using another Float32 fixed-size vector column. ``refine_q`` must
@@ -1328,6 +1388,8 @@ class ScannerBuilder:
         self,
         query: str | FullTextQuery,
         columns: Optional[List[str]] = None,
+        *,
+        index_name: Optional[str] = None,
     ) -> ScannerBuilder:
         """
         Filter rows by full text searching. *Experimental API*,
@@ -1342,14 +1404,32 @@ class ScannerBuilder:
             If Query, the query object to search for,
             and the `columns` parameter will be ignored.
         columns : list of str, optional
-            The columns to search in. If None, search in all indexed columns.
+            The columns to search in. If None, search in all indexed columns,
+            or the named index's field when ``index_name`` is supplied.
+        index_name : str, optional
+            Select a logical FTS index. All query leaves must target its field
+            and use compatible document granularity. A missing or incompatible
+            name raises an error. For ordinary FTS retrieval, unindexed rows
+            use the selected index's analyzer unless ``fast_search`` is enabled.
+            When reranking vector candidates, FTS scans all candidates with
+            that analyzer regardless of FTS index coverage or ``fast_search``.
+            Omitting the name preserves default selection: the first compatible
+            index in snapshot metadata order, including indices with empty
+            coverage. Calling this method again replaces the query and name.
+
+        Examples
+        --------
+        .. code-block:: python
+
+            builder.full_text_search("hello", index_name="text_raw")
         """
-        if isinstance(query, FullTextQuery):
+        if isinstance(query, FullTextQuery) and index_name is None:
             self._full_text_query = query.inner
         else:
             self._full_text_query = {
-                "query": query,
-                "columns": columns,
+                "query": query.inner if isinstance(query, FullTextQuery) else query,
+                "columns": None if isinstance(query, FullTextQuery) else columns,
+                "index_name": index_name,
             }
         return self
 
@@ -1428,6 +1508,11 @@ class ScannerBuilder:
         self._orderings = normalized_orderings
         return self
 
+    def ordered_results(self, ordered: bool) -> ScannerBuilder:
+        """Require score-ordered results for vector or full-text searches."""
+        self._ordered_results = ordered
+        return self
+
     def disable_scoring_autoprojection(self, disable: bool = True) -> ScannerBuilder:
         self._disable_scoring_autoprojection = disable
         return self
@@ -1450,8 +1535,13 @@ class ScannerBuilder:
         return self
 
     def to_scanner(self) -> LanceScanner:
-        # Blob exports replay the scan and resolve row addresses on this snapshot.
+        # Fragment tags and blob exports must use the same snapshot as the scan.
         dataset = copy.copy(self.ds)
+        fragments = (
+            None
+            if self._fragments is None
+            else [fragment._fragment for fragment in self._fragments]
+        )
         scanner = dataset._ds.scanner(
             self._columns,
             self._columns_with_transform,
@@ -1467,7 +1557,7 @@ class ScannerBuilder:
             self._batch_readahead,
             self._fragment_readahead,
             self._scan_in_order,
-            self._fragments,
+            fragments,
             self._index_segments,
             self._with_row_id,
             self._with_row_address,
@@ -1488,6 +1578,8 @@ class ScannerBuilder:
             self._row_addr_allowlist,
             self._row_addr_blocklist,
             self._minhash_query,
+            self._ordered_results,
+            self._ordered_index,
         )
         return LanceScanner(scanner, dataset, _snapshot_scanner_builder(self))
 
@@ -1605,23 +1697,82 @@ class LanceScanner(pa.dataset.Scanner):
         """The schema with which batches will be read from fragments."""
         return self._ds.schema
 
-    def scan_batches(self):
-        """
-        Consume a Scanner in record batches with corresponding fragments.
+    def scan_batches(self) -> Generator[pa.dataset.TaggedRecordBatch, None, None]:
+        """Stream batches tagged with the fragments that supplied their rows.
+
+        A batch spanning several fragments is split into contiguous runs in
+        scan order. Close the iterator to release the reader if stopping early.
 
         Returns
         -------
         record_batches : iterator of TaggedRecordBatch
+
+        Raises
+        ------
+        ValueError
+            If an explicit fragment scope contains conflicting descriptors for
+            the same fragment ID or the dataset's default scope contains
+            duplicate fragment IDs.
+        NotImplementedError
+            If the scan produces aggregate rows without a source fragment.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> ds = lance.write_dataset(
+        ...     pa.table({"id": [1, 2]}), "memory://", max_rows_per_file=1
+        ... )
+        >>> [tagged.fragment.fragment_id for tagged in ds.scanner().scan_batches()]
+        [0, 1]
         """
-        lst = []
-        reader = self.to_reader()
-        while True:
-            batch = reader.read_next_batch()
-            if batch is None:
-                reader.close()
-                break
-            lst.append(batch)
-        return lst
+        fragments: dict[int, LanceFragment] = {}
+        for fragment in (self._snapshot or {}).get("_fragments") or ():
+            fragment_id = fragment.fragment_id
+            previous = fragments.setdefault(fragment_id, fragment)
+            if previous is not fragment and (
+                previous._ds.uri != fragment._ds.uri
+                or previous._ds.version != fragment._ds.version
+                or previous.metadata.to_json() != fragment.metadata.to_json()
+            ):
+                raise ValueError(
+                    f"scan_batches received conflicting fragment descriptors for ID "
+                    f"{fragment_id}"
+                )
+
+        scanner, fragment_id_column = self._scanner._with_fragment_id()
+        reader = scanner.to_pyarrow()
+        try:
+            fragment_id_index = reader.schema.get_field_index(fragment_id_column)
+            if fragment_id_index < 0:
+                raise RuntimeError("scan_batches expected a source fragment column")
+
+            for batch in reader:
+                runs = pc.run_end_encode(
+                    batch.column(fragment_id_index), run_end_type=pa.int64()
+                )
+                projected = batch.remove_column(fragment_id_index)
+                start = 0
+                for end, fragment_id in zip(
+                    runs.run_ends.to_pylist(), runs.values.to_pylist()
+                ):
+                    if fragment_id is None:
+                        raise RuntimeError(
+                            "scan_batches encountered a null fragment ID"
+                        )
+                    if fragment_id not in fragments:
+                        fragment = self._ds.get_fragment(fragment_id)
+                        if fragment is None:
+                            raise RuntimeError(
+                                f"scan_batches could not find fragment {fragment_id}"
+                            )
+                        fragments[fragment_id] = fragment
+                    yield pa.dataset.TaggedRecordBatch(
+                        projected.slice(start, end - start), fragments[fragment_id]
+                    )
+                    start = end
+        finally:
+            reader.close()
 
     def take(self, indices):
         """Select rows of data by their position in the scan results.
@@ -1698,7 +1849,17 @@ class LanceScanner(pa.dataset.Scanner):
         -------
         Table
         """
-        return self.to_table()[:num_rows]
+        if type(self) is not LanceScanner:
+            # Subclasses can customize the table or reader used by head.
+            return self.to_table()[:num_rows]
+        if num_rows is None:
+            return self.to_table()
+        stop = operator.index(num_rows)
+        if stop < 0:
+            return self.to_table()[:stop]
+        if stop >= sys.maxsize:
+            return self.to_table()
+        return self._scanner.to_pyarrow(stop).read_all()
 
     def count_rows(self) -> int:
         """Count rows matching the scanner filter.

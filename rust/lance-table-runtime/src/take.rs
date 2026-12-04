@@ -240,7 +240,19 @@ impl Table {
         }
         let row_addrs = match selection {
             TakeSelection::Indices(indices) => {
-                Cow::Owned(row_offsets_to_row_addresses(&self.get_fragments(), indices).await?)
+                let row_addrs =
+                    row_offsets_to_row_addresses(&self.get_fragments(), indices).await?;
+                if let Some(position) = row_addrs
+                    .iter()
+                    .position(|&addr| addr == RowAddress::TOMBSTONE_ROW)
+                {
+                    return Err(Error::invalid_input(format!(
+                        "take index {} is out of bounds for a table with {} rows",
+                        indices[position],
+                        self.count_rows().await?
+                    )));
+                }
+                Cow::Owned(row_addrs)
             }
             TakeSelection::RowIds(row_ids) => self.resolve_row_ids(row_ids, options).await?,
             TakeSelection::RowAddresses(row_addrs) => Cow::Borrowed(row_addrs),
@@ -260,9 +272,7 @@ impl Table {
         let mut fragment_concurrency = store.io_parallelism();
         if let Some(io_parallelism) = options.io_parallelism {
             fragment_concurrency = fragment_concurrency.min(io_parallelism.get() as usize);
-            let config = SchedulerConfig::new(SchedulerConfig::max_bandwidth_bytes(
-                io_parallelism.get() as usize,
-            ));
+            let config = SchedulerConfig::max_bandwidth(store);
             read_config = read_config.with_scan_scheduler(ScanScheduler::new_with_io_parallelism(
                 store.clone(),
                 config,

@@ -40,8 +40,7 @@ use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 
 use crate::dataset::rowids::{
-    row_id_index_for_translation, translate_row_id_plain_mask_to_row_addrs,
-    translate_row_id_treemap_to_row_addrs,
+    translate_row_id_plain_mask_to_row_addrs, translate_row_id_treemap_to_row_addrs,
 };
 use crate::dataset::{row_offsets_to_row_addresses, versions};
 use crate::datatypes::Schema;
@@ -51,13 +50,14 @@ use crate::io::exec::filtered_read::{
 };
 use crate::io::exec::scalar_index::{MaterializeIndexExec, ScalarIndexExec};
 use crate::io::exec::{
-    AddRowAddrExec, FilterPlan as ExprFilterPlan, LanceFilterExec, LancePushdownScanExec,
-    LanceScanConfig, LanceScanExec, Planner, RowAddrMaskFilterExec, ScanConfig, TakeExec, project,
+    AddRowAddrExec, FilterPlan as ExprFilterPlan, FragmentIdColumn, LanceFilterExec,
+    LancePushdownScanExec, LanceScanConfig, LanceScanExec, Planner, RowAddrMaskFilterExec,
+    ScanConfig, TakeExec, project,
 };
 use crate::{Error, Result};
 
 use super::{
-    DEFAULT_IO_BUFFER_SIZE, LEGACY_DEFAULT_FRAGMENT_READAHEAD, PlannedFilteredScan, Scanner,
+    LEGACY_DEFAULT_FRAGMENT_READAHEAD, PlannedFilteredScan, Scanner, default_io_buffer_size,
     validate_batch_size,
 };
 
@@ -129,7 +129,7 @@ impl TakeOperation {
     /// If a take expression is combined with some other filter via an AND then the remainder will be
     /// returned as well.  For example, `_rowid = 10` will return (take_op, None) and
     /// `_rowid = 10 AND x > 70` will return (take_op, Some(x > 70)).
-    pub(super) fn try_from_expr(expr: &Expr) -> Option<(Self, Option<Expr>)> {
+    pub(in crate::dataset) fn try_from_expr(expr: &Expr) -> Option<(Self, Option<Expr>)> {
         if let Expr::BinaryExpr(binary) = expr {
             match binary.op {
                 datafusion_expr::Operator::And => {
@@ -463,6 +463,10 @@ impl Scanner {
 
         if make_deletions_null {
             read_options = read_options.with_deleted_rows()?;
+            read_options.fragment_id_column = self
+                .fragment_id_column
+                .as_deref()
+                .map(FragmentIdColumn::new);
         }
 
         if self.fast_search && filter_plan.has_index_query() {
@@ -532,6 +536,7 @@ impl Scanner {
             None
         };
 
+        let fragment_id_column = read_options.fragment_id_column.clone();
         let plan: Arc<dyn ExecutionPlan> = Arc::new(FilteredReadExec::try_new(
             self.dataset.clone(),
             read_options,
@@ -563,6 +568,7 @@ impl Scanner {
         };
         let mut stale_options = FilteredReadOptions::new(take_projection)
             .with_physical_row_addr_prefilter(Arc::new(physical_rows));
+        stale_options.fragment_id_column = fragment_id_column;
         if let Some(fragments) = &self.fragments {
             stale_options = stale_options.with_fragments(Arc::new(fragments.clone()));
         }
@@ -642,21 +648,14 @@ impl Scanner {
         .boxed()
     }
 
-    // Convert genuine stable row ids into a take input, via the dataset's
-    // row-id index (a batched, amortized id -> address lookup) — the ids
-    // themselves are not a valid `FilteredReadExec` index input, since that
+    // Convert genuine stable row ids into a take input using fragment lookups.
+    // The ids themselves are not a valid `FilteredReadExec` index input, since that
     // node consumes row-address domain exclusively (see `mask_as_take_input`).
     async fn row_ids_as_take_input(
         &self,
         row_ids: RowAddrTreeMap,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        // No stable row ids: the id is the address, nothing to convert.
-        let addrs = match row_id_index_for_translation(&self.dataset).await? {
-            Some(row_id_index) => {
-                translate_row_id_treemap_to_row_addrs(row_id_index.as_ref(), &row_ids)?
-            }
-            None => row_ids,
-        };
+        let addrs = translate_row_id_treemap_to_row_addrs(&self.dataset, &row_ids).await?;
         self.mask_as_take_input(RowAddrMask::from_allowed(addrs))
             .await
     }
@@ -673,13 +672,7 @@ impl Scanner {
             return Ok(None);
         };
         Ok(Some(
-            match row_id_index_for_translation(&self.dataset).await? {
-                Some(row_id_index) => translate_row_id_plain_mask_to_row_addrs(
-                    row_id_index.as_ref(),
-                    external.clone(),
-                )?,
-                None => external.clone(),
-            },
+            translate_row_id_plain_mask_to_row_addrs(&self.dataset, external.clone()).await?,
         ))
     }
 
@@ -1121,7 +1114,7 @@ impl Scanner {
     }
 
     fn get_io_buffer_size(&self) -> u64 {
-        self.io_buffer_size.unwrap_or(*DEFAULT_IO_BUFFER_SIZE)
+        self.io_buffer_size.unwrap_or_else(default_io_buffer_size)
     }
 
     /// Create an Execution plan with a scan node
@@ -1175,12 +1168,20 @@ impl Scanner {
             file_reader_options: self.resolved_file_reader_options(),
             parallelism_cap: None,
         };
-        Arc::new(LanceScanExec::new(
+        let fragment_id_column = if options.with_make_deletions_null {
+            self.fragment_id_column
+                .as_deref()
+                .map(FragmentIdColumn::new)
+        } else {
+            None
+        };
+        Arc::new(LanceScanExec::new_with_fragment_id(
             self.dataset.clone(),
             fragments,
             range,
             projection,
             config,
+            fragment_id_column,
         ))
     }
 
