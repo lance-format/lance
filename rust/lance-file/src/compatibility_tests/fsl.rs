@@ -1737,22 +1737,107 @@ async fn integer_fsl_writer_wide_chunks(#[case] has_outlier: bool) {
 }
 
 #[rstest]
-#[case::dense_zipped(&[3, 256], Some("fullzip"), false, false)]
-#[case::dense_chunked(&[3, 256], Some("miniblock"), false, true)]
-#[case::sparse_compact(&[2048], None, true, false)]
-#[case::sparse_all_slots(&[1500], Some("sparse"), true, true)]
+#[case::u8_auto(DataType::UInt8, 32, false)]
+#[case::u16_auto(DataType::UInt16, 432, false)]
+#[case::u8_forced_chunked(DataType::UInt8, 32, true)]
+#[tokio::test]
+async fn integer_fsl_writer_sparse_wide_pixels(
+    #[case] data_type: DataType,
+    #[case] rows: usize,
+    #[case] force_chunked: bool,
+) {
+    const DIMENSION: usize = 1024;
+    let word_width = data_type.primitive_width().unwrap() * 8;
+    let full_width_bit = 1 << (word_width - 1);
+    let words = (0..rows).flat_map(|row| {
+        // Distinct materialized rows defeat the dictionary probe. Long runs
+        // make Chunked RLE competitive, so the expected route exercises the
+        // candidate restriction rather than relying on Flat winning on cost.
+        let word = if row % 4 == 2 {
+            full_width_bit | row
+        } else {
+            0
+        };
+        std::iter::repeat_n(word, DIMENSION)
+    });
+    let items: ArrayRef = match data_type {
+        DataType::UInt8 => Arc::new(PrimitiveArray::<UInt8Type>::from_iter_values(
+            words.map(|word| word as u8),
+        )),
+        DataType::UInt16 => Arc::new(PrimitiveArray::<UInt16Type>::from_iter_values(
+            words.map(|word| word as u16),
+        )),
+        _ => unreachable!(),
+    };
+    let validity = NullBuffer::from_iter((0..rows).map(|row| row % 4 == 2));
+    let mut metadata = HashMap::new();
+    if force_chunked {
+        metadata.insert(STRUCTURAL_ENCODING_META_KEY.into(), "miniblock".into());
+    }
+    let batch = integer_fsl_batch(
+        integer_fsl_array(&[DIMENSION as i32], items, &[Some(validity)]),
+        metadata,
+    );
+    let bytes = write_integer_fsl_file(&batch, CompressionParams::default()).await;
+    let fs = FsFixture::default();
+    let reader = open_current_fixture(&fs, &bytes).await.unwrap();
+    let [page] = reader.metadata().column_infos[0].page_infos.as_ref() else {
+        panic!("expected a single page for the pixel rows");
+    };
+    let (layout, values) = planar_values(page);
+    assert_eq!(layout.sparse().is_some(), !force_chunked);
+    match values {
+        pb23::value_plane::Codec::Chunked(chunked) if force_chunked => {
+            assert!(matches!(
+                fsl_leaf(chunked.compression.as_ref().unwrap(), &[DIMENSION as i32]),
+                Compression::Rle(_)
+            ));
+        }
+        pb23::value_plane::Codec::Zipped(zipped) if !force_chunked => {
+            assert_eq!(zipped.num_visible_items, (rows / 4) as u64);
+            assert_eq!(
+                zipped.compression,
+                Some(EncodingUtils::fsl(
+                    DIMENSION as u64,
+                    false,
+                    EncodingUtils::flat(word_width as u64, None),
+                )),
+            );
+            assert_eq!(
+                page.buffer_offsets_and_sizes[0].1,
+                (rows / 4 * DIMENSION * (word_width / 8)) as u64,
+            );
+        }
+        other => panic!("unexpected pixel value plane {other:?}"),
+    }
+    assert_reader_selections(&reader, &batch, 3..9, &[2, 3, 5, 8, 10]).await;
+}
+
+#[rstest]
+#[case::dense_zipped(&[3, 256], Some("fullzip"), false, false, false)]
+#[case::dense_chunked(&[3, 256], Some("miniblock"), false, true, false)]
+#[case::sparse_compact(&[2048], None, true, false, false)]
+#[case::sparse_nested_compact(&[3, 512], Some("sparse"), true, false, false)]
+#[case::sparse_nested_valid_high_bit(&[3, 512], Some("sparse"), true, false, true)]
+#[case::sparse_narrow(&[27], Some("sparse"), true, true, false)]
 #[tokio::test]
 async fn integer_fsl_writer_nulls(
     #[case] dimensions: &[i32],
     #[case] structural: Option<&str>,
     #[case] sparse: bool,
     #[case] chunked: bool,
+    #[case] has_valid_high_bit: bool,
 ) {
     let dimension = dimensions.iter().product::<i32>() as usize;
     let is_wide_sparse = sparse && !chunked;
-    // At 19 slots, compact Zipped buffers are smaller than full-slot MiniBlock
-    // buffers even though MiniBlock can store row 5's all-null items at zero bits.
-    let num_rows = if is_wide_sparse { 19 } else { ROWS };
+    let num_rows = if is_wide_sparse {
+        19
+    } else if sparse {
+        // Give narrow rows enough items per page to amortize Inline segment padding.
+        256
+    } else {
+        ROWS
+    };
     let row_validity = NullBuffer::from_iter((0..num_rows).map(|row| {
         if is_wide_sparse {
             [2, 5, 10].contains(&row)
@@ -1777,6 +1862,11 @@ async fn integer_fsl_writer_nulls(
             *word = u64::MAX;
         }
     }
+    if has_valid_high_bit {
+        let first_valid_word = words.iter_mut().find(|word| **word != u64::MAX).unwrap();
+        *first_valid_word |= 1 << 63;
+    }
+    let visible_rows = (num_rows - row_validity.null_count()) as u64;
     let items = Arc::new(UInt64Array::new(words.into(), Some(leaf_validity)));
     let array = integer_fsl_array(dimensions, items, &[Some(row_validity), inner_validity]);
     let metadata = structural
@@ -1800,9 +1890,20 @@ async fn integer_fsl_writer_nulls(
             assert_eq!(values.num_items, if sparse { 0 } else { num_rows as u64 });
         }
         pb23::value_plane::Codec::Zipped(values) if !chunked => {
-            let validity_bytes = dimension.div_ceil(8) + usize::from(dimensions.len() == 2);
-            assert_zipped_integer_leaf(values, dimensions, 64, 17, validity_bytes as u64);
-            let visible = if sparse { 3 } else { num_rows as u64 };
+            if has_valid_high_bit {
+                assert!(matches!(
+                    fsl_leaf(values.compression.as_ref().unwrap(), dimensions),
+                    Compression::Flat(flat) if flat.bits_per_value == 64,
+                ));
+            } else {
+                let validity_bytes = dimension.div_ceil(8) + usize::from(dimensions.len() == 2);
+                assert_zipped_integer_leaf(values, dimensions, 64, 17, validity_bytes as u64);
+            }
+            let visible = if sparse {
+                visible_rows
+            } else {
+                num_rows as u64
+            };
             assert_eq!(values.num_items, visible);
             assert_eq!(values.num_visible_items, visible);
         }
@@ -1843,8 +1944,11 @@ async fn integer_fsl_writer_inside_variable_list() {
     assert_reader_selections(&reader, &batch, 3..9, &[2, 3, 5, 8, 10]).await;
 }
 
+#[rstest]
+#[case::dense(false)]
+#[case::sparse_without_omitted_vectors(true)]
 #[tokio::test]
-async fn integer_fsl_writer_inline_inside_variable_list() {
+async fn integer_fsl_writer_inline_inside_variable_list(#[case] sparse: bool) {
     const DIMENSION: i32 = 1500;
     // Three 17-bit vectors take five segments in two mini-blocks, versus
     // six segments in fixed zip. The last list contains vectors from both chunks.
@@ -1852,8 +1956,19 @@ async fn integer_fsl_writer_inline_inside_variable_list() {
         .map(|index| (1 << 16) + index)
         .collect();
     let vectors = integer_fsl_array(&[DIMENSION], Arc::new(UInt64Array::from(words)), &[]);
+    let item = Field::new("item", vectors.data_type().clone(), true);
+    // The null variable list contains no vectors, so the sparse value
+    // writer still has all three FSL slots and can choose Inline.
+    let item = if sparse {
+        item.with_metadata(HashMap::from([(
+            STRUCTURAL_ENCODING_META_KEY.into(),
+            "sparse".into(),
+        )]))
+    } else {
+        item
+    };
     let list = ListArray::new(
-        Arc::new(Field::new("item", vectors.data_type().clone(), true)),
+        Arc::new(item),
         OffsetBuffer::new(ScalarBuffer::from(vec![0, 1, 1, 1, 3])),
         vectors,
         Some(NullBuffer::from(vec![true, false, true, true])),
@@ -1866,9 +1981,9 @@ async fn integer_fsl_writer_inline_inside_variable_list() {
         panic!("expected one page containing both chunks");
     };
     let (layout, values) = planar_values(page);
-    assert!(layout.sparse().is_none());
+    assert_eq!(layout.sparse().is_some(), sparse);
     let pb23::value_plane::Codec::Chunked(chunked) = values else {
-        panic!("expected dense mini-blocks for FSL list items, got {values:?}");
+        panic!("expected mini-blocks for FSL list items, got {values:?}");
     };
     assert_eq!(chunked.num_items, 3);
     assert_eq!(
@@ -2028,15 +2143,20 @@ async fn stable_integer_fsl_writer_bytes(#[case] version: ConcreteFileVersion) {
 }
 
 #[rstest]
-#[case::vocabulary_128k(17)]
-#[case::high_entropy(64)]
+#[case::vocabulary_128k(17, false)]
+#[case::sparse_vocabulary_128k(17, true)]
+#[case::high_entropy(64, false)]
 #[test_log::test(tokio::test)]
-async fn integer_fsl_writer_file_size(#[case] width: u32) {
+async fn integer_fsl_writer_file_size(#[case] width: u32, #[case] sparse: bool) {
     const ROWS: usize = 512;
     const DIMENSION: usize = 2048;
     let items = Arc::new(UInt64Array::from(integer_words(ROWS * DIMENSION, width)));
+    let validity = sparse.then(|| NullBuffer::from_iter((0..ROWS).map(|row| row % 4 == 2)));
+    let materialized_rows = validity
+        .as_ref()
+        .map_or(ROWS, |validity| ROWS - validity.null_count());
     let batch = integer_fsl_batch(
-        integer_fsl_array(&[DIMENSION as i32], items, &[]),
+        integer_fsl_array(&[DIMENSION as i32], items, &[validity]),
         HashMap::new(),
     );
     let mut flat = CompressionParams::default();
@@ -2055,7 +2175,8 @@ async fn integer_fsl_writer_file_size(#[case] width: u32) {
     let pages = &reader.metadata().column_infos[0].page_infos;
     assert!(pages.len() > 1);
     for page in pages.iter() {
-        let (_, values) = planar_values(page);
+        let (layout, values) = planar_values(page);
+        assert_eq!(layout.sparse().is_some(), sparse);
         let pb23::value_plane::Codec::Zipped(values) = values else {
             panic!("expected zipped token rows, got {values:?}");
         };
@@ -2073,15 +2194,16 @@ async fn integer_fsl_writer_file_size(#[case] width: u32) {
         }
         page_bytes += page.buffer_offsets_and_sizes[0].1;
     }
-    let bytes_per_token = file.len() as f64 / (ROWS * DIMENSION) as f64;
-    let flat_bytes_per_token = baseline.len() as f64 / (ROWS * DIMENSION) as f64;
+    let total_tokens = materialized_rows * DIMENSION;
+    let bytes_per_token = file.len() as f64 / total_tokens as f64;
+    let flat_bytes_per_token = baseline.len() as f64 / total_tokens as f64;
     log::info!(
         "UInt64[{DIMENSION}] {width}-bit workload: {} bytes written ({bytes_per_token:.6} B/token, {page_bytes} bytes of value buffers); Flat {} bytes ({flat_bytes_per_token:.6} B/token)",
         file.len(),
         baseline.len()
     );
     if width == 17 {
-        assert_eq!(page_bytes, (ROWS * DIMENSION * 17 / 8) as u64);
+        assert_eq!(page_bytes, (total_tokens * 17 / 8) as u64);
         assert!(
             (2.125..=2.2).contains(&bytes_per_token),
             "{bytes_per_token} bytes/token"
