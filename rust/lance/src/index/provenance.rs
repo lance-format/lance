@@ -17,8 +17,9 @@ use lance_core::datatypes::{Field, Schema as LanceSchema};
 use lance_core::utils::deletion::DeletionVector;
 use lance_index::frag_reuse::{CompactFragReuseIndex, FragReuseVersion};
 use lance_index::metrics::NoOpMetricsCollector;
+use lance_table::format::overlay::DataOverlayFile;
 use lance_table::format::overlay::staleness::{field_affects_index, overlay_affects_index};
-use lance_table::format::{DataFile, DeletionFile, Fragment, IndexMetadata, Manifest};
+use lance_table::format::{BasePath, DataFile, DeletionFile, Fragment, IndexMetadata, Manifest};
 use roaring::RoaringBitmap;
 
 use crate::dataset::transaction::{Operation, Transaction};
@@ -273,9 +274,8 @@ impl<'a> PhysicalDataFileIdentity<'a> {
 fn fragment_field_files<'a>(
     manifest: &'a Manifest,
     fragment: &'a Fragment,
-    indexed_field_ids: &HashSet<i32>,
+    indexed: &[i32],
 ) -> Option<HashMap<i32, PhysicalDataFileIdentity<'a>>> {
-    let indexed = indexed_field_ids.iter().copied().collect::<Vec<_>>();
     fragment
         .files
         .iter()
@@ -283,7 +283,7 @@ fn fragment_field_files<'a>(
             file.fields
                 .iter()
                 .enumerate()
-                .filter(|(_, field_id)| field_affects_index(**field_id, &indexed, &manifest.schema))
+                .filter(|(_, field_id)| field_affects_index(**field_id, indexed, &manifest.schema))
                 .map(|(position, field_id)| {
                     PhysicalDataFileIdentity::try_new(manifest, file, position)
                         .map(|identity| (*field_id, identity))
@@ -296,14 +296,13 @@ fn fragment_field_files<'a>(
 fn has_overlay_newer_than(
     fragment: &Fragment,
     version: u64,
-    indexed: &HashSet<i32>,
+    indexed: &[i32],
     schema: &LanceSchema,
 ) -> bool {
-    let indexed = indexed.iter().copied().collect::<Vec<_>>();
     fragment
         .overlays
         .iter()
-        .any(|overlay| overlay_affects_index(overlay, &indexed, version, schema))
+        .any(|overlay| overlay_affects_index(overlay, indexed, version, schema))
 }
 
 /// One version of the table, as the coverage check reads it. A [`Dataset`]
@@ -474,31 +473,143 @@ impl<'a, T: TableVersion> History<'a, T> {
     }
 }
 
-/// The overlays on `fragment` over `indexed` fields, as (version, base, path).
+/// Retain the overlay order, cell coverage and base binding. A restore can
+/// remove an overlay even when every remaining file predates the segment.
 fn indexed_overlays<'a>(
+    manifest: &'a Manifest,
     fragment: &'a Fragment,
-    indexed: &HashSet<i32>,
-    schema: &LanceSchema,
-) -> HashSet<(u64, Option<u32>, &'a str)> {
-    let indexed = indexed.iter().copied().collect::<Vec<_>>();
+    indexed: &'a [i32],
+) -> impl Iterator<Item = (&'a DataOverlayFile, Option<&'a BasePath>)> {
     fragment
         .overlays
         .iter()
-        .filter(|overlay| {
+        .filter(move |overlay| {
             overlay
                 .data_file
                 .fields
                 .iter()
-                .any(|field_id| field_affects_index(*field_id, &indexed, schema))
+                .any(|&id| id >= 0 && field_affects_index(id, indexed, &manifest.schema))
         })
-        .map(|overlay| {
+        .map(move |overlay| {
             (
-                overlay.committed_version,
-                overlay.data_file.base_id,
-                overlay.data_file.path.as_str(),
+                overlay,
+                overlay
+                    .data_file
+                    .base_id
+                    .and_then(|id| manifest.base_paths.get(&id)),
             )
         })
-        .collect()
+}
+
+/// Compare physical inputs to a covering field, independently of a publisher's
+/// segment version. Appends usually share their existing files and base bindings.
+fn same_field_files(
+    before: &Manifest,
+    then: &Fragment,
+    after: &Manifest,
+    now: &Fragment,
+    fields: &[i32],
+) -> bool {
+    if then.files == now.files && then.files.iter().all(|file| file.base_id.is_none()) {
+        return true;
+    }
+    let old = fragment_field_files(before, then, fields);
+    old.is_some() && old == fragment_field_files(after, now, fields)
+}
+
+/// The physical field inputs must still match on fragments that kept their
+/// IDs. A remap may also address a fragment under an intermediate or new ID;
+/// only a recorded, value-preserving rewrite can establish that connection.
+pub(super) async fn verified_field_fragments(
+    built: &Dataset,
+    current: &Dataset,
+    fields: &[i32],
+) -> Result<RoaringBitmap> {
+    let old_ids = built.fragment_bitmap();
+    let new_ids = current.fragment_bitmap();
+    let mut verified = old_ids.as_ref() & new_ids.as_ref();
+    for (pos, then) in built.fragments().iter().enumerate() {
+        let id = then.id as u32;
+        if !verified.contains(id) {
+            continue;
+        }
+        let now = current
+            .fragments()
+            .get(pos)
+            .filter(|f| f.id == then.id)
+            .or_else(|| current.find_fragment(then.id));
+        if !now.is_some_and(|now| {
+            same_field_files(&built.manifest, then, &current.manifest, now, fields)
+                && indexed_overlays(&built.manifest, then, fields).eq(indexed_overlays(
+                    &current.manifest,
+                    now,
+                    fields,
+                ))
+        }) {
+            verified.remove(id);
+        }
+    }
+
+    // Append-only changes need no history walk. New fragments are outside
+    // the physical file's build population until a rewrite traces them to it.
+    if !old_ids.is_subset(new_ids) && !new_ids.is_subset(old_ids) {
+        verified |= verified_rewrite_chain(built, current).await?;
+    }
+    Ok(verified)
+}
+
+/// A rewrite preserves its input rows' values and records their new fragment
+/// IDs. Keep the intermediate IDs too: deferred remaps can still name them.
+/// If a restore, value-changing write or missing transaction interrupts the
+/// proof, the caller can still use directly matching physical fragments.
+async fn verified_rewrite_chain(built: &Dataset, current: &Dataset) -> Result<RoaringBitmap> {
+    let mut live = built.fragment_bitmap().as_ref().clone();
+    let mut remapped = RoaringBitmap::new();
+    for version in built.manifest.version + 1..=current.manifest.version {
+        let tx = match current.read_transaction_by_version(version).await {
+            Ok(Some(tx)) => tx,
+            Ok(None) => return Ok(RoaringBitmap::new()),
+            Err(e) if e.is_not_found() || matches!(e, Error::DatasetNotFound { .. }) => {
+                return Ok(RoaringBitmap::new());
+            }
+            Err(e) => return Err(e),
+        };
+        match tx.operation {
+            Operation::Rewrite { groups, .. } => {
+                for group in groups {
+                    // Staged segments from different snapshots can each supply
+                    // part of a rewrite group. Keep their proven input IDs so
+                    // the merge can test the union for complete coverage.
+                    let mut complete = !group.old_fragments.is_empty();
+                    for old in group.old_fragments {
+                        let id = old.id as u32;
+                        if live.remove(id) {
+                            remapped.insert(id);
+                        } else {
+                            complete = false;
+                        }
+                    }
+                    if complete {
+                        for new in group.new_fragments {
+                            live.insert(new.id as u32);
+                            remapped.insert(new.id as u32);
+                        }
+                    }
+                }
+            }
+            Operation::Append { .. }
+            | Operation::CreateIndex { .. }
+            | Operation::Delete { .. }
+            | Operation::Project { .. }
+            | Operation::ReserveFragments { .. }
+            | Operation::UpdateConfig { .. }
+            | Operation::DataReplacement {
+                data_change: false, ..
+            } => {}
+            _ => return Ok(RoaringBitmap::new()),
+        }
+    }
+    Ok(remapped)
 }
 
 async fn revives_rows<T: TableVersion>(
@@ -527,11 +638,13 @@ async fn indexed_data_differs<T: TableVersion>(
     let (Some(then), Some(now)) = (before.fragment(fragment), after.fragment(fragment)) else {
         return Ok(true);
     };
-    let files_then = fragment_field_files(before.manifest(), then, indexed);
-    let schema = &after.manifest().schema;
-    if files_then.is_none()
-        || files_then != fragment_field_files(after.manifest(), now, indexed)
-        || indexed_overlays(then, indexed, schema) != indexed_overlays(now, indexed, schema)
+    let fields = indexed.iter().copied().collect::<Vec<_>>();
+    if !same_field_files(before.manifest(), then, after.manifest(), now, &fields)
+        || !indexed_overlays(before.manifest(), then, &fields).eq(indexed_overlays(
+            after.manifest(),
+            now,
+            &fields,
+        ))
     {
         return Ok(true);
     }
@@ -844,7 +957,9 @@ pub(crate) async fn prune_stale_segment_coverage(
                 dataset.schema(),
                 segment.fields(),
                 segment.covering_fields(),
-            )?;
+            )?
+            .into_iter()
+            .collect::<Vec<_>>();
             let mut stale_fragments = Vec::new();
             for fragment_id in segment.fragment_bitmap().iter() {
                 let historical_fragment = historical_fragments.get(&fragment_id);
@@ -868,17 +983,13 @@ pub(crate) async fn prune_stale_segment_coverage(
                 // A fragment the remap added may have no counterpart at
                 // this version to compare; the overlay check still applies.
                 let changed_files = historical_fragment.is_some_and(|historical_fragment| {
-                    let historical_files = fragment_field_files(
+                    !same_field_files(
                         &historical.manifest,
                         historical_fragment,
-                        &indexed_field_ids,
-                    );
-                    let current_files = fragment_field_files(
                         &dataset.manifest,
                         current_fragment,
                         &indexed_field_ids,
-                    );
-                    historical_files.is_none() || historical_files != current_files
+                    )
                 });
                 let changed_overlays = prune_newer_overlays
                     && has_overlay_newer_than(
@@ -926,8 +1037,11 @@ pub(crate) async fn prune_stale_segment_coverage(
 /// nothing is replayed: coverage is reconciled when the segments commit.
 pub(crate) async fn replay_staged_segments(
     dataset: &Dataset,
-    segments: Vec<IndexMetadata>,
+    mut segments: Vec<IndexMetadata>,
 ) -> Result<Vec<IndexMetadata>> {
+    for segment in &mut segments {
+        super::fts_covering::reconcile_staged_fields(dataset, segment).await?;
+    }
     let tagged = load_all_indices(dataset)
         .await?
         .iter()

@@ -1525,7 +1525,7 @@ fn has_legacy_row_id_domain(index_type: IndexType) -> bool {
     // `row_id_domain_version` to relabel a new segment with: MinHash LSH
     // never writes its row-id-domain layout at all, and Inverted's legacy
     // version depends on posting format and document granularity (see
-    // `InvertedIndexPlugin::relabel_as_row_id_domain`).
+    // `InvertedIndexPlugin::legacy_index_version`).
     matches!(index_type, IndexType::MinHashLsh | IndexType::Inverted)
         || super::scalar::row_id_domain_version(&index_type.to_string()).is_some()
 }
@@ -1863,7 +1863,18 @@ pub fn partition_dormant_vector_segments<'a>(
 
 /// Merge a list of provided unindexed data, with a specific number of previous indices
 /// into a new index, to improve the query performance.
-pub async fn merge_indices_with_unindexed_frags<'a>(
+pub fn merge_indices_with_unindexed_frags<'call, 'index: 'call>(
+    dataset: Arc<Dataset>,
+    old_indices: &'call [&'index IndexMetadata],
+    unindexed: &'call [Fragment],
+    options: &'call OptimizeOptions,
+) -> futures::future::BoxFuture<'call, Result<Option<IndexMergeResults<'index>>>> {
+    // The caller can drive this on a JVM thread. Keep the combined scalar and
+    // vector merge state out of the enclosing optimize task's poll frame.
+    merge_indices_impl(dataset, old_indices, unindexed, options).boxed()
+}
+
+async fn merge_indices_impl<'a>(
     dataset: Arc<Dataset>,
     old_indices: &[&'a IndexMetadata],
     unindexed: &[Fragment],
@@ -1912,12 +1923,12 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
             if !dormant_segments.is_empty() && !live_segments.is_empty() && !options.retrain {
                 // Optimize the live segments as usual; the dormant segments
                 // are superseded by whatever that produces.
-                let mut merged = Box::pin(merge_indices_with_unindexed_frags(
+                let mut merged = merge_indices_with_unindexed_frags(
                     dataset.clone(),
                     &live_segments,
                     unindexed,
                     options,
-                ))
+                )
                 .await?;
                 if let Some(results) = merged.as_mut() {
                     results.removed_indices.extend(dormant_segments);
@@ -2283,9 +2294,9 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
             }
             let params = super::scalar::load_scalar_segment_params(&dataset, reference).await?;
             let fts_params = serde_json::from_str(params.params.as_deref().unwrap_or("{}"))?;
-            // Every Inverted build now trains on row addresses; without
-            // stable row ids `build_scalar_index` relabels the result to a
-            // legacy version, where the two domains coincide anyway.
+            // Every Inverted build trains on row addresses. Without stable
+            // row ids the writer uses the legacy version and column name,
+            // since row ids and addresses coincide.
             let criteria = TrainingCriteria::new(TrainingOrdering::None).with_row_addr();
             let data = load_fts_training_data(
                 &dataset,
@@ -2389,7 +2400,11 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                             .iter()
                             .any(|segment| !segment.results_are_row_addrs());
                     if update_criteria.requires_old_data || legacy_domain_mismatch {
-                        let params = reference_index.derive_index_params()?;
+                        let params = super::scalar::inverted::covering_training_params(
+                            &dataset,
+                            reference_index.derive_index_params()?,
+                            &reference_idx.covering_fields,
+                        )?;
                         let resolved = resolved_fts.as_ref().ok_or_else(|| {
                             Error::internal(
                                 "Inverted index metadata did not resolve an FTS field".to_string(),
@@ -2560,13 +2575,23 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
 
                     let new_uuid = Uuid::new_v4();
                     let new_store = LanceIndexStore::from_dataset_for_new(&dataset, &new_uuid)?;
+                    let new_store = super::scalar::inverted::bind_document_columns(
+                        &dataset,
+                        new_store,
+                        &reference_idx.covering_fields,
+                    )
+                    .await?;
                     let (created_index, new_dataset_version) = if selected_indices.is_empty() {
                         (
                             super::scalar::build_scalar_index(
                                 dataset.as_ref(),
                                 &resolved.canonical_path,
                                 new_uuid,
-                                &reference_index.derive_index_params()?,
+                                &super::scalar::inverted::covering_training_params(
+                                    &dataset,
+                                    reference_index.derive_index_params()?,
+                                    &reference_idx.covering_fields,
+                                )?,
                                 true,
                                 None,
                                 Some((new_data_stream, update_criteria.data_criteria.clone())),

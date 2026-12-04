@@ -753,7 +753,8 @@ impl InvertedIndexBuilder {
         src_store: Arc<dyn IndexStore>,
         dest_store: &dyn IndexStore,
     ) -> Result<Vec<IndexFile>> {
-        self.remap_with(mapping.into(), src_store, dest_store).await
+        self.remap_with(mapping.into(), src_store, dest_store, &[])
+            .await
     }
 
     /// Remap through a translator whose payload may need reads, one
@@ -764,7 +765,7 @@ impl InvertedIndexBuilder {
         src_store: Arc<dyn IndexStore>,
         dest_store: &dyn IndexStore,
     ) -> Result<Vec<IndexFile>> {
-        self.remap_with(mapping.as_ref(), src_store, dest_store)
+        self.remap_with(mapping.as_ref(), src_store, dest_store, &[])
             .await
     }
 
@@ -773,6 +774,7 @@ impl InvertedIndexBuilder {
         mapping: RowAddrTranslatorRef<'_>,
         src_store: Arc<dyn IndexStore>,
         dest_store: &dyn IndexStore,
+        covered: &[i32],
     ) -> Result<Vec<IndexFile>> {
         validate_format_version_block_size(self.format_version, self.params.block_size)?;
         let target = self.partition_write_target();
@@ -788,6 +790,11 @@ impl InvertedIndexBuilder {
         // partition before loading the next so only one builder stays resident.
         for &part_id in &self.partitions {
             let reader = src_store.open_index_file(&doc_file_path(part_id)).await?;
+            let carried = (!covered.is_empty()).then(|| RemappedColumns {
+                reader: reader.clone(),
+                fields: covered,
+                removed: &[],
+            });
             let mut docs = DocSet::load(reader, false, None).await?;
             let resolved = mapping.resolve(docs.row_ids().iter().copied()).await?;
             if can_copy && docs.remap(&resolved).is_empty() {
@@ -812,6 +819,7 @@ impl InvertedIndexBuilder {
                             dest_store,
                             &docs,
                             &doc_dst,
+                            carried,
                         ),
                     )?;
                     files.extend([posting_file, token_file, doc_file]);
@@ -830,9 +838,22 @@ impl InvertedIndexBuilder {
             .await?;
             let format_version = part.remap_format(self.format_version, self.params.block_size)?;
             let mut builder = part.into_builder_for_format(format_version).await?;
-            builder.remap(&resolved).await?;
+            let removed = builder.remap_with(resolved.as_ref().into()).await?;
             drop(resolved);
-            files.extend(builder.write_to(dest_store, target).await?);
+            let schema = inverted_list_schema_for_version_with_block_size(
+                builder.with_position,
+                builder.format_version,
+                builder.block_size,
+            );
+            let carried = carried.map(|columns| RemappedColumns {
+                removed: &removed,
+                ..columns
+            });
+            files.extend(
+                builder
+                    .write_with_carried_docs(dest_store, target, schema, carried)
+                    .await?,
+            );
         }
         if self.fragment_mask.is_none() {
             files.push(self.write_metadata(dest_store, &self.partitions).await?);
@@ -1430,15 +1451,18 @@ impl InnerBuilder {
 
     /// Remap through an in-memory mapping (the legacy entry point).
     pub async fn remap(&mut self, mapping: &RowAddrRemap) -> Result<()> {
-        self.remap_with(mapping.into()).await
+        self.remap_with(mapping.into()).await.map(|_| ())
     }
 
     /// Remap through a translator whose payload may need reads.
     pub async fn remap_streaming(&mut self, mapping: &RowAddrTranslator) -> Result<()> {
-        self.remap_with(mapping.as_ref()).await
+        self.remap_with(mapping.as_ref()).await.map(|_| ())
     }
 
-    pub(crate) async fn remap_with(&mut self, mapping: RowAddrTranslatorRef<'_>) -> Result<()> {
+    pub(crate) async fn remap_with(
+        &mut self,
+        mapping: RowAddrTranslatorRef<'_>,
+    ) -> Result<Vec<u32>> {
         // One partition's documents are the unit of translation.
         let mapping = mapping.resolve(self.docs.row_ids().iter().copied()).await?;
         // for the docs, we need to remove the rows that are removed from the doc set,
@@ -1463,7 +1487,7 @@ impl InnerBuilder {
         // for the tokens, remap the token ids if any posting list is empty
         self.tokens.remap(&removed_token_ids);
 
-        Ok(())
+        Ok(removed)
     }
 
     async fn filter_old_data(&mut self, filter: &OldIndexDataFilter) -> Result<()> {
@@ -1625,6 +1649,17 @@ impl InnerBuilder {
         target: PartitionWriteTarget,
         schema: SchemaRef,
     ) -> Result<Vec<IndexFile>> {
+        self.write_with_carried_docs(store, target, schema, None)
+            .await
+    }
+
+    async fn write_with_carried_docs(
+        &mut self,
+        store: &dyn IndexStore,
+        target: PartitionWriteTarget,
+        schema: SchemaRef,
+        carried: Option<RemappedColumns<'_>>,
+    ) -> Result<Vec<IndexFile>> {
         let id = self.id;
         let with_position = self.with_position;
         let format_version = self.format_version;
@@ -1648,7 +1683,7 @@ impl InnerBuilder {
                 schema,
             ),
             Self::write_tokens_inner(id, token_set_format, tokens, store, &token_path),
-            Self::write_docs_inner(id, identity_column, store, &docs, &doc_path),
+            Self::write_docs_inner(id, identity_column, store, &docs, &doc_path, carried),
         )?;
         Ok(vec![posting_file, token_file, doc_file])
     }
@@ -1820,11 +1855,47 @@ impl InnerBuilder {
         store: &dyn IndexStore,
         docs: &DocSet,
         path: &str,
+        carried: Option<RemappedColumns<'_>>,
     ) -> Result<IndexFile> {
         log::info!("writing docs of partition {}", id);
         let batch = docs.to_batch(identity_column)?;
-        let mut writer = store.new_index_file(path, batch.schema()).await?;
-        writer.write_record_batch(batch).await?;
+        if let Some(carried) = carried {
+            let RemappedColumns {
+                reader,
+                removed,
+                fields,
+            } = carried;
+            return write_remapped_docs(
+                store,
+                path,
+                batch,
+                docs.total_tokens_num(),
+                reader,
+                removed,
+                fields,
+            )
+            .await;
+        }
+        let columns = store
+            .as_any()
+            .downcast_ref::<crate::scalar::lance_format::LanceIndexStore>()
+            .and_then(|store| store.fts_document_columns());
+        let schema = columns
+            .map(|columns| columns.schema(&batch.schema()))
+            .unwrap_or_else(|| batch.schema());
+        let mut writer = store.new_index_file(path, schema.clone()).await?;
+        if let Some(columns) = columns {
+            // Bound the payload read per worker, even for a large partition.
+            for offset in (0..batch.num_rows()).step_by(8192) {
+                let rows = (batch.num_rows() - offset).min(8192);
+                let enriched = columns
+                    .append(batch.slice(offset, rows), schema.clone())
+                    .await?;
+                writer.write_record_batch(enriched).await?;
+            }
+        } else {
+            writer.write_record_batch(batch).await?;
+        }
         writer
             .finish_with_metadata(HashMap::from([(
                 super::documents::TOTAL_TOKENS_KEY.to_owned(),
@@ -1832,6 +1903,86 @@ impl InnerBuilder {
             )]))
             .await
     }
+}
+
+struct RemappedColumns<'a> {
+    reader: Arc<dyn crate::scalar::IndexReader>,
+    removed: &'a [u32],
+    fields: &'a [i32],
+}
+
+/// The same removed ordinals that compact the postings compact their values.
+/// Read in bounded source ranges, so gaps never cause a whole payload to load.
+async fn write_remapped_docs(
+    store: &dyn IndexStore,
+    path: &str,
+    docs: RecordBatch,
+    total_tokens: u64,
+    reader: Arc<dyn crate::scalar::IndexReader>,
+    removed: &[u32],
+    fields: &[i32],
+) -> Result<IndexFile> {
+    if reader.num_rows() != docs.num_rows() + removed.len() {
+        return Err(Error::index(
+            "FTS remap document and posting populations differ",
+        ));
+    }
+    let declared = super::covering_document_fields(reader.schema(), fields).unwrap_or_default();
+    let mut out_fields = docs.schema().fields.to_vec();
+    let mut present = Vec::new();
+    let mut names = Vec::new();
+    for id in fields {
+        if let Some(&field) = declared.get(id) {
+            out_fields.push(Arc::new(arrow_schema::Field::from(field)));
+            present.push(id.to_string());
+            names.push(field.name.as_str());
+        }
+    }
+    let mut metadata = docs.schema().metadata.clone();
+    if !present.is_empty() {
+        metadata.insert("covering_field_ids".to_string(), present.join(","));
+        if let Some(source) = reader.schema().metadata.get(super::COVERING_SOURCE) {
+            metadata.insert(super::COVERING_SOURCE.into(), source.clone());
+        }
+    }
+    let schema = Arc::new(Schema::new_with_metadata(out_fields, metadata));
+    let mut writer = store.new_index_file(path, schema.clone()).await?;
+    let mut output_offset = 0;
+    let mut discarded = removed.iter().copied().peekable();
+    for start in (0..reader.num_rows()).step_by(8192) {
+        let end = (start + 8192).min(reader.num_rows());
+        let keep = arrow_array::BooleanArray::from_iter(
+            (start..end).map(|ordinal| Some(discarded.next_if_eq(&(ordinal as u32)).is_none())),
+        );
+        let count = keep.true_count();
+        if count == 0 {
+            continue;
+        }
+        let mut columns = docs.slice(output_offset, count).columns().to_vec();
+        if !names.is_empty() {
+            let values = reader.read_range(start..end, Some(&names)).await?;
+            for name in &names {
+                let value = values
+                    .column_by_name(name)
+                    .ok_or_else(|| Error::index("FTS remap lost a declared payload field"))?;
+                columns.push(if count == keep.len() {
+                    value.clone()
+                } else {
+                    arrow_select::filter::filter(value.as_ref(), &keep)?
+                });
+            }
+        }
+        writer
+            .write_record_batch(RecordBatch::try_new(schema.clone(), columns)?)
+            .await?;
+        output_offset += count;
+    }
+    writer
+        .finish_with_metadata(HashMap::from([(
+            super::documents::TOTAL_TOKENS_KEY.to_owned(),
+            total_tokens.to_string(),
+        )]))
+        .await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

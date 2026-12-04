@@ -3626,6 +3626,16 @@ class LanceDataset(pa.dataset.Dataset):
         """Validate and normalize a scalar-index request for the native
         ``create_index`` call.
         """
+        has_covering_option = "covering_columns" in kwargs or (
+            isinstance(index_type, IndexConfig)
+            and "covering_columns" in index_type.parameters
+        )
+        if has_covering_option and self._normalized_index_type(index_type) not in (
+            "INVERTED",
+            "FTS",
+        ):
+            raise ValueError("covering_columns requires an FTS index")
+
         if isinstance(column, str):
             column = [column]
 
@@ -3726,7 +3736,9 @@ class LanceDataset(pa.dataset.Dataset):
                 raise KeyError(f"{column} not found in schema")
             parameters = dict(index_type.parameters)
             if logical_index_type in ["INVERTED", "FTS"]:
-                parameters["document_granularity"] = kwargs["document_granularity"]
+                for key in ("document_granularity", "covering_columns"):
+                    if key in kwargs:
+                        parameters[key] = kwargs[key]
             config = json.dumps(parameters)
             kwargs["config"] = indices.IndexConfig(index_type.index_type, config)
             return column, "scalar", logical_index_type
@@ -3803,6 +3815,7 @@ class LanceDataset(pa.dataset.Dataset):
         progress_callback: Optional[Callable[[IndexProgress], None]] = None,
         format_version: Optional[Union[int, str]] = None,
         document_granularity: DocumentGranularity = DocumentGranularity.ROW,
+        covering_columns: Optional[list[str]] = None,
         **kwargs: Any,
     ) -> None:
         """Create a scalar index on a column.
@@ -3937,6 +3950,11 @@ class LanceDataset(pa.dataset.Dataset):
             never more segments than fragments. ``create_index_uncommitted``
             ignores it and always writes one segment.
 
+        covering_columns: list of str, optional
+            Top-level columns to store alongside a row-level FTS index. A search
+            that projects these columns can read them from the index. For example,
+            use ``covering_columns=["id", "tenant"]`` to carry both fields.
+            The default and an empty list create an ordinary FTS index.
         document_granularity: DocumentGranularity, default ROW
             This is for the ``INVERTED`` / ``FTS`` index. ``ROW`` treats all
             selected text in one dataset row as one document. ``LIST_ELEMENT``
@@ -4075,6 +4093,8 @@ class LanceDataset(pa.dataset.Dataset):
             raise TypeError(
                 "document_granularity must be a lance.query.DocumentGranularity"
             )
+        if covering_columns is not None:
+            kwargs["covering_columns"] = covering_columns
         kwargs["document_granularity"] = document_granularity.value
         column, index_type, logical_index_type = self._prepare_scalar_index_request(
             column, index_type, kwargs
@@ -4952,6 +4972,7 @@ class LanceDataset(pa.dataset.Dataset):
         kmeans_algorithm: Optional[str] = None,
         skip_transpose: bool = False,
         rabitq_model: Optional[str] = None,
+        covering_columns: Optional[list[str]] = None,
         **kwargs,
     ) -> Index:
         """
@@ -4986,6 +5007,8 @@ class LanceDataset(pa.dataset.Dataset):
         requirement:
 
         - ``fragment_ids`` must be provided
+        - For FTS, ``covering_columns`` has the same meaning as in
+          :meth:`create_scalar_index`.
         - Vector segments support both shared and independent model scopes. Pass
           the same IVF centroids, and for IVF_PQ the same PQ codebook, to each
           worker when segments need shared model semantics or physical merge
@@ -5007,6 +5030,10 @@ class LanceDataset(pa.dataset.Dataset):
         Index
             Metadata for the segment that was written by this call.
         """
+        if covering_columns is not None:
+            if not self._is_segment_native_scalar_index_type(index_type):
+                raise ValueError("covering_columns requires an FTS index")
+            kwargs["covering_columns"] = covering_columns
         is_scalar_segment_request = self._is_segment_native_scalar_index_type(
             index_type
         )

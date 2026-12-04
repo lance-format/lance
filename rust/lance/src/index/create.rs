@@ -455,6 +455,10 @@ impl<'a> CreateIndexBuilder<'a> {
         let mut output_index_uuid = index_id;
         let observed = self.observe_build(train)?;
         let progress = observed.progress();
+        let covering_fields = match &inverted_params {
+            Some(params) => crate::index::fts_covering::resolve(self.dataset, &params.covering_columns)?,
+            None => vec![],
+        };
         let created_index = match (self.index_type, self.params.index_name()) {
             (
                 IndexType::Bitmap
@@ -719,7 +723,7 @@ impl<'a> CreateIndexBuilder<'a> {
             }
         };
 
-        let index_metadata = IndexMetadata {
+        let mut index_metadata = IndexMetadata {
             uuid: output_index_uuid,
             name: index_name,
             fields: fields_with_dependencies(
@@ -727,7 +731,7 @@ impl<'a> CreateIndexBuilder<'a> {
                 &[field.id],
                 &created_index.index_details,
             )?,
-            covering_fields: vec![],
+            covering_fields,
             dataset_version: self.dataset.manifest.version,
             fragment_bitmap: if train {
                 match &self.fragments {
@@ -746,6 +750,7 @@ impl<'a> CreateIndexBuilder<'a> {
             clustering_id: None,
             metadata: Default::default(),
         };
+        crate::index::fts_covering::record_build(&mut index_metadata, self.dataset).await?;
         // A generic scalar request only resolves to an implementation here.
         ensure_index_allowed_with_frag_reuse(&self.dataset.manifest, &indices, &index_metadata)?;
         Ok((index_metadata, observed))

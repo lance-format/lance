@@ -171,6 +171,9 @@ impl From<DocumentGranularity> for PbDocumentGranularity {
 /// Tokenizer configs
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct InvertedIndexParams {
+    /// Ordered top-level columns to carry as payload alongside the FTS postings.
+    #[serde(skip_serializing)]
+    pub covering_columns: Vec<String>,
     /// The logical document boundary used while creating an index.
     ///
     /// This is persisted in `InvertedIndexDetails`, not in the tokenizer
@@ -308,6 +311,7 @@ impl DeepSizeOf for InvertedIndexParams {
     fn deep_size_of_children(&self, context: &mut Context) -> usize {
         // All remaining fields are inline scalars or enums.
         self.lance_tokenizer.deep_size_of_children(context)
+            + self.covering_columns.deep_size_of_children(context)
             + self.base_tokenizer.deep_size_of_children(context)
             + self.custom_stop_words.deep_size_of_children(context)
     }
@@ -316,6 +320,8 @@ impl DeepSizeOf for InvertedIndexParams {
 // Unknown fields must remain ignored because these params are persisted across Lance versions.
 #[derive(Debug, Deserialize)]
 struct RawInvertedIndexParams {
+    #[serde(default)]
+    covering_columns: Vec<String>,
     // Input-only preset expanded before constructing normalized params.
     analyzer: Option<String>,
     document_granularity: Option<DocumentGranularity>,
@@ -456,6 +462,7 @@ impl RawInvertedIndexParams {
         if let Some(index_operators) = self.index_operators {
             params.index_operators = index_operators;
         }
+        params.covering_columns = self.covering_columns;
         params.memory_limit_mb = self.memory_limit_mb;
         params.num_workers = self.num_workers;
         params.format_version = self.format_version;
@@ -719,6 +726,7 @@ impl InvertedIndexParams {
             memory_limit_mb: None,
             num_workers: None,
             format_version: None,
+            covering_columns: Vec::new(),
         };
         match params.base_tokenizer.as_str() {
             "code" => params.apply_code_defaults(),
@@ -838,6 +846,7 @@ impl InvertedIndexParams {
             memory_limit_mb: _,
             num_workers: _,
             format_version: _,
+            covering_columns: _,
             // Decides what a document is, not how its text is tokenized. Cross-field
             // FTS checks it separately because it needs a different answer: the
             // blend is per row, so a list-element index is rejected outright rather
@@ -876,6 +885,12 @@ impl InvertedIndexParams {
     /// Return the logical FTS document boundary.
     pub fn get_document_granularity(&self) -> DocumentGranularity {
         self.document_granularity
+    }
+
+    /// Store the values of these top-level dataset columns alongside the inverted index.
+    pub fn with_covering_columns(mut self, columns: Vec<String>) -> Self {
+        self.covering_columns = columns;
+        self
     }
 
     /// Set the lexical tokenizer implementation.
@@ -1109,6 +1124,12 @@ impl InvertedIndexParams {
         let object = value
             .as_object_mut()
             .expect("inverted index params should serialize to a JSON object");
+        if !self.covering_columns.is_empty() {
+            object.insert(
+                "covering_columns".into(),
+                serde_json::to_value(&self.covering_columns)?,
+            );
+        }
         if let Some(memory_limit_mb) = self.memory_limit_mb {
             object.insert(
                 "memory_limit".to_string(),
@@ -1164,6 +1185,11 @@ impl InvertedIndexParams {
     /// assert!(error.to_string().contains("set with_position=false"));
     /// ```
     pub fn validate_for_creation(&self) -> Result<()> {
+        if !self.covering_columns.is_empty() && self.document_granularity.is_list_element() {
+            return Err(Error::invalid_input(
+                "covering_columns requires row document granularity",
+            ));
+        }
         // The ngram tokenizer puts every token at position 0, so its positions
         // carry nothing a phrase query could use.
         if self.with_position && self.base_tokenizer == "ngram" {

@@ -7,9 +7,13 @@ mod selection;
 pub use selection::load_segments_with_index_name;
 pub(crate) use selection::{ResolvedFtsIndex, resolve_named_fts_index};
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use arrow_array::cast::AsArray;
+use arrow_array::types::UInt64Type;
 use arrow_array::{
     Array, ArrayRef, LargeStringArray, RecordBatch, StringArray, StringViewArray, UInt32Array,
     UInt64Array,
@@ -35,6 +39,7 @@ use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::VALUE_COLUMN_NAME;
 use lance_index::scalar::{IndexFile, IndexStore, index_files_to_table};
 use lance_table::format::IndexMetadata;
+use lance_table_runtime::{TakeOptions, TakeProjection, TakeSelection};
 use prost::Message;
 use roaring::RoaringBitmap;
 use uuid::Uuid;
@@ -46,6 +51,168 @@ use crate::{
     index::{DatasetIndexExt, scalar::fetch_index_details},
     session::index_caches::InvertedIndexParamsKey,
 };
+
+/// Resolve a persisted declaration at the pinned dataset version, also after rename.
+pub(crate) fn covering_training_params(
+    dataset: &Dataset,
+    mut params: lance_index::scalar::ScalarIndexParams,
+    ids: &[i32],
+) -> Result<lance_index::scalar::ScalarIndexParams> {
+    if !ids.is_empty() {
+        let names = ids
+            .iter()
+            .map(|&id| {
+                dataset
+                    .schema()
+                    .field_by_id(id)
+                    .map(|field| &field.name)
+                    .ok_or_else(|| Error::invalid_input(format!("no covering field {id}")))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut json: serde_json::Value =
+            serde_json::from_str(params.params.as_deref().unwrap_or("{}"))?;
+        json["covering_columns"] = serde_json::to_value(names)?;
+        params.params = Some(serde_json::to_string(&json)?);
+    }
+    Ok(params)
+}
+
+#[derive(Debug)]
+struct DatasetDocumentColumns {
+    dataset: Dataset,
+    projection: Schema,
+    fields: Vec<(String, Arc<ArrowField>)>,
+    field_ids: String,
+    source: Option<String>,
+}
+
+pub(crate) async fn bind_document_columns(
+    dataset: &Dataset,
+    store: LanceIndexStore,
+    ids: &[i32],
+) -> Result<LanceIndexStore> {
+    if ids.is_empty() {
+        return Ok(store);
+    }
+    let mut fields = Vec::with_capacity(ids.len());
+    for id in ids {
+        let field = dataset
+            .schema()
+            .fields
+            .iter()
+            .find(|field| field.id == *id)
+            .ok_or_else(|| Error::invalid_input(format!("no top-level covering field {id}")))?;
+        // Merges can keep a tombstoned ordinal; its payload is null.
+        let mut name = field.name.clone();
+        if name.is_empty()
+            || name.contains(['.', '`'])
+            || lance_index::scalar::inverted::is_reserved_document_column(&name)
+        {
+            name = format!("__covering_{id}");
+            // Keep valid source names, even when one already uses our alias.
+            // Distinct field IDs also make generated base aliases distinct.
+            while dataset
+                .schema()
+                .fields
+                .iter()
+                .any(|field| field.name == name)
+            {
+                name.push('_');
+            }
+        }
+        let stored =
+            lance_index::scalar::lance_format::CoveringFile::stored_field(name, field.data_type());
+        fields.push((field.name.clone(), Arc::new(stored)));
+    }
+    Ok(
+        store.with_fts_document_columns(Arc::new(DatasetDocumentColumns {
+            dataset: dataset.clone(),
+            fields,
+            source: crate::index::fts_covering::source_snapshot(dataset).await?,
+            field_ids: ids.iter().map(i32::to_string).collect::<Vec<_>>().join(","),
+            projection: dataset.schema().project_by_ids(ids, true),
+        })),
+    )
+}
+
+#[async_trait::async_trait]
+impl lance_index::scalar::lance_format::FtsDocumentColumns for DatasetDocumentColumns {
+    fn schema(&self, documents: &ArrowSchema) -> Arc<ArrowSchema> {
+        let mut fields = documents.fields.iter().cloned().collect::<Vec<_>>();
+        fields.extend(self.fields.iter().map(|(_, field)| field.clone()));
+        let mut metadata = documents.metadata.clone();
+        metadata.insert("covering_field_ids".to_owned(), self.field_ids.clone());
+        if let Some(source) = &self.source {
+            metadata.insert(
+                lance_index::scalar::inverted::COVERING_SOURCE.into(),
+                source.clone(),
+            );
+        }
+        Arc::new(ArrowSchema::new_with_metadata(fields, metadata))
+    }
+
+    async fn append(
+        &self,
+        documents: RecordBatch,
+        schema: Arc<ArrowSchema>,
+    ) -> Result<RecordBatch> {
+        let identity = if documents.column_by_name(ROW_ADDR).is_some() {
+            ROW_ADDR
+        } else {
+            ROW_ID
+        };
+        let ids = documents
+            .column_by_name(identity)
+            .and_then(|column| column.as_primitive_opt::<UInt64Type>())
+            .ok_or_else(|| {
+                Error::internal(format!("FTS documents are missing a u64 {identity}"))
+            })?;
+        let selection = if identity == ROW_ADDR {
+            TakeSelection::RowAddresses(ids.values())
+        } else {
+            TakeSelection::RowIds(ids.values())
+        };
+        let mut requested = self.projection.clone();
+        requested.fields.push(Field::try_from(
+            documents.schema_ref().field_with_name(identity)?,
+        )?);
+        let table = self.dataset.table_view().to_table();
+        let projection = TakeProjection::try_new(Arc::new(table.clone()), &requested)?;
+        let values = table
+            .take_with_options(selection, &projection, TakeOptions::default())
+            .await?;
+        let positions = if values.num_rows() == ids.len() {
+            None
+        } else {
+            // Take omits deleted rows but preserves input order. Put a null in
+            // every absent slot without changing the ordinals in posting lists.
+            let live = values
+                .column_by_name(identity)
+                .and_then(|column| column.as_primitive_opt::<UInt64Type>())
+                .ok_or_else(|| Error::internal(format!("covering lookup omitted {identity}")))?;
+            let indices: HashMap<u64, u32> = live
+                .values()
+                .iter()
+                .enumerate()
+                .map(|(i, &id)| (id, i as u32))
+                .collect();
+            Some(UInt32Array::from_iter(
+                ids.values().iter().map(|id| indices.get(id).copied()),
+            ))
+        };
+        let mut arrays = documents.columns().to_vec();
+        for (name, _) in &self.fields {
+            let value = values
+                .column_by_name(name)
+                .ok_or_else(|| Error::internal("covering projection omitted a requested column"))?;
+            arrays.push(match &positions {
+                Some(indices) => arrow_select::take::take(value.as_ref(), indices, None)?,
+                None => value.clone(),
+            });
+        }
+        Ok(RecordBatch::try_new(schema, arrays)?)
+    }
+}
 
 #[derive(Debug, Clone)]
 enum FtsTraversal {
@@ -963,6 +1130,8 @@ impl Dataset {
     ///
     /// The callback reports each input's finalization stages followed by the stages of
     /// the final segment merge, when one is needed. It can also observe individual file copies.
+    /// Merging multiple current covered segments reuses their postings and reads the
+    /// projected covering values from the table when writing consolidated documents.
     ///
     /// ```
     /// # use lance::{Dataset, Result};
@@ -995,21 +1164,36 @@ impl Dataset {
                     LanceIndexStore::from_dataset_for_existing(self, &source).await?;
                 let uuid = Uuid::new_v4();
                 let destination = LanceIndexStore::from_dataset_for_new(self, &uuid)?;
+                let destination =
+                    bind_document_columns(self, destination, &source.covering_fields).await?;
                 intermediates.push(uuid);
                 let files = finalize_staged_index_to(
                     self.table_state.object_store.as_ref(),
                     Arc::new(source_store),
                     Arc::new(destination),
-                    FinalizeOptions::default(),
+                    if source.covering_fields.is_empty() {
+                        FinalizeOptions::default()
+                    } else {
+                        FinalizeOptions::copy_only()
+                    },
                     progress.clone(),
                 )
                 .await?;
-                finalized.push(IndexMetadata {
+                // The covering population is bound to the UUID that built it.
+                // Verify it under the source UUID before rebinding a byte-for-byte
+                // copy. A stale or missing source proof must still force a rescan.
+                let carry_population = !source.covering_fields.is_empty()
+                    && !crate::index::fts_covering::needs_rescan(self, &source);
+                let mut copied = IndexMetadata {
                     uuid,
                     base_id: None,
                     files: Some(index_files_to_table(files)),
                     ..source
-                });
+                };
+                if carry_population {
+                    crate::index::fts_covering::record_population(&mut copied, self);
+                }
+                finalized.push(copied);
             }
             self.merge_existing_index_segments_with_fts_progress(finalized, progress)
                 .await
@@ -1049,15 +1233,19 @@ pub(crate) async fn finalize_segment_files_if_needed(
         return Ok(None);
     }
 
-    let store = Arc::new(LanceIndexStore::from_dataset_for_new(
-        dataset,
-        &segment.uuid,
-    )?);
+    let store = LanceIndexStore::from_dataset_for_new(dataset, &segment.uuid)?;
+    let store = Arc::new(bind_document_columns(dataset, store, &segment.covering_fields).await?);
     let files = lance_index::scalar::inverted::builder::merge_index_files_with_options(
         dataset.table_state.object_store.as_ref(),
         &index_dir,
         store,
-        lance_index::scalar::inverted::builder::FinalizeOptions::default(),
+        // Staged rows belong to the builder's snapshot. Preserve their embedded
+        // values when promoting a segment after a concurrent table update.
+        if segment.covering_fields.is_empty() {
+            FinalizeOptions::default()
+        } else {
+            FinalizeOptions::copy_only()
+        },
         lance_index::progress::noop_progress(),
     )
     .await?;
@@ -1187,6 +1375,7 @@ pub(crate) async fn merge_segments(
         .await?;
 
     let (new_uuid, new_store) = merge.new_store(dataset)?;
+    let new_store = bind_document_columns(dataset, new_store, &segments[0].covering_fields).await?;
     let created_index = InvertedIndex::merge_segments(
         &source_indices,
         empty_inverted_update_stream(dataset, &resolved)?,
@@ -2027,6 +2216,120 @@ mod tests {
             .collect::<Vec<_>>();
         texts.sort_unstable();
         assert_eq!(texts, ["one match", "two match"]);
+    }
+
+    #[rstest::rstest]
+    #[case::promote(vec![vec![0, 1]], false)]
+    #[case::merge(vec![vec![0], vec![1]], false)]
+    #[case::stable_id_deletion(vec![vec![0, 1]], true)]
+    #[tokio::test]
+    async fn staged_fts_copy_preserves_only_current_covering_population(
+        #[case] groups: Vec<Vec<u32>>,
+        #[case] delete_after_build: bool,
+    ) {
+        use lance_core::utils::tempfile::TempDir;
+        use lance_index::IndexType;
+
+        lance_testing::define_stage_event_progress!(
+            RecordingProgress,
+            IndexBuildProgress,
+            Result<()>
+        );
+        let input_count = groups.len();
+        let dir = TempDir::default();
+        let uri = dir.path_str();
+        let batch = arrow_array::record_batch!(
+            ("text", Utf8, ["kiwifruit", "papaya", "banana", "apricot"]),
+            ("id", Int32, [10, 20, 30, 40])
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            &uri,
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                max_rows_per_file: 2,
+                max_rows_per_group: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let params = InvertedIndexParams::default()
+            .num_workers(1)
+            .with_covering_columns(vec!["id".into()]);
+        let mut sources = Vec::new();
+        for fragments in groups {
+            sources.push(
+                dataset
+                    .create_index_builder(&["text"], IndexType::Inverted, &params)
+                    .name("text_idx".into())
+                    .fragments(fragments)
+                    .execute_uncommitted()
+                    .await
+                    .unwrap(),
+            );
+        }
+        if delete_after_build {
+            // The fragment still exists, but its stable-ID deletion vector changed.
+            dataset.delete("id = 20").await.unwrap();
+        } else if input_count == 1 {
+            // Promotion only copies files and publishes metadata.
+            std::fs::rename(dir.std_path().join("data"), dir.std_path().join("offline")).unwrap();
+        }
+        let coordinator = Dataset::open(&uri).await.unwrap();
+        let progress = Arc::new(RecordingProgress::default());
+        let merged = coordinator
+            .merge_staged_fts_segments(sources, progress.clone())
+            .await
+            .unwrap();
+        let events = progress.recorded_events();
+        let completed = |expected: &str| {
+            events
+                .iter()
+                .filter(|(kind, stage, _)| kind == "progress" && stage == expected)
+                .map(|(_, _, rows)| *rows)
+                .max()
+                .unwrap_or(0)
+        };
+        assert_eq!(
+            completed("tokenize_docs"),
+            if delete_after_build { 3 } else { 0 }
+        );
+        assert_eq!(completed("merge_fts_partitions") > 0, input_count > 1);
+        let store = LanceIndexStore::from_dataset_for_existing(&coordinator, &merged)
+            .await
+            .unwrap();
+        // Read the physical documents. A query mask could hide a stale copied
+        // row even if the coordinator incorrectly reused its population.
+        let mut ids = Vec::new();
+        for file in merged
+            .files
+            .as_ref()
+            .unwrap()
+            .iter()
+            .filter(|file| file.path.ends_with("_docs.lance"))
+        {
+            let docs = store.open_index_file(&file.path).await.unwrap();
+            let batch = docs
+                .read_range(0..docs.num_rows(), Some(&["id"]))
+                .await
+                .unwrap();
+            ids.extend_from_slice(
+                batch["id"]
+                    .as_primitive::<arrow_array::types::Int32Type>()
+                    .values(),
+            );
+        }
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            if delete_after_build {
+                vec![10, 30, 40]
+            } else {
+                vec![10, 20, 30, 40]
+            }
+        );
     }
 
     /// A single staged intermediate covering every fragment is finalized in

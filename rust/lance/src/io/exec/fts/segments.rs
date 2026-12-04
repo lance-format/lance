@@ -428,8 +428,33 @@ pub(super) async fn segments_the_prefilter_may_match(
     address_domain: bool,
     metrics: &FtsIndexMetrics,
 ) -> Vec<Arc<InvertedIndex>> {
+    matching_segments(
+        dataset,
+        indices,
+        segments,
+        pre_filter,
+        address_domain,
+        metrics,
+        |_, index| index.clone(),
+    )
+    .await
+}
+
+pub(super) async fn matching_segments<T>(
+    dataset: &Dataset,
+    indices: &[Arc<InvertedIndex>],
+    segments: &[IndexMetadata],
+    pre_filter: &dyn PreFilter,
+    address_domain: bool,
+    metrics: &FtsIndexMetrics,
+    select: impl Fn(usize, &Arc<InvertedIndex>) -> T,
+) -> Vec<T> {
     if indices.len() != segments.len() {
-        return indices.to_vec();
+        return indices
+            .iter()
+            .enumerate()
+            .map(|(i, index)| select(i, index))
+            .collect();
     }
     let segment_refs: Vec<&IndexMetadata> = segments.iter().collect();
     let coverages = if address_domain {
@@ -446,7 +471,7 @@ pub(super) async fn segments_the_prefilter_may_match(
         None
     };
     let mask = pre_filter.mask();
-    let retained: Vec<Arc<InvertedIndex>> = indices
+    let retained: Vec<T> = indices
         .iter()
         .enumerate()
         .filter(|(position, index)| {
@@ -457,7 +482,7 @@ pub(super) async fn segments_the_prefilter_may_match(
                 address_domain,
             )
         })
-        .map(|(_, index)| index.clone())
+        .map(|(position, index)| select(position, index))
         .collect();
     metrics.record_segments_skipped(indices.len() - retained.len());
     retained
@@ -505,79 +530,61 @@ pub(super) async fn search_prepared_segments(
     initial_score_floor: Option<f32>,
     unordered_results: bool,
 ) -> Result<Vec<ScoredDoc>> {
-    if indices.len() == 1 {
-        let index = &indices[0];
-        let mut documents = if let Some(initial_score_floor) = initial_score_floor {
-            index
-                .bm25_search_prepared_documents_with_score_floor(
-                    prepared.query.clone(),
-                    prepared.params.clone(),
-                    prepared.operator,
-                    pre_filter,
-                    metrics,
-                    initial_score_floor,
-                )
-                .await?
-        } else {
-            index
-                .bm25_search_prepared_documents(
-                    prepared.query.clone(),
-                    prepared.params.clone(),
-                    prepared.operator,
-                    pre_filter,
-                    metrics,
-                )
-                .await?
-        };
-        if let Some(limit) = prepared.params.limit {
-            documents.truncate(limit);
+    let limit = prepared.params.limit.unwrap_or(usize::MAX);
+    search_ranked_segments(indices, limit, unordered_results, |index| {
+        let prepared = prepared.clone();
+        let pre_filter = pre_filter.clone();
+        let metrics = metrics.clone();
+        async move {
+            if let Some(initial_score_floor) = initial_score_floor {
+                index
+                    .bm25_search_prepared_documents_with_score_floor(
+                        prepared.query.clone(),
+                        prepared.params.clone(),
+                        prepared.operator,
+                        pre_filter,
+                        metrics,
+                        initial_score_floor,
+                    )
+                    .await
+            } else {
+                index
+                    .bm25_search_prepared_documents(
+                        prepared.query.clone(),
+                        prepared.params.clone(),
+                        prepared.operator,
+                        pre_filter,
+                        metrics,
+                    )
+                    .await
+            }
         }
+    })
+    .await
+}
+
+pub(super) async fn search_ranked_segments<S: Clone, D: Ord, F: Future<Output = Result<Vec<D>>>>(
+    segments: &[S],
+    limit: usize,
+    unordered_results: bool,
+    search: impl Fn(S) -> F,
+) -> Result<Vec<D>> {
+    // A segment has already ranked its hits. Reinserting them into a heap
+    // could reorder ties and change which row appears on an offset page.
+    if let [segment] = segments {
+        let mut documents = search(segment.clone()).await?;
+        documents.truncate(limit);
         return Ok(documents);
     }
-
-    let limit = prepared.params.limit.unwrap_or(usize::MAX);
-    let mut candidates = std::collections::BinaryHeap::new();
-    let searches = indices
-        .iter()
-        .map(|index| {
-            let index = Arc::clone(index);
-            let prepared = prepared.clone();
-            let pre_filter = pre_filter.clone();
-            let metrics = metrics.clone();
-            async move {
-                if let Some(initial_score_floor) = initial_score_floor {
-                    index
-                        .bm25_search_prepared_documents_with_score_floor(
-                            prepared.query.clone(),
-                            prepared.params.clone(),
-                            prepared.operator,
-                            pre_filter,
-                            metrics,
-                            initial_score_floor,
-                        )
-                        .await
-                } else {
-                    index
-                        .bm25_search_prepared_documents(
-                            prepared.query.clone(),
-                            prepared.params.clone(),
-                            prepared.operator,
-                            pre_filter,
-                            metrics,
-                        )
-                        .await
-                }
-            }
-        })
-        .collect::<Vec<_>>();
-    let searches = stream::iter(searches).buffer_unordered(get_num_compute_intensive_cpus());
-    let mut searches = searches;
-
+    let searches = stream::iter(segments.iter().cloned().map(search))
+        .buffer_unordered(get_num_compute_intensive_cpus());
+    let mut candidates: std::collections::BinaryHeap<std::cmp::Reverse<D>> = Default::default();
+    futures::pin_mut!(searches);
     while let Some(documents) = searches.try_next().await? {
         for document in documents {
             if candidates.len() < limit {
                 candidates.push(std::cmp::Reverse(document));
-            } else if candidates.peek().unwrap().0.score < document.score {
+            } else if candidates.peek().is_some_and(|worst| worst.0 < document) {
                 candidates.pop();
                 candidates.push(std::cmp::Reverse(document));
             }

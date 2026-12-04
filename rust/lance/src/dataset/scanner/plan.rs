@@ -52,6 +52,7 @@ use lance_io::stream::RecordBatchStream;
 use tracing::instrument;
 
 use crate::datatypes::Schema;
+use crate::index::fts_covering::FtsCoveringExec;
 use crate::io::exec::filtered_read::{FilteredReadExec, filter_read_columns};
 use crate::io::exec::knn::{QUERY_INDEX_COL, query_index_field};
 use crate::io::exec::{
@@ -1176,6 +1177,29 @@ impl Scanner {
             plan = self.limit_node(plan);
         }
 
+        let projection = &self.projection_plan.physical_projection;
+        if let Some(query) = &full_text_query
+            && fts_document_granularity == Some(DocumentGranularity::Row)
+            && projection.has_data_fields()
+            && !projection.with_row_addr
+            && !projection.with_row_last_updated_at_version
+            && !projection.with_row_created_at_version
+            && !self.projection_plan.must_add_row_offset
+            && !self.include_deleted_rows
+            && self.ordering.is_none()
+            && self.filter.query_filter.is_none()
+            && !filter_plan.expr_filter_plan.has_refine()
+        {
+            plan = FtsCoveringExec::plan(
+                self.dataset.clone(),
+                plan,
+                projection,
+                query,
+                self.fts_index_name(),
+                |input, field| self.take(input, field),
+            )
+            .await?;
+        }
         // Take remaining columns required for projection
         let page = plan;
         plan = self.take(

@@ -20,7 +20,9 @@ use lance_index::scalar::inverted::{
     prepare_bm25_query_with_operator,
 };
 
-use super::segments::RowAddrToRowId;
+use super::segments::{
+    RowAddrToRowId, cutoff_may_be_tied, cutoff_tie_unresolved, widen_limit_for_tie_rerank,
+};
 use super::selection::FtsIndexMetrics;
 
 #[derive(Clone)]
@@ -58,25 +60,74 @@ impl PreparedMatch {
     }
 }
 
-pub(super) fn scored_documents_batch(
-    schema: SchemaRef,
-    mut documents: Vec<ScoredDoc>,
+pub(super) async fn search_with_tie_completion<D, SearchFuture>(
+    prepared: Arc<PreparedMatch>,
+    translating: bool,
+    search: impl Fn(Arc<PreparedMatch>) -> SearchFuture,
+    document: impl Fn(&D) -> &ScoredDoc,
+) -> Result<Vec<D>>
+where
+    SearchFuture: Future<Output = Result<Vec<D>>>,
+{
+    let requested_limit = prepared.params.limit;
+    let searched_limit = widen_limit_for_tie_rerank(requested_limit, translating);
+    let with_limit = |limit| {
+        let mut params = prepared.params.as_ref().clone();
+        params.limit = limit;
+        Arc::new(PreparedMatch {
+            params: Arc::new(params),
+            ..prepared.as_ref().clone()
+        })
+    };
+    let search_params = if requested_limit == searched_limit {
+        prepared.clone()
+    } else {
+        with_limit(searched_limit)
+    };
+    let documents = search(search_params).await?;
+    // An unbounded search has no cutoff, so avoid allocating scores for it.
+    if cutoff_may_be_tied(documents.len(), requested_limit, searched_limit) {
+        let mut scores = documents
+            .iter()
+            .map(|hit| document(hit).score.0)
+            .collect::<Vec<_>>();
+        // The search may have skipped its final sort. If a tie still reaches
+        // the widened cutoff, search without a bound before ranking by row ID.
+        scores.sort_unstable_by(|left, right| right.total_cmp(left));
+        if cutoff_tie_unresolved(&scores, requested_limit, searched_limit) {
+            drop(documents);
+            drop(scores);
+            return search(with_limit(None)).await;
+        }
+    }
+    Ok(documents)
+}
+
+pub(super) fn finalize_scored_documents<D>(
+    documents: &mut Vec<D>,
     row_addr_to_row_id: Option<&RowAddrToRowId>,
     limit: Option<usize>,
-) -> Result<RecordBatch> {
+    document: impl Fn(&D) -> &ScoredDoc,
+    document_mut: impl Fn(&mut D) -> &mut ScoredDoc,
+) {
     if let Some(translate) = row_addr_to_row_id {
-        documents.retain_mut(|document| match translate(document.row_id) {
-            Some(row_id) => {
-                document.row_id = row_id;
-                true
+        documents.retain_mut(|hit| {
+            let document = document_mut(hit);
+            match translate(document.row_id) {
+                Some(row_id) => {
+                    document.row_id = row_id;
+                    true
+                }
+                None => false,
             }
-            None => false,
         });
         // Selection ranked ties by stored row address; the plan above orders by
         // `_rowid`. Restore that order before applying the caller's limit, or
         // paging a tie skips and repeats rows -- see
         // `finalize_row_ids_and_scores` for the full account.
         documents.sort_by(|left, right| {
+            let left = document(left);
+            let right = document(right);
             right
                 .score
                 .0
@@ -88,6 +139,21 @@ pub(super) fn scored_documents_batch(
             documents.truncate(limit);
         }
     }
+}
+
+pub(super) fn scored_documents_batch(
+    schema: SchemaRef,
+    mut documents: Vec<ScoredDoc>,
+    row_addr_to_row_id: Option<&RowAddrToRowId>,
+    limit: Option<usize>,
+) -> Result<RecordBatch> {
+    finalize_scored_documents(
+        &mut documents,
+        row_addr_to_row_id,
+        limit,
+        |document| document,
+        |document| document,
+    );
     let row_ids = UInt64Array::from_iter_values(documents.iter().map(|document| document.row_id));
     let scores = Float32Array::from_iter_values(documents.iter().map(|document| document.score.0));
     let mut columns = vec![Arc::new(row_ids) as Arc<dyn Array>];

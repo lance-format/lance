@@ -60,6 +60,80 @@ pub use tokenizer::*;
 
 use crate::scalar::inverted::query::{FtsSearchParams, Operator, Tokens, uses_fuzzy_expansion};
 
+/// Snapshot that supplied the optional stored values. Byte copies and row remaps
+/// preserve this hint. A reader without a verifiable source can still use table Take.
+pub const COVERING_SOURCE: &str = "lance.fts.covering_source";
+
+/// Physical names reserved for FTS document roles or dataset system columns.
+pub fn is_reserved_document_column(name: &str) -> bool {
+    lance_core::is_system_column(name)
+        || matches!(name, NUM_TOKEN_COL | DOC_INDEX_COL | SCORE_COL)
+        || name.starts_with(DOC_INDEX_STORAGE_PREFIX)
+}
+
+/// Only unextended document files carry list coordinates. In a row-level
+/// covering file, even an invalid physical payload name must never affect scoring.
+fn stored_document_coordinates(
+    schema: &lance_core::datatypes::Schema,
+) -> &[lance_core::datatypes::Field] {
+    if schema.metadata.contains_key("covering_field_ids") {
+        return &[];
+    }
+    let [row, tokens, trailing @ ..] = schema.fields.as_slice() else {
+        return &[];
+    };
+    if !matches!(row.name.as_str(), ROW_ID | ROW_ADDR) || tokens.name != NUM_TOKEN_COL {
+        return &[];
+    }
+    let rank = trailing
+        .iter()
+        .enumerate()
+        .take_while(|(rank, field)| {
+            field.name == doc_index_storage_column(*rank)
+                && field.data_type() == DataType::UInt32
+                && !field.nullable
+        })
+        .count();
+    &trailing[..rank]
+}
+
+/// Bind the carried columns in a row-level document file to their logical
+/// dataset field IDs. Files without a complete unambiguous mapping can still
+/// serve ordinary FTS queries.
+pub fn covering_document_fields<'a>(
+    schema: &'a lance_core::datatypes::Schema,
+    declared: &[i32],
+) -> Option<HashMap<i32, &'a lance_core::datatypes::Field>> {
+    let [row, tokens, payload @ ..] = schema.fields.as_slice() else {
+        return None;
+    };
+    if !matches!(row.name.as_str(), ROW_ID | ROW_ADDR)
+        || row.data_type() != DataType::UInt64
+        || tokens.name != NUM_TOKEN_COL
+        || tokens.data_type() != DataType::UInt32
+        || payload.is_empty()
+    {
+        return None;
+    }
+    let mut ids = schema.metadata.get("covering_field_ids")?.split(',');
+    let mut names = HashSet::with_capacity(payload.len());
+    let mut mapping = HashMap::with_capacity(payload.len());
+    for field in payload {
+        let text = ids.next()?;
+        let id = text.parse::<i32>().ok()?;
+        if id < 0
+            || !declared.contains(&id)
+            || text != id.to_string()
+            || is_reserved_document_column(&field.name)
+            || !names.insert(field.name.as_str())
+            || mapping.insert(id, field).is_some()
+        {
+            return None;
+        }
+    }
+    ids.next().is_none().then_some(mapping)
+}
+
 /// Canonical token vocabulary and BM25 statistics for one indexed query leaf.
 ///
 /// Keeping these values together prevents a search path from expanding one
