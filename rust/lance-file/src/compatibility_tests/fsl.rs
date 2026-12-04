@@ -1956,24 +1956,20 @@ async fn integer_fsl_writer_inline_inside_variable_list(#[case] sparse: bool) {
         .map(|index| (1 << 16) + index)
         .collect();
     let vectors = integer_fsl_array(&[DIMENSION], Arc::new(UInt64Array::from(words)), &[]);
-    let item = Field::new("item", vectors.data_type().clone(), true);
-    // The null variable list contains no vectors, so the sparse value
-    // writer still has all three FSL slots and can choose Inline.
-    let item = if sparse {
-        item.with_metadata(HashMap::from([(
-            STRUCTURAL_ENCODING_META_KEY.into(),
-            "sparse".into(),
-        )]))
-    } else {
-        item
-    };
     let list = ListArray::new(
-        Arc::new(item),
+        Arc::new(Field::new("item", vectors.data_type().clone(), true)),
         OffsetBuffer::new(ScalarBuffer::from(vec![0, 1, 1, 1, 3])),
         vectors,
         Some(NullBuffer::from(vec![true, false, true, true])),
     );
-    let batch = integer_fsl_batch(Arc::new(list), HashMap::new());
+    // The sparse list omits no FSL slots: neither the null list nor the empty
+    // list has children, so the writer can still choose Inline for the vectors.
+    let metadata = if sparse {
+        HashMap::from([(STRUCTURAL_ENCODING_META_KEY.into(), "sparse".into())])
+    } else {
+        HashMap::new()
+    };
+    let batch = integer_fsl_batch(Arc::new(list), metadata);
     let bytes = write_integer_fsl_file(&batch, CompressionParams::default()).await;
     let fs = FsFixture::default();
     let reader = open_current_fixture(&fs, &bytes).await.unwrap();
@@ -1985,7 +1981,6 @@ async fn integer_fsl_writer_inline_inside_variable_list(#[case] sparse: bool) {
     let pb23::value_plane::Codec::Chunked(chunked) = values else {
         panic!("expected mini-blocks for FSL list items, got {values:?}");
     };
-    assert_eq!(chunked.num_items, 3);
     assert_eq!(
         chunked.compression,
         Some(EncodingUtils::fsl(
@@ -1994,14 +1989,42 @@ async fn integer_fsl_writer_inline_inside_variable_list(#[case] sparse: bool) {
             EncodingUtils::inline_bitpacking(64, None)
         ))
     );
-    let levels = chunked.levels.as_ref().unwrap();
-    assert!(levels.repetition.is_some() && levels.definition.is_some());
-    assert_eq!(levels.repetition_index_depth, 1);
-    // The chunk directory holds two u32 entries, so the three vectors are split 2 + 1.
-    assert_eq!(
-        page.buffer_offsets_and_sizes[0].1,
-        2 * size_of::<u32>() as u64
-    );
+    let (directory_offset, directory_size) = page.buffer_offsets_and_sizes[0];
+    assert_eq!(directory_size, 2 * size_of::<u32>() as u64);
+    if let Some(structure) = layout.sparse() {
+        assert_eq!(page.num_rows, 4);
+        // The sparse structure supplies the leaf slot count instead of dense levels.
+        assert_eq!(chunked.num_items, 0);
+        assert!(chunked.levels.is_none());
+        assert_eq!(chunked.num_buffers, 1);
+        let [list_layer, item_layer] = structure.layers.as_slice() else {
+            panic!("expected sparse list and leaf validity layers");
+        };
+        let Some(SparseLayer::List(list_layer)) = list_layer.layer.as_ref() else {
+            panic!("expected sparse list layer");
+        };
+        assert_eq!(list_layer.num_child_slots, 3);
+        assert_eq!(list_layer.num_non_empty_positions, 2);
+        let Some(SparseLayer::Validity(items)) = item_layer.layer.as_ref() else {
+            panic!("expected sparse leaf validity layer");
+        };
+        assert_eq!(
+            items.meaning,
+            pb23::sparse_validity_set::Meaning::SparseValidityNullPositions as i32
+        );
+        assert_eq!(items.num_positions, 0);
+        // The first chunk holds two vectors. The final entry uses the remaining slot.
+        let directory =
+            &bytes[directory_offset as usize..(directory_offset + directory_size) as usize];
+        let (entries, _) = directory.as_chunks::<4>();
+        assert_eq!(u32::from_le_bytes(entries[0]) & 0xf, 1);
+        assert_eq!(u32::from_le_bytes(entries[1]) & 0xf, 0);
+    } else {
+        assert_eq!(chunked.num_items, 3);
+        let levels = chunked.levels.as_ref().unwrap();
+        assert!(levels.repetition.is_some() && levels.definition.is_some());
+        assert_eq!(levels.repetition_index_depth, 1);
+    }
     assert_reader_selections(&reader, &batch, 1..4, &[1, 3]).await;
 }
 
