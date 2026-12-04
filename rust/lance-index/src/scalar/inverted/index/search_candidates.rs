@@ -147,65 +147,6 @@ impl PartitionTermIds<'_> {
     }
 }
 
-/// Typed identity for one modern candidate after partition-local scoring.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct PartitionDocId {
-    pub(super) partition_ordinal: u32,
-    pub(super) doc_id: DocId,
-}
-
-impl PartitionDocId {
-    pub(super) fn try_new(partition_ordinal: usize, doc_id: DocId) -> Result<Self> {
-        Ok(Self {
-            partition_ordinal: u32::try_from(partition_ordinal).map_err(|_| {
-                Error::index(format!(
-                    "FTS partition ordinal {partition_ordinal} exceeds candidate identity capacity"
-                ))
-            })?,
-            doc_id,
-        })
-    }
-
-    pub(super) fn partition_ordinal(self) -> usize {
-        self.partition_ordinal as usize
-    }
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct ScoredPartitionDoc {
-    pub(super) document: PartitionDocId,
-    pub(super) score: OrderedFloat,
-}
-
-impl ScoredPartitionDoc {
-    fn new(document: PartitionDocId, score: f32) -> Self {
-        Self {
-            document,
-            score: OrderedFloat(score),
-        }
-    }
-}
-
-impl PartialEq for ScoredPartitionDoc {
-    fn eq(&self, other: &Self) -> bool {
-        self.score == other.score
-    }
-}
-
-impl Eq for ScoredPartitionDoc {}
-
-impl PartialOrd for ScoredPartitionDoc {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for ScoredPartitionDoc {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.score.cmp(&other.score)
-    }
-}
-
 pub(super) const MAX_CONCURRENT_ADDRESS_READ_BYTES: usize = 64 * 1024 * 1024;
 
 pub(super) fn address_read_concurrency(io_parallelism: usize, largest_read_bytes: usize) -> usize {
@@ -221,38 +162,88 @@ pub(super) fn address_read_concurrency(io_parallelism: usize, largest_read_bytes
     )
 }
 
+/// Admit `(key, score)` into a bounded best-`limit` heap, keyed on `(score
+/// DESC, key ASC)` -- the order the plan above emits in.
+///
+/// `ScoredDoc`'s own `Ord` compares the score alone, so ties would otherwise be
+/// resolved by heap and arrival order; `key` is the stored identifier the
+/// caller emits, so comparing it makes the retained set a prefix of that order
+/// and the result stable run to run.
 pub(super) fn push_scored_key(
     candidates: &mut BinaryHeap<Reverse<ScoredDoc>>,
     limit: usize,
     key: u64,
     score: f32,
 ) {
+    let beats_worst = |worst: &Reverse<ScoredDoc>| match worst.0.score.0.partial_cmp(&score) {
+        Some(std::cmp::Ordering::Less) => true,
+        Some(std::cmp::Ordering::Equal) => key < worst.0.row_id,
+        _ => false,
+    };
     if candidates.len() < limit {
         candidates.push(Reverse(ScoredDoc::new(key, score)));
-    } else if candidates
-        .peek()
-        .is_some_and(|candidate| candidate.0.score.0 < score)
-    {
+    } else if candidates.peek().is_some_and(beats_worst) {
         candidates.pop();
         candidates.push(Reverse(ScoredDoc::new(key, score)));
     }
 }
 
-pub(super) fn push_scored_partition_doc(
-    candidates: &mut BinaryHeap<Reverse<ScoredPartitionDoc>>,
-    limit: usize,
-    document: PartitionDocId,
-    score: f32,
-) {
-    if candidates.len() < limit {
-        candidates.push(Reverse(ScoredPartitionDoc::new(document, score)));
-    } else if candidates
-        .peek()
-        .is_some_and(|candidate| candidate.0.score.0 < score)
-    {
-        candidates.pop();
-        candidates.push(Reverse(ScoredPartitionDoc::new(document, score)));
+/// A [`ScoredDoc`] under the order every FTS consumer emits in: higher score
+/// first, then the lower row address, then the lower element coordinate.
+/// Greater compares better.
+///
+/// `ScoredDoc`'s own `Ord` compares the score alone, so a tie would otherwise
+/// fall to heap and arrival order -- and partitions are searched concurrently,
+/// so arrival order is not stable run to run. The cutoff has to key on the
+/// identity its consumer ranks on, or a bounded search's result is not a prefix
+/// of the order the plan above emits in and paging a tie skips and repeats rows.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct RankedScoredDoc(pub(super) ScoredDoc);
+
+impl Ord for RankedScoredDoc {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0
+            .score
+            .cmp(&other.0.score)
+            .then_with(|| other.0.row_id.cmp(&self.0.row_id))
+            .then_with(|| other.0.doc_index.cmp(&self.0.doc_index))
     }
+}
+
+impl PartialOrd for RankedScoredDoc {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Admit an address-resolved candidate into a bounded best-`limit` heap keyed
+/// on [`RankedScoredDoc`]'s order.
+pub(super) fn push_ranked_scored_doc(
+    candidates: &mut BinaryHeap<Reverse<RankedScoredDoc>>,
+    limit: usize,
+    document: ScoredDoc,
+) {
+    if limit == 0 {
+        return;
+    }
+    let document = RankedScoredDoc(document);
+    if candidates.len() < limit {
+        candidates.push(Reverse(document));
+    } else if candidates.peek().is_some_and(|worst| worst.0 < document) {
+        candidates.pop();
+        candidates.push(Reverse(document));
+    }
+}
+
+/// The merged heap in emit order: best first.
+pub(super) fn ranked_scored_docs_in_order(
+    candidates: BinaryHeap<Reverse<RankedScoredDoc>>,
+) -> Vec<ScoredDoc> {
+    candidates
+        .into_sorted_vec()
+        .into_iter()
+        .map(|Reverse(RankedScoredDoc(document))| document)
+        .collect()
 }
 
 pub(super) fn rescore_partition_candidates<C>(
@@ -264,38 +255,11 @@ pub(super) fn rescore_partition_candidates<C>(
         grouped_expansions,
         candidates,
     } = partition;
-    let mut position_scores = smallvec::SmallVec::<[f32; 16]>::new();
-    position_scores.resize(idf_by_position.len(), 0.0);
-    if grouped_expansions.is_empty() {
-        return candidates
-            .into_iter()
-            .map(
-                |DocCandidate {
-                     document,
-                     freqs,
-                     doc_length,
-                     ..
-                 }| {
-                    position_scores.fill(0.0);
-                    for (term_index, freq) in freqs {
-                        debug_assert!((term_index as usize) < idf_by_position.len());
-                        position_scores[term_index as usize] += idf_by_position
-                            [term_index as usize]
-                            * scorer.doc_weight(freq, doc_length);
-                    }
-                    let score = position_scores
-                        .iter()
-                        .fold(0.0_f32, |sum, score| sum + *score);
-                    (document, score)
-                },
-            )
-            .collect();
-    }
-
     let grouped_positions = grouped_expansions
         .iter()
         .map(|group| group.position)
         .collect::<HashSet<_>>();
+    let mut position_scores = vec![0.0_f32; idf_by_position.len()];
 
     candidates
         .into_iter()

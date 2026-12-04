@@ -230,7 +230,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         let mut acc: Option<WindowAccumulator> = None;
         let mut essential_chunk = Vec::with_capacity(MAX_POSTING_BLOCK_SIZE);
         let mut soa_scratch = MaxScoreSoaScratch::new();
-        let mut candidates = TopKCollector::new(limit, std::cmp::min(limit, BLOCK_SIZE * 10));
+        let mut candidates = TopKCollector::new(limit, std::cmp::min(limit, BLOCK_SIZE * 10))
+            .retaining_ties(self.retain_ties);
         let norm_k = self.norm_k_cache();
         let norm_k_ref = norm_k
             .as_ref()
@@ -306,7 +307,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 for (i, clause) in clauses.iter_mut().enumerate() {
                     let next_prefix = prefix + f64::from(clause.bound);
                     let widened = next_prefix * score_sum_upper_bound_factor(i + 1);
-                    if widened > f64::from(self.threshold) {
+                    if !self.floor_mode.rejects_upper_bound(widened, self.threshold) {
                         break;
                     }
                     prefix = next_prefix;
@@ -349,7 +350,10 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                             .partition_point(|&first| u64::from(first) <= window_min)
                             .saturating_sub(1);
                         while block_idx < bounds.len()
-                            && query_weight * bounds[block_idx] <= self.threshold
+                            && self.floor_mode.rejects_upper_bound(
+                                f64::from(query_weight * bounds[block_idx]),
+                                self.threshold,
+                            )
                         {
                             block_idx += 1;
                         }
@@ -454,7 +458,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                 total_non_essential_bound,
                                 self.threshold,
                                 total_sum_upper_bound_factor,
-                                CompetitiveFloorMode::Exclusive,
+                                self.floor_mode,
                             ))
                         {
                             if let Some(document_key) =
@@ -474,7 +478,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                             non_essential[i].prefix_bound,
                                             self.threshold,
                                             total_sum_upper_bound_factor,
-                                            CompetitiveFloorMode::Exclusive,
+                                            self.floor_mode,
                                         )
                                     {
                                         rejected = true;
@@ -517,7 +521,10 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                             .into_iter()
                                             .fold(0.0_f32, |sum, contribution| sum + contribution)
                                     };
-                                    if canonical_score > self.threshold {
+                                    if self
+                                        .floor_mode
+                                        .accepts_score(canonical_score, self.threshold)
+                                    {
                                         let doc_length =
                                             self.documents.scoring_num_tokens(doc as u32);
                                         if candidates.insert(
@@ -745,7 +752,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                 total_non_essential_bound,
                                 self.threshold,
                                 total_sum_upper_bound_factor,
-                                CompetitiveFloorMode::Exclusive,
+                                self.floor_mode,
                             )
                         {
                             acc.clear_slot(slot);
@@ -778,7 +785,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                     clauses[i].prefix_bound,
                                     self.threshold,
                                     total_sum_upper_bound_factor,
-                                    CompetitiveFloorMode::Exclusive,
+                                    self.floor_mode,
                                 )
                             {
                                 rejected = true;
@@ -843,7 +850,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                     .iter()
                                     .fold(0.0_f32, |sum, contribution| sum + contribution)
                             };
-                            if score <= self.threshold {
+                            if !self.floor_mode.accepts_score(score, self.threshold) {
                                 acc.clear_slot(slot);
                                 continue;
                             }
@@ -896,11 +903,12 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
 // union is intentionally not ported.
 
 #[inline]
-pub(super) fn exclusive_cannot_compete(
+pub(super) fn cannot_compete(
     partial: f32,
     remaining_upper_bound: f64,
     floor: f32,
     upper_bound_factor: f64,
+    floor_mode: CompetitiveFloorMode,
 ) -> bool {
     floor > 0.0
         && score_sum_cannot_compete(
@@ -908,7 +916,7 @@ pub(super) fn exclusive_cannot_compete(
             remaining_upper_bound,
             floor,
             upper_bound_factor,
-            CompetitiveFloorMode::Exclusive,
+            floor_mode,
         )
 }
 
@@ -1225,11 +1233,12 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             }
             if self.threshold > 0.0 {
                 let block_max = clauses[ess_idx].posting.block_max_score(&self.scorer);
-                if exclusive_cannot_compete(
+                if cannot_compete(
                     block_max,
                     total_non_essential_bound,
                     self.threshold,
                     total_sum_upper_bound_factor,
+                    self.floor_mode,
                 ) {
                     // `skip_current_block()` also drops the documents past `upto`,
                     // which belong to a later window. Meeting them again through a
@@ -1338,11 +1347,12 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         );
         for (hit, &score) in hits.iter().zip(scratch.raw_scores.iter()) {
             *num_comparisons += 1;
-            if exclusive_cannot_compete(
+            if cannot_compete(
                 score,
                 total_non_essential_bound,
                 self.threshold,
                 total_sum_upper_bound_factor,
+                self.floor_mode,
             ) {
                 continue;
             }
@@ -1363,11 +1373,12 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             opt_rank = optional.query_rank;
             let require_best = essential_window_bound.is_finite()
                 && essential_window_bound > 0.0
-                && exclusive_cannot_compete(
+                && cannot_compete(
                     essential_window_bound,
                     0.0,
                     self.threshold,
                     total_sum_upper_bound_factor,
+                    self.floor_mode,
                 );
             let query_weight = optional.posting.query_weight;
             // With a single optional clause `total_non_essential_bound` is that
@@ -1428,11 +1439,12 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             let require_best = essential_window_bound.is_finite()
                 && essential_window_bound > 0.0
                 && remaining_without_best.is_finite()
-                && exclusive_cannot_compete(
+                && cannot_compete(
                     essential_window_bound,
                     remaining_without_best,
                     self.threshold,
                     total_sum_upper_bound_factor,
+                    self.floor_mode,
                 );
             let apply = [1usize, 0];
             for (step, &idx) in apply.iter().enumerate() {
@@ -1446,11 +1458,12 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     let prefix_bound = non_essential[idx].prefix_bound;
                     let mut w = 0usize;
                     for r in 0..scratch.docs.len() {
-                        if exclusive_cannot_compete(
+                        if cannot_compete(
                             scratch.partial[r],
                             prefix_bound,
                             self.threshold,
                             total_sum_upper_bound_factor,
+                            self.floor_mode,
                         ) {
                             continue;
                         }
@@ -1534,7 +1547,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 let canonical = by_rank
                     .into_iter()
                     .fold(0.0_f32, |sum, contribution| sum + contribution);
-                if canonical <= self.threshold || candidates.rejects_score(canonical) {
+                if !self.floor_mode.accepts_score(canonical, self.threshold)
+                    || candidates.rejects_score(canonical)
+                {
                     continue;
                 }
                 let Some(document_key) = self
@@ -1582,7 +1597,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     .into_iter()
                     .fold(0.0_f32, |sum, contribution| sum + contribution)
             };
-            if canonical <= self.threshold || candidates.rejects_score(canonical) {
+            if !self.floor_mode.accepts_score(canonical, self.threshold)
+                || candidates.rejects_score(canonical)
+            {
                 continue;
             }
             let Some(document_key) = self
