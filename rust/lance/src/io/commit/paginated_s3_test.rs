@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arrow_array::{Int32Array, record_batch};
 use futures::TryStreamExt;
 use lance_core::Error;
+use lance_core::utils::testing::CountingObjectStore;
 use lance_io::object_store::{ObjectStoreParams, StorageOptionsAccessor, WrappingObjectStore};
 use lance_table::io::commit::ManifestNamingScheme;
 use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore};
 use object_store::memory::InMemory;
-use object_store::{ListResult, ObjectStore, path::Path};
+use object_store::{ListResult, ObjectStore, ObjectStoreExt, path::Path};
 use tokio::sync::Notify;
 
 use crate::Dataset;
@@ -49,13 +51,17 @@ const CONTINUATION: ListRequest = ListRequest {
 struct PaginatedS3 {
     objects: Arc<InMemory>,
     requests: Arc<Mutex<Vec<ListRequest>>>,
+    ordinary_lists: Arc<AtomicUsize>,
     pause_next: Arc<Mutex<Option<Arc<ListPause>>>>,
     disable_pagination: bool,
 }
 
 impl WrappingObjectStore for PaginatedS3 {
     fn wrap(&self, _store_prefix: &str, _store: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
-        self.objects.clone()
+        Arc::new(CountingObjectStore::new(
+            self.objects.clone(),
+            self.ordinary_lists.clone(),
+        ))
     }
 
     fn wrap_paginated(
@@ -140,11 +146,11 @@ impl PaginatedS3 {
     }
 }
 
-async fn create(store: &PaginatedS3) -> Dataset {
+async fn create(store: &PaginatedS3, naming: ManifestNamingScheme) -> Dataset {
     let params = WriteParams {
         session: Some(Arc::new(Session::default())),
         store_params: Some(store.params()),
-        enable_v2_manifest_paths: true,
+        enable_v2_manifest_paths: naming == ManifestNamingScheme::V2,
         ..Default::default()
     };
     let batch = record_batch!(("value", Int32, [1])).unwrap();
@@ -210,15 +216,27 @@ async fn test_ordered_manifest_probes_continue_past_filtered_keys_and_check_hist
         disable_pagination,
         ..Default::default()
     };
-    let first = Arc::new(create(&store).await);
+    let first = Arc::new(create(&store, ManifestNamingScheme::V2).await);
     let stale = stage(first.clone(), 90).await;
     let second = write(&first, 2, WriteMode::Append).await;
     let third = write(&second, 3, WriteMode::Overwrite).await;
     let mut head = third;
-    for value in 4..=7 {
+    for value in 4..7 {
         head = write(&head, value, WriteMode::Append).await;
     }
+    store.take_requests();
+    let head = write(&head, 7, WriteMode::Append).await;
     assert_eq!(head.version_id(), 7);
+    let append_requests = store.take_requests();
+    let latest = reopen(&store).await;
+    assert_eq!(latest.version_id(), 7);
+    let open_requests = store.take_requests();
+    if disable_pagination {
+        assert!(append_requests.is_empty() && open_requests.is_empty());
+    } else {
+        assert_eq!(append_requests, [FIRST_PAGE]);
+        assert_eq!(open_requests, [FIRST_PAGE]);
+    }
     let io = head.object_store(None).await.unwrap();
     for marker in ["0000-staging", "0001-filtered"] {
         io.put(&head.versions_dir().join(marker), b"ignored".as_slice())
@@ -259,6 +277,71 @@ async fn test_ordered_manifest_probes_continue_past_filtered_keys_and_check_hist
     assert_eq!(read_values(&latest).await, [3, 4, 5, 6, 7]);
 }
 
+#[tokio::test]
+async fn test_v1_discovery_restarts_listing_to_check_intervening_overwrite() {
+    let store = PaginatedS3::default();
+    let naming = ManifestNamingScheme::V1;
+    let mut head = create(&store, naming).await;
+    for value in 2..=18 {
+        head = write(&head, value, WriteMode::Append).await;
+    }
+    assert_eq!(head.version_id(), 18);
+    assert_eq!(head.manifest_location().naming_scheme, naming);
+
+    // Model a history retained by cleanup with older pinned snapshots.
+    let base = Path::from("table");
+    for version in 1..18 {
+        if !matches!(version, 2 | 3) {
+            store
+                .objects
+                .delete(&naming.manifest_path(&base, version))
+                .await
+                .unwrap();
+        }
+    }
+
+    let head = Arc::new(head);
+    let stale = stage(head.clone(), 90).await;
+    store.take_requests();
+    let pause = Arc::new(ListPause::default());
+    *store.pause_next.lock().unwrap() = Some(pause.clone());
+    let (stale_result, newer) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(CommitBuilder::new(head.clone()).execute(stale), async {
+            pause.first_page_ready.notified().await;
+            // v19 sorts before 2.manifest, while v20 sorts after it. An old
+            // cursor can thus see v20 while missing the incompatible v19.
+            let overwrite = write(&head, 19, WriteMode::Overwrite).await;
+            let newer = write(&overwrite, 20, WriteMode::Append).await;
+            pause.release.notify_one();
+            newer
+        })
+    })
+    .await
+    .expect("the newer writer must publish both V1 versions before the stale writer resumes");
+    assert_eq!(newer.version_id(), 20);
+    let error =
+        stale_result.expect_err("the incompatible V1 overwrite must fence the stale append");
+    assert!(matches!(error, Error::IncompatibleTransaction { .. }));
+    assert!(
+        error.to_string().contains("Overwrite at version 19"),
+        "{error}"
+    );
+    let bounded_requests = store.take_requests();
+    assert!(!bounded_requests.is_empty());
+    assert!(
+        bounded_requests
+            .iter()
+            .all(|request| *request == FIRST_PAGE)
+    );
+
+    let ordinary_lists = store.ordinary_lists.load(Ordering::Relaxed);
+    let latest = reopen(&store).await;
+    assert_eq!(latest.version_id(), 20);
+    assert_eq!(read_values(&latest).await, [19, 20]);
+    assert_eq!(store.take_requests(), [FIRST_PAGE]);
+    assert!(store.ordinary_lists.load(Ordering::Relaxed) > ordinary_lists);
+}
+
 #[rstest::rstest]
 #[case::compatible(WriteMode::Append)]
 #[case::incompatible(WriteMode::Overwrite)]
@@ -267,7 +350,7 @@ async fn test_ordered_manifest_commit_rechecks_a_version_published_between_pages
     #[case] mode: WriteMode,
 ) {
     let store = PaginatedS3::default();
-    let first = Arc::new(create(&store).await);
+    let first = Arc::new(create(&store, ManifestNamingScheme::V2).await);
     let stale = stage(first.clone(), 90).await;
     let mut head = first.as_ref().clone();
     for value in 2..=5 {

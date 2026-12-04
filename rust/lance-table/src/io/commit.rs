@@ -645,88 +645,34 @@ async fn resolve_version_from_listing(
     object_store: &ObjectStore,
     base: &Path,
 ) -> Result<ManifestLocation> {
-    let manifest_files = object_store
-        .list_with_first_page_limit(base.clone().join(VERSIONS_DIR), MANIFEST_FIRST_PAGE_LIMIT);
+    let versions_dir = base.clone().join(VERSIONS_DIR);
+    let probe = object_store
+        .try_list_with_first_page_limit(versions_dir.clone(), MANIFEST_FIRST_PAGE_LIMIT);
+    let mut manifests =
+        list_manifests_with_v2_probe(probe, || object_store.list(Some(versions_dir.clone())));
+    let mut latest = manifests
+        .try_next()
+        .await?
+        .ok_or_else(|| Error::not_found(versions_dir.to_string()))?;
 
-    let mut valid_manifests = manifest_files.try_filter_map(|res| {
-        let filename = res.location.filename().unwrap();
-        if let Some(scheme) = ManifestNamingScheme::detect_scheme(filename) {
-            // Only include if we can parse a version (skip detached versions)
-            if scheme.parse_version(filename).is_some() {
-                future::ready(Ok(Some((scheme, res))))
-            } else {
-                future::ready(Ok(None))
+    // The first attached V2 key on a lexically ordered store is the newest.
+    // V1 names and unordered listings require comparing numeric versions.
+    if latest.naming_scheme != ManifestNamingScheme::V2 || !object_store.list_is_lexically_ordered {
+        while let Some(location) = manifests.try_next().await? {
+            if location.naming_scheme != latest.naming_scheme {
+                return Err(Error::internal(format!(
+                    "Found multiple manifest naming schemes in the same directory: {:?} and {:?}. \
+                     Use `migrate_manifest_paths_v2` to migrate the directory.",
+                    latest.naming_scheme, location.naming_scheme
+                )));
             }
-        } else {
-            future::ready(Ok(None))
-        }
-    });
-
-    let first = valid_manifests.next().await.transpose()?;
-    match (first, object_store.list_is_lexically_ordered) {
-        // If the first valid manifest we see is V2, we can assume that we are using
-        // V2 naming scheme for all manifests.
-        //
-        // V2 filenames are `u64::MAX - version` zero-padded to 20 digits, so on a
-        // lexically ordered store the first entry is the newest version and nothing
-        // after it can change the answer. We stop there rather than validating the
-        // entries behind it: that check was bounded in *valid manifests*, not keys,
-        // so a directory holding anything the filter drops made it spill into
-        // further listing pages on every open.
-        (Some((scheme @ ManifestNamingScheme::V2, meta)), true) => {
-            let version = scheme
-                .parse_version(meta.location.filename().unwrap())
-                .unwrap();
-
-            Ok(ManifestLocation {
-                version,
-                path: meta.location,
-                size: Some(meta.size),
-                naming_scheme: scheme,
-                e_tag: meta.e_tag,
-                identity: None,
-                last_modified: None,
-            })
-        }
-        // If the list is not lexically ordered, we need to iterate all manifests
-        // to find the latest version. This works for both V1 and V2 schemes.
-        (Some((first_scheme, meta)), _) => {
-            let mut current_version = first_scheme
-                .parse_version(meta.location.filename().unwrap())
-                .unwrap();
-            let mut current_meta = meta;
-            let scheme = first_scheme;
-
-            while let Some((entry_scheme, meta)) = valid_manifests.next().await.transpose()? {
-                if entry_scheme != scheme {
-                    return Err(Error::internal(format!(
-                        "Found multiple manifest naming schemes in the same directory: {:?} and {:?}. \
-                         Use `migrate_manifest_paths_v2` to migrate the directory.",
-                        scheme, entry_scheme
-                    )));
-                }
-                let version = entry_scheme
-                    .parse_version(meta.location.filename().unwrap())
-                    .unwrap();
-                if version > current_version {
-                    current_version = version;
-                    current_meta = meta;
-                }
+            if location.version > latest.version {
+                latest = location;
             }
-            Ok(ManifestLocation {
-                version: current_version,
-                path: current_meta.location,
-                size: Some(current_meta.size),
-                naming_scheme: scheme,
-                e_tag: current_meta.e_tag,
-                identity: None,
-                last_modified: None,
-            })
         }
-        (None, _) => Err(Error::not_found(
-            base.clone().join(VERSIONS_DIR).to_string(),
-        )),
     }
+    latest.last_modified = None;
+    Ok(latest)
 }
 
 // This is an optimized function that searches for the latest manifest. In
@@ -809,6 +755,31 @@ fn attached_manifest_locations(
     objects
         .try_filter_map(|meta| future::ready(Ok(ManifestLocation::try_from(meta).ok())))
         .boxed()
+}
+
+fn list_manifests_with_v2_probe<'a>(
+    probe: Option<BoxStream<'a, Result<ObjectMeta>>>,
+    list: impl FnOnce() -> BoxStream<'a, Result<ObjectMeta>> + Send + 'a,
+) -> BoxStream<'a, Result<ManifestLocation>> {
+    let Some(probe) = probe else {
+        return attached_manifest_locations(list());
+    };
+    let mut manifests = attached_manifest_locations(probe).peekable();
+    futures::stream::once(async move {
+        // A V1 continuation can skip a concurrent commit that sorts before its
+        // cursor while returning a newer version that sorts after it. Restart
+        // with the ordinary page size before interpreting any V1 history.
+        if matches!(
+            Pin::new(&mut manifests).peek().await,
+            Some(Ok(location)) if location.naming_scheme == ManifestNamingScheme::V1
+        ) {
+            Either::Left(attached_manifest_locations(list()))
+        } else {
+            Either::Right(manifests)
+        }
+    })
+    .flatten()
+    .boxed()
 }
 
 /// Convert object metadata to ManifestLocation for detached manifests.
@@ -925,16 +896,17 @@ pub(crate) fn default_list_manifest_locations_since<'a>(
     since_version: u64,
 ) -> BoxStream<'a, Result<ManifestLocation>> {
     if !uses_version_hint(object_store) {
-        let objects = object_store.read_dir_all_with_first_page_limit(
-            base_path.clone().join(VERSIONS_DIR),
+        let versions_dir = base_path.clone().join(VERSIONS_DIR);
+        let probe = object_store.try_read_dir_all_with_first_page_limit(
+            versions_dir.clone(),
             MANIFEST_FIRST_PAGE_LIMIT,
         );
-        return latest_first(
-            attached_manifest_locations(objects),
-            object_store.list_is_lexically_ordered,
-        )
-        .try_take_while(move |loc| future::ready(Ok(loc.version > since_version)))
-        .boxed();
+        let manifests = list_manifests_with_v2_probe(probe, move || {
+            object_store.read_dir_all(&versions_dir, None)
+        });
+        return latest_first(manifests, object_store.list_is_lexically_ordered)
+            .try_take_while(move |loc| future::ready(Ok(loc.version > since_version)))
+            .boxed();
     }
 
     let base_path = base_path.clone();

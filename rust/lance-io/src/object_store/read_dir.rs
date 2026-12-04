@@ -25,7 +25,7 @@ use tracing::instrument;
 
 use lance_core::{Error, Result};
 
-use super::{LIST_MAX_RETRIES, ListRetryStream, ObjectStore, ObjectStoreExt as _};
+use super::{LIST_MAX_RETRIES, ListRetryStream, ObjectStore};
 
 #[cfg(feature = "metrics")]
 use crate::object_store::metrics::{InFlightGuard, record_outcome};
@@ -123,35 +123,40 @@ impl ObjectStore {
         }
     }
 
-    /// Recursive listing with the retry behavior of [`Self::list`]. A supported
-    /// backend receives the smaller limit on the first request only.
+    /// Recursive listing with the retry behavior of [`Self::list`]. Only the
+    /// first request uses the supplied limit. Returns `None` when the store
+    /// cannot safely change the page size between requests.
     #[doc(hidden)]
-    pub fn list_with_first_page_limit(
+    pub fn try_list_with_first_page_limit(
         &self,
         dir: Path,
         limit: NonZeroUsize,
-    ) -> BoxStream<'static, Result<ObjectMeta>> {
-        let Some(pages) = self.list_with_bounded_first_page(dir.clone(), limit) else {
-            return self.list(Some(dir));
-        };
-        ListRetryStream::with_initial_stream(self.inner.clone(), Some(dir), LIST_MAX_RETRIES, pages)
+    ) -> Option<BoxStream<'static, Result<ObjectMeta>>> {
+        let pages = self.list_with_bounded_first_page(dir.clone(), limit)?;
+        Some(
+            ListRetryStream::with_initial_stream(
+                self.inner.clone(),
+                Some(dir),
+                LIST_MAX_RETRIES,
+                pages,
+            )
             .with_lexical_ordering(self.list_is_lexically_ordered)
             .map_err(Error::from)
-            .boxed()
+            .boxed(),
+        )
     }
 
-    /// Recursive listing with the error behavior of [`Self::read_dir_all`]. A
-    /// supported backend receives the smaller limit on the first request only.
+    /// Recursive listing with the error behavior of [`Self::read_dir_all`]. Only
+    /// the first request uses the supplied limit. Returns `None` when the store
+    /// cannot safely change the page size between requests.
     #[doc(hidden)]
-    pub fn read_dir_all_with_first_page_limit(
+    pub fn try_read_dir_all_with_first_page_limit(
         &self,
         dir: Path,
         limit: NonZeroUsize,
-    ) -> BoxStream<'_, Result<ObjectMeta>> {
-        match self.list_with_bounded_first_page(dir.clone(), limit) {
-            Some(pages) => pages.map_err(Error::from).boxed(),
-            None => self.inner.read_dir_all(&dir, None),
-        }
+    ) -> Option<BoxStream<'static, Result<ObjectMeta>>> {
+        self.list_with_bounded_first_page(dir, limit)
+            .map(|pages| pages.map_err(Error::from).boxed())
     }
 
     fn list_with_bounded_first_page(
