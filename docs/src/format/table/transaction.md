@@ -433,16 +433,11 @@ Here are the operations that are retryable conflicts with Update:
 
 - Rewrite (only if overlapping fragments)
 - DataReplacement (only if overlapping fragments)
-- Merge, unless the merge meets all of the cases below.
-
-An update can commit over a concurrent Merge, instead of retrying, when the merge meets all of the following:
-
-1. It only adds fields, and none of the added fields is required. The exception is a required field nested under a newly
-   added nullable field, which is always masked and cannot reject a stale row. A new child under an existing column does
-   not qualify unless that column is nullable.
-2. It keeps every field the update read with the same id, name, logical type, and parent, and does not make a nullable
+- Merge, unless the merge meets all of the following:
+  - It only adds fields, and none of the added fields is required. (A special case is adding a child under a non-nullable top-level field always conflicts, even if the child itself is nullable.)
+  - It keeps every field the update read with the same id, name, logical type, and parent, and does not make a nullable
    field required.
-3. It leaves every fragment the update modifies as the update read it: same data files (compared by identity, so a
+  - It leaves every fragment the update modifies as the update read it: same data files (compared by identity, so a
    refreshed size cache is not a change), overlays, deletion file, row count, and row id and version metadata.
 
 The typical case is `add_columns` of all-null columns, which changes metadata only. An update that checks inserted keys
