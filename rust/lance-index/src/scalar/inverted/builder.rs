@@ -71,13 +71,13 @@ pub static LANCE_FTS_PARTITION_SIZE: LazyLock<u64> = LazyLock::new(|| {
 });
 static LANCE_FTS_WRITE_QUEUE_SIZE: LazyLock<usize> = LazyLock::new(|| {
     std::env::var("LANCE_FTS_WRITE_QUEUE_SIZE")
-        .unwrap_or_else(|_| "1".to_string())
+        .unwrap_or_else(|_| "4".to_string())
         .parse()
         .expect("failed to parse LANCE_FTS_WRITE_QUEUE_SIZE")
 });
 static LANCE_FTS_POSTING_BATCH_ROWS: LazyLock<usize> = LazyLock::new(|| {
     std::env::var("LANCE_FTS_POSTING_BATCH_ROWS")
-        .unwrap_or_else(|_| "256".to_string())
+        .unwrap_or_else(|_| "4096".to_string())
         .parse()
         .expect("failed to parse LANCE_FTS_POSTING_BATCH_ROWS")
 });
@@ -736,24 +736,72 @@ impl InvertedIndexBuilder {
         src_store: Arc<dyn IndexStore>,
         dest_store: &dyn IndexStore,
     ) -> Result<Vec<IndexFile>> {
-        let mut files = Vec::new();
-        for part in self.partitions.iter() {
-            let part = InvertedPartition::load(
-                src_store.clone(),
-                *part,
-                None,
-                &LanceCache::no_cache(),
-                self.token_set_format,
-            )
-            .await?;
-            let mut builder = part.into_builder().await?;
-            builder.remap_with(mapping).await?;
-            files.extend(
-                builder
-                    .write_to(dest_store, self.partition_write_target())
-                    .await?,
-            );
-        }
+        let target = self.partition_write_target();
+        let token_set_format = self.token_set_format;
+        let concurrency = src_store.io_parallelism().clamp(1, 8);
+        let part_files: Vec<Vec<IndexFile>> =
+            futures::stream::iter(self.partitions.iter().copied())
+                .map(|part_id| {
+                    let src_store = src_store.clone();
+                    async move {
+                        // Fast path: load only `docs.lance` first and check whether
+                        // any document was removed. Compaction remaps with zero
+                        // deletions only rewrite row addresses in `docs.lance`;
+                        // `invert.lance` and `tokens.lance` are byte-identical and
+                        // can be copied verbatim without decoding postings or FSTs.
+                        let doc_src_path = doc_file_path(part_id);
+                        let doc_reader = src_store.open_index_file(&doc_src_path).await?;
+                        let mut docs = DocSet::load(doc_reader, false, None).await?;
+                        let resolved = mapping.resolve(docs.row_ids().iter().copied()).await?;
+                        let removed = docs.remap(&resolved);
+                        if removed.is_empty() {
+                            let posting_src = posting_file_path(part_id);
+                            let token_src = token_file_path(part_id);
+                            let posting_dst = target.posting_path(part_id);
+                            let token_dst = target.token_path(part_id);
+                            let doc_dst = target.doc_path(part_id);
+                            let identity_column = docs.identity_column();
+                            let total_tokens = docs.total_tokens_num().to_string();
+                            let batch = docs.to_batch(identity_column)?;
+                            let (posting_file, token_file, doc_file) = tokio::try_join!(
+                                src_store.copy_index_file_to(
+                                    &posting_src,
+                                    &posting_dst,
+                                    dest_store
+                                ),
+                                src_store.copy_index_file_to(&token_src, &token_dst, dest_store),
+                                async {
+                                    let mut writer =
+                                        dest_store.new_index_file(&doc_dst, batch.schema()).await?;
+                                    writer.write_record_batch(batch).await?;
+                                    writer
+                                        .finish_with_metadata(HashMap::from([(
+                                            super::documents::TOTAL_TOKENS_KEY.to_owned(),
+                                            total_tokens,
+                                        )]))
+                                        .await
+                                }
+                            )?;
+                            return Result::Ok(vec![posting_file, token_file, doc_file]);
+                        }
+
+                        let part = InvertedPartition::load(
+                            src_store,
+                            part_id,
+                            None,
+                            &LanceCache::no_cache(),
+                            token_set_format,
+                        )
+                        .await?;
+                        let mut builder = part.into_builder().await?;
+                        builder.remap_with(mapping).await?;
+                        builder.write_to(dest_store, target).await
+                    }
+                })
+                .buffered(concurrency)
+                .try_collect()
+                .await?;
+        let mut files: Vec<IndexFile> = part_files.into_iter().flatten().collect();
         if self.fragment_mask.is_none() {
             files.push(self.write_metadata(dest_store, &self.partitions).await?);
         } else {
@@ -1544,38 +1592,54 @@ impl InnerBuilder {
         target: PartitionWriteTarget,
         schema: SchemaRef,
     ) -> Result<Vec<IndexFile>> {
+        let id = self.id;
+        let with_position = self.with_position;
+        let format_version = self.format_version;
+        let token_set_format = self.token_set_format;
+        let identity_column = self.identity_column;
         let docs = Arc::new(std::mem::take(&mut self.docs));
-        let files = vec![
-            self.write_posting_lists(store, docs.clone(), &target.posting_path(self.id), schema)
-                .await?,
-            self.write_tokens(store, &target.token_path(self.id))
-                .await?,
-            self.write_docs(store, docs, &target.doc_path(self.id))
-                .await?,
-        ];
-        Ok(files)
+        let posting_lists = std::mem::take(&mut self.posting_lists);
+        let tokens = std::mem::take(&mut self.tokens);
+        let posting_path = target.posting_path(id);
+        let token_path = target.token_path(id);
+        let doc_path = target.doc_path(id);
+        let (posting_file, token_file, doc_file) = tokio::try_join!(
+            Self::write_posting_lists_inner(
+                id,
+                with_position,
+                format_version,
+                posting_lists,
+                store,
+                docs.clone(),
+                &posting_path,
+                schema,
+            ),
+            Self::write_tokens_inner(id, token_set_format, tokens, store, &token_path),
+            Self::write_docs_inner(id, identity_column, store, docs, &doc_path),
+        )?;
+        Ok(vec![posting_file, token_file, doc_file])
     }
 
     #[instrument(level = "debug", skip_all)]
-    async fn write_posting_lists(
-        &mut self,
+    #[allow(clippy::too_many_arguments)]
+    async fn write_posting_lists_inner(
+        id: u64,
+        with_position: bool,
+        format_version: InvertedListFormatVersion,
+        posting_lists: Vec<PostingListBuilder>,
         store: &dyn IndexStore,
         docs: Arc<DocSet>,
         path: &str,
         schema: SchemaRef,
     ) -> Result<IndexFile> {
-        let id = self.id;
         let mut writer = store.new_index_file(path, schema.clone()).await?;
-        let posting_lists = std::mem::take(&mut self.posting_lists);
 
         log::info!(
             "writing {} posting lists of partition {}, with position {}",
             posting_lists.len(),
             id,
-            self.with_position
+            with_position
         );
-        let with_position = self.with_position;
-        let format_version = self.format_version;
         let docs_for_batches = docs.clone();
         let schema_for_batches = schema.clone();
         let batch_rows = *LANCE_FTS_POSTING_BATCH_ROWS;
@@ -1677,10 +1741,14 @@ impl InnerBuilder {
     }
 
     #[instrument(level = "debug", skip_all)]
-    async fn write_tokens(&mut self, store: &dyn IndexStore, path: &str) -> Result<IndexFile> {
-        log::info!("writing tokens of partition {}", self.id);
-        let tokens = std::mem::take(&mut self.tokens);
-        let token_set_format = self.token_set_format;
+    async fn write_tokens_inner(
+        id: u64,
+        token_set_format: TokenSetFormat,
+        tokens: TokenDictionary,
+        store: &dyn IndexStore,
+        path: &str,
+    ) -> Result<IndexFile> {
+        log::info!("writing tokens of partition {}", id);
         // Sorting the tokens and building the FST takes seconds for a partition
         // with millions of tokens. Tail partitions are written concurrently from
         // one task, so doing it inline would serialize all of them.
@@ -1691,14 +1759,15 @@ impl InnerBuilder {
     }
 
     #[instrument(level = "debug", skip_all)]
-    async fn write_docs(
-        &mut self,
+    async fn write_docs_inner(
+        id: u64,
+        identity_column: &'static str,
         store: &dyn IndexStore,
         docs: Arc<DocSet>,
         path: &str,
     ) -> Result<IndexFile> {
-        log::info!("writing docs of partition {}", self.id);
-        let batch = docs.to_batch(self.identity_column)?;
+        log::info!("writing docs of partition {}", id);
+        let batch = docs.to_batch(identity_column)?;
         let mut writer = store.new_index_file(path, batch.schema()).await?;
         writer.write_record_batch(batch).await?;
         writer

@@ -1952,6 +1952,36 @@ impl PartitionDocuments {
             let projection = self.address_projection().await?;
             return self.resolve_projected_addresses(&projection, doc_ids);
         }
+        if self.shared_addresses.load().upgrade().is_none()
+            && self.prefer_sparse_document_read(doc_ids.len())
+        {
+            let ranges = doc_ids
+                .iter()
+                .map(|doc_id| {
+                    let index = doc_id.as_usize();
+                    index..index + 1
+                })
+                .collect::<Vec<_>>();
+            let identity = self.identity_column;
+            let batch = self
+                .reader()
+                .await?
+                .read_ranges(&ranges, Some(&[identity]))
+                .await?;
+            let row_ids = required_u64_column(&batch, identity, &self.path)?;
+            if row_ids.null_count() != 0 || row_ids.len() != doc_ids.len() {
+                return Err(corrupt_docs(
+                    &self.path,
+                    format!(
+                        "sparse {identity} projection returned {} rows with {} nulls for {} candidates",
+                        row_ids.len(),
+                        row_ids.null_count(),
+                        doc_ids.len()
+                    ),
+                ));
+            }
+            return Ok(row_ids.values().to_vec());
+        }
 
         let row_ids = self.row_ids_column().await?;
         Ok(doc_ids

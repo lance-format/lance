@@ -4,6 +4,7 @@
 //! Bulk MAXSCORE disjunction: clause partitioning, the outer window loop and
 //! the inner-window completion kernel.
 
+use arrow_array::Array;
 use lance_core::Result;
 use smallvec::SmallVec;
 
@@ -89,11 +90,9 @@ impl PostingIterator {
                     }
                     self.index = next_start;
                     self.block_idx = block_idx + 1;
-                    let compressed =
-                        unsafe { &mut *self.ensure_compressed_block_ptr(list, block_idx + 1) };
                     self.current_doc = Some(DocInfo::Raw(RawDocInfo {
-                        doc_id: compressed.doc_ids[0],
-                        frequency: compressed.freqs[0],
+                        doc_id: list.block_least_doc_id(block_idx + 1),
+                        frequency: 0,
                     }));
                 }
             }
@@ -203,7 +202,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         let num_query_terms = clauses.len();
         let total_sum_upper_bound_factor = score_sum_upper_bound_factor(num_query_terms);
 
-        let mut acc = WindowAccumulator::new(clauses.len());
+        let mut acc: Option<WindowAccumulator> = None;
         let mut essential_chunk = Vec::with_capacity(MAX_POSTING_BLOCK_SIZE);
         let mut soa_scratch = MaxScoreSoaScratch::new();
         let mut candidates = TopKCollector::new(limit, std::cmp::min(limit, BLOCK_SIZE * 10));
@@ -220,12 +219,12 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
 
         let mut window_min = clauses
             .iter()
-            .filter_map(|clause| clause.posting.doc().map(|doc| doc.doc_id()))
+            .filter_map(|clause| clause.posting.current_doc_id())
             .min()
             .unwrap_or(TERMINATED_DOC_ID);
 
         while window_min < TERMINATED_DOC_ID {
-            clauses.retain(|clause| clause.posting.doc().is_some());
+            clauses.retain(|clause| clause.posting.current_doc_id().is_some());
             if clauses.is_empty() {
                 break;
             }
@@ -238,8 +237,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             for clause in &mut clauses {
                 let doc = clause
                     .posting
-                    .doc()
-                    .map(|doc| doc.doc_id())
+                    .current_doc_id()
                     .expect("exhausted clauses were retained out");
                 clause.posting.shallow_next(doc.max(window_min));
             }
@@ -362,10 +360,12 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     let essential_window_bound = clauses[first_essential].bound;
                     if clauses[first_essential]
                         .posting
-                        .doc()
-                        .is_some_and(|doc| doc.doc_id() < window_min)
+                        .current_doc_id()
+                        .is_some_and(|doc| doc < window_min)
                     {
-                        clauses[first_essential].posting.next(window_min);
+                        clauses[first_essential]
+                            .posting
+                            .next_doc_id(window_min, true);
                     }
                     self.score_single_essential_upto(
                         &mut clauses,
@@ -457,11 +457,11 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                     }
                                     let query_rank = non_essential[i].query_rank;
                                     let probe = &mut non_essential[i].posting;
-                                    if probe.doc().is_some_and(|d| d.doc_id() < doc) {
-                                        probe.next(doc);
+                                    if probe.current_doc_id().is_some_and(|d| d < doc) {
+                                        probe.next_doc_id(doc, true);
                                     }
-                                    if let Some(d) = probe.doc()
-                                        && d.doc_id() == doc
+                                    if probe.current_doc_id() == Some(doc)
+                                        && let Some(d) = probe.doc()
                                     {
                                         let contribution = match norm_addend {
                                             Some(addend) => {
@@ -557,12 +557,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                             }
                             posting.index = next_start;
                             posting.block_idx = block_idx + 1;
-                            let compressed = unsafe {
-                                &mut *posting.ensure_compressed_block_ptr(list, block_idx + 1)
-                            };
                             posting.current_doc = Some(DocInfo::Raw(RawDocInfo {
-                                doc_id: compressed.doc_ids[0],
-                                frequency: compressed.freqs[0],
+                                doc_id: list.block_least_doc_id(block_idx + 1),
+                                frequency: 0,
                             }));
                         }
                     }
@@ -604,10 +601,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 let mut top_doc = TERMINATED_DOC_ID;
                 let mut top2_doc = TERMINATED_DOC_ID;
                 for (idx, clause) in clauses.iter().enumerate().skip(first_essential) {
-                    let Some(doc) = clause.posting.doc() else {
+                    let Some(id) = clause.posting.current_doc_id() else {
                         continue;
                     };
-                    let id = doc.doc_id();
                     if id < top_doc {
                         top2_doc = top_doc;
                         top_doc = id;
@@ -688,6 +684,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 }
                 let inner_max =
                     window_max.min(inner_min.saturating_add(MAXSCORE_INNER_WINDOW as u64 - 1));
+                let acc = acc.get_or_insert_with(|| WindowAccumulator::new(clauses.len()));
 
                 for (clause_idx, clause) in clauses.iter_mut().enumerate().skip(first_essential) {
                     clause.posting.collect_window_scores(
@@ -697,7 +694,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         self.documents,
                         &self.scorer,
                         norm_k_ref,
-                        &mut acc,
+                        acc,
                     );
                 }
 
@@ -764,11 +761,11 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                             }
                             let query_rank = clauses[i].query_rank;
                             let posting = &mut clauses[i].posting;
-                            if posting.doc().is_some_and(|d| d.doc_id() < doc) {
-                                posting.next(doc);
+                            if posting.current_doc_id().is_some_and(|d| d < doc) {
+                                posting.next_doc_id(doc, true);
                             }
-                            if let Some(d) = posting.doc()
-                                && d.doc_id() == doc
+                            if posting.current_doc_id() == Some(doc)
+                                && let Some(d) = posting.doc()
                             {
                                 let contribution = match norm_addend {
                                     Some(addend) => {
@@ -969,8 +966,8 @@ impl PostingIterator {
         if docs.is_empty() {
             return;
         }
-        if self.doc().is_some_and(|cur| cur.doc_id() < docs[0]) {
-            self.next(docs[0]);
+        if self.current_doc_id().is_some_and(|cur| cur < docs[0]) {
+            self.next_doc_id(docs[0], true);
         }
         if matches!(self.list, PostingList::Plain(_)) {
             for (i, &doc) in docs.iter().enumerate() {
@@ -1006,7 +1003,7 @@ impl PostingIterator {
                 return;
             }
             if docs[i] > cur_id {
-                self.next(docs[i]);
+                self.next_doc_id(docs[i], true);
                 continue;
             }
             let block_idx = self.index >> shift;
@@ -1049,17 +1046,13 @@ impl PostingIterator {
                 } else {
                     self.index = next_start;
                     self.block_idx = block_idx + 1;
-                    let next_doc = match &self.list {
-                        PostingList::Compressed(list) => {
-                            let next =
-                                unsafe { &*self.ensure_compressed_block_ptr(list, block_idx + 1) };
-                            (next.doc_ids[0], next.freqs[0])
-                        }
+                    let next_doc_id = match &self.list {
+                        PostingList::Compressed(list) => list.block_least_doc_id(block_idx + 1),
                         PostingList::Plain(_) => return,
                     };
                     self.current_doc = Some(DocInfo::Raw(RawDocInfo {
-                        doc_id: next_doc.0,
-                        frequency: next_doc.1,
+                        doc_id: next_doc_id,
+                        frequency: 0,
                     }));
                 }
             }
@@ -1106,11 +1099,9 @@ impl PostingIterator {
                 }
                 self.index = next_start;
                 self.block_idx = block_idx + 1;
-                let compressed =
-                    unsafe { &mut *self.ensure_compressed_block_ptr(list, block_idx + 1) };
                 self.current_doc = Some(DocInfo::Raw(RawDocInfo {
-                    doc_id: compressed.doc_ids[0],
-                    frequency: compressed.freqs[0],
+                    doc_id: list.block_least_doc_id(block_idx + 1),
+                    frequency: 0,
                 }));
             }
             PostingList::Plain(_) => {
@@ -1131,16 +1122,26 @@ impl PostingIterator {
 
     /// Advance to the first doc of the next posting block, or exhaust.
     pub(super) fn skip_current_block(&mut self) -> bool {
-        match self.next_block_first_doc() {
-            Some(doc) => {
-                self.next(doc);
-                self.current_doc.is_some()
-            }
-            None => {
-                if let PostingList::Compressed(ref list) = self.list {
+        match self.list {
+            PostingList::Compressed(ref list) => {
+                let next_block = self.block_idx + 1;
+                if next_block < list.blocks.len() {
+                    let next_doc = list.block_least_doc_id(next_block);
+                    self.block_idx = next_block;
+                    self.index = next_block << list.block_shift();
+                    self.current_doc = Some(DocInfo::Raw(RawDocInfo {
+                        doc_id: next_doc,
+                        frequency: 0,
+                    }));
+                    true
+                } else {
                     self.index = list.length as usize;
                     self.block_idx = self.index >> list.block_shift();
+                    self.current_doc = None;
+                    false
                 }
+            }
+            PostingList::Plain(_) => {
                 self.current_doc = None;
                 false
             }
@@ -1192,8 +1193,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             // whose optional remainder is larger.
             if clauses[ess_idx]
                 .posting
-                .doc()
-                .is_none_or(|doc| doc.doc_id() > upto)
+                .current_doc_id()
+                .is_none_or(|doc| doc > upto)
             {
                 break;
             }
@@ -1216,7 +1217,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         if upto >= u32::MAX as u64 {
                             break;
                         }
-                        clauses[ess_idx].posting.next(upto + 1);
+                        clauses[ess_idx].posting.next_doc_id(upto + 1, true);
                         break;
                     }
                     #[cfg(test)]
@@ -1227,8 +1228,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     if !more
                         || clauses[ess_idx]
                             .posting
-                            .doc()
-                            .is_none_or(|doc| doc.doc_id() > upto)
+                            .current_doc_id()
+                            .is_none_or(|doc| doc > upto)
                     {
                         break;
                     }

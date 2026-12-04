@@ -908,15 +908,21 @@ impl InvertedPartition {
         index_cache: &LanceCache,
         token_set_format: TokenSetFormat,
     ) -> Result<Self> {
-        let token_file = store.open_index_file(token_path).await?;
-        let tokens = TokenSet::load(token_file, token_set_format).await?;
-        let invert_list_file = store.open_index_file(posting_path).await?;
-        let mut inverted_list = PostingListReader::try_new(invert_list_file, index_cache).await?;
-        let docs_path = docs_path.to_string();
-        let docs_reader = store.open_index_file(&docs_path).await?;
+        let docs_path_owned = docs_path.to_string();
+        let (tokens, mut inverted_list, docs_reader) = tokio::try_join!(
+            async {
+                let token_file = store.open_index_file(token_path).await?;
+                TokenSet::load(token_file, token_set_format).await
+            },
+            async {
+                let invert_list_file = store.open_index_file(posting_path).await?;
+                PostingListReader::try_new(invert_list_file, index_cache).await
+            },
+            store.open_index_file(&docs_path_owned),
+        )?;
         let docs = PartitionDocuments::try_new(
             store.clone(),
-            docs_path,
+            docs_path_owned,
             id,
             WeakLanceCache::from(index_cache),
             docs_reader.as_ref(),
@@ -946,12 +952,20 @@ impl InvertedPartition {
         token_set_format: TokenSetFormat,
     ) -> Result<Self> {
         lance_index_core::remapping::check_batch_remapping_entry()?;
-        let token_file = store.open_index_file(&token_file_path(id)).await?;
-        let tokens = TokenSet::load(token_file, token_set_format).await?;
-        let invert_list_file = store.open_index_file(&posting_file_path(id)).await?;
-        let mut inverted_list = PostingListReader::try_new(invert_list_file, index_cache).await?;
+        let token_path = token_file_path(id);
+        let posting_path = posting_file_path(id);
         let docs_path = doc_file_path(id);
-        let docs_reader = store.open_index_file(&docs_path).await?;
+        let (tokens, mut inverted_list, docs_reader) = tokio::try_join!(
+            async {
+                let token_file = store.open_index_file(&token_path).await?;
+                TokenSet::load(token_file, token_set_format).await
+            },
+            async {
+                let invert_list_file = store.open_index_file(&posting_path).await?;
+                PostingListReader::try_new(invert_list_file, index_cache).await
+            },
+            store.open_index_file(&docs_path),
+        )?;
         let docs = PartitionDocuments::try_new_with_remapping(
             store.clone(),
             docs_path,
@@ -1505,9 +1519,13 @@ impl InvertedPartition {
                 .await?
         };
 
-        let needs_union = loaded_postings
-            .windows(2)
-            .any(|window| window[0].2 == window[1].2);
+        // Only AND and phrase queries require unioning same-position expansions
+        // into a single synthetic posting list; OR queries can score every
+        // expanded token natively through MaxScore with full impact bounds.
+        let needs_union = (is_and_query || is_phrase_query)
+            && loaded_postings
+                .windows(2)
+                .any(|window| window[0].2 == window[1].2);
         if (is_and_query || is_phrase_query)
             && !needs_union
             && loaded_postings
@@ -1768,6 +1786,9 @@ impl FetchedPostings {
             docs_for_union,
         } = self;
         if docs_for_union.is_none() {
+            let has_shared_positions = loaded_postings
+                .windows(2)
+                .any(|window| window[0].2 == window[1].2);
             let impact_safe = loaded_postings
                 .iter()
                 .all(|(_, _, _, posting)| posting.has_impacts());
@@ -1786,14 +1807,23 @@ impl FetchedPostings {
             return Ok(LoadedPostings {
                 postings: loaded_postings
                     .into_iter()
-                    .map(|(token_id, token_index, position, posting)| {
+                    .enumerate()
+                    .map(|(slot_idx, (token_id, token_index, position, posting))| {
                         let token = tokens.get_token(token_index);
                         let needs_scorer_upper_bound = !posting.has_impacts();
                         let query_weight = impact_scorer.query_weight(token);
+                        // For OR queries with fuzzy/subword expansions sharing
+                        // a query position, assign dense slot indices so each
+                        // expanded term keeps its own IDF in `idf_by_position`.
+                        let effective_position = if has_shared_positions {
+                            slot_idx as u32
+                        } else {
+                            position
+                        };
                         let posting = PostingIterator::with_query_weight(
                             token.to_owned(),
                             token_id,
-                            position,
+                            effective_position,
                             query_weight,
                             posting,
                             num_docs,

@@ -451,20 +451,14 @@ impl PostingListBuilder {
                     .max_block_scratch_bytes
                     .max(other_full.max_block_scratch_bytes);
                 for (block_idx, block) in other_full.encoded_blocks.iter().enumerate() {
-                    scratch.doc_ids.clear();
-                    scratch.frequencies.clear();
-                    decode_full_posting_block(
+                    // Adding a constant doc_id_offset to a delta-encoded block
+                    // only changes its 4-byte `first_doc_id` header; all
+                    // subsequent deltas and frequencies remain bit-identical.
+                    self_full.encoded_blocks.push_shifted_full_block(
                         block,
-                        &mut scratch.doc_ids,
-                        &mut scratch.frequencies,
+                        doc_id_offset,
                         block_size,
-                    );
-                    for doc_id in &mut scratch.doc_ids {
-                        *doc_id += doc_id_offset;
-                    }
-                    self_full
-                        .encoded_blocks
-                        .push_full_block(&scratch.doc_ids, &scratch.frequencies)?;
+                    )?;
                     if with_positions {
                         self_full.encoded_position_blocks.push_encoded_block_slice(
                             other_full.encoded_position_blocks.block(block_idx),

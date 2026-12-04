@@ -86,14 +86,15 @@ pub(super) fn combined_maxscore(
     let mut stats = MaxscoreStats::default();
     // The k-th score; pruning is armed only once the heap is full.
     let mut threshold = f32::NEG_INFINITY;
+    let mut nonessential_upper_bound = 0.0f64;
+    let mut split = 0usize;
+    let mut split_dirty = false;
     // Per-term contributions, fully overwritten for every scored candidate.
     let mut contrib = vec![0.0f32; num_terms];
 
     loop {
-        // Recomputed every step because `threshold` only rises.
-        let mut nonessential_upper_bound = 0.0f64;
-        let mut split = 0;
-        if top.len() >= limit {
+        if split_dirty {
+            // `threshold` only rises, so `split` only moves forward.
             while split < num_terms {
                 let bound = f64::from(cursors[order[split]].upper_bound());
                 if upper_bound(0.0, nonessential_upper_bound + bound) > threshold {
@@ -102,16 +103,54 @@ pub(super) fn combined_maxscore(
                 nonessential_upper_bound += bound;
                 split += 1;
             }
+            split_dirty = false;
         }
 
         // Docs matching only non-essential terms are never discovered: their
         // score cannot beat `threshold`.
-        let Some(doc) = order[split..]
-            .iter()
-            .filter_map(|&term| cursors[term].head())
-            .min()
-        else {
-            break;
+        let doc = if require_all_terms {
+            // Conjunction fast path: gallop essential cursors directly to the
+            // maximum head instead of stopping on docs missing an essential term.
+            let mut target = match cursors[order[split]].head() {
+                Some(id) => id,
+                None => break,
+            };
+            let mut aligned = true;
+            loop {
+                let mut advanced = false;
+                for &term in &order[split..] {
+                    if cursors[term].head().is_some_and(|h| h < target) {
+                        cursors[term].advance(target);
+                    }
+                    match cursors[term].head() {
+                        Some(h) if h > target => {
+                            target = h;
+                            advanced = true;
+                        }
+                        Some(_) => {}
+                        None => {
+                            aligned = false;
+                            break;
+                        }
+                    }
+                }
+                if !aligned || !advanced {
+                    break;
+                }
+            }
+            if !aligned {
+                break;
+            }
+            target
+        } else {
+            let Some(doc) = order[split..]
+                .iter()
+                .filter_map(|&term| cursors[term].head())
+                .min()
+            else {
+                break;
+            };
+            doc
         };
         stats.discovered += 1;
 
@@ -155,11 +194,16 @@ pub(super) fn combined_maxscore(
             top.push(Reverse(RankedDoc::new(doc, score)));
             if top.len() == limit {
                 threshold = top.peek().expect("heap is full").0.score.0;
+                split_dirty = true;
             }
         } else if top.peek().is_some_and(|worst| worst.0.score.0 < score) {
             top.pop();
             top.push(Reverse(RankedDoc::new(doc, score)));
-            threshold = top.peek().expect("heap is full").0.score.0;
+            let new_threshold = top.peek().expect("heap is full").0.score.0;
+            if new_threshold > threshold {
+                threshold = new_threshold;
+                split_dirty = true;
+            }
         }
     }
 

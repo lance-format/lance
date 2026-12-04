@@ -18,7 +18,7 @@ use lance_core::{Error, Result};
 use crate::scalar::inverted::builder::BLOCK_SIZE;
 use crate::scalar::inverted::encoding::{
     MAX_POSTING_BLOCK_SIZE, decode_position_stream_block, decompress_positions,
-    decompress_posting_block_doc_ids, decompress_posting_block_frequencies,
+    decompress_posting_block_doc_ids_direct, decompress_posting_block_frequencies_direct,
     decompress_posting_remainder_doc_ids, decompress_posting_remainder_frequencies,
     seek_packed_doc_positions,
 };
@@ -263,10 +263,6 @@ pub(super) struct CompressedState {
     frequency_blocks_decoded: usize,
     #[cfg(test)]
     impact_bound_computations: usize,
-    // Scratch for full bitpacked blocks and packed position groups. Most
-    // cursors of short posting lists only ever decode a varint tail block or
-    // never read positions, so both are allocated on first use.
-    buffer: Option<Box<[u32; MAX_POSTING_BLOCK_SIZE]>>,
     position_block_idx: Option<usize>,
     position_values: Vec<u32>,
     position_offsets: Vec<usize>,
@@ -300,7 +296,6 @@ impl CompressedState {
             frequency_blocks_decoded: 0,
             #[cfg(test)]
             impact_bound_computations: 0,
-            buffer: None,
             position_block_idx: None,
             position_values: Vec::new(),
             position_offsets: Vec::new(),
@@ -339,14 +334,7 @@ impl CompressedState {
                 &mut self.doc_ids,
             )
         } else {
-            decompress_posting_block_doc_ids(
-                block,
-                &mut self
-                    .buffer
-                    .get_or_insert_with(|| Box::new([0; MAX_POSTING_BLOCK_SIZE]))[..],
-                &mut self.doc_ids,
-                block_size,
-            )
+            decompress_posting_block_doc_ids_direct(block, &mut self.doc_ids, block_size)
         };
         self.block_idx = block_idx;
         self.position_block_idx = None;
@@ -379,12 +367,9 @@ impl CompressedState {
                 &mut self.freqs,
             );
         } else {
-            decompress_posting_block_frequencies(
+            decompress_posting_block_frequencies_direct(
                 block,
                 self.frequency_offset,
-                &mut self
-                    .buffer
-                    .get_or_insert_with(|| Box::new([0; MAX_POSTING_BLOCK_SIZE]))[..],
                 &mut self.freqs,
                 block_size,
             );
@@ -466,7 +451,7 @@ impl BlockMaxWindow {
         // 256-document-block postings score quantized document lengths, which can be shorter than
         // the exact lengths used to bake a legacy max score. Without impacts,
         // use the score-independent BM25 ceiling instead of that stale bound.
-        if list.block_size == MAX_POSTING_BLOCK_SIZE {
+        if list.block_size == MAX_POSTING_BLOCK_SIZE && list.impacts.is_none() {
             self.reset(start_block_idx);
             return BlockMaxScore {
                 score: scorer_upper_bound(query_weight, scorer),

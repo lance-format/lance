@@ -4049,6 +4049,33 @@ async fn load_compound_partition(
     mask: Arc<RowAddrMask>,
     metrics: Arc<dyn MetricsCollector>,
 ) -> Result<Option<LoadedPartition>> {
+    // Resolve visibility BEFORE issuing posting reads so partitions filtered
+    // out by a selective prefilter skip 100% of posting and length I/O.
+    let modern_prep = if partition.docs.legacy().is_none() {
+        let documents = partition.docs.modern().cloned().ok_or_else(|| {
+            Error::internal("FTS partition contains neither legacy nor modern documents")
+        })?;
+        let materialize_selected = mask.max_len().is_some_and(|selected| {
+            u128::from(selected).saturating_mul(100)
+                <= u128::from(*FLAT_SEARCH_PERCENT_THRESHOLD)
+                    .saturating_mul(documents.len() as u128)
+        });
+        let visibility = match documents.immediate_visibility(mask.clone(), materialize_selected) {
+            Some(visibility) => visibility,
+            None => {
+                documents
+                    .visibility(mask.clone(), materialize_selected)
+                    .await?
+            }
+        };
+        if visibility.is_empty() {
+            return Ok(None);
+        }
+        Some((documents, visibility))
+    } else {
+        None
+    };
+
     let leaf_loads = leaves.iter().map(|leaf| {
         let partition = partition.clone();
         let tokens = leaf.query.tokens().clone();
@@ -4083,41 +4110,33 @@ async fn load_compound_partition(
             })
         }
     });
-    let leaves = futures::future::try_join_all(leaf_loads).await?;
 
-    let documents = if let Some(docs) = partition.docs.legacy() {
-        LoadedDocuments::Legacy(docs.clone())
-    } else {
-        let documents = partition.docs.modern().cloned().ok_or_else(|| {
-            Error::internal("FTS partition contains neither legacy nor modern documents")
-        })?;
-        let materialize_selected = mask.max_len().is_some_and(|selected| {
-            u128::from(selected).saturating_mul(100)
-                <= u128::from(*FLAT_SEARCH_PERCENT_THRESHOLD)
-                    .saturating_mul(documents.len() as u128)
-        });
-        let visibility = match documents.immediate_visibility(mask.clone(), materialize_selected) {
-            Some(visibility) => visibility,
-            None => {
-                documents
-                    .visibility(mask.clone(), materialize_selected)
-                    .await?
-            }
-        };
-        if visibility.is_empty() {
-            return Ok(None);
-        }
-        let lengths = match documents.cached_lengths() {
-            Some(lengths) => lengths,
-            None => documents.lengths().await?,
-        };
+    let (leaves, documents) = if let Some((documents, visibility)) = modern_prep {
+        let (leaves, lengths) =
+            tokio::try_join!(futures::future::try_join_all(leaf_loads), async {
+                match documents.cached_lengths() {
+                    Some(lengths) => Ok(lengths),
+                    None => documents.lengths().await,
+                }
+            })?;
         let projection = documents.resident_address_projection();
-        LoadedDocuments::Modern {
-            documents,
-            lengths,
-            visibility,
-            projection,
-        }
+        (
+            leaves,
+            LoadedDocuments::Modern {
+                documents,
+                lengths,
+                visibility,
+                projection,
+            },
+        )
+    } else {
+        let leaves = futures::future::try_join_all(leaf_loads).await?;
+        let docs = partition
+            .docs
+            .legacy()
+            .cloned()
+            .ok_or_else(|| Error::internal("expected legacy partition documents"))?;
+        (leaves, LoadedDocuments::Legacy(docs))
     };
 
     Ok(Some(LoadedPartition {
