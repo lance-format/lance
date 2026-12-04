@@ -1834,6 +1834,244 @@ impl<'a> RabitDistCalculator<'a> {
         record_rabit_prune_stats(&counters);
     }
 
+    /// Stage-1 sign-only survivor collection for a `BATCH_SIZE`-aligned
+    /// sub-range `[row_range.start, row_range.end)`. Used by the constrained-cache
+    /// two-stage scan so sign planes stay hot in cache while ex-codes are only
+    /// gathered for rows whose lower bound beats `threshold`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn collect_sign_survivors_range(
+        &self,
+        row_range: Range<usize>,
+        upper_bound: Option<f32>,
+        threshold: Option<f32>,
+        row_ids: &[u64],
+        mask: Option<&RowAddrMask>,
+        has_tombstones: bool,
+        quantized_dists_table: &mut Vec<u8>,
+        out: &mut Vec<(f32, f32, u32, u64)>,
+    ) {
+        let code_len = rabit_binary_code_bytes(self.dim);
+        let n = self.codes.len() / code_len;
+        let range_start = row_range.start.min(n);
+        let range_end = row_range.end.min(n);
+        if range_start >= range_end {
+            return;
+        }
+        debug_assert_eq!(range_start % BATCH_SIZE, 0);
+        debug_assert!(range_end == n || range_end.is_multiple_of(BATCH_SIZE));
+
+        let simd_len = n - (n % BATCH_SIZE);
+        let simd_end = range_end.min(simd_len);
+        let simd_cutoff = live_simd_cutoff(row_ids, n, simd_len, has_tombstones);
+        let query_upper = upper_bound.unwrap_or(f32::MAX);
+        let scale_factors = &self.scale_factors[..n];
+        let add_factors = &self.add_factors[..n];
+        let error_factors = &self
+            .error_factors
+            .expect("sign-stage survivor collection requires error factors")[..n];
+        let lower_bound_of = |id: usize, binary_ip: f32| {
+            self.raw_query_binary_distance(id, binary_ip) - error_factors[id] * self.query_error
+        };
+        let terms = ScaledLowerBoundTerms {
+            half_sum_q: 0.5 * self.sum_q,
+            add_factor_scale: self.add_factor_scale,
+            add_factor_offset: self.add_factor_offset,
+            query_factor: self.query_factor,
+            query_error: self.query_error,
+        };
+        let prune_masks = scaled_prune_mask_kernel();
+
+        let (dist_table, range, sum_min, is_exact_lut) = if let Some(rq) = self.raw_query {
+            let lut = rq.normal_lut();
+            match lut.dequant {
+                DistTableDequant::Affine { qmin, qmax } => (
+                    lut.table.as_slice(),
+                    (qmax - qmin) / 255.0,
+                    lut.num_tables as f32 * qmin,
+                    false,
+                ),
+                DistTableDequant::Exact => (&[][..], 0.0, 0.0, true),
+            }
+        } else {
+            let dequant = quantize_dist_table_into(&self.dist_table, quantized_dists_table);
+            match dequant {
+                DistTableDequant::Affine { qmin, qmax } => (
+                    quantized_dists_table.as_slice(),
+                    (qmax - qmin) / 255.0,
+                    (quantized_dists_table.len() / SEGMENT_NUM_CODES) as f32 * qmin,
+                    false,
+                ),
+                DistTableDequant::Exact => (&[][..], 0.0, 0.0, true),
+            }
+        };
+
+        let compute_eligible = |global_off: usize, count: usize| -> u16 {
+            if mask.is_none() && !has_tombstones {
+                return if count == PRUNE_LANES {
+                    u16::MAX
+                } else {
+                    ((1u32 << count) - 1) as u16
+                };
+            }
+            let mut bits = 0u16;
+            for lane in 0..count {
+                let rid = row_ids[global_off + lane];
+                if has_tombstones && rid == RowAddress::TOMBSTONE_ROW {
+                    continue;
+                }
+                if mask.is_some_and(|m| !m.selected(rid)) {
+                    continue;
+                }
+                bits |= 1u16 << lane;
+            }
+            bits
+        };
+
+        let is_wide = code_len > simd::dist_table::SAFE_U16_CODE_LEN;
+        const TILE_ROWS: usize = 256;
+        let mut tile_u16 = [std::mem::MaybeUninit::<u16>::uninit(); TILE_ROWS];
+        let mut tile_u32 = [std::mem::MaybeUninit::<u32>::uninit(); TILE_ROWS];
+        let mut tile_f32 = [0.0f32; TILE_ROWS];
+
+        let mut tile_start = range_start;
+        while tile_start < simd_end {
+            let tile_len = (simd_end - tile_start).min(TILE_ROWS);
+            let tile_codes = &self.codes[tile_start * code_len..(tile_start + tile_len) * code_len];
+            if is_exact_lut {
+                for (off, dst) in tile_f32.iter_mut().enumerate().take(tile_len) {
+                    *dst = self.binary_ip(tile_start + off, code_len);
+                }
+            } else if is_wide {
+                simd::dist_table::sum_4bit_dist_table_u32_uninit(
+                    tile_len,
+                    code_len,
+                    tile_codes,
+                    dist_table,
+                    &mut tile_u32[..tile_len],
+                );
+                let q_slice = unsafe {
+                    std::slice::from_raw_parts(tile_u32.as_ptr().cast::<u32>(), tile_len)
+                };
+                dequant_u32_to_f32(q_slice, range, sum_min, &mut tile_f32[..tile_len]);
+            } else {
+                simd::dist_table::sum_4bit_dist_table_uninit(
+                    tile_len,
+                    code_len,
+                    tile_codes,
+                    dist_table,
+                    &mut tile_u16[..tile_len],
+                );
+                let q_slice = unsafe {
+                    std::slice::from_raw_parts(tile_u16.as_ptr().cast::<u16>(), tile_len)
+                };
+                dequant_u16_to_f32(q_slice, range, sum_min, &mut tile_f32[..tile_len]);
+            }
+            if !is_exact_lut && tile_start + tile_len > simd_cutoff {
+                let adj_start = simd_cutoff.saturating_sub(tile_start);
+                for (off, dst) in tile_f32
+                    .iter_mut()
+                    .enumerate()
+                    .take(tile_len)
+                    .skip(adj_start)
+                {
+                    let id = tile_start + off;
+                    if !has_tombstones || row_ids[id] != RowAddress::TOMBSTONE_ROW {
+                        *dst = self.binary_ip(id, code_len);
+                    }
+                }
+            }
+
+            let groups_in_tile = tile_len / PRUNE_LANES;
+            for local_group in 0..groups_in_tile {
+                let local_off = local_group * PRUNE_LANES;
+                let global_off = tile_start + local_off;
+                let eligible = compute_eligible(global_off, PRUNE_LANES);
+                if eligible == 0 {
+                    continue;
+                }
+                let dist16: &[f32; PRUNE_LANES] = tile_f32[local_off..local_off + PRUNE_LANES]
+                    .try_into()
+                    .unwrap();
+                let scale16: &[f32; PRUNE_LANES] = scale_factors
+                    [global_off..global_off + PRUNE_LANES]
+                    .try_into()
+                    .unwrap();
+                let add16: &[f32; PRUNE_LANES] = add_factors[global_off..global_off + PRUNE_LANES]
+                    .try_into()
+                    .unwrap();
+                let error16: &[f32; PRUNE_LANES] = error_factors
+                    [global_off..global_off + PRUNE_LANES]
+                    .try_into()
+                    .unwrap();
+                let (pruned_upper_bound, pruned_heap) = prune_masks.call(
+                    dist16,
+                    scale16,
+                    add16,
+                    error16,
+                    &terms,
+                    query_upper,
+                    threshold,
+                );
+                let mut survivors = eligible & !(pruned_upper_bound | pruned_heap);
+                while survivors != 0 {
+                    let lane = survivors.trailing_zeros() as usize;
+                    survivors &= survivors - 1;
+                    let id = global_off + lane;
+                    let binary_ip = tile_f32[local_off + lane];
+                    let lb = lower_bound_of(id, binary_ip);
+                    out.push((lb, binary_ip, id as u32, row_ids[id]));
+                }
+            }
+            tile_start += tile_len;
+        }
+
+        for (id, &rid) in row_ids.iter().enumerate().take(range_end).skip(simd_end) {
+            if has_tombstones && rid == RowAddress::TOMBSTONE_ROW {
+                continue;
+            }
+            if mask.is_some_and(|m| !m.selected(rid)) {
+                continue;
+            }
+            let binary_ip = if !is_exact_lut && id < simd_cutoff {
+                normal_quantized_ip(self.codes, id, n, code_len, dist_table, range, sum_min)
+            } else {
+                self.binary_ip(id, code_len)
+            };
+            let lb = lower_bound_of(id, binary_ip);
+            if lb >= query_upper || threshold.is_some_and(|t| lb >= t) {
+                continue;
+            }
+            out.push((lb, binary_ip, id as u32, rid));
+        }
+    }
+
+    /// Compute the exact multi-bit distance for a single gathered ex-code row
+    /// (with ex_add / ex_scale borrowed from the resident store at `local_id`).
+    #[inline]
+    pub fn exact_distance_with_ex_code(
+        &self,
+        local_id: usize,
+        binary_ip: f32,
+        ex_code_row: &[u8],
+    ) -> f32 {
+        let ex_bits = self.num_bits - 1;
+        let ex_dot_val = self
+            .ex_dot
+            .expect("exact_distance_with_ex_code requires multi-bit kernel")
+            .call(&self.ex_query, ex_code_row);
+        let code_bias = -((1u32 << ex_bits) as f32 - 0.5);
+        let full_dot = (1u32 << ex_bits) as f32 * binary_ip + ex_dot_val + code_bias * self.sum_q;
+        let ex_add = self
+            .ex_add_factors
+            .expect("exact_distance_with_ex_code requires ex_add_factors")[local_id];
+        let ex_scale = self
+            .ex_scale_factors
+            .expect("exact_distance_with_ex_code requires ex_scale_factors")[local_id];
+        full_dot * ex_scale
+            + self.add_factor_scale * (ex_add - self.add_factor_offset)
+            + self.query_factor
+    }
+
     /// `sum_d query[d] * ex_code[d]` for the candidate's packed ex codes.
     #[inline]
     fn ex_code_dot(&self, ex_codes: &[u8], id: usize) -> f32 {
