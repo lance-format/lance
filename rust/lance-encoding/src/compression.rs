@@ -380,8 +380,8 @@ pub(crate) fn rle_is_applicable(
     Some((data.num_values as u128) * (type_size as u128))
 }
 
-/// Every run yields at least one RLE entry, and every entry stores one value and
-/// at least one length byte, so `RunCount` bounds the RLE payload from below.
+/// Lower bound for RLE with flat children. Each run stores at least one
+/// full-width value and one length byte.
 pub(crate) fn rle_payload_lower_bound(data: &FixedWidthDataBlock) -> u128 {
     let run_count = data.expect_single_stat::<UInt64Type>(Stat::RunCount);
     rle_encoded_size_from_entries(run_count, data.bits_per_value, RunLengthWidth::U8)
@@ -480,12 +480,14 @@ fn try_child_rle_for_mini_block_with_estimate(
 ) -> Option<(Box<dyn MiniBlockCompressor>, u128)> {
     let raw_bytes = rle_is_applicable(data, params)?;
     let child_compression = rle_child_compression_config(params);
-    // Without child block compression, RLE cannot beat raw/bitpacking if even one
-    // U8 entry per run already meets or exceeds raw/bitpacking size.
-    if child_compression.is_none()
-        && !rle_beats_raw_and_bitpacking(data, rle_payload_lower_bound(data), raw_bytes)
-    {
-        return None;
+    if child_compression.is_none() {
+        #[cfg(feature = "bitpacking")]
+        let lower_bound = RleEncoder::bitpacked_payload_lower_bound(data);
+        #[cfg(not(feature = "bitpacking"))]
+        let lower_bound = rle_payload_lower_bound(data);
+        if !rle_beats_raw_and_bitpacking(data, lower_bound, raw_bytes) {
+            return None;
+        }
     }
     // Plain u8 runs retain full blocks. Composite RLE uses smaller blocks to
     // bound child materialization during random reads; estimate both in one pass.
@@ -3957,6 +3959,39 @@ mod tests {
                 .unwrap(),
             Compression::Flat(_)
         ));
+    }
+
+    #[test]
+    #[cfg(feature = "bitpacking")]
+    fn test_rle_miniblock_keeps_bitpacked_run_lengths_for_full_width_floats() {
+        // Repeat one value every eight rows. With flat children the length bytes
+        // would outweigh the savings from the short runs.
+        let values = arrow_array::Float32Array::from_iter_values((0..1024_usize).map(|index| {
+            let value_index = index - usize::from(index % 8 == 1);
+            -1.0 - value_index as f32
+        }));
+        let data = DataBlock::from_array(values);
+        let raw_bytes = data.data_size();
+
+        let compressor = try_child_rle_miniblock(&data, &CompressionFieldParams::default())
+            .expect("RLE with bitpacked lengths should beat raw float values");
+        let (compressed, encoding) = compressor.compress(miniblock_context(), data).unwrap();
+        let rle = expect_rle_encoding(&encoding);
+        assert!(matches!(
+            rle.values.as_ref().unwrap().compression.as_ref().unwrap(),
+            Compression::Flat(_)
+        ));
+        assert!(matches!(
+            rle.run_lengths
+                .as_ref()
+                .unwrap()
+                .compression
+                .as_ref()
+                .unwrap(),
+            Compression::OutOfLineBitpacking(_)
+        ));
+        let compressed_bytes: u64 = compressed.data.iter().map(|buf| buf.len() as u64).sum();
+        assert!(compressed_bytes < raw_bytes);
     }
 
     #[test]
