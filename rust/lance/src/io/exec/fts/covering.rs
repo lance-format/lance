@@ -18,8 +18,7 @@ use datafusion::physical_plan::{
     projection::ProjectionExec, repartition::RepartitionExec, sorts::sort::SortExec,
     union::UnionExec,
 };
-use futures::stream::{self, StreamExt};
-use lance_core::{Error, Result, utils::tokio::get_num_compute_intensive_cpus};
+use lance_core::{Error, Result};
 use lance_index::prefilter::PreFilter;
 use lance_index::scalar::inverted::{
     DocumentGranularity, InvertedIndex, builder::ScoredDoc, fts_schema,
@@ -30,7 +29,7 @@ use uuid::Uuid;
 use super::{
     FlatMatchQueryExec, MatchQueryExec, SharedFtsScorerExec,
     matches::{PreparedMatch, finalize_scored_documents, scored_documents_batch},
-    segments::{RowAddrToRowId, merge_ranked_segments},
+    segments::{RowAddrToRowId, search_ranked_segments},
     selection::FtsIndexMetrics,
 };
 
@@ -186,46 +185,44 @@ pub(super) async fn search_with_locations(
             "FTS segment inventory does not match the opened indexes",
         ));
     }
-    let searches = stream::iter(positions.iter().copied())
-        .map(|i| {
-            let index = &indices[i];
-            let segment = segments[i].uuid;
-            let prepared = prepared.clone();
-            let prefilter = prefilter.clone();
-            let metrics = metrics.clone();
-            async move {
-                let (documents, locations) = index
-                    .bm25_search_prepared_with_locations(
-                        prepared.query.clone(),
-                        prepared.params.clone(),
-                        prepared.operator,
-                        prefilter,
-                        metrics,
-                    )
-                    .await?;
-                if !index.is_legacy() && documents.len() != locations.len() {
-                    return Err(Error::internal(
-                        "ranked documents and FTS locations have different lengths",
-                    ));
-                }
-                Ok(documents
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, document)| {
-                        let location = locations.get(i).map(|(partition, ordinal)| {
-                            let mut bytes = [0; WIDTH];
-                            bytes[..16].copy_from_slice(segment.as_bytes());
-                            bytes[16..24].copy_from_slice(&partition.to_le_bytes());
-                            bytes[24..].copy_from_slice(&ordinal.to_le_bytes());
-                            bytes
-                        });
-                        LocatedMatch { document, location }
-                    })
-                    .collect())
+    search_ranked_segments(positions, limit, unordered_results, |i| {
+        let index = &indices[i];
+        let segment = segments[i].uuid;
+        let prepared = prepared.clone();
+        let prefilter = prefilter.clone();
+        let metrics = metrics.clone();
+        async move {
+            let (documents, locations) = index
+                .bm25_search_prepared_with_locations(
+                    prepared.query.clone(),
+                    prepared.params.clone(),
+                    prepared.operator,
+                    prefilter,
+                    metrics,
+                )
+                .await?;
+            if !index.is_legacy() && documents.len() != locations.len() {
+                return Err(Error::internal(
+                    "ranked documents and FTS locations have different lengths",
+                ));
             }
-        })
-        .buffer_unordered(get_num_compute_intensive_cpus());
-    merge_ranked_segments(searches, limit, unordered_results).await
+            Ok(documents
+                .into_iter()
+                .enumerate()
+                .map(|(i, document)| {
+                    let location = locations.get(i).map(|(partition, ordinal)| {
+                        let mut bytes = [0; WIDTH];
+                        bytes[..16].copy_from_slice(segment.as_bytes());
+                        bytes[16..24].copy_from_slice(&partition.to_le_bytes());
+                        bytes[24..].copy_from_slice(&ordinal.to_le_bytes());
+                        bytes
+                    });
+                    LocatedMatch { document, location }
+                })
+                .collect())
+        }
+    })
+    .await
 }
 
 pub(super) fn located_documents_batch(

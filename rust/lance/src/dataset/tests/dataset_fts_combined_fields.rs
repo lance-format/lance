@@ -2939,6 +2939,63 @@ async fn test_fts_mixed_domain_within_one_index_is_rejected_at_commit() {
     );
 }
 
+#[rstest]
+#[tokio::test]
+async fn covering_match_pages_preserve_tied_rows_across_projections(
+    #[values(false, true)] stable_row_ids: bool,
+) -> crate::Result<()> {
+    let dir = TempStrDir::default();
+    let mut ds = write_fts_dataset(
+        &dir,
+        combined_fields_batch(vec![10, 11], vec!["needle"; 2], vec!["a", "b"]),
+        Some(WriteParams {
+            enable_stable_row_ids: stable_row_ids,
+            ..Default::default()
+        }),
+    )
+    .await;
+    let params = InvertedIndexParams::default().with_covering_columns(vec!["id".into()]);
+    create_inverted_indices(&mut ds, &["title"], &params).await;
+    let query = FullTextSearchQuery::new("needle".into())
+        .with_column("title".into())?
+        .limit(Some(2));
+    let page = async |offset, covered| -> crate::Result<_> {
+        let fields: &[&str] = if covered {
+            &["id", "_score"]
+        } else {
+            &["id", "body", "_score"]
+        };
+        let mut scan = ds.scan();
+        scan.full_text_search(query.clone())?
+            .project(fields)?
+            .with_row_id()
+            .limit(Some(1), Some(offset))?;
+        let plan = scan.explain_plan(false).await?;
+        assert_eq!(plan.contains("FtsCoveringExec"), covered, "{plan}");
+        let batch = scan.try_into_batch().await?;
+        assert_eq!(batch.num_rows(), 1);
+        Ok((
+            batch[ROW_ID].as_primitive::<UInt64Type>().value(0),
+            batch["id"].as_primitive::<Int32Type>().value(0),
+            batch["_score"]
+                .as_primitive::<Float32Type>()
+                .value(0)
+                .to_bits(),
+        ))
+    };
+    let mut rows = Vec::new();
+    for offset in 0..2 {
+        let ordinary = page(offset, false).await?;
+        assert_eq!(page(offset, true).await?, ordinary, "offset {offset}");
+        rows.push(ordinary);
+    }
+    rows.sort_unstable();
+    assert_eq!((rows[0].0, rows[0].1), (0, 10));
+    assert_eq!((rows[1].0, rows[1].1), (1, 11));
+    assert_eq!(rows[0].2, rows[1].2);
+    Ok(())
+}
+
 /// The same pagination guarantee for a tie larger than the re-rank budget.
 /// Equal scores across many short documents are an ordinary FTS case, so a
 /// fixed margin is not enough on its own: 131 identical rows exceed it, and
