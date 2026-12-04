@@ -30,7 +30,8 @@ use std::alloc::{Layout, alloc, dealloc};
 use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
 use std::ops::Range;
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::io::AsRawFd;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -98,17 +99,30 @@ impl AlignedBuf {
         })
     }
 
-    /// The not-yet-filled tail of the buffer, as a `pread` destination.
-    fn unfilled_mut(&mut self) -> &mut [u8] {
-        // SAFETY: in bounds of the `layout.size()`-byte allocation. The tail
-        // may be uninitialized; it is only written (by `pread`) through this
-        // slice, never read, until `filled` covers it. Same pattern as the
-        // buffered reader's `BytesMut::set_len` before `read_exact_at`.
-        unsafe {
-            std::slice::from_raw_parts_mut(
-                self.ptr.as_ptr().add(self.filled),
-                self.layout.size() - self.filled,
+    /// Reads from `file` at `offset` into the not-yet-filled tail of the buffer
+    /// and returns the number of bytes read (0 at end of file). Does not
+    /// advance `filled`.
+    fn pread_tail(&mut self, file: &File, offset: u64) -> std::io::Result<usize> {
+        let offset = libc::off_t::try_from(offset).map_err(|_| {
+            std::io::Error::new(ErrorKind::InvalidInput, "file offset exceeds off_t::MAX")
+        })?;
+        let len = self.layout.size() - self.filled;
+        // SAFETY: `file` is open for the duration of the call. The destination
+        // starts `filled` bytes into the allocation and `len` bytes reach its
+        // end, so `pread` writes only inside it. The destination is a raw
+        // pointer: no reference to the possibly uninitialized tail is created.
+        let n = unsafe {
+            libc::pread(
+                file.as_raw_fd(),
+                self.ptr.as_ptr().add(self.filled).cast(),
+                len,
+                offset,
             )
+        };
+        if n < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(n as usize)
         }
     }
 }
@@ -144,7 +158,7 @@ fn read_direct(file: &File, range: Range<u64>) -> std::io::Result<Bytes> {
     let mut buf = AlignedBuf::new(aligned_len)?;
     while buf.filled < aligned_len {
         let offset = aligned.start + buf.filled as u64;
-        match file.read_at(buf.unfilled_mut(), offset) {
+        match buf.pread_tail(file, offset) {
             // End of file: the aligned range may extend past it.
             Ok(0) => break,
             Ok(n) => {
