@@ -3202,6 +3202,45 @@ class LanceDataset(pa.dataset.Dataset):
         """
         self._ds.restore()
 
+    def restore_from(self, expected_latest_version: int) -> None:
+        """
+        Restore the currently checked out version as the latest version of the
+        dataset, but only if ``expected_latest_version`` is still the latest.
+
+        ``expected_latest_version`` is a fence, not the version to restore from:
+        the version restored is the one this dataset is checked out at.
+
+        Unlike :meth:`restore`, this never rebases over commits that landed after
+        the caller inspected the table. If the latest version has advanced, or
+        another writer publishes while the restore is being committed, the call
+        raises :class:`lance.commit.CommitConflictError` with ``retryable`` set
+        and the dataset is left unchanged. Reload the latest version, validate it
+        again and retry.
+
+        The restore is published through the commit handler of this dataset,
+        including namespace-managed version registration.
+
+        Parameters
+        ----------
+        expected_latest_version : int
+            The latest version the caller observed and validated before deciding
+            to restore.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> import tempfile
+        >>> with tempfile.TemporaryDirectory() as tmp:
+        ...     ds = lance.write_dataset(pa.table({"a": [1]}), tmp)
+        ...     ds = lance.write_dataset(pa.table({"a": [2]}), tmp, mode="append")
+        ...     target = ds.checkout_version(1)
+        ...     target.restore_from(expected_latest_version=ds.version)
+        ...     target.version
+        3
+        """
+        self._ds.restore_from(expected_latest_version)
+
     def base_paths(self) -> Dict[int, DatasetBasePath]:
         """Return the base paths registered in the current dataset snapshot.
 

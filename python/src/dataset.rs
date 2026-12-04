@@ -2453,6 +2453,14 @@ impl Dataset {
         Ok(())
     }
 
+    fn restore_from(&mut self, expected_latest_version: u64) -> PyResult<()> {
+        let mut new_self = self.ds.as_ref().clone();
+        rt().block_on(None, new_self.restore_from(expected_latest_version))?
+            .infer_error()?;
+        self.ds = Arc::new(new_self);
+        Ok(())
+    }
+
     /// Truncate the dataset by deleting all rows. The schema is preserved and a new version is created.
     fn truncate_table(&mut self) -> PyResult<()> {
         let mut new_self = self.ds.as_ref().clone();
