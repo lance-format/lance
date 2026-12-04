@@ -293,37 +293,42 @@ pub(super) fn collect_external_blob_uris(
 /// Existing rows can contain trusted absolute references that were accepted by an earlier write.
 /// Update paths use this check before allowing those fallback values through the writer, so newly
 /// matched values must still resolve beneath a registered external base.
-///
-/// `updated_rows_each_column` narrows the selection per column: `None` validates
-/// `selected_rows` in every column; otherwise it holds one entry per column of `batch`, where
-/// `Some(rows)` selects `rows` for that column and `None` falls back to `selected_rows`.
 #[doc(hidden)]
 pub async fn validate_external_blob_references(
     resolver: &ExternalBaseResolver,
     batch: &RecordBatch,
     selected_rows: &[bool],
-    updated_rows_each_column: Option<&[Option<Vec<bool>>]>,
 ) -> Result<()> {
-    if let Some(updated_rows_each_column) = updated_rows_each_column
-        && updated_rows_each_column.len() != batch.num_columns()
-    {
+    let updated_rows = vec![selected_rows; batch.num_columns()];
+    validate_updated_external_blob_references(resolver, batch, &updated_rows).await
+}
+
+/// Like [`validate_external_blob_references`], but selects the rows to validate per column.
+///
+/// `updated_rows` holds one row selection per column of `batch`. Update paths use it to skip the
+/// rows that keep an existing reference because the incoming value is null: that reference was
+/// admitted by an earlier write and must not be validated as a replacement.
+#[doc(hidden)]
+pub async fn validate_updated_external_blob_references(
+    resolver: &ExternalBaseResolver,
+    batch: &RecordBatch,
+    updated_rows: &[&[bool]],
+) -> Result<()> {
+    if updated_rows.len() != batch.num_columns() {
         return Err(Error::internal(format!(
             "Blob validation got {} column row selections for {} columns",
-            updated_rows_each_column.len(),
+            updated_rows.len(),
             batch.num_columns()
         )));
     }
     let mut external_uris = Vec::new();
-    for (column_i, (field, array)) in batch
+    for ((field, array), selected_rows) in batch
         .schema()
         .fields()
         .iter()
         .zip(batch.columns())
-        .enumerate()
+        .zip(updated_rows)
     {
-        let selected_rows = updated_rows_each_column
-            .and_then(|columns| columns[column_i].as_deref())
-            .unwrap_or(selected_rows);
         collect_external_blob_uris(
             field,
             array,

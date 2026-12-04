@@ -458,16 +458,17 @@ impl BlobUpdateContext {
         matched_rows: &[bool],
         updated_rows_each_column: Option<&[Option<Vec<bool>>]>,
     ) -> Result<()> {
-        if let Some(resolver) = self.external_base_resolver.as_deref() {
-            blob::validate_external_blob_references(
-                resolver,
-                batch,
-                matched_rows,
-                updated_rows_each_column,
-            )
-            .await?;
-        }
-        Ok(())
+        let Some(resolver) = self.external_base_resolver.as_deref() else {
+            return Ok(());
+        };
+        let updated_rows = (0..batch.num_columns())
+            .map(|column_i| {
+                updated_rows_each_column
+                    .and_then(|columns| columns[column_i].as_deref())
+                    .unwrap_or(matched_rows)
+            })
+            .collect::<Vec<_>>();
+        blob::validate_updated_external_blob_references(resolver, batch, &updated_rows).await
     }
 }
 

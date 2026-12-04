@@ -30,6 +30,7 @@ pub use lance_table_runtime::blob::{
 };
 pub(super) use lance_table_runtime::blob::{
     ExternalBaseResolver, SidecarRewrite, field_contains_blob, validate_external_blob_references,
+    validate_updated_external_blob_references,
 };
 pub(super) use locate::data_file_key_from_path;
 pub use managed::preserve_managed_descriptors;
