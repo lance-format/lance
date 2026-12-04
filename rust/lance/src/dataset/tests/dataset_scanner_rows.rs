@@ -1625,24 +1625,19 @@ async fn test_filter_to_take_with_stable_row_ids() {
         .unwrap();
     assert_eq!(batch["idx"].as_primitive::<Int32Type>().values(), &[10, 11]);
 
-    // `_rowoffset` shares the arm, and the contract that matters is that a
-    // negated list never turns into a take of the listed values. It cannot
-    // be answered as a scan filter either: `_rowoffset` is only reachable
-    // through this lowering, so it is absent from the filterable read
-    // schema and any predicate that survives to the planner is rejected.
-    // Pin that it fails rather than returning the complement. Plain
-    // comparisons such as `_rowoffset > 2` fail the same way, so this is
-    // the column's existing limit, not something the guard introduced.
-    let err = ds
+    // `_rowoffset` shares the arm: a negated list must never be lowered into
+    // a take of the listed values. It is instead answered by the filter that
+    // runs after `_rowoffset` is materialized, so the complement is returned.
+    let batch = ds
         .scan()
         .filter(&format!("{ROW_OFFSET} NOT IN (0, 1, 2, 4)"))
         .unwrap()
         .try_into_batch()
         .await
-        .expect_err("a negated _rowoffset list must not be answered from a take");
-    assert!(
-        err.to_string().contains(ROW_OFFSET),
-        "the error should name the column, got: {err}"
+        .unwrap();
+    assert_eq!(
+        batch["idx"].as_primitive::<Int32Type>().values(),
+        &[3, 5, 6, 7, 8, 9, 10, 11]
     );
 }
 

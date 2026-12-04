@@ -595,3 +595,38 @@ def test_filter_on_decimal_derived_alias(tmp_path: Path):
     )
     result = ds.to_table(columns={"p": "price"}, filter="p = 10.55")
     assert result["p"].to_pylist() == [Decimal("10.55")]
+
+
+@pytest.mark.parametrize(
+    "predicate,expected",
+    [
+        ("_rowoffset > 2", [40, 50]),
+        ("_rowoffset < 2", [10, 20]),
+        ("_rowoffset <> 2", [10, 20, 40, 50]),
+        ("_rowoffset NOT IN (0, 1, 2)", [40, 50]),
+        ("x > 20 AND _rowoffset > 2", [40, 50]),
+        ("x < 20 OR _rowoffset > 3", [10, 50]),
+        ("NOT (_rowoffset <= 2)", [40, 50]),
+        ("_rowoffset IN (1, 3)", [20, 40]),
+        ("x > 20 AND _rowoffset IN (1, 3)", [40]),
+        ("_rowoffset IN (1, 3) AND _rowoffset > 2", [40]),
+        ("_rowoffset > 2 AND _rowoffset IN (3, 4)", [40, 50]),
+    ],
+)
+def test_filter_on_row_offset(tmp_path: Path, predicate, expected):
+    ds = lance.write_dataset(pa.table({"x": [10, 20, 30, 40, 50]}), tmp_path)
+    assert ds.to_table(filter=predicate)["x"].to_pylist() == expected
+
+
+def test_row_offset_filter_keeps_global_numbering(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"x": [10, 20, 30, 40, 50]}), tmp_path)
+    result = ds.to_table(
+        columns={"o": "_rowoffset"}, filter="x > 20 AND _rowoffset > 2"
+    )
+    assert result["o"].to_pylist() == [3, 4]
+
+
+def test_row_offset_filter_with_deletions(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"x": [10, 20, 30, 40, 50, 60]}), tmp_path)
+    ds.delete("x = 20")
+    assert ds.to_table(filter="_rowoffset > 2")["x"].to_pylist() == [50, 60]

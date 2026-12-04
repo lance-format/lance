@@ -21,7 +21,10 @@ use arrow_select::concat::concat_batches;
 use datafusion::catalog::Session;
 use datafusion::common::{ScalarValue, exec_datafusion_err};
 use datafusion::config::ConfigOptions;
-use datafusion::logical_expr::{Expr, Operator};
+use datafusion::logical_expr::{
+    Expr, Operator, lit,
+    utils::{conjunction, split_conjunction_owned},
+};
 use datafusion::physical_expr::PhysicalSortExpr;
 use datafusion::physical_optimizer::output_requirements::OutputRequirementExec;
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
@@ -794,6 +797,34 @@ impl Scanner {
         Ok(())
     }
 
+    fn split_row_offset_predicate(&self, expr: Expr) -> (Expr, Option<Expr>) {
+        if !Planner::column_names_in_expr(&expr)
+            .iter()
+            .any(|name| name == ROW_OFFSET)
+        {
+            return (expr, None);
+        }
+        let mut early = Vec::new();
+        let mut late = Vec::new();
+        for conjunct in split_conjunction_owned(expr.clone()) {
+            let references_row_offset = Planner::column_names_in_expr(&conjunct)
+                .iter()
+                .any(|name| name == ROW_OFFSET);
+            let fully_lowerable =
+                matches!(TakeOperation::try_from_expr(&conjunct), Some((_, None)));
+            if references_row_offset && !fully_lowerable {
+                late.push(conjunct);
+            } else {
+                early.push(conjunct);
+            }
+        }
+        let Some(late_expr) = conjunction(late) else {
+            return (expr, None);
+        };
+        let early_expr = conjunction(early).unwrap_or_else(|| lit(true));
+        (early_expr, Some(late_expr))
+    }
+
     async fn create_filter_plan(
         &self,
         use_scalar_index: bool,
@@ -815,10 +846,11 @@ impl Scanner {
                 filter_schema.as_ref(),
                 &derived_columns,
             )?)?;
+            let (early_expr, late_expr) = self.split_row_offset_predicate(expr);
             let index_info = self
                 .dataset
                 .scalar_index_info_for_filter(
-                    &expr,
+                    &early_expr,
                     self.scalar_index_selection
                         .as_ref()
                         .map(|selection| selection.segments.as_slice()),
@@ -826,11 +858,12 @@ impl Scanner {
                     use_scalar_index,
                 )
                 .await?;
-            let filter_plan = create_filter_plan(expr.clone(), &index_info, use_scalar_index)?;
+            let filter_plan =
+                create_filter_plan(early_expr.clone(), &index_info, use_scalar_index)?;
 
             // This tests if any of the fragments are missing the physical_rows property (old style)
             // If they are then we cannot use scalar indices
-            if filter_plan.index_query.is_some() {
+            let filter_plan = if filter_plan.index_query.is_some() {
                 let fragments = if let Some(fragments) = self.fragments.as_ref() {
                     fragments
                 } else {
@@ -846,14 +879,14 @@ impl Scanner {
                 if has_missing_row_count {
                     // We need row counts to use scalar indices.  If we don't have them then
                     // fallback to a non-indexed filter
-                    let filter_plan = create_filter_plan(expr.clone(), &index_info, false)?;
-                    FilterPlan::new(query_filter.clone(), filter_plan)
+                    create_filter_plan(early_expr.clone(), &index_info, false)?
                 } else {
-                    FilterPlan::new(query_filter.clone(), filter_plan)
+                    filter_plan
                 }
             } else {
-                FilterPlan::new(query_filter.clone(), filter_plan)
-            }
+                filter_plan
+            };
+            FilterPlan::new(query_filter.clone(), filter_plan).with_post_materialization(late_expr)
         } else {
             FilterPlan::new(query_filter, ExprFilterPlan::default())
         };
@@ -1260,12 +1293,24 @@ impl Scanner {
         }
 
         // Refine against the descriptor view before fetching content sort keys.
-        if filter_plan.has_refine() {
-            let pre_filter_projection = self.dataset.empty_projection().union_columns(
-                filter_plan.refine_columns(&self.dataset).await?,
-                OnMissing::Ignore,
-            )?;
+        let has_post_materialization_filter = filter_plan.post_materialization_expr().is_some();
+        if filter_plan.has_refine() || has_post_materialization_filter {
+            let mut pre_filter_projection = self.dataset.empty_projection();
+            if filter_plan.has_refine() {
+                pre_filter_projection = pre_filter_projection.union_columns(
+                    filter_plan.refine_columns(&self.dataset).await?,
+                    OnMissing::Ignore,
+                )?;
+            }
+            if has_post_materialization_filter {
+                pre_filter_projection =
+                    pre_filter_projection.union_columns([ROW_ADDR], OnMissing::Ignore)?;
+            }
             plan = self.take(plan, pre_filter_projection)?;
+        }
+
+        if has_post_materialization_filter {
+            plan = Arc::new(AddRowOffsetExec::try_new(plan, self.dataset.clone()).await?);
         }
 
         // Filter
@@ -1336,7 +1381,7 @@ impl Scanner {
         }
 
         // Add system columns, if requested
-        if self.projection_plan.must_add_row_offset {
+        if self.projection_plan.must_add_row_offset && !has_post_materialization_filter {
             plan = Arc::new(AddRowOffsetExec::try_new(plan, self.dataset.clone()).await?);
         }
 
