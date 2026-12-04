@@ -1505,9 +1505,13 @@ impl InvertedPartition {
                 .await?
         };
 
-        let needs_union = loaded_postings
-            .windows(2)
-            .any(|window| window[0].2 == window[1].2);
+        // Only AND and phrase queries require unioning same-position expansions
+        // into a single synthetic posting list; OR queries can score every
+        // expanded token natively through MaxScore with full impact bounds.
+        let needs_union = (is_and_query || is_phrase_query)
+            && loaded_postings
+                .windows(2)
+                .any(|window| window[0].2 == window[1].2);
         if (is_and_query || is_phrase_query)
             && !needs_union
             && loaded_postings
@@ -1768,6 +1772,9 @@ impl FetchedPostings {
             docs_for_union,
         } = self;
         if docs_for_union.is_none() {
+            let has_shared_positions = loaded_postings
+                .windows(2)
+                .any(|window| window[0].2 == window[1].2);
             let impact_safe = loaded_postings
                 .iter()
                 .all(|(_, _, _, posting)| posting.has_impacts());
@@ -1786,14 +1793,23 @@ impl FetchedPostings {
             return Ok(LoadedPostings {
                 postings: loaded_postings
                     .into_iter()
-                    .map(|(token_id, token_index, position, posting)| {
+                    .enumerate()
+                    .map(|(slot_idx, (token_id, token_index, position, posting))| {
                         let token = tokens.get_token(token_index);
                         let needs_scorer_upper_bound = !posting.has_impacts();
                         let query_weight = impact_scorer.query_weight(token);
+                        // For OR queries with fuzzy/subword expansions sharing
+                        // a query position, assign dense slot indices so each
+                        // expanded term keeps its own IDF in `idf_by_position`.
+                        let effective_position = if has_shared_positions {
+                            slot_idx as u32
+                        } else {
+                            position
+                        };
                         let posting = PostingIterator::with_query_weight(
                             token.to_owned(),
                             token_id,
-                            position,
+                            effective_position,
                             query_weight,
                             posting,
                             num_docs,

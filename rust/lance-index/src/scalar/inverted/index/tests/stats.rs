@@ -1276,8 +1276,8 @@ async fn test_default_posting_read_keeps_read_ahead_group() {
 }
 
 #[rstest::rstest]
-#[case::dense_alternatives(4, [0, 0], 1, 4, 1)]
-#[case::sparse_alternatives(8, [0, 0], 1, 8, 1)]
+#[case::dense_alternatives(4, [0, 0], 1, 4, 2)]
+#[case::sparse_alternatives(8, [0, 0], 1, 8, 2)]
 #[case::dense_terms(4, [0, 1], 1, 4, 2)]
 #[case::sparse_terms(8, [0, 1], 2, 2, 2)]
 #[tokio::test]
