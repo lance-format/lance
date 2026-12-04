@@ -1252,6 +1252,7 @@ mod tests {
                     new_index_details: prost_types::Any::default(),
                     new_index_version: 0,
                     new_index_files: None,
+                    new_format_generation: None,
                 },
                 RewrittenIndex {
                     old_id: old,
@@ -1259,6 +1260,7 @@ mod tests {
                     new_index_details: prost_types::Any::default(),
                     new_index_version: 0,
                     new_index_files: None,
+                    new_format_generation: None,
                 },
             ],
             frag_reuse_index: Some(test_index_metadata(frag_reuse, None)),

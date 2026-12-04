@@ -408,6 +408,9 @@ pub struct RewrittenIndex {
     /// Files in the new index with their sizes.
     /// Empty list from older writers that didn't persist this field.
     pub new_index_files: Option<Vec<IndexFile>>,
+    /// Format generation of the new segment's layout. `None` from writers
+    /// that did not state one; the segment then records generation 0.
+    pub new_format_generation: Option<u32>,
 }
 
 impl DeepSizeOf for RewrittenIndex {
