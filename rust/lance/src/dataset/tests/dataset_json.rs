@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use arrow_array::Array;
 use arrow_array::cast::AsArray;
 use lance_arrow::json::is_arrow_json_field;
 use lance_index::{IndexType, scalar::ScalarIndexParams};
