@@ -4800,6 +4800,7 @@ dependencies = [
  "proptest",
  "rand 0.9.5",
  "rstest",
+ "serde",
  "serde_json",
 ]
 
