@@ -132,8 +132,8 @@ version references.
 
 A holder's staged output, such as index segments, is unreferenced until
 publication. While leases are listed, cleanup **must not delete** an
-unreferenced file whose last-modified time is at or after the oldest listed
-lease's `created_at`, less a margin for clock skew between writers and storage.
+unreferenced file whose last-modified time is at or after the earliest
+`created_at` among listed leases, less a margin for clock skew between writers and storage.
 
 ### Required transitions
 
