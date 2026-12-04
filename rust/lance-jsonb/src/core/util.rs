@@ -66,6 +66,61 @@ impl<'a> JsonbItem<'a> {
 }
 
 impl<'a> RawJsonb<'a> {
+    /// Validate one complete JSONB value without decoding it into another representation.
+    ///
+    /// ```
+    /// use lance_jsonb::{OwnedJsonb, RawJsonb};
+    ///
+    /// let value: OwnedJsonb = r#"{"n":1}"#.parse().unwrap();
+    /// assert!(value.as_raw().validate().is_ok());
+    /// assert!(RawJsonb::new(b"12345678").validate().is_err());
+    /// ```
+    pub fn validate(&self) -> Result<()> {
+        // Stored JSONB can be deeply nested. Keep pending containers on the heap
+        // and leave flat values allocation-free.
+        let mut pending = Vec::new();
+        let mut raw = *self;
+        loop {
+            let (header_type, count) = raw.read_header(0)?;
+            if header_type == SCALAR_CONTAINER_TAG {
+                let (jentry, payload) = raw.read_scalar_payload(count)?;
+                validate_scalar_payload(jentry.type_code, payload)?;
+            } else {
+                let key_count = if header_type == OBJECT_CONTAINER_TAG {
+                    count
+                } else {
+                    0
+                };
+                let entry_count = key_count + count;
+                if !raw.entry_count_fits(0, entry_count) {
+                    return Err(Error::InvalidJsonb);
+                }
+                let mut payload_offset = 4 + 4 * entry_count;
+                for index in 0..entry_count {
+                    let (jentry, payload) =
+                        raw.read_jentry_and_data(4 + 4 * index, payload_offset)?;
+                    if index < key_count && jentry.type_code != STRING_TAG {
+                        return Err(Error::InvalidJsonb);
+                    }
+                    if jentry.type_code == CONTAINER_TAG {
+                        pending.push(Self::new(payload));
+                    } else {
+                        validate_scalar_payload(jentry.type_code, payload)?;
+                    }
+                    payload_offset += payload.len();
+                }
+                if payload_offset != raw.len() {
+                    return Err(Error::InvalidJsonb);
+                }
+            }
+
+            let Some(next) = pending.pop() else {
+                return Ok(());
+            };
+            raw = next;
+        }
+    }
+
     /// Returns the type information of a JSONB data item
     ///
     /// # Returns
@@ -213,6 +268,20 @@ impl<'a> RawJsonb<'a> {
         Ok((jentry, data))
     }
 
+    pub(super) fn read_scalar_payload(&self, header_len: usize) -> Result<(JEntry, &'a [u8])> {
+        let jentry = self.read_jentry(4)?;
+        let payload = self.data.get(8..).ok_or(Error::InvalidJsonb)?;
+        // Scalar headers carry no count, and the one JEntry covers the entire payload.
+        // The marker types must have an empty payload even when the lengths agree.
+        if header_len != 0
+            || payload.len() != jentry.length as usize
+            || (matches!(jentry.type_code, NULL_TAG | TRUE_TAG | FALSE_TAG) && !payload.is_empty())
+        {
+            return Err(Error::InvalidJsonb);
+        }
+        Ok((jentry, payload))
+    }
+
     pub(super) fn read_u32(&self, idx: usize) -> Result<u32> {
         let bytes: [u8; 4] = self
             .data
@@ -230,6 +299,23 @@ impl<'a> RawJsonb<'a> {
         }
         Ok(&self.data[range])
     }
+}
+
+fn validate_scalar_payload(type_code: u32, payload: &[u8]) -> Result<()> {
+    match type_code {
+        NULL_TAG | TRUE_TAG | FALSE_TAG if payload.is_empty() => {}
+        NUMBER_TAG => {
+            Number::decode(payload)?;
+        }
+        STRING_TAG => {
+            std::str::from_utf8(payload)?;
+        }
+        EXTENSION_TAG => {
+            ExtensionValue::decode(payload)?;
+        }
+        _ => return Err(Error::InvalidJsonb),
+    }
+    Ok(())
 }
 
 impl OwnedJsonb {
@@ -391,16 +477,13 @@ impl Number {
 
     #[inline]
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
-        let mut len = bytes.len();
-        assert!(len > 0);
-        len -= 1;
-
-        let ty = bytes[0];
+        let (&ty, payload) = bytes.split_first().ok_or(Error::InvalidJsonbNumber)?;
+        let len = payload.len();
         let num = match ty {
-            NUMBER_ZERO => Self::UInt64(0),
-            NUMBER_NAN => Self::Float64(f64::NAN),
-            NUMBER_INF => Self::Float64(f64::INFINITY),
-            NUMBER_NEG_INF => Self::Float64(f64::NEG_INFINITY),
+            NUMBER_ZERO if len == 0 => Self::UInt64(0),
+            NUMBER_NAN if len == 0 => Self::Float64(f64::NAN),
+            NUMBER_INF if len == 0 => Self::Float64(f64::INFINITY),
+            NUMBER_NEG_INF if len == 0 => Self::Float64(f64::NEG_INFINITY),
             NUMBER_INT => match len {
                 1 => Self::Int64(i8::from_be_bytes(bytes[1..].try_into().unwrap()) as i64),
                 2 => Self::Int64(i16::from_be_bytes(bytes[1..].try_into().unwrap()) as i64),
@@ -419,7 +502,9 @@ impl Number {
                     return Err(Error::InvalidJsonbNumber);
                 }
             },
-            NUMBER_FLOAT => Self::Float64(f64::from_be_bytes(bytes[1..].try_into().unwrap())),
+            NUMBER_FLOAT => Self::Float64(f64::from_be_bytes(
+                payload.try_into().map_err(|_| Error::InvalidJsonbNumber)?,
+            )),
             NUMBER_DECIMAL => match len {
                 9 => {
                     let value = i64::from_be_bytes(bytes[1..9].try_into().unwrap());
@@ -503,16 +588,10 @@ impl ExtensionValue<'_> {
 
     #[inline]
     pub(crate) fn decode(bytes: &[u8]) -> Result<ExtensionValue<'_>> {
-        let mut len = bytes.len();
-        assert!(len > 0);
-        len -= 1;
-
-        let ty = bytes[0];
+        let (&ty, payload) = bytes.split_first().ok_or(Error::InvalidJsonbExtension)?;
+        let len = payload.len();
         let val = match ty {
-            EXTENSION_BINARY => {
-                let v = &bytes[1..len + 1];
-                ExtensionValue::Binary(v)
-            }
+            EXTENSION_BINARY => ExtensionValue::Binary(payload),
             EXTENSION_DATE => {
                 if len != 4 {
                     return Err(Error::InvalidJsonbNumber);

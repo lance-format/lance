@@ -8,7 +8,9 @@ use arrow_array::{Array, ArrayRef, LargeBinaryArray, StringArray};
 use arrow_schema::DataType;
 use datafusion_common::{DataFusionError, Result, ScalarValue};
 use datafusion_expr::{ColumnarValue, ScalarUDF, Volatility, create_udf};
-use lance_arrow::json::{json_path_exists, select_json_path, select_json_path_values};
+use lance_arrow::json::{
+    json_path_exists, normalize_jsonb, select_json_path, select_json_path_values,
+};
 use lance_jsonb::jsonpath::JsonPath;
 use std::sync::{Arc, LazyLock};
 
@@ -121,9 +123,11 @@ mod common {
 
     /// Get a JSON field or array element by key.
     pub fn get_json_value_by_key(
-        raw_jsonb: &lance_jsonb::RawJsonb,
+        bytes: &[u8],
         key: &str,
     ) -> Result<Option<lance_jsonb::OwnedJsonb>> {
+        let jsonb = normalize_jsonb(bytes)?;
+        let raw_jsonb = lance_jsonb::RawJsonb::new(&jsonb);
         if raw_jsonb.is_object().unwrap_or(false) {
             raw_jsonb
                 .get_by_name(key, false)
@@ -622,9 +626,7 @@ fn json_get_impl(args: &[ArrayRef]) -> Result<ArrayRef> {
             builder.append_null();
         } else if let Some(key) = common::get_string_value_at(key_array, i) {
             let jsonb_bytes = jsonb_array.value(i);
-            let raw_jsonb = lance_jsonb::RawJsonb::new(jsonb_bytes);
-
-            match common::get_json_value_by_key(&raw_jsonb, key)? {
+            match common::get_json_value_by_key(jsonb_bytes, key)? {
                 Some(value) => builder.append_value(value.as_raw().as_ref()),
                 None => builder.append_null(),
             }
@@ -673,9 +675,7 @@ fn json_get_string_impl(args: &[ArrayRef]) -> Result<ArrayRef> {
             builder.append_null();
         } else if let Some(key) = common::get_string_value_at(key_array, i) {
             let jsonb_bytes = jsonb_array.value(i);
-            let raw_jsonb = lance_jsonb::RawJsonb::new(jsonb_bytes);
-
-            match common::get_json_value_by_key(&raw_jsonb, key)? {
+            match common::get_json_value_by_key(jsonb_bytes, key)? {
                 Some(value) => match json_value_to_string(value)? {
                     Some(string_val) => builder.append_value(&string_val),
                     None => builder.append_null(),
@@ -727,9 +727,7 @@ fn json_get_int_impl(args: &[ArrayRef]) -> Result<ArrayRef> {
             builder.append_null();
         } else if let Some(key) = common::get_string_value_at(key_array, i) {
             let jsonb_bytes = jsonb_array.value(i);
-            let raw_jsonb = lance_jsonb::RawJsonb::new(jsonb_bytes);
-
-            match common::get_json_value_by_key(&raw_jsonb, key)? {
+            match common::get_json_value_by_key(jsonb_bytes, key)? {
                 Some(value) => match json_value_to_int(value)? {
                     Some(int_val) => builder.append_value(int_val),
                     None => builder.append_null(),
@@ -781,9 +779,7 @@ fn json_get_float_impl(args: &[ArrayRef]) -> Result<ArrayRef> {
             builder.append_null();
         } else if let Some(key) = common::get_string_value_at(key_array, i) {
             let jsonb_bytes = jsonb_array.value(i);
-            let raw_jsonb = lance_jsonb::RawJsonb::new(jsonb_bytes);
-
-            match common::get_json_value_by_key(&raw_jsonb, key)? {
+            match common::get_json_value_by_key(jsonb_bytes, key)? {
                 Some(value) => match json_value_to_float(value)? {
                     Some(float_val) => builder.append_value(float_val),
                     None => builder.append_null(),
@@ -835,9 +831,7 @@ fn json_get_bool_impl(args: &[ArrayRef]) -> Result<ArrayRef> {
             builder.append_null();
         } else if let Some(key) = common::get_string_value_at(key_array, i) {
             let jsonb_bytes = jsonb_array.value(i);
-            let raw_jsonb = lance_jsonb::RawJsonb::new(jsonb_bytes);
-
-            match common::get_json_value_by_key(&raw_jsonb, key)? {
+            match common::get_json_value_by_key(jsonb_bytes, key)? {
                 Some(value) => match json_value_to_bool(value)? {
                     Some(bool_val) => builder.append_value(bool_val),
                     None => builder.append_null(),
@@ -1083,12 +1077,98 @@ mod tests {
     }
     use super::*;
     use arrow_array::builder::LargeBinaryBuilder;
+    use arrow_array::cast::AsArray;
     use arrow_array::{BooleanArray, Float64Array, Int64Array};
 
     fn create_test_jsonb(json_str: &str) -> Vec<u8> {
         lance_jsonb::parse_value(json_str.as_bytes())
             .unwrap()
             .to_vec()
+    }
+
+    /// Stored JSON text (as v15.0.0 wrote it) reads as the document, not as a
+    /// JSONB misread: a document starting with `"` or a digit lands inside the
+    /// JSONB scalar header range and used to decode as `false` or `null`, and
+    /// an object or array document used to error with `InvalidJsonb`. Valid
+    /// JSONB still round-trips unchanged.
+    #[test]
+    fn test_udfs_read_legacy_json_text_values() {
+        let text_docs: [&[u8]; 5] = [
+            br#"{"x":1}"#,
+            b"[1, 2, 3]",
+            br#""2024-01-01""#,
+            b"12345678",
+            b"1234\n\n\n\n",
+        ];
+        let mut builder = LargeBinaryBuilder::new();
+        for doc in text_docs {
+            builder.append_value(doc);
+        }
+        // A regular JSONB value, to pin that the fast path is unchanged.
+        builder.append_value(&create_test_jsonb(r#"{"x":2}"#));
+        let docs = Arc::new(builder.finish()) as ArrayRef;
+
+        let paths = |path: &str| Arc::new(StringArray::from(vec![Some(path); 6])) as ArrayRef;
+
+        // json_extract('$') returns the whole document.
+        let extracted = json_extract_impl(&[docs.clone(), paths("$")]).unwrap();
+        let extracted = extracted.as_string::<i32>();
+        let documents = [
+            r#"{"x":1}"#,
+            "[1,2,3]",
+            r#""2024-01-01""#,
+            "12345678",
+            "1234",
+            r#"{"x":2}"#,
+        ];
+        for (index, document) in documents.iter().enumerate() {
+            assert_eq!(extracted.value(index), *document, "row {index}");
+        }
+
+        // json_extract and json_get_int see the field on the object rows only.
+        let extracted = json_extract_impl(&[docs.clone(), paths("$.x")]).unwrap();
+        let extracted = extracted.as_string::<i32>();
+        assert_eq!(extracted.value(0), "1");
+        assert_eq!(extracted.value(5), "2");
+        for index in 1..5 {
+            assert!(extracted.is_null(index), "row {index}");
+        }
+
+        let got = json_get_int_impl(&[docs.clone(), paths("x")]).unwrap();
+        let got = got.as_primitive::<arrow_array::types::Int64Type>();
+        assert_eq!(got.value(0), 1);
+        assert_eq!(got.value(5), 2);
+        for index in 1..5 {
+            assert!(got.is_null(index), "row {index}");
+        }
+
+        // json_get returns the selected value as JSONB, as before.
+        let got = json_get_impl(&[docs.clone(), paths("x")]).unwrap();
+        let got = got.as_binary::<i64>();
+        assert_eq!(got.value(0), create_test_jsonb("1").as_slice());
+        assert_eq!(got.value(5), create_test_jsonb("2").as_slice());
+        for index in 1..5 {
+            assert!(got.is_null(index), "row {index}");
+        }
+
+        // json_exists sees the path on the object rows only.
+        let exists = json_exists_impl(&[docs.clone(), paths("$.x")]).unwrap();
+        let exists = exists.as_boolean();
+        assert!(exists.value(0));
+        assert!(exists.value(5));
+        for index in 1..5 {
+            assert!(!exists.value(index), "row {index}");
+        }
+
+        // json_array_length('$') sees the array row only.
+        let lengths = json_array_length_impl(&[docs, paths("$")]).unwrap();
+        let lengths = lengths.as_primitive::<arrow_array::types::Int64Type>();
+        assert!(lengths.is_null(0));
+        assert_eq!(lengths.value(1), 3);
+        assert!(lengths.is_null(5));
+        for index in 2..5 {
+            assert!(lengths.is_null(index), "row {index}");
+        }
     }
 
     #[test]
