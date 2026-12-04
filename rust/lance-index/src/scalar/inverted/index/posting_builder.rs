@@ -397,10 +397,10 @@ impl PostingListBuilder {
 
     /// Append all postings from `other`, shifting its doc ids by `doc_id_offset`.
     ///
-    /// Reuses compressed position blocks verbatim when aligned to block
-    /// boundaries, concatenates tail position deltas directly when no boundary
-    /// is crossed, and otherwise streams delta slices through reusable scratch
-    /// buffers without per-document heap allocations.
+    /// At a block boundary, copies compressed full blocks and shifts the doc-id
+    /// headers. Concatenates tail position deltas directly when no boundary is
+    /// crossed. Otherwise streams delta slices through reusable scratch buffers
+    /// without per-document heap allocations.
     pub(in super::super) fn append_from(
         &mut self,
         other: Self,
@@ -451,20 +451,11 @@ impl PostingListBuilder {
                     .max_block_scratch_bytes
                     .max(other_full.max_block_scratch_bytes);
                 for (block_idx, block) in other_full.encoded_blocks.iter().enumerate() {
-                    scratch.doc_ids.clear();
-                    scratch.frequencies.clear();
-                    decode_full_posting_block(
+                    self_full.encoded_blocks.push_shifted_full_block(
                         block,
-                        &mut scratch.doc_ids,
-                        &mut scratch.frequencies,
+                        doc_id_offset,
                         block_size,
-                    );
-                    for doc_id in &mut scratch.doc_ids {
-                        *doc_id += doc_id_offset;
-                    }
-                    self_full
-                        .encoded_blocks
-                        .push_full_block(&scratch.doc_ids, &scratch.frequencies)?;
+                    )?;
                     if with_positions {
                         self_full.encoded_position_blocks.push_encoded_block_slice(
                             other_full.encoded_position_blocks.block(block_idx),
