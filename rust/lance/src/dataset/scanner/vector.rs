@@ -222,8 +222,14 @@ impl Scanner {
             return Ok(None);
         };
 
-        let index_segments = self
-            .retain_relevant_index_segments(self.dataset.load_indices_by_name(&chosen.name).await?);
+        let chosen_name = chosen.name.as_str();
+        let index_segments = self.retain_relevant_index_segments(
+            indices
+                .iter()
+                .filter(|idx| idx.name == chosen_name)
+                .cloned()
+                .collect(),
+        );
         if index_segments.len() != 1 || is_definition_only_segment(&index_segments[0]) {
             return Ok(None);
         }
@@ -239,7 +245,7 @@ impl Scanner {
         }
         if !self.fast_search {
             let fallback_fragments = self
-                .fragments_missing_from_index_segments(&chosen.name, &index_segments)
+                .fragments_missing_from_index_segments(chosen_name, &index_segments)
                 .await?;
             if !fallback_fragments.is_empty() {
                 return Ok(None);
@@ -274,7 +280,7 @@ impl Scanner {
 
         let index = self
             .dataset
-            .open_vector_index(&q.column, &segment.uuid, &NoOpMetricsCollector)
+            .open_vector_index_from_metadata(&q.column, segment, &NoOpMetricsCollector)
             .await?;
         if !index.supports_prepared_partition_search() || index.auto_query_parallelism(2) != 1 {
             return Ok(None);

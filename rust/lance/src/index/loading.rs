@@ -9,7 +9,8 @@
 use super::field_dependencies::input_field_ids;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::ffi::OsString;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 use arrow_schema::{DataType, Field as ArrowField, Fields};
@@ -77,6 +78,42 @@ use crate::index::vector::{
 };
 use crate::session::index_caches::{FragReuseIndexKey, write_index_identity};
 use crate::{Dataset, Error, Result};
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct OpenedVectorIndexKey {
+    uuid: Uuid,
+    base_id: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OpenedVectorIndexEnvKey {
+    origin_latency: Option<OsString>,
+    resident_columns: Option<OsString>,
+    resident_lifetime: Option<OsString>,
+    entry_columns: Option<OsString>,
+}
+
+impl OpenedVectorIndexEnvKey {
+    fn current() -> Self {
+        Self {
+            origin_latency: std::env::var_os("LANCE_RQ_ORIGIN_LATENCY"),
+            resident_columns: std::env::var_os("LANCE_RQ_RESIDENT_COLUMNS"),
+            resident_lifetime: std::env::var_os("LANCE_RQ_RESIDENT_LIFETIME"),
+            entry_columns: std::env::var_os("LANCE_RQ_ENTRY_COLUMNS"),
+        }
+    }
+}
+
+pub(crate) struct OpenedVectorIndexEntry {
+    index: Arc<dyn VectorIndex>,
+    state_weak: Weak<IvfStateEntryBox>,
+    session_ptr: usize,
+    index_cache_ptr: usize,
+    env: OpenedVectorIndexEnvKey,
+}
+
+pub(crate) type OpenedVectorIndexCache =
+    Arc<Mutex<HashMap<OpenedVectorIndexKey, OpenedVectorIndexEntry>>>;
 
 // Cache keys for different index types
 #[derive(Debug, Clone)]
@@ -1227,6 +1264,32 @@ impl Dataset {
         metrics: &dyn MetricsCollector,
     ) -> Result<Arc<dyn VectorIndex>> {
         let uuid = &index_meta.uuid;
+        let can_reuse_live = purpose == frag_reuse::OpenPurpose::Query
+            && staged.is_none()
+            && self.index_cache.capacity_bytes() != Some(0);
+        let live_key = OpenedVectorIndexKey {
+            uuid: *uuid,
+            base_id: index_meta.base_id,
+        };
+        if can_reuse_live {
+            let env = OpenedVectorIndexEnvKey::current();
+            let session_ptr = Arc::as_ptr(&self.session) as usize;
+            let index_cache_ptr = Arc::as_ptr(&self.index_cache) as usize;
+            let mut guard = self
+                .opened_vector_indices
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.get(&live_key) {
+                if cached.state_weak.strong_count() > 0
+                    && cached.session_ptr == session_ptr
+                    && cached.index_cache_ptr == index_cache_ptr
+                    && cached.env == env
+                {
+                    return Ok(cached.index.clone());
+                }
+                guard.remove(&live_key);
+            }
+        }
         let object_store = self.object_store_for_index(index_meta).await?;
         let index_dir = self.indice_files_dir(index_meta)?;
         let index_file = index_dir
@@ -1286,7 +1349,7 @@ impl Dataset {
             let partition_cache = query_cache
                 .for_index(uuid, frag_reuse_uuid.as_ref())
                 .with_index_owner(owner);
-            return entry
+            let index = entry
                 .0
                 .reconstruct(
                     object_store,
@@ -1295,7 +1358,24 @@ impl Dataset {
                     remapping,
                     open_context,
                 )
-                .await;
+                .await?;
+            if can_reuse_live {
+                let mut guard = self
+                    .opened_vector_indices
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.insert(
+                    live_key,
+                    OpenedVectorIndexEntry {
+                        index: index.clone(),
+                        state_weak: Arc::downgrade(&entry),
+                        session_ptr: Arc::as_ptr(&self.session) as usize,
+                        index_cache_ptr: Arc::as_ptr(&self.index_cache) as usize,
+                        env: OpenedVectorIndexEnvKey::current(),
+                    },
+                );
+            }
+            return Ok(index);
         }
 
         // Fallback: in-memory cache for legacy indices.

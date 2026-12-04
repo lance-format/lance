@@ -256,6 +256,7 @@ pub struct Dataset {
     pub refs: Refs,
     pub(crate) session: Arc<Session>,
     pub(crate) index_cache: Arc<DSIndexCache>,
+    pub(crate) opened_vector_indices: crate::index::loading::OpenedVectorIndexCache,
 }
 
 impl std::fmt::Debug for Dataset {
@@ -535,6 +536,7 @@ impl Dataset {
             refs,
             session,
             index_cache,
+            opened_vector_indices: Arc::default(),
         }
     }
 

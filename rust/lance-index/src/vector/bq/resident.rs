@@ -526,7 +526,7 @@ impl ResidentColumns {
         self.slot.store.get().map(|store| store.bytes)
     }
 
-    pub(crate) fn loaded_store(&self) -> Option<&ResidentColumnStore> {
+    pub fn loaded_store(&self) -> Option<&ResidentColumnStore> {
         self.slot.store.get()
     }
 
@@ -668,6 +668,11 @@ impl ResidentColumnStore {
     /// Resident column `name`, `None` for a column reads fetch from the file.
     pub(crate) fn column(&self, name: &str) -> Option<&ResidentColumn> {
         self.columns.get(name)
+    }
+
+    /// Borrow the underlying Arrow array for resident column `name`.
+    pub fn column_values(&self, name: &str) -> Option<&ArrayRef> {
+        self.columns.get(name).map(|col| &col.values)
     }
 
     /// Rows of the file.
