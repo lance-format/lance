@@ -3227,7 +3227,7 @@ class LanceDataset(pa.dataset.Dataset):
         ...     ds = lance.write_dataset(pa.table({"a": [1]}), tmp)
         ...     ds = lance.write_dataset(pa.table({"a": [2]}), tmp, mode="append")
         ...     target = ds.checkout_version(1)
-        ...     target.restore_from(expected_latest_version=ds.latest_version)
+        ...     target.restore_from(expected_latest_version=ds.version)
         ...     target.version
         3
         """
