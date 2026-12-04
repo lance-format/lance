@@ -60,12 +60,12 @@ use crate::index::scalar::{
     index_matches_criteria,
 };
 use crate::index::segment::{
-    index_is_usable, retain_committed_inverted_files, segment_has_bitmap_details,
-    segment_has_bloomfilter_details, segment_has_btree_details, segment_has_fmindex_details,
-    segment_has_inverted_details, segment_has_label_list_details, segment_has_minhashlsh_details,
-    segment_has_ngram_details, segment_has_rtree_details, segment_has_vector_details,
-    segment_has_zonemap_details, validate_segment_index_details, validate_segment_metadata,
-    validate_segment_params_compatible,
+    index_is_usable, merged_format_generation, retain_committed_inverted_files,
+    segment_has_bitmap_details, segment_has_bloomfilter_details, segment_has_btree_details,
+    segment_has_fmindex_details, segment_has_inverted_details, segment_has_label_list_details,
+    segment_has_minhashlsh_details, segment_has_ngram_details, segment_has_rtree_details,
+    segment_has_vector_details, segment_has_zonemap_details, validate_segment_index_details,
+    validate_segment_metadata, validate_segment_params_compatible,
 };
 use crate::index::statistics::{
     IndexDescriptionImpl, collect_index_segment_statistics, index_statistics_frag_reuse,
@@ -273,6 +273,27 @@ impl Dataset {
         source_segments: Vec<IndexMetadata>,
         progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
     ) -> Result<IndexMetadata> {
+        let copied = merged_format_generation(&source_segments);
+        let (mut merged, built_from_rows) = self
+            .merge_segments_unstamped(source_segments, progress)
+            .await?;
+        // A copy holds its sources' layouts; a build from rows holds its own.
+        let generation = if built_from_rows {
+            crate::index::current_format_generation(&merged)
+        } else {
+            copied
+        };
+        merged.set_format_generation(generation);
+        Ok(merged)
+    }
+
+    /// The merged segment, and whether it was built from the dataset's rows
+    /// rather than from its sources' contents.
+    async fn merge_segments_unstamped(
+        &self,
+        source_segments: Vec<IndexMetadata>,
+        progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
+    ) -> Result<(IndexMetadata, bool)> {
         validate_segment_metadata("uncommitted", &source_segments)?;
         if let Some(segment) = source_segments
             .iter()
@@ -425,6 +446,7 @@ impl Dataset {
         };
 
         let staged = staged.as_ref();
+        let mut built_from_rows = false;
         let mut merged_segment = if all_vector {
             crate::index::vector::ivf::merge_segments(self, source_segments).await?
         } else if all_inverted {
@@ -437,13 +459,15 @@ impl Dataset {
             )
             .await?
         } else if all_fmindex {
-            crate::index::scalar::fmindex::merge_segments(
+            let (segment, rebuilt) = crate::index::scalar::fmindex::merge_segments(
                 self,
                 source_segments,
                 has_remapped_source_coverage,
                 staged,
             )
-            .await?
+            .await?;
+            built_from_rows = rebuilt;
+            segment
         } else if all_bitmap {
             crate::index::scalar::bitmap::merge_segments(self, source_segments, staged).await?
         } else if all_bloomfilter {
@@ -455,7 +479,10 @@ impl Dataset {
         } else if all_list_element {
             scalar::list_element::merge_segments(self, &source_segments, staged).await?
         } else if all_ngram {
-            crate::index::scalar::ngram::merge_segments(self, source_segments, staged).await?
+            let (segment, rebuilt) =
+                crate::index::scalar::ngram::merge_segments(self, source_segments, staged).await?;
+            built_from_rows = rebuilt;
+            segment
         } else if all_minhashlsh {
             crate::index::scalar::minhash_lsh::merge_segments(self, source_segments, staged).await?
         } else if all_rtree {
@@ -472,7 +499,7 @@ impl Dataset {
         if !all_ngram && !all_fmindex {
             merged_segment.dataset_version = merged_dataset_version;
         }
-        Ok(merged_segment)
+        Ok((merged_segment, built_from_rows))
     }
 
     /// Whether an otherwise empty commit would record a new MemWAL catch-up

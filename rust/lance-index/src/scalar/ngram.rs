@@ -2283,6 +2283,10 @@ impl ScalarIndexPlugin for NGramIndexPlugin {
         false
     }
 
+    fn current_format_generation(&self, _index_details: &prost_types::Any) -> u32 {
+        0
+    }
+
     fn version(&self) -> u32 {
         NGRAM_INDEX_VERSION
     }

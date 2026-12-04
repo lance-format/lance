@@ -363,6 +363,7 @@ pub(crate) async fn remap_index(
         index_details: created_index.index_details,
         index_version: created_index.index_version,
         files: Some(index_files_to_table(created_index.files)),
+        format_generation: super::segment::merged_format_generation([matched]),
     }))
 }
 

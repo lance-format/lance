@@ -170,6 +170,10 @@ mod tests {
             true
         }
 
+        fn current_format_generation(&self, _index_details: &prost_types::Any) -> u32 {
+            0
+        }
+
         fn version(&self) -> u32 {
             0
         }

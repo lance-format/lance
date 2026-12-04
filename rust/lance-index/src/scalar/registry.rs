@@ -277,6 +277,19 @@ pub trait ScalarIndexPlugin: Send + Sync + std::fmt::Debug {
         Ok(Vec::new())
     }
 
+    /// The format generation this plugin writes for an index with these details.
+    ///
+    /// Raise it with every change to the layout written, whether or not
+    /// [`Self::version`] changes too, so that segments written before the
+    /// change are reported as behind and rebuilt by an upgrade. Return the
+    /// old value for details the change does not apply to. Segments are
+    /// rebuilt one at a time, so the new layout must be readable beside the
+    /// old one under one index. This method must not read index files.
+    ///
+    /// Required, so that adding an index type is a decision about its
+    /// generation: a new type starts at 0.
+    fn current_format_generation(&self, index_details: &prost_types::Any) -> u32;
+
     /// Whether Lance may maintain this index through `optimize_indices`.
     ///
     /// Return `false` when an external service owns refreshing and merging the

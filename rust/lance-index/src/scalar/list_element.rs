@@ -1377,6 +1377,10 @@ impl ScalarIndexPlugin for ListElementIndexPlugin {
         false
     }
 
+    fn current_format_generation(&self, _index_details: &prost_types::Any) -> u32 {
+        0
+    }
+
     fn version(&self) -> u32 {
         LIST_ELEMENT_INDEX_VERSION
     }

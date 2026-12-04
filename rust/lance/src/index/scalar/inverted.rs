@@ -1004,12 +1004,16 @@ impl Dataset {
                     progress.clone(),
                 )
                 .await?;
-                finalized.push(IndexMetadata {
+                let generation = source.format_generation();
+                let mut segment = IndexMetadata {
                     uuid,
                     base_id: None,
                     files: Some(index_files_to_table(files)),
                     ..source
-                });
+                };
+                // Finalizing keeps the staged layout under a new UUID.
+                segment.set_format_generation(generation);
+                finalized.push(segment);
             }
             self.merge_existing_index_segments_with_fts_progress(finalized, progress)
                 .await
@@ -1910,6 +1914,7 @@ mod tests {
         .await
         .unwrap();
         let params = InvertedIndexParams::default().num_workers(1);
+        crate::index::segment::test_generation::set(1);
         let mut sources = Vec::new();
         let mut originals = Vec::new();
         for fragments in [0, 1].chunks(2 / input_count) {
@@ -1939,6 +1944,8 @@ mod tests {
             .unwrap();
         let uuid = winner.uuid;
         assert!(sources.iter().all(|source| source.uuid != uuid));
+        assert!(sources.iter().all(|source| source.format_generation() == 1));
+        assert_eq!(winner.format_generation(), 1);
         let published = index_file_contents(&dataset, uuid).await;
         let reported: BTreeMap<_, _> = winner
             .files
