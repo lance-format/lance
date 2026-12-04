@@ -6,6 +6,43 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
+
+#[derive(Clone, Default)]
+struct StemFxBuildHasher;
+
+struct StemFxHasher(u64);
+
+impl Hasher for StemFxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517cc1b727220a95;
+        let mut h = self.0;
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in chunks.by_ref() {
+            let word = u64::from_ne_bytes(chunk.try_into().expect("8-byte chunk"));
+            h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+        }
+        for &b in chunks.remainder() {
+            h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+}
+
+impl BuildHasher for StemFxBuildHasher {
+    type Hasher = StemFxHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        StemFxHasher(0)
+    }
+}
 
 use frostem::Algorithm;
 use serde::{Deserialize, Serialize};
@@ -128,18 +165,19 @@ pub struct StemmerTokenStream<'a, T> {
 
 // Bound both dictionary cardinality and string payloads. Long tokens retain
 // the ordinary stemming path, including when no RemoveLongFilter is present.
-const MAX_CACHED_STEMS: usize = 1024;
+const MAX_CACHED_STEMS: usize = 16_384;
 const MAX_CACHED_TOKEN_BYTES: usize = 64;
-// Retire the dictionary when fewer than 45% of cacheable inputs repeat in a
-// window. A low hit rate can cost more than calling Snowball directly.
-const CACHE_SAMPLE_TOKENS: usize = 1024;
+// Evaluate retirement only after a meaningful warm-up window so cold start on
+// Zipfian corpora does not prematurely disable the cache.
+const CACHE_SAMPLE_TOKENS: usize = 8_192;
 
 #[derive(Default)]
 struct StemCache {
     // None records an unchanged token, so a hit can retain the input buffer.
-    stems: HashMap<String, Option<String>>,
+    stems: HashMap<String, Option<String>, StemFxBuildHasher>,
     lookups: usize,
     hits: usize,
+    warmed_windows: usize,
 }
 
 impl<T: TokenStream> TokenStream for StemmerTokenStream<'_, T> {
@@ -162,14 +200,18 @@ impl<T: TokenStream> TokenStream for StemmerTokenStream<'_, T> {
             || !token.text.is_ascii()
         {
             if let Cow::Owned(stemmed) = self.stemmer.stem(&token.text) {
-                token.text = stemmed;
+                token.text.clear();
+                token.text.push_str(&stemmed);
             }
             return true;
         }
-        // High-cardinality text may cost more to cache than to stem. Recheck
-        // each window so a repeated prefix cannot keep a low-value cache alive.
+        // High-cardinality text (e.g. UUIDs) may cost more to cache than to
+        // stem. After an initial warm-up window, retire the cache if hit rate
+        // falls below 25%.
         if self.cache.as_ref().is_some_and(|cache| {
-            cache.lookups == CACHE_SAMPLE_TOKENS && cache.hits < CACHE_SAMPLE_TOKENS * 9 / 20
+            cache.lookups == CACHE_SAMPLE_TOKENS
+                && cache.warmed_windows >= 1
+                && cache.hits < CACHE_SAMPLE_TOKENS / 4
         }) {
             *self.cache = None;
         }
@@ -177,12 +219,14 @@ impl<T: TokenStream> TokenStream for StemmerTokenStream<'_, T> {
             if cache.lookups == CACHE_SAMPLE_TOKENS {
                 cache.lookups = 0;
                 cache.hits = 0;
+                cache.warmed_windows = cache.warmed_windows.saturating_add(1);
             }
             cache.lookups += 1;
             if let Some(stemmed) = cache.stems.get(token.text.as_str()) {
                 cache.hits += 1;
                 if let Some(stemmed) = stemmed {
-                    token.text.clone_from(stemmed);
+                    token.text.clear();
+                    token.text.push_str(stemmed);
                 }
                 return true;
             }
@@ -190,10 +234,10 @@ impl<T: TokenStream> TokenStream for StemmerTokenStream<'_, T> {
         let stemmed = self.stemmer.stem(&token.text);
         if let Some(cache) = self.cache.as_mut()
             && stemmed.len() <= MAX_CACHED_TOKEN_BYTES
+            && cache.stems.len() < MAX_CACHED_STEMS
         {
-            if cache.stems.len() == MAX_CACHED_STEMS {
-                cache.stems.clear();
-            }
+            // Keep the first MAX_CACHED_STEMS hot Zipfian words pinned instead
+            // of clearing the entire dictionary and triggering cold misses.
             let cached = match &stemmed {
                 Cow::Owned(stemmed) => Some(stemmed.clone()),
                 Cow::Borrowed(_) => None,
@@ -201,7 +245,8 @@ impl<T: TokenStream> TokenStream for StemmerTokenStream<'_, T> {
             cache.stems.insert(token.text.clone(), cached);
         }
         if let Cow::Owned(stemmed) = stemmed {
-            token.text = stemmed;
+            token.text.clear();
+            token.text.push_str(&stemmed);
         }
         true
     }

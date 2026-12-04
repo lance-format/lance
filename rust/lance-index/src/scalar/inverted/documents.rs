@@ -352,7 +352,18 @@ impl AddressDocIdLookup {
         start: u64,
         end: u64,
     ) -> Range<usize> {
+        let len = self.len(projection);
         let first = self.partition_point(projection, |address| address < start);
+        if start == end {
+            if first >= len || self.address_at(projection, first) != start {
+                return first..first;
+            }
+            let mut last = first + 1;
+            while last < len && self.address_at(projection, last) == start {
+                last += 1;
+            }
+            return first..last;
+        }
         let after_last = self.partition_point(projection, |address| address <= end);
         first..after_last
     }
@@ -1453,6 +1464,31 @@ impl AddressKeyedDocuments {
         }
     }
 
+    /// Closed `(min_address, max_address)` bounds of live documents in this
+    /// partition when known in O(1), or `None` for legacy DocSets.
+    /// Returns `Some((1, 0))` (an empty range) for an empty modern partition.
+    #[inline]
+    pub(crate) fn address_bounds(&self) -> Option<(u64, u64)> {
+        match &self.0 {
+            AddressKeyedSource::Legacy(_) => None,
+            AddressKeyedSource::Modern {
+                projection,
+                doc_ids_by_address,
+                ..
+            } => {
+                let len = doc_ids_by_address.len(projection);
+                if len == 0 {
+                    Some((1, 0))
+                } else {
+                    Some((
+                        doc_ids_by_address.address_at(projection, 0),
+                        doc_ids_by_address.address_at(projection, len - 1),
+                    ))
+                }
+            }
+        }
+    }
+
     /// Total length of the row at `address`: the sum over every document the row
     /// owns in this partition, or 0 when the partition holds none (an empty or
     /// null field, a row outside the partition, or a dead slot).
@@ -1952,8 +1988,21 @@ impl PartitionDocuments {
             let projection = self.address_projection().await?;
             return self.resolve_projected_addresses(&projection, doc_ids);
         }
-        if self.shared_addresses.load().upgrade().is_none()
+        // Only use sparse uncached `read_ranges` for genuinely large cold
+        // partitions (>2 MiB `_rowaddr` column) that are not already in cache.
+        // Smaller partitions load in a single read and populate `DocRowIdsKey`
+        // so subsequent warm queries resolve addresses in O(1) memory with 0 I/O.
+        const SPARSE_ADDRESS_MIN_PARTITION_DOCS: usize = 262_144;
+        if self.len() > SPARSE_ADDRESS_MIN_PARTITION_DOCS
+            && self.shared_addresses.load().upgrade().is_none()
             && self.prefer_sparse_document_read(doc_ids.len())
+            && self
+                .index_cache
+                .get_with_key(&DocRowIdsKey {
+                    partition_id: self.partition_id,
+                })
+                .await
+                .is_none()
         {
             let ranges = doc_ids
                 .iter()

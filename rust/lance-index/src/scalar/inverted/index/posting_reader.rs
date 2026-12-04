@@ -1020,7 +1020,26 @@ impl PostingListReader {
     /// Positions are excluded; phrase queries load them on demand via
     /// [`Self::read_positions`].
     async fn load_posting_list_group(&self, start: u32, end: u32) -> Result<PostingListGroup> {
-        let mut columns = vec![POSTING_COL, MAX_SCORE_COL, LENGTH_COL];
+        let skip_metadata_cols = if start + 1 == end {
+            match &self.metadata {
+                PostingMetadata::LegacyV1 { .. } => true,
+                PostingMetadata::V2 { metadata } => {
+                    metadata.get().is_some()
+                        || self
+                            .index_cache
+                            .get_with_key(&PostingMetadataKey { token_id: start })
+                            .await
+                            .is_some()
+                }
+            }
+        } else {
+            false
+        };
+        let mut columns = if skip_metadata_cols {
+            vec![POSTING_COL]
+        } else {
+            vec![POSTING_COL, MAX_SCORE_COL, LENGTH_COL]
+        };
         if self.has_impacts {
             columns.push(IMPACT_COL);
         }

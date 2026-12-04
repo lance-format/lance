@@ -127,8 +127,12 @@ pub async fn combined_fields_search(
     let partition_results = try_join_all(partition_tasks).await?;
 
     let mut loaded: Vec<Vec<LoadedSource>> = (0..terms.len()).map(|_| Vec::new()).collect();
-    let mut length_sources: Vec<(f32, AddressKeyedDocuments, Arc<RowAddrMask>)> =
-        Vec::with_capacity(partition_results.len());
+    let mut length_sources: Vec<(
+        f32,
+        AddressKeyedDocuments,
+        Arc<RowAddrMask>,
+        Option<(u64, u64)>,
+    )> = Vec::with_capacity(partition_results.len());
     for (weight, docs, is_legacy, mask_part, postings) in partition_results {
         for (term_index, posting) in postings {
             loaded[term_index].push(LoadedSource {
@@ -139,18 +143,28 @@ pub async fn combined_fields_search(
                 mask: mask_part.clone(),
             });
         }
-        length_sources.push((weight, docs, mask_part));
+        let bounds = docs.address_bounds();
+        length_sources.push((weight, docs, mask_part, bounds));
     }
 
     let scorer = Arc::new(scorer.clone());
     let (top, _stats) = spawn_cpu(move || {
         // A segment that may not report `row_id` can still hold a stale length for it.
+        // Skip partitions whose closed `[min_addr, max_addr]` range cannot contain
+        // `row_id` before probing `AddressDocIdLookup`.
         let dl_prime = |row_id: u64| -> f32 {
-            length_sources
-                .iter()
-                .filter(|(_, _, mask)| mask.selected(row_id))
-                .map(|(weight, docs, _)| weight * docs.doc_length_at(row_id) as f32)
-                .sum()
+            let mut sum = 0.0_f32;
+            for (weight, docs, mask, bounds) in &length_sources {
+                if let Some((min_addr, max_addr)) = *bounds
+                    && (row_id < min_addr || row_id > max_addr)
+                {
+                    continue;
+                }
+                if mask.selected(row_id) {
+                    sum += weight * docs.doc_length_at(row_id) as f32;
+                }
+            }
+            sum
         };
         let mut cursors: Vec<MaterializedTerm> = if terms.len() > 1 {
             terms

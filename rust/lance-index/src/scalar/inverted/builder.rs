@@ -29,7 +29,7 @@ use lance_core::error::LanceOptionExt;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::utils::tokio::{
-    IO_CORE_RESERVATION, capture_compute_concurrency, get_global_num_compute_intensive_cpus,
+    capture_compute_concurrency, get_global_num_compute_intensive_cpus,
     get_num_compute_intensive_cpus, limit_compute_concurrency, spawn_cpu,
 };
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
@@ -87,8 +87,7 @@ const MAX_RETAINED_TOKEN_IDS: usize = 8 * 1024;
 const POSTING_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
 fn default_num_workers() -> usize {
-    let total_cpus = get_global_num_compute_intensive_cpus() + *IO_CORE_RESERVATION;
-    std::cmp::max(1, total_cpus / 2)
+    std::cmp::max(1, get_global_num_compute_intensive_cpus())
 }
 
 /// Resolve the indexing worker count, including environment defaults and the
@@ -635,7 +634,26 @@ impl InvertedIndexBuilder {
                 };
                 let num_rows = batch.num_rows();
 
-                if sender.send(batch).await.is_err() {
+                // Split oversized input batches with zero-copy Arrow slicing so
+                // single-batch streams fan out across all indexing workers
+                // instead of starving `num_workers - 1` cores.
+                const MAX_WORKER_BATCH_ROWS: usize = 4096;
+                let mut channel_closed = false;
+                if num_workers > 1 && num_rows > MAX_WORKER_BATCH_ROWS {
+                    let mut offset = 0usize;
+                    while offset < num_rows {
+                        let len = (num_rows - offset).min(MAX_WORKER_BATCH_ROWS);
+                        let slice = batch.slice(offset, len);
+                        if sender.send(slice).await.is_err() {
+                            channel_closed = true;
+                            break;
+                        }
+                        offset += len;
+                    }
+                } else if sender.send(batch).await.is_err() {
+                    channel_closed = true;
+                }
+                if channel_closed {
                     // this only happens if all workers have exited,
                     // so we don't return the send error here,
                     // avoiding hiding the real error from workers.
@@ -1618,6 +1636,28 @@ impl InnerBuilder {
             Self::write_docs_inner(id, identity_column, store, docs, &doc_path),
         )?;
         Ok(vec![posting_file, token_file, doc_file])
+    }
+
+    #[cfg(test)]
+    async fn write_posting_lists(
+        &mut self,
+        store: &dyn IndexStore,
+        docs: Arc<DocSet>,
+        path: &str,
+        schema: SchemaRef,
+    ) -> Result<IndexFile> {
+        let posting_lists = std::mem::take(&mut self.posting_lists);
+        Self::write_posting_lists_inner(
+            self.id,
+            self.with_position,
+            self.format_version,
+            posting_lists,
+            store,
+            docs,
+            path,
+            schema,
+        )
+        .await
     }
 
     #[instrument(level = "debug", skip_all)]

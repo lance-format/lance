@@ -1141,17 +1141,25 @@ impl PostingIterator {
                 while self.index < length {
                     let block_idx = self.index >> shift;
                     let block_offset = self.index & list.block_mask();
+                    // Decode only doc IDs during block search and use SIMD
+                    // `find_next_geq_in_block`; frequency decoding stays lazy
+                    // until `doc()` is called, avoiding wasted PFOR work on
+                    // MustNot / miss advances.
                     let compressed =
-                        unsafe { &mut *self.ensure_compressed_block_ptr(list, block_idx) };
-                    let in_block = &compressed.doc_ids[block_offset..];
-                    let offset_in_block = in_block.partition_point(|&doc_id| doc_id < least_id);
-                    let new_offset = block_offset + offset_in_block;
+                        unsafe { &mut *self.ensure_compressed_doc_ids_ptr(list, block_idx) };
+                    let new_offset =
+                        find_next_geq_in_block(&compressed.doc_ids, block_offset, least_id);
                     if new_offset < compressed.doc_ids.len() {
                         self.index = (block_idx << shift) + new_offset;
                         self.block_idx = block_idx;
+                        let frequency = if compressed.frequency_block_idx == Some(block_idx) {
+                            compressed.freqs[new_offset]
+                        } else {
+                            0
+                        };
                         self.current_doc = Some(DocInfo::Raw(RawDocInfo {
                             doc_id: compressed.doc_ids[new_offset],
-                            frequency: compressed.freqs[new_offset],
+                            frequency,
                         }));
                         return;
                     }

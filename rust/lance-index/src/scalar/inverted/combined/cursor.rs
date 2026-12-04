@@ -4,7 +4,7 @@
 //! Per-term cross-column cursors for `combined_fields` and the posting sources
 //! they are built from.
 
-use hashbrown::HashMap;
+use hashbrown::HashMap as FastHashMap;
 use std::sync::Arc;
 
 use lance_select::RowAddrMask;
@@ -24,6 +24,7 @@ pub(super) struct CombinedTermPostings {
     pub(super) postings: Vec<(u64, f32)>,
 }
 
+#[cfg(test)]
 impl CombinedTermPostings {
     /// `tf'` for `row_id`, or 0 when the term does not occur in the document.
     #[inline]
@@ -109,7 +110,7 @@ impl MaterializedTerm {
             bound <<= 1;
         }
         let lo = bound >> 1;
-        let hi = bound.min(slice.len());
+        let hi = (bound + 1).min(slice.len());
         match slice[lo..hi].binary_search_by_key(&target, |(id, _)| *id) {
             Ok(off) => {
                 let idx = self.cursor + lo + off;
@@ -135,7 +136,7 @@ impl MaterializedTerm {
             bound <<= 1;
         }
         let lo = bound >> 1;
-        let hi = bound.min(slice.len());
+        let hi = (bound + 1).min(slice.len());
         let off = slice[lo..hi].partition_point(|(id, _)| *id < target);
         self.cursor += lo + off;
     }
@@ -159,7 +160,7 @@ pub(super) fn build_materialized_term(
     scorer: &CombinedFieldsBM25Scorer,
 ) -> MaterializedTerm {
     let estimated_cap: usize = sources.iter().map(|s| s.posting.len()).sum();
-    let mut acc: HashMap<u64, f32> = HashMap::with_capacity(estimated_cap);
+    let mut acc: FastHashMap<u64, f32> = FastHashMap::with_capacity(estimated_cap);
     for source in &sources {
         for (row_id, freq) in live_posting_rows(&source.posting, &source.docs, source.is_legacy) {
             if !source.mask.selected(row_id) {
@@ -183,6 +184,7 @@ mod tests {
     use lance_core::utils::address::RowAddress;
     use lance_select::RowAddrTreeMap;
     use std::cmp::Reverse;
+    use std::collections::HashMap;
 
     #[tokio::test]
     async fn test_build_materialized_term_merges_legacy_and_compressed() {
