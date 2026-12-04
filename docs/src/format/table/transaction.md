@@ -433,11 +433,20 @@ Here are the operations that are retryable conflicts with Update:
 
 - Rewrite (only if overlapping fragments)
 - DataReplacement (only if overlapping fragments)
-- Merge (unless the merge only adds fields, none of them required except under a new nullable struct; keeps every
-  field the update read with the same id, name, type, and parent, and does not make a nullable one required; and leaves
-  every fragment the update modifies with the same data files, deletion file, row count, and row id and version metadata
-  as the update read. A metadata-only add of null columns commits such a merge. An update that checks inserted keys for
-  duplicates still conflicts with any Merge.)
+- Merge, unless the merge meets all of the cases below.
+
+An update can commit over a concurrent Merge, instead of retrying, when the merge meets all of the following:
+
+1. It only adds fields, and none of the added fields is required. The exception is a required field nested under a newly
+   added nullable field, which is always masked and cannot reject a stale row. A new child under an existing column does
+   not qualify unless that column is nullable.
+2. It keeps every field the update read with the same id, name, logical type, and parent, and does not make a nullable
+   field required.
+3. It leaves every fragment the update modifies as the update read it: same data files (compared by identity, so a
+   refreshed size cache is not a change), overlays, deletion file, row count, and row id and version metadata.
+
+The typical case is `add_columns` of all-null columns, which changes metadata only. An update that checks inserted keys
+for duplicates has no way to check the merge's new rows, so it always conflicts with a Merge.
 
 Similar to Delete, the Update operation can rebase other modifications to the deletion mask. Here are the operations that
 are rebaseable conflicts with Update:

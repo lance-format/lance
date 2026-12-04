@@ -258,6 +258,9 @@ enum MergeChange {
     RewriteDataFiles,
     /// Same number of data files, but one points at a different file.
     ReplaceDataFile,
+    /// The merge delivers a new column only through an overlay, leaving the
+    /// base data files alone.
+    AddOverlay,
     ChangeDeletionFile,
     ChangeVersionMeta,
     OmitUpdatedFragment,
@@ -284,6 +287,7 @@ enum MergeChange {
 #[case::drop_column(MergeChange::DropColumn, false)]
 #[case::rewrite_data_files(MergeChange::RewriteDataFiles, false)]
 #[case::replace_data_file(MergeChange::ReplaceDataFile, false)]
+#[case::add_overlay(MergeChange::AddOverlay, false)]
 #[case::change_deletion_file(MergeChange::ChangeDeletionFile, false)]
 #[case::change_version_meta(MergeChange::ChangeVersionMeta, false)]
 #[case::omit_updated_fragment(MergeChange::OmitUpdatedFragment, false)]
@@ -357,6 +361,7 @@ fn update_over_additive_merge(#[case] change: MergeChange, #[case] lands: bool) 
         MergeChange::RefreshFileSizes
         | MergeChange::RewriteDataFiles
         | MergeChange::ReplaceDataFile
+        | MergeChange::AddOverlay
         | MergeChange::ChangeDeletionFile
         | MergeChange::ChangeVersionMeta
         | MergeChange::OmitUpdatedFragment => {
@@ -380,6 +385,18 @@ fn update_over_additive_merge(#[case] change: MergeChange, #[case] lands: bool) 
                     vec![merge_schema.field("c").unwrap().id],
                     None,
                 ));
+        }
+        MergeChange::AddOverlay => {
+            use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
+            merge_fragments[0].overlays.push(DataOverlayFile {
+                data_file: DataFile::new_legacy_from_fields(
+                    "c-overlay.lance",
+                    vec![merge_schema.field("c").unwrap().id],
+                    None,
+                ),
+                coverage: OverlayCoverage::dense(roaring::RoaringBitmap::from_iter([0u32])),
+                committed_version: 2,
+            });
         }
         MergeChange::ChangeDeletionFile => {
             merge_fragments[0].deletion_file = Some(DeletionFile {

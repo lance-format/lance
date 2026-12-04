@@ -507,6 +507,10 @@ impl<'a> TransactionRebase<'a> {
     /// data files omit the added columns, which read back as null, the same as
     /// the fragments the merge itself left without data for them.
     ///
+    /// Overlays count as part of what the update read: a merge can add a column
+    /// by writing only an overlay, leaving the base files untouched, and a
+    /// row-moving update's post-image would then drop the values it covers.
+    ///
     /// The fragments are compared against the read version, not the version
     /// before the merge, so a fragment an earlier concurrent Delete changed
     /// still conflicts: the merge carried that change and the update cannot
@@ -557,10 +561,10 @@ impl<'a> TransactionRebase<'a> {
         for fragment in fragments {
             merged_by_id.entry(fragment.id).or_insert(fragment);
         }
-        // Overlays, clustering reference and generic metadata are carried from
-        // the current fragment into the update's post-image; everything else
-        // in it is what the update read. Data files are compared by identity,
-        // since a cached size can differ between two copies of one manifest.
+        // Every field the post-image does not rebuild is what the update read.
+        // Data files are compared by identity, since a cached size can differ
+        // between two copies of one manifest, and overlays by value, since the
+        // update's post-image replaces the ones it read wholesale.
         self.initial_fragments.values().all(|(read, _)| {
             merged_by_id.get(&read.id).is_some_and(|merged| {
                 merged.files.len() == read.files.len()
@@ -569,6 +573,7 @@ impl<'a> TransactionRebase<'a> {
                         .iter()
                         .zip(&read.files)
                         .all(|(merged, read)| merged.is_same_file(read))
+                    && merged.overlays == read.overlays
                     && merged.deletion_file == read.deletion_file
                     && merged.physical_rows == read.physical_rows
                     && merged.row_id_meta == read.row_id_meta
