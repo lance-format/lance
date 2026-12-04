@@ -43,8 +43,11 @@ impl Iterator for ArrayElementIterator<'_> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = self.inner.as_ref().map_or(0, |inner| inner.size_hint().0);
-        (0, Some(remaining))
+        // After a decode error the wrapper is empty. Otherwise the inner
+        // iterator's upper bound, its declared remainder, still applies.
+        self.inner
+            .as_ref()
+            .map_or((0, Some(0)), ArrayIterator::size_hint)
     }
 }
 
@@ -95,7 +98,7 @@ impl RawJsonb<'_> {
         let Some(mut array_iter) = ArrayIterator::new(*self)? else {
             return Ok(None);
         };
-        if index >= array_iter.len() {
+        if index >= array_iter.declared_remaining() {
             return Ok(None);
         }
         // Consume the elements before `index` one by one. `nth` would call
@@ -142,7 +145,7 @@ impl RawJsonb<'_> {
     /// assert_eq!(obj_jsonb.as_raw().array_len().unwrap(), None); // Not an array
     /// ```
     pub fn array_len(&self) -> Result<Option<usize>> {
-        Ok(ArrayIterator::new(*self)?.map(|iter| iter.len()))
+        Ok(ArrayIterator::new(*self)?.map(|iter| iter.declared_remaining()))
     }
 
     /// Iterates over the elements of a JSONB array.
