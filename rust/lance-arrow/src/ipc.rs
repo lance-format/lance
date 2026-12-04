@@ -312,6 +312,13 @@ pub fn read_ipc_stream_at(
     data: &Bytes,
     offset: &mut usize,
 ) -> Result<Vec<RecordBatch>, ArrowError> {
+    if *offset > data.len() {
+        return Err(ArrowError::ParseError(format!(
+            "IPC stream offset {} is past the end of {} bytes",
+            *offset,
+            data.len()
+        )));
+    }
     let (batches, consumed) = decode_ipc_stream(&data.slice(*offset..))?;
     *offset += consumed;
 
@@ -752,6 +759,17 @@ mod tests {
         assert!(matches!(error, ArrowError::IoError(_, _)), "{error}");
         assert!(error.to_string().contains("truncated header"), "{error}");
         assert_eq!(offset, 3, "a failed read must preserve the offset");
+    }
+
+    #[test]
+    fn test_ipc_stream_at_rejects_offset_past_end() {
+        let data = Bytes::from_static(b"abc");
+        for start in [4, usize::MAX] {
+            let mut offset = start;
+            let error = read_ipc_stream_at(&data, &mut offset).unwrap_err();
+            assert!(matches!(error, ArrowError::ParseError(_)), "{error}");
+            assert_eq!(offset, start, "a rejected offset must be preserved");
+        }
     }
 
     /// Allocate a [`Bytes`] whose base address is 64-byte aligned, modelling a
