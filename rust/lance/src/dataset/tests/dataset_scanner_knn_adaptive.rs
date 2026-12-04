@@ -148,6 +148,64 @@ fn rows_for_query(batch: &RecordBatch, query_index: usize) -> RecordBatch {
 }
 
 #[tokio::test]
+async fn test_narrow_filtered_ivf_rq_uses_ordered_block_selection() {
+    let dataset = adaptive_batch_dataset("IVF_RQ", false, MetricType::L2).await;
+    let query = Float32Array::from(vec![0.5; ADAPTIVE_DIM]);
+    let scanner = |k| {
+        let mut scan = dataset.scan();
+        scan.nearest("vec", &query, k).unwrap();
+        scan.nprobes(16).approx_mode(ApproxMode::Accurate);
+        scan.with_row_id().project::<&str>(&[]).unwrap();
+        scan.filter("i < 80").unwrap().prefilter(true);
+        scan
+    };
+
+    let large = scanner(250_000);
+    assert!(
+        large
+            .explain_plan(false)
+            .await
+            .unwrap()
+            .contains("OrderedAnnTopK")
+    );
+    let page = large.try_into_batch().await.unwrap();
+    let small = scanner(80);
+    let expected = small.try_into_batch().await.unwrap();
+    assert_eq!(page.num_rows(), 80);
+    assert_eq!(large.schema().await.unwrap(), expected.schema());
+    assert_eq!(
+        page.column_by_name(lance_core::ROW_ID),
+        expected.column_by_name(lance_core::ROW_ID)
+    );
+    assert!(
+        !small
+            .explain_plan(false)
+            .await
+            .unwrap()
+            .contains("OrderedAnnTopK")
+    );
+
+    let mut refined = scanner(250_000);
+    refined.refine(2);
+    assert!(
+        !refined
+            .explain_plan(false)
+            .await
+            .unwrap()
+            .contains("OrderedAnnTopK")
+    );
+    let mut wide = scanner(250_000);
+    wide.project(&["i"]).unwrap();
+    assert!(
+        !wide
+            .explain_plan(false)
+            .await
+            .unwrap()
+            .contains("OrderedAnnTopK")
+    );
+}
+
+#[tokio::test]
 async fn test_ivf_rq_adaptive_range_and_unindexed_tail() {
     const DIM: usize = 32;
     fn vectors(angles: impl IntoIterator<Item = f32>) -> FixedSizeListArray {

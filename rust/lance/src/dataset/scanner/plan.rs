@@ -69,6 +69,9 @@ use super::{
 
 type PlanWithDecline = (Arc<dyn ExecutionPlan>, Option<OrderedIndexDecline>);
 
+/// The workload range evaluated for the ordered selector.
+const ORDERED_ANN_BLOCK_K: std::ops::RangeInclusive<usize> = 100_001..=1_000_000;
+
 impl Scanner {
     /// The Arrow schema of the output, including projections and vector / _distance
     pub async fn schema(&self) -> Result<SchemaRef> {
@@ -1028,11 +1031,44 @@ impl Scanner {
                 && let Some(sort) = plan.downcast_ref::<SortExec>()
                 && let Some(k) = sort.fetch()
                 && self.limit.is_none_or(|limit| k <= limit as usize)
-                && let Some(selection) = crate::io::exec::knn::UnorderedAnnTopK::from_sort(sort, k)
+                && let Some(selection) = crate::io::exec::knn::AnnTopK::from_sort(sort, k)
             {
                 plan = Arc::new(selection);
                 unordered_ranked_page = true;
             }
+        }
+
+        // Limit block selection to a terminal row-ID/distance page. Raw
+        // reranking and merging an unindexed tail each introduce another
+        // operator above the ANN sort and keep their existing plans.
+        let physical_projection = &self.projection_plan.physical_projection;
+        if self.ordered_results
+            && self.prefilter
+            && !self.is_batch_nearest
+            && self.nearest_refine.is_none()
+            && self.quantized_refine_factor.is_none()
+            && self.ordering.is_none()
+            && self.aggregate.is_none()
+            && self.offset.unwrap_or(0) == 0
+            && self.filter.query_filter.is_none()
+            && !filter_plan.has_refine()
+            && physical_projection.field_ids.is_empty()
+            && !physical_projection.with_row_addr
+            && !physical_projection.with_row_last_updated_at_version
+            && !physical_projection.with_row_created_at_version
+            && self.nearest.as_ref().is_some_and(|query| {
+                ORDERED_ANN_BLOCK_K.contains(&query.k)
+                    && query.refine_factor.is_none()
+                    && self.limit.is_none_or(|limit| query.k <= limit as usize)
+            })
+            && let Some(sort) = plan.downcast_ref::<SortExec>()
+            && sort
+                .input()
+                .downcast_ref::<crate::io::exec::ANNIvfSubIndexExec>()
+                .is_some_and(crate::io::exec::ANNIvfSubIndexExec::is_filtered_ivf_rq)
+            && let Some(selection) = crate::io::exec::knn::AnnTopK::ordered_from_sort(sort)
+        {
+            plan = Arc::new(selection);
         }
 
         // Load columns needed for filter and ordering
