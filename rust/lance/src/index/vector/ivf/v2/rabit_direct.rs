@@ -31,9 +31,10 @@ use lance_index::vector::bq::transform::{
     ADD_FACTORS_COLUMN, ERROR_FACTORS_COLUMN, EX_ADD_FACTORS_COLUMN, EX_SCALE_FACTORS_COLUMN,
     SCALE_FACTORS_COLUMN,
 };
-use lance_index::vector::graph::OrderedNode;
+use lance_index::vector::graph::{OrderedFloat, OrderedNode};
 use lance_index::vector::storage::{
-    RabitRawQueryContext, ResidentColumnStore, ResidentColumns, TranslatedRowAddresses,
+    ExIndex, GatherPlan, GatheredRabitEx, OriginLatencyClass, PlaneSource, RabitRawQueryContext,
+    ResidentColumnStore, ResidentColumns, TranslatedRowAddresses,
 };
 use lance_index::vector::{ApproxMode, Query, VECTOR_RESULT_SCHEMA};
 use lance_linalg::simd::dist_table::BATCH_SIZE;
@@ -52,6 +53,13 @@ const DIRECT_INLINE_ROWS: usize = 4096;
 
 /// Minimum rows per parallel scoring shard (aligned to `BATCH_SIZE = 32`).
 const MIN_SHARD_ROWS: usize = 2048;
+
+/// Minimum per-row blocked ex-code width required before switching a constrained
+/// cache to two-stage `sign -> lazy ex` scanning (256 B/row = 512d at 4-bit ex).
+/// For lower-dimensional vectors (e.g. 128d = 64 B/row), whole-partition
+/// parallel loads are small enough that LRU partition caching outperforms serial
+/// sparse ex-code gathers (and the 1-bit sign bound is wider at low `dim`).
+const MIN_TWO_STAGE_EX_CODE_BYTES: usize = 256;
 
 /// Number of concurrent direct RaBitQ searches currently in flight.
 /// Used to adapt per-query intra-partition fan-out so single queries can use
@@ -362,9 +370,459 @@ async fn load_direct_part(
     })
 }
 
+/// Constrained-cache two-stage search: caches only sign plane 0 (5x smaller
+/// than full partition codes) and gathers ex-codes lazily in ascending
+/// lower-bound batches, stopping as soon as `lower_bound >= heap_kth_exact`.
+///
+/// When stage 1 already hit a full cached `PartitionCodes` entry, ex-codes are
+/// read directly from local memory with zero extra I/O. Otherwise, plane 1
+/// residence, survivor density, and `index.origin_latency()` pick between
+/// resident, sparse, and whole-plane fetches.
+#[allow(clippy::too_many_arguments)]
+async fn search_rabit_constrained_two_stage(
+    index: Arc<RabitIndex>,
+    query: Query,
+    raw_query: Arc<RabitRawQueryContext>,
+    non_empty: Vec<(usize, f32)>,
+    heap_capacity: usize,
+    max_scoring_tasks: usize,
+    mask: Option<Arc<RowAddrMask>>,
+    resident_handle: ResidentColumns,
+    metrics: Arc<dyn MetricsCollector>,
+) -> Result<BinaryHeap<OrderedNode<u64>>> {
+    let mut heap = BinaryHeap::<OrderedNode<u64>>::with_capacity(heap_capacity);
+    let query_lower = query.lower_bound.unwrap_or(f32::MIN);
+    let query_upper = query.upper_bound.unwrap_or(f32::MAX);
+
+    for (partition_id, dist_q_c) in non_empty {
+        let resident = resident_handle
+            .loaded_store()
+            .ok_or_else(|| Error::internal("resident store unloaded during direct search"))?;
+        let part = Arc::new(
+            if let Some(hit) = try_load_direct_part_immediate(
+                &index,
+                partition_id,
+                dist_q_c,
+                true,
+                metrics.as_ref(),
+            ) {
+                hit
+            } else {
+                load_direct_part(
+                    &index,
+                    partition_id,
+                    dist_q_c,
+                    true,
+                    resident,
+                    metrics.as_ref(),
+                )
+                .await?
+            },
+        );
+        let n = part.row_range.len();
+        if n == 0 {
+            continue;
+        }
+        metrics.record_comparisons(n);
+
+        // Stage 1: sign-only scan with current exact heap threshold.
+        let threshold = (heap.len() >= heap_capacity)
+            .then(|| heap.peek().map(|w| w.dist.0))
+            .flatten();
+        let mut survivors: Vec<(f32, f32, u32, u64)> = if n <= DIRECT_INLINE_ROWS {
+            let _search_timer = IndexTimer::new(metrics.as_ref(), IndexTiming::Search);
+            let mut out = Vec::new();
+            with_tl_u8_scratch(|u8_scratch| -> Result<()> {
+                let (calc, row_ids, has_tombstones) = make_calculator(
+                    &index,
+                    &raw_query,
+                    &part,
+                    resident,
+                    ApproxMode::Normal,
+                    false,
+                )?;
+                calc.collect_sign_survivors_range(
+                    0..n,
+                    query.upper_bound,
+                    threshold,
+                    row_ids,
+                    mask.as_deref(),
+                    has_tombstones,
+                    u8_scratch,
+                    &mut out,
+                );
+                Ok(())
+            })?;
+            out
+        } else if max_scoring_tasks == 1 {
+            let idx_clone = index.clone();
+            let rq_clone = raw_query.clone();
+            let part_clone = part.clone();
+            let res_clone = resident_handle.clone();
+            let mask_clone = mask.clone();
+            let upper = query.upper_bound;
+            let metrics_clone = metrics.clone();
+            let queued = Instant::now();
+            spawn_cpu(move || -> Result<Vec<(f32, f32, u32, u64)>> {
+                metrics_clone.record_timing(IndexTiming::CpuQueueWait, queued.elapsed());
+                let _search_timer = IndexTimer::new(metrics_clone.as_ref(), IndexTiming::Search);
+                let store = res_clone
+                    .loaded_store()
+                    .ok_or_else(|| Error::internal("resident store unloaded during sign stage"))?;
+                let mut out = Vec::new();
+                with_tl_u8_scratch(|u8_scratch| -> Result<()> {
+                    let (calc, row_ids, has_tombstones) = make_calculator(
+                        &idx_clone,
+                        &rq_clone,
+                        &part_clone,
+                        store,
+                        ApproxMode::Normal,
+                        false,
+                    )?;
+                    calc.collect_sign_survivors_range(
+                        0..n,
+                        upper,
+                        threshold,
+                        row_ids,
+                        mask_clone.as_deref(),
+                        has_tombstones,
+                        u8_scratch,
+                        &mut out,
+                    );
+                    Ok(())
+                })?;
+                Ok(out)
+            })
+            .await?
+        } else {
+            let shard_rows = (n / max_scoring_tasks)
+                .max(MIN_SHARD_ROWS)
+                .div_ceil(BATCH_SIZE)
+                * BATCH_SIZE;
+            let mut tasks = Vec::new();
+            let mut start = 0;
+            while start < n {
+                let end = (start + shard_rows).min(n);
+                let idx_clone = index.clone();
+                let rq_clone = raw_query.clone();
+                let part_clone = part.clone();
+                let res_clone = resident_handle.clone();
+                let mask_clone = mask.clone();
+                let upper = query.upper_bound;
+                let metrics_clone = metrics.clone();
+                let queued = Instant::now();
+                tasks.push(spawn_cpu(move || -> Result<Vec<(f32, f32, u32, u64)>> {
+                    metrics_clone.record_timing(IndexTiming::CpuQueueWait, queued.elapsed());
+                    let _search_timer =
+                        IndexTimer::new(metrics_clone.as_ref(), IndexTiming::Search);
+                    let store = res_clone.loaded_store().ok_or_else(|| {
+                        Error::internal("resident store unloaded during sign stage")
+                    })?;
+                    let mut out = Vec::new();
+                    with_tl_u8_scratch(|u8_scratch| -> Result<()> {
+                        let (calc, row_ids, has_tombstones) = make_calculator(
+                            &idx_clone,
+                            &rq_clone,
+                            &part_clone,
+                            store,
+                            ApproxMode::Normal,
+                            false,
+                        )?;
+                        calc.collect_sign_survivors_range(
+                            start..end,
+                            upper,
+                            threshold,
+                            row_ids,
+                            mask_clone.as_deref(),
+                            has_tombstones,
+                            u8_scratch,
+                            &mut out,
+                        );
+                        Ok(())
+                    })?;
+                    Ok(out)
+                }));
+                start = end;
+            }
+            let shard_results = futures::future::try_join_all(tasks).await?;
+            let total: usize = shard_results.iter().map(Vec::len).sum();
+            let mut combined = Vec::with_capacity(total);
+            for mut s in shard_results {
+                combined.append(&mut s);
+            }
+            combined
+        };
+
+        if survivors.is_empty() {
+            continue;
+        }
+        // Sort survivors by lower_bound ascending so we score best candidates
+        // first and stop gathering ex-codes as soon as lower_bound >= heap_kth.
+        // Offload large survivor sorts to the CPU pool so the async executor is
+        // never blocked on a large first partition.
+        if survivors.len() > DIRECT_INLINE_ROWS {
+            survivors = spawn_cpu(move || {
+                survivors.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+                Ok::<_, Error>(survivors)
+            })
+            .await?;
+        } else {
+            survivors.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+        }
+
+        // Fast path: if Stage 1 already hit a full cached `PartitionCodes`
+        // entry, score survivors directly from its in-memory ex-codes without
+        // issuing any origin or plane gather I/O. Offload large loops to CPU pool.
+        if matches!(part.codes, CodeSource::Partition(_))
+            && part
+                .codes
+                .batch()
+                .column_by_name(RABIT_BLOCKED_EX_CODE_COLUMN)
+                .is_some()
+        {
+            if survivors.len() > DIRECT_INLINE_ROWS {
+                let idx_clone = index.clone();
+                let rq_clone = raw_query.clone();
+                let part_clone = part.clone();
+                let res_clone = resident_handle.clone();
+                let metrics_clone = metrics.clone();
+                let queued = Instant::now();
+                heap = spawn_cpu(move || -> Result<BinaryHeap<OrderedNode<u64>>> {
+                    metrics_clone.record_timing(IndexTiming::CpuQueueWait, queued.elapsed());
+                    let _search_timer =
+                        IndexTimer::new(metrics_clone.as_ref(), IndexTiming::Search);
+                    let store = res_clone
+                        .loaded_store()
+                        .ok_or_else(|| Error::internal("resident store unloaded"))?;
+                    let (calc, _, _) = make_calculator(
+                        &idx_clone,
+                        &rq_clone,
+                        &part_clone,
+                        store,
+                        ApproxMode::Normal,
+                        false,
+                    )?;
+                    let ex_fsl = part_clone
+                        .codes
+                        .batch()
+                        .column_by_name(RABIT_BLOCKED_EX_CODE_COLUMN)
+                        .ok_or_else(|| Error::internal("partition missing blocked ex codes"))?
+                        .as_fixed_size_list();
+                    let row_bytes = ex_fsl.value_length() as usize;
+                    let ex_bytes = ex_fsl.values().as_primitive::<UInt8Type>().values();
+                    for &(lb, binary_ip, local_id, rid) in &survivors {
+                        if heap.len() >= heap_capacity
+                            && heap.peek().is_some_and(|w| lb >= w.dist.0)
+                        {
+                            break;
+                        }
+                        let ex_pos = local_id as usize;
+                        let ex_row = &ex_bytes[ex_pos * row_bytes..(ex_pos + 1) * row_bytes];
+                        let exact_dist =
+                            calc.exact_distance_with_ex_code(ex_pos, binary_ip, ex_row);
+                        if exact_dist < query_lower || exact_dist >= query_upper {
+                            continue;
+                        }
+                        let dist = OrderedFloat(exact_dist);
+                        if heap.len() < heap_capacity {
+                            heap.push(OrderedNode::new(rid, dist));
+                        } else if heap.peek().is_some_and(|worst| worst.dist > dist)
+                            && let Some(mut top) = heap.peek_mut()
+                        {
+                            top.id = rid;
+                            top.dist = dist;
+                        }
+                    }
+                    Ok(heap)
+                })
+                .await?;
+            } else {
+                let (calc, _, _) = make_calculator(
+                    &index,
+                    &raw_query,
+                    &part,
+                    resident,
+                    ApproxMode::Normal,
+                    false,
+                )?;
+                let ex_fsl = part
+                    .codes
+                    .batch()
+                    .column_by_name(RABIT_BLOCKED_EX_CODE_COLUMN)
+                    .ok_or_else(|| Error::internal("partition missing blocked ex codes"))?
+                    .as_fixed_size_list();
+                let row_bytes = ex_fsl.value_length() as usize;
+                let ex_bytes = ex_fsl.values().as_primitive::<UInt8Type>().values();
+                for &(lb, binary_ip, local_id, rid) in &survivors {
+                    if heap.len() >= heap_capacity && heap.peek().is_some_and(|w| lb >= w.dist.0) {
+                        break;
+                    }
+                    let ex_pos = local_id as usize;
+                    let ex_row = &ex_bytes[ex_pos * row_bytes..(ex_pos + 1) * row_bytes];
+                    let exact_dist = calc.exact_distance_with_ex_code(ex_pos, binary_ip, ex_row);
+                    if exact_dist < query_lower || exact_dist >= query_upper {
+                        continue;
+                    }
+                    let dist = OrderedFloat(exact_dist);
+                    if heap.len() < heap_capacity {
+                        heap.push(OrderedNode::new(rid, dist));
+                    } else if heap.peek().is_some_and(|worst| worst.dist > dist)
+                        && let Some(mut top) = heap.peek_mut()
+                    {
+                        top.id = rid;
+                        top.dist = dist;
+                    }
+                }
+            }
+            continue;
+        }
+
+        let (calc, _, _) = make_calculator(
+            &index,
+            &raw_query,
+            &part,
+            resident,
+            ApproxMode::Normal,
+            false,
+        )?;
+
+        // Retain a whole-plane batch if a resident or whole-plane fetch returns
+        // all ex rows for this partition so subsequent survivor batches do zero I/O.
+        let mut cached_whole_ex: Option<RecordBatch> = None;
+        let plane1_resident = index
+            .raw_cache
+            .peek_resident_with_key(&index.storage.plane_key(partition_id, 1))
+            .await;
+
+        let mut cursor = 0usize;
+        while cursor < survivors.len() {
+            if heap.len() >= heap_capacity
+                && heap.peek().is_some_and(|w| survivors[cursor].0 >= w.dist.0)
+            {
+                break;
+            }
+            if let Some(whole_batch) = &cached_whole_ex {
+                let ex_fsl = whole_batch
+                    .column_by_name(RABIT_BLOCKED_EX_CODE_COLUMN)
+                    .ok_or_else(|| Error::internal("whole ex batch missing blocked ex codes"))?
+                    .as_fixed_size_list();
+                let row_bytes = ex_fsl.value_length() as usize;
+                let ex_bytes = ex_fsl.values().as_primitive::<UInt8Type>().values();
+                for &(lb, binary_ip, local_id, rid) in &survivors[cursor..] {
+                    if heap.len() >= heap_capacity && heap.peek().is_some_and(|w| lb >= w.dist.0) {
+                        break;
+                    }
+                    let ex_pos = local_id as usize;
+                    let ex_row = &ex_bytes[ex_pos * row_bytes..(ex_pos + 1) * row_bytes];
+                    let exact_dist = calc.exact_distance_with_ex_code(ex_pos, binary_ip, ex_row);
+                    if exact_dist < query_lower || exact_dist >= query_upper {
+                        continue;
+                    }
+                    let dist = OrderedFloat(exact_dist);
+                    if heap.len() < heap_capacity {
+                        heap.push(OrderedNode::new(rid, dist));
+                    } else if heap.peek().is_some_and(|worst| worst.dist > dist)
+                        && let Some(mut top) = heap.peek_mut()
+                    {
+                        top.id = rid;
+                        top.dist = dist;
+                    }
+                }
+                break;
+            }
+
+            let batch_size = if heap.len() < heap_capacity {
+                (heap_capacity * 2).max(32)
+            } else {
+                256
+            };
+            let end = (cursor + batch_size).min(survivors.len());
+            let mut batch_rows: Vec<(u32, f32, f32, u64)> = survivors[cursor..end]
+                .iter()
+                .map(|&(lb, bip, local_id, rid)| (local_id, lb, bip, rid))
+                .collect();
+            cursor = end;
+
+            // `gather_rabit_ex_rows` requires strictly ascending local offsets.
+            batch_rows.sort_unstable_by_key(|x| x.0);
+            let offsets: Vec<u32> = batch_rows.iter().map(|x| x.0).collect();
+
+            let gather_plan = if plane1_resident {
+                GatherPlan {
+                    planes: [PlaneSource::Resident, PlaneSource::Resident],
+                    origin_whole: [false, false],
+                }
+            } else {
+                let origin_whole = match index.origin_latency() {
+                    OriginLatencyClass::High => offsets.len() * 8 >= n || offsets.len() >= 128,
+                    OriginLatencyClass::Low => offsets.len() * 4 >= n,
+                };
+                GatherPlan {
+                    planes: [PlaneSource::Sparse, PlaneSource::Sparse],
+                    origin_whole: [origin_whole, false],
+                }
+            };
+
+            let gathered = index
+                .storage
+                .gather_rabit_ex_rows(
+                    partition_id,
+                    &offsets,
+                    gather_plan,
+                    None,
+                    &index.raw_cache,
+                    metrics.io_stats(),
+                )
+                .await?;
+            let GatheredRabitEx::Native {
+                batch: ex_batch,
+                index: ex_index,
+                ..
+            } = gathered;
+
+            let ex_fsl = ex_batch
+                .column_by_name(RABIT_BLOCKED_EX_CODE_COLUMN)
+                .ok_or_else(|| Error::internal("gathered ex batch missing blocked ex codes"))?
+                .as_fixed_size_list();
+            let row_bytes = ex_fsl.value_length() as usize;
+            let ex_bytes = ex_fsl.values().as_primitive::<UInt8Type>().values();
+
+            for (compact_idx, &(local_id, lb, binary_ip, rid)) in batch_rows.iter().enumerate() {
+                if heap.len() >= heap_capacity && heap.peek().is_some_and(|w| lb >= w.dist.0) {
+                    continue;
+                }
+                let ex_pos = match ex_index {
+                    ExIndex::Compact => compact_idx,
+                    ExIndex::Identity => local_id as usize,
+                };
+                let ex_row = &ex_bytes[ex_pos * row_bytes..(ex_pos + 1) * row_bytes];
+                let exact_dist =
+                    calc.exact_distance_with_ex_code(local_id as usize, binary_ip, ex_row);
+                if exact_dist < query_lower || exact_dist >= query_upper {
+                    continue;
+                }
+                let dist = OrderedFloat(exact_dist);
+                if heap.len() < heap_capacity {
+                    heap.push(OrderedNode::new(rid, dist));
+                } else if heap.peek().is_some_and(|worst| worst.dist > dist)
+                    && let Some(mut top) = heap.peek_mut()
+                {
+                    top.id = rid;
+                    top.dist = dist;
+                }
+            }
+            if ex_index == ExIndex::Identity {
+                cached_whole_ex = Some(ex_batch);
+            }
+        }
+    }
+
+    Ok(heap)
+}
+
 /// Direct zero-copy search for native `IVF_RQ` (`IVFIndex<FlatIndex, RabitQuantizer>`).
 /// Returns `Ok(None)` when the request requires fallback to the generic pipeline
-/// (e.g., custom non-mask-equivalent prefilter or constrained cache).
+/// (e.g., custom non-mask-equivalent prefilter).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn search_rabit_direct(
     index: Arc<RabitIndex>,
@@ -458,17 +916,22 @@ pub(super) async fn search_rabit_direct(
         ))));
     }
 
-    // Fall back to the generic path when full partition codes cannot fit in cache.
+    // Detect constrained cache where full partition codes cannot fit in cache
+    // and per-row ex-codes are bulky enough that sign-plane caching + lazy
+    // ex-code gathers beat parallel whole-partition loading.
+    let meta = index.storage.metadata();
+    let ex_code_bytes_per_row = lance_index::vector::bq::ex_dot::blocked_ex_code_bytes(
+        meta.rotated_dim(),
+        meta.num_bits.saturating_sub(1),
+    );
     let estimated_aux_bytes = index.storage.reader().metadata().num_data_bytes as usize;
     let cache_constrained = query.approx_mode == ApproxMode::Normal
+        && ex_code_bytes_per_row >= MIN_TWO_STAGE_EX_CODE_BYTES
         && index.storage.supports_candidate_reads()
         && index
             .raw_cache
             .capacity_bytes()
             .is_some_and(|cap| cap > 0 && estimated_aux_bytes > cap);
-    if cache_constrained {
-        return Ok(None);
-    }
 
     let _active_guard = ActiveSearchGuard::enter();
     let mask: Option<Arc<RowAddrMask>> = (!pre_filter.is_empty()).then(|| pre_filter.mask());
@@ -478,7 +941,20 @@ pub(super) async fn search_rabit_direct(
         _ => _active_guard.effective_tasks(get_num_compute_intensive_cpus().max(1)),
     };
 
-    let heap = {
+    let heap = if cache_constrained {
+        search_rabit_constrained_two_stage(
+            index.clone(),
+            query.clone(),
+            raw_query,
+            non_empty,
+            heap_capacity,
+            max_scoring_tasks,
+            mask,
+            resident_handle,
+            metrics.clone(),
+        )
+        .await?
+    } else {
         let sign_only = query.approx_mode == ApproxMode::Fast;
         let need_ex = !sign_only;
         let approx_mode = query.approx_mode;
@@ -1304,10 +1780,14 @@ mod tests {
     }
 
     async fn build_rq_dataset() -> (Dataset, uuid::Uuid, Arc<dyn VectorIndex>) {
+        build_rq_dataset_with_dim(32).await
+    }
+
+    async fn build_rq_dataset_with_dim(dim: usize) -> (Dataset, uuid::Uuid, Arc<dyn VectorIndex>) {
         let mut dataset = gen_batch()
             .col(
                 "vector",
-                array::rand_vec::<Float32Type>(Dimension::from(32)),
+                array::rand_vec::<Float32Type>(Dimension::from(dim as u32)),
             )
             .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(64))
             .await
@@ -1510,5 +1990,110 @@ mod tests {
             assert_eq!(batch_res[0].num_rows(), 10);
             assert_eq!(batch_res[1].num_rows(), 10);
         }
+    }
+
+    #[tokio::test]
+    async fn test_rabit_direct_constrained_two_stage_matches_normal_and_reuses_cached_ex() {
+        let (ds, uuid, index) = build_rq_dataset_with_dim(512).await;
+        let query = make_query(512, 10, ApproxMode::Normal, 1);
+        let (parts, dists) = index.find_partitions(&query).unwrap();
+        let parts = Arc::new(parts);
+        let dists = Arc::new(dists);
+        let filter: Arc<dyn PreFilter> = Arc::new(NoFilter);
+        let metrics: Arc<dyn MetricsCollector> = Arc::new(NoOpMetricsCollector);
+
+        // Reference exact Normal results from full direct scoring.
+        let ref_batches: Vec<RecordBatch> = index
+            .clone()
+            .search_partitions(
+                query.clone(),
+                parts.clone(),
+                dists.clone(),
+                0,
+                parts.len(),
+                filter.clone(),
+                None,
+                metrics.clone(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let mut ref_pairs: Vec<(u64, u32)> = ref_batches
+            .iter()
+            .flat_map(|b| {
+                let rids = b
+                    .column_by_name(ROW_ID)
+                    .unwrap()
+                    .as_primitive::<UInt64Type>()
+                    .values();
+                let dists = b
+                    .column_by_name(lance_index::vector::DIST_COL)
+                    .unwrap()
+                    .as_primitive::<Float32Type>()
+                    .values();
+                rids.iter()
+                    .copied()
+                    .zip(dists.iter().map(|d| d.to_bits()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        ref_pairs.sort_unstable();
+
+        // Build a dataset whose `session.index_cache` (which backs `raw_cache`)
+        // has capacity smaller than the auxiliary file bytes, actually triggering
+        // `cache_constrained == true` and `search_rabit_constrained_two_stage`.
+        let small_session = Arc::new(crate::session::Session::new(
+            512,
+            1024 * 1024,
+            Arc::default(),
+        ));
+        let mut constrained_ds = ds.clone();
+        constrained_ds.session = small_session.clone();
+        constrained_ds.index_cache = Arc::new(small_session.index_cache.for_dataset(ds.uri()));
+        let constrained_idx = constrained_ds
+            .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        let constrained_rq = constrained_idx
+            .as_any()
+            .downcast_ref::<RabitIndex>()
+            .expect("expected native RabitIndex");
+        let aux_bytes = constrained_rq.storage.reader().metadata().num_data_bytes as usize;
+        assert_eq!(constrained_rq.raw_cache.capacity_bytes(), Some(512));
+        assert!(
+            aux_bytes > 512,
+            "test fixture aux bytes ({aux_bytes}) must exceed 512B cache capacity"
+        );
+        let two_stage_batches: Vec<RecordBatch> = constrained_idx
+            .search_partitions(query, parts, dists, 0, 4, filter, None, metrics)
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let mut two_stage_pairs: Vec<(u64, u32)> = two_stage_batches
+            .iter()
+            .flat_map(|b| {
+                let rids = b
+                    .column_by_name(ROW_ID)
+                    .unwrap()
+                    .as_primitive::<UInt64Type>()
+                    .values();
+                let dists = b
+                    .column_by_name(lance_index::vector::DIST_COL)
+                    .unwrap()
+                    .as_primitive::<Float32Type>()
+                    .values();
+                rids.iter()
+                    .copied()
+                    .zip(dists.iter().map(|d| d.to_bits()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        two_stage_pairs.sort_unstable();
+
+        assert_eq!(two_stage_pairs, ref_pairs);
     }
 }
