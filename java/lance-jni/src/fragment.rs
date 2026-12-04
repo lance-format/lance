@@ -29,6 +29,7 @@ use lance_io::object_store::{LanceNamespaceStorageOptionsProvider, StorageOption
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::arrow_compat::{reject_java_narrow_decimals, reject_java_narrow_decimals_in_type};
 use crate::blocking_dataset::clone_dataset;
 use crate::blocking_dataset::conversions::extract_namespace_info;
 use crate::error::{Error, Result};
@@ -177,6 +178,7 @@ fn inner_create_with_ffi_array<'local>(
     let c_schema = unsafe { FFI_ArrowSchema::from_raw(c_schema_ptr) };
     let data_type = DataType::try_from(&c_schema)?;
 
+    reject_java_narrow_decimals_in_type(&data_type)?;
     let array_data = unsafe { from_ffi_and_data_type(c_array, data_type) }?;
 
     let record_batch = RecordBatch::from(StructArray::from(array_data));
@@ -284,6 +286,7 @@ fn inner_create_with_ffi_stream<'local>(
 ) -> Result<JObject<'local>> {
     let stream_ptr = arrow_array_stream_addr as *mut FFI_ArrowArrayStream;
     let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
+    reject_java_narrow_decimals(&arrow::record_batch::RecordBatchReader::schema(&reader))?;
 
     create_fragment(
         env,
@@ -499,6 +502,7 @@ fn inner_merge_column<'local>(
 
     let stream_ptr = arrow_array_stream_addr as *mut FFI_ArrowArrayStream;
     let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
+    reject_java_narrow_decimals(&arrow::record_batch::RecordBatchReader::schema(&reader))?;
     let left_on_str: String = left_on.extract(env)?;
     let right_on_str: String = right_on.extract(env)?;
 
@@ -561,6 +565,7 @@ fn inner_update_column<'local>(
     };
     let stream_ptr = arrow_array_stream_addr as *mut FFI_ArrowArrayStream;
     let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
+    reject_java_narrow_decimals(&arrow::record_batch::RecordBatchReader::schema(&reader))?;
     let left_on_str: String = left_on.extract(env)?;
     let right_on_str: String = right_on.extract(env)?;
     let options = UpdateJoinOptions::default().with_skip_null(skip_null);
@@ -746,6 +751,7 @@ fn inner_add_columns_by_reader<'local>(
 
     let stream_ptr = arrow_array_stream_addr as *mut FFI_ArrowArrayStream;
     let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
+    reject_java_narrow_decimals(&arrow::record_batch::RecordBatchReader::schema(&reader))?;
     let batch_size = match env.get_long_opt(&batch_size)? {
         Some(value) => Some(
             value
