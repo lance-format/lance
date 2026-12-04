@@ -82,6 +82,7 @@ pub mod optimize;
 pub(crate) mod overlay;
 pub mod progress;
 pub use lance_table_runtime::refs;
+mod retention_lease;
 pub mod rowids;
 pub mod scanner;
 mod schema_evolution;
@@ -161,6 +162,7 @@ use lance_table::feature_flags::ensure_can_write_manifest;
 use lance_table::io::deletion::relative_deletion_file_path;
 use lance_table::rowids::{RowIdSequence, write_row_ids};
 pub use overlay::writer::{OverlayWriter, WriteOverlayError};
+pub use retention_lease::{LeaseKeeper, LeaseOptions, LeaseStatus, RetentionLease};
 pub use schema_evolution::{
     BatchInfo, BatchUDF, ColumnAlteration, NewColumnTransform, UDFCheckpointStore,
 };

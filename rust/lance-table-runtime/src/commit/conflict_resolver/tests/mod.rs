@@ -131,7 +131,10 @@ fn modified_fragment_ids(operation: &Operation) -> Box<dyn Iterator<Item = u64> 
         | Operation::UpdateBases { .. }
         | Operation::Restore { .. }
         | Operation::UpdateMemWalState { .. }
-        | Operation::CompositeOperation(_) => Box::new(std::iter::empty()),
+        | Operation::CompositeOperation(_)
+        | Operation::AcquireLease { .. }
+        | Operation::RenewLease { .. }
+        | Operation::ReleaseLease { .. } => Box::new(std::iter::empty()),
         Operation::Delete {
             updated_fragments,
             deleted_fragment_ids,
