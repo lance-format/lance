@@ -642,19 +642,12 @@ For an incoming operation rebasing across AcquireLease, RenewLease, or ReleaseLe
 
 | Incoming operation | Required behavior |
 | --- | --- |
-| Append, Delete, Merge, ReserveFragments, Update, Project, UpdateConfig, DataReplacement, DataOverlay, UpdateMemWalState, UpdateBases, CreateIndex | Apply existing data/index conflict rules. Derive leases from the attempt's predecessor, remove expired records, release the lease matching the transaction UUID if listed, and preserve the rest. |
+| Append, Delete, Merge, ReserveFragments, Update, Project, UpdateConfig, DataReplacement, DataOverlay, UpdateMemWalState, UpdateBases, CreateIndex | Apply existing data/index conflict rules. Derive leases per [Lifecycle](retention_leases.md#lifecycle). |
 | Rewrite | If the rewrite replaces fragments a listed lease requires, it must record FRI transitions for them; otherwise it conflicts and must be replanned. |
 | CompositeOperation | Apply its action rules. Derive leases as for the data operations above. A `RemoveFragment` of a fragment a listed lease requires must come with an `AppendFragReuseTransition` that consumes it; otherwise the operation conflicts and must be replanned. |
 | Restore, Overwrite | Remove all leases. Existing data conflicts remain. |
 | Clone | Start the destination with no leases and no lease flag. |
-| AcquireLease | Add the lease against the new head with an unexpired request if the ID is not listed. Otherwise, return it without changing it. |
-| RenewLease | Recheck membership and expiration. Missing or expired is an error; a requested time not later than the current one is a no-op; otherwise extend only `expires_at`. |
-| ReleaseLease | Remove the target ID; absent is a no-op. |
-
-Every retry **must recompute expiration** from its new predecessor, so a
-renewal that commits first wins over a concurrent commit's expiry check. FRI
-trimming **must revalidate** the transitions listed leases and existing indices
-require, using the [retention rules](retention_leases.md#required-transitions).
+| AcquireLease, RenewLease, ReleaseLease | Re-apply against the new head per [Lifecycle](retention_leases.md#lifecycle). |
 
 ## Action-Based Transactions (Transaction V2)
 
