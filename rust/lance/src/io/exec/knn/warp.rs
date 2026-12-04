@@ -12,10 +12,11 @@ use std::sync::Arc;
 
 use arrow::compute::cast;
 use arrow_array::{
-    Array, ArrayRef, FixedSizeListArray, Float32Array, RecordBatch, UInt64Array, cast::AsArray,
-    types::Float32Type,
+    Array, ArrayRef, FixedSizeListArray, Float32Array, ListArray, RecordBatch, UInt64Array,
+    cast::AsArray,
+    types::{Float32Type, UInt32Type},
 };
-use arrow_schema::{DataType, SchemaRef};
+use arrow_schema::{DataType, Schema, SchemaRef};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::TaskContext;
@@ -39,7 +40,9 @@ use lance_index::vector::warp::{
     Stride, centroid_similarities, default_imputation_rank, merge_strides, merge_top_k,
     missing_similarity, probe_partitions, split_row_ids, top_k_documents,
 };
-use lance_index::vector::{ApproxMode, PreparedPartitionRows, Query, VectorIndex};
+use lance_index::vector::{
+    ApproxMode, MATCH_INDEX_FIELD, PreparedPartitionRows, Query, VectorIndex,
+};
 use lance_linalg::distance::{DistanceType, dot_f32};
 use lance_select::RowAddrMask;
 use lance_table::format::IndexMetadata;
@@ -83,6 +86,8 @@ pub struct WarpSelection {
     pub missing_similarities: Vec<f32>,
     /// How the probed partitions' tokens are scored.
     pub approx_mode: ApproxMode,
+    /// As in [`WarpParams::match_elements`].
+    pub match_elements: bool,
 }
 
 /// Per-query WARP search parameters.
@@ -109,6 +114,9 @@ pub struct WarpParams {
     /// How the partitions' quantized tokens are scored, as in
     /// [`Query::approx_mode`].
     pub approx_mode: ApproxMode,
+    /// Report which vector of each result row matched each query token, as
+    /// [`MATCH_INDEX_COL`](lance_index::vector::MATCH_INDEX_COL).
+    pub match_elements: bool,
 }
 
 impl WarpParams {
@@ -125,6 +133,7 @@ impl WarpParams {
             imputation_rank: Some(imputation_rank),
             k: 10,
             approx_mode: ApproxMode::default(),
+            match_elements: false,
         }
     }
 
@@ -370,6 +379,7 @@ pub async fn warp_select(
         segments,
         missing_similarities,
         approx_mode,
+        match_elements: params.match_elements,
     })
 }
 
@@ -458,12 +468,12 @@ pub async fn warp_score(
                         .iter()
                         .map(|&token| partition_query(selection, segment, token, partition))
                         .collect::<Vec<_>>();
-                    Some(
-                        segment
-                            .index
-                            .prepare_partition_rows(partition, &queries, pre_filter, metrics)
-                            .await?,
-                    )
+                    let mut prepared = segment
+                        .index
+                        .prepare_partition_rows(partition, &queries, pre_filter, metrics)
+                        .await?;
+                    prepared.match_elements = selection.match_elements;
+                    Some(prepared)
                 };
                 Result::Ok(PreparedPartition {
                     index: segment.index.clone(),
@@ -652,6 +662,7 @@ fn score_batch(
                 continue;
             };
             let scores = index.score_prepared_partition_rows(prepared, &task_metrics)?;
+            let mut elements = scores.elements.map(Vec::into_iter);
             for (token, mut similarities) in tokens.into_iter().zip(scores.distances) {
                 similarities
                     .iter_mut()
@@ -659,6 +670,7 @@ fn score_batch(
                 let stride = Stride {
                     row_ids: scores.row_ids.clone(),
                     similarities,
+                    elements: elements.as_mut().and_then(Iterator::next),
                 };
                 strides.push((token, stride));
             }
@@ -720,12 +732,17 @@ impl DistanceRange {
 ///
 /// Each query token's strides are merged on the CPU pool in parallel; the sum
 /// across tokens is then split by row id range, also in parallel.
+///
+/// Also returns, for each of those documents, the element each query token
+/// matched: `None` where the token did not observe the document,
+/// [`NO_ELEMENT`](lance_index::vector::NO_ELEMENT) where it did but the index
+/// has no position for the vector.
 pub async fn warp_top_k(
     strides: Vec<Vec<Stride>>,
     missing_similarities: Vec<f32>,
     distance_range: DistanceRange,
     k: usize,
-) -> Result<Vec<(u64, f32)>> {
+) -> Result<(Vec<(u64, f32)>, Vec<Vec<Option<u32>>>)> {
     // Below this many scored rows per range, splitting costs more than it saves.
     const MIN_ROWS_PER_RANGE: usize = 8192;
     let token_scores = try_join_all(
@@ -752,7 +769,17 @@ pub async fn warp_top_k(
         })
     }))
     .await?;
-    Ok(merge_top_k(tops, k))
+    let top = merge_top_k(tops, k);
+    let elements = top
+        .iter()
+        .map(|(row_id, _)| {
+            token_scores
+                .iter()
+                .map(|scores| scores.element(*row_id))
+                .collect()
+        })
+        .collect();
+    Ok((top, elements))
 }
 
 /// Map a segment's partition search distance to cosine similarity, or reject
@@ -817,6 +844,24 @@ pub async fn warp_supports_segments(
     Ok(true)
 }
 
+/// Whether any segment stores the position of each vector in its row, so
+/// [`WarpParams::match_elements`] has something to report.
+pub async fn warp_stores_elements(
+    dataset: &Dataset,
+    column: &str,
+    segments: &[IndexMetadata],
+) -> Result<bool> {
+    for segment in segments {
+        let index = dataset
+            .open_vector_index(column, &segment.uuid, &NoOpMetricsCollector)
+            .await?;
+        if index.stores_element_index() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Executes WARP multivector search: WARPselect ([`warp_select`]), scoring of
 /// the probed partitions ([`warp_score`]) and the reduction to the top `k`
 /// ([`warp_top_k`]).
@@ -841,6 +886,16 @@ pub struct WarpExec {
     metrics: ExecutionPlanMetricsSet,
 }
 
+/// [`KNN_INDEX_SCHEMA`], with [`MATCH_INDEX_FIELD`] when elements are reported.
+fn warp_schema(match_elements: bool) -> SchemaRef {
+    if !match_elements {
+        return KNN_INDEX_SCHEMA.clone();
+    }
+    let mut fields = KNN_INDEX_SCHEMA.fields().to_vec();
+    fields.push(Arc::new(MATCH_INDEX_FIELD.clone()));
+    Arc::new(Schema::new(fields))
+}
+
 impl WarpExec {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -854,7 +909,7 @@ impl WarpExec {
         external_mask: Option<Arc<RowAddrMask>>,
     ) -> Self {
         let properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(KNN_INDEX_SCHEMA.clone()),
+            EquivalenceProperties::new(warp_schema(params.match_elements)),
             Partitioning::RoundRobinBatch(1),
             EmissionType::Final,
             Boundedness::Bounded,
@@ -910,7 +965,7 @@ impl ExecutionPlan for WarpExec {
     }
 
     fn schema(&self) -> SchemaRef {
-        KNN_INDEX_SCHEMA.clone()
+        warp_schema(self.params.match_elements)
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
@@ -1016,18 +1071,24 @@ impl ExecutionPlan for WarpExec {
                 lower: query.lower_bound,
                 upper: query.upper_bound,
             };
-            let top = warp_top_k(strides, missing_similarities, distance_range, k).await?;
+            let (top, elements) =
+                warp_top_k(strides, missing_similarities, distance_range, k).await?;
             let (row_ids, distances): (Vec<_>, Vec<_>) = top
                 .into_iter()
                 .map(|(row_id, score)| (row_id, num_query_tokens - score))
                 .unzip();
-            let batch = RecordBatch::try_new(
-                KNN_INDEX_SCHEMA.clone(),
-                vec![
-                    Arc::new(Float32Array::from(distances)),
-                    Arc::new(UInt64Array::from(row_ids)),
-                ],
-            )?;
+            let mut columns: Vec<ArrayRef> = vec![
+                Arc::new(Float32Array::from(distances)),
+                Arc::new(UInt64Array::from(row_ids)),
+            ];
+            if params.match_elements {
+                columns.push(Arc::new(
+                    ListArray::from_iter_primitive::<UInt32Type, _, _>(
+                        elements.into_iter().map(Some),
+                    ),
+                ));
+            }
+            let batch = RecordBatch::try_new(warp_schema(params.match_elements), columns)?;
             metrics.baseline_metrics.record_output(batch.num_rows());
             metrics.baseline_metrics.done();
             Result::Ok(batch)
@@ -1055,7 +1116,7 @@ impl ExecutionPlan for WarpExec {
 mod tests {
     use super::*;
 
-    use arrow_array::types::UInt64Type;
+    use arrow_array::types::{UInt32Type, UInt64Type};
     use lance_core::ROW_ID;
     use lance_index::vector::DIST_COL;
 
@@ -1069,8 +1130,10 @@ mod tests {
     use lance_index::IndexType;
     use lance_index::metrics::NoOpMetricsCollector;
     use lance_index::optimize::OptimizeOptions;
+    use lance_index::vector::MATCH_INDEX_COL;
     use lance_index::vector::hnsw::builder::HnswBuildParams;
     use lance_index::vector::ivf::IvfBuildParams;
+    use lance_index::vector::pq::builder::PQBuildParams;
     use lance_index::vector::sq::builder::SQBuildParams;
     use rand::{Rng, SeedableRng, rngs::StdRng};
     use rstest::rstest;
@@ -1079,9 +1142,14 @@ mod tests {
     use crate::index::DatasetIndexExt;
     use crate::index::vector::IndexFileVersion;
     use crate::index::vector::VectorIndexParams;
+    use crate::io::exec::knn::match_index::match_indices;
 
     const DIM: usize = 8;
     const TOKENS_PER_ROW: usize = 4;
+
+    /// Held by tests that build a multivector index, so that the one emulating
+    /// an older writer does not affect them.
+    static UPGRADE_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn multivector_batch(first_id: i32, num_rows: usize, rng: &mut StdRng) -> RecordBatch {
         let values = Float32Array::from_iter_values(
@@ -1581,6 +1649,7 @@ mod tests {
                     scored.dedup_by_key(|(row_id, _)| *row_id);
                     let (row_ids, similarities): (Vec<_>, Vec<_>) = scored.into_iter().unzip();
                     strides[token].push(Stride {
+                        elements: None,
                         row_ids: row_ids.into(),
                         similarities,
                     });
@@ -1702,7 +1771,7 @@ mod tests {
 
         let expected = reference_top_k(&reference, &selection.missing_similarities, k);
         assert_eq!(expected.len(), k);
-        let top = warp_top_k(
+        let (top, _) = warp_top_k(
             strides.clone(),
             selection.missing_similarities.clone(),
             DistanceRange::default(),
@@ -1975,6 +2044,312 @@ mod tests {
                 .all(|&d| lower.is_none_or(|l| d >= l) && upper.is_none_or(|u| d < u)),
             "out-of-range distances: {:?}",
             distances.values()
+        );
+    }
+
+    fn without_positions(ivf_params: IvfBuildParams) -> IvfBuildParams {
+        IvfBuildParams {
+            element_index: false,
+            ..ivf_params
+        }
+    }
+
+    /// The reported vector of `row` is no farther from query vector `token`
+    /// than `tolerance` beyond the row's closest; `None` where unreported.
+    fn assert_matches(result: &RecordBatch, query: &Float32Array, tolerance: f32) -> usize {
+        let vectors = result["vector"].as_list::<i32>();
+        let matches = result[MATCH_INDEX_COL].as_list::<i32>();
+        let exact = match_indices(query, vectors, DistanceType::Cosine).unwrap();
+        let tokens = query.len() / DIM;
+        let mut reported = 0;
+        for row in 0..result.num_rows() {
+            let (row_vectors, row_matches, row_exact) =
+                (vectors.value(row), matches.value(row), exact.value(row));
+            let (row_matches, row_exact) = (
+                row_matches.as_primitive::<UInt32Type>(),
+                row_exact.as_primitive::<UInt32Type>(),
+            );
+            assert_eq!(row_matches.len(), tokens);
+            for token in 0..tokens {
+                if row_matches.is_null(token) {
+                    continue;
+                }
+                reported += 1;
+                let distances = DistanceType::Cosine
+                    .batch(
+                        &query.slice(token * DIM, DIM),
+                        row_vectors.as_fixed_size_list(),
+                    )
+                    .unwrap();
+                let (got, best) = (
+                    distances.value(row_matches.value(token) as usize),
+                    distances.value(row_exact.value(token) as usize),
+                );
+                assert!(
+                    got <= best + tolerance,
+                    "row {row} token {token}: {got} > {best}"
+                );
+            }
+        }
+        reported
+    }
+
+    /// `from_index` says whether the index reports the match or the final
+    /// rows are all re-scored, which leaves no query vector unreported.
+    #[rstest]
+    #[case::ivf_flat(
+        Some(VectorIndexParams::with_ivf_flat_params(DistanceType::Cosine, ivf(4))),
+        true,
+        1e-5
+    )]
+    #[case::ivf_pq(
+        Some(VectorIndexParams::with_ivf_pq_params(
+            DistanceType::Cosine,
+            ivf(4),
+            PQBuildParams::new(8, 8)
+        )),
+        true,
+        0.3
+    )]
+    #[case::ivf_sq(
+        Some(VectorIndexParams::with_ivf_sq_params(
+            DistanceType::Cosine,
+            ivf(4),
+            SQBuildParams::default()
+        )),
+        true,
+        0.05
+    )]
+    #[case::positions_off(
+        Some(VectorIndexParams::with_ivf_flat_params(
+            DistanceType::Cosine,
+            without_positions(ivf(4))
+        )),
+        false,
+        0.0
+    )]
+    #[case::ivf_rq(
+        Some(VectorIndexParams::ivf_rq(4, 4, DistanceType::Cosine)),
+        false,
+        0.0
+    )]
+    #[case::no_index(None, false, 0.0)]
+    #[tokio::test]
+    async fn test_match_index(
+        #[case] params: Option<VectorIndexParams>,
+        #[case] from_index: bool,
+        #[case] tolerance: f32,
+    ) {
+        let _shared = UPGRADE_TEST.lock().await;
+        let mut rng = StdRng::seed_from_u64(42);
+        let dataset = match &params {
+            // Two segments: the second is written by optimize.
+            Some(params) => two_segment_dataset(params, &mut rng).await.0,
+            None => write(None, multivector_batch(0, 300, &mut rng))
+                .await
+                .unwrap(),
+        };
+        let query =
+            Float32Array::from_iter_values((0..3 * DIM).map(|_| rng.random_range(-1.0..1.0)));
+
+        let mut scanner = dataset.scan();
+        scanner
+            .nearest(
+                "vector",
+                &FixedSizeListArray::try_new_from_values(query.clone(), DIM as i32).unwrap(),
+                10,
+            )
+            .unwrap()
+            .nprobes(4)
+            .distance_metric(DistanceType::Cosine)
+            .with_match_index();
+        let plan = scanner.explain_plan(false).await.unwrap();
+        assert_eq!(plan.contains("rescore=unknown"), from_index, "{plan}");
+        let result = scanner.try_into_batch().await.unwrap();
+        assert_eq!(result.num_rows(), 10);
+
+        let reported = assert_matches(&result, &query, tolerance);
+        if !from_index {
+            assert_eq!(reported, 30);
+        }
+        assert!(reported >= 10, "only {reported} matches reported");
+    }
+
+    /// A plan that re-scores rows exactly reports the exact match, even when
+    /// the index stores positions.
+    #[rstest]
+    #[case::refine(true, false)]
+    #[case::unindexed_rows(false, true)]
+    #[tokio::test]
+    async fn test_match_index_follows_exact_rescoring(#[case] refine: bool, #[case] append: bool) {
+        let _shared = UPGRADE_TEST.lock().await;
+        let mut rng = StdRng::seed_from_u64(42);
+        let params = VectorIndexParams::with_ivf_pq_params(
+            DistanceType::Cosine,
+            ivf(4),
+            PQBuildParams::new(8, 8),
+        );
+        let (mut dataset, _) = two_segment_dataset(&params, &mut rng).await;
+        if append {
+            write(Some(&mut dataset), multivector_batch(500, 50, &mut rng)).await;
+        }
+        let query =
+            Float32Array::from_iter_values((0..2 * DIM).map(|_| rng.random_range(-1.0..1.0)));
+
+        let mut scanner = dataset.scan();
+        scanner
+            .nearest(
+                "vector",
+                &FixedSizeListArray::try_new_from_values(query.clone(), DIM as i32).unwrap(),
+                10,
+            )
+            .unwrap()
+            .nprobes(4)
+            .with_match_index();
+        if refine {
+            scanner.refine(2);
+        }
+        let plan = scanner.explain_plan(false).await.unwrap();
+        assert!(plan.contains("rescore=all"), "{plan}");
+        let result = scanner.try_into_batch().await.unwrap();
+        let exact = match_indices(
+            &query,
+            result["vector"].as_list::<i32>(),
+            DistanceType::Cosine,
+        )
+        .unwrap();
+        assert_eq!(result[MATCH_INDEX_COL].as_list::<i32>(), &exact);
+    }
+
+    async fn element_index_statistics(dataset: &Dataset) -> Vec<(bool, bool, u64)> {
+        let stats: serde_json::Value =
+            serde_json::from_str(&dataset.index_statistics("vector_idx").await.unwrap()).unwrap();
+        stats["indices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|segment| {
+                let positions = &segment["element_index"];
+                (
+                    positions["stored"].as_bool().unwrap(),
+                    positions["disabled"].as_bool().unwrap(),
+                    positions["num_vectors_missing"].as_u64().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    async fn search_matches(dataset: &Dataset, query: &Float32Array) -> (String, RecordBatch) {
+        let mut scanner = dataset.scan();
+        scanner
+            .nearest(
+                "vector",
+                &FixedSizeListArray::try_new_from_values(query.clone(), DIM as i32).unwrap(),
+                20,
+            )
+            .unwrap()
+            .nprobes(4)
+            .with_match_index();
+        let plan = scanner.explain_plan(false).await.unwrap();
+        (plan, scanner.try_into_batch().await.unwrap())
+    }
+
+    /// An index from a writer without positions gains them as it is
+    /// maintained: appended rows have them, a merge keeps them beside nulls
+    /// for the old rows, and re-encoding a segment fills the rest. Searches
+    /// stay complete throughout by re-scoring only the rows that need it.
+    #[tokio::test]
+    async fn test_match_index_across_an_upgraded_index() {
+        use crate::index::vector::builder::PRE_POSITION_WRITER_COLUMNS;
+
+        let mut rng = StdRng::seed_from_u64(42);
+        let params = VectorIndexParams::ivf_flat(4, DistanceType::Cosine);
+        let query = Float32Array::from_iter_values((0..DIM).map(|_| rng.random_range(-1.0..1.0)));
+        let old_vectors = (300 * TOKENS_PER_ROW) as u64;
+
+        // The other tests of this module index the same column name.
+        let _shared = UPGRADE_TEST.lock().await;
+        PRE_POSITION_WRITER_COLUMNS
+            .lock()
+            .unwrap()
+            .push("vector".to_string());
+        let mut dataset = write(None, multivector_batch(0, 300, &mut rng))
+            .await
+            .unwrap();
+        dataset
+            .create_index(&["vector"], IndexType::Vector, None, &params, true)
+            .await
+            .unwrap();
+        PRE_POSITION_WRITER_COLUMNS.lock().unwrap().clear();
+        assert_eq!(
+            element_index_statistics(&dataset).await,
+            vec![(false, false, old_vectors)]
+        );
+        let (plan, result) = search_matches(&dataset, &query).await;
+        assert!(plan.contains("rescore=all"), "{plan}");
+        assert_eq!(assert_matches(&result, &query, 1e-5), 20);
+
+        write(Some(&mut dataset), multivector_batch(300, 200, &mut rng)).await;
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        let mut segments = element_index_statistics(&dataset).await;
+        segments.sort();
+        assert_eq!(
+            segments,
+            vec![(false, false, old_vectors), (true, false, 0)]
+        );
+        let (plan, result) = search_matches(&dataset, &query).await;
+        assert!(plan.contains("rescore=unknown"), "{plan}");
+        assert_eq!(assert_matches(&result, &query, 1e-5), 20);
+
+        dataset
+            .optimize_indices(&OptimizeOptions::merge(2))
+            .await
+            .unwrap();
+        assert_eq!(
+            element_index_statistics(&dataset).await,
+            vec![(true, false, old_vectors)]
+        );
+        let (plan, result) = search_matches(&dataset, &query).await;
+        assert!(plan.contains("rescore=unknown"), "{plan}");
+        assert_eq!(assert_matches(&result, &query, 1e-5), 20);
+
+        let segment = dataset.load_indices_by_name("vector_idx").await.unwrap()[0].uuid;
+        dataset
+            .optimize_indices(&OptimizeOptions::consolidate_selected(
+                "vector_idx".to_string(),
+                vec![segment],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            element_index_statistics(&dataset).await,
+            vec![(true, false, 0)]
+        );
+        let (_, result) = search_matches(&dataset, &query).await;
+        assert_eq!(assert_matches(&result, &query, 1e-5), 20);
+    }
+
+    /// An index built without positions stays without them.
+    #[tokio::test]
+    async fn test_positions_stay_off() {
+        let mut rng = StdRng::seed_from_u64(42);
+        let params = VectorIndexParams::with_ivf_flat_params(
+            DistanceType::Cosine,
+            without_positions(ivf(4)),
+        );
+        let _shared = UPGRADE_TEST.lock().await;
+        let (mut dataset, _) = two_segment_dataset(&params, &mut rng).await;
+        dataset
+            .optimize_indices(&OptimizeOptions::merge(2))
+            .await
+            .unwrap();
+        let vectors = (500 * TOKENS_PER_ROW) as u64;
+        assert_eq!(
+            element_index_statistics(&dataset).await,
+            vec![(false, true, vectors)]
         );
     }
 }

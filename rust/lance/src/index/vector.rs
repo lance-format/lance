@@ -1887,6 +1887,7 @@ pub(crate) async fn build_vector_index_incremental(
                 OptimizeOptions::append(),
             )?
             .with_ivf(ivf_model)
+            .with_element_index(ivf_params.element_index)
             .with_quantizer(quantizer.try_into()?)
             .with_progress(progress.clone())
             .build()
@@ -1905,6 +1906,7 @@ pub(crate) async fn build_vector_index_incremental(
                 OptimizeOptions::append(),
             )?
             .with_ivf(ivf_model)
+            .with_element_index(ivf_params.element_index)
             .with_quantizer(quantizer.try_into()?)
             .with_progress(progress.clone())
             .build()
@@ -1925,6 +1927,7 @@ pub(crate) async fn build_vector_index_incremental(
             )?;
             let summary = builder
                 .with_ivf(ivf_model)
+                .with_element_index(ivf_params.element_index)
                 .with_quantizer(quantizer.try_into()?)
                 .with_transpose(!params.skip_transpose)
                 .with_progress(progress.clone())
@@ -1945,6 +1948,7 @@ pub(crate) async fn build_vector_index_incremental(
                 OptimizeOptions::append(),
             )?
             .with_ivf(ivf_model)
+            .with_element_index(ivf_params.element_index)
             .with_quantizer(quantizer.try_into()?)
             .with_progress(progress.clone())
             .build()
@@ -1965,6 +1969,7 @@ pub(crate) async fn build_vector_index_incremental(
             )?;
             let summary = builder
                 .with_ivf(ivf_model)
+                .with_element_index(ivf_params.element_index)
                 .with_quantizer(quantizer.try_into()?)
                 .with_transpose(!params.skip_transpose)
                 .with_progress(progress.clone())
@@ -1994,6 +1999,7 @@ pub(crate) async fn build_vector_index_incremental(
                         OptimizeOptions::append(),
                     )?
                     .with_ivf(ivf_model)
+                    .with_element_index(ivf_params.element_index)
                     .with_quantizer(quantizer.try_into()?)
                     .with_progress(progress.clone())
                     .build()
@@ -2012,6 +2018,7 @@ pub(crate) async fn build_vector_index_incremental(
                         OptimizeOptions::append(),
                     )?
                     .with_ivf(ivf_model)
+                    .with_element_index(ivf_params.element_index)
                     .with_quantizer(quantizer.try_into()?)
                     .with_progress(progress.clone())
                     .build()
@@ -2030,6 +2037,7 @@ pub(crate) async fn build_vector_index_incremental(
                         OptimizeOptions::append(),
                     )?
                     .with_ivf(ivf_model)
+                    .with_element_index(ivf_params.element_index)
                     .with_quantizer(quantizer.try_into()?)
                     .with_progress(progress.clone())
                     .build()
@@ -2048,6 +2056,7 @@ pub(crate) async fn build_vector_index_incremental(
                         OptimizeOptions::append(),
                     )?
                     .with_ivf(ivf_model)
+                    .with_element_index(ivf_params.element_index)
                     .with_quantizer(quantizer.try_into()?)
                     .with_progress(progress.clone())
                     .build()
@@ -2066,6 +2075,7 @@ pub(crate) async fn build_vector_index_incremental(
                         OptimizeOptions::append(),
                     )?
                     .with_ivf(ivf_model)
+                    .with_element_index(ivf_params.element_index)
                     .with_quantizer(quantizer.try_into()?)
                     .with_progress(progress.clone())
                     .build()
@@ -2571,6 +2581,7 @@ fn derive_ivf_params(ivf_model: &IvfModel) -> IvfBuildParams {
         shuffle_partition_batches: 1024 * 10, // Default
         shuffle_partition_concurrency: 2,     // Default
         storage_options: None,
+        element_index: true,
     }
 }
 

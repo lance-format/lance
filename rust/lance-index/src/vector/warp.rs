@@ -11,6 +11,7 @@
 //! [`Stride`]s, [`merge_strides`] reduces each query token's strides and
 //! [`top_k_documents`] sums the tokens into document scores.
 
+use std::borrow::Cow;
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::ops::{Bound, RangeBounds};
@@ -201,6 +202,10 @@ pub struct Stride {
     pub row_ids: Arc<[u64]>,
     /// Per row, the highest `<t̂, q_i>` over its scored tokens.
     pub similarities: Vec<f32>,
+    /// Per row, the position in the row's multivector of the token behind
+    /// `similarities`, or [`NO_ELEMENT`](super::NO_ELEMENT). `None` when
+    /// no row has one.
+    pub elements: Option<Vec<u32>>,
 }
 
 impl Stride {
@@ -212,7 +217,27 @@ impl Stride {
                 self.similarities.len()
             )));
         }
+        if let Some(elements) = &self.elements
+            && elements.len() != self.row_ids.len()
+        {
+            return Err(Error::invalid_input(format!(
+                "WARP stride has {} row ids but {} elements",
+                self.row_ids.len(),
+                elements.len()
+            )));
+        }
         Ok(())
+    }
+
+    /// The element behind `row_id`'s similarity if the stride scored the
+    /// row: [`NO_ELEMENT`](super::NO_ELEMENT) where it is not known.
+    pub fn element(&self, row_id: u64) -> Option<u32> {
+        let position = self.row_ids.binary_search(&row_id).ok()?;
+        Some(
+            self.elements
+                .as_ref()
+                .map_or(super::NO_ELEMENT, |elements| elements[position]),
+        )
     }
 
     /// The positions of the rows within `rows`.
@@ -239,6 +264,7 @@ impl Stride {
 /// let stride = |row_ids: Vec<u64>, similarities: Vec<f32>| Stride {
 ///     row_ids: row_ids.into(),
 ///     similarities,
+///     elements: None,
 /// };
 /// let merged = merge_strides(&[stride(vec![1, 2], vec![0.5, 0.25]), stride(vec![2], vec![0.75])]);
 /// assert_eq!(merged.unwrap(), stride(vec![1, 2], vec![0.5, 0.75]));
@@ -280,8 +306,12 @@ pub fn merge_strides(strides: &[Stride]) -> Result<Stride> {
     Ok(level.pop().unwrap_or_default())
 }
 
-/// Merge two strides, keeping the higher similarity of a row in both.
+/// Merge two strides, keeping the higher similarity of a row in both, and
+/// the elements when either carries them.
 fn merge_two(a: &Stride, b: &Stride) -> Stride {
+    if a.elements.is_some() || b.elements.is_some() {
+        return merge_two_with_elements(a, &elements_or_unknown(a), b, &elements_or_unknown(b));
+    }
     let capacity = a.row_ids.len() + b.row_ids.len();
     let mut row_ids = Vec::with_capacity(capacity);
     let mut similarities = Vec::with_capacity(capacity);
@@ -313,6 +343,55 @@ fn merge_two(a: &Stride, b: &Stride) -> Stride {
     Stride {
         row_ids: row_ids.into(),
         similarities,
+        elements: None,
+    }
+}
+
+fn elements_or_unknown(stride: &Stride) -> Cow<'_, [u32]> {
+    match &stride.elements {
+        Some(elements) => Cow::Borrowed(elements.as_slice()),
+        None => Cow::Owned(vec![super::NO_ELEMENT; stride.row_ids.len()]),
+    }
+}
+
+/// [`merge_two`] for strides that carry elements. A tie keeps `a`'s element.
+fn merge_two_with_elements(
+    a: &Stride,
+    a_elements: &[u32],
+    b: &Stride,
+    b_elements: &[u32],
+) -> Stride {
+    let capacity = a.row_ids.len() + b.row_ids.len();
+    let mut row_ids = Vec::with_capacity(capacity);
+    let mut similarities = Vec::with_capacity(capacity);
+    let mut elements = Vec::with_capacity(capacity);
+    let (mut i, mut j) = (0, 0);
+    while i < a.row_ids.len() && j < b.row_ids.len() {
+        let order = a.row_ids[i].cmp(&b.row_ids[j]);
+        let from_a = order == Ordering::Less
+            || (order == Ordering::Equal && a.similarities[i] >= b.similarities[j]);
+        if from_a {
+            row_ids.push(a.row_ids[i]);
+            similarities.push(a.similarities[i]);
+            elements.push(a_elements[i]);
+        } else {
+            row_ids.push(b.row_ids[j]);
+            similarities.push(b.similarities[j]);
+            elements.push(b_elements[j]);
+        }
+        i += usize::from(order != Ordering::Greater);
+        j += usize::from(order != Ordering::Less);
+    }
+    row_ids.extend_from_slice(&a.row_ids[i..]);
+    similarities.extend_from_slice(&a.similarities[i..]);
+    elements.extend_from_slice(&a_elements[i..]);
+    row_ids.extend_from_slice(&b.row_ids[j..]);
+    similarities.extend_from_slice(&b.similarities[j..]);
+    elements.extend_from_slice(&b_elements[j..]);
+    Stride {
+        row_ids: row_ids.into(),
+        similarities,
+        elements: Some(elements),
     }
 }
 
@@ -399,6 +478,7 @@ impl Eq for Candidate {}
 /// let stride = |row_ids: Vec<u64>, similarities: Vec<f32>| Stride {
 ///     row_ids: row_ids.into(),
 ///     similarities,
+///     elements: None,
 /// };
 /// // Token 0 observes rows 1 and 2, token 1 only row 2.
 /// let token_scores = [stride(vec![1, 2], vec![0.5, 0.75]), stride(vec![2], vec![0.5])];
@@ -631,6 +711,7 @@ mod tests {
         Stride {
             row_ids: row_ids.into(),
             similarities,
+            elements: None,
         }
     }
 
@@ -754,6 +835,39 @@ mod tests {
     )]
     fn test_merge_strides(#[case] strides: Vec<Stride>, #[case] expected: Stride) {
         assert_eq!(merge_strides(&strides).unwrap(), expected);
+    }
+
+    /// The merged element is the one behind the kept similarity; the earlier
+    /// stride wins a tie.
+    #[test]
+    fn test_merge_strides_keeps_matched_elements() {
+        let with = |row_ids: Vec<u64>, similarities: Vec<f32>, elements: Vec<u32>| Stride {
+            elements: Some(elements),
+            ..stride(row_ids, similarities)
+        };
+        let merged = merge_strides(&[
+            with(vec![1, 4, 9], vec![0.5, 0.25, 0.5], vec![10, 11, 12]),
+            with(vec![4, 6, 9], vec![0.75, 0.0, 0.5], vec![20, 21, 22]),
+        ])
+        .unwrap();
+        assert_eq!(
+            merged,
+            with(
+                vec![1, 4, 6, 9],
+                vec![0.5, 0.75, 0.0, 0.5],
+                vec![10, 20, 21, 12]
+            )
+        );
+        assert_eq!(merged.element(6), Some(21));
+        assert_eq!(merged.element(5), None);
+        // A stride without elements contributes unknown positions.
+        let mixed = merge_strides(&[merged, stride(vec![2], vec![0.1])]).unwrap();
+        assert_eq!(mixed.element(2), Some(crate::vector::NO_ELEMENT));
+        assert_eq!(mixed.element(4), Some(20));
+        assert_eq!(
+            stride(vec![2], vec![0.1]).element(2),
+            Some(crate::vector::NO_ELEMENT)
+        );
     }
 
     #[rstest]

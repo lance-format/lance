@@ -123,6 +123,10 @@ pub fn vector_index_details(
                     "lance.ivf.shuffle_partition_concurrency".to_string(),
                     ivf.shuffle_partition_concurrency.to_string(),
                 );
+                if !ivf.element_index {
+                    runtime_hints
+                        .insert("lance.ivf.element_index".to_string(), "false".to_string());
+                }
             }
             StageParams::Hnsw(hnsw) => {
                 hnsw_index_config = Some(hnsw.into());
@@ -209,6 +213,9 @@ pub fn apply_runtime_hints(hints: &HashMap<String, String>, params: &mut VectorI
                 }
                 if let Some(v) = parse(hints, "lance.ivf.shuffle_partition_concurrency") {
                     ivf.shuffle_partition_concurrency = v;
+                }
+                if let Some(v) = parse(hints, "lance.ivf.element_index") {
+                    ivf.element_index = v;
                 }
             }
             StageParams::Hnsw(hnsw) => {

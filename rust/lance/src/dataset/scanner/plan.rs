@@ -47,7 +47,7 @@ use lance_index::scalar::expression::create_filter_plan;
 use lance_index::scalar::inverted::{
     DOC_INDEX_COL, DOC_INDEX_FIELD, DocumentGranularity, SCORE_COL,
 };
-use lance_index::vector::DIST_COL;
+use lance_index::vector::{DIST_COL, MATCH_INDEX_COL, MATCH_INDEX_FIELD};
 use lance_io::stream::RecordBatchStream;
 use tracing::instrument;
 
@@ -108,6 +108,9 @@ impl Scanner {
         }
         if self.is_batch_nearest {
             extra_columns.push(query_index_field());
+        }
+        if self.match_index && self.nearest.is_some() {
+            extra_columns.push(MATCH_INDEX_FIELD.clone());
         }
 
         if self.full_text_query.is_some() {
@@ -174,6 +177,16 @@ impl Scanner {
             output_expr.push((
                 expressions::col(DOC_INDEX_COL, current_schema)?,
                 DOC_INDEX_COL.to_string(),
+            ));
+        }
+
+        if self.match_index
+            && current_schema.field_with_name(MATCH_INDEX_COL).is_ok()
+            && output_expr.iter().all(|(_, name)| name != MATCH_INDEX_COL)
+        {
+            output_expr.push((
+                expressions::col(MATCH_INDEX_COL, current_schema)?,
+                MATCH_INDEX_COL.to_string(),
             ));
         }
 

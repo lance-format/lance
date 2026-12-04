@@ -7,14 +7,16 @@ use super::index::FlatMetadata;
 use crate::frag_reuse::{FragReuseIndex, FragReuseIndexHandle};
 use crate::scalar::RowIdRemapper;
 use crate::vector::quantizer::QuantizerStorage;
-use crate::vector::storage::{DistCalculator, VectorStore, visit_selected_vectors};
+use crate::vector::storage::{
+    DistCalculator, VectorStore, element_indices, visit_selected_vectors,
+};
 use crate::vector::utils::do_prefetch;
 use arrow::array::AsArray;
 use arrow::compute::concat_batches;
 use arrow::datatypes::{Float16Type, Float64Type, UInt8Type};
 use arrow_array::ArrowPrimitiveType;
 use arrow_array::{
-    Array, ArrayRef, FixedSizeListArray, Float32Array, RecordBatch, UInt64Array,
+    Array, ArrayRef, FixedSizeListArray, Float32Array, RecordBatch, UInt32Array, UInt64Array,
     types::{Float32Type, UInt64Type},
 };
 use arrow_schema::{DataType, SchemaRef};
@@ -48,6 +50,7 @@ pub struct FlatFloatStorage {
 
     // helper fields
     pub(super) row_ids: Arc<UInt64Array>,
+    elements: Option<UInt32Array>,
     vectors: Arc<FixedSizeListArray>,
     /// Per-vector L2 norms for Cosine. `None` for other metrics.
     norms: Option<Arc<Float32Array>>,
@@ -107,6 +110,7 @@ impl QuantizerStorage for FlatFloatStorage {
         let norms = cosine_norms_cache(&vectors, distance_type);
         Ok(Self {
             metadata: metadata.clone(),
+            elements: element_indices(&batch),
             batch,
             distance_type,
             row_ids,
@@ -150,6 +154,7 @@ impl FlatFloatStorage {
             batch,
             distance_type,
             row_ids,
+            elements: None,
             vectors,
             norms,
         }
@@ -186,6 +191,7 @@ impl VectorStore for FlatFloatStorage {
                 .clone(),
         );
         storage.norms = cosine_norms_cache(&storage.vectors, storage.distance_type);
+        storage.elements = element_indices(&new_batch);
         storage.batch = new_batch;
         Ok(storage)
     }
@@ -216,6 +222,15 @@ impl VectorStore for FlatFloatStorage {
 
     fn row_ids_slice(&self) -> Option<&[u64]> {
         Some(self.row_ids.values().as_ref())
+    }
+
+    fn has_element_index(&self) -> bool {
+        self.elements.is_some()
+    }
+
+    fn element_index(&self, id: u32) -> Option<u32> {
+        let elements = self.elements.as_ref()?;
+        Array::is_valid(elements, id as usize).then(|| elements.value(id as usize))
     }
 
     fn dist_calculator(&self, query: ArrayRef, _dist_q_c: f32) -> Self::DistanceCalculator<'_> {

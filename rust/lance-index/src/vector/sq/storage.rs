@@ -6,7 +6,7 @@ use std::ops::Range;
 use arrow::datatypes::Float64Type;
 use arrow::{compute::concat_batches, datatypes::Float16Type};
 use arrow_array::{
-    ArrayRef, RecordBatch, UInt8Array, UInt64Array,
+    ArrayRef, RecordBatch, UInt8Array, UInt32Array, UInt64Array,
     cast::AsArray,
     types::{Float32Type, UInt8Type, UInt64Type},
 };
@@ -33,7 +33,7 @@ use crate::{
         SQ_CODE_COLUMN,
         quantizer::{QuantizerMetadata, QuantizerStorage},
         storage::{
-            DistCalculator, DistanceCalculatorOptions, QueryResidual, VectorStore,
+            DistCalculator, DistanceCalculatorOptions, QueryResidual, VectorStore, element_indices,
             visit_selected_vectors,
         },
         transform::Transformer,
@@ -82,6 +82,7 @@ struct SQStorageChunk {
     // These fields share the `Arc` pointer to the columns in batch,
     // so it does not take more memory.
     row_ids: UInt64Array,
+    elements: Option<UInt32Array>,
     sq_codes: UInt8Array,
 }
 
@@ -110,6 +111,7 @@ impl SQStorageChunk {
             ))?
             .clone();
         Ok(Self {
+            elements: element_indices(&batch),
             batch,
             dim,
             row_ids,
@@ -507,6 +509,17 @@ impl VectorStore for ScalarQuantizationStorage {
 
     fn row_ids(&self) -> impl Iterator<Item = &u64> {
         SQRowIds::new(&self.chunks, self.len())
+    }
+
+    fn has_element_index(&self) -> bool {
+        self.chunks.iter().any(|chunk| chunk.elements.is_some())
+    }
+
+    fn element_index(&self, id: u32) -> Option<u32> {
+        let (offset, chunk) = self.chunk(id);
+        let elements = chunk.elements.as_ref()?;
+        let position = (id - offset) as usize;
+        arrow_array::Array::is_valid(elements, position).then(|| elements.value(position))
     }
 
     /// Create a [DistCalculator] to compute the distance between the query.

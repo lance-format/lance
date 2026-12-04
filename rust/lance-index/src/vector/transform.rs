@@ -7,10 +7,10 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use arrow::datatypes::UInt64Type;
+use arrow::datatypes::{UInt32Type, UInt64Type};
 use arrow_array::UInt64Array;
 use arrow_array::types::{Float16Type, Float32Type, Float64Type};
-use arrow_array::{Array, ArrowPrimitiveType, RecordBatch, UInt32Array, cast::AsArray};
+use arrow_array::{Array, ArrayRef, ArrowPrimitiveType, RecordBatch, UInt32Array, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema};
 use lance_arrow::RecordBatchExt;
 use lance_arrow::list::ListArrayExt;
@@ -21,6 +21,7 @@ use lance_linalg::kernels::normalize_fsl;
 use tracing::instrument;
 
 use super::pca::{PcaModel, non_finite_output};
+use super::{ELEMENT_INDEX_COLUMN, ELEMENT_INDEX_FIELD};
 
 /// Transform of a Vector Matrix.
 ///
@@ -288,24 +289,44 @@ impl Transformer for Flatten {
             DataType::List(_) => {
                 let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>();
                 let vectors = arr.as_list::<i32>().filter_garbage_nulls();
+                let lengths = (0..vectors.len())
+                    .map(|row| vectors.value_length(row) as usize)
+                    .collect::<Vec<_>>();
 
-                let row_ids = row_ids.values().iter().zip(vectors.iter()).flat_map(
-                    |(row_id, multivector)| {
-                        std::iter::repeat_n(
-                            *row_id,
-                            multivector.map(|multivec| multivec.len()).unwrap_or(0),
-                        )
-                    },
+                let flat_row_ids = UInt64Array::from_iter_values(
+                    row_ids
+                        .values()
+                        .iter()
+                        .zip(&lengths)
+                        .flat_map(|(row_id, len)| std::iter::repeat_n(*row_id, *len)),
                 );
-                let row_ids = UInt64Array::from_iter_values(row_ids);
+                let mut fields = vec![ROW_ID_FIELD.clone()];
+                let mut columns: Vec<ArrayRef> = vec![Arc::new(flat_row_ids)];
+                // The column holds each row's first position on input: zero,
+                // or where a slice of a longer row starts.
+                if let Some(bases) = batch.column_by_name(ELEMENT_INDEX_COLUMN) {
+                    let bases = bases.as_primitive::<UInt32Type>();
+                    let elements = UInt32Array::from_iter_values(
+                        bases
+                            .values()
+                            .iter()
+                            .zip(&lengths)
+                            .flat_map(|(base, len)| *base..*base + *len as u32),
+                    );
+                    fields.push(ELEMENT_INDEX_FIELD.clone());
+                    columns.push(Arc::new(elements));
+                }
                 let vectors = vectors.trimmed_values().as_fixed_size_list().clone();
-                let schema = Arc::new(Schema::new(vec![
-                    ROW_ID_FIELD.clone(),
-                    Field::new(self.column.as_str(), vectors.data_type().clone(), true),
-                ]));
-                let batch =
-                    RecordBatch::try_new(schema, vec![Arc::new(row_ids), Arc::new(vectors)])?;
-                Ok(batch)
+                fields.push(Field::new(
+                    self.column.as_str(),
+                    vectors.data_type().clone(),
+                    true,
+                ));
+                columns.push(Arc::new(vectors));
+                Ok(RecordBatch::try_new(
+                    Arc::new(Schema::new(fields)),
+                    columns,
+                )?)
             }
             _ => Err(Error::index(format!(
                 "Flatten: column {} is not a vector: {}",
@@ -369,6 +390,48 @@ mod tests {
             );
         }
     }
+    /// Vectors are numbered from their row's base, and a null row's hidden
+    /// children get no number.
+    #[test]
+    fn flatten_numbers_vectors_from_the_row_base() {
+        let values = FixedSizeListArray::try_new_from_values(
+            Float32Array::from_iter_values((0..12).map(|v| v as f32)),
+            2,
+        )
+        .unwrap();
+        let lists = arrow_array::ListArray::new(
+            Arc::new(Field::new("item", values.data_type().clone(), true)),
+            arrow::buffer::OffsetBuffer::from_lengths([2, 1, 0, 3]),
+            Arc::new(values),
+            Some(NullBuffer::from(vec![true, false, true, true])),
+        );
+        let batch = RecordBatch::try_from_iter(vec![
+            (
+                ROW_ID,
+                Arc::new(UInt64Array::from(vec![10, 11, 12, 13])) as ArrayRef,
+            ),
+            (
+                crate::vector::ELEMENT_INDEX_COLUMN,
+                Arc::new(arrow_array::UInt32Array::from(vec![0, 0, 0, 7])) as ArrayRef,
+            ),
+            ("v", Arc::new(lists) as ArrayRef),
+        ])
+        .unwrap();
+        let result = Flatten::new("v").transform(&batch).unwrap();
+        assert_eq!(
+            result[ROW_ID].as_primitive::<UInt64Type>().values(),
+            &[10, 10, 13, 13, 13]
+        );
+        assert_eq!(
+            result[crate::vector::ELEMENT_INDEX_COLUMN]
+                .as_primitive::<arrow_array::types::UInt32Type>()
+                .values(),
+            &[0, 1, 7, 8, 9]
+        );
+        assert_eq!(result["v"].len(), 5);
+        assert_eq!(result.schema().field(0).name(), ROW_ID);
+    }
+
     use super::*;
 
     use approx::assert_relative_eq;

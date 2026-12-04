@@ -752,6 +752,15 @@ impl DeepSizeOf for QueryScratchPool {
     }
 }
 
+/// The [`ELEMENT_INDEX_COLUMN`](crate::vector::ELEMENT_INDEX_COLUMN) of a
+/// storage batch, if it has one.
+pub(crate) fn element_indices(batch: &RecordBatch) -> Option<arrow_array::UInt32Array> {
+    batch
+        .column_by_name(crate::vector::ELEMENT_INDEX_COLUMN)
+        .and_then(|column| column.as_primitive_opt::<arrow_array::types::UInt32Type>())
+        .cloned()
+}
+
 /// Vector Storage is the abstraction to store the vectors.
 ///
 /// It can be in-memory or on-disk, raw vector or quantized vectors.
@@ -790,6 +799,17 @@ pub trait VectorStore: Send + Sync + Sized + Clone {
     fn row_id(&self, id: u32) -> u64;
 
     fn row_ids(&self) -> impl Iterator<Item = &u64>;
+
+    /// Whether the storage holds
+    /// [`ELEMENT_INDEX_COLUMN`](crate::vector::ELEMENT_INDEX_COLUMN).
+    fn has_element_index(&self) -> bool {
+        false
+    }
+
+    /// The position of vector `id` in its row's multivector, where known.
+    fn element_index(&self, _id: u32) -> Option<u32> {
+        None
+    }
 
     /// Borrow row IDs in storage order when they occupy one contiguous buffer.
     /// `None` keeps iterator-based filtering for other storage layouts.
