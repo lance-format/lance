@@ -577,16 +577,19 @@ async fn verified_rewrite_chain(built: &Dataset, current: &Dataset) -> Result<Ro
         match tx.operation {
             Operation::Rewrite { groups, .. } => {
                 for group in groups {
-                    let known = !group.old_fragments.is_empty()
-                        && group
-                            .old_fragments
-                            .iter()
-                            .all(|f| live.contains(f.id as u32));
-                    for old in &group.old_fragments {
-                        live.remove(old.id as u32);
+                    // Staged segments from different snapshots can each supply
+                    // part of a rewrite group. Keep their proven input IDs so
+                    // the merge can test the union for complete coverage.
+                    let mut complete = !group.old_fragments.is_empty();
+                    for old in group.old_fragments {
+                        let id = old.id as u32;
+                        if live.remove(id) {
+                            remapped.insert(id);
+                        } else {
+                            complete = false;
+                        }
                     }
-                    if known {
-                        remapped.extend(group.old_fragments.iter().map(|f| f.id as u32));
+                    if complete {
                         for new in group.new_fragments {
                             live.insert(new.id as u32);
                             remapped.insert(new.id as u32);
