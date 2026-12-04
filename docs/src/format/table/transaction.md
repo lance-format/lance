@@ -643,7 +643,7 @@ For an incoming operation rebasing across AcquireLease, RenewLease, or ReleaseLe
 | --- | --- |
 | Append, Delete, Merge, ReserveFragments, Update, Project, UpdateConfig, DataReplacement, DataOverlay, UpdateMemWalState, UpdateBases, CreateIndex | Apply existing data/index conflict rules. Derive leases per [Lifecycle](retention_leases.md#lifecycle). |
 | Rewrite | If the rewrite replaces fragments a listed lease requires, it must record FRI transitions for them; otherwise it conflicts and must be replanned. |
-| CompositeOperation | Apply its action rules. Derive leases as for the data operations above. A `RemoveFragment` of a fragment a listed lease requires must come with an `AppendFragReuseTransition` that consumes it; otherwise the operation conflicts and must be replanned. |
+| CompositeOperation | Apply its action rules. Derive leases as for the data operations above. A `RemoveFragment` with `data_unchanged` true of a fragment a listed lease requires must come with an `AppendFragReuseTransition` that consumes it; otherwise the operation conflicts and must be replanned. |
 | Restore, Overwrite | Remove all leases. Existing data conflicts remain. |
 | Clone | Start the destination with no leases and no lease flag. |
 | AcquireLease, RenewLease, ReleaseLease | Re-apply against the new head per [Lifecycle](retention_leases.md#lifecycle). |
