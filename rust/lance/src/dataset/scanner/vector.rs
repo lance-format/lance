@@ -32,9 +32,9 @@ use datafusion_physical_expr::expressions::{Column, Literal};
 use datafusion_physical_expr::{LexOrdering, Partitioning, PhysicalExpr, create_physical_expr};
 use datafusion_physical_plan::empty::EmptyExec;
 use datafusion_physical_plan::projection::ProjectionExec;
-use lance_core::ROW_ID;
 use lance_core::datatypes::OnMissing;
 use lance_core::error::LanceOptionExt;
+use lance_core::{ROW_ADDR, ROW_ID};
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::pb::{VectorIndexDetails, vector_index_details::Compression};
 use lance_index::scalar::expression::ScalarIndexExpr;
@@ -1415,13 +1415,23 @@ impl Scanner {
             descending: false,
             nulls_first: false,
         };
+        // The second key only has to make the order total, so it is whichever
+        // identity the input carries: `_rowid` for a scan, `_rowaddr` for rows
+        // that reached here from a plan ranking on the identifier its postings
+        // store.
+        let input_schema = input.schema();
+        let identity = if input_schema.column_with_name(ROW_ID).is_some() {
+            ROW_ID
+        } else {
+            ROW_ADDR
+        };
         let ordering: LexOrdering = [
             PhysicalSortExpr {
                 expr: expressions::col(DIST_COL, input.schema().as_ref())?,
                 options,
             },
             PhysicalSortExpr {
-                expr: expressions::col(ROW_ID, input.schema().as_ref())?,
+                expr: expressions::col(identity, input_schema.as_ref())?,
                 options,
             },
         ]
