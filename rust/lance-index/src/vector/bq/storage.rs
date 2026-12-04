@@ -1496,7 +1496,12 @@ impl<'a> RabitDistCalculator<'a> {
         let code_scale = (1u32 << ex_bits) as f32;
         let code_bias = -(code_scale - 0.5);
 
-        let fastscan_len = if simd_len > 0 && supports_ex_fastscan(ex_bits) {
+        // Each code byte contributes two lookups. Past this limit, even a
+        // LUT capped at one overflows u16; use the exact ex-dot kernels instead.
+        let fastscan_len = if simd_len > 0
+            && supports_ex_fastscan(ex_bits)
+            && self.ex_code_len <= u16::MAX as usize / 2
+        {
             self.packed_ex_codes
                 .map(|packed_ex_codes| {
                     let fastscan_len = simd_len;
@@ -5009,6 +5014,96 @@ mod tests {
             // Gated indexes (with error factors) skip the FastScan artifacts
             // and score the bulk path with the exact kernels.
             assert_raw_query_multi_bit_distance_all_uses_fastscan(num_bits, false, true);
+        }
+    }
+
+    #[rstest]
+    #[case::two_ex_bits_before_overflow(3, 131_008)]
+    #[case::two_ex_bits_overflow(3, 131_072)]
+    #[case::four_ex_bits_before_overflow(5, 65_472)]
+    #[case::four_ex_bits_overflow(5, 65_536)]
+    #[case::eight_ex_bits_before_overflow(9, 65_472)]
+    #[case::eight_ex_bits_overflow(9, 65_536)]
+    fn test_raw_query_multi_bit_fastscan_preserves_high_dim_distances(
+        #[case] num_bits: u8,
+        #[case] dim: usize,
+        #[values(ApproxMode::Normal, ApproxMode::Accurate)] approx_mode: ApproxMode,
+    ) {
+        let rows = BATCH_SIZE + 1;
+        let ex_bits = num_bits - 1;
+        let ex_code_len = blocked_ex_code_bytes(dim, ex_bits);
+        // With an all-ones query these codes select only LUT endpoints, so
+        // quantization is exact. For eight ex bits, leave the low nibble zero.
+        let max_code = if ex_bits == 8 {
+            0xf0
+        } else {
+            ((1u16 << ex_bits) - 1) as u8
+        };
+        let mut ex_codes = vec![0; rows * ex_code_len];
+        let mut ex_values = vec![max_code; dim];
+        crate::vector::bq::ex_dot::pack_blocked_row(
+            &ex_values,
+            ex_bits,
+            &mut ex_codes[..ex_code_len],
+        );
+        ex_values[dim / 2..].fill(0);
+        crate::vector::bq::ex_dot::pack_blocked_row(
+            &ex_values,
+            ex_bits,
+            &mut ex_codes[ex_code_len..2 * ex_code_len],
+        );
+        let ex_codes =
+            FixedSizeListArray::try_new_from_values(UInt8Array::from(ex_codes), ex_code_len as i32)
+                .unwrap();
+        let packed_ex_codes = pack_codes(&ex_codes);
+        let query = vec![1.0; dim];
+        let mut dist_table = vec![0.0; dim * 4];
+        build_dist_table_direct_into::<Float32Type>(&query, &mut dist_table);
+        let codes = vec![0; rows * rabit_binary_code_bytes(dim)];
+        let add_factors = vec![0.0; rows];
+        let scale_factors = vec![1.0; rows];
+        let ex_scale_factors = vec![-1.0; rows];
+        let calc = RabitDistCalculator::new(
+            dim,
+            num_bits,
+            RabitQueryEstimator::RawQuery,
+            Cow::Borrowed(&dist_table),
+            Cow::Borrowed(&query),
+            dim as f32,
+            &codes,
+            Some(ex_codes.values().as_primitive::<UInt8Type>().values()),
+            ex_code_len,
+            &add_factors,
+            &scale_factors,
+            None,
+            Some(&add_factors),
+            Some(&ex_scale_factors),
+            Some(
+                packed_ex_codes
+                    .values()
+                    .as_primitive::<UInt8Type>()
+                    .values(),
+            ),
+            0.0,
+            0.0,
+            approx_mode,
+        );
+
+        let distances = calc.distance_all(0);
+        assert_eq!(distances.len(), rows);
+        let code_bias = (1u32 << ex_bits) as f32 - 0.5;
+        for (id, &distance) in distances.iter().enumerate() {
+            let ex_dot = match id {
+                0 => max_code as f32 * dim as f32,
+                1 => max_code as f32 * (dim / 2) as f32,
+                _ => 0.0,
+            };
+            let expected = code_bias * dim as f32 - ex_dot;
+            assert_eq!(calc.distance(id as u32), expected);
+            assert_eq!(
+                distance, expected,
+                "num_bits={num_bits}, dim={dim}, row={id}: FastScan differs from the exact score"
+            );
         }
     }
 
