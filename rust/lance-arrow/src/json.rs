@@ -12,6 +12,7 @@ use arrow_array::{
     Array, ArrayRef, FixedSizeListArray, GenericStringArray, LargeBinaryArray, LargeListArray,
     LargeStringArray, ListArray, MapArray, OffsetSizeTrait, RecordBatch, StringArray, StructArray,
 };
+use arrow_buffer::OffsetBuffer;
 use arrow_schema::{ArrowError, DataType, Field as ArrowField, Fields, Schema};
 use lance_jsonb::OwnedJsonb;
 use lance_jsonb::jsonpath::{JsonPath, Selector};
@@ -135,9 +136,29 @@ impl<'a> JsonValues<'a> {
 
     /// The values as JSON text: the input array when it already holds text,
     /// otherwise `LargeUtf8` decoded from JSONB.
+    ///
+    /// A stored value that is not a JSONB value is an error naming its row.
+    pub fn try_to_text(&self) -> Result<ArrayRef, ArrowError> {
+        match self.encoding {
+            JsonEncoding::Jsonb => Ok(Arc::new(
+                decode_jsonb_array::<i64>(self.array.as_binary())
+                    .map_err(|value| value.into_row_error("decode"))?,
+            )),
+            JsonEncoding::Text => Ok(self.array.clone()),
+        }
+    }
+
+    /// The values as JSON text; bytes that are not a JSONB value render as text.
+    #[deprecated(note = "use `try_to_text`, which rejects values that are not JSONB")]
     pub fn to_text(&self) -> ArrayRef {
         match self.encoding {
-            JsonEncoding::Jsonb => Arc::new(decode_jsonb_array::<i64>(self.array.as_binary())),
+            JsonEncoding::Jsonb => Arc::new(
+                self.array
+                    .as_binary::<i64>()
+                    .iter()
+                    .map(|value| value.map(decode_json_lossy))
+                    .collect::<GenericStringArray<i64>>(),
+            ),
             JsonEncoding::Text => self.array.clone(),
         }
     }
@@ -203,7 +224,9 @@ impl JsonArray {
         }
 
         let jsonb_bytes = self.inner.value(i);
-        Ok(decode_json(jsonb_bytes))
+        decode_json_value(jsonb_bytes).map_err(|e| {
+            ArrowError::InvalidArgumentError(format!("Failed to decode JSON in row {i}: {e}"))
+        })
     }
 
     /// Get the value at index i as raw JSONB bytes
@@ -221,9 +244,25 @@ impl JsonArray {
         Ok(select_json_path(self.inner.value(i), &path)?.map(|value| value.to_string()))
     }
 
-    /// Convert to Arrow string array (JSON as UTF-8)
+    /// Convert to an Arrow string array (JSON as UTF-8), or an error naming
+    /// the row of a value that is not JSONB.
+    pub fn try_to_arrow_json(&self) -> Result<ArrayRef, ArrowError> {
+        Ok(Arc::new(
+            decode_jsonb_array::<i32>(&self.inner)
+                .map_err(|value| value.into_row_error("decode"))?,
+        ))
+    }
+
+    /// Convert to Arrow string array (JSON as UTF-8); bytes that are not a
+    /// JSONB value render as text.
+    #[deprecated(note = "use `try_to_arrow_json`, which rejects values that are not JSONB")]
     pub fn to_arrow_json(&self) -> ArrayRef {
-        Arc::new(decode_jsonb_array::<i32>(&self.inner))
+        Arc::new(
+            self.inner
+                .iter()
+                .map(|value| value.map(decode_json_lossy))
+                .collect::<GenericStringArray<i32>>(),
+        )
     }
 
     pub fn len(&self) -> usize {
@@ -252,7 +291,7 @@ impl TryFrom<&StringArray> for JsonArray {
     type Error = ArrowError;
 
     fn try_from(array: &StringArray) -> Result<Self, Self::Error> {
-        encode_json_text_array(array)
+        encode_json_text_array(array).map_err(InvalidJsonValue::into_unlocated_error)
     }
 }
 
@@ -268,19 +307,22 @@ impl TryFrom<&LargeStringArray> for JsonArray {
     type Error = ArrowError;
 
     fn try_from(array: &LargeStringArray) -> Result<Self, Self::Error> {
-        encode_json_text_array(array)
+        encode_json_text_array(array).map_err(InvalidJsonValue::into_unlocated_error)
     }
 }
 
 fn encode_json_text_array<O: OffsetSizeTrait>(
     array: &GenericStringArray<O>,
-) -> Result<JsonArray, ArrowError> {
+) -> Result<JsonArray, InvalidJsonValue> {
     let mut builder = LargeBinaryBuilder::with_capacity(array.len(), array.value_data().len());
-    for value in array {
+    for (index, value) in array.iter().enumerate() {
         match value {
             Some(json_str) => {
-                let encoded = encode_json(json_str).map_err(|e| {
-                    ArrowError::InvalidArgumentError(format!("Failed to encode JSON: {}", e))
+                let encoded = encode_json(json_str).map_err(|e| InvalidJsonValue {
+                    index: Some(index),
+                    field_names: Vec::new(),
+                    element_positions: Vec::new(),
+                    parser_error: e.to_string(),
                 })?;
                 builder.append_value(&encoded);
             }
@@ -292,16 +334,28 @@ fn encode_json_text_array<O: OffsetSizeTrait>(
     })
 }
 
-fn decode_jsonb_array<O: OffsetSizeTrait>(array: &LargeBinaryArray) -> GenericStringArray<O> {
+/// Decodes every value, or reports the first that is not a JSONB value along
+/// with its row.
+fn decode_jsonb_array<O: OffsetSizeTrait>(
+    array: &LargeBinaryArray,
+) -> Result<GenericStringArray<O>, InvalidJsonValue> {
     let mut builder =
         GenericStringBuilder::<O>::with_capacity(array.len(), array.value_data().len());
-    for value in array {
+    for (index, value) in array.iter().enumerate() {
         match value {
-            Some(jsonb_bytes) => builder.append_value(decode_json(jsonb_bytes)),
+            Some(jsonb_bytes) => {
+                let text = decode_json_value(jsonb_bytes).map_err(|e| InvalidJsonValue {
+                    index: Some(index),
+                    field_names: Vec::new(),
+                    element_positions: Vec::new(),
+                    parser_error: format!("Invalid JSONB value: {e}"),
+                })?;
+                builder.append_value(text);
+            }
             None => builder.append_null(),
         }
     }
-    builder.finish()
+    Ok(builder.finish())
 }
 
 impl TryFrom<ArrayRef> for JsonArray {
@@ -339,10 +393,37 @@ pub fn encode_json(json_str: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>
     Ok(value.to_vec())
 }
 
-/// Decode JSONB bytes to JSON string
+/// Decode JSONB bytes to a JSON string.
+///
+/// Bytes that are not a JSONB value render as text, so the result may not be
+/// JSON. A caller that passes the result on as JSON uses [`try_decode_json`].
+#[deprecated(
+    since = "16.1.0",
+    note = "renders bytes that are not JSONB as text; use `try_decode_json`, which rejects them"
+)]
 pub fn decode_json(jsonb_bytes: &[u8]) -> String {
-    let raw_jsonb = lance_jsonb::RawJsonb::new(jsonb_bytes);
-    raw_jsonb.to_string()
+    decode_json_lossy(jsonb_bytes)
+}
+
+fn decode_json_lossy(jsonb_bytes: &[u8]) -> String {
+    lance_jsonb::RawJsonb::new(jsonb_bytes).to_string()
+}
+
+/// Decode one JSONB value to a JSON string.
+///
+/// Empty bytes decode to `null`: that is how a blank row is stored.
+fn decode_json_value(jsonb_bytes: &[u8]) -> std::result::Result<String, lance_jsonb::Error> {
+    if jsonb_bytes.is_empty() {
+        return Ok("null".to_string());
+    }
+    lance_jsonb::RawJsonb::new(jsonb_bytes).try_to_string()
+}
+
+/// Decode JSONB bytes to a JSON string, or an error when the bytes are not a
+/// JSONB value.
+pub fn try_decode_json(jsonb_bytes: &[u8]) -> Result<String, ArrowError> {
+    decode_json_value(jsonb_bytes)
+        .map_err(|e| ArrowError::InvalidArgumentError(format!("Invalid JSONB value: {e}")))
 }
 
 /// Parse a JSONPath expression.
@@ -458,13 +539,148 @@ fn field_with_extension(
     ArrowField::new(field.name(), data_type, field.is_nullable()).with_metadata(metadata)
 }
 
+/// A JSON text value that failed to parse while converting a JSON column.
+///
+/// It is located relative to the array whose conversion failed, and each
+/// enclosing struct, list or map adds its part of the location while the error
+/// propagates up to the batch column.
+#[derive(Debug)]
+struct InvalidJsonValue {
+    /// Index of the value's row in the array being converted. `None` when the
+    /// value is a child value of a list or map that none of its rows reference,
+    /// as in a sliced list.
+    index: Option<usize>,
+    /// Field names from the array being converted down to the JSON field,
+    /// innermost first. List items and map entries add no name.
+    field_names: Vec<String>,
+    /// Position of the value within each enclosing list or map row, innermost
+    /// first.
+    element_positions: Vec<usize>,
+    parser_error: String,
+}
+
+impl InvalidJsonValue {
+    fn into_unlocated_error(self) -> ArrowError {
+        ArrowError::InvalidArgumentError(format!("Failed to encode JSON: {}", self.parser_error))
+    }
+
+    /// Locate a value of a list's child array in the list's own rows.
+    fn in_list<O: OffsetSizeTrait>(mut self, offsets: &OffsetBuffer<O>) -> Self {
+        self.index = self.index.and_then(|value_index| {
+            let value_index = O::usize_as(value_index);
+            // The row holding a value is the last row starting at or before it;
+            // empty rows before it start at the same offset.
+            let row = offsets
+                .partition_point(|offset| *offset <= value_index)
+                .checked_sub(1)?;
+            if row + 1 >= offsets.len() {
+                return None;
+            }
+            self.element_positions
+                .push((value_index - offsets[row]).as_usize());
+            Some(row)
+        });
+        self
+    }
+
+    fn in_fixed_size_list(mut self, size: usize) -> Self {
+        // A fixed-size list's child array holds exactly `size` values per row.
+        self.index = self.index.map(|value_index| {
+            self.element_positions.push(value_index % size);
+            value_index / size
+        });
+        self
+    }
+
+    fn into_located_error(mut self, direction: &str, column_name: &str) -> ArrowError {
+        self.field_names.push(column_name.to_string());
+        let field_path = self
+            .field_names
+            .iter()
+            .rev()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(".");
+        let location = match self.index {
+            Some(row) if self.element_positions.is_empty() => {
+                format!("at input batch row {row}")
+            }
+            Some(row) => {
+                self.element_positions.reverse();
+                format!(
+                    "at input batch row {row}, list element positions {:?}",
+                    self.element_positions
+                )
+            }
+            None => "in list values not referenced by any input batch row".to_string(),
+        };
+        ArrowError::InvalidArgumentError(format!(
+            "Failed to {direction} JSON in field '{field_path}' {location}: {}",
+            self.parser_error
+        ))
+    }
+
+    /// The error for a value of a top-level column, which has a row but no
+    /// enclosing field to name.
+    fn into_row_error(self, direction: &str) -> ArrowError {
+        let row = self
+            .index
+            .map_or(String::new(), |row| format!(" in row {row}"));
+        ArrowError::InvalidArgumentError(format!(
+            "Failed to {direction} JSON{row}: {}",
+            self.parser_error
+        ))
+    }
+}
+
+#[derive(Debug)]
+enum JsonConversionError {
+    Arrow(ArrowError),
+    InvalidJson(InvalidJsonValue),
+}
+
+impl From<ArrowError> for JsonConversionError {
+    fn from(error: ArrowError) -> Self {
+        Self::Arrow(error)
+    }
+}
+
+impl From<InvalidJsonValue> for JsonConversionError {
+    fn from(error: InvalidJsonValue) -> Self {
+        Self::InvalidJson(error)
+    }
+}
+
+impl JsonConversionError {
+    fn map_invalid_json(self, f: impl FnOnce(InvalidJsonValue) -> InvalidJsonValue) -> Self {
+        match self {
+            Self::InvalidJson(value) => Self::InvalidJson(f(value)),
+            error => error,
+        }
+    }
+
+    fn in_struct_field(self, field_name: &str) -> Self {
+        self.map_invalid_json(|mut value| {
+            value.field_names.push(field_name.to_string());
+            value
+        })
+    }
+
+    fn into_arrow_error(self, direction: &str, column_name: &str) -> ArrowError {
+        match self {
+            Self::Arrow(error) => error,
+            Self::InvalidJson(value) => value.into_located_error(direction, column_name),
+        }
+    }
+}
+
 fn convert_json_array<F>(
     field: &ArrowField,
     array: &ArrayRef,
     convert_leaf: &F,
-) -> Result<(ArrowField, ArrayRef, bool), ArrowError>
+) -> Result<(ArrowField, ArrayRef, bool), JsonConversionError>
 where
-    F: Fn(&ArrowField, &ArrayRef) -> Result<Option<(ArrowField, ArrayRef)>, ArrowError>,
+    F: Fn(&ArrowField, &ArrayRef) -> Result<Option<(ArrowField, ArrayRef)>, JsonConversionError>,
 {
     if let Some((field, array)) = convert_leaf(field, array)? {
         return Ok((field, array, true));
@@ -479,7 +695,8 @@ where
 
             for (field, column) in fields.iter().zip(struct_array.columns()) {
                 let (new_field, new_column, field_changed) =
-                    convert_json_array(field, column, convert_leaf)?;
+                    convert_json_array(field, column, convert_leaf)
+                        .map_err(|e| e.in_struct_field(field.name()))?;
                 changed |= field_changed;
                 new_fields.push(Arc::new(new_field));
                 new_columns.push(new_column);
@@ -498,7 +715,8 @@ where
         DataType::List(item) => {
             let list_array: &ListArray = array.as_list();
             let (new_item, new_values, changed) =
-                convert_json_array(item, list_array.values(), convert_leaf)?;
+                convert_json_array(item, list_array.values(), convert_leaf)
+                    .map_err(|e| e.map_invalid_json(|value| value.in_list(list_array.offsets())))?;
             if changed {
                 let new_field =
                     field_with_data_type(field, DataType::List(Arc::new(new_item.clone())));
@@ -516,7 +734,8 @@ where
         DataType::LargeList(item) => {
             let list_array: &LargeListArray = array.as_list();
             let (new_item, new_values, changed) =
-                convert_json_array(item, list_array.values(), convert_leaf)?;
+                convert_json_array(item, list_array.values(), convert_leaf)
+                    .map_err(|e| e.map_invalid_json(|value| value.in_list(list_array.offsets())))?;
             if changed {
                 let new_field =
                     field_with_data_type(field, DataType::LargeList(Arc::new(new_item.clone())));
@@ -534,7 +753,9 @@ where
         DataType::FixedSizeList(item, size) => {
             let list_array: &FixedSizeListArray = array.as_fixed_size_list();
             let (new_item, new_values, changed) =
-                convert_json_array(item, list_array.values(), convert_leaf)?;
+                convert_json_array(item, list_array.values(), convert_leaf).map_err(|e| {
+                    e.map_invalid_json(|value| value.in_fixed_size_list(*size as usize))
+                })?;
             if changed {
                 let new_field = field_with_data_type(
                     field,
@@ -559,7 +780,8 @@ where
                 .expect("DataType::Map array must be MapArray");
             let entries_array = Arc::new(map_array.entries().clone()) as ArrayRef;
             let (new_entries, new_entries_array, changed) =
-                convert_json_array(entries, &entries_array, convert_leaf)?;
+                convert_json_array(entries, &entries_array, convert_leaf)
+                    .map_err(|e| e.map_invalid_json(|value| value.in_list(map_array.offsets())))?;
             if changed {
                 let entries_struct = new_entries_array
                     .as_any()
@@ -589,10 +811,14 @@ where
 fn convert_arrow_json_array(
     field: &ArrowField,
     array: &ArrayRef,
-) -> Result<(ArrowField, ArrayRef, bool), ArrowError> {
+) -> Result<(ArrowField, ArrayRef, bool), JsonConversionError> {
     convert_json_array(field, array, &|field, array| {
         if is_arrow_json_field(field) {
-            let json_array = JsonArray::try_from(array.clone())?;
+            let json_array = match array.data_type() {
+                DataType::Utf8 => encode_json_text_array(array.as_string::<i32>())?,
+                DataType::LargeUtf8 => encode_json_text_array(array.as_string::<i64>())?,
+                _ => JsonArray::try_from(array.clone())?,
+            };
             Ok(Some((
                 arrow_json_to_lance_json(field),
                 Arc::new(json_array.into_inner()) as ArrayRef,
@@ -606,12 +832,13 @@ fn convert_arrow_json_array(
 fn convert_lance_json_array(
     field: &ArrowField,
     array: &ArrayRef,
-) -> Result<(ArrowField, ArrayRef, bool), ArrowError> {
+) -> Result<(ArrowField, ArrayRef, bool), JsonConversionError> {
     convert_json_array(field, array, &|field, array| {
         if is_json_field(field) {
+            let decoded = decode_jsonb_array::<i32>(array.as_binary())?;
             Ok(Some((
                 lance_json_to_arrow_json(field),
-                Arc::new(decode_jsonb_array::<i32>(array.as_binary())) as ArrayRef,
+                Arc::new(decoded) as ArrayRef,
             )))
         } else {
             Ok(None)
@@ -630,7 +857,8 @@ pub fn convert_lance_json_to_arrow(
 
     for (i, field) in schema.fields().iter().enumerate() {
         let column = batch.column(i);
-        let (new_field, new_column, changed) = convert_lance_json_array(field, column)?;
+        let (new_field, new_column, changed) = convert_lance_json_array(field, column)
+            .map_err(|e| e.into_arrow_error("decode", field.name()))?;
 
         needs_conversion |= changed;
         new_fields.push(new_field);
@@ -650,6 +878,11 @@ pub fn convert_lance_json_to_arrow(
 }
 
 /// Convert a RecordBatch with Arrow JSON columns to Lance JSON format (JSONB)
+///
+/// A value that is not valid JSON fails the conversion. The error names the
+/// value's field path and its row index within `batch` (not a dataset row ID),
+/// and, for a value inside lists or maps, its position in each of them,
+/// outermost first, followed by the parser's error.
 pub fn convert_json_columns(
     batch: &arrow_array::RecordBatch,
 ) -> Result<arrow_array::RecordBatch, ArrowError> {
@@ -660,7 +893,8 @@ pub fn convert_json_columns(
 
     for (i, field) in schema.fields().iter().enumerate() {
         let column = batch.column(i);
-        let (new_field, new_column, changed) = convert_arrow_json_array(field, column)?;
+        let (new_field, new_column, changed) = convert_arrow_json_array(field, column)
+            .map_err(|e| e.into_arrow_error("encode", field.name()))?;
 
         needs_conversion |= changed;
         new_fields.push(new_field);
@@ -682,6 +916,8 @@ pub fn convert_json_columns(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow_buffer::{OffsetBuffer, ScalarBuffer};
+    use rstest::rstest;
 
     #[test]
     fn test_json_field_creation() {
@@ -765,8 +1001,8 @@ mod tests {
 
         assert_eq!(&from_text.to_jsonb().unwrap(), jsonb.as_binary::<i64>());
         assert_eq!(&from_jsonb.to_jsonb().unwrap(), jsonb.as_binary::<i64>());
-        assert_eq!(&from_text.to_text(), &text);
-        let decoded = from_jsonb.to_text();
+        assert_eq!(&from_text.try_to_text().unwrap(), &text);
+        let decoded = from_jsonb.try_to_text().unwrap();
         let decoded = decoded.as_string::<i64>();
         assert_eq!(decoded.value(0), r#"{"a":1}"#);
         assert!(decoded.is_null(1));
@@ -818,7 +1054,7 @@ mod tests {
             .unwrap();
         for i in 0..binary_array.len() {
             let jsonb_bytes = binary_array.value(i);
-            let decoded = decode_json(jsonb_bytes);
+            let decoded = try_decode_json(jsonb_bytes).unwrap();
             assert!(decoded.contains("name"));
         }
     }
@@ -881,7 +1117,7 @@ mod tests {
             .as_any()
             .downcast_ref::<LargeBinaryArray>()
             .unwrap();
-        assert!(decode_json(extra.value(0)).contains("h264"));
+        assert!(try_decode_json(extra.value(0)).unwrap().contains("h264"));
         assert!(extra.is_null(1));
 
         let logical = convert_lance_json_to_arrow(&converted).unwrap();
@@ -1058,7 +1294,7 @@ mod tests {
         ])
         .unwrap();
 
-        let arrow_json = json_array.to_arrow_json();
+        let arrow_json = json_array.try_to_arrow_json().unwrap();
         assert_eq!(arrow_json.len(), 3);
         assert!(!arrow_json.is_null(0));
         assert!(arrow_json.is_null(1));
@@ -1460,44 +1696,207 @@ mod tests {
         assert!(!is_arrow_json_field(&field3));
     }
 
-    #[test]
-    fn test_convert_json_columns_invalid_json_utf8() {
-        // Test error propagation when converting invalid JSON (Utf8)
-        let invalid_json = StringArray::from(vec![Some("invalid json {")]);
+    fn arrow_json_field(name: &str, data_type: DataType) -> ArrowField {
+        ArrowField::new(name, data_type, true).with_metadata(
+            [(
+                ARROW_EXT_NAME_KEY.to_string(),
+                ARROW_JSON_EXT_NAME.to_string(),
+            )]
+            .into(),
+        )
+    }
 
-        let mut field = ArrowField::new("data", DataType::Utf8, false);
-        let mut metadata = std::collections::HashMap::new();
-        metadata.insert(
-            ARROW_EXT_NAME_KEY.to_string(),
-            ARROW_JSON_EXT_NAME.to_string(),
+    fn single_column_batch(field: ArrowField, column: ArrayRef) -> RecordBatch {
+        RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![column]).unwrap()
+    }
+
+    fn top_level_utf8_batch() -> RecordBatch {
+        let values: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("{}"),
+            None,
+            Some("invalid json {"),
+        ]));
+        let schema = Arc::new(Schema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            arrow_json_field("data", DataType::Utf8),
+        ]));
+        let ids: ArrayRef = Arc::new(arrow_array::Int32Array::from(vec![1, 2, 3]));
+        RecordBatch::try_new(schema, vec![ids, values]).unwrap()
+    }
+
+    fn top_level_large_utf8_batch() -> RecordBatch {
+        let values: ArrayRef = Arc::new(LargeStringArray::from(vec![None, Some("invalid json {")]));
+        single_column_batch(arrow_json_field("data", DataType::LargeUtf8), values)
+    }
+
+    fn struct_batch() -> RecordBatch {
+        let doc = Arc::new(arrow_json_field("doc", DataType::Utf8));
+        let values: ArrayRef =
+            Arc::new(StringArray::from(vec![Some("{}"), Some("invalid json {")]));
+        let meta = StructArray::new(Fields::from(vec![doc]), vec![values], None);
+        single_column_batch(
+            ArrowField::new("meta", meta.data_type().clone(), true),
+            Arc::new(meta),
+        )
+    }
+
+    fn list_of_struct_batch() -> RecordBatch {
+        let item_fields = Fields::from(vec![
+            ArrowField::new("uri", DataType::Utf8, true),
+            arrow_json_field("extra", DataType::Utf8),
+        ]);
+        let items = StructArray::new(
+            item_fields.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["a", "b", "c"])) as ArrayRef,
+                Arc::new(StringArray::from(vec![
+                    Some("{}"),
+                    None,
+                    Some("invalid json {"),
+                ])),
+            ],
+            None,
         );
-        field.set_metadata(metadata);
+        // Row 1 is an empty list, so the failing value is the second element of row 2.
+        let media = ListArray::new(
+            Arc::new(ArrowField::new("item", DataType::Struct(item_fields), true)),
+            OffsetBuffer::new(ScalarBuffer::from(vec![0, 1, 1, 3])),
+            Arc::new(items),
+            None,
+        );
+        single_column_batch(
+            ArrowField::new("media", media.data_type().clone(), true),
+            Arc::new(media),
+        )
+    }
 
-        let schema = Arc::new(Schema::new(vec![field]));
-        let batch = RecordBatch::try_new(schema, vec![Arc::new(invalid_json) as ArrayRef]).unwrap();
+    fn nested_large_list_batch() -> RecordBatch {
+        let leaf = Arc::new(arrow_json_field("item", DataType::Utf8));
+        let inner = LargeListArray::new(
+            leaf,
+            OffsetBuffer::new(ScalarBuffer::from(vec![0i64, 1, 3])),
+            Arc::new(StringArray::from(vec!["1", "2", "invalid json {"])),
+            None,
+        );
+        let outer = LargeListArray::new(
+            Arc::new(ArrowField::new("item", inner.data_type().clone(), true)),
+            OffsetBuffer::new(ScalarBuffer::from(vec![0i64, 0, 2])),
+            Arc::new(inner),
+            None,
+        );
+        single_column_batch(
+            ArrowField::new("matrix", outer.data_type().clone(), true),
+            Arc::new(outer),
+        )
+    }
 
-        let result = convert_json_columns(&batch);
-        assert!(result.is_err());
+    fn fixed_size_list_batch() -> RecordBatch {
+        let pairs = FixedSizeListArray::new(
+            Arc::new(arrow_json_field("item", DataType::Utf8)),
+            2,
+            Arc::new(StringArray::from(vec!["1", "2", "3", "invalid json {"])),
+            None,
+        );
+        single_column_batch(
+            ArrowField::new("pairs", pairs.data_type().clone(), true),
+            Arc::new(pairs),
+        )
+    }
+
+    fn map_batch() -> RecordBatch {
+        let entry_fields = Fields::from(vec![
+            ArrowField::new("key", DataType::Utf8, false),
+            arrow_json_field("value", DataType::Utf8),
+        ]);
+        let entries = StructArray::new(
+            entry_fields.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["a", "b", "c"])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["1", "2", "invalid json {"])),
+            ],
+            None,
+        );
+        let attrs = MapArray::new(
+            Arc::new(ArrowField::new(
+                "entries",
+                DataType::Struct(entry_fields),
+                false,
+            )),
+            OffsetBuffer::new(ScalarBuffer::from(vec![0, 2, 3])),
+            entries,
+            None,
+            false,
+        );
+        single_column_batch(
+            ArrowField::new("attrs", attrs.data_type().clone(), true),
+            Arc::new(attrs),
+        )
+    }
+
+    fn unreferenced_list_value_batch() -> RecordBatch {
+        // A sliced list keeps every child value, including ones no row references.
+        let tags = ListArray::new(
+            Arc::new(arrow_json_field("item", DataType::Utf8)),
+            OffsetBuffer::new(ScalarBuffer::from(vec![1, 2, 3])),
+            Arc::new(StringArray::from(vec!["invalid json {", "1", "2"])),
+            None,
+        );
+        single_column_batch(
+            ArrowField::new("tags", tags.data_type().clone(), true),
+            Arc::new(tags),
+        )
+    }
+
+    #[rstest]
+    #[case::top_level_utf8(top_level_utf8_batch(), "field 'data' at input batch row 2")]
+    #[case::top_level_large_utf8(top_level_large_utf8_batch(), "field 'data' at input batch row 1")]
+    #[case::struct_child(struct_batch(), "field 'meta.doc' at input batch row 1")]
+    #[case::list_of_struct(
+        list_of_struct_batch(),
+        "field 'media.extra' at input batch row 2, list element positions [1]"
+    )]
+    #[case::nested_large_list(
+        nested_large_list_batch(),
+        "field 'matrix' at input batch row 1, list element positions [1, 1]"
+    )]
+    #[case::fixed_size_list(
+        fixed_size_list_batch(),
+        "field 'pairs' at input batch row 1, list element positions [1]"
+    )]
+    #[case::map_value(
+        map_batch(),
+        "field 'attrs.value' at input batch row 1, list element positions [0]"
+    )]
+    #[case::unreferenced_list_value(
+        unreferenced_list_value_batch(),
+        "field 'tags' in list values not referenced by any input batch row"
+    )]
+    fn test_convert_json_columns_invalid_json_location(
+        #[case] batch: RecordBatch,
+        #[case] location: &str,
+    ) {
+        let parser_error = encode_json("invalid json {").unwrap_err().to_string();
+
+        let error = convert_json_columns(&batch).unwrap_err();
+
+        assert!(
+            matches!(error, ArrowError::InvalidArgumentError(_)),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            format!("Invalid argument error: Failed to encode JSON in {location}: {parser_error}")
+        );
     }
 
     #[test]
-    fn test_convert_json_columns_invalid_json_large_utf8() {
-        // Test error propagation when converting invalid JSON (LargeUtf8)
-        let invalid_json = LargeStringArray::from(vec![Some("invalid json {")]);
-
-        let mut field = ArrowField::new("data", DataType::LargeUtf8, false);
-        let mut metadata = std::collections::HashMap::new();
-        metadata.insert(
-            ARROW_EXT_NAME_KEY.to_string(),
-            ARROW_JSON_EXT_NAME.to_string(),
+    fn test_json_array_invalid_json_keeps_parser_error() {
+        let parser_error = encode_json("invalid json {").unwrap_err().to_string();
+        let error = JsonArray::try_from(StringArray::from(vec!["invalid json {"])).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("Invalid argument error: Failed to encode JSON: {parser_error}")
         );
-        field.set_metadata(metadata);
-
-        let schema = Arc::new(Schema::new(vec![field]));
-        let batch = RecordBatch::try_new(schema, vec![Arc::new(invalid_json) as ArrayRef]).unwrap();
-
-        let result = convert_json_columns(&batch);
-        assert!(result.is_err());
     }
 
     #[test]
@@ -1517,21 +1916,90 @@ mod tests {
         // We don't assert on the result as the behavior depends on the jsonb library
     }
 
+    /// Bytes that are not a JSONB value fail the Result-returning read paths
+    /// with the field and row named, instead of coming back as a cell that is
+    /// not JSON. A blank value stays `null`.
+    #[test]
+    fn test_convert_lance_json_to_arrow_rejects_invalid_jsonb() {
+        let good = encode_json(r#"{"a":"hello world"}"#).unwrap();
+        let truncated = good[..12].to_vec();
+        let unreadable = [0xFFu8, 0xFE, 0x00];
+        let batch_of = |values: Vec<Option<&[u8]>>| {
+            let schema = Arc::new(Schema::new(vec![json_field("j", true)]));
+            RecordBatch::try_new(
+                schema,
+                vec![Arc::new(LargeBinaryArray::from(values)) as ArrayRef],
+            )
+            .unwrap()
+        };
+
+        let converted =
+            convert_lance_json_to_arrow(&batch_of(vec![Some(good.as_slice()), Some(&[])])).unwrap();
+        let texts = converted.column(0).as_string::<i32>();
+        assert_eq!(texts.value(0), r#"{"a":"hello world"}"#);
+        assert_eq!(texts.value(1), "null");
+
+        for (values, row) in [
+            (
+                vec![Some(good.as_slice()), Some(truncated.as_slice())],
+                "row 1",
+            ),
+            (vec![Some(unreadable.as_slice())], "row 0"),
+        ] {
+            let err = convert_lance_json_to_arrow(&batch_of(values)).unwrap_err();
+            assert!(
+                matches!(err, ArrowError::InvalidArgumentError(_)),
+                "{err:?}"
+            );
+            let message = err.to_string();
+            assert!(
+                message.contains("field 'j'") && message.contains(row),
+                "{message}"
+            );
+        }
+
+        // Inside a list, the error also names the element's position.
+        let item = json_field("item", true);
+        let schema = Arc::new(Schema::new(vec![ArrowField::new(
+            "docs",
+            DataType::List(Arc::new(item.clone())),
+            true,
+        )]));
+        let list = ListArray::new(
+            Arc::new(item),
+            OffsetBuffer::from_lengths([2]),
+            Arc::new(LargeBinaryArray::from(vec![
+                Some(good.as_slice()),
+                Some(truncated.as_slice()),
+            ])) as ArrayRef,
+            None,
+        );
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(list) as ArrayRef]).unwrap();
+        let message = convert_lance_json_to_arrow(&batch).unwrap_err().to_string();
+        assert!(
+            message.contains("field 'docs'")
+                && message.contains("row 0")
+                && message.contains("[1]"),
+            "{message}"
+        );
+    }
+
     #[test]
     fn test_decode_json_on_various_inputs() {
-        // Test decode_json with various inputs
         let valid_jsonb = encode_json(r#"{"key": "value"}"#).unwrap();
-        let decoded = decode_json(&valid_jsonb);
-        assert!(decoded.contains("key"));
+        assert!(try_decode_json(&valid_jsonb).unwrap().contains("key"));
+        assert!(decode_json_lossy(&valid_jsonb).contains("key"));
 
-        // Empty bytes - jsonb library handles this gracefully
-        let decoded_empty = decode_json(&[]);
-        // Just verify it doesn't panic
-        let _ = decoded_empty;
+        // Empty bytes are a blank row.
+        assert_eq!(try_decode_json(&[]).unwrap(), "null");
+        assert_eq!(decode_json_lossy(&[]), "null");
 
-        // Random bytes - jsonb library handles this gracefully
-        let decoded_random = decode_json(&[0xFF, 0xFE, 0x00]);
-        // Just verify it doesn't panic
-        let _ = decoded_random;
+        // Bytes that are not JSONB: an error, or the bytes as text.
+        let random = [0xFF, 0xFE, 0x00];
+        assert!(matches!(
+            try_decode_json(&random),
+            Err(ArrowError::InvalidArgumentError(_))
+        ));
+        assert_eq!(decode_json_lossy(&random), "\u{FFFD}\u{FFFD}\u{0}");
     }
 }

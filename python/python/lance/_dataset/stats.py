@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, TypedDict
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, TypedDict
 
 import pyarrow as pa
 
@@ -27,7 +27,8 @@ class FieldStatistics:
 class DataStatistics:
     """Statistics about the data in the dataset"""
 
-    fields: FieldStatistics  #: Statistics about the fields in the dataset
+    fields: List[FieldStatistics]  #: Encoded page-buffer bytes for each field
+    referenced_blob_object_bytes: Optional[int] = None
 
 
 class DatasetStats(TypedDict):
@@ -47,8 +48,8 @@ class FragmentColumnLayoutStats(TypedDict):
     #: Number of schema fields each data file holds, in the fragment's file order.
     fields_per_file: List[int]
     #: Share of the fragment's field slots holding no live data (tombstoned by a
-    #: column update, or left by a dropped column). Spilled row lineage is not
-    #: counted. A fragment rewrite reclaims these slots.
+    #: column update or repack, or left by a dropped column). Spilled row
+    #: lineage is not counted. A fragment rewrite reclaims these slots.
     dead_slot_ratio: float
     #: Data overlay files attached to the fragment.
     overlay_count: int
@@ -84,11 +85,64 @@ class LanceStats:
         index_stats = json.loads(self._ds.index_statistics(index_name))
         return index_stats
 
-    def data_stats(self) -> DataStatistics:
+    def data_stats(self, *, include_blob_objects: bool = False) -> DataStatistics:
         """
-        Statistics about the data in the dataset.
+        Return field storage statistics for this snapshot.
+
+        With ``include_blob_objects=True``, also report the full lengths of distinct
+        Lance-owned Blob v2 objects referenced by live rows. A shared pack counts
+        once, including its unused space. Inline payloads are stored inside data
+        files and external objects are excluded. Objects reached through separately
+        configured storage clients can count separately.
+
+        This option scans blob descriptors, may spill object keys to disk, and
+        requests each object's length. The default leaves
+        ``referenced_blob_object_bytes`` unset and only reads field statistics.
+        Neither measure includes all dataset files or retained versions.
+
+        Examples
+        --------
+        >>> import tempfile
+        >>> from pathlib import Path
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> with tempfile.TemporaryDirectory() as tmp:
+        ...     ds = lance.write_dataset(pa.table({"id": [1]}), Path(tmp) / "items")
+        ...     stats = ds.stats.data_stats(include_blob_objects=True)
+        ...     stats.referenced_blob_object_bytes
+        0
         """
-        return self._ds.data_stats()
+        return self._ds.data_stats(include_blob_objects=include_blob_objects)
+
+    def column_value_range(self, column: str) -> Optional[Tuple[Any, Any]]:
+        """
+        Global ``[min, max]`` for ``column`` from its ZoneMap index.
+
+        The range is read from index metadata and does not scan data. It is a
+        superset of live values: deletion vectors can only make it wider.
+        Bounds Python can represent exactly are returned as Python scalars.
+        A bound that would lose precision, such as ``time64[ns]``, stays a
+        PyArrow scalar so callers cannot prune a matching row.
+
+        Parameters
+        ----------
+        column : str
+            Column to bound. The column must exist in the dataset schema.
+
+        Returns
+        -------
+        tuple or None
+            ``(min, max)``, or ``None`` when no sound bound exists: the column
+            has no ZoneMap index, some live fragment is not covered, a data
+            overlay committed after a segment was built, or the column
+            contains NaN.
+
+        Raises
+        ------
+        ValueError
+            If ``column`` is not in the dataset schema.
+        """
+        return self._ds.column_value_range(column)
 
     def zone_statistics(self, index_name: str) -> pa.Table:
         """

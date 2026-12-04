@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use lance_core::ROW_ADDR;
 use lance_core::cache::{
     CacheBackend, CacheCodec, CacheEntry, InternalCacheKey, QuickCacheBackend,
 };
@@ -11,7 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 /// pulled from the posting file so we can assert that the stats path is
 /// O(1) in num_unique_tokens.
 #[derive(Debug, Default)]
-struct PostingMetadataCounter {
+pub(super) struct PostingMetadataCounter {
+    docs_opened: AtomicUsize,
     rows_read: std::sync::atomic::AtomicUsize,
     metadata_rows_read: std::sync::atomic::AtomicUsize,
     posting_rows_read: std::sync::atomic::AtomicUsize,
@@ -29,7 +31,7 @@ impl PostingMetadataCounter {
         self.metadata_rows_read
             .load(std::sync::atomic::Ordering::Relaxed)
     }
-    fn posting_rows_read(&self) -> usize {
+    pub(super) fn posting_rows_read(&self) -> usize {
         self.posting_rows_read
             .load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -125,10 +127,10 @@ impl IndexReader for CountingPostingReader {
 }
 
 #[derive(Debug)]
-struct CountingStore {
-    inner: Arc<dyn IndexStore>,
-    posting_file: String,
-    counter: Arc<PostingMetadataCounter>,
+pub(super) struct CountingStore {
+    pub(super) inner: Arc<dyn IndexStore>,
+    pub(super) posting_file: String,
+    pub(super) counter: Arc<PostingMetadataCounter>,
 }
 
 impl DeepSizeOf for CountingStore {
@@ -175,6 +177,9 @@ impl IndexStore for CountingStore {
         self.inner.new_index_file(name, schema).await
     }
     async fn open_index_file(&self, name: &str) -> Result<Arc<dyn IndexReader>> {
+        if name == doc_file_path(0) {
+            self.counter.docs_opened.fetch_add(1, Ordering::Relaxed);
+        }
         let reader = self.inner.open_index_file(name).await?;
         if name == self.posting_file {
             Ok(Arc::new(CountingPostingReader {
@@ -347,7 +352,7 @@ async fn load_counted_v3_index(
             Utf8,
             ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7"]
         ),
-        (ROW_ID, UInt64, [0, 1, 2, 3, 4, 5, 6, 7])
+        (ROW_ADDR, UInt64, [0, 1, 2, 3, 4, 5, 6, 7])
     )
     .unwrap();
     let params = InvertedIndexParams::default()
@@ -1663,4 +1668,103 @@ fn test_legacy_per_doc_positions_deep_size_counts_only_referenced_slice() {
         wrapped < full_backing / 4,
         "Positions deep_size_of {wrapped}B must not count the {full_backing}B shared buffer"
     );
+}
+
+#[rstest::rstest]
+#[case::tokens_10(10)]
+#[case::tokens_1000(1000)]
+#[tokio::test]
+async fn test_scan_term_statistics_read_only_target_lengths(#[case] num_tokens: usize) {
+    let (index, counter, _tmpdir) = load_counted_v2_index(num_tokens, LanceCache::no_cache()).await;
+    counter.docs_opened.store(0, Ordering::Relaxed);
+    let frequencies = read_inverted_term_frequencies(index.store.as_ref(), &["t0", "T0", "absent"])
+        .await
+        .unwrap();
+    assert_eq!(frequencies, [Some(1), Some(0), Some(0)]);
+    assert_eq!(counter.read_range_calls(), 1);
+    assert_eq!(counter.rows_read(), 1);
+    assert_eq!(counter.metadata_rows_read(), 1);
+    assert_eq!(counter.posting_rows_read(), 0);
+    assert_eq!(counter.docs_opened.load(Ordering::Relaxed), 0);
+}
+
+#[rstest::rstest]
+#[case::empty(true)]
+#[case::multiple_partitions(false)]
+#[tokio::test]
+async fn test_scan_corpus_statistics_stream_partition_union(#[case] is_empty: bool) {
+    let directory = TempObjDir::default();
+    let store = LanceIndexStore::new(
+        ObjectStore::local().into(),
+        directory.clone(),
+        Arc::new(LanceCache::no_cache()),
+    );
+    let format = TokenSetFormat::default();
+    let partitions = [
+        (1, vec![2], vec!["shared"], vec![vec![(0, 2)]]),
+        (
+            2,
+            vec![2, 1],
+            vec!["other", "shared"],
+            vec![vec![(0, 1), (1, 1)], vec![(0, 1)]],
+        ),
+    ];
+    let partitions = partitions.into_iter().filter(|_| !is_empty);
+    let mut ids = Vec::new();
+    for (id, docs, tokens, postings) in partitions {
+        ids.push(id);
+        let mut builder = InnerBuilder::new(id, false, format);
+        for (row, len) in docs.into_iter().enumerate() {
+            builder.docs.append(row as u64, len);
+        }
+        for (token, docs) in tokens.into_iter().zip(postings) {
+            builder.tokens.get_or_add(token);
+            let mut list = PostingListBuilder::new(false);
+            for (doc, count) in docs {
+                list.add(doc, PositionRecorder::Count(count));
+            }
+            builder.posting_lists.push(list);
+        }
+        builder.write(&store).await.unwrap();
+    }
+    let mut writer = store
+        .new_index_file(METADATA_FILE, Arc::new(Schema::empty()))
+        .await
+        .unwrap();
+    writer
+        .finish_with_metadata(HashMap::from([
+            (
+                "partitions".to_owned(),
+                serde_json::to_string(&ids).unwrap(),
+            ),
+            (
+                "params".to_owned(),
+                serde_json::to_string(&InvertedIndexParams::default()).unwrap(),
+            ),
+            (TOKEN_SET_FORMAT_KEY.to_owned(), format.to_string()),
+        ]))
+        .await
+        .unwrap();
+
+    let corpus = read_inverted_scan_summary(&store).await.unwrap();
+    if is_empty {
+        assert_eq!(corpus.num_documents, 0);
+        assert_eq!(corpus.vocab_size, Some(0));
+        assert_eq!(corpus.total_postings, Some(0));
+        assert_eq!(corpus.avg_document_length, None);
+        let frequencies = read_inverted_term_frequencies(&store, &["missing"])
+            .await
+            .unwrap();
+        assert_eq!(frequencies, [Some(0)]);
+        return;
+    }
+    assert_eq!(corpus.document_granularity, Some(DocumentGranularity::Row));
+    assert_eq!(corpus.num_documents, 3);
+    assert_eq!(corpus.vocab_size, Some(2));
+    assert_eq!(corpus.total_postings, Some(4));
+    assert_eq!(corpus.avg_document_length, Some(5.0 / 3.0));
+    let frequencies = read_inverted_term_frequencies(&store, &["other", "shared", "missing"])
+        .await
+        .unwrap();
+    assert_eq!(frequencies, [Some(2), Some(2), Some(0)]);
 }

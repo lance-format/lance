@@ -9,10 +9,100 @@ use crate::blob::blob_v2_layout;
 use crate::dataset::mem_wal::test_util::failing_memory_store;
 use crate::dataset::mem_wal::wal::WalTailer;
 use crate::dataset::mem_wal::write::test_support::*;
-use arrow_array::{Array, Float32Array, StructArray, UInt8Array, UInt32Array};
+use arrow_array::types::Int8Type;
+use arrow_array::{
+    Array, ArrayRef, DictionaryArray, Float32Array, StructArray, UInt8Array, UInt32Array,
+};
+use lance_arrow::FixedSizeListArrayExt;
 use lance_core::datatypes::{BlobKind, BlobV2Layout};
-use object_store::ObjectStoreExt;
 use rstest::rstest;
+
+#[tokio::test]
+async fn test_dictionary_capacity_rejection_preserves_shared_blob_pack() {
+    let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
+    let shard_id = Uuid::new_v4();
+    let batch = |start, dictionary_start, payload: &[u8]| {
+        let blobs = (0..100)
+            .map(|_| BlobTestValue::Bytes(payload.to_vec()))
+            .collect::<Vec<_>>();
+        let batch = create_blob_v2_batch(start, &blobs);
+        let values = (dictionary_start..dictionary_start + 100)
+            .map(|i| format!("v{i}"))
+            .collect::<Vec<_>>();
+        let names = values
+            .iter()
+            .map(String::as_str)
+            .collect::<DictionaryArray<Int8Type>>();
+        let schema = batch.schema();
+        let mut fields = schema.fields().iter().cloned().collect::<Vec<_>>();
+        fields.push(Arc::new(arrow_schema::Field::new(
+            "name",
+            names.data_type().clone(),
+            true,
+        )));
+        let mut columns = batch.columns().to_vec();
+        columns.push(Arc::new(names) as ArrayRef);
+        RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap()
+    };
+    let first = batch(0, 0, b"first");
+    let writer = ShardWriter::open(
+        store.clone(),
+        base_path.clone(),
+        base_uri,
+        ShardWriterConfig {
+            shard_id,
+            durable_write: true,
+            max_wal_buffer_size: usize::MAX,
+            max_wal_flush_interval: Some(Duration::from_secs(60)),
+            ..Default::default()
+        },
+        first.schema(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    let (_, first_watcher) = writer.put_no_wait(vec![first]).await.unwrap();
+    let error = writer
+        .put_no_wait(vec![batch(100, 100, b"reject")])
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }));
+    assert!(error.to_string().contains("capacity of 128"));
+    // A capacity error must neither abandon the earlier pack nor poison the writer.
+    let (_, second_watcher) = writer
+        .put_no_wait(vec![batch(100, 0, b"later")])
+        .await
+        .unwrap();
+    let fence = writer.force_freeze_active().await.unwrap();
+    first_watcher.unwrap().wait().await.unwrap();
+    second_watcher.unwrap().wait().await.unwrap();
+    fence.wait().await.unwrap();
+
+    let entry = WalTailer::new(store.clone(), base_path.clone(), "", shard_id)
+        .read_entry(1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.batches.len(), 2);
+    let target = entry.target.unwrap();
+    let data_dir = target
+        .generation_path(&base_path, "", &shard_id)
+        .join(DATA_DIR);
+    let sidecars = blob_sidecars(store.as_ref(), &data_dir).await;
+    assert_eq!(sidecars.len(), 1);
+    let payload = store
+        .read_object(&sidecars[0])
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(
+        payload.as_ref(),
+        [b"first".repeat(100), b"later".repeat(100)].concat()
+    );
+    writer.close().await.unwrap();
+}
 
 #[tokio::test]
 async fn test_durable_blob_puts_share_pack_until_wal_flush() {
@@ -59,8 +149,7 @@ async fn test_durable_blob_puts_share_pack_until_wal_flush() {
     let sidecars = blob_sidecars(store.as_ref(), &data_dir).await;
     assert_eq!(sidecars.len(), 1, "both puts must share one packed object");
     let payload = store
-        .inner
-        .get(&sidecars[0])
+        .read_object(&sidecars[0])
         .await
         .unwrap()
         .bytes()
@@ -409,8 +498,7 @@ async fn test_blob_v2_target_is_reused_across_replay_and_flush() {
         }
 
         let first_wal = store
-            .inner
-            .head(&writer.wal_flusher.wal_appender().wal_entry_path(1))
+            .stat(&writer.wal_flusher.wal_appender().wal_entry_path(1))
             .await
             .unwrap();
         assert!(first_wal.size < 128 * 1024);
@@ -681,4 +769,384 @@ async fn test_blob_descriptor_filter_on_fresh_vector_scan() {
         .unwrap();
     assert_eq!(vector.try_into_batch().await.unwrap().num_rows(), 1);
     writer.close().await.unwrap();
+}
+
+/// Round-trip `batch` through Arrow IPC, the way a writer service receives it:
+/// the decoded columns all share the one allocation holding the message body.
+fn ipc_round_trip(batch: &RecordBatch) -> RecordBatch {
+    let mut bytes = Vec::new();
+    {
+        let mut writer =
+            arrow_ipc::writer::StreamWriter::try_new(&mut bytes, &batch.schema()).unwrap();
+        writer.write(batch).unwrap();
+        writer.finish().unwrap();
+    }
+    let mut reader =
+        arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None).unwrap();
+    reader.next().unwrap().unwrap()
+}
+
+/// Blob layouts the writer prepares differently: dedicated objects, a shared
+/// pack, inline bytes, a mix of nulls, empties and external URIs, and a blob
+/// nested in a struct next to an ordinary field.
+#[derive(Clone, Copy, Debug)]
+enum Layout {
+    Dedicated,
+    Packed,
+    Inline,
+    Mixed,
+    Nested,
+}
+
+const LAYOUT_ROWS: usize = 64;
+const LAYOUT_PAYLOAD: usize = 64 * 1024;
+
+/// A LAION-like batch (key, view-type caption, blob, vector) for `layout`.
+fn layout_batch(layout: Layout, external_uri: &str) -> RecordBatch {
+    use arrow_array::StringViewArray;
+    let (inline, dedicated) = match layout {
+        Layout::Dedicated => (4, 8),
+        Layout::Inline => (2 * LAYOUT_PAYLOAD, 4 * LAYOUT_PAYLOAD),
+        _ => (1024, 4 * LAYOUT_PAYLOAD),
+    };
+    let image = crate::blob::blob_field_with_options(
+        "image",
+        true,
+        crate::blob::BlobFieldOptions {
+            inline_size_threshold: Some(inline),
+            dedicated_size_threshold: std::num::NonZeroUsize::new(dedicated),
+        },
+    );
+    let mut blobs = crate::blob::BlobArrayBuilder::new(LAYOUT_ROWS);
+    for i in 0..LAYOUT_ROWS {
+        match (layout, i % 4) {
+            (Layout::Mixed, 1) => blobs.push_null().unwrap(),
+            (Layout::Mixed, 2) => blobs.push_empty().unwrap(),
+            (Layout::Mixed, 3) => blobs.push_uri(external_uri.to_string()).unwrap(),
+            _ => blobs.push_bytes(vec![i as u8; LAYOUT_PAYLOAD]).unwrap(),
+        }
+    }
+    let blobs = blobs.finish().unwrap();
+    let (image_field, image_column) = if matches!(layout, Layout::Nested) {
+        let note = Arc::new(arrow_schema::Field::new("note", DataType::Utf8, false));
+        let notes = Arc::new(arrow_array::StringArray::from_iter_values(
+            (0..LAYOUT_ROWS).map(|i| format!("note {i}")),
+        )) as ArrayRef;
+        let image = Arc::new(image);
+        let meta = StructArray::from(vec![(note.clone(), notes), (image.clone(), blobs)]);
+        (
+            arrow_schema::Field::new("meta", meta.data_type().clone(), false),
+            Arc::new(meta) as ArrayRef,
+        )
+    } else {
+        (image, blobs)
+    };
+    let id = arrow_schema::Field::new("id", DataType::Int32, false).with_metadata(
+        std::collections::HashMap::from([(
+            "lance-schema:unenforced-primary-key".to_string(),
+            "true".to_string(),
+        )]),
+    );
+    let caption = arrow_schema::Field::new("caption", DataType::Utf8View, false);
+    let vector = arrow_schema::Field::new(
+        "vector",
+        DataType::FixedSizeList(
+            Arc::new(arrow_schema::Field::new("item", DataType::Float32, true)),
+            2,
+        ),
+        false,
+    );
+    RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![id, caption, image_field, vector])),
+        vec![
+            Arc::new(arrow_array::Int32Array::from_iter_values(
+                0..LAYOUT_ROWS as i32,
+            )),
+            Arc::new(StringViewArray::from_iter_values(
+                (0..LAYOUT_ROWS).map(|i| format!("a caption long enough to leave the view {i}")),
+            )),
+            image_column,
+            Arc::new(
+                arrow_array::FixedSizeListArray::try_new_from_values(
+                    Float32Array::from_iter_values((0..LAYOUT_ROWS * 2).map(|v| v as f32)),
+                    2,
+                )
+                .unwrap(),
+            ),
+        ],
+    )
+    .unwrap()
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_prepared_batches_do_not_retain_dropped_payloads(
+    #[values(
+        Layout::Dedicated,
+        Layout::Packed,
+        Layout::Inline,
+        Layout::Mixed,
+        Layout::Nested
+    )]
+    layout: Layout,
+    #[values(false, true)] durable_write: bool,
+) {
+    let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
+    let external_dir = tempfile::tempdir().unwrap();
+    let external_path = external_dir.path().join("external.bin");
+    std::fs::write(&external_path, b"external").unwrap();
+    let batch = ipc_round_trip(&layout_batch(
+        layout,
+        &format!("file://{}", external_path.display()),
+    ));
+    let writer = ShardWriter::open(
+        store,
+        base_path,
+        base_uri,
+        ShardWriterConfig {
+            shard_id: Uuid::new_v4(),
+            durable_write,
+            ..Default::default()
+        },
+        batch.schema(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    writer.put(vec![batch.clone()]).await.unwrap();
+
+    // Inline payloads stay in the MemTable by design; every other layout
+    // drops its payloads and keeps a few KiB of keys, captions and pointers.
+    let payloads = LAYOUT_ROWS * LAYOUT_PAYLOAD;
+    let retained = writer.memory().retained_bytes();
+    let bound = if matches!(layout, Layout::Inline) {
+        2 * payloads
+    } else {
+        payloads / 16
+    };
+    assert!(retained < bound, "{layout:?}: retained {retained} bytes");
+
+    let scanned = writer.scan().await.unwrap().try_into_batch().await.unwrap();
+    for name in ["id", "caption", "vector"] {
+        assert_eq!(
+            scanned[name].as_ref(),
+            batch[name].as_ref(),
+            "{layout:?}: {name}"
+        );
+    }
+    if matches!(layout, Layout::Nested) {
+        let note = |b: &RecordBatch| {
+            b["meta"]
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .unwrap()
+                .column(0)
+                .clone()
+        };
+        assert_eq!(note(&scanned).as_ref(), note(&batch).as_ref());
+    }
+    writer.close().await.unwrap();
+}
+
+/// A caller that slices one large batch into several puts: each put must copy
+/// only its own rows, not the whole parent.
+#[tokio::test]
+async fn test_sliced_puts_copy_only_their_rows() {
+    let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
+    let batch = ipc_round_trip(&layout_batch(Layout::Packed, "unused"));
+    let writer = ShardWriter::open(
+        store,
+        base_path,
+        base_uri,
+        ShardWriterConfig {
+            shard_id: Uuid::new_v4(),
+            durable_write: true,
+            ..Default::default()
+        },
+        batch.schema(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    let quarter = LAYOUT_ROWS / 4;
+    for i in 0..4 {
+        writer
+            .put(vec![batch.slice(i * quarter, quarter)])
+            .await
+            .unwrap();
+    }
+    let retained = writer.memory().retained_bytes();
+    assert!(
+        retained < LAYOUT_ROWS * LAYOUT_PAYLOAD / 16,
+        "retained {retained} bytes"
+    );
+    let scanned = writer.scan().await.unwrap().try_into_batch().await.unwrap();
+    assert_eq!(scanned["id"].as_ref(), batch["id"].as_ref());
+    writer.close().await.unwrap();
+}
+
+#[test]
+fn test_batches_without_replaced_columns_are_not_copied() {
+    let batch = ipc_round_trip(&create_blob_v2_batch(0, &[BlobTestValue::Null]));
+    let prepared = own_prepared_columns(&batch, batch.clone()).unwrap();
+    for (before, after) in batch.columns().iter().zip(prepared.columns()) {
+        assert!(Arc::ptr_eq(before, after));
+    }
+}
+
+/// Largest allocation any buffer reachable from `data` keeps alive.
+fn largest_allocation(data: &arrow::array::ArrayData) -> usize {
+    let own = data
+        .buffers()
+        .iter()
+        .chain(data.nulls().map(|nulls| nulls.buffer()))
+        .map(|buffer| buffer.capacity().max(buffer.len()))
+        .max()
+        .unwrap_or(0);
+    data.child_data()
+        .iter()
+        .map(largest_allocation)
+        .fold(own, usize::max)
+}
+
+/// Columns that preparation passes through, view-type columns (also nested), and the
+/// non-blob children of a struct it rebuilds must all stop pointing into the
+/// input allocation once any column is replaced.
+#[test]
+fn test_replaced_batches_own_every_column() {
+    use arrow_array::{BinaryArray, Int32Array, StringViewArray};
+    const ROWS: usize = 16;
+    const PAYLOAD: usize = 64 * 1024;
+    let payload = BinaryArray::from_iter_values((0..ROWS).map(|i| vec![i as u8; PAYLOAD]));
+    let note = StringViewArray::from_iter_values(
+        (0..ROWS).map(|i| format!("a note long enough to leave the view {i}")),
+    );
+    let meta = StructArray::from(vec![
+        (
+            Arc::new(arrow_schema::Field::new(
+                "note",
+                arrow_schema::DataType::Utf8View,
+                false,
+            )),
+            Arc::new(note) as ArrayRef,
+        ),
+        (
+            Arc::new(arrow_schema::Field::new(
+                "payload",
+                arrow_schema::DataType::Binary,
+                false,
+            )),
+            Arc::new(payload.clone()) as ArrayRef,
+        ),
+    ]);
+    let caption = StringViewArray::from_iter_values(
+        (0..ROWS).map(|i| format!("a caption long enough to leave the view {i}")),
+    );
+    let input = ipc_round_trip(
+        &RecordBatch::try_from_iter(vec![
+            (
+                "id",
+                Arc::new(Int32Array::from_iter_values(0..ROWS as i32)) as ArrayRef,
+            ),
+            ("caption", Arc::new(caption) as ArrayRef),
+            ("meta", Arc::new(meta) as ArrayRef),
+            ("payload", Arc::new(payload) as ArrayRef),
+        ])
+        .unwrap(),
+    );
+    assert!(largest_allocation(&input["id"].to_data()) >= 2 * ROWS * PAYLOAD);
+
+    // What preparation hands back: payloads replaced, the struct rebuilt
+    // around its original `note` child, everything else passed through.
+    let small =
+        |len| Arc::new(BinaryArray::from_iter_values((0..len).map(|_| [0u8; 4]))) as ArrayRef;
+    let input_meta = input["meta"]
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .unwrap();
+    let rebuilt_meta = StructArray::new(
+        input_meta.fields().clone(),
+        vec![input_meta.column(0).clone(), small(ROWS)],
+        None,
+    );
+    let prepared = RecordBatch::try_new(
+        input.schema(),
+        vec![
+            input["id"].clone(),
+            input["caption"].clone(),
+            Arc::new(rebuilt_meta),
+            small(ROWS),
+        ],
+    )
+    .unwrap();
+
+    let owned = own_prepared_columns(&input, prepared.clone()).unwrap();
+    for (name, column) in owned.schema().fields().iter().zip(owned.columns()) {
+        let largest = largest_allocation(&column.to_data());
+        assert!(
+            largest < PAYLOAD,
+            "column {} still keeps a {largest}-byte allocation alive",
+            name.name()
+        );
+    }
+    for (copied, original) in owned.columns().iter().zip(prepared.columns()) {
+        assert_eq!(copied.as_ref(), original.as_ref());
+    }
+}
+
+/// Bytes held by the view data buffers reachable from `array`.
+fn view_data_bytes(array: &dyn Array) -> usize {
+    fn walk(data: &arrow::array::ArrayData) -> usize {
+        let own = match data.data_type() {
+            DataType::Utf8View | DataType::BinaryView => {
+                data.buffers().iter().skip(1).map(|b| b.len()).sum()
+            }
+            _ => 0,
+        };
+        own + data.child_data().iter().map(walk).sum::<usize>()
+    }
+    walk(&array.to_data())
+}
+
+/// Slicing a view column into one-row puts must copy each row's text once,
+/// not the parent's whole data buffer per slice, at the top level and nested
+/// in a struct or a list.
+#[test]
+fn test_view_slices_copy_only_their_rows() {
+    use arrow_array::{ListArray, StringViewArray};
+    use arrow_buffer::OffsetBuffer;
+    const ROWS: usize = 64;
+    const TEXT: usize = 64 * 1024;
+    let text = Arc::new(StringViewArray::from_iter_values(
+        (0..ROWS).map(|i| format!("{i:08}").repeat(TEXT / 8)),
+    )) as ArrayRef;
+    let field = Arc::new(arrow_schema::Field::new("text", DataType::Utf8View, false));
+    let nested: [(&str, ArrayRef); 3] = [
+        ("top level", text.clone()),
+        (
+            "struct",
+            Arc::new(StructArray::from(vec![(field.clone(), text.clone())])),
+        ),
+        (
+            "list",
+            Arc::new(ListArray::new(
+                field,
+                OffsetBuffer::from_lengths(std::iter::repeat_n(1, ROWS)),
+                text,
+                None,
+            )),
+        ),
+    ];
+    for (name, parent) in nested {
+        let copied: usize = (0..ROWS)
+            .map(|i| view_data_bytes(own_array(parent.slice(i, 1).as_ref()).as_ref()))
+            .sum();
+        assert!(copied <= 2 * ROWS * TEXT, "{name}: copied {copied} bytes");
+        for i in [0, ROWS - 1] {
+            assert_eq!(
+                own_array(parent.slice(i, 1).as_ref()).as_ref(),
+                parent.slice(i, 1).as_ref()
+            );
+        }
+    }
 }

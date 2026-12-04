@@ -20,19 +20,61 @@ use lance_core::cache::{CacheKey, CacheLoadOrigin, WeakLanceCache};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tokio::spawn_cpu;
-use lance_core::{Error, ROW_ID, Result};
+use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_select::{RowAddrMask, RowAddrSelection, RowAddrTreeMap};
 use object_store::path::Path;
 use roaring::RoaringBitmap;
 use tokio::sync::OnceCell;
 
 use crate::FtsPrewarmDocumentStatus;
-use crate::scalar::{IndexReader, IndexStore, RowIdRemapper};
+use crate::scalar::{IndexReader, IndexStore, OldIndexDataFilter, RowIdRemapper};
 
 use super::index::{
     DocSet, NUM_TOKEN_COL, count_row_id_runs, dequantize_doc_length, doc_index_storage_column,
     document_coordinate_rank, quantize_doc_length,
 };
+
+/// [`docs_identity_column`] for an opened docs file, whose schema is a Lance
+/// schema rather than an Arrow one.
+pub fn docs_identity_column_of(
+    reader: &dyn lance_index_core::scalar::IndexReader,
+) -> Result<&'static str> {
+    if reader.schema().field(ROW_ADDR).is_some() {
+        Ok(ROW_ADDR)
+    } else if reader.schema().field(ROW_ID).is_some() {
+        Ok(ROW_ID)
+    } else {
+        Err(Error::invalid_input(format!(
+            "docs file has neither a {ROW_ADDR} nor a {ROW_ID} column; it cannot identify its \
+             documents"
+        )))
+    }
+}
+
+/// The column holding each document's identity in a `docs.lance` file.
+///
+/// From [`INVERTED_ROW_ADDR_DOMAIN_VERSION`](super::INVERTED_ROW_ADDR_DOMAIN_VERSION)
+/// a segment stores physical row addresses and names the column [`ROW_ADDR`];
+/// a segment persisted before it stores row ids in [`ROW_ID`].
+///
+/// Resolved from the file's own schema rather than from the index version, so
+/// one reader serves both without threading the version to every read site.
+/// The names are what makes the two distinguishable at all: the values are
+/// `u64` either way, so a file whose column disagrees with its declared
+/// version fails here on a missing column instead of silently reinterpreting
+/// addresses as ids.
+pub fn docs_identity_column(schema: &arrow_schema::Schema) -> Result<&'static str> {
+    if schema.column_with_name(ROW_ADDR).is_some() {
+        Ok(ROW_ADDR)
+    } else if schema.column_with_name(ROW_ID).is_some() {
+        Ok(ROW_ID)
+    } else {
+        Err(Error::invalid_input(format!(
+            "docs file has neither a {ROW_ADDR} nor a {ROW_ID} column; it cannot identify its \
+             documents"
+        )))
+    }
+}
 
 /// Schema metadata key persisted in every modern `docs.lance` partition.
 pub(super) const TOTAL_TOKENS_KEY: &str = "total_tokens";
@@ -404,6 +446,8 @@ pub(super) struct VersionAddressProjection {
     /// slot but are absent from this bitmap.
     live_docs: Option<RoaringBitmap>,
     doc_ids_by_address: OnceCell<Arc<AddressDocIdLookup>>,
+    /// Inclusive live bounds in this version's row-ID domain, computed lazily.
+    live_address_hull: OnceCell<Option<(u64, u64)>>,
     ordered_validation: AtomicU8,
     /// Upper-bound candidate work materialized while order is still unknown.
     /// Once this exceeds the normal one-query flat-search budget, the next
@@ -721,6 +765,7 @@ pub(super) fn resident_row_address_projection_for_test(
         addresses: AddressValues::Owned(Arc::new(addresses)),
         live_docs: None,
         doc_ids_by_address: OnceCell::new(),
+        live_address_hull: OnceCell::new(),
         ordered_validation: AtomicU8::new(CachedRowAddressOrder::Unknown as u8),
         materialized_candidate_cost: AtomicUsize::new(0),
         ordered_validation_visited_docs: AtomicUsize::new(0),
@@ -807,6 +852,7 @@ impl VersionAddressProjection {
                 addresses: AddressValues::Shared { len: raw.len() },
                 live_docs: None,
                 doc_ids_by_address: OnceCell::new(),
+                live_address_hull: OnceCell::new(),
                 ordered_validation: AtomicU8::new(CachedRowAddressOrder::Unknown as u8),
                 materialized_candidate_cost: AtomicUsize::new(0),
                 #[cfg(test)]
@@ -833,6 +879,7 @@ impl VersionAddressProjection {
             addresses: AddressValues::Owned(Arc::new(addresses)),
             live_docs: Some(live_docs),
             doc_ids_by_address: OnceCell::new(),
+            live_address_hull: OnceCell::new(),
             ordered_validation: AtomicU8::new(CachedRowAddressOrder::Unknown as u8),
             materialized_candidate_cost: AtomicUsize::new(0),
             #[cfg(test)]
@@ -875,10 +922,8 @@ impl ResidentAddressProjection {
 
     /// Inclusive minimum and maximum row addresses among live documents.
     ///
-    /// Unlike [`OrderedRowAddressProjection::live_address_hull`], this scans
-    /// the live projection because remapping may reorder addresses. Deleted
+    /// This scans the live projection because remapping may reorder addresses. Deleted
     /// DocId slots never contribute to the hull.
-    #[cfg(test)]
     pub(super) fn live_address_hull(&self) -> Option<(u64, u64)> {
         let mut hull: Option<(u64, u64)> = None;
         let mut include_doc = |doc_id: u32| {
@@ -1143,6 +1188,48 @@ impl DocVisibility {
         matches!(self, Self::Selected(selected) if selected.is_empty())
     }
 
+    /// Conservatively prove a partition empty before loading its posting lists.
+    /// Bounds use live, remapped row IDs; overlapping bounds still require exact
+    /// filtering during scoring. Block lists cannot use this allow-list proof.
+    pub(super) async fn may_match(&self) -> Result<bool> {
+        let Self::Filtered { projection, mask } = self else {
+            return Ok(!self.is_empty());
+        };
+        let Some(allowed) = mask.allow_list() else {
+            return Ok(true);
+        };
+        let hull = projection
+            .projection
+            .live_address_hull
+            .get_or_try_init(|| {
+                let projection = projection.clone();
+                async move { spawn_cpu(move || Result::Ok(projection.live_address_hull())).await }
+            })
+            .await?;
+        let Some((minimum, maximum)) = *hull else {
+            return Ok(false);
+        };
+        Ok(allowed.iter().any(|(&key, selection)| {
+            // These are numeric buckets for both stable IDs and physical
+            // addresses; no physical-fragment ownership is assumed here.
+            let bucket_start = u64::from(RowAddress::new_from_parts(key, 0));
+            let bucket_end = u64::from(RowAddress::new_from_parts(key, u32::MAX));
+            if bucket_end < minimum || bucket_start > maximum {
+                return false;
+            }
+            match selection {
+                RowAddrSelection::Full => true,
+                RowAddrSelection::Partial(rows) => rows
+                    .range(
+                        (minimum.max(bucket_start) - bucket_start) as u32
+                            ..=(maximum.min(bucket_end) - bucket_start) as u32,
+                    )
+                    .next()
+                    .is_some(),
+            }
+        }))
+    }
+
     pub(crate) fn iter(&self) -> Option<impl Iterator<Item = DocId> + '_> {
         match self {
             Self::Selected(selected) => Some(selected.iter().map(DocId::new)),
@@ -1168,6 +1255,11 @@ pub(super) struct PartitionDocuments {
     coordinate_rank: usize,
     persisted_total_tokens: Option<u64>,
     quantized_scoring: bool,
+    /// The column this file names its document identities with, resolved once
+    /// at load ([`docs_identity_column_of`]) so every read of the file agrees
+    /// and `InvertedIndex::load` can check it against the domain the manifest
+    /// declares.
+    identity_column: &'static str,
     /// Legacy synchronous remapper (index_version 0). Mutually exclusive with
     /// `batch_remapper`; both `None` means no translation is needed.
     remapper: Option<Arc<dyn RowIdRemapper>>,
@@ -1209,6 +1301,16 @@ impl PartitionDocumentStore {
         match self {
             Self::Legacy(docs) => docs.coordinate_rank(),
             Self::Modern(docs) => docs.coordinate_rank(),
+        }
+    }
+
+    /// The column the partition's file names its document identities with,
+    /// which `InvertedIndex::load` checks against the domain the manifest
+    /// declared for the segment.
+    pub(crate) fn identity_column(&self) -> &'static str {
+        match self {
+            Self::Legacy(docs) => docs.identity_column(),
+            Self::Modern(docs) => docs.identity_column(),
         }
     }
 
@@ -1483,6 +1585,7 @@ impl PartitionDocuments {
             .transpose()?;
         let coordinate_rank =
             document_coordinate_rank(&arrow_schema::Schema::from(reader.schema()));
+        let identity_column = docs_identity_column_of(reader)?;
         Ok(Self {
             store,
             path,
@@ -1492,6 +1595,7 @@ impl PartitionDocuments {
             coordinate_rank,
             persisted_total_tokens,
             quantized_scoring,
+            identity_column,
             remapper,
             batch_remapper: None,
             lengths: Arc::new(OnceCell::new()),
@@ -1549,6 +1653,7 @@ impl PartitionDocuments {
             coordinate_rank: self.coordinate_rank,
             persisted_total_tokens: self.persisted_total_tokens,
             quantized_scoring: self.quantized_scoring,
+            identity_column: self.identity_column,
             remapper,
             batch_remapper,
             lengths: self.lengths.clone(),
@@ -1560,6 +1665,26 @@ impl PartitionDocuments {
 
     pub(crate) fn len(&self) -> usize {
         self.num_docs
+    }
+
+    pub(crate) fn identity_column(&self) -> &'static str {
+        self.identity_column
+    }
+
+    /// Raw partition files are reusable only if maintenance needs neither
+    /// address translation nor removal of any persisted document.
+    pub(crate) async fn can_copy_unchanged(
+        &self,
+        filter: Option<&OldIndexDataFilter>,
+    ) -> Result<bool> {
+        if self.remapper.is_some() || self.batch_remapper.is_some() {
+            return Ok(false);
+        }
+        let Some(filter) = filter else {
+            return Ok(true);
+        };
+        let row_ids = self.row_ids_column().await?;
+        Ok(filter.filter_row_ids(&row_ids).true_count() == self.num_docs)
     }
 
     pub(crate) fn coordinate_rank(&self) -> usize {
@@ -1625,6 +1750,7 @@ impl PartitionDocuments {
         let store = self.store.clone();
         let path = self.path.clone();
         let num_docs = self.num_docs;
+        let identity = self.identity_column;
         let cached = index_cache
             .get_or_insert_with_key(
                 DocRowIdsKey {
@@ -1632,8 +1758,8 @@ impl PartitionDocuments {
                 },
                 || async move {
                     let reader = store.open_index_file(&path).await?;
-                    let batch = reader.read_range(0..num_docs, Some(&[ROW_ID])).await?;
-                    let row_ids = required_u64_column(&batch, ROW_ID, &path)?;
+                    let batch = reader.read_range(0..num_docs, Some(&[identity])).await?;
+                    let row_ids = required_u64_column(&batch, identity, &path)?;
                     if row_ids.null_count() != 0 {
                         return Err(corrupt_docs(
                             &path,
@@ -1927,12 +2053,12 @@ impl PartitionDocuments {
                     index..index + 1
                 })
                 .collect::<Vec<_>>();
-            let batch = self
-                .reader()
-                .await?
-                .read_ranges(&ranges, Some(&[ROW_ID, NUM_TOKEN_COL]))
+            let reader = self.reader().await?;
+            let identity = self.identity_column;
+            let batch = reader
+                .read_ranges(&ranges, Some(&[identity, NUM_TOKEN_COL]))
                 .await?;
-            let row_ids = required_u64_column(&batch, ROW_ID, &self.path)?;
+            let row_ids = required_u64_column(&batch, identity, &self.path)?;
             let lengths = required_u32_column(&batch, NUM_TOKEN_COL, &self.path)?;
             if row_ids.null_count() != 0
                 || lengths.null_count() != 0
@@ -2170,12 +2296,13 @@ impl PartitionDocuments {
             .get_or_try_init(|| async {
                 if self.lengths.get().is_none() && self.projection.get().is_none() {
                     let reader = self.reader().await?;
+                    let identity = self.identity_column;
                     let batch = reader
-                        .read_range(0..self.num_docs, Some(&[ROW_ID, NUM_TOKEN_COL]))
+                        .read_range(0..self.num_docs, Some(&[identity, NUM_TOKEN_COL]))
                         .await?;
                     let lengths = self.lengths_from_batch(&batch)?;
                     let row_ids =
-                        Arc::new(required_u64_column(&batch, ROW_ID, &self.path)?.clone());
+                        Arc::new(required_u64_column(&batch, identity, &self.path)?.clone());
                     if row_ids.null_count() != 0 {
                         return Err(corrupt_docs(
                             &self.path,
@@ -2678,12 +2805,13 @@ mod tests {
         assert!(wrong_type.to_string().contains("expected UInt32"));
     }
 
-    #[test]
-    fn live_documents_use_doc_ids() {
+    #[tokio::test]
+    async fn live_documents_use_doc_ids() {
         let projection = Arc::new(VersionAddressProjection {
             addresses: AddressValues::Owned(Arc::new(vec![10, 20, 30])),
             live_docs: Some(RoaringBitmap::from_iter([0, 2])),
             doc_ids_by_address: OnceCell::new(),
+            live_address_hull: OnceCell::new(),
             ordered_validation: AtomicU8::new(CachedRowAddressOrder::Unknown as u8),
             materialized_candidate_cost: AtomicUsize::new(0),
             ordered_validation_visited_docs: AtomicUsize::new(0),
@@ -2692,16 +2820,87 @@ mod tests {
         let selected = projection.live_doc_ids();
         assert_eq!(selected.iter().collect::<Vec<_>>(), vec![0, 2]);
         assert_eq!(projection.live_address_hull(), Some((10, 30)));
+        let visibility = DocVisibility::Filtered {
+            projection: projection.clone(),
+            mask: Arc::new(RowAddrMask::from_allowed([9, 31].into_iter().collect())),
+        };
+        assert!(!visibility.may_match().await.unwrap());
+        assert_eq!(
+            projection.projection.live_address_hull.get(),
+            Some(&Some((10, 30)))
+        );
 
         let empty = Arc::new(VersionAddressProjection {
             addresses: AddressValues::Owned(Arc::new(vec![10, 20, 30])),
             live_docs: Some(RoaringBitmap::new()),
             doc_ids_by_address: OnceCell::new(),
+            live_address_hull: OnceCell::new(),
             ordered_validation: AtomicU8::new(CachedRowAddressOrder::Unknown as u8),
             materialized_candidate_cost: AtomicUsize::new(0),
             ordered_validation_visited_docs: AtomicUsize::new(0),
         });
-        assert_eq!(empty.resident(None).unwrap().live_address_hull(), None);
+        let empty = empty.resident(None).unwrap();
+        assert_eq!(empty.live_address_hull(), None);
+        assert!(
+            !DocVisibility::Filtered {
+                projection: empty,
+                mask: Arc::new(RowAddrMask::from_allowed([0, 10, 30].into_iter().collect())),
+            }
+            .may_match()
+            .await
+            .unwrap()
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::below(vec![30, 10, 20], vec![0, 9], None, false)]
+    #[case::above(vec![30, 10, 20], vec![31, 100], None, false)]
+    #[case::minimum(vec![30, 10, 20], vec![10], None, true)]
+    #[case::maximum(vec![30, 10, 20], vec![30], None, true)]
+    #[case::overlapping_hole(vec![30, 10], vec![20], None, true)]
+    #[case::duplicates(vec![30, 10, 10], vec![10], None, true)]
+    #[case::empty(vec![], vec![10], None, false)]
+    #[case::full_bucket(vec![30, 10], vec![], Some(0), true)]
+    #[case::other_bucket(vec![30, 10], vec![], Some(1), false)]
+    #[case::cross_bucket(vec![(1 << 32) + 10, (1 << 32) - 10], vec![1 << 32], None, true)]
+    #[case::cross_bucket_miss(vec![(1 << 32) + 10, (1 << 32) - 10], vec![(1 << 32) + 11], None, false)]
+    #[case::last_bucket(vec![u64::MAX - 1], vec![], Some(u32::MAX), true)]
+    #[tokio::test]
+    async fn visibility_bounds_are_conservative(
+        #[case] addresses: Vec<u64>,
+        #[case] allowed: Vec<u64>,
+        #[case] full_bucket: Option<u32>,
+        #[case] expected: bool,
+    ) {
+        let mut allowed = allowed.into_iter().collect::<RowAddrTreeMap>();
+        if let Some(key) = full_bucket {
+            allowed.insert_fragment(key);
+        }
+        let visibility = DocVisibility::Filtered {
+            projection: resident_row_address_projection_for_test(addresses),
+            mask: Arc::new(RowAddrMask::from_allowed(allowed)),
+        };
+        assert_eq!(visibility.may_match().await.unwrap(), expected);
+        // Reusing cached bounds must give the same conservative answer.
+        assert_eq!(visibility.may_match().await.unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn block_list_does_not_use_allow_list_bounds() {
+        let projection = resident_row_address_projection_for_test(vec![10, 20]);
+        let visibility = DocVisibility::Filtered {
+            projection: projection.clone(),
+            mask: Arc::new(!RowAddrMask::from_allowed([10, 20].into_iter().collect())),
+        };
+        assert!(visibility.may_match().await.unwrap());
+        assert!(projection.projection.live_address_hull.get().is_none());
+        assert!(DocVisibility::All.may_match().await.unwrap());
+        assert!(
+            !DocVisibility::Selected(RoaringBitmap::new())
+                .may_match()
+                .await
+                .unwrap()
+        );
     }
 
     #[test]
@@ -2713,6 +2912,7 @@ mod tests {
             },
             live_docs: None,
             doc_ids_by_address: OnceCell::new(),
+            live_address_hull: OnceCell::new(),
             ordered_validation: AtomicU8::new(CachedRowAddressOrder::Unknown as u8),
             materialized_candidate_cost: AtomicUsize::new(0),
             ordered_validation_visited_docs: AtomicUsize::new(0),
@@ -2823,6 +3023,7 @@ mod tests {
             addresses: AddressValues::Owned(Arc::new(vec![10, 0, 30, 0, 50])),
             live_docs: Some(RoaringBitmap::from_iter([0, 2, 4])),
             doc_ids_by_address: OnceCell::new(),
+            live_address_hull: OnceCell::new(),
             ordered_validation: AtomicU8::new(CachedRowAddressOrder::Unknown as u8),
             materialized_candidate_cost: AtomicUsize::new(0),
             ordered_validation_visited_docs: AtomicUsize::new(0),
@@ -2861,8 +3062,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ordered_row_address_projection_rejects_nonmonotonic_remap() {
+    #[tokio::test]
+    async fn ordered_row_address_projection_rejects_nonmonotonic_remap() {
         let raw = UInt64Array::from(vec![10, 20, 30, 40]);
         let remapper = TestRemapper {
             mapping: HashMap::from([(10, Some(100)), (20, None), (30, Some(300))]),
@@ -2897,6 +3098,19 @@ mod tests {
             CachedRowAddressOrder::OutOfOrder
         );
         assert_eq!(projection.ordered_validation_visited_docs(), 6);
+        for (allowed, may_match) in [
+            (20, false),
+            (40, true),
+            (100, true),
+            (300, true),
+            (301, false),
+        ] {
+            let visibility = DocVisibility::Filtered {
+                projection: projection.clone(),
+                mask: Arc::new(RowAddrMask::from_allowed([allowed].into_iter().collect())),
+            };
+            assert_eq!(visibility.may_match().await.unwrap(), may_match);
+        }
     }
 
     #[test]
@@ -2905,6 +3119,7 @@ mod tests {
             addresses: AddressValues::Owned(Arc::new(vec![10, 20, 20, 30])),
             live_docs: None,
             doc_ids_by_address: OnceCell::new(),
+            live_address_hull: OnceCell::new(),
             ordered_validation: AtomicU8::new(CachedRowAddressOrder::Unknown as u8),
             materialized_candidate_cost: AtomicUsize::new(0),
             ordered_validation_visited_docs: AtomicUsize::new(0),
@@ -3006,6 +3221,7 @@ mod tests {
             ])),
             live_docs: None,
             doc_ids_by_address: OnceCell::new(),
+            live_address_hull: OnceCell::new(),
             ordered_validation: AtomicU8::new(CachedRowAddressOrder::Unknown as u8),
             materialized_candidate_cost: AtomicUsize::new(0),
             ordered_validation_visited_docs: AtomicUsize::new(0),
@@ -3056,6 +3272,7 @@ mod tests {
             addresses: AddressValues::Owned(Arc::new(vec![30, 10, 10, 20])),
             live_docs: Some(RoaringBitmap::from_iter([0, 1, 3])),
             doc_ids_by_address: OnceCell::new(),
+            live_address_hull: OnceCell::new(),
             ordered_validation: AtomicU8::new(CachedRowAddressOrder::Unknown as u8),
             materialized_candidate_cost: AtomicUsize::new(0),
             ordered_validation_visited_docs: AtomicUsize::new(0),
@@ -3076,6 +3293,7 @@ mod tests {
             addresses: AddressValues::Owned(Arc::new(vec![10, 20, 30])),
             live_docs: Some(RoaringBitmap::from_iter([0, 2])),
             doc_ids_by_address: OnceCell::new(),
+            live_address_hull: OnceCell::new(),
             ordered_validation: AtomicU8::new(CachedRowAddressOrder::Unknown as u8),
             materialized_candidate_cost: AtomicUsize::new(0),
             ordered_validation_visited_docs: AtomicUsize::new(0),

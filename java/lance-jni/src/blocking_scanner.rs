@@ -10,12 +10,12 @@ use crate::traits::{FromJObjectWithEnv, import_vec_from_method, import_vec_to_ru
 use arrow::array::{ArrayRef, FixedSizeListArray, Float32Array};
 use arrow::{ffi::FFI_ArrowSchema, ffi_stream::FFI_ArrowArrayStream};
 use arrow_schema::{DataType, Field, SchemaRef};
-use jni::objects::{JObject, JString, JValueGen};
+use jni::objects::{JClass, JObject, JString, JValueGen};
 use jni::sys::{JNI_TRUE, jboolean, jint};
 use jni::{JNIEnv, sys::jlong};
 use lance::dataset::scanner::{
     AggregateExpr, ColumnOrdering, DatasetRecordBatchStream, ExecutionStatsCallback,
-    ExecutionSummaryCounts, FragmentSlice, MaterializationStyle, Scanner,
+    ExecutionSummaryCounts, FragmentSlice, MaterializationStyle, OrderedIndexMode, Scanner,
 };
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::{
@@ -36,6 +36,23 @@ use crate::{
     traits::IntoJava,
     utils::parse_approx_mode,
 };
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_ipc_ScanOptions_nativeDefaultBatchReadahead(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jint {
+    let count = std::panic::catch_unwind(Scanner::default_batch_readahead)
+        .map_err(|_| Error::runtime_error("Failed to resolve the default batch readahead".into()))
+        .and_then(|n| {
+            jint::try_from(n).map_err(|_| {
+                Error::input_error(format!(
+                    "Default batch readahead {n} exceeds Java's int range"
+                ))
+            })
+        });
+    ok_or_throw_with_return!(env, count, 0)
+}
 
 pub const NATIVE_SCANNER: &str = "nativeScannerHandle";
 
@@ -297,16 +314,18 @@ pub(crate) struct ScannerOptions<'a> {
     pub offset_obj: JObject<'a>,
     pub query_obj: JObject<'a>,
     pub fts_query_obj: JObject<'a>,
+    pub fts_index_name_obj: JObject<'a>,
     pub prefilter: jboolean,
     pub with_row_id: jboolean,
     pub with_row_address: jboolean,
-    pub batch_readahead: jint,
+    pub batch_readahead_obj: JObject<'a>,
     pub fragment_readahead_obj: JObject<'a>,
     pub scan_in_order: jboolean,
     pub late_materialization_obj: JObject<'a>,
     pub column_orderings: JObject<'a>,
     pub use_scalar_index: jboolean,
     pub ignored_scalar_indices_obj: JObject<'a>,
+    pub ordered_index: JString<'a>,
     pub fast_search: jboolean,
     pub substrait_aggregate_obj: JObject<'a>,
     pub include_deleted_rows: jboolean,
@@ -347,6 +366,11 @@ fn parse_fragment_slices(
             })?,
         })
     })
+}
+
+pub(crate) fn get_ordered_index_mode(env: &mut JNIEnv, name: &JString) -> Result<OrderedIndexMode> {
+    let name: String = env.get_string(name)?.into();
+    Ok(name.parse()?)
 }
 
 /// Build a scanner with options applied - shared by blocking and async scanners
@@ -447,6 +471,7 @@ pub(crate) fn build_scanner_with_options<'a>(
     {
         scanner.with_ignored_scalar_indices(ignored_scalar_indices);
     }
+    scanner.ordered_index(get_ordered_index_mode(env, &options.ordered_index)?);
 
     env.get_optional(&options.query_obj, |env, java_obj| {
         // Set column and key for nearest search
@@ -564,11 +589,17 @@ pub(crate) fn build_scanner_with_options<'a>(
         Ok(())
     })?;
 
+    if let Some(index_name) = env.get_string_opt(&options.fts_index_name_obj)? {
+        scanner.with_fts_index_name(index_name)?;
+    }
+
     if options.fast_search == JNI_TRUE {
         scanner.fast_search();
     }
 
-    scanner.batch_readahead(options.batch_readahead as usize);
+    if let Some(batch_readahead) = env.get_int_opt(&options.batch_readahead_obj)? {
+        scanner.batch_readahead(batch_readahead as usize);
+    }
 
     let fragment_readahead_opt = env.get_int_opt(&options.fragment_readahead_obj)?;
     if let Some(fragment_readahead) = fragment_readahead_opt {
@@ -669,16 +700,18 @@ pub extern "system" fn Java_org_lance_ipc_LanceScanner_createScanner<'local>(
     offset_obj: JObject<'local>,          // Optional<Integer>
     query_obj: JObject<'local>,           // Optional<Query>
     fts_query_obj: JObject<'local>,       // Optional<FullTextQuery>
+    fts_index_name_obj: JObject<'local>,  // Optional<String>
     prefilter: jboolean,                  // boolean
     with_row_id: jboolean,                // boolean
     with_row_address: jboolean,           // boolean
-    batch_readahead: jint,                // int
+    batch_readahead_obj: JObject<'local>, // Optional<Integer>
     fragment_readahead_obj: JObject<'local>, // Optional<Integer>
     scan_in_order: jboolean,              // boolean
     late_materialization_obj: JObject<'local>, // Optional<MaterializationStyle>
     column_orderings: JObject<'local>,    // Optional<List<ColumnOrdering>>
     use_scalar_index: jboolean,           // boolean
     ignored_scalar_indices_obj: JObject<'local>, // Optional<List<String>>
+    ordered_index: JString<'local>,       // String
     fast_search: jboolean,                // boolean
     substrait_aggregate_obj: JObject<'local>, // Optional<ByteBuffer>
     collect_stats: jboolean,              // boolean
@@ -704,16 +737,18 @@ pub extern "system" fn Java_org_lance_ipc_LanceScanner_createScanner<'local>(
             offset_obj,
             query_obj,
             fts_query_obj,
+            fts_index_name_obj,
             prefilter,
             with_row_id,
             with_row_address,
-            batch_readahead,
+            batch_readahead_obj,
             fragment_readahead_obj,
             scan_in_order,
             late_materialization_obj,
             column_orderings,
             use_scalar_index,
             ignored_scalar_indices_obj,
+            ordered_index,
             fast_search,
             substrait_aggregate_obj,
             collect_stats,
@@ -741,16 +776,18 @@ fn inner_create_scanner<'local>(
     offset_obj: JObject<'local>,
     query_obj: JObject<'local>,
     fts_query_obj: JObject<'local>,
+    fts_index_name_obj: JObject<'local>,
     prefilter: jboolean,
     with_row_id: jboolean,
     with_row_address: jboolean,
-    batch_readahead: jint,
+    batch_readahead_obj: JObject<'local>,
     fragment_readahead_obj: JObject<'local>,
     scan_in_order: jboolean,
     late_materialization_obj: JObject<'local>,
     column_orderings: JObject<'local>,
     use_scalar_index: jboolean,
     ignored_scalar_indices_obj: JObject<'local>,
+    ordered_index: JString<'local>,
     fast_search: jboolean,
     substrait_aggregate_obj: JObject<'local>,
     collect_stats: jboolean,
@@ -777,16 +814,18 @@ fn inner_create_scanner<'local>(
         offset_obj,
         query_obj,
         fts_query_obj,
+        fts_index_name_obj,
         prefilter,
         with_row_id,
         with_row_address,
-        batch_readahead,
+        batch_readahead_obj,
         fragment_readahead_obj,
         scan_in_order,
         late_materialization_obj,
         column_orderings,
         use_scalar_index,
         ignored_scalar_indices_obj,
+        ordered_index,
         fast_search,
         substrait_aggregate_obj,
         include_deleted_rows,

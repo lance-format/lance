@@ -33,6 +33,37 @@ if TYPE_CHECKING:
 MetricType = Literal["l2", "euclidean", "dot", "cosine"]
 
 
+def _check_take_indices(indices) -> None:
+    """Reject negative take indices before they reach the unsigned bindings."""
+    if isinstance(indices, (pa.Array, pa.ChunkedArray)):
+        if pa.types.is_signed_integer(indices.type) and indices.null_count < len(
+            indices
+        ):
+            import pyarrow.compute as pc
+
+            smallest = pc.call_function("min", [indices]).as_py()
+            if smallest < 0:
+                raise ValueError(
+                    f"indices must be non-negative integers, got {smallest}"
+                )
+        return
+    if _check_for_numpy(indices) and isinstance(indices, np.ndarray):
+        if np.issubdtype(indices.dtype, np.signedinteger) and indices.size:
+            smallest = indices.min()
+            if smallest < 0:
+                raise ValueError(
+                    f"indices must be non-negative integers, got {smallest}"
+                )
+        return
+    if isinstance(indices, (list, tuple)):
+        for i in indices:
+            is_integer = isinstance(i, int) or (
+                _check_for_numpy(i) and isinstance(i, np.integer)
+            )
+            if is_integer and i < 0:
+                raise ValueError(f"indices must be non-negative integers, got {i}")
+
+
 def _normalize_metric_type(metric_type: str) -> MetricType:
     normalized = metric_type.lower()
     if normalized == "euclidean":
@@ -58,7 +89,7 @@ def sanitize_ts(ts: ts_types) -> datetime:
         if ts is pd.NaT:
             raise ValueError("NaT is not a valid version timestamp")
         if isinstance(ts, pd.Timestamp):
-            return ts.to_pydatetime()
+            ts = ts.to_pydatetime()
     if isinstance(ts, datetime):
         return ts
     raise TypeError(f"Unrecognized version timestamp {ts} of type {type(ts)}")

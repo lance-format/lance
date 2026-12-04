@@ -4,12 +4,15 @@
 //! Scalar indices for metadata search & filtering
 
 use arrow::buffer::{OffsetBuffer, ScalarBuffer};
-use arrow_array::ListArray;
+use arrow_array::{ArrayRef, ListArray};
 use arrow_schema::Field;
+use datafusion_common::utils::SingleRowListArrayBuilder;
 use datafusion_common::{Column, scalar::ScalarValue};
+use datafusion_expr::lit;
 use datafusion_functions::regex::regexplike::RegexpLikeFunc;
 use datafusion_functions::string::contains::ContainsFunc;
 use datafusion_functions_nested::array_has;
+use datafusion_functions_nested::extract::array_element;
 use std::collections::HashSet;
 use std::{any::Any, ops::Bound, sync::Arc};
 
@@ -30,10 +33,10 @@ pub use lance_index_core::remapping::{
     materialize_remap,
 };
 pub use lance_index_core::scalar::{
-    AnyQuery, BuiltinIndexType, CreatedIndex, IndexFile, IndexReader, IndexStore, IndexWriter,
-    LANCE_SCALAR_INDEX, LOOKUP_KEY_INDEX, OldIndexDataFilter, OrderedScalarIndex, RowIdRemapper,
-    ScalarIndex, ScalarIndexParams, SearchOptions, SearchResult, TrainingCriteria,
-    TrainingOrdering, UpdateCriteria, lookup_batch, lookup_schema,
+    AnyQuery, BuiltinIndexType, CreatedIndex, IndexBinaryReader, IndexFile, IndexReader,
+    IndexStore, IndexWriter, LANCE_SCALAR_INDEX, LOOKUP_KEY_INDEX, OldIndexDataFilter,
+    OrderedScalarIndex, RowIdRemapper, ScalarIndex, ScalarIndexParams, SearchOptions, SearchResult,
+    TrainingCriteria, TrainingOrdering, UpdateCriteria, lookup_batch, lookup_schema,
 };
 
 /// The most matches one built-in index's [`ScalarIndex::lookup`] batch holds.
@@ -42,17 +45,22 @@ pub(crate) const LOOKUP_BATCH_SIZE: usize = 8192;
 pub mod bitmap;
 pub mod bloomfilter;
 pub mod btree;
+mod eval;
 pub mod expression;
 pub mod fmindex;
+mod in_list_bytes;
 pub mod inverted;
 pub mod json;
 pub mod label_list;
 pub mod lance_format;
+pub mod list_element;
 #[cfg(test)]
 pub(crate) mod lookup_test_util;
 pub mod minhash_lsh;
 pub mod ngram;
 pub mod registry;
+mod scan_postings;
+pub use scan_postings::StoredPostingStatistics;
 #[cfg(test)]
 mod remap_compat_tests;
 pub mod seed;
@@ -202,8 +210,8 @@ impl FullTextSearchQuery {
 pub enum SargableQuery {
     /// Retrieve all row ids where the value is in the given [min, max) range
     Range(Bound<ScalarValue>, Bound<ScalarValue>),
-    /// Retrieve all row ids where the value is in the given set of values
-    IsIn(Vec<ScalarValue>),
+    /// Retrieve rows matching any element of the typed Arrow array.
+    IsIn(ArrayRef),
     /// Retrieve all row ids where the value is exactly the given value
     Equals(ScalarValue),
     /// Retrieve all row ids where the value matches the given full text search query
@@ -213,6 +221,31 @@ pub enum SargableQuery {
     /// Retrieve all row ids where the value matches LIKE 'prefix%' pattern
     /// This is used for both explicit LIKE expressions and starts_with() function calls
     LikePrefix(ScalarValue),
+}
+
+fn in_list_expr(column: Expr, values: &ArrayRef) -> Expr {
+    let literals = (0..values.len()).map(|row| {
+        match ScalarValue::try_from_array(values, row) {
+            Ok(value) => lit(value),
+            // Keep the original value even if DataFusion has no scalar literal for its type.
+            Err(_) => array_element(
+                lit(SingleRowListArrayBuilder::new(values.slice(row, 1)).build_large_list_scalar()),
+                lit(1_i64),
+            ),
+        }
+    });
+    column.in_list(literals.collect(), false)
+}
+
+fn format_in_list(column: &str, values: &ArrayRef) -> String {
+    let values = (0..values.len())
+        .map(|row| {
+            ScalarValue::try_from_array(values, row)
+                .map_or_else(|err| format!("<{err}>"), |value| value.to_string())
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{column} IN [{values}]")
 }
 
 /// Escape the LIKE metacharacters (`\`, `%`, `_`) in a literal string so it can be
@@ -254,17 +287,7 @@ impl AnyQuery for SargableQuery {
                     format!("{} > {} && {} < {}", col, lhs, col, rhs)
                 }
             },
-            Self::IsIn(values) => {
-                format!(
-                    "{} IN [{}]",
-                    col,
-                    values
-                        .iter()
-                        .map(|val| val.to_string())
-                        .collect::<Vec<_>>()
-                        .join(",")
-                )
-            }
+            Self::IsIn(values) => format_in_list(col, values),
             Self::FullTextSearch(query) => {
                 format!("fts({})", query.query)
             }
@@ -316,13 +339,7 @@ impl AnyQuery for SargableQuery {
                     .gt(Expr::Literal(lhs.clone(), None))
                     .and(col_expr.lt(Expr::Literal(rhs.clone(), None))),
             },
-            Self::IsIn(values) => col_expr.in_list(
-                values
-                    .iter()
-                    .map(|val| Expr::Literal(val.clone(), None))
-                    .collect::<Vec<_>>(),
-                false,
-            ),
+            Self::IsIn(values) => in_list_expr(col_expr, values),
             Self::FullTextSearch(query) => col_expr.like(Expr::Literal(
                 ScalarValue::Utf8(Some(query.query.to_string())),
                 None,
@@ -470,7 +487,13 @@ impl AnyQuery for TextQuery {
     }
 
     fn format(&self, col: &str) -> String {
-        format!("{}", self.to_expr(col.to_string()))
+        let expr = self.to_expr(col.to_string());
+        match self {
+            Self::StringContains(_) => expr.to_string(),
+            Self::Regex(pattern) => {
+                format!("{expr} trigrams={}", ngram::regex_trigrams(pattern))
+            }
+        }
     }
 
     fn to_expr(&self, col: String) -> Expr {
@@ -529,8 +552,8 @@ pub enum BloomFilterQuery {
     Equals(ScalarValue),
     /// Retrieve all row ids where the value is null
     IsNull(),
-    /// Retrieve all row ids where the value is in the given set of values
-    IsIn(Vec<ScalarValue>),
+    /// Retrieve rows matching any element of the typed Arrow array.
+    IsIn(ArrayRef),
 }
 
 impl AnyQuery for BloomFilterQuery {
@@ -546,17 +569,7 @@ impl AnyQuery for BloomFilterQuery {
             Self::IsNull() => {
                 format!("{} IS NULL", col)
             }
-            Self::IsIn(values) => {
-                format!(
-                    "{} IN [{}]",
-                    col,
-                    values
-                        .iter()
-                        .map(|val| val.to_string())
-                        .collect::<Vec<_>>()
-                        .join(",")
-                )
-            }
+            Self::IsIn(values) => format_in_list(col, values),
         }
     }
 
@@ -565,13 +578,7 @@ impl AnyQuery for BloomFilterQuery {
         match self {
             Self::Equals(value) => col_expr.eq(Expr::Literal(value.clone(), None)),
             Self::IsNull() => col_expr.is_null(),
-            Self::IsIn(values) => col_expr.in_list(
-                values
-                    .iter()
-                    .map(|val| Expr::Literal(val.clone(), None))
-                    .collect::<Vec<_>>(),
-                false,
-            ),
+            Self::IsIn(values) => in_list_expr(col_expr, values),
         }
     }
 
@@ -671,6 +678,27 @@ fn next_unicode_char(c: char) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_list_rechecks_keep_typed_nulls_and_slice_offsets() {
+        let values: ArrayRef = Arc::new(arrow_array::Int32Array::from(vec![
+            Some(99),
+            Some(7),
+            None,
+            Some(7),
+        ]));
+        let values = values.slice(1, 3);
+        let expected = datafusion_expr::col("x").in_list(
+            vec![lit(7_i32), lit(ScalarValue::Int32(None)), lit(7_i32)],
+            false,
+        );
+        let sargable = SargableQuery::IsIn(values.clone());
+        let bloom = BloomFilterQuery::IsIn(values);
+        for query in [&sargable as &dyn AnyQuery, &bloom] {
+            assert_eq!(query.to_expr("x".into()), expected);
+            assert_eq!(query.format("x"), "x IN [7,NULL,7]");
+        }
+    }
 
     #[test]
     fn test_like_prefix_to_expr_escapes_metacharacters() {

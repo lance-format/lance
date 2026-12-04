@@ -267,6 +267,8 @@ mod test {
                 query_parallelism: lance_index::vector::DEFAULT_QUERY_PARALLELISM,
                 dist_q_c: 0.0,
                 approx_mode: Default::default(),
+                segment_ef: Default::default(),
+                rq_graph_scoring: Default::default(),
             };
             let idx = make_idx.clone()(expected_query_at_subindex, metric).await;
             let (partition_ids, _) = idx.find_partitions(&q).unwrap();
@@ -281,6 +283,8 @@ mod test {
                     deleted_fragments: None,
                     overlay_block: None,
                     final_mask: Mutex::new(OnceCell::new()),
+                    lookup_mask: Default::default(),
+                    query_membership: tokio::sync::OnceCell::new(),
                 }),
                 &NoOpMetricsCollector,
             )

@@ -6,7 +6,7 @@
 use super::*;
 use std::collections::BTreeSet;
 
-use crate::dataset::optimize::planning::{
+use lance_table_runtime::optimize::planning::{
     CandidateBin, CompactionCandidacy, FragmentMetrics, HELD_BACK_SAMPLE_LIMIT, describe_held,
     fragment_file_bytes, limit_tasks_to_source_budget,
 };
@@ -66,7 +66,7 @@ fn merge_candidate_byte_threshold(
     #[case] min_bytes: Option<usize>,
     #[case] expected: bool,
 ) {
-    let planner = DefaultCompactionPlanner::new(CompactionOptions {
+    let planner = runtime::DefaultCompactionPlanner::new(CompactionOptions {
         target_rows_per_fragment: 1000,
         max_bytes_per_file: cap,
         min_bytes_per_file: min_bytes,
@@ -361,6 +361,7 @@ async fn compaction_outputs_carry_the_tasks_output_properties() {
     let fragments = dataset.manifest.fragments.as_ref().clone();
     let task = TaskData {
         fragments: fragments.clone(),
+        kind: CompactionTaskKind::RewriteFragments,
         output_clustering_id: Some(1),
         output_metadata: [("k".to_string(), "v".to_string())].into(),
     };
@@ -371,6 +372,7 @@ async fn compaction_outputs_carry_the_tasks_output_properties() {
     assert_eq!(back, task);
     let plain = TaskData {
         fragments,
+        kind: CompactionTaskKind::RewriteFragments,
         output_clustering_id: None,
         output_metadata: HashMap::new(),
     };
@@ -417,6 +419,7 @@ async fn compaction_outputs_carry_the_tasks_output_properties() {
         Cow::Borrowed(&reopened),
         TaskData {
             fragments: reopened.manifest.fragments.as_ref().clone(),
+            kind: CompactionTaskKind::RewriteFragments,
             output_clustering_id: Some(1),
             output_metadata: HashMap::new(),
         },
@@ -839,12 +842,125 @@ async fn plant_unreadable_index(dataset: &mut Dataset, column: &str, covered: &[
         .unwrap();
 }
 
+#[rstest]
+#[case::btree("BTreeIndexDetails")]
+#[case::label_list("LabelListIndexDetails")]
+#[tokio::test]
+async fn stable_row_id_compaction_preserves_unsupported_index_coverage(
+    #[case] details_type: &str,
+    #[values(false, true)] has_uncovered_fragments: bool,
+) {
+    let dir = TempStrDir::default();
+    let reader = lance_datagen::gen_batch()
+        .col("i", lance_datagen::array::step::<Int32Type>())
+        .into_reader_rows(RowCount::from(16), BatchCount::from(1));
+    let mut dataset = Dataset::write(
+        reader,
+        dir.as_str(),
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: 4,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let fragments = dataset.manifest.fragments.as_ref().clone();
+    let options = CompactionOptions {
+        target_rows_per_fragment: 16,
+        ..Default::default()
+    };
+    // A distributed caller can supply tasks without going through the planner
+    // that knows about the unreadable index. Keep such a plan for the commit check.
+    let mut unchecked_plan = plan_compaction(&dataset, &options).await.unwrap();
+    let covered = if has_uncovered_fragments { 2 } else { 4 };
+    let index = IndexMetadata {
+        uuid: Uuid::new_v4(),
+        name: "future_idx".to_string(),
+        fields: vec![dataset.schema().field("i").unwrap().id],
+        covering_fields: Vec::new(),
+        dataset_version: dataset.manifest.version,
+        fragment_bitmap: Some((0..covered).collect()),
+        index_details: Some(Arc::new(prost_types::Any {
+            type_url: format!("type.googleapis.com/lance.index.pb.{details_type}"),
+            value: Vec::new(),
+        })),
+        index_version: i32::MAX,
+        created_at: None,
+        base_id: None,
+        files: None,
+        clustering_id: None,
+        metadata: HashMap::new(),
+    };
+    dataset
+        .apply_commit(
+            Transaction::new(
+                dataset.manifest.version,
+                Operation::CreateIndex {
+                    new_indices: vec![index.clone()],
+                    removed_indices: Vec::new(),
+                },
+                None,
+            ),
+            &Default::default(),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+    assert!(dataset.load_indices().await.unwrap().is_empty());
+    let version = dataset.manifest.version;
+    unchecked_plan.read_version = version;
+    let mut completed = Vec::with_capacity(unchecked_plan.num_tasks());
+    for task in unchecked_plan.compaction_tasks() {
+        completed.push(task.execute(&dataset).await.unwrap());
+    }
+    let error = commit_compaction(
+        &mut dataset,
+        completed,
+        Arc::new(DatasetIndexRemapperOptions::default()),
+        &options,
+    )
+    .await
+    .expect_err("a distributed plan must not rewrite an unreadable index's coverage");
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(error.to_string().contains("future_idx"), "{error}");
+    assert_eq!(Dataset::open(&dir).await.unwrap().manifest.version, version);
+
+    let metrics = compact_files(&mut dataset, options, None).await.unwrap();
+    assert_eq!(
+        metrics.fragments_removed,
+        if has_uncovered_fragments { 2 } else { 0 }
+    );
+    let reopened = Dataset::open(&dir).await.unwrap();
+    assert_eq!(
+        load_all_indices(&reopened).await.unwrap().as_ref(),
+        &[index]
+    );
+    for fragment in &fragments[..covered as usize] {
+        assert_eq!(
+            reopened
+                .get_fragment(fragment.id as usize)
+                .unwrap()
+                .metadata(),
+            fragment
+        );
+    }
+    let batch = reopened.scan().try_into_batch().await.unwrap();
+    assert_eq!(
+        batch["i"].as_primitive::<Int32Type>().values().as_ref(),
+        &(0..16).collect::<Vec<_>>()
+    );
+    if !has_uncovered_fragments {
+        assert_eq!(reopened.manifest.version, version);
+    }
+}
+
 /// A source covered by an index this build cannot read is held out of every
 /// task instead of refusing the plan: a covered member candidacy leaves alone
 /// never mattered, a covered member that would have been rewritten is simply
 /// left uncompacted, and the members on either side of the gap are not planned
-/// together. Stable row ids and deferred remapping hold nothing back: there an
-/// index's coverage is fixed up from manifest metadata alone.
+/// together. Stable row IDs need the same protection: an unreadable index may
+/// store physical row addresses. Deferred remapping records moves separately.
 #[tokio::test]
 async fn grouped_compaction_holds_unreadable_coverage_back_from_its_group() {
     let planner = DefaultCompactionPlanner::new(CompactionOptions {
@@ -984,8 +1100,8 @@ async fn grouped_compaction_holds_unreadable_coverage_back_from_its_group() {
         .unwrap();
     assert!(plan.tasks.is_empty(), "{:?}", plan.tasks);
 
-    // Stable row ids hold nothing back: coverage is fixed up from manifest
-    // metadata alone, so the same coverage plans both small members.
+    // Stable row IDs do not prove that an unreadable index stores them.
+    // Its covered fragments must also stay in place.
     let mut dataset = stable_row_id_dataset("memory://", 3).await;
     let before = dataset.manifest.fragments.as_ref().clone();
     plant_unreadable_index(&mut dataset, "i", &[0, 1]).await;
@@ -1000,17 +1116,9 @@ async fn grouped_compaction_holds_unreadable_coverage_back_from_its_group() {
         )
         .await
         .unwrap();
-    assert_eq!(plan.tasks.len(), 1, "{:?}", plan.tasks);
-    assert_eq!(
-        plan.tasks[0]
-            .fragments
-            .iter()
-            .map(|f| f.id)
-            .collect::<Vec<_>>(),
-        vec![0, 1]
-    );
+    assert!(plan.tasks.is_empty(), "{:?}", plan.tasks);
 
-    // Deferred remapping holds nothing back either: it remaps no index here.
+    // Deferred remapping holds nothing back: it remaps no index here.
     let dir = TempStrDir::default();
     let mut dataset = three_sizes(&dir).await;
     let before = dataset.manifest.fragments.as_ref().clone();
@@ -2091,6 +2199,7 @@ async fn test_compaction_planning_skips_ineligible_index_io(
         segment.fragment_bitmap = Some(RoaringBitmap::from_iter([fragment]));
         for file in template.files.as_ref().unwrap() {
             dataset
+                .table_state
                 .object_store
                 .copy(
                     &dataset
@@ -2126,7 +2235,7 @@ async fn test_compaction_planning_skips_ineligible_index_io(
     // Keep metadata-loading I/O separate from grouping (legacy inference can
     // read index files; these fixtures have explicit modern manifest details).
     load_all_indices(&dataset).await.unwrap();
-    dataset.object_store.io_stats_incremental();
+    dataset.table_state.object_store.io_stats_incremental();
     let plan = DefaultCompactionPlanner::new(CompactionOptions {
         target_rows_per_fragment,
         ..Default::default()
@@ -2137,13 +2246,25 @@ async fn test_compaction_planning_skips_ineligible_index_io(
     .await
     .unwrap();
     assert_eq!(plan.num_tasks(), 0);
-    assert_eq!(dataset.object_store.io_stats_incremental().read_iops, 0);
+    assert_eq!(
+        dataset
+            .table_state
+            .object_store
+            .io_stats_incremental()
+            .read_iops,
+        0
+    );
     dataset
         .open_logical_vector_index("vec", "vec_idx")
         .await
         .unwrap();
     assert!(
-        dataset.object_store.io_stats_incremental().read_iops > 0,
+        dataset
+            .table_state
+            .object_store
+            .io_stats_incremental()
+            .read_iops
+            > 0,
         "opening the cold, readable segments must register index-file I/O"
     );
 }
@@ -2882,7 +3003,7 @@ async fn test_max_source_bytes() {
 
     let first_task_base_bytes: u64 = dataset.get_fragments()[..3]
         .iter()
-        .flat_map(|f| f.metadata.files.iter())
+        .flat_map(|f| f.metadata().files.iter())
         .map(|df| df.file_size_bytes.get().unwrap().get())
         .sum();
     let overlay_bytes = dataset.get_fragment(0).unwrap().metadata().overlays[0]

@@ -21,6 +21,7 @@ use lance_table::io::commit::{
 };
 use rand::prelude::SliceRandom;
 use rand::{Rng, SeedableRng};
+use tokio::{sync::oneshot, task::JoinHandle};
 
 use crate::Dataset;
 use crate::dataset::WriteParams;
@@ -461,6 +462,55 @@ pub fn copy_test_data_to_tmp(table_path: &str) -> std::io::Result<TempDir> {
     Ok(test_dir)
 }
 
+/// Runs the calling test again in a child process with `env` applied: `Some`
+/// sets a variable and `None` removes it. Returns `true` in the parent once the
+/// child has passed, and `false` in the child, where the test body runs. Call it
+/// first thing in the test, on the test's own thread.
+///
+/// Tests use this instead of `std::env::set_var`, which is unsound while other
+/// threads may read the environment outside `std::env` (C code calling
+/// `getenv`, for example), as concurrent tests in the same binary can.
+#[must_use = "the test must return when this returns true"]
+#[track_caller]
+pub fn rerun_in_child_process(env: &[(&str, Option<&str>)]) -> bool {
+    const CHILD_MARKER: &str = "LANCE_TEST_CHILD_PROCESS";
+    // libtest names the thread it runs a test on after the test, so the filter
+    // cannot drift from the test that called this.
+    let test_name = std::thread::current()
+        .name()
+        .expect("libtest names test threads")
+        .to_owned();
+    // The marker holds the test name, so one left in the caller's environment
+    // cannot make a test skip its child.
+    if std::env::var_os(CHILD_MARKER).is_some_and(|marker| marker == test_name.as_str()) {
+        return false;
+    }
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", &test_name, "--nocapture"]);
+    for (name, value) in env {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+    // Set after `env`, so no entry can remove it and make the child recurse.
+    command.env(CHILD_MARKER, &test_name);
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "child run of {test_name} failed with {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
+    // libtest also exits 0 when the filter matches no test.
+    assert!(
+        stdout.contains("test result: ok. 1 passed;"),
+        "child run did not run {test_name}:\n{stdout}"
+    );
+    true
+}
+
 /// Trims whitespace from the start and end of each line in the string.
 fn trim_whitespace(s: &str) -> String {
     let mut result = String::with_capacity(s.len());
@@ -829,6 +879,7 @@ pub enum AmbiguousFailure {
     LandAndErrorWithoutVerification,
     /// Do not apply the commit; report an I/O error.
     FailOutright,
+    LandAfterError,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -836,6 +887,13 @@ enum AmbiguousFailureTarget {
     Any,
     Rewrite,
     ReserveFragments,
+    External,
+}
+
+#[derive(Debug)]
+struct DelayedManifestWrite {
+    release: oneshot::Sender<()>,
+    task: JoinHandle<std::result::Result<ManifestLocation, CommitError>>,
 }
 
 /// A commit handler for tests that can make a commit physically land while
@@ -860,6 +918,7 @@ pub struct AmbiguousCommitHandler {
     /// Number of version resolutions requested (a proxy for how often commit
     /// verification ran).
     resolve_calls: AtomicUsize,
+    delayed_write: Mutex<Option<DelayedManifestWrite>>,
 }
 
 impl Default for AmbiguousCommitHandler {
@@ -871,6 +930,7 @@ impl Default for AmbiguousCommitHandler {
             resolve_not_found_remaining: AtomicUsize::new(0),
             not_found_is_definitive: AtomicBool::new(true),
             resolve_calls: AtomicUsize::new(0),
+            delayed_write: Mutex::new(None),
         }
     }
 }
@@ -885,6 +945,11 @@ impl AmbiguousCommitHandler {
         *self.fail_next_commit.lock().unwrap() = Some((failure, AmbiguousFailureTarget::Rewrite));
     }
 
+    /// Skip small inline commits (including fragment reservations).
+    pub fn fail_next_external(&self, failure: AmbiguousFailure) {
+        *self.fail_next_commit.lock().unwrap() = Some((failure, AmbiguousFailureTarget::External));
+    }
+
     /// Arm the failure for the next ReserveFragments commit only.
     pub fn fail_next_reserve(&self, failure: AmbiguousFailure) {
         *self.fail_next_commit.lock().unwrap() =
@@ -895,6 +960,12 @@ impl AmbiguousCommitHandler {
         self.resolve_not_found_remaining
             .store(count, Ordering::SeqCst);
         self.not_found_is_definitive.store(false, Ordering::SeqCst);
+    }
+
+    pub async fn land_delayed_write(&self) -> ManifestLocation {
+        let write = self.delayed_write.lock().unwrap().take().unwrap();
+        write.release.send(()).unwrap();
+        write.task.await.unwrap().unwrap()
     }
 
     pub fn resolve_calls(&self) -> usize {
@@ -929,11 +1000,12 @@ impl CommitHandler for AmbiguousCommitHandler {
                 PbOperation::Rewrite(_) => AmbiguousFailureTarget::Rewrite,
                 PbOperation::ReserveFragments(_) => AmbiguousFailureTarget::ReserveFragments,
                 _ => AmbiguousFailureTarget::Any,
-            });
+            })
+            .unwrap_or(AmbiguousFailureTarget::External);
         let failure = {
             let mut armed = self.fail_next_commit.lock().unwrap();
             let matches_target = armed.as_ref().is_some_and(|(_, target)| {
-                *target == AmbiguousFailureTarget::Any || operation == Some(*target)
+                *target == AmbiguousFailureTarget::Any || operation == *target
             });
             matches_target.then(|| armed.take().unwrap().0)
         };
@@ -985,6 +1057,30 @@ impl CommitHandler for AmbiguousCommitHandler {
                 }
                 Err(CommitError::OtherError(lance_core::Error::io(
                     "simulated ambiguous commit failure",
+                )))
+            }
+            Some(AmbiguousFailure::LandAfterError) => {
+                let (release, wait) = oneshot::channel();
+                let mut manifest = manifest.clone();
+                let base_path = base_path.clone();
+                let object_store = object_store.clone();
+                let task = tokio::spawn(async move {
+                    wait.await.unwrap();
+                    ConditionalPutCommitHandler
+                        .commit(
+                            &mut manifest,
+                            indices,
+                            &base_path,
+                            &object_store,
+                            manifest_writer,
+                            naming_scheme,
+                            transaction,
+                        )
+                        .await
+                });
+                *self.delayed_write.lock().unwrap() = Some(DelayedManifestWrite { release, task });
+                Err(CommitError::OtherError(lance_core::Error::io(
+                    "simulated manifest write timeout",
                 )))
             }
             Some(AmbiguousFailure::FailOutright) => Err(CommitError::OtherError(
@@ -1084,11 +1180,7 @@ pub async fn compact_into_two(dataset: &mut Dataset, fragment_ids: &[u64]) -> Ve
         ..Default::default()
     };
     let task = CompactionTask {
-        task: TaskData {
-            fragments,
-            output_clustering_id: None,
-            output_metadata: Default::default(),
-        },
+        task: TaskData::rewrite_fragments(fragments),
         read_version: dataset.manifest.version,
         options: options.clone(),
     };
@@ -1237,8 +1329,8 @@ pub mod geo {
 pub async fn data_file_schema(dataset: &Dataset, path: &str) -> Schema {
     let file_path = dataset.data_dir().join(path);
     let scheduler = lance_io::scheduler::ScanScheduler::new(
-        dataset.object_store.clone(),
-        lance_io::scheduler::SchedulerConfig::max_bandwidth(&dataset.object_store),
+        dataset.table_state.object_store.clone(),
+        lance_io::scheduler::SchedulerConfig::max_bandwidth(&dataset.table_state.object_store),
     );
     let file = scheduler
         .open_file(&file_path, &lance_io::utils::CachedFileSize::unknown())
@@ -1254,4 +1346,146 @@ pub async fn data_file_schema(dataset: &Dataset, path: &str) -> Schema {
     .await
     .unwrap();
     reader.schema().as_ref().clone()
+}
+
+/// Relabel a freshly built index segment as a pre-migration, row-id-domain
+/// one.
+///
+/// Every builtin scalar index type now trains in the row-address domain
+/// unconditionally, so a row-id-domain segment -- what every segment
+/// predating its type's `*_ROW_ADDR_DOMAIN_VERSION` is -- can only be
+/// obtained by relabeling a fresh one's `index_version` down. That is the
+/// same signal `IndexMetadata::results_are_row_addrs` reads to tell the two
+/// apart, and a real legacy segment on disk differs from a fresh one only in
+/// that label: each plugin's `load_index` derives the domain from the version
+/// its caller passes in, never from the file itself.
+///
+/// **The returned segment's stored identifiers are still row addresses while
+/// it claims to store row ids.** That makes it right for testing that the
+/// system *detects* the domain -- a guard, a rejected commit, a forced
+/// rebuild -- and wrong for testing what a query through it returns, which
+/// would read addresses as ids and silently produce wrong rows. For a
+/// queryable legacy segment the identities have to be remapped too, not just
+/// relabeled.
+#[cfg(test)]
+pub fn as_legacy_row_id_segment(
+    segment: lance_table::format::IndexMetadata,
+) -> lance_table::format::IndexMetadata {
+    lance_table::format::IndexMetadata {
+        index_version: 0,
+        ..segment
+    }
+}
+
+/// Rewrite every `docs.lance` in `store` to name its identity column
+/// [`lance_core::ROW_ID`], as a pre-`INVERTED_ROW_ADDR_DOMAIN_VERSION` writer
+/// did. The values are untouched: on a dataset that turned stable row ids on
+/// after the index was built, they are exactly the addresses such a writer
+/// would have stored.
+#[cfg(test)]
+pub async fn rewrite_fts_docs_to_row_id_column(
+    dataset: &Dataset,
+    uuid: &uuid::Uuid,
+) -> crate::Result<()> {
+    use arrow_schema::{Field, Schema};
+    use lance_core::cache::LanceCache;
+    use lance_index::scalar::IndexStore;
+    use lance_index::scalar::inverted::METADATA_FILE;
+    use lance_index::scalar::inverted::builder::doc_file_path;
+    use lance_index::scalar::lance_format::LanceIndexStore;
+
+    // Deliberately cache-free: a store that already read these files would
+    // serve their old schema back from cache after the rewrite.
+    let store = LanceIndexStore::new(
+        dataset.table_state.object_store.clone(),
+        dataset.indices_dir().join(uuid.to_string()),
+        Arc::new(LanceCache::no_cache()),
+    );
+    let store = &store;
+    let metadata = store.open_index_file(METADATA_FILE).await?;
+    let partitions: Vec<u64> = serde_json::from_str(
+        metadata
+            .schema()
+            .metadata
+            .get("partitions")
+            .expect("an FTS segment records its partitions"),
+    )?;
+    for partition in partitions {
+        let path = doc_file_path(partition);
+        let reader = store.open_index_file(&path).await?;
+        let batch = reader.read_range(0..reader.num_rows(), None).await?;
+        let fields = batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| {
+                if field.name() == lance_core::ROW_ADDR {
+                    Arc::new(Field::new(
+                        lance_core::ROW_ID,
+                        field.data_type().clone(),
+                        field.is_nullable(),
+                    ))
+                } else {
+                    field.clone()
+                }
+            })
+            .collect::<Vec<_>>();
+        let schema = Arc::new(Schema::new(fields));
+        let renamed = arrow_array::RecordBatch::try_new(schema.clone(), batch.columns().to_vec())?;
+        let mut writer = store.new_index_file(&path, schema).await?;
+        writer.write_record_batch(renamed).await?;
+        writer
+            .finish_with_metadata(reader.schema().metadata.clone())
+            .await?;
+    }
+    Ok(())
+}
+
+/// Relabel a freshly built Inverted segment as a pre-migration row-id-domain
+/// one *and rewrite its document files to match*, so the result is a segment a
+/// pre-migration writer could actually have produced.
+///
+/// Unlike [`as_legacy_row_id_segment`], this is safe to open and query: FTS is
+/// the one migrated type whose stored layout differs between the domains (the
+/// `docs.lance` identity column is named for the domain it holds, and
+/// `InvertedIndex::load` rejects a segment where the two disagree), so a bare
+/// relabel would produce a file no writer makes. The stored identifiers are
+/// still row addresses, which is what a dataset that enabled stable row ids
+/// after the index was built would have.
+#[cfg(test)]
+pub async fn as_legacy_row_id_fts_segment(
+    dataset: &Dataset,
+    segment: lance_table::format::IndexMetadata,
+) -> crate::Result<lance_table::format::IndexMetadata> {
+    use crate::dataset::index::LanceIndexStoreExt;
+    use lance_index::scalar::IndexStore;
+    use lance_index::scalar::index_files_to_table;
+    use lance_index::scalar::inverted::{InvertedIndexParams, InvertedIndexPlugin, METADATA_FILE};
+    use lance_index::scalar::lance_format::LanceIndexStore;
+
+    rewrite_fts_docs_to_row_id_column(dataset, &segment.uuid).await?;
+    let store = LanceIndexStore::from_dataset_for_new(dataset, &segment.uuid)?;
+
+    // The version a pre-migration writer would have stamped for these
+    // parameters, so the relabelled segment is one such a writer could produce.
+    let params = store
+        .open_index_file(METADATA_FILE)
+        .await?
+        .schema()
+        .metadata
+        .get("params")
+        .map(|params| serde_json::from_str::<InvertedIndexParams>(params))
+        .transpose()?
+        .unwrap_or_default();
+    let mut segment = lance_table::format::IndexMetadata {
+        index_version: InvertedIndexPlugin::legacy_index_version(&params) as i32,
+        ..segment
+    };
+    // The rewrite changed the files on disk, so any recorded sizes are stale.
+    if let Some(files) =
+        crate::index::scalar::inverted::finalize_segment_files_if_needed(dataset, &segment).await?
+    {
+        segment.files = Some(index_files_to_table(files));
+    }
+    Ok(segment)
 }

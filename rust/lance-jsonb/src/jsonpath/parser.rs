@@ -16,6 +16,7 @@ use nom::character::complete::i64;
 use nom::character::complete::multispace0;
 use nom::character::complete::u8;
 use nom::character::complete::u64;
+use nom::combinator::all_consuming;
 use nom::combinator::cond;
 use nom::combinator::map;
 use nom::combinator::map_res;
@@ -26,6 +27,7 @@ use nom::error::ErrorKind;
 use nom::multi::many0;
 use nom::multi::separated_list1;
 use nom::number::complete::double;
+use nom::number::complete::recognize_float_or_exceptions;
 use nom::sequence::delimited;
 use nom::sequence::pair;
 use nom::sequence::preceded;
@@ -382,7 +384,10 @@ fn filter_expr(input: &[u8]) -> IResult<&[u8], Expr<'_>> {
     .parse(input)
 }
 
-fn op(input: &[u8]) -> IResult<&[u8], BinaryOperator> {
+/// The operator between two operands. Arithmetic is a computation rather
+/// than a predicate, so only the root expression admits it; a filter rejects
+/// it like any other non-boolean operand instead of selecting nothing.
+fn op(input: &[u8], is_root_expr: bool) -> IResult<&[u8], BinaryOperator> {
     alt((
         value(BinaryOperator::Eq, tag("==")),
         value(BinaryOperator::NotEq, tag("!=")),
@@ -392,16 +397,27 @@ fn op(input: &[u8]) -> IResult<&[u8], BinaryOperator> {
         value(BinaryOperator::Gte, tag(">=")),
         value(BinaryOperator::Gt, char('>')),
         value(BinaryOperator::StartsWith, tag("starts with")),
-        value(BinaryOperator::Add, char('+')),
-        value(BinaryOperator::Subtract, char('-')),
-        value(BinaryOperator::Multiply, char('*')),
-        value(BinaryOperator::Divide, char('/')),
-        value(BinaryOperator::Modulo, char('%')),
+        |i| {
+            if !is_root_expr {
+                return Err(nom::Err::Error(NomError::new(i, ErrorKind::Char)));
+            }
+            alt((
+                value(BinaryOperator::Add, char('+')),
+                value(BinaryOperator::Subtract, char('-')),
+                value(BinaryOperator::Multiply, char('*')),
+                value(BinaryOperator::Divide, char('/')),
+                value(BinaryOperator::Modulo, char('%')),
+            ))
+            .parse(i)
+        },
     ))
     .parse(input)
 }
 
-fn unary_arith_op(input: &[u8]) -> IResult<&[u8], UnaryOperator> {
+fn unary_arith_op(input: &[u8], is_root_expr: bool) -> IResult<&[u8], UnaryOperator> {
+    if !is_root_expr {
+        return Err(nom::Err::Error(NomError::new(input, ErrorKind::Char)));
+    }
     alt((
         value(UnaryOperator::Add, char('+')),
         value(UnaryOperator::Subtract, char('-')),
@@ -409,14 +425,28 @@ fn unary_arith_op(input: &[u8]) -> IResult<&[u8], UnaryOperator> {
     .parse(input)
 }
 
+fn path_number(input: &[u8]) -> IResult<&[u8], Number> {
+    // Consume the full token so integer parsers cannot accept a decimal prefix.
+    let (rest, token) = recognize_float_or_exceptions(input).map_err(|err| match err {
+        // Let numeric-looking field names such as "1example" fall back to path parsing.
+        nom::Err::Failure(err) => nom::Err::Error(err),
+        err => err,
+    })?;
+    let (_, number) = alt((
+        map(all_consuming(u64), Number::UInt64),
+        map(all_consuming(i64), Number::Int64),
+        map(double, Number::Float64),
+    ))
+    .parse(token)?;
+    Ok((rest, number))
+}
+
 fn path_value(input: &[u8]) -> IResult<&[u8], PathValue<'_>> {
     alt((
         value(PathValue::Null, tag("null")),
         value(PathValue::Boolean(true), tag("true")),
         value(PathValue::Boolean(false), tag("false")),
-        map(u64, |v| PathValue::Number(Number::UInt64(v))),
-        map(i64, |v| PathValue::Number(Number::Int64(v))),
-        map(double, |v| PathValue::Number(Number::Float64(v))),
+        map(path_number, PathValue::Number),
         map(string, PathValue::String),
     ))
     .parse(input)
@@ -434,7 +464,7 @@ fn expr_atom(input: &[u8], is_root_expr: bool) -> IResult<&[u8], Expr<'_>> {
     alt((
         map(
             pair(
-                unary_arith_op,
+                |i| unary_arith_op(i, is_root_expr),
                 delimited(multispace0, |i| inner_expr(i, is_root_expr), multispace0),
             ),
             |(op, operand)| Expr::UnaryOp {
@@ -446,7 +476,7 @@ fn expr_atom(input: &[u8], is_root_expr: bool) -> IResult<&[u8], Expr<'_>> {
             pair(
                 pair(
                     delimited(multispace0, |i| inner_expr(i, is_root_expr), multispace0),
-                    op,
+                    |i| op(i, is_root_expr),
                 ),
                 delimited(multispace0, |i| inner_expr(i, is_root_expr), multispace0),
             ),

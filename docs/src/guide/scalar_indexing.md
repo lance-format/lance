@@ -22,6 +22,7 @@ The workflows below cover the Python (`pylance`), Rust (`lance`), and Java (`org
 | `NGRAM` | Substring search in text | `contains(column, 'substring')` | May return candidates that need rechecking; use `INVERTED` for BM25 search |
 | `BLOOMFILTER` | Membership-oriented equality checks | Equality and inequality filters | Inexact and limited predicate support |
 | `FM` | Exact substring search, including one-character patterns | `contains(column, 'substring')` | Specialized index; use scalar indexes for ordinary comparisons |
+| `LISTELEMENT` (experimental) | Fields of the elements of a `list<struct>` column, such as object detections | `any_element(column, 'predicate')`, see [Filtering on elements of a list of structs](read_and_write.md#filtering-on-elements-of-a-list-of-structs) | The predicate must fix the first key |
 
 B-tree is the usual default for scalar columns. Choose bitmap for genuinely low-cardinality columns, and zone maps when data is sorted or nearly sorted. See [Performance Guide](performance.md#indexes) for resource tradeoffs.
 
@@ -425,6 +426,16 @@ Appends do not automatically add rows to existing scalar indexes. Queries still 
 Omit `index_names` to optimize every index. Use `fast_search=True` only when it is acceptable to skip recently appended unindexed data in exchange for lower latency.
 
 For more on updates, compaction, and replacement, see [Indexing and Search](indexing.md#index-lifecycle).
+
+### Maintenance Across Lance Versions
+
+On datasets with stable row IDs, newer Lance versions can rebuild legacy scalar index segments using physical row addresses during `optimize_indices()`. The data file version (for example, `2.2`) does not pin the index format. B-tree format version 1 requires Lance 14 or later, and label-list format version 2 requires Lance 15 or later. Older readers skip these segments and scan the data instead.
+
+In Python, `create_scalar_index(..., format_version=...)` controls only the `INVERTED` / `FTS` format. `BTREE` and `LABEL_LIST` ignore this parameter; it does not select their persisted `index_version`. Lance 15 has no creation or maintenance option to force these indexes into formats usable by Lance 11 on a dataset with stable row IDs. Upgrade clients that need to use the maintained indexes. If the indexes are still in the legacy format, keep index maintenance on the older version until those clients are upgraded.
+
+!!! warning
+
+    Upgrade compaction jobs and other writers before maintaining indexes with a newer Lance version. Lance 11 compaction does not enforce the writer feature flags that protect row-address indexes and can silently drop their metadata, even though reads still work. A newer library cannot change the behavior of an already deployed Lance 11 writer. Rebuild indexes that have already been lost with a version that supports their formats.
 
 ## Nulls and Empty Collections
 

@@ -22,6 +22,7 @@ use crate::{
     buffer::LanceBuffer,
     compression::{FixedPerValueDecompressor, try_raw_per_value},
     compression_config::{AxisDeltaMode, CompressionFieldParams},
+    constants::AXIS_DELTA_META_KEY,
     data::{DataBlock, FixedWidthDataBlock},
     encodings::logical::primitive::fullzip::{PerValueCompressor, PerValueDataBlock},
     format::{
@@ -30,7 +31,6 @@ use crate::{
     },
 };
 
-const META_KEY: &str = "lance-encoding:axis-delta";
 // Whole frames preserve predictor resets and the downstream codec's dictionary scope.
 const MAX_SAMPLE_ROWS: usize = 4;
 const MAX_SAMPLE_BYTES: usize = 4 * 1024 * 1024;
@@ -187,19 +187,65 @@ impl AxisLayout {
                 "AxisDelta buffer does not match its tensor shape",
             ));
         }
-        let mut output = data.data.as_ref().to_vec();
-        if decode {
-            self.transform_values::<true>(&mut output);
-        } else {
-            self.transform_values::<false>(&mut output);
+
+        let apply = |bytes: &mut [u8]| {
+            if decode {
+                self.transform_values::<true>(bytes);
+            } else {
+                self.transform_values::<false>(bytes);
+            }
+        };
+
+        let buf = std::mem::replace(&mut data.data, LanceBuffer::empty()).into_buffer();
+        let buf = match buf.into_mutable() {
+            Ok(mut mutable) => {
+                apply(mutable.as_slice_mut());
+                data.data = LanceBuffer::from(arrow_buffer::Buffer::from(mutable));
+                return Ok(());
+            }
+            Err(buf) => buf,
+        };
+
+        macro_rules! try_in_place_vec {
+            ($buf:expr, $ty:ty) => {
+                match $buf.into_vec::<$ty>() {
+                    Ok(mut vec) => {
+                        apply(bytemuck::cast_slice_mut::<$ty, u8>(&mut vec));
+                        data.data = LanceBuffer::reinterpret_vec(vec);
+                        return Ok(());
+                    }
+                    Err(buf) => buf,
+                }
+            };
         }
+
+        let buf = try_in_place_vec!(buf, u8);
+        let buf = match self.element_bytes {
+            1 => try_in_place_vec!(buf, i8),
+            2 => {
+                let buf = try_in_place_vec!(buf, u16);
+                try_in_place_vec!(buf, i16)
+            }
+            4 => {
+                let buf = try_in_place_vec!(buf, u32);
+                try_in_place_vec!(buf, i32)
+            }
+            8 => {
+                let buf = try_in_place_vec!(buf, u64);
+                try_in_place_vec!(buf, i64)
+            }
+            _ => unreachable!("validated element width"),
+        };
+
+        let mut output = buf.as_slice().to_vec();
+        apply(&mut output);
         data.data = LanceBuffer::from(output);
         Ok(())
     }
 }
 
 fn request(field: &Field, params: &CompressionFieldParams) -> Result<AxisDeltaMode> {
-    let Some(raw) = field.metadata.get(META_KEY) else {
+    let Some(raw) = field.metadata.get(AXIS_DELTA_META_KEY) else {
         return Ok(params
             .axis_delta
             .unwrap_or(AxisDeltaMode::Auto { axis: None }));
@@ -220,7 +266,7 @@ fn request(field: &Field, params: &CompressionFieldParams) -> Result<AxisDeltaMo
         }
     }
     Err(Error::invalid_input(format!(
-        "Invalid {META_KEY} {raw:?}; expected off, auto, auto:<axis>, or on:<axis>"
+        "Invalid {AXIS_DELTA_META_KEY} {raw:?}; expected off, auto, auto:<axis>, or on:<axis>"
     )))
 }
 
@@ -330,7 +376,7 @@ pub fn try_tensor_per_value(
     data: &DataBlock,
     params: &CompressionFieldParams,
 ) -> Result<Option<Box<dyn PerValueCompressor>>> {
-    let implicit = params.axis_delta.is_none() && !field.metadata.contains_key(META_KEY);
+    let implicit = params.axis_delta.is_none() && !field.metadata.contains_key(AXIS_DELTA_META_KEY);
     let mode = request(field, params)?;
     let compression = match params.compression.as_deref() {
         Some("lz4") => Some(CompressionConfig::new(
@@ -947,19 +993,28 @@ mod tests {
             axis_delta: Some(AxisDeltaMode::On { axis: 0 }),
             ..Default::default()
         };
-        field.metadata.insert(META_KEY.into(), "off".into());
+        field
+            .metadata
+            .insert(AXIS_DELTA_META_KEY.into(), "off".into());
         assert!(
             try_tensor_per_value(&field, &data, &params)
                 .unwrap()
                 .is_none()
         );
         for value in ["invalid", "auto:-1", "on:99", "auto:99"] {
-            field.metadata.insert(META_KEY.into(), value.into());
+            field
+                .metadata
+                .insert(AXIS_DELTA_META_KEY.into(), value.into());
             let error = try_tensor_per_value(&field, &data, &params).unwrap_err();
             assert!(matches!(error, Error::InvalidInput { .. }));
-            assert!(error.to_string().contains("Axis") || error.to_string().contains(META_KEY));
+            assert!(
+                error.to_string().contains("Axis")
+                    || error.to_string().contains(AXIS_DELTA_META_KEY)
+            );
         }
-        field.metadata.insert(META_KEY.into(), "auto:0".into());
+        field
+            .metadata
+            .insert(AXIS_DELTA_META_KEY.into(), "auto:0".into());
         field.metadata.insert(
             "ARROW:extension:metadata".into(),
             r#"{"shape":[2,3,6]}"#.into(),
@@ -1109,5 +1164,45 @@ mod tests {
         let error = AxisDeltaDecompressor::try_new(&d).unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert!(error.to_string().contains("validity"));
+    }
+
+    #[test]
+    fn transforms_unique_buffers_in_place_and_clones_shared() {
+        let layout = AxisLayout {
+            axis_length: 8,
+            inner_stride: 1,
+            elements: 8,
+            element_bytes: 4,
+        };
+        let orig_vals: Vec<i32> = (0..16).map(|i| i * 7 + 3).collect();
+        let orig_bytes: Vec<u8> = bytemuck::cast_slice(&orig_vals).to_vec();
+
+        // Uniquely owned Vec<u8>-backed buffer should transform in place without reallocating.
+        let mut unique_block = FixedWidthDataBlock {
+            data: LanceBuffer::from(orig_bytes.clone()),
+            bits_per_value: 32 * 8,
+            num_values: 2,
+            block_info: crate::data::BlockInfo::new(),
+        };
+        let ptr_before = unique_block.data.as_ptr();
+        layout.transform(&mut unique_block, false).unwrap();
+        assert_eq!(unique_block.data.as_ptr(), ptr_before);
+        layout.transform(&mut unique_block, true).unwrap();
+        assert_eq!(unique_block.data.as_ptr(), ptr_before);
+        assert_eq!(unique_block.data.as_ref(), orig_bytes.as_slice());
+
+        // Shared buffer must copy-on-write without mutating the shared view.
+        let shared = LanceBuffer::reinterpret_vec(orig_vals);
+        let mut shared_block = FixedWidthDataBlock {
+            data: shared.clone(),
+            bits_per_value: 32 * 8,
+            num_values: 2,
+            block_info: crate::data::BlockInfo::new(),
+        };
+        layout.transform(&mut shared_block, false).unwrap();
+        assert_ne!(shared_block.data.as_ptr(), shared.as_ptr());
+        assert_eq!(shared.as_ref(), orig_bytes.as_slice());
+        layout.transform(&mut shared_block, true).unwrap();
+        assert_eq!(shared_block.data.as_ref(), orig_bytes.as_slice());
     }
 }

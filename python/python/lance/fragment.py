@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import warnings
 from dataclasses import asdict, dataclass, field
@@ -50,6 +51,7 @@ from .lance import _Session as Session
 from .progress import FragmentWriteProgress, NoopFragmentWriteProgress
 from .types import _coerce_reader
 from .udf import BatchUDF, normalize_transform
+from .util import _check_take_indices
 
 if TYPE_CHECKING:
     from pyarrow._compute import Expression
@@ -368,15 +370,18 @@ class LanceFragment(pa.dataset.Fragment):
         fragment_id: Optional[int],
         *,
         fragment: Optional[_Fragment] = None,
+        _dataset_is_snapshot: bool = False,
     ):
-        self._ds = dataset
+        # Scanner replay and blob lookups need the same snapshot as the native
+        # fragment. Dataset lookups can share a snapshot captured before lookup.
+        self._ds = dataset if _dataset_is_snapshot else copy.copy(dataset)
         if fragment is None:
             if fragment_id is None:
                 raise ValueError("Either fragment or fragment_id must be specified")
-            fragment = dataset.get_fragment(fragment_id)._fragment
+            fragment = self._ds._ds.get_fragment(fragment_id)
+            if fragment is None:
+                raise ValueError(f"Fragment id does not exist: {fragment_id}")
         self._fragment: _Fragment = fragment
-        if self._fragment is None:
-            raise ValueError(f"Fragment id does not exist: {fragment_id}")
 
     def __repr__(self):
         return self._fragment.__repr__()
@@ -544,6 +549,19 @@ class LanceFragment(pa.dataset.Fragment):
             ).count_rows()
         return self._fragment.count_rows(filter)
 
+    def storage_stats(self) -> List[Tuple[int, int]]:
+        """Return ``(field_id, bytes_on_disk)`` for every field in the current schema.
+
+        Ids match :meth:`LanceStats.data_stats`, including fields with no bytes
+        in this fragment (those are ``0``). Field ids removed from the schema,
+        and tombstoned slots still stored in a data file, are omitted. A field
+        stored in more than one data file is returned once, with the sizes
+        added together. Pairs are sorted by field id. Summing these across
+        :meth:`LanceDataset.get_fragments` matches :meth:`LanceStats.data_stats`.
+        V1 datasets return those zeros without reading data files.
+        """
+        return self._fragment.storage_stats()
+
     @property
     def num_deletions(self) -> int:
         """Return the number of deleted rows in this fragment."""
@@ -592,7 +610,7 @@ class LanceFragment(pa.dataset.Fragment):
         offset: Optional[int] = None,
         with_row_id: bool = False,
         with_row_address: bool = False,
-        batch_readahead: int = 16,
+        batch_readahead: Optional[int] = None,
         blob_handling: Optional[
             Literal["all_binary", "blobs_descriptions", "all_descriptions"]
         ] = None,
@@ -672,7 +690,7 @@ class LanceFragment(pa.dataset.Fragment):
             "_batch_readahead": batch_readahead,
             "_fragment_readahead": None,
             "_scan_in_order": True,
-            "_fragments": (self._fragment,),
+            "_fragments": (self,),
             "_with_row_id": with_row_id,
             "_with_row_address": with_row_address,
             "_use_stats": True,
@@ -718,6 +736,7 @@ class LanceFragment(pa.dataset.Fragment):
         indices,
         columns: Optional[Union[List[str], Dict[str, str]]] = None,
     ) -> pa.Table:
+        _check_take_indices(indices)
         return pa.Table.from_batches([self._fragment.take(indices, columns=columns)])
 
     def to_batches(
@@ -730,7 +749,7 @@ class LanceFragment(pa.dataset.Fragment):
         offset: Optional[int] = None,
         with_row_id: bool = False,
         with_row_address: bool = False,
-        batch_readahead: int = 16,
+        batch_readahead: Optional[int] = None,
         blob_handling: Optional[
             Literal["all_binary", "blobs_descriptions", "all_descriptions"]
         ] = None,
@@ -812,6 +831,8 @@ class LanceFragment(pa.dataset.Fragment):
         with_row_address: bool = False,
         blob_mode: str = "lazy",
         order_by: Optional[List[ColumnOrdering]] = None,
+        *,
+        batch_size_bytes: Optional[int] = None,
         **kwargs: Any,
     ) -> Any:
         """Read this fragment into a :py:class:`pandas.DataFrame`.
@@ -830,6 +851,8 @@ class LanceFragment(pa.dataset.Fragment):
             - ``"descriptions"``: preserve ``to_table().to_pandas()`` behavior
         batch_size: int, optional
             The maximum number of rows per scan batch.
+        batch_size_bytes: int, optional
+            Approximate byte target per scan batch.
         **kwargs
             Forwarded to :meth:`pyarrow.Table.to_pandas` for non-blob columns.
         """
@@ -839,6 +862,7 @@ class LanceFragment(pa.dataset.Fragment):
             limit=limit,
             offset=offset,
             batch_size=batch_size,
+            batch_size_bytes=batch_size_bytes,
             with_row_id=with_row_id,
             with_row_address=with_row_address,
             order_by=order_by,

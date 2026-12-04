@@ -6,10 +6,11 @@ use arrow_array::builder::{
 };
 use arrow_array::{Array, ArrayRef, LargeBinaryArray, StringArray};
 use arrow_schema::DataType;
-use datafusion_common::{DataFusionError, Result};
+use datafusion_common::{DataFusionError, Result, ScalarValue};
 use datafusion_expr::{ColumnarValue, ScalarUDF, Volatility, create_udf};
 use lance_arrow::json::{json_path_exists, select_json_path, select_json_path_values};
-use std::sync::Arc;
+use lance_jsonb::jsonpath::JsonPath;
+use std::sync::{Arc, LazyLock};
 
 /// Represents the type of a JSONB value
 #[repr(u8)]
@@ -49,18 +50,23 @@ impl JsonbType {
 mod common {
     use super::*;
 
-    /// Convert ColumnarValue arguments to ArrayRef vector
-    ///
-    /// Note: This implementation currently broadcasts scalars to arrays.
-    /// Future optimization: handle scalars directly without broadcasting
-    /// to improve performance for scalar inputs.
-    pub fn columnar_to_arrays(args: &[ColumnarValue]) -> Vec<ArrayRef> {
-        args.iter()
-            .map(|arg| match arg {
-                ColumnarValue::Array(arr) => arr.clone(),
-                ColumnarValue::Scalar(scalar) => scalar.to_array().unwrap(),
-            })
-            .collect()
+    /// Broadcast arguments for array evaluation, preserving scalar results for scalar-only calls.
+    pub(super) fn invoke_columnar(
+        args: &[ColumnarValue],
+        implementation: fn(&[ArrayRef]) -> Result<ArrayRef>,
+    ) -> Result<ColumnarValue> {
+        let arrays = ColumnarValue::values_to_arrays(args)?;
+        let result = implementation(&arrays)?;
+        if args
+            .iter()
+            .all(|arg| matches!(arg, ColumnarValue::Scalar(_)))
+        {
+            Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
+                &result, 0,
+            )?))
+        } else {
+            Ok(ColumnarValue::Array(result))
+        }
     }
 
     /// Create DataFusionError for execution failures (simplified error wrapping)
@@ -135,8 +141,50 @@ mod common {
     }
 
     /// Parse JSONPath with proper error handling (no false returns)
-    pub fn parse_json_path(path: &str) -> Result<lance_jsonb::jsonpath::JsonPath<'_>> {
+    pub fn parse_json_path(path: &str) -> Result<JsonPath<'_>> {
+        #[cfg(test)]
+        PARSE_CALLS.with(|calls| calls.set(calls.get() + 1));
         lance_arrow::json::parse_json_path(path).map_err(|e| execution_error(e.to_string()))
+    }
+
+    /// Caches the parse of the previous row's JSONPath string.
+    ///
+    /// A scalar path argument reaches the row loops as a 1-element array that
+    /// [`get_string_value_at`] broadcasts to every row, so a row whose path
+    /// equals the previous row's reuses that parse. Parsing stays lazy, so an
+    /// invalid path still errors only at the first row that uses it.
+    #[derive(Default)]
+    pub struct PathCache<'a> {
+        last: Option<(&'a str, JsonPath<'a>)>,
+    }
+
+    impl<'a> PathCache<'a> {
+        pub fn get(&mut self, path: &'a str) -> Result<&JsonPath<'a>> {
+            let last = match self.last.take() {
+                Some(last) if last.0 == path => last,
+                _ => (path, parse_json_path(path)?),
+            };
+            Ok(&self.last.insert(last).1)
+        }
+    }
+
+    // Test-only count of parse_json_path invocations, used to assert that a
+    // repeated path is parsed once per run of equal paths instead of once per row.
+    // Thread-local so parallel test threads do not pollute each other's
+    // counts (the row loops are synchronous, so one test stays on one thread).
+    #[cfg(test)]
+    thread_local! {
+        static PARSE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(test)]
+    pub fn reset_parse_calls() {
+        PARSE_CALLS.with(|calls| calls.set(0));
+    }
+
+    #[cfg(test)]
+    pub fn parse_calls() -> usize {
+        PARSE_CALLS.with(|calls| calls.get())
     }
 }
 
@@ -265,13 +313,18 @@ fn json_value_to_bool(value: lance_jsonb::OwnedJsonb) -> Result<Option<bool>> {
 /// # Returns
 /// String representation of the extracted value, or null if path not found
 pub fn json_extract_udf() -> ScalarUDF {
-    create_udf(
-        "json_extract",
-        vec![DataType::LargeBinary, DataType::Utf8],
-        DataType::Utf8,
-        Volatility::Immutable,
-        Arc::new(json_extract_columnar_impl),
-    )
+    // The planner matches this UDF by identity. SimpleScalarUDF equality
+    // includes the implementation pointer, so share it across registrations.
+    static UDF: LazyLock<ScalarUDF> = LazyLock::new(|| {
+        create_udf(
+            "json_extract",
+            vec![DataType::LargeBinary, DataType::Utf8],
+            DataType::Utf8,
+            Volatility::Immutable,
+            Arc::new(json_extract_columnar_impl),
+        )
+    });
+    UDF.clone()
 }
 
 /// Create the json_extract_with_type UDF that returns JSONB bytes with type information
@@ -303,16 +356,12 @@ pub fn json_extract_with_type_udf() -> ScalarUDF {
 
 /// Implementation of json_extract function with ColumnarValue
 fn json_extract_columnar_impl(args: &[ColumnarValue]) -> Result<ColumnarValue> {
-    let arrays = common::columnar_to_arrays(args);
-    let result = json_extract_impl(&arrays)?;
-    Ok(ColumnarValue::Array(result))
+    common::invoke_columnar(args, json_extract_impl)
 }
 
 /// Implementation of json_extract_with_type function with ColumnarValue
 fn json_extract_with_type_columnar_impl(args: &[ColumnarValue]) -> Result<ColumnarValue> {
-    let arrays = common::columnar_to_arrays(args);
-    let result = json_extract_with_type_impl(&arrays)?;
-    Ok(ColumnarValue::Array(result))
+    common::invoke_columnar(args, json_extract_with_type_impl)
 }
 
 /// Implementation of json_extract function
@@ -323,12 +372,15 @@ fn json_extract_impl(args: &[ArrayRef]) -> Result<ArrayRef> {
     let path_array = common::extract_string_array(args, 1)?;
     let mut builder = StringBuilder::with_capacity(jsonb_array.len(), 1024);
 
+    let mut paths = common::PathCache::default();
+
     for i in 0..jsonb_array.len() {
         if jsonb_array.is_null(i) {
             builder.append_null();
         } else if let Some(path) = common::get_string_value_at(path_array, i) {
+            let json_path = paths.get(path)?;
             let jsonb_bytes = jsonb_array.value(i);
-            match extract_json_path(jsonb_bytes, path)? {
+            match extract_json_path(jsonb_bytes, path, json_path)? {
                 Some(value) => builder.append_value(&value),
                 None => builder.append_null(),
             }
@@ -353,13 +405,16 @@ fn json_extract_with_type_impl(args: &[ArrayRef]) -> Result<ArrayRef> {
     let mut value_builder = LargeBinaryBuilder::with_capacity(jsonb_array.len(), 1024);
     let mut type_builder = UInt8Builder::with_capacity(jsonb_array.len());
 
+    let mut paths = common::PathCache::default();
+
     for i in 0..jsonb_array.len() {
         if jsonb_array.is_null(i) {
             value_builder.append_null();
             type_builder.append_value(JsonbType::Null.as_u8());
         } else if let Some(path) = common::get_string_value_at(path_array, i) {
+            let json_path = paths.get(path)?;
             let jsonb_bytes = jsonb_array.value(i);
-            match extract_json_path_with_type(jsonb_bytes, path)? {
+            match extract_json_path_with_type(jsonb_bytes, path, json_path)? {
                 Some((value_bytes, type_tag)) => {
                     value_builder.append_value(&value_bytes);
                     type_builder.append_value(type_tag);
@@ -399,31 +454,42 @@ fn json_extract_with_type_impl(args: &[ArrayRef]) -> Result<ArrayRef> {
 
 /// Extract value from JSONB using JSONPath and return with type information
 /// Returns (JSONB bytes, type_tag) where type_tag represents the JsonbType
-fn extract_json_path_with_type(jsonb_bytes: &[u8], path: &str) -> Result<Option<(Vec<u8>, u8)>> {
-    let json_path = common::parse_json_path(path)?;
-
-    match select_json_path(jsonb_bytes, &json_path) {
+fn extract_json_path_with_type(
+    jsonb_bytes: &[u8],
+    path: &str,
+    json_path: &JsonPath,
+) -> Result<Option<(Vec<u8>, u8)>> {
+    match select_json_path(jsonb_bytes, json_path) {
         Ok(Some(owned_value)) => {
             let raw = owned_value.as_raw();
 
-            // Determine type using JsonbType enum
-            let jsonb_type = if raw.is_null().unwrap_or(false) {
+            // Determine type using JsonbType enum. A probe that fails means
+            // the selected bytes are not the JSONB value its header claims;
+            // swallowed, such a value would be tagged and handed to index
+            // training as a value no reader can decode.
+            let failed = |e: lance_jsonb::Error| {
+                common::execution_error(format!(
+                    "Failed to determine the type of the value at path '{}': {}",
+                    path, e
+                ))
+            };
+            let jsonb_type = if raw.is_null().map_err(failed)? {
                 JsonbType::Null
-            } else if raw.is_boolean().unwrap_or(false) {
+            } else if raw.is_boolean().map_err(failed)? {
                 JsonbType::Boolean
-            } else if raw.is_number().unwrap_or(false) {
-                let is_float_storage =
-                    matches!(raw.as_number(), Ok(Some(lance_jsonb::Number::Float64(_))));
-                if !is_float_storage && raw.is_i64().unwrap_or(false) {
+            } else if raw.is_number().map_err(failed)? {
+                let number = raw.as_number().map_err(failed)?;
+                let is_float_storage = matches!(number, Some(lance_jsonb::Number::Float64(_)));
+                if !is_float_storage && raw.is_i64().map_err(failed)? {
                     JsonbType::Int64
                 } else {
                     JsonbType::Float64
                 }
-            } else if raw.is_string().unwrap_or(false) {
+            } else if raw.is_string().map_err(failed)? {
                 JsonbType::String
-            } else if raw.is_array().unwrap_or(false) {
+            } else if raw.is_array().map_err(failed)? {
                 JsonbType::Array
-            } else if raw.is_object().unwrap_or(false) {
+            } else if raw.is_object().map_err(failed)? {
                 JsonbType::Object
             } else {
                 JsonbType::String // default to string
@@ -444,10 +510,12 @@ fn extract_json_path_with_type(jsonb_bytes: &[u8], path: &str) -> Result<Option<
 ///
 /// Note: Uses `select_value` so JSONPath expressions matching multiple values
 /// return a JSON array instead of silently dropping all but the first match.
-fn extract_json_path(jsonb_bytes: &[u8], path: &str) -> Result<Option<String>> {
-    let json_path = common::parse_json_path(path)?;
-
-    match select_json_path(jsonb_bytes, &json_path) {
+fn extract_json_path(
+    jsonb_bytes: &[u8],
+    path: &str,
+    json_path: &JsonPath,
+) -> Result<Option<String>> {
+    match select_json_path(jsonb_bytes, json_path) {
         Ok(value) => Ok(value.map(|value| value.to_string())),
         Err(e) => Err(common::execution_error(format!(
             "Failed to select value from path '{}': {}",
@@ -476,9 +544,7 @@ pub fn json_exists_udf() -> ScalarUDF {
 
 /// Implementation of json_exists function with ColumnarValue
 fn json_exists_columnar_impl(args: &[ColumnarValue]) -> Result<ColumnarValue> {
-    let arrays = common::columnar_to_arrays(args);
-    let result = json_exists_impl(&arrays)?;
-    Ok(ColumnarValue::Array(result))
+    common::invoke_columnar(args, json_exists_impl)
 }
 
 /// Implementation of json_exists function
@@ -490,12 +556,15 @@ fn json_exists_impl(args: &[ArrayRef]) -> Result<ArrayRef> {
 
     let mut builder = BooleanBuilder::with_capacity(jsonb_array.len());
 
+    let mut paths = common::PathCache::default();
+
     for i in 0..jsonb_array.len() {
         if jsonb_array.is_null(i) {
             builder.append_null();
         } else if let Some(path) = common::get_string_value_at(path_array, i) {
+            let json_path = paths.get(path)?;
             let jsonb_bytes = jsonb_array.value(i);
-            let exists = check_json_path_exists(jsonb_bytes, path)?;
+            let exists = check_json_path_exists(jsonb_bytes, path, json_path)?;
             builder.append_value(exists);
         } else {
             builder.append_null();
@@ -506,10 +575,8 @@ fn json_exists_impl(args: &[ArrayRef]) -> Result<ArrayRef> {
 }
 
 /// Check if a JSONPath exists in JSONB
-fn check_json_path_exists(jsonb_bytes: &[u8], path: &str) -> Result<bool> {
-    let json_path = common::parse_json_path(path)?;
-
-    match json_path_exists(jsonb_bytes, &json_path) {
+fn check_json_path_exists(jsonb_bytes: &[u8], path: &str, json_path: &JsonPath) -> Result<bool> {
+    match json_path_exists(jsonb_bytes, json_path) {
         Ok(exists) => Ok(exists),
         Err(e) => Err(common::execution_error(format!(
             "Failed to check existence of path '{}': {}",
@@ -538,9 +605,7 @@ pub fn json_get_udf() -> ScalarUDF {
 
 /// Implementation of json_get function with ColumnarValue
 fn json_get_columnar_impl(args: &[ColumnarValue]) -> Result<ColumnarValue> {
-    let arrays = common::columnar_to_arrays(args);
-    let result = json_get_impl(&arrays)?;
-    Ok(ColumnarValue::Array(result))
+    common::invoke_columnar(args, json_get_impl)
 }
 
 /// Implementation of json_get function
@@ -591,9 +656,7 @@ pub fn json_get_string_udf() -> ScalarUDF {
 
 /// Implementation of json_get_string function with ColumnarValue
 fn json_get_string_columnar_impl(args: &[ColumnarValue]) -> Result<ColumnarValue> {
-    let arrays = common::columnar_to_arrays(args);
-    let result = json_get_string_impl(&arrays)?;
-    Ok(ColumnarValue::Array(result))
+    common::invoke_columnar(args, json_get_string_impl)
 }
 
 /// Implementation of json_get_string function
@@ -647,9 +710,7 @@ pub fn json_get_int_udf() -> ScalarUDF {
 
 /// Implementation of json_get_int function with ColumnarValue
 fn json_get_int_columnar_impl(args: &[ColumnarValue]) -> Result<ColumnarValue> {
-    let arrays = common::columnar_to_arrays(args);
-    let result = json_get_int_impl(&arrays)?;
-    Ok(ColumnarValue::Array(result))
+    common::invoke_columnar(args, json_get_int_impl)
 }
 
 /// Implementation of json_get_int function
@@ -703,9 +764,7 @@ pub fn json_get_float_udf() -> ScalarUDF {
 
 /// Implementation of json_get_float function with ColumnarValue
 fn json_get_float_columnar_impl(args: &[ColumnarValue]) -> Result<ColumnarValue> {
-    let arrays = common::columnar_to_arrays(args);
-    let result = json_get_float_impl(&arrays)?;
-    Ok(ColumnarValue::Array(result))
+    common::invoke_columnar(args, json_get_float_impl)
 }
 
 /// Implementation of json_get_float function
@@ -759,9 +818,7 @@ pub fn json_get_bool_udf() -> ScalarUDF {
 
 /// Implementation of json_get_bool function with ColumnarValue
 fn json_get_bool_columnar_impl(args: &[ColumnarValue]) -> Result<ColumnarValue> {
-    let arrays = common::columnar_to_arrays(args);
-    let result = json_get_bool_impl(&arrays)?;
-    Ok(ColumnarValue::Array(result))
+    common::invoke_columnar(args, json_get_bool_impl)
 }
 
 /// Implementation of json_get_bool function
@@ -816,9 +873,7 @@ pub fn json_array_contains_udf() -> ScalarUDF {
 
 /// Implementation of json_array_contains function with ColumnarValue
 fn json_array_contains_columnar_impl(args: &[ColumnarValue]) -> Result<ColumnarValue> {
-    let arrays = common::columnar_to_arrays(args);
-    let result = json_array_contains_impl(&arrays)?;
-    Ok(ColumnarValue::Array(result))
+    common::invoke_columnar(args, json_array_contains_impl)
 }
 
 /// Implementation of json_array_contains function
@@ -831,6 +886,8 @@ fn json_array_contains_impl(args: &[ArrayRef]) -> Result<ArrayRef> {
 
     let mut builder = BooleanBuilder::with_capacity(jsonb_array.len());
 
+    let mut paths = common::PathCache::default();
+
     for i in 0..jsonb_array.len() {
         if jsonb_array.is_null(i) {
             builder.append_null();
@@ -840,8 +897,9 @@ fn json_array_contains_impl(args: &[ArrayRef]) -> Result<ArrayRef> {
 
             match (path, value) {
                 (Some(p), Some(v)) => {
+                    let json_path = paths.get(p)?;
                     let jsonb_bytes = jsonb_array.value(i);
-                    let contains = check_array_contains(jsonb_bytes, p, v)?;
+                    let contains = check_array_contains(jsonb_bytes, p, json_path, v)?;
                     builder.append_value(contains);
                 }
                 _ => builder.append_null(),
@@ -853,10 +911,13 @@ fn json_array_contains_impl(args: &[ArrayRef]) -> Result<ArrayRef> {
 }
 
 /// Check if a JSON array at path contains a value
-fn check_array_contains(jsonb_bytes: &[u8], path: &str, value: &str) -> Result<bool> {
-    let json_path = common::parse_json_path(path)?;
-
-    match select_json_path_values(jsonb_bytes, &json_path) {
+fn check_array_contains(
+    jsonb_bytes: &[u8],
+    path: &str,
+    json_path: &JsonPath,
+    value: &str,
+) -> Result<bool> {
+    match select_json_path_values(jsonb_bytes, json_path) {
         Ok(values) => {
             for v in values {
                 // Convert to raw JSONB for direct access
@@ -904,7 +965,9 @@ fn check_array_contains(jsonb_bytes: &[u8], path: &str, value: &str) -> Result<b
 /// * Second parameter: JSONPath to array location (Utf8)
 ///
 /// # Returns
-/// Integer length of the JSON array, or null if path doesn't point to an array
+/// Integer length of the JSON array, or null if path doesn't point to an array.
+/// A path that matches several arrays counts the matches, which is the length
+/// of the array `json_extract` returns for the same path.
 pub fn json_array_length_udf() -> ScalarUDF {
     create_udf(
         "json_array_length",
@@ -917,9 +980,7 @@ pub fn json_array_length_udf() -> ScalarUDF {
 
 /// Implementation of json_array_length function with ColumnarValue
 fn json_array_length_columnar_impl(args: &[ColumnarValue]) -> Result<ColumnarValue> {
-    let arrays = common::columnar_to_arrays(args);
-    let result = json_array_length_impl(&arrays)?;
-    Ok(ColumnarValue::Array(result))
+    common::invoke_columnar(args, json_array_length_impl)
 }
 
 /// Implementation of json_array_length function
@@ -931,12 +992,15 @@ fn json_array_length_impl(args: &[ArrayRef]) -> Result<ArrayRef> {
 
     let mut builder = Int64Builder::with_capacity(jsonb_array.len());
 
+    let mut paths = common::PathCache::default();
+
     for i in 0..jsonb_array.len() {
         if jsonb_array.is_null(i) {
             builder.append_null();
         } else if let Some(path) = common::get_string_value_at(path_array, i) {
+            let json_path = paths.get(path)?;
             let jsonb_bytes = jsonb_array.value(i);
-            match get_array_length(jsonb_bytes, path)? {
+            match get_array_length(jsonb_bytes, path, json_path)? {
                 Some(len) => builder.append_value(len),
                 None => builder.append_null(),
             }
@@ -949,13 +1013,16 @@ fn json_array_length_impl(args: &[ArrayRef]) -> Result<ArrayRef> {
 }
 
 /// Get the length of a JSON array at path
-fn get_array_length(jsonb_bytes: &[u8], path: &str) -> Result<Option<i64>> {
-    let json_path = common::parse_json_path(path)?;
-
-    match select_json_path_values(jsonb_bytes, &json_path) {
+fn get_array_length(jsonb_bytes: &[u8], path: &str, json_path: &JsonPath) -> Result<Option<i64>> {
+    match select_json_path_values(jsonb_bytes, json_path) {
         Ok(values) => {
             if values.is_empty() {
                 return Ok(None);
+            }
+            // A path matching several values selects them as one array, the
+            // one `json_extract` returns, so its length is the number of matches.
+            if values.len() > 1 {
+                return Ok(Some(values.len() as i64));
             }
             let first = &values[0];
             let raw = first.as_raw();
@@ -980,6 +1047,40 @@ fn get_array_length(jsonb_bytes: &[u8], path: &str) -> Result<Option<i64>> {
 
 #[cfg(test)]
 mod tests {
+    #[rstest::rstest]
+    #[case::changing_keys(vec!["a", "b", "c"], vec![1, 2, 3])]
+    #[case::empty_column(vec![], vec![])]
+    fn scalar_document_column_keys(#[case] keys: Vec<&str>, #[case] expected: Vec<i64>) {
+        let doc = lance_arrow::json::encode_json(r#"{"a":1,"b":2,"c":3}"#).unwrap();
+        let result = super::json_get_int_columnar_impl(&[
+            ColumnarValue::Scalar(datafusion_common::ScalarValue::LargeBinary(Some(doc))),
+            ColumnarValue::Array(Arc::new(StringArray::from(keys))),
+        ])
+        .unwrap();
+        let ColumnarValue::Array(result) = result else {
+            panic!("expected array")
+        };
+        assert_eq!(
+            result.as_any().downcast_ref::<Int64Array>().unwrap(),
+            &Int64Array::from(expected)
+        );
+    }
+    #[test]
+    fn all_scalar_and_null_json_arguments() {
+        let doc = lance_arrow::json::encode_json(r#"{"a":1}"#).unwrap();
+        for (document, expected) in [(Some(doc), Some(1)), (None, None)] {
+            let result = json_get_int_columnar_impl(&[
+                ColumnarValue::Scalar(datafusion_common::ScalarValue::LargeBinary(document)),
+                ColumnarValue::Scalar(datafusion_common::ScalarValue::Utf8(Some("a".into()))),
+            ])
+            .unwrap();
+            let ColumnarValue::Scalar(datafusion_common::ScalarValue::Int64(actual)) = result
+            else {
+                panic!("expected scalar integer")
+            };
+            assert_eq!(actual, expected);
+        }
+    }
     use super::*;
     use arrow_array::builder::LargeBinaryBuilder;
     use arrow_array::{BooleanArray, Float64Array, Int64Array};
@@ -1331,6 +1432,35 @@ mod tests {
         Ok(())
     }
 
+    /// A path that matches several values selects them as one array, the one
+    /// `json_extract` returns, so its length is the number of matches.
+    #[tokio::test]
+    async fn test_json_array_length_of_a_multi_match_path() -> Result<()> {
+        let cases = [
+            (r#"{"a":[1,2,3],"b":[4]}"#, "$.*", "[[1,2,3],[4]]"),
+            (
+                r#"{"items":[{"price":1},{"price":2}]}"#,
+                "$.items[*].price",
+                "[1,2]",
+            ),
+        ];
+        for (json, path, extracted) in cases {
+            let bytes = create_test_jsonb(json);
+            let jsonb_array: ArrayRef =
+                Arc::new(LargeBinaryArray::from(vec![Some(bytes.as_slice())]));
+            let path_array: ArrayRef = Arc::new(StringArray::from(vec![Some(path)]));
+
+            let values = json_extract_impl(&[jsonb_array.clone(), path_array.clone()])?;
+            let values = values.as_any().downcast_ref::<StringArray>().unwrap();
+            assert_eq!(values.value(0), extracted);
+
+            let lengths = json_array_length_impl(&[jsonb_array, path_array])?;
+            let lengths = lengths.as_any().downcast_ref::<Int64Array>().unwrap();
+            assert_eq!(lengths.value(0), 2, "path: {path}");
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_json_extract_with_type() -> Result<()> {
         use arrow_array::StructArray;
@@ -1367,6 +1497,35 @@ mod tests {
             assert_eq!(type_tags.value(0), expected.as_u8());
         }
 
+        Ok(())
+    }
+
+    /// A selected value whose bytes do not decode is an error. Returned with
+    /// a type tag, index training would pick a target type from bytes that
+    /// no reader can read.
+    #[tokio::test]
+    async fn test_json_extract_with_type_rejects_undecodable_value() -> Result<()> {
+        // {"v": X}. X sits behind a container jentry, so the selector hands
+        // it over unread, but it holds a scalar number whose payload tag no
+        // decoder knows.
+        let document = [
+            0x40, 0x00, 0x00, 0x01, // object header, one entry
+            0x10, 0x00, 0x00, 0x01, // key jentry: a string of one byte
+            0x50, 0x00, 0x00, 0x0A, // value jentry: a container of ten bytes
+            b'v', 0x20, 0x00, 0x00, 0x00, // X: scalar header
+            0x20, 0x00, 0x00, 0x02, // X: number jentry of two bytes
+            0x80, 0x01, // X: a number payload with an unknown tag
+        ];
+        let jsonb_array: ArrayRef =
+            Arc::new(LargeBinaryArray::from(vec![Some(document.as_slice())]));
+        let path_array: ArrayRef = Arc::new(StringArray::from(vec![Some("$.v")]));
+
+        let result =
+            json_extract_with_type_impl(&[jsonb_array.clone(), path_array.clone()]).unwrap_err();
+        assert!(result.to_string().contains("$.v"), "{result}");
+        // The typed getter, which reads the same value by key, already refuses it.
+        let key_array: ArrayRef = Arc::new(StringArray::from(vec![Some("v")]));
+        assert!(json_get_float_impl(&[jsonb_array, key_array]).is_err());
         Ok(())
     }
 
@@ -1462,5 +1621,143 @@ mod tests {
         assert!(string_array.is_null(2));
 
         Ok(())
+    }
+
+    #[test]
+    fn test_scalar_path_parsed_once_per_batch() {
+        // A scalar path argument arrives as a 1-element array that
+        // get_string_value_at broadcasts to every row, so all five JSONPath
+        // row loops must parse it once per batch.
+        let json = r#"{"user": {"name": "Alice"}, "tags": ["a", "b"]}"#;
+        let jsonb_bytes = create_test_jsonb(json);
+        const ROWS: usize = 32;
+
+        let mut binary_builder = LargeBinaryBuilder::new();
+        for _ in 0..ROWS {
+            binary_builder.append_value(&jsonb_bytes);
+        }
+        // A trailing null row exercises the null-skipping branch without a parse.
+        binary_builder.append_null();
+        let jsonb_array: ArrayRef = Arc::new(binary_builder.finish());
+        let scalar_path: ArrayRef = Arc::new(StringArray::from(vec![Some("$.tags")]));
+        let needle: ArrayRef = Arc::new(StringArray::from(vec![Some("a")]));
+
+        common::reset_parse_calls();
+        json_extract_impl(&[jsonb_array.clone(), scalar_path.clone()]).unwrap();
+        assert_eq!(
+            common::parse_calls(),
+            1,
+            "json_extract must parse a broadcast path once per batch"
+        );
+
+        common::reset_parse_calls();
+        json_extract_with_type_impl(&[jsonb_array.clone(), scalar_path.clone()]).unwrap();
+        assert_eq!(common::parse_calls(), 1, "json_extract_with_type");
+
+        common::reset_parse_calls();
+        json_exists_impl(&[jsonb_array.clone(), scalar_path.clone()]).unwrap();
+        assert_eq!(common::parse_calls(), 1, "json_exists");
+
+        common::reset_parse_calls();
+        json_array_contains_impl(&[jsonb_array.clone(), scalar_path.clone(), needle]).unwrap();
+        assert_eq!(common::parse_calls(), 1, "json_array_contains");
+
+        common::reset_parse_calls();
+        json_array_length_impl(&[jsonb_array.clone(), scalar_path]).unwrap();
+        assert_eq!(common::parse_calls(), 1, "json_array_length");
+
+        // A path column parses again only where the path changes.
+        let column_path: ArrayRef = Arc::new(StringArray::from_iter(
+            (0..=ROWS).map(|i| Some(if i < ROWS / 2 { "$.tags" } else { "$.user" })),
+        ));
+        common::reset_parse_calls();
+        json_array_length_impl(&[jsonb_array, column_path]).unwrap();
+        assert_eq!(common::parse_calls(), 2);
+    }
+
+    #[test]
+    fn test_json_udfs_broadcast_scalar_path() -> Result<()> {
+        // Results with a broadcast scalar path (1-element array) must be
+        // identical to the equivalent per-row path column, including null
+        // rows, and a null scalar path must null every output row.
+        let json = r#"{"user": {"name": "Alice"}, "tags": ["a", "b"]}"#;
+        let jsonb_bytes = create_test_jsonb(json);
+
+        let mut binary_builder = LargeBinaryBuilder::new();
+        binary_builder.append_value(&jsonb_bytes);
+        binary_builder.append_null();
+        binary_builder.append_value(&jsonb_bytes);
+        let jsonb_array = Arc::new(binary_builder.finish());
+
+        let broadcast: ArrayRef = Arc::new(StringArray::from(vec![Some("$.user.name")]));
+        let per_row: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("$.user.name"),
+            Some("$.user.name"),
+            Some("$.user.name"),
+        ]));
+
+        let from_broadcast = json_extract_impl(&[jsonb_array.clone(), broadcast])?;
+        let from_column = json_extract_impl(&[jsonb_array.clone(), per_row])?;
+        let broadcast_strings = from_broadcast
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let column_strings = from_column.as_any().downcast_ref::<StringArray>().unwrap();
+
+        assert_eq!(broadcast_strings.len(), 3);
+        assert_eq!(broadcast_strings.value(0), "\"Alice\"");
+        assert!(broadcast_strings.is_null(1));
+        assert_eq!(broadcast_strings.value(2), "\"Alice\"");
+        for i in 0..broadcast_strings.len() {
+            assert_eq!(
+                broadcast_strings.is_null(i),
+                column_strings.is_null(i),
+                "row {i} nullness differs"
+            );
+            if !broadcast_strings.is_null(i) {
+                assert_eq!(
+                    broadcast_strings.value(i),
+                    column_strings.value(i),
+                    "row {i}"
+                );
+            }
+        }
+
+        // A null scalar path broadcasts null to every row.
+        let null_path: ArrayRef = Arc::new(StringArray::from(vec![None::<&str>]));
+        let result = json_extract_impl(&[jsonb_array, null_path])?;
+        let string_array = result.as_any().downcast_ref::<StringArray>().unwrap();
+        for i in 0..string_array.len() {
+            assert!(string_array.is_null(i));
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_invalid_broadcast_path_error_timing() {
+        // Path errors keep per-row timing: an all-null batch never parses the
+        // path (Ok), while the first usable row surfaces the same parse error.
+        let jsonb_bytes = create_test_jsonb(r#"{"a": 1}"#);
+
+        let mut nulls = LargeBinaryBuilder::new();
+        nulls.append_null();
+        nulls.append_null();
+        let all_null_jsonb: ArrayRef = Arc::new(nulls.finish());
+
+        let mut mixed = LargeBinaryBuilder::new();
+        mixed.append_null();
+        mixed.append_value(&jsonb_bytes);
+        let mixed_jsonb: ArrayRef = Arc::new(mixed.finish());
+
+        let bad_path: ArrayRef = Arc::new(StringArray::from(vec![Some("user name")]));
+
+        assert!(json_extract_impl(&[all_null_jsonb, bad_path.clone()]).is_ok());
+
+        let err = json_extract_impl(&[mixed_jsonb, bad_path]).unwrap_err();
+        assert!(
+            err.to_string().contains("Invalid JSONPath"),
+            "unexpected error: {err}"
+        );
     }
 }

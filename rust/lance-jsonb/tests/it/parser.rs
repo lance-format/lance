@@ -88,6 +88,31 @@ fn test_parse_i64() {
         (" -1234 ", Value::Number(Number::Int64(-1234))),
         (&i64_min, Value::Number(Number::Int64(i64::MIN))),
         (&i64_max, Value::Number(Number::UInt64(i64::MAX as u64))),
+        // Hexadecimal, including the magnitude that negates to `i64::MIN`.
+        (
+            "-0x7FFFFFFFFFFFFFFF",
+            Value::Number(Number::Int64(-i64::MAX)),
+        ),
+        (
+            "-0x8000000000000000",
+            Value::Number(Number::Int64(i64::MIN)),
+        ),
+        (
+            "-0X8000000000000000",
+            Value::Number(Number::Int64(i64::MIN)),
+        ),
+        (
+            "0x7FFFFFFFFFFFFFFF",
+            Value::Number(Number::UInt64(i64::MAX as u64)),
+        ),
+        (
+            "0xFFFFFFFFFFFFFFFF",
+            Value::Number(Number::UInt64(u64::MAX)),
+        ),
+        (
+            "-0x1FFFFFFFFFFFFFFFF",
+            Value::Number(Number::Float64(-36893488147419103232.0)),
+        ),
     ];
     test_parse_ok(tests);
 }
@@ -109,6 +134,8 @@ fn test_parse_f64() {
     let i64_min_minus_one = format!("{}", (i64::MIN as f64) - 1.0);
     let u64_max_plus_one = format!("{}", (u64::MAX as f64) + 1.0);
     let epsilon = format!("{}", f64::EPSILON);
+    let decimal128_digit_limit = "9".repeat(38);
+    let decimal256_digit_limit = "9".repeat(76);
 
     let tests = vec![
         (
@@ -182,6 +209,14 @@ fn test_parse_f64() {
             Value::Number(Number::Float64((u64::MAX as f64) + 1.0)),
         ),
         (&epsilon, Value::Number(Number::Float64(f64::EPSILON))),
+        (
+            &decimal128_digit_limit,
+            Value::Number(Number::Float64(1e38)),
+        ),
+        (
+            &decimal256_digit_limit,
+            Value::Number(Number::Float64(1e76)),
+        ),
         (
             "0.0000000000000000000000000000000000000000000000000123e50",
             Value::Number(Number::Float64(1.23)),

@@ -12,8 +12,9 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{UInt8Type, UInt64Type};
 use arrow_array::{Array, FixedSizeListArray, RecordBatch};
 use futures::StreamExt as _;
-use lance_arrow::{FixedSizeListArrayExt, RecordBatchExt};
+use lance_arrow::{DataTypeExt, FixedSizeListArrayExt, RecordBatchExt};
 use lance_core::{Error, ROW_ID, ROW_ID_FIELD, Result};
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -183,6 +184,47 @@ fn ensure_fixed_size_list_compatible(
         log::warn!("{what} differs within tolerance; proceeding with first shard value");
     }
     Ok(())
+}
+
+/// Each `IVF_RQ` build draws a random rotation unless one is supplied, so segments
+/// trained independently do not share a rotation and cannot be merged.
+const RQ_SHARED_ROTATION_HINT: &str = "segments are mergeable only when every one is built with the same RQ rotation model (`RQBuildParams::rotation`; `rabitq_model` in Python, `RQBuildParams.Builder.setModel` in Java)";
+
+/// Lists the RQ metadata fields on which `candidate` differs from `reference`, with both
+/// values (except the rotation signs), so a failed merge names what to align.
+fn rq_shard_mismatches(
+    reference: &RabitQuantizationMetadata,
+    candidate: &RabitQuantizationMetadata,
+) -> Vec<String> {
+    let mut mismatches = Vec::new();
+    if reference.code_dim != candidate.code_dim {
+        mismatches.push(format!(
+            "code_dim {} vs {}",
+            reference.code_dim, candidate.code_dim
+        ));
+    }
+    if reference.num_bits != candidate.num_bits {
+        mismatches.push(format!(
+            "num_bits {} vs {}",
+            reference.num_bits, candidate.num_bits
+        ));
+    }
+    if reference.rotation_type != candidate.rotation_type {
+        mismatches.push(format!(
+            "rotation_type {:?} vs {:?}",
+            reference.rotation_type, candidate.rotation_type
+        ));
+    }
+    if reference.query_estimator != candidate.query_estimator {
+        mismatches.push(format!(
+            "query_estimator {:?} vs {:?}",
+            reference.query_estimator, candidate.query_estimator
+        ));
+    }
+    if reference.fast_rotation_signs != candidate.fast_rotation_signs {
+        mismatches.push("fast_rotation_signs differ".to_string());
+    }
+    mismatches
 }
 
 async fn try_read_ivf_proto(reader: &V2Reader) -> Result<Option<pb::Ivf>> {
@@ -562,6 +604,131 @@ struct ShardInfo {
     row_filter: Option<Arc<OldIndexDataFilter>>,
 }
 
+// This is the combined decoded payload target across all shard buffers.
+// Encoder, decoder, and I/O allocations are governed by their own limits.
+const NON_TRANSFORMED_READ_AHEAD_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SHARDS_WITH_READ_AHEAD: usize = 4;
+
+fn supports_non_transformed_read_ahead(store: &lance_io::object_store::ObjectStore) -> bool {
+    store.scheme() == "s3"
+        && store.list_is_lexically_ordered
+        && !store.use_constant_size_upload_parts
+}
+
+async fn stream_shard_partition(
+    shard: &ShardInfo,
+    writer: &mut FileWriter,
+    range: Range<usize>,
+) -> Result<usize> {
+    if let Some(filter) = shard.row_filter.as_deref() {
+        write_filtered_partition_rows(&shard.reader, writer, range, filter).await
+    } else {
+        let rows = range.len();
+        write_partition_rows(&shard.reader, writer, range).await?;
+        Ok(rows)
+    }
+}
+
+fn non_transformed_read_ahead_rows(shards: &[ShardInfo]) -> Option<usize> {
+    let width = shards.iter().try_fold(0usize, |width, shard| {
+        let schema: ArrowSchema = shard.reader.schema().as_ref().into();
+        schema.fields.iter().try_fold(width, |width, field| {
+            // Allow one byte per row for each field's validity bits.
+            width.checked_add(field.data_type().byte_width_opt()?.checked_add(1)?)
+        })
+    })?;
+    let rows = NON_TRANSFORMED_READ_AHEAD_BYTES.checked_div(width)?;
+    (rows > 0).then_some(rows.min(MERGE_READ_BATCH_ROWS as usize))
+}
+
+#[derive(Default)]
+struct ShardReadAhead {
+    batches: VecDeque<RecordBatch>,
+    consumed: usize,
+}
+
+impl ShardReadAhead {
+    async fn write_partition(
+        &mut self,
+        shard: &ShardInfo,
+        writer: &mut FileWriter,
+        range: Range<usize>,
+        read_ahead_rows: usize,
+    ) -> Result<usize> {
+        if self.batches.is_empty() {
+            // Stop on a partition boundary. Reading ahead is useful only if
+            // multiple nonempty partitions fit, so large partitions can keep
+            // streaming without splitting into smaller independent reads.
+            let limit = range.start.saturating_add(read_ahead_rows);
+            let end = if shard.total_rows <= limit {
+                shard.total_rows
+            } else {
+                let end = shard
+                    .partition_offsets
+                    .partition_point(|&start| start <= limit);
+                shard.partition_offsets[end - 1]
+            };
+            if end <= range.end {
+                return stream_shard_partition(shard, writer, range).await;
+            }
+            let mut stream = shard
+                .reader
+                .read_stream(
+                    lance_io::ReadBatchParams::Range(range.start..end),
+                    MERGE_READ_BATCH_ROWS,
+                    1,
+                    lance_encoding::decoder::FilterExpression::no_filter(),
+                )
+                .await?;
+            let mut decoded_rows = 0;
+            while let Some(batch) = stream.next().await {
+                let batch = batch?;
+                if batch.num_rows() > 0 {
+                    decoded_rows += batch.num_rows();
+                    self.batches.push_back(batch);
+                }
+            }
+            if decoded_rows != end - range.start {
+                return Err(Error::index(format!(
+                    "Read {decoded_rows} shard rows for range {}..{end}, expected {}",
+                    range.start,
+                    end - range.start,
+                )));
+            }
+        }
+
+        let mut remaining = range.len();
+        let mut written = 0;
+        while remaining > 0 {
+            let batch = self.batches.front().ok_or_else(|| {
+                Error::index("Shard read-ahead ended before the partition boundary".to_string())
+            })?;
+            let batch_rows = batch.num_rows();
+            let count = remaining.min(batch_rows - self.consumed);
+            let mut slice = batch.slice(self.consumed, count);
+            self.consumed += count;
+            if self.consumed == batch_rows {
+                self.batches.pop_front();
+                self.consumed = 0;
+            }
+            if let Some(filter) = shard.row_filter.as_deref() {
+                slice = filter_batch_to_owned_rows(&slice, filter)?;
+            }
+            if count < batch_rows && slice.num_rows() == count {
+                // An unfiltered slice can keep the whole coalesced batch alive
+                // when the writer buffers rows. A selective filter owns its output.
+                slice = lance_arrow::deepcopy::deep_copy_batch_sliced(&slice)?;
+            }
+            if slice.num_rows() > 0 {
+                writer.write_batch(&slice).await?;
+                written += slice.num_rows();
+            }
+            remaining -= count;
+        }
+        Ok(written)
+    }
+}
+
 #[derive(Debug)]
 struct ShardWindowReadJob {
     reader: Arc<V2Reader>,
@@ -828,15 +995,23 @@ fn filter_batch_to_owned_rows(
 /// Supports IVF_FLAT, IVF_PQ, IVF_SQ, IVF_HNSW_FLAT, IVF_HNSW_PQ, and
 /// IVF_HNSW_SQ storage types. For PQ and SQ, this assumes all selected source
 /// segments share the same quantizer/codebook and distance type; it reuses the
-/// first encountered metadata.
+/// first encountered metadata. SQ models with different dimensions, bit widths,
+/// or bounds are rejected because codes are copied without requantization.
 pub async fn merge_partial_vector_auxiliary_files(
     object_store: &lance_io::object_store::ObjectStore,
     aux_paths: &[object_store::path::Path],
     target_dir: &object_store::path::Path,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<lance_table::format::IndexFile> {
-    merge_partial_vector_auxiliary_files_inner(object_store, aux_paths, target_dir, None, progress)
-        .await
+    merge_partial_vector_auxiliary_files_inner(
+        object_store,
+        aux_paths,
+        target_dir,
+        None,
+        progress,
+        supports_non_transformed_read_ahead(object_store),
+    )
+    .await
 }
 
 /// Merge auxiliary files while retaining only rows owned by each source segment.
@@ -860,6 +1035,7 @@ pub async fn merge_partial_vector_auxiliary_files_with_row_filters(
         target_dir,
         Some(row_filters),
         progress,
+        supports_non_transformed_read_ahead(object_store),
     )
     .await
 }
@@ -870,6 +1046,7 @@ async fn merge_partial_vector_auxiliary_files_inner(
     target_dir: &object_store::path::Path,
     row_filters: Option<&[OldIndexDataFilter]>,
     progress: Arc<dyn IndexBuildProgress>,
+    allow_read_ahead: bool,
 ) -> Result<lance_table::format::IndexFile> {
     if aux_paths.is_empty() {
         return Err(Error::index(
@@ -1099,7 +1276,13 @@ async fn merge_partial_vector_auxiliary_files_inner(
                     return Err(Error::index("Dimension mismatch across shards".to_string()));
                 }
 
-                if sq_meta.is_none() {
+                if let Some(expected) = &sq_meta {
+                    if expected != &sq_meta_parsed {
+                        return Err(Error::index(format!(
+                            "SQ quantizer metadata mismatch across shards: expected {expected:?}, got {sq_meta_parsed:?}"
+                        )));
+                    }
+                } else {
                     sq_meta = Some(sq_meta_parsed.clone());
                 }
                 if v2w_opt.is_none() {
@@ -1172,39 +1355,38 @@ async fn merge_partial_vector_auxiliary_files_inner(
                 {
                     return Err(Error::index("Dimension mismatch across shards".to_string()));
                 }
-                if let Some(existing_rq) = rq_meta.as_ref()
-                    && (existing_rq.code_dim != rq_meta_parsed.code_dim
-                        || existing_rq.num_bits != rq_meta_parsed.num_bits
-                        || existing_rq.rotation_type != rq_meta_parsed.rotation_type
-                        || existing_rq.query_estimator != rq_meta_parsed.query_estimator
-                        || existing_rq.fast_rotation_signs != rq_meta_parsed.fast_rotation_signs)
-                {
-                    return Err(Error::index(format!(
-                        "Distributed RQ merge: structural mismatch across shards; first(code_dim={}, num_bits={}, rotation_type={:?}), current(code_dim={}, num_bits={}, rotation_type={:?})",
-                        existing_rq.code_dim,
-                        existing_rq.num_bits,
-                        existing_rq.rotation_type,
-                        rq_meta_parsed.code_dim,
-                        rq_meta_parsed.num_bits,
-                        rq_meta_parsed.rotation_type
-                    )));
-                }
                 if let Some(existing_rq) = rq_meta.as_ref() {
-                    match (&existing_rq.rotate_mat, &rq_meta_parsed.rotate_mat) {
-                        (Some(reference), Some(candidate)) => {
-                            ensure_fixed_size_list_compatible(
-                                "RQ rotation matrix",
-                                reference,
-                                candidate,
-                            )?;
-                        }
-                        (Some(_), None) | (None, Some(_)) => {
-                            return Err(Error::index(
-                                "Distributed RQ merge: rotation matrix mismatch across shards"
-                                    .to_string(),
-                            ));
-                        }
-                        (None, None) => {}
+                    let mismatches = rq_shard_mismatches(existing_rq, &rq_meta_parsed);
+                    if !mismatches.is_empty() {
+                        let hint = if existing_rq.fast_rotation_signs
+                            != rq_meta_parsed.fast_rotation_signs
+                        {
+                            format!("; {RQ_SHARED_ROTATION_HINT}")
+                        } else {
+                            String::new()
+                        };
+                        return Err(Error::index(format!(
+                            "Distributed RQ merge: source shard {idx} does not match the first shard: {}{hint}",
+                            mismatches.join(", ")
+                        )));
+                    }
+                    let rotation_matrix_matches =
+                        match (&existing_rq.rotate_mat, &rq_meta_parsed.rotate_mat) {
+                            (Some(reference), Some(candidate)) => {
+                                ensure_fixed_size_list_compatible(
+                                    "RQ rotation matrix",
+                                    reference,
+                                    candidate,
+                                )
+                                .is_ok()
+                            }
+                            (Some(_), None) | (None, Some(_)) => false,
+                            (None, None) => true,
+                        };
+                    if !rotation_matrix_matches {
+                        return Err(Error::index(format!(
+                            "Distributed RQ merge: source shard {idx} has a different rotation matrix than the first shard; {RQ_SHARED_ROTATION_HINT}"
+                        )));
                     }
                 }
                 if rq_meta.is_none() {
@@ -1517,7 +1699,13 @@ async fn merge_partial_vector_auxiliary_files_inner(
                 {
                     return Err(Error::index("Dimension mismatch across shards".to_string()));
                 }
-                if sq_meta.is_none() {
+                if let Some(expected) = &sq_meta {
+                    if expected != &sq_meta_parsed {
+                        return Err(Error::index(format!(
+                            "SQ quantizer metadata mismatch across shards: expected {expected:?}, got {sq_meta_parsed:?}"
+                        )));
+                    }
+                } else {
                     sq_meta = Some(sq_meta_parsed.clone());
                 }
                 if v2w_opt.is_none() {
@@ -1659,12 +1847,22 @@ async fn merge_partial_vector_auxiliary_files_inner(
             }
         }
         _ => {
-            // FLAT, SQ, and their HNSW variants do not need whole-partition
-            // transforms. Stream one shard partition at a time so filtering
-            // never materializes a multi-partition window in memory.
+            // FLAT and SQ can coalesce adjacent reads without changing row
+            // order. Keep the streaming path for local stores and S3 backends
+            // with specialized directory or multipart behavior.
+            let read_ahead_shards = shard_infos.len().min(MAX_SHARDS_WITH_READ_AHEAD);
+            let mut read_ahead = allow_read_ahead
+                .then(|| non_transformed_read_ahead_rows(&shard_infos[..read_ahead_shards]))
+                .flatten()
+                .map(|rows| {
+                    let buffers = (0..read_ahead_shards)
+                        .map(|_| ShardReadAhead::default())
+                        .collect::<Vec<_>>();
+                    (buffers, rows)
+                });
             for (pid, merged_length) in merged_lengths.iter_mut().enumerate() {
                 let mut partition_len = 0usize;
-                for shard in &shard_infos {
+                for (shard_id, shard) in shard_infos.iter().enumerate() {
                     let source_len = shard.lengths[pid] as usize;
                     if source_len == 0 {
                         continue;
@@ -1673,22 +1871,14 @@ async fn merge_partial_vector_auxiliary_files_inner(
                     let writer = v2w_opt.as_mut().ok_or_else(|| {
                         Error::index("Failed to initialize unified writer".to_string())
                     })?;
-                    let written = if let Some(row_filter) = shard.row_filter.as_deref() {
-                        write_filtered_partition_rows(
-                            shard.reader.as_ref(),
-                            writer,
-                            offset..offset + source_len,
-                            row_filter,
-                        )
-                        .await?
+                    let range = offset..offset + source_len;
+                    let retained = read_ahead.as_mut().and_then(|(buffers, rows)| {
+                        buffers.get_mut(shard_id).map(|buffer| (buffer, *rows))
+                    });
+                    let written = if let Some((buffer, rows)) = retained {
+                        buffer.write_partition(shard, writer, range, rows).await?
                     } else {
-                        write_partition_rows(
-                            shard.reader.as_ref(),
-                            writer,
-                            offset..offset + source_len,
-                        )
-                        .await?;
-                        source_len
+                        stream_shard_partition(shard, writer, range).await?
                     };
                     partition_len = partition_len.checked_add(written).ok_or_else(|| {
                         Error::index(format!("Merged partition {pid} exceeds usize row capacity"))
@@ -1744,7 +1934,8 @@ mod tests {
     use super::*;
 
     use arrow_array::{
-        FixedSizeListArray, Float32Array, Float64Array, RecordBatch, UInt8Array, UInt64Array,
+        ArrayRef, FixedSizeListArray, Float32Array, Float64Array, RecordBatch, UInt8Array,
+        UInt64Array,
     };
     use arrow_schema::Field;
     use bytes::Bytes;
@@ -2116,8 +2307,11 @@ mod tests {
         assert_eq!(total_rows, expected_total);
     }
 
+    #[rstest::rstest]
     #[tokio::test]
-    async fn test_merge_ivf_flat_filters_each_source_by_ownership() {
+    async fn test_merge_ivf_flat_filters_each_source_by_ownership(
+        #[values(false, true)] allow_read_ahead: bool,
+    ) {
         let object_store = ObjectStore::memory();
         let index_dir = Path::from("index/uuid");
         let aux0 = index_dir
@@ -2128,7 +2322,7 @@ mod tests {
             .clone()
             .join("fresh")
             .join(INDEX_AUXILIARY_FILE_NAME);
-        let lengths = vec![2_u32, 1_u32];
+        let lengths = vec![2_u32, 0_u32, 1_u32];
 
         write_flat_partial_aux(
             &object_store,
@@ -2153,18 +2347,19 @@ mod tests {
         .await
         .unwrap();
 
-        merge_partial_vector_auxiliary_files_with_row_filters(
+        merge_partial_vector_auxiliary_files_inner(
             &object_store,
             &[aux0, aux1],
             &index_dir,
-            &[
+            Some(&[
                 OldIndexDataFilter::Fragments {
                     to_keep: roaring::RoaringBitmap::new(),
                     to_remove: roaring::RoaringBitmap::new(),
                 },
                 OldIndexDataFilter::RowIds(lance_select::RowAddrTreeMap::from_iter(100_u64..103)),
-            ],
+            ]),
             Arc::new(RecordingProgress::default()),
+            allow_read_ahead,
         )
         .await
         .unwrap();
@@ -2189,7 +2384,7 @@ mod tests {
         let merged_ivf = try_read_ivf_proto(&reader).await.unwrap().unwrap();
         assert_eq!(merged_ivf.lengths, lengths);
 
-        let mut total_rows = 0;
+        let mut row_ids: Vec<u64> = Vec::new();
         let mut stream = reader
             .read_stream(
                 lance_io::ReadBatchParams::RangeFull,
@@ -2200,9 +2395,14 @@ mod tests {
             .await
             .unwrap();
         while let Some(batch) = stream.next().await {
-            total_rows += batch.unwrap().num_rows();
+            let batch = batch.unwrap();
+            row_ids.extend(batch[ROW_ID].as_primitive::<UInt64Type>().values());
         }
-        assert_eq!(total_rows, 3, "stale source rows must not be copied");
+        assert_eq!(
+            row_ids,
+            [100, 101, 102],
+            "stale source rows must not be copied"
+        );
     }
 
     /// A partition longer than one read batch is streamed in several batches;
@@ -2301,6 +2501,92 @@ mod tests {
             row_ids.extend_from_slice(batch[ROW_ID].as_primitive::<UInt64Type>().values());
         }
         assert_eq!(row_ids, kept);
+    }
+
+    #[rstest::rstest]
+    #[case::bounds_mismatch(8, 0.0..2.0)]
+    #[case::bits_mismatch(4, 0.0..1.0)]
+    #[tokio::test]
+    async fn test_merge_sq_model_mismatch(
+        #[values("IVF_SQ", "IVF_HNSW_SQ")] index_type: &str,
+        #[case] num_bits: u16,
+        #[case] bounds: Range<f64>,
+    ) {
+        let store = ObjectStore::memory();
+        let target = Path::from("merged");
+        let mut paths = Vec::with_capacity(2);
+        for shard in 0..2 {
+            let path = Path::from(format!("shard_{shard}/{INDEX_AUXILIARY_FILE_NAME}"));
+            let metadata = ScalarQuantizationMetadata {
+                dim: 2,
+                num_bits: if shard == 0 { 8 } else { num_bits },
+                bounds: if shard == 0 { 0.0..1.0 } else { bounds.clone() },
+            };
+            let mut writer = init_writer_for_sq(
+                &store,
+                &path,
+                DistanceType::L2,
+                &metadata,
+                ConcreteFileVersion::V2_1,
+            )
+            .await
+            .unwrap();
+            let ivf = pb::Ivf {
+                lengths: vec![1],
+                ..Default::default()
+            };
+            let position = writer
+                .add_global_buffer(Bytes::from(ivf.encode_to_vec()))
+                .await
+                .unwrap();
+            writer.add_schema_metadata(IVF_METADATA_KEY, position.to_string());
+            let codes =
+                FixedSizeListArray::try_new_from_values(UInt8Array::from(vec![0, 255]), 2).unwrap();
+            let batch = RecordBatch::try_from_iter(vec![
+                (
+                    ROW_ID,
+                    Arc::new(UInt64Array::from(vec![shard as u64])) as ArrayRef,
+                ),
+                (SQ_CODE_COLUMN, Arc::new(codes) as ArrayRef),
+            ])
+            .unwrap();
+            writer.write_batch(&batch).await.unwrap();
+            writer.finish().await.unwrap();
+
+            let index_path = Path::from(format!("shard_{shard}/{}", crate::INDEX_FILE_NAME));
+            let mut index_writer = versions::create_writer(
+                ConcreteFileVersion::V2_1,
+                store.create(&index_path).await.unwrap(),
+                LanceSchema::try_from(&ArrowSchema::new(vec![(*ROW_ID_FIELD).clone()])).unwrap(),
+                V2WriterOptions::default(),
+            )
+            .unwrap();
+            index_writer.add_schema_metadata(
+                INDEX_METADATA_SCHEMA_KEY,
+                serde_json::to_string(&IndexMetaSchema {
+                    index_type: index_type.to_string(),
+                    distance_type: DistanceType::L2.to_string(),
+                })
+                .unwrap(),
+            );
+            index_writer.finish().await.unwrap();
+            paths.push(path);
+        }
+        let result = merge_partial_vector_auxiliary_files(
+            &store,
+            &paths,
+            &target,
+            crate::progress::noop_progress(),
+        )
+        .await;
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::Index { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("SQ quantizer metadata mismatch across shards"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -2571,7 +2857,14 @@ mod tests {
         )?;
         v2w.add_schema_metadata(DISTANCE_TYPE_KEY, distance_type.to_string());
 
-        let rq_meta_json = serde_json::to_string(metadata)?;
+        // Like the index writer, keep a matrix rotation in a global buffer: the JSON
+        // metadata skips it.
+        let mut stored_metadata = metadata.clone();
+        if let Some(rotate_mat) = metadata.extra_metadata()? {
+            let position = v2w.add_global_buffer(rotate_mat).await?;
+            stored_metadata.set_buffer_index(position);
+        }
+        let rq_meta_json = serde_json::to_string(&stored_metadata)?;
         v2w.add_schema_metadata(RABIT_METADATA_KEY, rq_meta_json);
 
         let ivf_meta = pb::Ivf {
@@ -3027,6 +3320,99 @@ mod tests {
                 "expected Error::Index for packed RQ source shard, got {:?}",
                 other
             ),
+        }
+    }
+
+    fn rq_test_rotation_matrix(offset: f32) -> FixedSizeListArray {
+        let values: Vec<f32> = (0..16 * 16).map(|i| i as f32 + offset).collect();
+        FixedSizeListArray::try_new_from_values(Float32Array::from(values), 16).unwrap()
+    }
+
+    /// Independently trained segments differ only in their random rotation, which the
+    /// old message did not print; the error must name the field and, for rotations,
+    /// point to the shared rotation model.
+    #[rstest::rstest]
+    #[case::fast_rotation_signs(
+        RQRotationType::Fast,
+        |m: &mut RabitQuantizationMetadata| m.fast_rotation_signs = Some(vec![0x55; 2]),
+        "fast_rotation_signs differ",
+        true
+    )]
+    #[case::rotation_matrix(
+        RQRotationType::Matrix,
+        |m: &mut RabitQuantizationMetadata| m.rotate_mat = Some(rq_test_rotation_matrix(1.0)),
+        "different rotation matrix",
+        true
+    )]
+    #[case::num_bits(
+        RQRotationType::Fast,
+        |m: &mut RabitQuantizationMetadata| m.num_bits = 2,
+        "num_bits 1 vs 2",
+        false
+    )]
+    #[tokio::test]
+    async fn test_merge_ivf_rq_names_mismatched_shard_metadata(
+        #[case] rotation_type: RQRotationType,
+        #[case] edit: fn(&mut RabitQuantizationMetadata),
+        #[case] expected: &str,
+        #[case] expects_rotation_hint: bool,
+    ) {
+        let object_store = ObjectStore::memory();
+        let index_dir = Path::from("index/uuid_rq_mismatch");
+        let first = RabitQuantizationMetadata {
+            rotate_mat: (rotation_type == RQRotationType::Matrix)
+                .then(|| rq_test_rotation_matrix(0.0)),
+            rotate_mat_position: None,
+            fast_rotation_signs: (rotation_type == RQRotationType::Fast).then(|| vec![0xAA; 2]),
+            rotation_type,
+            code_dim: 16,
+            num_bits: 1,
+            packed: false,
+            query_estimator: RabitQueryEstimator::RawQuery,
+        };
+        let mut second = first.clone();
+        edit(&mut second);
+
+        let mut aux_paths = Vec::with_capacity(2);
+        for (shard, metadata) in [&first, &second].into_iter().enumerate() {
+            let aux = index_dir
+                .clone()
+                .join(format!("partial_{shard}"))
+                .join(INDEX_AUXILIARY_FILE_NAME);
+            write_rq_partial_aux(
+                &object_store,
+                &aux,
+                metadata,
+                &[2, 1],
+                shard as u64 * 3,
+                DistanceType::L2,
+            )
+            .await
+            .unwrap();
+            aux_paths.push(aux);
+        }
+
+        let res = merge_partial_vector_auxiliary_files(
+            &object_store,
+            &aux_paths,
+            &index_dir,
+            crate::progress::noop_progress(),
+        )
+        .await;
+        match res {
+            Err(Error::Index { message, .. }) => {
+                assert!(
+                    message.contains("source shard 1"),
+                    "unexpected message: {message}"
+                );
+                assert!(message.contains(expected), "unexpected message: {message}");
+                assert_eq!(
+                    message.contains("rabitq_model"),
+                    expects_rotation_hint,
+                    "unexpected message: {message}"
+                );
+            }
+            other => panic!("expected Error::Index for mismatched RQ shards, got {other:?}"),
         }
     }
 
