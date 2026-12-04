@@ -28,7 +28,7 @@ use lance_index::scalar::inverted::query::{
     FtsSearchParams, MatchQuery, try_collect_query_tokens, uses_fuzzy_expansion,
 };
 use lance_index::scalar::inverted::{
-    DocumentGranularity, MemBM25Scorer, PreparedBm25Query, fts_schema,
+    DocumentGranularity, FtsIdentityDomain, MemBM25Scorer, PreparedBm25Query, fts_schema,
 };
 use tracing::instrument;
 use uuid::Uuid;
@@ -207,7 +207,7 @@ impl MatchQueryExec {
         prefilter_source: PreFilterSource,
         document_granularity: DocumentGranularity,
     ) -> Self {
-        let schema = fts_schema(document_granularity);
+        let schema = fts_schema(document_granularity, FtsIdentityDomain::RowId);
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema.clone()),
             Partitioning::RoundRobinBatch(1),
@@ -273,7 +273,7 @@ impl MatchQueryExec {
         segments: Vec<IndexMetadata>,
         document_granularity: DocumentGranularity,
     ) -> Self {
-        let schema = fts_schema(document_granularity);
+        let schema = fts_schema(document_granularity, FtsIdentityDomain::RowId);
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema.clone()),
             Partitioning::RoundRobinBatch(1),
@@ -344,7 +344,7 @@ impl MatchQueryExec {
         segment_uuids: Vec<Uuid>,
         document_granularity: DocumentGranularity,
     ) -> Self {
-        let schema = fts_schema(document_granularity);
+        let schema = fts_schema(document_granularity, FtsIdentityDomain::RowId);
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema.clone()),
             Partitioning::RoundRobinBatch(1),

@@ -100,12 +100,77 @@ pub static ELEMENT_FTS_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
     ]))
 });
 
-pub fn fts_schema(document_granularity: DocumentGranularity) -> SchemaRef {
-    if document_granularity.is_list_element() {
-        ELEMENT_FTS_SCHEMA.clone()
-    } else {
-        FTS_SCHEMA.clone()
+pub static ROW_ADDR_FTS_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
+    Arc::new(Schema::new(vec![
+        lance_core::ROW_ADDR_FIELD.clone(),
+        SCORE_FIELD.clone(),
+    ]))
+});
+pub static ROW_ADDR_ELEMENT_FTS_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
+    Arc::new(Schema::new(vec![
+        lance_core::ROW_ADDR_FIELD.clone(),
+        DOC_INDEX_FIELD.clone(),
+        SCORE_FIELD.clone(),
+    ]))
+});
+
+/// The identity domain every node of one FTS plan carries.
+///
+/// A plan ranks, sorts, pages and fetches on a single identifier, so this is
+/// one decision per plan rather than a property of each node: whichever column
+/// the plan's schema names, every cutoff below it and every sort above it has
+/// to agree on, or equal-scoring rows are ordered by one identifier and cut by
+/// another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FtsIdentityDomain {
+    /// `_rowid`, the dataset's logical row ids.
+    #[default]
+    RowId,
+    /// `_rowaddr`, physical row addresses. These are what a segment written
+    /// from [`INVERTED_ROW_ADDR_DOMAIN_VERSION`](super::INVERTED_ROW_ADDR_DOMAIN_VERSION)
+    /// onward stores.
+    RowAddr,
+}
+
+impl FtsIdentityDomain {
+    /// The column an FTS node names its document identity with.
+    pub fn column(self) -> &'static str {
+        match self {
+            Self::RowId => ROW_ID,
+            Self::RowAddr => lance_core::ROW_ADDR,
+        }
     }
+
+    pub fn is_row_addr(self) -> bool {
+        matches!(self, Self::RowAddr)
+    }
+}
+
+pub fn fts_schema(
+    document_granularity: DocumentGranularity,
+    domain: FtsIdentityDomain,
+) -> SchemaRef {
+    match (document_granularity.is_list_element(), domain) {
+        (true, FtsIdentityDomain::RowId) => ELEMENT_FTS_SCHEMA.clone(),
+        (true, FtsIdentityDomain::RowAddr) => ROW_ADDR_ELEMENT_FTS_SCHEMA.clone(),
+        (false, FtsIdentityDomain::RowId) => FTS_SCHEMA.clone(),
+        (false, FtsIdentityDomain::RowAddr) => ROW_ADDR_FTS_SCHEMA.clone(),
+    }
+}
+
+/// The domain `schema` names its document identity in.
+pub fn fts_identity_domain_of(schema: &Schema) -> FtsIdentityDomain {
+    if schema.column_with_name(lance_core::ROW_ADDR).is_some() {
+        FtsIdentityDomain::RowAddr
+    } else {
+        FtsIdentityDomain::RowId
+    }
+}
+
+/// The identity column of one FTS batch, for code holding a batch rather than
+/// a schema.
+pub fn fts_identity_column_of(batch: &arrow_array::RecordBatch) -> &'static str {
+    fts_identity_domain_of(batch.schema_ref()).column()
 }
 pub(super) static ROW_ID_SCHEMA: LazyLock<SchemaRef> =
     LazyLock::new(|| Arc::new(Schema::new(vec![ROW_ID_FIELD.clone()])));

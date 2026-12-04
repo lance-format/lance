@@ -41,9 +41,9 @@ use lance_index::scalar::inverted::query::{
     fill_fts_query_column, uses_fuzzy_expansion,
 };
 use lance_index::scalar::inverted::{
-    CombinedFieldsBM25Scorer, DocumentGranularity, INVERTED_INDEX_VERSION_V2,
-    INVERTED_INDEX_VERSION_V3, PreparedFtsQueryLeaf, SCORE_COL, SCORE_FIELD, fts_schema,
-    prepare_fts_global_statistics,
+    CombinedFieldsBM25Scorer, DocumentGranularity, FtsIdentityDomain, INVERTED_INDEX_VERSION_V2,
+    INVERTED_INDEX_VERSION_V3, PreparedFtsQueryLeaf, SCORE_COL, SCORE_FIELD,
+    fts_identity_domain_of, fts_schema, prepare_fts_global_statistics,
 };
 use lance_index::scalar::registry::VALUE_COLUMN_NAME;
 use lance_select::RowAddrTreeMap;
@@ -687,9 +687,12 @@ impl Scanner {
         input: Arc<dyn ExecutionPlan>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let schema = input.schema();
+        // Whichever identity this plan carries: grouping on the other one
+        // would collapse unrelated rows.
+        let identity = fts_identity_domain_of(schema.as_ref()).column();
         let group_expr = vec![(
-            expressions::col(ROW_ID, schema.as_ref())?,
-            ROW_ID.to_string(),
+            expressions::col(identity, schema.as_ref())?,
+            identity.to_string(),
         )];
         let input = Arc::new(RepartitionExec::try_new(
             input,
@@ -1552,9 +1555,10 @@ impl Scanner {
                 .await?;
 
                 let schema = children[0].schema();
+                let identity = fts_identity_domain_of(schema.as_ref()).column();
                 let group_expr = vec![(
-                    expressions::col(ROW_ID, schema.as_ref())?,
-                    ROW_ID.to_string(),
+                    expressions::col(identity, schema.as_ref())?,
+                    identity.to_string(),
                 )];
 
                 let fts_node = UnionExec::try_new(children)?;
@@ -1648,7 +1652,7 @@ impl Scanner {
                     );
                 }
 
-                let boolean_schema = fts_schema(document_granularity);
+                let boolean_schema = fts_schema(document_granularity, FtsIdentityDomain::RowId);
                 let should = build_boolean_query_children_with_schema(
                     BoolSlot::Should,
                     should,
@@ -1708,7 +1712,7 @@ impl Scanner {
             Error::internal("FTS Phrase query granularity was not resolved".to_string())
         })?;
         resolve_fts_field(self.dataset.schema(), &column, document_granularity)?;
-        let output_schema = fts_schema(document_granularity);
+        let output_schema = fts_schema(document_granularity, FtsIdentityDomain::RowId);
         let index = self
             .fts_index_metadata(&column, document_granularity)
             .await?;
@@ -1937,6 +1941,7 @@ impl Scanner {
         {
             return Ok(Some(Arc::new(EmptyExec::new(fts_schema(
                 DocumentGranularity::Row,
+                FtsIdentityDomain::RowId,
             )))));
         }
 
@@ -2072,7 +2077,7 @@ impl Scanner {
             Error::internal("FTS Match query granularity was not resolved".to_string())
         })?;
         resolve_fts_field(self.dataset.schema(), &column, document_granularity)?;
-        let output_schema = fts_schema(document_granularity);
+        let output_schema = fts_schema(document_granularity, FtsIdentityDomain::RowId);
 
         let index = self
             .fts_index_metadata(&column, document_granularity)
@@ -2440,7 +2445,10 @@ impl Scanner {
                 },
             },
             PhysicalSortExpr {
-                expr: expressions::col(ROW_ID, schema)?,
+                // The identity the plan carries, which is the one top-k
+                // selection below ranks ties on. Keying this sort on the other
+                // one would reorder equal-scoring rows and break paging.
+                expr: expressions::col(fts_identity_domain_of(schema).column(), schema)?,
                 options: SortOptions {
                     descending: false,
                     nulls_first: false,
@@ -2486,6 +2494,7 @@ impl Scanner {
         if self.fragments.as_ref().is_some_and(Vec::is_empty) {
             return Ok(Arc::new(EmptyExec::new(fts_schema(
                 DocumentGranularity::Row,
+                FtsIdentityDomain::RowId,
             ))));
         }
 
@@ -2640,6 +2649,7 @@ impl Scanner {
             if covered.is_empty() {
                 return Ok(Arc::new(EmptyExec::new(fts_schema(
                     DocumentGranularity::Row,
+                    FtsIdentityDomain::RowId,
                 ))));
             }
             return index_exec(Some(covered), None);
