@@ -754,6 +754,60 @@ async fn test_resident_modern_search_loads_partition_stats_without_global_stats(
     );
 }
 
+#[test]
+fn rescore_folds_positions_in_term_index_order() {
+    let scorer = MemBM25Scorer::new(1_000, 100, HashMap::from([("alpha".to_owned(), 1)]));
+    let doc_length = 10;
+    let doc_weight = scorer.doc_weight(1, doc_length);
+    assert!(doc_weight.is_finite() && doc_weight > 0.0);
+
+    // One dominant position and three small ones. A left-to-right fold drops
+    // the small terms, so this fixture distinguishes it from summing the
+    // first position alone and the rest separately.
+    let idf_by_position = vec![
+        1.0e8 / doc_weight,
+        3.0 / doc_weight,
+        3.0 / doc_weight,
+        3.0 / doc_weight,
+    ];
+    let position_scores = idf_by_position
+        .iter()
+        .map(|idf| idf * doc_weight)
+        .collect::<Vec<_>>();
+    let folded = position_scores
+        .iter()
+        .fold(0.0_f32, |sum, score| sum + score);
+    let first_position_alone = position_scores[0]
+        + position_scores[1..]
+            .iter()
+            .fold(0.0_f32, |sum, score| sum + score);
+    assert_ne!(
+        folded.to_bits(),
+        first_position_alone.to_bits(),
+        "fixture must distinguish folding positions from summing expansions first"
+    );
+
+    let freqs = (0..4).map(|term_index| (term_index, 1)).collect::<Vec<_>>();
+    let scored = rescore_partition_candidates(
+        PartitionCandidates {
+            idf_by_position,
+            grouped_expansions: Vec::new(),
+            candidates: vec![DocCandidate {
+                document: 42u64,
+                posting_doc_id: 42,
+                freqs,
+                doc_length,
+            }],
+        },
+        &scorer,
+    );
+
+    // Term indices are the order WAND folded when it admitted the document,
+    // so rescoring must fold the same way or a threshold could reject a document
+    // that this score would have kept.
+    assert_eq!(scored, vec![(42u64, folded)]);
+}
+
 async fn search_test_impact_partition(
     partition: &InvertedPartition,
     tokens: &Tokens,
