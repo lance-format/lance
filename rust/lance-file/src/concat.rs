@@ -1039,7 +1039,8 @@ where
             for (index, (prepared_input, reader)) in inputs.iter().zip(readers).enumerate() {
                 let input_index = group_index * parts_per_read + index;
                 let mut reader = reader?;
-                for (column_index, column) in prepared_input.metadata.column_infos.iter().enumerate()
+                for (column_index, column) in
+                    prepared_input.metadata.column_infos.iter().enumerate()
                 {
                     let has_existing_pages = !output_pages[column_index].is_empty();
                     versions::copy_external_metadata_column(
