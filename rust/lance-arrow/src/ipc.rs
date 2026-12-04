@@ -114,6 +114,27 @@ enum IpcMessageRead {
     End { consumed: usize },
 }
 
+/// Compute the validated body length and the offset one past the end of an IPC
+/// message.
+///
+/// `body_length` comes from the flatbuffer and is a signed 64-bit value, so it
+/// must be validated before being used as an offset: a negative or oversized
+/// value would otherwise overflow `meta_end + body_len` and panic (debug) or
+/// wrap around (release).
+fn checked_message_end(meta_end: usize, body_length: i64) -> Result<(usize, usize), ArrowError> {
+    let body_len = usize::try_from(body_length).map_err(|_| {
+        ArrowError::ParseError(format!(
+            "IPC message body length {body_length} is negative or exceeds the platform address space"
+        ))
+    })?;
+    let total = meta_end.checked_add(body_len).ok_or_else(|| {
+        ArrowError::ParseError(format!(
+            "IPC message body length {body_len} overflows after metadata ending at {meta_end}"
+        ))
+    })?;
+    Ok((body_len, total))
+}
+
 /// Read one complete Arrow IPC stream message from `data` as a zero-copy [`Buffer`].
 ///
 /// Parses the first message starting at byte 0 of `data`. Returns the bytes
@@ -168,9 +189,7 @@ fn read_one_ipc_message(data: &Bytes) -> Result<IpcMessageRead, ArrowError> {
 
     let msg = root_as_message(&bytes[prefix_len..meta_end])
         .map_err(|e| ArrowError::ParseError(format!("IPC message parse error: {e}")))?;
-    let body_len = msg.bodyLength() as usize;
-
-    let total = meta_end + body_len;
+    let (body_len, total) = checked_message_end(meta_end, msg.bodyLength())?;
     if bytes.len() < total {
         return Err(ArrowError::IoError(
             "IPC: truncated body".into(),
@@ -551,6 +570,27 @@ mod tests {
         assert!(matches!(error, ArrowError::ParseError(_)), "{error}");
         assert!(error.to_string().contains("IPC section"), "{error}");
         assert_eq!(next, offset, "failed reads must preserve the offset");
+    }
+
+    #[test]
+    fn test_ipc_message_end_rejects_negative_body_length() {
+        let error = checked_message_end(64, -1).unwrap_err();
+        assert!(matches!(error, ArrowError::ParseError(_)), "{error}");
+        assert!(error.to_string().contains("negative"), "{error}");
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn test_ipc_message_end_rejects_overflow() {
+        let error = checked_message_end(usize::MAX - 10, i64::MAX).unwrap_err();
+        assert!(matches!(error, ArrowError::ParseError(_)), "{error}");
+        assert!(error.to_string().contains("overflows"), "{error}");
+    }
+
+    #[test]
+    fn test_ipc_message_end_accepts_valid_body_length() {
+        assert_eq!(checked_message_end(64, 0).unwrap(), (0, 64));
+        assert_eq!(checked_message_end(64, 24).unwrap(), (24, 88));
     }
 
     #[test]
