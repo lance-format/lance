@@ -20,7 +20,9 @@ pub(crate) mod zonemap;
 
 use super::field_dependencies::input_field_ids;
 use super::frag_reuse::ResolvedRemapping;
-pub use inverted::{load_segment_details, load_segment_params, load_segments};
+pub use inverted::{
+    load_segment_details, load_segment_params, load_segments, load_segments_with_index_name,
+};
 
 pub use crate::index::scalar_logical::{LogicalScalarIndex, load_named_scalar_segments};
 
@@ -572,8 +574,13 @@ pub(super) async fn build_scalar_index(
             format!("The '{}' index type does not support basic training, please refer to the index's documentation for more details on how to create this index.", params.index_type).into(),
         )
     })?;
-    let training_request =
+    let mut training_request =
         trainer.new_training_request(params.params.as_deref().unwrap_or("{}"), &field)?;
+    // Only the plugin knows whether its stored layout depends on this, and the
+    // default is a no-op. FTS uses it to choose the `index_version` it trains
+    // at, which in turn names its document identity column -- the relabeling
+    // below covers the types whose version is a single fixed constant.
+    training_request.set_stable_row_ids(dataset.manifest.uses_stable_row_ids());
 
     // A zone map trained from the table reuses the write seeds its fragments
     // already carry and scans only the fragments without one. A caller that
@@ -696,6 +703,11 @@ pub(super) async fn build_scalar_index(
             // Bitmap, or LabelList.
             lance_index::scalar::json::relabel_as_row_id_domain(&mut created_index)?;
         }
+        // Inverted needs nothing here: its pre-migration version varies with
+        // the chosen posting format and document granularity, so it is settled
+        // before training instead (`set_stable_row_ids` on its training
+        // request) -- which is also what makes it write that version's
+        // identity column.
     }
 
     Ok(created_index)
@@ -1931,7 +1943,7 @@ mod tests {
     ) {
         async fn largest_original_batch(dataset: &Dataset) -> usize {
             let mut scan = dataset.scan();
-            scan.project(&["content"]).unwrap();
+            scan.project(&["content"]).unwrap().batch_size(40);
             scan.try_into_stream()
                 .await
                 .unwrap()

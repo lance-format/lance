@@ -29,6 +29,7 @@ use lance_index::scalar::{
 use lance_table::format::Fragment;
 use lance_table::format::IndexMetadata;
 use lance_table::format::overlay::staleness::remove_overlay_stale_frags;
+#[cfg(test)]
 use lance_table::io::manifest::read_manifest_indexes;
 use lance_table::system_index::frag_reuse::ledger::{FragReuseLedger, Mapping};
 use roaring::RoaringBitmap;
@@ -100,19 +101,17 @@ async fn remap_index(dataset: &mut Dataset, index_id: &Uuid) -> Result<()> {
     // this baseline; we compose all reuse versions into a single remap so the
     // index file is rebuilt and committed exactly once, rather than once per
     // version (the reuse index can accumulate many versions before remap runs).
-    let curr_index_meta = read_manifest_indexes(
-        &dataset.table_state.object_store,
-        &dataset.table_state.manifest_location,
-        &dataset.manifest,
-    )
-    .await?
-    .into_iter()
-    .find(|idx| idx.uuid == *index_id)
-    .ok_or_else(|| {
-        Error::index(format!(
-            "index {index_id} not found in manifest; it may have been concurrently dropped"
-        ))
-    })?;
+    let curr_index_meta = dataset
+        .table_state
+        .read_index_metadata(&dataset.manifest)
+        .await?
+        .into_iter()
+        .find(|idx| idx.uuid == *index_id)
+        .ok_or_else(|| {
+            Error::index(format!(
+                "index {index_id} not found in manifest; it may have been concurrently dropped"
+            ))
+        })?;
 
     // Compose the coverage (fragment bitmap) remap across every reuse version in
     // one pass. Chaining is automatic: a version inserts its new fragments,
@@ -726,12 +725,10 @@ fn known_fragment_rows(dataset: &Dataset, ledger: &FragReuseLedger) -> HashMap<u
 async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()> {
     // Stored metadata: the segment's provenance bitmap and the entry, never
     // the query-rewritten listing `load_indices` produces on tagged tables.
-    let stored = read_manifest_indexes(
-        &dataset.table_state.object_store,
-        &dataset.table_state.manifest_location,
-        &dataset.manifest,
-    )
-    .await?;
+    let stored = dataset
+        .table_state
+        .read_index_metadata(&dataset.manifest)
+        .await?;
     let entry = stored
         .iter()
         .find(|idx| idx.name == FRAG_REUSE_INDEX_NAME)

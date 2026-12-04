@@ -2,13 +2,14 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use crate::scalar::RowAddrTranslatorRef;
+use crate::scalar::in_list_bytes::{BorrowedBytes, dictionary_value_at};
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_index_core::remapping::RowAddrTranslator;
 use lance_index_core::remapping::{BatchRowIdRemapper, remap_row_addrs_tree_map_async};
 use std::{
     any::Any,
-    borrow::Cow,
-    cmp::Reverse,
+    borrow::{Borrow, Cow},
+    cmp::{Ordering, Reverse},
     collections::{BTreeMap, BinaryHeap, HashMap},
     fmt::Debug,
     ops::Bound,
@@ -170,6 +171,98 @@ impl LazyIndexReader {
         }
         Ok(reader.as_ref().unwrap().clone())
     }
+}
+
+// BTreeMap requires its stored keys and its lookup keys to share an Ord
+// implementation through Borrow. Expose the byte contents of either key
+// without making a temporary owned ScalarValue for each query string.
+#[derive(Clone, Copy)]
+enum BitmapKeyRef<'a> {
+    Bytes(BorrowedBytes<'a>),
+    Scalar(&'a ScalarValue),
+}
+
+trait BitmapLookupKey {
+    fn as_key(&self) -> BitmapKeyRef<'_>;
+}
+
+impl BitmapLookupKey for OrderableScalarValue {
+    fn as_key(&self) -> BitmapKeyRef<'_> {
+        let mut value = &self.0;
+        while let ScalarValue::Dictionary(_, inner) = value {
+            value = inner;
+        }
+        if let Some(bytes) = BorrowedBytes::from_scalar(value) {
+            BitmapKeyRef::Bytes(bytes)
+        } else {
+            BitmapKeyRef::Scalar(value)
+        }
+    }
+}
+
+impl BitmapLookupKey for BitmapKeyRef<'_> {
+    fn as_key(&self) -> BitmapKeyRef<'_> {
+        *self
+    }
+}
+
+impl<'a> Borrow<dyn BitmapLookupKey + 'a> for OrderableScalarValue {
+    fn borrow(&self) -> &(dyn BitmapLookupKey + 'a) {
+        self
+    }
+}
+
+impl Ord for dyn BitmapLookupKey + '_ {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self.as_key(), other.as_key()) {
+            (BitmapKeyRef::Bytes(a), BitmapKeyRef::Bytes(b)) => a.cmp(&b),
+            (BitmapKeyRef::Scalar(a), BitmapKeyRef::Scalar(b)) => {
+                OrderableScalarValue::cmp_values(a, b)
+            }
+            // A bitmap stores one key type. On a byte-valued index the
+            // only scalar comparable to the bytes would be a NULL.
+            (BitmapKeyRef::Scalar(_), BitmapKeyRef::Bytes(_)) => Ordering::Less,
+            (BitmapKeyRef::Bytes(_), BitmapKeyRef::Scalar(_)) => Ordering::Greater,
+        }
+    }
+}
+
+impl PartialOrd for dyn BitmapLookupKey + '_ {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for dyn BitmapLookupKey + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for dyn BitmapLookupKey + '_ {}
+
+fn in_list_offset(
+    index_map: &BTreeMap<OrderableScalarValue, usize>,
+    values: &dyn Array,
+    row: usize,
+) -> Result<Option<usize>> {
+    let Some((leaf, row)) = dictionary_value_at(values, row) else {
+        return Ok(None);
+    };
+    let offset = if let Some(bytes) = BorrowedBytes::from_array(leaf, row) {
+        index_map.get(&BitmapKeyRef::Bytes(bytes) as &dyn BitmapLookupKey)
+    } else {
+        let value = ScalarValue::try_from_array(leaf, row)?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        if matches!(values.data_type(), DataType::Dictionary(_, _)) {
+            index_map.get(&BitmapKeyRef::Scalar(&value) as &dyn BitmapLookupKey)
+        } else {
+            index_map.get(&OrderableScalarValue(value))
+        }
+    };
+    Ok(offset.copied())
 }
 
 /// A scalar index that stores a bitmap for each possible value
@@ -751,6 +844,14 @@ impl BitmapIndex {
             Some(loc) => *loc,
             None => return Ok(Arc::new(RowAddrTreeMap::default())),
         };
+        self.load_bitmap_at(row_offset, metrics).await
+    }
+
+    async fn load_bitmap_at(
+        &self,
+        row_offset: usize,
+        metrics: Option<&dyn MetricsCollector>,
+    ) -> Result<Arc<RowAddrTreeMap>> {
         let cache_key = BitmapKey::try_new(row_offset)?;
 
         // Concurrent misses on one value share a single load, and the caller
@@ -1214,30 +1315,13 @@ impl ScalarIndex for BitmapIndex {
             SargableQuery::IsIn(values) => {
                 metrics.record_comparisons(values.len());
 
-                // Collect keys that exist in the index, tracking if we need nulls
-                let mut has_null = false;
-                let keys: Vec<_> = values
-                    .iter()
-                    .filter_map(|val| {
-                        if val.is_null() {
-                            has_null = true;
-                            None
-                        } else {
-                            let key = OrderableScalarValue(val.clone());
-                            if self.index_map.contains_key(&key) {
-                                Some(key)
-                            } else {
-                                None
-                            }
-                        }
-                    })
-                    .collect();
-
-                // Load bitmaps in parallel
-                let mut bitmaps: Vec<_> = stream::iter(
-                    keys.into_iter()
-                        .map(|key| async move { self.load_bitmap(&key, Some(metrics)).await }),
-                )
+                let has_null = values.logical_null_count() > 0;
+                let row_offsets = (0..values.len()).filter_map(|row| {
+                    in_list_offset(&self.index_map, values.as_ref(), row).transpose()
+                });
+                let mut bitmaps: Vec<_> = stream::iter(row_offsets.map(|offset| async move {
+                    self.load_bitmap_at(offset?, Some(metrics)).await
+                }))
                 .buffer_unordered(get_num_compute_intensive_cpus())
                 .try_collect()
                 .await?;
@@ -1601,7 +1685,7 @@ fn extract_bitmap_shard_id(filename: &str) -> Result<u64> {
     })
 }
 
-fn deserialize_bitmap(bitmap_bytes: &[u8], file_name: &str) -> Result<RowAddrTreeMap> {
+pub(super) fn deserialize_bitmap(bitmap_bytes: &[u8], file_name: &str) -> Result<RowAddrTreeMap> {
     RowAddrTreeMap::deserialize_from(bitmap_bytes).map_err(|error| {
         Error::corrupt_file(
             Path::from(file_name),
@@ -3214,6 +3298,57 @@ mod tests {
     use rand::{Rng, SeedableRng, rngs::SmallRng};
     use rstest::rstest;
 
+    #[rstest]
+    #[case::utf8_view(ScalarValue::Utf8(Some("é".into())), ScalarValue::Utf8View(Some("é".into())))]
+    #[case::large_binary(ScalarValue::Binary(Some(vec![0, 255])), ScalarValue::LargeBinary(Some(vec![0, 255])))]
+    #[case::fixed_size_binary(ScalarValue::FixedSizeBinary(2, Some(vec![0, 255])), ScalarValue::FixedSizeBinary(2, Some(vec![0, 255])))]
+    #[case::dictionary(
+        ScalarValue::Dictionary(
+            Box::new(DataType::Int32),
+            Box::new(ScalarValue::from("dictionary value"))
+        ),
+        ScalarValue::Dictionary(
+            Box::new(DataType::Int32),
+            Box::new(ScalarValue::from("dictionary value"))
+        )
+    )]
+    fn borrowed_in_list_key_matches_stored_key(
+        #[case] stored: ScalarValue,
+        #[case] probe: ScalarValue,
+    ) {
+        let index_map = BTreeMap::from([(OrderableScalarValue(stored), 7_usize)]);
+        let array = probe.to_array_of_size(2).unwrap().slice(1, 1);
+        assert_eq!(
+            in_list_offset(&index_map, array.as_ref(), 0).unwrap(),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn numeric_dictionary_in_list_uses_dictionary_values() {
+        let index_map = [-7_i64, 11, 42]
+            .into_iter()
+            .enumerate()
+            .map(|(offset, v)| {
+                let key = ScalarValue::Dictionary(Box::new(DataType::Int8), Box::new(v.into()));
+                (OrderableScalarValue(key), offset)
+            })
+            .collect();
+        let keys = Int32Array::from(vec![Some(2), Some(3), Some(0), None, Some(1)]);
+        let values = arrow_array::Int64Array::from(vec![Some(-7), None, Some(42), Some(9)]);
+        let probes = arrow_array::DictionaryArray::<arrow_array::types::Int32Type>::try_new(
+            keys,
+            Arc::new(values),
+        )
+        .unwrap();
+
+        let offsets = (0..probes.len())
+            .map(|row| in_list_offset(&index_map, &probes, row))
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(offsets, vec![Some(2), None, Some(0), None, None]);
+    }
+
     /// `calculate_included_frags` reports that coverage cannot be rebuilt from
     /// the index files rather than panicking (it was `unimplemented!()`): the
     /// index keys its rows by row id, which does not identify a fragment once
@@ -3516,10 +3651,9 @@ mod tests {
         }
 
         // Test 4: IsIn query
-        let query = SargableQuery::IsIn(vec![
-            ScalarValue::Utf8(Some("red".to_string())),
-            ScalarValue::Utf8(Some("yellow".to_string())),
-        ]);
+        let query = SargableQuery::IsIn(Arc::new(arrow_array::StringArray::from(vec![
+            "red", "yellow",
+        ])));
         let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
 
         let expected_in_rows = vec![0u64, 3, 4, 6, 9, 10, 11, 14];
@@ -3790,10 +3924,9 @@ mod tests {
 
         // IsIn covering only absent values also stays at 0/0.
         let metrics = LocalMetricsCollector::default();
-        let query = SargableQuery::IsIn(vec![
-            ScalarValue::Utf8(Some("purple".to_string())),
-            ScalarValue::Utf8(Some("teal".to_string())),
-        ]);
+        let query = SargableQuery::IsIn(Arc::new(arrow_array::StringArray::from(vec![
+            "purple", "teal",
+        ])));
         let result = index.search(&query, &metrics).await.unwrap();
         if let SearchResult::Exact(row_ids) = result {
             assert!(row_ids.true_rows().is_empty());

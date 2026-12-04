@@ -463,24 +463,33 @@ fn extract_json_path_with_type(
         Ok(Some(owned_value)) => {
             let raw = owned_value.as_raw();
 
-            // Determine type using JsonbType enum
-            let jsonb_type = if raw.is_null().unwrap_or(false) {
+            // Determine type using JsonbType enum. A probe that fails means
+            // the selected bytes are not the JSONB value its header claims;
+            // swallowed, such a value would be tagged and handed to index
+            // training as a value no reader can decode.
+            let failed = |e: lance_jsonb::Error| {
+                common::execution_error(format!(
+                    "Failed to determine the type of the value at path '{}': {}",
+                    path, e
+                ))
+            };
+            let jsonb_type = if raw.is_null().map_err(failed)? {
                 JsonbType::Null
-            } else if raw.is_boolean().unwrap_or(false) {
+            } else if raw.is_boolean().map_err(failed)? {
                 JsonbType::Boolean
-            } else if raw.is_number().unwrap_or(false) {
-                let is_float_storage =
-                    matches!(raw.as_number(), Ok(Some(lance_jsonb::Number::Float64(_))));
-                if !is_float_storage && raw.is_i64().unwrap_or(false) {
+            } else if raw.is_number().map_err(failed)? {
+                let number = raw.as_number().map_err(failed)?;
+                let is_float_storage = matches!(number, Some(lance_jsonb::Number::Float64(_)));
+                if !is_float_storage && raw.is_i64().map_err(failed)? {
                     JsonbType::Int64
                 } else {
                     JsonbType::Float64
                 }
-            } else if raw.is_string().unwrap_or(false) {
+            } else if raw.is_string().map_err(failed)? {
                 JsonbType::String
-            } else if raw.is_array().unwrap_or(false) {
+            } else if raw.is_array().map_err(failed)? {
                 JsonbType::Array
-            } else if raw.is_object().unwrap_or(false) {
+            } else if raw.is_object().map_err(failed)? {
                 JsonbType::Object
             } else {
                 JsonbType::String // default to string
@@ -956,7 +965,9 @@ fn check_array_contains(
 /// * Second parameter: JSONPath to array location (Utf8)
 ///
 /// # Returns
-/// Integer length of the JSON array, or null if path doesn't point to an array
+/// Integer length of the JSON array, or null if path doesn't point to an array.
+/// A path that matches several arrays counts the matches, which is the length
+/// of the array `json_extract` returns for the same path.
 pub fn json_array_length_udf() -> ScalarUDF {
     create_udf(
         "json_array_length",
@@ -1007,6 +1018,11 @@ fn get_array_length(jsonb_bytes: &[u8], path: &str, json_path: &JsonPath) -> Res
         Ok(values) => {
             if values.is_empty() {
                 return Ok(None);
+            }
+            // A path matching several values selects them as one array, the
+            // one `json_extract` returns, so its length is the number of matches.
+            if values.len() > 1 {
+                return Ok(Some(values.len() as i64));
             }
             let first = &values[0];
             let raw = first.as_raw();
@@ -1416,6 +1432,35 @@ mod tests {
         Ok(())
     }
 
+    /// A path that matches several values selects them as one array, the one
+    /// `json_extract` returns, so its length is the number of matches.
+    #[tokio::test]
+    async fn test_json_array_length_of_a_multi_match_path() -> Result<()> {
+        let cases = [
+            (r#"{"a":[1,2,3],"b":[4]}"#, "$.*", "[[1,2,3],[4]]"),
+            (
+                r#"{"items":[{"price":1},{"price":2}]}"#,
+                "$.items[*].price",
+                "[1,2]",
+            ),
+        ];
+        for (json, path, extracted) in cases {
+            let bytes = create_test_jsonb(json);
+            let jsonb_array: ArrayRef =
+                Arc::new(LargeBinaryArray::from(vec![Some(bytes.as_slice())]));
+            let path_array: ArrayRef = Arc::new(StringArray::from(vec![Some(path)]));
+
+            let values = json_extract_impl(&[jsonb_array.clone(), path_array.clone()])?;
+            let values = values.as_any().downcast_ref::<StringArray>().unwrap();
+            assert_eq!(values.value(0), extracted);
+
+            let lengths = json_array_length_impl(&[jsonb_array, path_array])?;
+            let lengths = lengths.as_any().downcast_ref::<Int64Array>().unwrap();
+            assert_eq!(lengths.value(0), 2, "path: {path}");
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_json_extract_with_type() -> Result<()> {
         use arrow_array::StructArray;
@@ -1452,6 +1497,35 @@ mod tests {
             assert_eq!(type_tags.value(0), expected.as_u8());
         }
 
+        Ok(())
+    }
+
+    /// A selected value whose bytes do not decode is an error. Returned with
+    /// a type tag, index training would pick a target type from bytes that
+    /// no reader can read.
+    #[tokio::test]
+    async fn test_json_extract_with_type_rejects_undecodable_value() -> Result<()> {
+        // {"v": X}. X sits behind a container jentry, so the selector hands
+        // it over unread, but it holds a scalar number whose payload tag no
+        // decoder knows.
+        let document = [
+            0x40, 0x00, 0x00, 0x01, // object header, one entry
+            0x10, 0x00, 0x00, 0x01, // key jentry: a string of one byte
+            0x50, 0x00, 0x00, 0x0A, // value jentry: a container of ten bytes
+            b'v', 0x20, 0x00, 0x00, 0x00, // X: scalar header
+            0x20, 0x00, 0x00, 0x02, // X: number jentry of two bytes
+            0x80, 0x01, // X: a number payload with an unknown tag
+        ];
+        let jsonb_array: ArrayRef =
+            Arc::new(LargeBinaryArray::from(vec![Some(document.as_slice())]));
+        let path_array: ArrayRef = Arc::new(StringArray::from(vec![Some("$.v")]));
+
+        let result =
+            json_extract_with_type_impl(&[jsonb_array.clone(), path_array.clone()]).unwrap_err();
+        assert!(result.to_string().contains("$.v"), "{result}");
+        // The typed getter, which reads the same value by key, already refuses it.
+        let key_array: ArrayRef = Arc::new(StringArray::from(vec![Some("v")]));
+        assert!(json_get_float_impl(&[jsonb_array, key_array]).is_err());
         Ok(())
     }
 

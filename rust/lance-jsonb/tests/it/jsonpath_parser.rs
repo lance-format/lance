@@ -250,3 +250,31 @@ fn test_json_path_past_the_recursion_limit_is_rejected() {
         Err(Error::InvalidJsonPath)
     );
 }
+
+/// A braced escape has no fixed width. Scanning it to its `}` keeps the walk
+/// from stepping over the closing quote of the literal, which used to slice
+/// past the end of the input.
+#[test]
+fn test_braced_escape_in_a_quoted_name() {
+    let json_path = parse_json_path(br#"$."\u{41}".x"#).unwrap();
+    assert_eq!(json_path.paths.len(), 3);
+    assert_eq!(json_path.paths[0], Path::Root);
+    assert_eq!(
+        json_path.paths[1],
+        Path::DotField(std::borrow::Cow::Borrowed("A"))
+    );
+    assert_eq!(
+        json_path.paths[2],
+        Path::DotField(std::borrow::Cow::Borrowed("x"))
+    );
+
+    // The same escape at the end of the input, and one with no closing quote
+    // at all: neither may panic.
+    assert!(parse_json_path(br#"$."\u{41}""#).is_ok());
+    assert_eq!(
+        parse_json_path(br#"$."\u{41}"#),
+        Err(Error::InvalidJsonPath)
+    );
+    // An unquoted name with no closing quote takes the same guard.
+    assert_eq!(parse_json_path(br#"$."abc"#), Err(Error::InvalidJsonPath));
+}

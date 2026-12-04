@@ -147,18 +147,33 @@ impl TryFrom<&JsonDataType> for DataType {
                     .collect::<Result<Vec<_>>>()?;
 
                 match type_name {
-                    "list" => Ok(Self::List(Arc::new(fields[0].clone()))),
-                    "large_list" => Ok(Self::LargeList(Arc::new(fields[0].clone()))),
-                    "fixed_size_list" => {
-                        let length = value.length.ok_or_else(|| {
-                            Error::arrow(
-                                "Json conversion: FixedSizeList type requires a length".to_string(),
-                            )
-                        })?;
-                        Ok(Self::FixedSizeList(
-                            Arc::new(fields[0].clone()),
-                            length as i32,
-                        ))
+                    "list" | "large_list" | "fixed_size_list" => {
+                        // A list holds one element field. A document naming
+                        // none or several is malformed, and must not be read
+                        // as the first one.
+                        let [field] = fields.as_slice() else {
+                            return Err(Error::arrow(format!(
+                                "Json conversion: {type_name} type requires exactly one field, got {}",
+                                fields.len()
+                            )));
+                        };
+                        let field = Arc::new(field.clone());
+                        match type_name {
+                            "list" => Ok(Self::List(field)),
+                            "large_list" => Ok(Self::LargeList(field)),
+                            _ => {
+                                let length = value.length.ok_or_else(|| {
+                                    Error::arrow(
+                                        "Json conversion: FixedSizeList type requires a length"
+                                            .to_string(),
+                                    )
+                                })?;
+                                Ok(Self::FixedSizeList(
+                                    field,
+                                    fixed_size_length(type_name, length)?,
+                                ))
+                            }
+                        }
                     }
                     "struct" => Ok(Self::Struct(fields.into())),
                     _ => unreachable!(),
@@ -170,13 +185,23 @@ impl TryFrom<&JsonDataType> for DataType {
                         "Json conversion: FixedSizeBinary type requires a length".to_string(),
                     )
                 })?;
-                Ok(Self::FixedSizeBinary(length as i32))
+                Ok(Self::FixedSizeBinary(fixed_size_length(type_name, length)?))
             }
             _ => Err(Error::arrow(format!(
                 "Json conversion: Unsupported type: {value:?}"
             ))),
         }
     }
+}
+
+/// The width of a fixed-size type as read from JSON. Arrow widths are `i32`,
+/// so a larger one is an error rather than another width after wrapping.
+fn fixed_size_length(type_name: &str, length: usize) -> Result<i32> {
+    i32::try_from(length).map_err(|_| {
+        Error::arrow(format!(
+            "Json conversion: {type_name} type length {length} does not fit a 32-bit integer"
+        ))
+    })
 }
 
 /// JSON representation of an Apache Arrow [Field].
@@ -480,6 +505,42 @@ mod test {
 
         let actual = Schema::from_json(&json_str).unwrap();
         assert_eq!(schema, actual);
+    }
+
+    /// A list type names exactly one element field. Hand-edited JSON with
+    /// none or several is an error, not a panic or a silently dropped field.
+    #[rstest::rstest]
+    #[case::list_without_field(json!({"type": "list", "fields": []}))]
+    #[case::large_list_without_field(json!({"type": "large_list", "fields": []}))]
+    #[case::fixed_size_list_without_field(json!({"type": "fixed_size_list", "fields": [], "length": 1}))]
+    #[case::list_with_two_fields(json!({"type": "list", "fields": [
+        {"name": "item", "type": {"type": "int32"}, "nullable": true},
+        {"name": "extra", "type": {"type": "int32"}, "nullable": true}
+    ]}))]
+    fn test_list_type_requires_exactly_one_field(#[case] data_type: Value) {
+        let json_str =
+            json!({"fields": [{"name": "x", "type": data_type, "nullable": true}]}).to_string();
+        let err = Schema::from_json(&json_str).unwrap_err();
+        assert!(err.to_string().contains("exactly one field"), "{err}");
+    }
+
+    /// A width that does not fit an Arrow `i32` is an error, not a width
+    /// that silently wraps to another value.
+    #[rstest::rstest]
+    #[case::fixed_size_binary_wraps_to_zero(
+        json!({"type": "fixed_size_binary", "length": 4294967296u64})
+    )]
+    #[case::fixed_size_binary_wraps_negative(
+        json!({"type": "fixed_size_binary", "length": 2147483648u64})
+    )]
+    #[case::fixed_size_list_wraps(json!({"type": "fixed_size_list", "fields": [
+        {"name": "item", "type": {"type": "int32"}, "nullable": true}
+    ], "length": 4294967299u64}))]
+    fn test_fixed_size_length_must_fit_i32(#[case] data_type: Value) {
+        let json_str =
+            json!({"fields": [{"name": "x", "type": data_type, "nullable": true}]}).to_string();
+        let err = Schema::from_json(&json_str).unwrap_err();
+        assert!(err.to_string().contains("length"), "{err}");
     }
 
     #[test]

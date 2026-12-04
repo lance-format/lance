@@ -1032,3 +1032,41 @@ async fn test_oversized_merge_groups_stream_and_match_gather() {
         .unwrap();
     assert_eq!(bands(streamed, &rows).await, sorted_in_memory);
 }
+
+#[tokio::test]
+async fn test_scan_summary_empty_signatures_and_document_mismatch() {
+    let (_tmpdir, store) = test_store();
+    let builder = default_builder();
+    let params = builder.params().clone();
+    builder
+        .train(text_stream(&[], 1), store.as_ref())
+        .await
+        .unwrap();
+    let details = params.details_any().unwrap();
+    let scan = read_minhash_scan_summary(store.as_ref(), &details)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(scan.num_signatures, 0);
+    assert_eq!(scan.num_hashes, u64::from(params.num_hashes));
+
+    let mut metadata = store
+        .open_index_file(BANDS_FILENAME)
+        .await
+        .unwrap()
+        .schema()
+        .metadata
+        .clone();
+    metadata.insert(NUM_DOCS_META_KEY.into(), "1".into());
+    let mut writer = store
+        .new_index_file(BANDS_FILENAME, BANDS_SCHEMA.clone())
+        .await
+        .unwrap();
+    writer.finish_with_metadata(metadata).await.unwrap();
+    let error = read_minhash_scan_summary(store.as_ref(), &details)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(error, Error::CorruptFile { .. }));
+    assert!(error.to_string().contains("records 1 documents"));
+}

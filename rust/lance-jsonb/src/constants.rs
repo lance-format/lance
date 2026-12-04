@@ -17,6 +17,10 @@ pub const MAX_JSON_PATH_DEPTH: usize = 64;
 /// can tell an operator from part of a name such as `$.a&&b`.
 pub const MAX_JSON_PATH_LOGICAL_OPERATORS: usize = 256;
 
+/// The most hex digits a braced escape `\u{X}` may hold: a code point has
+/// at most six.
+pub const MAX_UNICODE_ESCAPE_DIGITS: usize = 6;
+
 // JSON text escape characters constants
 pub const BS: char = '\x5C'; // \\ Backslash
 pub const QU: char = '\x22'; // \" Double quotation mark
