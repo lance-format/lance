@@ -182,7 +182,7 @@ mod arm {
         /// NEON UDOT path. 64 elements/iter, then 16 elements/iter.
         ///
         /// UDOT is u8 × u8, so unlike VPDPBUSD no bias correction is needed.
-        /// Four independent accumulators keep consecutive UDOTs from waiting
+        /// Four independent accumulators keep consecutive UDOT instructions from waiting
         /// on each other. Lanes wrap mod 2^32, matching the scalar kernel.
         pub(super) fn dot_u8_dotprod(a: &[u8], b: &[u8]) -> u32 {
             // See `dot_u8_avx2`.
