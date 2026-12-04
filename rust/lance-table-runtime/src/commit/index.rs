@@ -68,6 +68,10 @@ impl Table {
     pub async fn load_index_metadata(&self) -> Result<Arc<Vec<IndexMetadata>>> {
         let load = || async {
             let indices = self.state.read_index_metadata(&self.manifest).await?;
+            // The section is read from the manifest path, which a recreated
+            // branch reuses at the same version. Check after the read so a
+            // listing from another incarnation is never published or cached.
+            self.view().ensure_branch_exists().await?;
             self.state
                 .session
                 .observe_index_metadata(&self.manifest, &indices);

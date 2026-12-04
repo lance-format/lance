@@ -3377,9 +3377,9 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
             results.push(task.execute(&dataset).await.unwrap());
         }
         create_index(&mut other).await.unwrap();
-        let index_key = TransactionKey {
-            version: other.version().version,
-        };
+        let index_location = other.manifest_location();
+        let index_key =
+            ManifestTransactionKey::new(&other.table_state.object_store, index_location).unwrap();
         let committed_index = dataset
             .table_state
             .metadata_cache
@@ -3389,7 +3389,7 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
             assert!(committed_index.is_none());
         } else {
             assert!(committed_index.is_some());
-            let listed = listed_manifest(&dataset, index_key.version).await;
+            let listed = listed_manifest(&dataset, index_location.version).await;
             let listed_key = ManifestKey {
                 version: listed.version,
                 e_tag: listed.e_tag.as_deref(),
@@ -3440,9 +3440,10 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
         }
     } else {
         compact_files(&mut dataset, options, None).await.unwrap();
-        let rewrite_key = TransactionKey {
-            version: dataset.version().version,
-        };
+        let rewrite_location = dataset.manifest_location();
+        let rewrite_key =
+            ManifestTransactionKey::new(&dataset.table_state.object_store, rewrite_location)
+                .unwrap();
         let cached_rewrite = other
             .table_state
             .metadata_cache
@@ -3453,7 +3454,7 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
             let from_storage = Dataset::open(dir.as_str())
                 .await
                 .unwrap()
-                .read_transaction_by_version(rewrite_key.version)
+                .read_transaction_by_version(rewrite_location.version)
                 .await
                 .unwrap()
                 .unwrap();
@@ -3472,7 +3473,7 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
                     ..
                 }
             ));
-            let listed = listed_manifest(&other, rewrite_key.version).await;
+            let listed = listed_manifest(&other, rewrite_location.version).await;
             let listed_key = ManifestKey {
                 version: listed.version,
                 e_tag: listed.e_tag.as_deref(),

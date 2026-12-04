@@ -27,6 +27,7 @@ use object_store::ObjectStoreExt;
 use object_store::path::Path;
 
 use super::bases::blob_v2_external_base_resolver;
+use super::schema::validate_decimal32_and_decimal64;
 use super::schema_adapter::SchemaAdapter;
 use super::{ExternalBlobMode, WriteParams};
 use crate::Table;
@@ -60,11 +61,15 @@ pub trait GenericWriter: Send {
     fn prepare_for_flush(&mut self) {}
     /// Get the file path and base ID for the data file being written.
     fn data_file_path(&self) -> (&str, Option<u32>);
-    /// Get the current position in the file
-    ///
-    /// We use this to know when the file is too large and we need to start
-    /// a new file
+    /// Get the current position in the file.
     async fn tell(&mut self) -> Result<u64>;
+
+    /// Get the encoded bytes still pending at a position returned by [`Self::tell`].
+    #[doc(hidden)]
+    fn pending_encoded_bytes(&self, _position: u64) -> u64 {
+        0
+    }
+
     /// Finish writing the file (flush the remaining data and write footer)
     async fn finish(&mut self) -> Result<(u32, DataFile)>;
 
@@ -294,6 +299,9 @@ impl GenericWriter for V2WriterAdapter {
     }
     async fn tell(&mut self) -> Result<u64> {
         Ok(self.writer.tell().await?)
+    }
+    fn pending_encoded_bytes(&self, position: u64) -> u64 {
+        self.writer.pending_encoded_bytes(position)
     }
     async fn finish(&mut self) -> Result<(u32, DataFile)> {
         let field_ids = self
@@ -605,6 +613,7 @@ pub async fn open_writer(
     base_dir: &Path,
     options: WriterOptions,
 ) -> Result<Box<dyn GenericWriter>> {
+    validate_decimal32_and_decimal64(schema, version)?;
     match version {
         ConcreteFileVersion::V1 => open_v1_writer(object_store, schema, base_dir, options).await,
         ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1 => {
