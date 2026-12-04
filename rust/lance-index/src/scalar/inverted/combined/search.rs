@@ -11,10 +11,8 @@ use std::sync::Arc;
 use futures::future::try_join_all;
 use lance_core::Result;
 use lance_core::utils::tokio::spawn_cpu;
-use lance_select::RowAddrMask;
 use rayon::prelude::*;
 
-use super::super::documents::AddressKeyedDocuments;
 use super::super::query::{CombinedFieldsScoring, FtsSearchParams, Tokens};
 use super::super::scorer::CombinedFieldsBM25Scorer;
 use super::cursor::{LoadedSource, MaterializedTerm, build_materialized_term};
@@ -127,12 +125,7 @@ pub async fn combined_fields_search(
     let partition_results = try_join_all(partition_tasks).await?;
 
     let mut loaded: Vec<Vec<LoadedSource>> = (0..terms.len()).map(|_| Vec::new()).collect();
-    let mut length_sources: Vec<(
-        f32,
-        AddressKeyedDocuments,
-        Arc<RowAddrMask>,
-        Option<(u64, u64)>,
-    )> = Vec::with_capacity(partition_results.len());
+    let mut length_sources = Vec::with_capacity(partition_results.len());
     for (weight, docs, is_legacy, mask_part, postings) in partition_results {
         for (term_index, posting) in postings {
             loaded[term_index].push(LoadedSource {

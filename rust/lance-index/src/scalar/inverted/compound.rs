@@ -33,7 +33,7 @@ use super::{
     tokenizer::document_tokenizer::TextTokenizer,
     wand::{
         FLAT_SEARCH_PERCENT_THRESHOLD, LegacyWandDocuments, ModernWandDocuments, PostingIterator,
-        WandCursor, WandDocuments, score_sum_upper_bound_factor,
+        SingleTermCursor, WandCursor, WandDocuments, score_sum_upper_bound_factor,
     },
 };
 use crate::{metrics::MetricsCollector, prefilter::PreFilter};
@@ -739,6 +739,79 @@ impl CompoundScorerPlan {
                     .collect::<Result<Vec<_>>>()?,
             )?)),
         }
+    }
+}
+
+impl<D: WandDocuments + Sync> ComposableScorer for SingleTermCursor<'_, D> {
+    fn doc(&self) -> Option<u64> {
+        self.doc()
+    }
+
+    fn document_key(&self) -> Option<u64> {
+        self.document_key()
+    }
+
+    fn next(&mut self) -> Result<Option<u64>> {
+        self.next()
+    }
+
+    fn advance(&mut self, target: u64) -> Result<Option<u64>> {
+        self.advance(target)
+    }
+
+    fn cost(&self) -> usize {
+        self.cost()
+    }
+
+    fn score(&mut self) -> Result<f32> {
+        self.current_score()
+    }
+
+    fn advance_shallow(&mut self, target: u64) -> Result<u64> {
+        self.advance_shallow(target)
+    }
+
+    fn score_bounds(&mut self, up_to: u64) -> Result<ScoreBounds> {
+        Ok(ScoreBounds {
+            lower: 0.0,
+            upper: self.score_upper_bound(up_to)?,
+        })
+    }
+
+    fn global_score_upper_bound(&self) -> Option<f32> {
+        SingleTermCursor::global_score_upper_bound(self)
+    }
+
+    fn set_min_competitive_score(&mut self, min_score: f32) -> Result<()> {
+        self.set_min_competitive_score(min_score)
+    }
+
+    fn current_score_upper_bound(&mut self) -> Result<Option<f32>> {
+        self.current_score().map(Some)
+    }
+
+    fn scores_non_negative(&self) -> bool {
+        true
+    }
+}
+
+pub(super) fn build_leaf_scorer<'a, D: WandDocuments + Sync>(
+    operator: Operator,
+    mut postings: Vec<PostingIterator>,
+    documents: &'a D,
+    scorer: Arc<MemBM25Scorer>,
+    params: &FtsSearchParams,
+    metrics: &'a dyn MetricsCollector,
+) -> BoxScorer<'a> {
+    if postings.len() == 1 && params.phrase_slop.is_none() && !postings[0].has_grouped_terms() {
+        let posting = postings.pop().expect("checked length == 1");
+        Box::new(SingleTermCursor::new(
+            posting, documents, scorer, params, metrics,
+        ))
+    } else {
+        Box::new(WandCursor::new(
+            operator, postings, documents, scorer, params, metrics,
+        ))
     }
 }
 
@@ -2081,14 +2154,27 @@ impl<K: Copy + Ord> TopKCollector<K> {
         self.heap
             .reserve(expected.saturating_sub(self.heap.capacity()));
 
-        scorer.set_min_competitive_score(self.competitive_score.get())?;
+        let mut last_min_score = self.competitive_score.get();
+        scorer.set_min_competitive_score(last_min_score)?;
+        let mut cached_window: Option<(u64, f32)> = None;
         let mut doc = scorer.next()?;
         while let Some(doc_id) = doc {
             let min_score = self.competitive_score.get();
-            scorer.set_min_competitive_score(min_score)?;
-            let up_to = scorer.advance_shallow(doc_id)?;
-            let bounds = scorer.score_bounds(up_to)?;
-            if bounds.upper < min_score {
+            if min_score > last_min_score {
+                scorer.set_min_competitive_score(min_score)?;
+                last_min_score = min_score;
+            }
+            let (up_to, bounds_upper) = match cached_window {
+                Some((up_to, upper)) if doc_id <= up_to => (up_to, upper),
+                _ => {
+                    let up_to = scorer.advance_shallow(doc_id)?;
+                    let bounds = scorer.score_bounds(up_to)?;
+                    cached_window = Some((up_to, bounds.upper));
+                    (up_to, bounds.upper)
+                }
+            };
+            if bounds_upper < min_score {
+                cached_window = None;
                 doc = if up_to == u64::MAX {
                     None
                 } else {
@@ -4179,14 +4265,14 @@ where
             let scorer: BoxScorer<'_> = if leaf.postings.is_empty() {
                 Box::new(EmptyScorer)
             } else {
-                Box::new(WandCursor::new(
+                build_leaf_scorer(
                     leaf.operator,
                     leaf.postings,
                     documents,
                     leaf.scorer,
                     leaf.params.as_ref(),
                     metrics,
-                ))
+                )
             };
             Some(scorer)
         })

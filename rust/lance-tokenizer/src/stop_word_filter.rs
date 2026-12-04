@@ -50,12 +50,11 @@ impl Hasher for FxHasher {
     fn write(&mut self, bytes: &[u8]) {
         const K: u64 = 0x517cc1b727220a95;
         let mut h = self.0;
-        let mut chunks = bytes.chunks_exact(8);
-        for chunk in chunks.by_ref() {
-            let word = u64::from_ne_bytes(chunk.try_into().expect("8-byte chunk"));
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            let word = u64::from_ne_bytes(chunk);
             h = (h.rotate_left(5) ^ word).wrapping_mul(K);
         }
-        let rem = chunks.remainder();
         if rem.len() >= 4 {
             let word = u32::from_ne_bytes(rem[..4].try_into().expect("4-byte slice")) as u64;
             h = (h.rotate_left(5) ^ word).wrapping_mul(K);

@@ -111,9 +111,8 @@ pub(super) fn combined_maxscore(
         let doc = if require_all_terms {
             // Conjunction fast path: gallop essential cursors directly to the
             // maximum head instead of stopping on docs missing an essential term.
-            let mut target = match cursors[order[split]].head() {
-                Some(id) => id,
-                None => break,
+            let Some(mut target) = cursors[order[split]].head() else {
+                break;
             };
             let mut aligned = true;
             loop {

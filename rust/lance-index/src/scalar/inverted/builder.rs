@@ -2122,11 +2122,16 @@ impl IndexWorker {
                 let block_size = builder.block_size;
                 let mut process_text = |text: &str| -> Result<()> {
                     doc_length_bytes += text.len();
-                    let mut token_stream = tokenizer.token_stream_for_doc(text);
                     let mut last_position = None;
-                    while token_stream.advance() {
-                        let token = token_stream.token();
-                        let position = Self::checked_token_position(row_id, token.position)?;
+                    let mut loop_error: Option<Error> = None;
+                    tokenizer.for_each_doc_token(text, &mut |token| {
+                        let position = match Self::checked_token_position(row_id, token.position) {
+                            Ok(position) => position,
+                            Err(err) => {
+                                loop_error = Some(err);
+                                return false;
+                            }
+                        };
                         let token_id = builder.tokens.get_or_add(&token.text);
                         if token_id as usize == builder.posting_lists.len() {
                             let old_posting_lists_overhead_size = (builder.posting_lists.capacity()
@@ -2149,21 +2154,34 @@ impl IndexWorker {
                             );
                         }
                         let posting_list = &mut builder.posting_lists[token_id as usize];
-                        let old_posting_memory_size = posting_list.size();
-                        if posting_list.add_occurrence(doc_id, position)? {
-                            token_ids.push(token_id);
+                        match posting_list.add_occurrence_with_size_delta(doc_id, position) {
+                            Ok((is_new_doc, delta)) => {
+                                if is_new_doc {
+                                    token_ids.push(token_id);
+                                }
+                                posting_memory_delta += delta;
+                            }
+                            Err(err) => {
+                                loop_error = Some(err);
+                                return false;
+                            }
                         }
-                        let new_posting_memory_size = posting_list.size();
-                        posting_memory_delta +=
-                            new_posting_memory_size as i64 - old_posting_memory_size as i64;
                         if !discount_overlaps || last_position != Some(token.position) {
-                            token_num = token_num.checked_add(1).ok_or_else(|| {
-                                Error::invalid_input(format!(
-                                    "document length overflow for row_id={row_id}"
-                                ))
-                            })?;
+                            match token_num.checked_add(1) {
+                                Some(next) => token_num = next,
+                                None => {
+                                    loop_error = Some(Error::invalid_input(format!(
+                                        "document length overflow for row_id={row_id}"
+                                    )));
+                                    return false;
+                                }
+                            }
                         }
                         last_position = Some(token.position);
+                        true
+                    });
+                    if let Some(err) = loop_error {
+                        return Err(err);
                     }
                     Ok(())
                 };
@@ -2191,20 +2209,27 @@ impl IndexWorker {
                 let token_ids = &mut self.token_ids;
                 let mut process_text = |text: &str| -> Result<()> {
                     doc_length_bytes += text.len();
-                    let mut token_stream = tokenizer.token_stream_for_doc(text);
                     let mut last_position = None;
-                    while token_stream.advance() {
-                        let token = token_stream.token();
+                    let mut loop_error: Option<Error> = None;
+                    tokenizer.for_each_doc_token(text, &mut |token| {
                         let token_id = builder.tokens.get_or_add(&token.text);
                         token_ids.push(token_id);
                         if !discount_overlaps || last_position != Some(token.position) {
-                            token_num = token_num.checked_add(1).ok_or_else(|| {
-                                Error::invalid_input(format!(
-                                    "document length overflow for row_id={row_id}"
-                                ))
-                            })?;
+                            match token_num.checked_add(1) {
+                                Some(next) => token_num = next,
+                                None => {
+                                    loop_error = Some(Error::invalid_input(format!(
+                                        "document length overflow for row_id={row_id}"
+                                    )));
+                                    return false;
+                                }
+                            }
                         }
                         last_position = Some(token.position);
+                        true
+                    });
+                    if let Some(err) = loop_error {
+                        return Err(err);
                     }
                     Ok(())
                 };

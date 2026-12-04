@@ -127,11 +127,13 @@ pub(super) struct MaxScoreClause {
 }
 
 /// Per-window score/frequency accumulator for the bulk MAXSCORE path. Slot i
-/// covers doc id `window_min + i`; `freqs` is laid out clause-major so accept
-/// paths can recover (term, freq) pairs of the essential clauses.
+/// covers doc id `window_min + i`; `freqs` is laid out doc-major as `u16`
+/// (with `u16::MAX` spilling to `overflow_freqs`) to halve cache footprint on
+/// high-clause OR queries.
 struct WindowAccumulator {
     scores: Vec<f32>,
-    freqs: Vec<u32>,
+    freqs: Vec<u16>,
+    overflow_freqs: SmallVec<[(usize, u32); 4]>,
     words: Vec<u64>,
     num_clauses: usize,
 }
@@ -141,6 +143,7 @@ impl WindowAccumulator {
         Self {
             scores: vec![0.0; MAXSCORE_INNER_WINDOW],
             freqs: vec![0; num_clauses * MAXSCORE_INNER_WINDOW],
+            overflow_freqs: SmallVec::new(),
             words: vec![0; MAXSCORE_INNER_WINDOW / 64],
             num_clauses,
         }
@@ -150,19 +153,41 @@ impl WindowAccumulator {
     fn add(&mut self, clause_idx: usize, slot: usize, score: f32, freq: u32) {
         self.scores[slot] += score;
         // Doc-major layout: one slot's clause frequencies share a cache line.
-        self.freqs[slot * self.num_clauses + clause_idx] = freq;
+        let idx = slot * self.num_clauses + clause_idx;
+        if freq < u32::from(u16::MAX) {
+            self.freqs[idx] = freq as u16;
+        } else {
+            self.freqs[idx] = u16::MAX;
+            self.overflow_freqs.push((idx, freq));
+        }
         self.words[slot >> 6] |= 1u64 << (slot & 63);
     }
 
     #[inline]
     fn clause_freq(&self, clause_idx: usize, slot: usize) -> u32 {
-        self.freqs[slot * self.num_clauses + clause_idx]
+        let idx = slot * self.num_clauses + clause_idx;
+        let freq = self.freqs[idx];
+        if freq < u16::MAX {
+            u32::from(freq)
+        } else {
+            self.overflow_freqs
+                .iter()
+                .rev()
+                .find_map(|&(k, v)| (k == idx).then_some(v))
+                .unwrap_or(u32::from(u16::MAX))
+        }
     }
 
     #[inline]
     fn clear_slot(&mut self, slot: usize) {
         self.scores[slot] = 0.0;
-        self.freqs[slot * self.num_clauses..(slot + 1) * self.num_clauses].fill(0);
+        let start = slot * self.num_clauses;
+        let end = start + self.num_clauses;
+        self.freqs[start..end].fill(0);
+        if !self.overflow_freqs.is_empty() {
+            self.overflow_freqs
+                .retain(|entry| entry.0 < start || entry.0 >= end);
+        }
     }
 }
 
