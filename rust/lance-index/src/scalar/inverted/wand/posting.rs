@@ -898,7 +898,7 @@ impl PostingIterator {
     }
 
     #[inline]
-    pub(super) fn has_grouped_terms(&self) -> bool {
+    pub(in crate::scalar::inverted) fn has_grouped_terms(&self) -> bool {
         self.grouped_terms.is_some()
     }
 
