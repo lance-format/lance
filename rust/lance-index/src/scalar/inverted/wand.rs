@@ -318,6 +318,10 @@ pub struct Wand<'a, S: Scorer, D: WandDocuments> {
     // Test-only override for comparing bulk and classic conjunctions without
     // mutating the process-wide environment.
     bulk_and_mode_override: Option<BulkAndMode>,
+    // Whether the top-k collectors also hold candidates tying the k-th score,
+    // for a caller that cuts again on an identity posting order does not track.
+    // See `TopKCollector::retaining_ties`.
+    retain_ties: bool,
     #[cfg(test)]
     portable_merge_kernels: bool,
     #[cfg(test)]
@@ -441,6 +445,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             #[cfg(test)]
             and_window_stats: AndWindowStats::default(),
             bulk_and_mode_override: None,
+            retain_ties: false,
             #[cfg(test)]
             portable_merge_kernels: false,
             #[cfg(test)]
@@ -500,6 +505,22 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     fn with_score_first_and(mut self, enabled: bool) -> Self {
         self.disable_score_first_and = !enabled;
         self
+    }
+
+    /// Hold candidates tying the k-th score as well as the top-k, so a caller
+    /// that ranks by row address rather than posting order can settle the tie.
+    /// Only for callers that cut again themselves -- see
+    /// [`TopKCollector::retaining_ties`].
+    ///
+    /// Retention needs the competitive floor to be inclusive: the floor sits at
+    /// the k-th score, so under the exclusive default every tie is pruned
+    /// before a collector ever sees it and retention holds nothing. The
+    /// inclusive floor admits exactly the scores equal to it -- it is not a
+    /// margin below the k-th score, so the only extra work is over blocks whose
+    /// bound ties the floor.
+    pub(crate) fn with_tie_retention(mut self) -> Self {
+        self.retain_ties = true;
+        self.with_floor_mode(CompetitiveFloorMode::Inclusive)
     }
 
     fn with_floor_mode(mut self, mode: CompetitiveFloorMode) -> Self {
@@ -641,7 +662,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             return self.and_bulk_search(params, metrics);
         }
 
-        let mut candidates = TopKCollector::new(limit, std::cmp::min(limit, BLOCK_SIZE * 10));
+        let mut candidates = TopKCollector::new(limit, std::cmp::min(limit, BLOCK_SIZE * 10))
+            .retaining_ties(self.retain_ties);
         let mut num_comparisons = 0;
         loop {
             self.raise_to_shared_floor(params.wand_factor);
@@ -763,7 +785,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             .unwrap_or(false);
 
         let mut num_comparisons = 0;
-        let mut candidates = TopKCollector::new(limit, 0);
+        let mut candidates = TopKCollector::new(limit, 0).retaining_ties(self.retain_ties);
         for (doc_id, document_key) in documents {
             num_comparisons += 1;
             self.move_head_before_target_to_tail(doc_id);

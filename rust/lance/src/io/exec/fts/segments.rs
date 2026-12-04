@@ -465,6 +465,55 @@ pub(super) async fn segments_the_prefilter_may_match(
 
 /// [`segments_the_prefilter_may_match`] per target column of a combined
 /// fields scan, whose `segments` list every column's segments in column
+/// One merged candidate, ordered the way a bounded FTS search has to emit:
+/// score descending, then the stored identifier ascending, then the element
+/// coordinate ascending.
+///
+/// `ScoredDoc` compares the score alone, so a tie fell to heap and arrival
+/// order -- and segments are searched concurrently, so which of two
+/// equal-scoring documents a bounded search kept was not stable run to run.
+/// Keying the merge on the whole order costs one comparison and makes a
+/// bounded result a prefix of the order the caller emits in, which is what
+/// `limit`/`offset` paging through a tie needs.
+///
+/// Deliberately agnostic about what that identifier *means*: it is whatever
+/// the segments store, and this orders by it either way.
+#[derive(Debug, PartialEq, Eq)]
+struct RankedDoc(ScoredDoc);
+
+impl Ord for RankedDoc {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0
+            .score
+            .cmp(&other.0.score)
+            .then_with(|| other.0.row_id.cmp(&self.0.row_id))
+            .then_with(|| other.0.doc_index.cmp(&self.0.doc_index))
+    }
+}
+
+impl PartialOrd for RankedDoc {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Merge one segment's hits into a bounded best-`limit` heap on that order.
+fn merge_ranked_documents(
+    candidates: &mut std::collections::BinaryHeap<std::cmp::Reverse<RankedDoc>>,
+    limit: usize,
+    documents: Vec<ScoredDoc>,
+) {
+    for document in documents {
+        let document = RankedDoc(document);
+        if candidates.len() < limit {
+            candidates.push(std::cmp::Reverse(document));
+        } else if candidates.peek().is_some_and(|worst| worst.0 < document) {
+            candidates.pop();
+            candidates.push(std::cmp::Reverse(document));
+        }
+    }
+}
+
 /// order. A column may end up with no segment to search.
 pub(super) async fn combined_columns_the_prefilter_may_match(
     dataset: &Dataset,
@@ -574,14 +623,7 @@ pub(super) async fn search_prepared_segments(
     let mut searches = searches;
 
     while let Some(documents) = searches.try_next().await? {
-        for document in documents {
-            if candidates.len() < limit {
-                candidates.push(std::cmp::Reverse(document));
-            } else if candidates.peek().unwrap().0.score < document.score {
-                candidates.pop();
-                candidates.push(std::cmp::Reverse(document));
-            }
-        }
+        merge_ranked_documents(&mut candidates, limit, documents);
     }
 
     let documents = if unordered_results {
@@ -591,7 +633,7 @@ pub(super) async fn search_prepared_segments(
     };
     Ok(documents
         .into_iter()
-        .map(|std::cmp::Reverse(document)| document)
+        .map(|std::cmp::Reverse(RankedDoc(document))| document)
         .collect())
 }
 
@@ -681,20 +723,13 @@ pub(super) async fn search_segments(
     let mut searches = searches;
 
     while let Some(documents) = searches.try_next().await? {
-        for document in documents {
-            if candidates.len() < limit {
-                candidates.push(std::cmp::Reverse(document));
-            } else if candidates.peek().unwrap().0.score < document.score {
-                candidates.pop();
-                candidates.push(std::cmp::Reverse(document));
-            }
-        }
+        merge_ranked_documents(&mut candidates, limit, documents);
     }
 
     Ok(candidates
         .into_sorted_vec()
         .into_iter()
-        .map(|std::cmp::Reverse(document)| document)
+        .map(|std::cmp::Reverse(RankedDoc(document))| document)
         .collect())
 }
 

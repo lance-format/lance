@@ -1562,6 +1562,10 @@ impl InvertedPartition {
             None,
             metrics,
             shared_threshold,
+            // Legacy postings are keyed by row id, so this partition already
+            // breaks a tie on the very identity its caller emits in. There is
+            // no second cut on another identity, so nothing to retain for.
+            false,
         )
     }
 
@@ -1591,6 +1595,11 @@ impl InvertedPartition {
                 Some(shared_norm_addends),
                 metrics,
                 shared_threshold,
+                // Modern postings are keyed by doc id, which is the row-address
+                // order only when the partition was written in scan order. The
+                // caller resolves these candidates to addresses and cuts again
+                // on them, so a tie at this cutoff has to survive to get there.
+                true,
             )
         } else {
             let documents = ModernWandDocuments::filtered(lengths, visibility);
@@ -1603,10 +1612,19 @@ impl InvertedPartition {
                 Some(shared_norm_addends),
                 metrics,
                 shared_threshold,
+                // Modern postings are keyed by doc id, which is the row-address
+                // order only when the partition was written in scan order. The
+                // caller resolves these candidates to addresses and cuts again
+                // on them, so a tie at this cutoff has to survive to get there.
+                true,
             )
         }
     }
 
+    /// `retain_ties`: hold candidates tying the k-th score as well as the
+    /// top-k, for a caller that cuts again on an identity posting order does
+    /// not track. Only the modern path asks for it; see
+    /// `TopKCollector::retaining_ties`.
     #[instrument(level = "debug", skip_all)]
     #[allow(clippy::too_many_arguments)]
     fn bm25_search_with_documents<D: WandDocuments>(
@@ -1619,6 +1637,7 @@ impl InvertedPartition {
         shared_norm_addends: Option<SharedNormAddends>,
         metrics: &dyn MetricsCollector,
         shared_threshold: Arc<AtomicU32>,
+        retain_ties: bool,
     ) -> Result<Vec<DocCandidate<D::Candidate>>> {
         if postings.is_empty() {
             return Ok(Vec::new());
@@ -1627,6 +1646,9 @@ impl InvertedPartition {
         let hits = if let Some(scorer) = impact_scorer {
             let mut wand = Wand::new(operator, postings.into_iter(), documents, scorer)
                 .with_shared_threshold(shared_threshold);
+            if retain_ties {
+                wand = wand.with_tie_retention();
+            }
             if let Some(shared_norm_addends) = shared_norm_addends {
                 wand = wand.with_shared_norm_addends(shared_norm_addends);
             }
@@ -1635,6 +1657,9 @@ impl InvertedPartition {
             let scorer = IndexBM25Scorer::new(std::iter::once(self));
             let mut wand = Wand::new(operator, postings.into_iter(), documents, scorer)
                 .with_shared_threshold(shared_threshold);
+            if retain_ties {
+                wand = wand.with_tie_retention();
+            }
             wand.search(params, metrics)?
         };
         Ok(hits)
