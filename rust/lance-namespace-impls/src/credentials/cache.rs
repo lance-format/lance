@@ -100,6 +100,9 @@ impl CachingCredentialVendor {
     /// byte-for-byte equal. The key is a SHA-256 digest of the full, length-
     /// prefixed fields: a non-cryptographic or truncated hash would let distinct
     /// principals map to the same entry, and the raw token is never retained.
+    ///
+    /// An omitted identity and an empty one must not share an entry: vendors
+    /// serve static credentials for the former but reject the latter.
     fn build_cache_key(table_location: &str, identity: Option<&Identity>) -> String {
         fn update_field(hasher: &mut Sha256, tag: u8, value: Option<&str>) {
             hasher.update([tag]);
@@ -115,6 +118,7 @@ impl CachingCredentialVendor {
 
         let mut hasher = Sha256::new();
         update_field(&mut hasher, b'l', Some(table_location));
+        hasher.update([u8::from(identity.is_some())]);
         update_field(
             &mut hasher,
             b'k',
@@ -256,6 +260,7 @@ impl CredentialVendor for CachingCredentialVendor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lance_namespace::error::NamespaceError;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     /// A mock credential vendor for testing.
@@ -282,6 +287,17 @@ mod tests {
             identity: Option<&Identity>,
         ) -> Result<VendedCredentials> {
             self.call_count.fetch_add(1, Ordering::SeqCst);
+
+            if let Some(id) = identity
+                && id.api_key.is_none()
+                && id.auth_token.is_none()
+            {
+                return Err(NamespaceError::InvalidInput {
+                    message: "Identity provided but neither api_key nor auth_token is set"
+                        .to_string(),
+                }
+                .into());
+            }
 
             let now_millis = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -491,5 +507,25 @@ mod tests {
             assert_eq!(&vended_for(&cached, first).await, first);
             assert_eq!(cached.cache_size().await, 2);
         }
+    }
+
+    #[tokio::test]
+    async fn test_empty_identity_not_served_from_no_identity_entry() {
+        let cached = CachingCredentialVendor::new(Box::new(MockVendor::new(3600 * 1000)));
+        let empty = Identity {
+            api_key: None,
+            auth_token: None,
+        };
+
+        cached
+            .vend_credentials("s3://bucket/table", None)
+            .await
+            .unwrap();
+        assert!(
+            cached
+                .vend_credentials("s3://bucket/table", Some(&empty))
+                .await
+                .is_err()
+        );
     }
 }
