@@ -1130,7 +1130,8 @@ mod tests {
             for doc in 0..doc_count {
                 let freq = match freq_pattern {
                     0 => 1 + (doc % 3),
-                    1 => 10 + (doc % 9), // pushes >128 positions into tail_positions.encoded_bytes
+                    1 if doc.is_multiple_of(block_size) => 200, // PFor frequency exception
+                    1 => 10 + (doc % 9),
                     _ => 1 + (doc % 20),
                 };
                 if with_positions {
