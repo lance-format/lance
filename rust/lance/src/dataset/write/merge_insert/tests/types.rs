@@ -1279,3 +1279,93 @@ async fn test_merge_insert_conversion_keeps_first_seen_order(#[case] source_type
         [Some("first"), Some("first")]
     );
 }
+
+/// A merge keyed on a JSON column must match a source given as Arrow JSON text
+/// against the stored documents. The join compares the key in the stored form
+/// (JSONB), so the source text is converted before the join; handed over as
+/// text it never compared equal and every source row was inserted again, even
+/// a document that exists in the target. Documents are compared by content: a
+/// differently formatted spelling of a stored document matches too.
+#[tokio::test]
+async fn test_merge_insert_on_json_key_matches_text_source() {
+    use lance_arrow::ARROW_EXT_NAME_KEY;
+    use lance_arrow::json::ARROW_JSON_EXT_NAME;
+
+    let json_metadata: HashMap<String, String> = [(
+        ARROW_EXT_NAME_KEY.to_string(),
+        ARROW_JSON_EXT_NAME.to_string(),
+    )]
+    .into();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("json", DataType::Utf8, false).with_metadata(json_metadata),
+        Field::new("value", DataType::Int32, false),
+    ]));
+    let docs = |rows: &[(&str, i32)]| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(
+                    rows.iter().map(|(doc, _)| *doc).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int32Array::from(
+                    rows.iter().map(|(_, value)| *value).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .unwrap()
+    };
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(
+            vec![Ok(docs(&[
+                (r#"{"p":"a"}"#, 1),
+                (r#"{"p":"b"}"#, 2),
+                (r#"{"p":"c"}"#, 3),
+            ]))],
+            schema.clone(),
+        ),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    // The first row repeats a stored document byte for byte, the second is the
+    // same document as a stored one spelled with other whitespace, and the
+    // third is new.
+    let source = docs(&[
+        (r#"{"p":"b"}"#, 20),
+        (r#"{"p": "c"}"#, 30),
+        (r#"{"p":"d"}"#, 40),
+    ]);
+    let (dataset, stats) = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["json".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .try_build()
+        .unwrap()
+        .execute_reader(Box::new(RecordBatchIterator::new(
+            vec![Ok(source)],
+            schema.clone(),
+        )))
+        .await
+        .unwrap();
+    assert_eq!(
+        (stats.num_updated_rows, stats.num_inserted_rows),
+        (2, 1),
+        "documents that exist in the target must be updated, not inserted again"
+    );
+
+    let batch = dataset
+        .scan()
+        .project(&["value"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let mut values = batch["value"].as_primitive::<Int32Type>().values().to_vec();
+    values.sort();
+    assert_eq!(values, vec![1, 20, 30, 40]);
+}

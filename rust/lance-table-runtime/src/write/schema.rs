@@ -396,6 +396,7 @@ mod tests {
         assert_eq!(lineage, vec![hidden]);
     }
 
+    #[cfg(target_pointer_width = "64")]
     #[test]
     fn rejects_file_limit_above_fragment_row_capacity() {
         let params = WriteParams {
