@@ -151,9 +151,9 @@ version, using the [FRI history](../index/system/frag_reuse.md#fri-index-version
 FRI trimming **must retain** the union of the transitions required by listed
 leases and by existing indices. Compaction **must record** the
 transitions listed leases require, even when no index needs them. If the table
-has no FRI, compaction creates one: at index version 1, which sets the sticky
-`FLAG_FRAGMENT_REUSE_INDEX` reader and writer flags, or at index version 0 on
-stable-row-ID tables, where index version 1 is not allowed. Every rewrite
+has no FRI, compaction creates one following the [FRI rules](../index/system/frag_reuse.md).
+A rewrite of lease-required fragments whose transitions cannot be recorded, such
+as while an index that stores stable row IDs exists, conflicts. Every rewrite
 or FRI trim **must recheck** these requirements against its predecessor before
 committing, including after conflicts.
 
