@@ -772,6 +772,7 @@ impl Scanner {
     pub(super) async fn filtered_read_source(
         &self,
         filter_plan: &mut ExprFilterPlan,
+        has_deferred_filter: bool,
         session: Option<&dyn Session>,
     ) -> Result<PlannedFilteredScan> {
         log::trace!("source is a filtered read");
@@ -803,6 +804,10 @@ impl Scanner {
             effective_projection
         };
 
+        if has_deferred_filter {
+            projection.with_row_addr = true;
+        }
+
         if projection.is_empty() {
             // If the user is not requesting any columns then we will scan the row address which
             // is cheap
@@ -814,6 +819,7 @@ impl Scanner {
         // rows before masking). Leaving scan_range None keeps limit_pushed_down false
         // so the limit is applied by a node above the masked source instead.
         let scan_range_plan = if filter_plan.is_empty()
+            && !has_deferred_filter
             && !self.use_external_mask()
             && self.physical_row_addr_prefilter.is_none()
         {

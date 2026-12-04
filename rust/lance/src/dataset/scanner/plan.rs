@@ -945,6 +945,15 @@ impl Scanner {
             .create_filter_plan(use_scalar_index, query_filter, fts_document_granularity)
             .await?;
 
+        let has_deferred_filter = filter_plan.post_materialization_expr().is_some();
+        if has_deferred_filter
+            && (self.nearest.is_some() || full_text_query.is_some() || self.minhash_query.is_some())
+        {
+            return Err(Error::invalid_input_source(
+                "Post-materialization _rowoffset predicates cannot be combined with vector, full text, or MinHash search".into(),
+            ));
+        }
+
         let mut use_limit_node = true;
         let mut is_index_ordered = false;
         // Source: either a (K|A)NN search, full text search, or a (full|indexed) scan
@@ -988,14 +997,20 @@ impl Scanner {
                         .map(ExprFilterPlan::new_refine_only)
                         .unwrap_or(ExprFilterPlan::default());
                     self.take_source(take_op).await?
-                } else if let Some(ordered_read) = self.try_ordered_read(&mut filter_plan).await {
+                } else if !has_deferred_filter
+                    && let Some(ordered_read) = self.try_ordered_read(&mut filter_plan).await
+                {
                     is_index_ordered = true;
                     ordered_read
                 } else {
                     let planned_read = self
-                        .filtered_read_source(&mut filter_plan.expr_filter_plan, session)
+                        .filtered_read_source(
+                            &mut filter_plan.expr_filter_plan,
+                            has_deferred_filter,
+                            session,
+                        )
                         .await?;
-                    if planned_read.limit_pushed_down {
+                    if planned_read.limit_pushed_down && !has_deferred_filter {
                         use_limit_node = false;
                     }
                     if planned_read.filter_pushed_down {
@@ -1072,15 +1087,14 @@ impl Scanner {
             )?;
         }
 
-        let has_post_materialization_filter = filter_plan.post_materialization_expr().is_some();
-        if has_post_materialization_filter {
+        if has_deferred_filter {
             pre_filter_projection =
                 pre_filter_projection.union_columns([ROW_ADDR], OnMissing::Ignore)?;
         }
 
         plan = self.take(plan, pre_filter_projection)?;
 
-        if has_post_materialization_filter {
+        if has_deferred_filter {
             plan = Arc::new(AddRowOffsetExec::try_new(plan, self.dataset.clone()).await?);
         }
 
@@ -1180,7 +1194,7 @@ impl Scanner {
         }
 
         // Add system columns, if requested
-        if self.projection_plan.must_add_row_offset && !has_post_materialization_filter {
+        if self.projection_plan.must_add_row_offset && !has_deferred_filter {
             plan = Arc::new(AddRowOffsetExec::try_new(plan, self.dataset.clone()).await?);
         }
 

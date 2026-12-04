@@ -1531,9 +1531,6 @@ async fn test_filter_to_take_with_stable_row_ids() {
         .unwrap();
     assert_eq!(batch["idx"].as_primitive::<Int32Type>().values(), &[10, 11]);
 
-    // `_rowoffset` shares the arm: a negated list must never be lowered into
-    // a take of the listed values. It is instead answered by the filter that
-    // runs after `_rowoffset` is materialized, so the complement is returned.
     let batch = ds
         .scan()
         .filter(&format!("{ROW_OFFSET} NOT IN (0, 1, 2, 4)"))
