@@ -3259,6 +3259,7 @@ mod tests {
             WriteParams, builder::DatasetBuilder,
         },
         index::vector::VectorIndexParams,
+        session::Session,
     };
     use all_asserts::assert_gt;
     use arrow::compute;
@@ -5230,7 +5231,15 @@ mod tests {
     }
 
     async fn clean_every_old_version(uri: &str) {
-        let dataset = Dataset::open(uri).await.unwrap();
+        clean_every_old_version_with_session(uri, Arc::new(Session::default())).await;
+    }
+
+    async fn clean_every_old_version_with_session(uri: &str, session: Arc<Session>) {
+        let dataset = DatasetBuilder::from_uri(uri)
+            .with_session(session)
+            .load()
+            .await
+            .unwrap();
         cleanup_old_versions(
             &dataset,
             CleanupPolicy {
@@ -5454,17 +5463,30 @@ mod tests {
     #[rstest]
     #[case::data_base(false, "file")]
     #[case::dataset_root(true, "file")]
+    #[cfg_attr(target_os = "linux", case::data_base_direct(false, "file+direct"))]
+    #[cfg_attr(target_os = "linux", case::dataset_root_direct(true, "file+direct"))]
     #[tokio::test]
     async fn cleanup_keeps_nested_root_added_on_child(
         #[case] is_dataset_root: bool,
         #[case] blob_scheme: &str,
     ) {
+        // `file+direct` is opt-in, so the sessions must register it explicitly.
+        let registry = Arc::new(ObjectStoreRegistry::default());
+        #[cfg(target_os = "linux")]
+        registry.insert(
+            "file+direct",
+            Arc::new(lance_io::object_store::providers::local::FileStoreProvider),
+        );
+        let session = Arc::new(Session::new(0, 0, registry));
         let uri = TempStrDir::default();
         let rows = arrow_array::record_batch!(("id", Int32, [0])).unwrap();
         let mut parent = Dataset::write(
             RecordBatchIterator::new([Ok(rows.clone())], rows.schema()),
             uri.as_str(),
-            None,
+            Some(WriteParams {
+                session: Some(session.clone()),
+                ..Default::default()
+            }),
         )
         .await
         .unwrap();
@@ -5508,6 +5530,7 @@ mod tests {
                 Some(WriteParams {
                     mode: WriteMode::Overwrite,
                     data_storage_version: Some(lance_file::version::LanceFileVersion::V2_2),
+                    session: Some(session.clone()),
                     ..Default::default()
                 }),
             )
@@ -5521,7 +5544,7 @@ mod tests {
         );
         parent.update_config([("revision", "2")]).await.unwrap();
         parent.update_config([("revision", "3")]).await.unwrap();
-        clean_every_old_version(uri.as_str()).await;
+        clean_every_old_version_with_session(uri.as_str(), session.clone()).await;
         let receipt = parent
             .table_state
             .base
@@ -5538,7 +5561,9 @@ mod tests {
             "parent cleanup deleted a live blob registered only on its child"
         );
         let child = Arc::new(
-            Dataset::open(uri.as_str())
+            DatasetBuilder::from_uri(uri.as_str())
+                .with_session(session.clone())
+                .load()
                 .await
                 .unwrap()
                 .checkout_branch("child")
@@ -5551,9 +5576,13 @@ mod tests {
             b"receipt"
         );
 
-        let mut parent = Dataset::open(uri.as_str()).await.unwrap();
+        let mut parent = DatasetBuilder::from_uri(uri.as_str())
+            .with_session(session.clone())
+            .load()
+            .await
+            .unwrap();
         parent.delete_branch("child").await.unwrap();
-        clean_every_old_version(uri.as_str()).await;
+        clean_every_old_version_with_session(uri.as_str(), session).await;
         assert!(
             !parent
                 .table_state
