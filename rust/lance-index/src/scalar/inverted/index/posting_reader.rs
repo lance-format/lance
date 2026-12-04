@@ -121,6 +121,14 @@ impl PostingReader {
         }
     }
 
+    pub(super) fn format_version(&self) -> Result<InvertedListFormatVersion> {
+        let schema = match self {
+            Self::Opened { reader, .. } => reader.schema(),
+            Self::Deferred { metadata, .. } => &metadata.schema,
+        };
+        parse_format_version_from_metadata(&schema.metadata)
+    }
+
     pub(super) fn num_rows(&self) -> usize {
         match self {
             Self::Opened { reader, .. } => reader.num_rows(),

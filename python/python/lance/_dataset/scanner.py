@@ -780,6 +780,16 @@ def _build_vector_search_query(
     }
 
 
+def _check_positive(name: str, value: Optional[int]) -> None:
+    if value is not None and int(value) <= 0:
+        raise ValueError(f"{name} must be greater than 0")
+
+
+def _check_non_negative(name: str, value: Optional[int]) -> None:
+    if value is not None and int(value) < 0:
+        raise ValueError(f"{name} must be non-negative")
+
+
 class ScannerBuilder:
     def __init__(self, ds: LanceDataset):
         self.ds = ds
@@ -859,6 +869,7 @@ class ScannerBuilder:
         If a byte limit is also configured, both limits apply and the one
         reached first determines the batch size.
         """
+        _check_positive("batch_size", batch_size)
         self._batch_size = batch_size
         return self
 
@@ -873,6 +884,7 @@ class ScannerBuilder:
         ``FileReaderOptions``.  A scanner-level setting takes precedence
         over the dataset-level default.
         """
+        _check_non_negative("batch_size_bytes", batch_size_bytes)
         self._batch_size_bytes = batch_size_bytes
         return self
 
@@ -895,6 +907,7 @@ class ScannerBuilder:
 
         This parameter is only used when reading v2 files
         """
+        _check_non_negative("io_buffer_size", io_buffer_size)
         self._io_buffer_size = io_buffer_size
         return self
 

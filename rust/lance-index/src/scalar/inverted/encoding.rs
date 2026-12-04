@@ -189,31 +189,46 @@ fn u32_bits(value: u32) -> usize {
     (32 - value.leading_zeros()) as usize
 }
 
-#[inline]
-fn varint_u32_len(value: u32) -> usize {
-    u32_bits(value).max(1).div_ceil(7)
-}
-
 fn compress_pfor_block_with<P: BitPacker>(
     data: &[u32],
     buffer: &mut [u8],
     builder: &mut impl Write,
 ) -> Result<()> {
     debug_assert_eq!(data.len(), P::BLOCK_LEN);
-    let max_bits = data.iter().map(|&v| u32_bits(v)).max().unwrap_or(0);
+    // Build a 33-bucket bit-width histogram in a single pass instead of
+    // rescanning all 256 values for every candidate width.
+    let mut bit_hist = [0u16; 33];
+    let mut max_bits = 0usize;
+    for &value in data {
+        let bits = u32_bits(value);
+        bit_hist[bits] += 1;
+        if bits > max_bits {
+            max_bits = bits;
+        }
+    }
+
     let mut best_width = max_bits;
     let mut best_cost = P::BLOCK_LEN * max_bits / 8;
+    let mut exceptions = 0usize;
     for width in (0..max_bits).rev() {
-        let mut exceptions = 0usize;
-        let mut exception_bytes = 0usize;
-        for &value in data {
-            if u32_bits(value) > width {
-                exceptions += 1;
-                exception_bytes += 1 + varint_u32_len(value >> width);
-            }
-        }
+        exceptions += bit_hist[width + 1] as usize;
         if exceptions > PFOR_MAX_EXCEPTIONS {
             break;
+        }
+        // Compute exact varint exception bytes from the histogram of values
+        // with bit-width > width: a value with `b` bits shifted right by
+        // `width` has `b - width` bits, needing `ceil((b - width) / 7)` bytes.
+        let mut exception_bytes = exceptions; // 1 index byte per exception
+        for (b, &count) in bit_hist
+            .iter()
+            .enumerate()
+            .take(max_bits + 1)
+            .skip(width + 1)
+        {
+            if count > 0 {
+                let shifted_bits = b - width;
+                exception_bytes += (count as usize) * shifted_bits.div_ceil(7);
+            }
         }
         let cost = P::BLOCK_LEN * width / 8 + exception_bytes;
         if cost < best_cost {
@@ -228,13 +243,27 @@ fn compress_pfor_block_with<P: BitPacker>(
         (1u32 << best_width) - 1
     };
     let mut body = [0u32; MAX_POSTING_BLOCK_SIZE];
-    let mut exception_buf = Vec::new();
+    // At most PFOR_MAX_EXCEPTIONS entries, each 1 index byte + up to 5 varint bytes.
+    let mut exception_buf = [0u8; PFOR_MAX_EXCEPTIONS * 6];
+    let mut exception_len = 0usize;
     let mut exception_count = 0u8;
     for (index, &value) in data.iter().enumerate() {
         body[index] = value & mask;
         if u32_bits(value) > best_width {
-            exception_buf.push(index as u8);
-            encode_varint_u32(&mut exception_buf, value >> best_width);
+            exception_buf[exception_len] = index as u8;
+            exception_len += 1;
+            let mut v = value >> best_width;
+            loop {
+                let byte = (v & 0x7f) as u8;
+                v >>= 7;
+                if v == 0 {
+                    exception_buf[exception_len] = byte;
+                    exception_len += 1;
+                    break;
+                }
+                exception_buf[exception_len] = byte | 0x80;
+                exception_len += 1;
+            }
             exception_count += 1;
         }
     }
@@ -242,7 +271,7 @@ fn compress_pfor_block_with<P: BitPacker>(
     let num_bytes = compressor.compress(&body[..P::BLOCK_LEN], buffer, best_width as u8);
     let _ = builder.write(&[best_width as u8, exception_count])?;
     let _ = builder.write(&buffer[..num_bytes])?;
-    let _ = builder.write(&exception_buf)?;
+    let _ = builder.write(&exception_buf[..exception_len])?;
     Ok(())
 }
 
