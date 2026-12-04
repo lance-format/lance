@@ -146,6 +146,45 @@ def test_create_scalar_index_rejects_invalid_uuid(tmp_path):
         dataset.merge_index_metadata("also-not-a-uuid", index_type="BTREE")
 
 
+def test_create_scalar_index_type_errors(tmp_path):
+    schema = pa.schema(
+        [
+            pa.field("vec", pa.list_(pa.float32(), 1)),
+            pa.field("plain_binary", pa.large_binary()),
+            pa.field("tagged_binary", pa.large_binary(), metadata={"k": "v"}),
+        ]
+    )
+    data = pa.table(
+        [
+            pa.array([[1.0], [2.0]], pa.list_(pa.float32(), 1)),
+            pa.array([b"a", b"b"], pa.large_binary()),
+            pa.array([b"a", b"b"], pa.large_binary()),
+        ],
+        schema=schema,
+    )
+    dataset = lance.write_dataset(data, tmp_path / "ds")
+
+    with pytest.raises(NotImplementedError) as exc_info:
+        dataset.create_scalar_index("vec", "BOGUS")
+    assert exc_info.value.args == (
+        'Only "BTREE", "BITMAP", "NGRAM", "ZONEMAP", "LABEL_LIST", "INVERTED", '
+        '"BLOOMFILTER", "RTREE", "MINHASHLSH" or "FM" are supported for scalar '
+        "columns.  Received BOGUS",
+    )
+
+    with pytest.raises(TypeError) as exc_info:
+        dataset.create_scalar_index("vec", "BTREE")
+    assert exc_info.value.args == (
+        "BTREE/BITMAP index column vec must be int, float, bool, str, large_str, "
+        "binary, large_binary, decimal, fixed-size-binary, or temporal",
+    )
+
+    # large_binary is only accepted for INVERTED when it is lance.json
+    for column in ["plain_binary", "tagged_binary"]:
+        with pytest.raises(TypeError, match="INVERTED index column .* must be string"):
+            dataset.create_scalar_index(column, "INVERTED")
+
+
 @pytest.fixture
 def btree_comparison_datasets(tmp_path):
     """Setup datasets for B-tree comparison tests"""

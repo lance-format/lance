@@ -302,6 +302,9 @@ pub(super) fn rescore_partition_candidates<C>(
                         .fold(0.0_f32, |sum, score| sum + score);
                     position_scores[group.position as usize] += grouped_score;
                 }
+                // Fold in term-index order, the same left-to-right order WAND
+                // used to admit this document. Scoring a different order here
+                // could publish a score the admission threshold never saw.
                 let score = position_scores
                     .iter()
                     .fold(0.0_f32, |sum, score| sum + *score);

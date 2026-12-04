@@ -4064,6 +4064,9 @@ async fn load_compound_partition(
             {
                 Vec::new()
             } else {
+                // A compound leaf scores its postings directly with
+                // `WandCursor`, folding them left to right in term-index
+                // order like the standalone Match path does.
                 partition
                     .load_posting_lists(
                         tokens.as_ref(),

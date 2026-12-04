@@ -3616,11 +3616,9 @@ class LanceDataset(pa.dataset.Dataset):
                 "FM",
             ]:
                 raise NotImplementedError(
-                    (
-                        'Only "BTREE", "BITMAP", "NGRAM", "ZONEMAP", "LABEL_LIST", '
-                        '"INVERTED", "BLOOMFILTER", "RTREE", "MINHASHLSH" or "FM" are '
-                        f"supported for scalar columns.  Received {index_type}",
-                    )
+                    'Only "BTREE", "BITMAP", "NGRAM", "ZONEMAP", "LABEL_LIST", '
+                    '"INVERTED", "BLOOMFILTER", "RTREE", "MINHASHLSH" or "FM" are '
+                    f"supported for scalar columns.  Received {index_type}"
                 )
 
             if lance_field is None:
@@ -3650,9 +3648,9 @@ class LanceDataset(pa.dataset.Dataset):
                     and not pa.types.is_fixed_size_binary(field_type)
                 ):
                     raise TypeError(
-                        f"BTREE/BITMAP index column {column} must be int",
+                        f"BTREE/BITMAP index column {column} must be int"
                         ", float, bool, str, large_str, binary, large_binary, "
-                        "decimal, fixed-size-binary, or temporal",
+                        "decimal, fixed-size-binary, or temporal"
                     )
             elif index_type == "LABEL_LIST":
                 if not (
@@ -3675,7 +3673,8 @@ class LanceDataset(pa.dataset.Dataset):
                     and not pa.types.is_large_string(value_type)
                     and not (
                         pa.types.is_large_binary(value_type)
-                        and field_meta[b"ARROW:extension:name"] == b"lance.json"
+                        and (field_meta or {}).get(b"ARROW:extension:name")
+                        == b"lance.json"
                     )
                 ):
                     raise TypeError(

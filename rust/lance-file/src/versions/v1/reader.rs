@@ -627,13 +627,13 @@ fn read_null_array(
                 ReadBatchParams::RangeFrom(r) => (r.start, page_info.length),
                 _ => unreachable!(),
             };
-            if idx_end > page_info.length {
+            // Reject reversed ranges and ranges starting past the page as well:
+            // either would otherwise underflow `idx_end - idx_start` (panicking
+            // in debug and wrapping into an enormous allocation in release).
+            if idx_start > idx_end || idx_end > page_info.length {
                 return Err(Error::invalid_input(format!(
                     "NullArray Reader: request([{}..{}]) out of range: [0..{}]",
-                    // and wrap it in here.
-                    idx_start,
-                    idx_end,
-                    page_info.length
+                    idx_start, idx_end, page_info.length
                 )));
             }
             idx_end - idx_start
@@ -1280,6 +1280,28 @@ mod tests {
             &params,
         );
         assert!(arr.await.is_err());
+
+        // A reversed range and a range starting past the page must error instead
+        // of underflowing the requested length.
+        let (start, end) = (25, 10);
+        for params in [
+            ReadBatchParams::Range(start..end),
+            ReadBatchParams::RangeFrom(200..),
+        ] {
+            let result = read_array(
+                &reader,
+                &schema.fields[1],
+                0,
+                reader.page_table.as_ref(),
+                &params,
+            )
+            .await;
+            let Err(error) = result else {
+                panic!("expected an out-of-range error for {params:?}");
+            };
+            assert!(matches!(error, Error::InvalidInput { .. }));
+            assert!(error.to_string().contains("out of range"), "{error}");
+        }
     }
 
     #[tokio::test]

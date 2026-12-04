@@ -1240,11 +1240,19 @@ impl Field {
     }
 
     /// Recursively set field ID and parent ID for this field and all its children.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the next candidate ID does not fit into `i32` (i.e. the ID
+    /// space is exhausted). Callers that persist the result should prefer
+    /// [`Self::try_set_id`], which reports the same condition as an error.
     pub fn set_id(&mut self, parent_id: i32, id_seed: &mut i32) {
         self.parent_id = parent_id;
         if self.id < 0 {
             self.id = *id_seed;
-            *id_seed += 1;
+            *id_seed = id_seed
+                .checked_add(1)
+                .expect("field ID space is exhausted while assigning IDs");
         }
         self.children
             .iter_mut()
@@ -2506,5 +2514,15 @@ mod tests {
 
         let projected = Projection::full(Arc::new(descriptor_schema)).to_bare_schema();
         assert_eq!(projected.fields[0].children.len(), 5);
+    }
+
+    #[test]
+    #[should_panic(expected = "field ID space is exhausted")]
+    fn test_set_id_panics_when_id_space_is_exhausted() {
+        let mut field: Field = ArrowField::new("a", DataType::UInt32, true)
+            .try_into()
+            .unwrap();
+        let mut seed = i32::MAX;
+        field.set_id(-1, &mut seed);
     }
 }

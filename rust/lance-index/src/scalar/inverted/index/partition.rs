@@ -1505,11 +1505,11 @@ impl InvertedPartition {
                 .await?
         };
 
-        let needs_union = loaded_postings
+        let has_same_position = loaded_postings
             .windows(2)
             .any(|window| window[0].2 == window[1].2);
         if (is_and_query || is_phrase_query)
-            && !needs_union
+            && !has_same_position
             && loaded_postings
                 .iter()
                 .any(|(_, _, _, posting)| posting.is_empty())
@@ -1517,7 +1517,9 @@ impl InvertedPartition {
             return Ok(None);
         }
 
-        let docs_for_union = if needs_union {
+        // Only AND and phrase merge same-position postings; OR scores each
+        // expansion separately and never needs union lengths.
+        let docs_for_union = if has_same_position && (is_and_query || is_phrase_query) {
             Some(match &self.docs {
                 PartitionDocumentStore::Legacy(docs) => LoadedDocLengths::Legacy(docs.clone()),
                 PartitionDocumentStore::Modern(documents) => {
@@ -1766,7 +1768,8 @@ pub(super) struct FetchedPostings {
     is_and_query: bool,
     is_phrase_query: bool,
     exact_scoring_required: bool,
-    /// Scoring lengths for unioning same-position postings, when any exist.
+    /// Scoring lengths for unioning same-position postings. Present only for
+    /// AND and phrase leaves that have same-position postings.
     docs_for_union: Option<LoadedDocLengths>,
 }
 
@@ -1818,7 +1821,10 @@ impl FetchedPostings {
             exact_scoring_required,
             docs_for_union,
         } = self;
-        if docs_for_union.is_none() {
+        let has_same_position = loaded_postings
+            .windows(2)
+            .any(|pair| pair[0].2 == pair[1].2);
+        if !has_same_position {
             let impact_safe = loaded_postings
                 .iter()
                 .all(|(_, _, _, posting)| posting.has_impacts());
@@ -1876,6 +1882,52 @@ impl FetchedPostings {
                     )?;
                 }
             }
+        }
+
+        // OR does not require every expansion. Score each one as its own
+        // posting so MAXSCORE can skip blocks. AND and phrase still merge,
+        // because a missing alternative must not fail the whole position.
+        // Expansions get consecutive term indices, so WAND and the final
+        // rescore both fold them left to right in the same order.
+        if !is_and_query && !is_phrase_query {
+            let mut postings = Vec::with_capacity(loaded_postings.len());
+            let mut has_no_impact_posting = false;
+            for (token_id, token_index, _, posting) in loaded_postings {
+                if posting.is_empty() {
+                    continue;
+                }
+                let term_index = u32::try_from(postings.len()).map_err(|_| {
+                    Error::index(format!(
+                        "OR expansion count {} exceeds the u32 term index range",
+                        postings.len()
+                    ))
+                })?;
+                let token = tokens.get_token(token_index);
+                let needs_scorer_upper_bound = !posting.has_impacts();
+                has_no_impact_posting |= needs_scorer_upper_bound;
+                let query_weight = impact_scorer.query_weight(token);
+                let posting = PostingIterator::with_query_weight(
+                    token.to_owned(),
+                    token_id,
+                    term_index,
+                    query_weight,
+                    posting,
+                    num_docs,
+                );
+                postings.push(if needs_scorer_upper_bound {
+                    posting.with_scorer_upper_bound()
+                } else {
+                    posting
+                });
+            }
+            return Ok(LoadedPostings {
+                postings,
+                grouped_expansions: Vec::new(),
+                impact_safe: !has_no_impact_posting,
+                exact_scoring_required: exact_scoring_required || has_no_impact_posting,
+                #[cfg(test)]
+                no_impact_fallback: has_no_impact_posting,
+            });
         }
 
         // WAND's AND mode treats every iterator as required, so expansions from

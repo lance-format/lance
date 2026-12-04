@@ -1069,6 +1069,10 @@ pub trait CommitHandler: Debug + Send + Sync {
     ///
     /// This function should return an [CommitError::CommitConflict] if another
     /// transaction has already been committed to the path.
+    ///
+    /// Lance's own commit paths call [`Self::commit_with_transaction_id`]
+    /// instead, which defaults to this method. Override that method to learn
+    /// which transaction is being published.
     async fn commit(
         &self,
         manifest: &mut Manifest,
@@ -1079,6 +1083,49 @@ pub trait CommitHandler: Debug + Send + Sync {
         naming_scheme: ManifestNamingScheme,
         transaction: Option<Transaction>,
     ) -> std::result::Result<ManifestLocation, CommitError>;
+
+    /// Like [`Self::commit`], and additionally told which transaction this
+    /// attempt publishes.
+    ///
+    /// At each publication attempt, Lance passes the uuid and read version of
+    /// the transaction being attempted (after any rebase for that attempt),
+    /// whether or not that transaction is inlined into the manifest.
+    ///
+    /// `transaction` keeps the meaning it has in [`Self::commit`]: `Some`
+    /// embeds the transaction in the manifest, `None` leaves the transaction
+    /// section empty because the transaction was written to its own file. An
+    /// override must pass it on unchanged and must never substitute `Some` for
+    /// `None`.
+    ///
+    /// The default forwards to [`Self::commit`]. A handler that overrides this
+    /// method must still implement [`Self::commit`], which remains required and
+    /// is still called by callers that publish without a transaction identity.
+    /// A handler that wraps another handler must forward this method as well;
+    /// otherwise the inner handler only sees [`Self::commit`]. There is no
+    /// counterpart for [`Self::commit_after`].
+    async fn commit_with_transaction_id(
+        &self,
+        manifest: &mut Manifest,
+        indices: Option<Vec<IndexMetadata>>,
+        base_path: &Path,
+        object_store: &ObjectStore,
+        manifest_writer: ManifestWriter,
+        naming_scheme: ManifestNamingScheme,
+        transaction: Option<Transaction>,
+        _transaction_uuid: &str,
+        _read_version: u64,
+    ) -> std::result::Result<ManifestLocation, CommitError> {
+        self.commit(
+            manifest,
+            indices,
+            base_path,
+            object_store,
+            manifest_writer,
+            naming_scheme,
+            transaction,
+        )
+        .await
+    }
 
     /// Whether [`Self::commit_after`] is available.
     fn supports_predecessor_condition(&self) -> bool {

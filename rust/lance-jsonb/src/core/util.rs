@@ -180,6 +180,12 @@ impl<'a> RawJsonb<'a> {
         Ok((header_type, header_len as usize))
     }
 
+    /// Whether `count` entries fit in the bytes after the 4-byte header at
+    /// `index`: every entry needs at least one 4-byte jentry.
+    pub(super) fn entry_count_fits(&self, index: usize, count: usize) -> bool {
+        count <= self.data.len().saturating_sub(index + 4) / 4
+    }
+
     #[cfg(test)]
     pub(crate) fn jentry_read_count() -> usize {
         JENTRY_READ_COUNT.get()
