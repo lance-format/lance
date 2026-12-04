@@ -25,7 +25,9 @@ use lance_index::vector::kmeans::KMeansAlgorithm;
 use lance_index::vector::kmeans::emeans::EMeansParams;
 use log::error;
 use object_store::path::Path;
-use pyo3::exceptions::{PyAttributeError, PyRuntimeError, PyStopIteration, PyTypeError};
+use pyo3::exceptions::{
+    PyAttributeError, PyOverflowError, PyRuntimeError, PyStopIteration, PyTypeError,
+};
 use pyo3::types::{PyBool, PyBytes, PyInt, PyList, PyString, PyTuple};
 use pyo3::{IntoPyObjectExt, prelude::*};
 use pyo3::{
@@ -5093,7 +5095,14 @@ fn get_dict_opt<'py, D: FromPyObjectOwned<'py>>(
             if v.is_none() {
                 None
             } else {
-                Some(v.extract::<D>().map_err(Into::into))
+                Some(v.extract::<D>().map_err(|err| {
+                    let err: PyErr = err.into();
+                    if err.is_instance_of::<PyOverflowError>(dict.py()) {
+                        PyValueError::new_err(format!("{key} is out of range: {v}"))
+                    } else {
+                        err
+                    }
+                }))
             }
         })
         .transpose()
