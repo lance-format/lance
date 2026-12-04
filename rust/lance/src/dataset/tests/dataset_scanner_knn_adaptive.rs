@@ -10,8 +10,11 @@ use arrow::datatypes::Int32Type;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Float32Type;
 use arrow_array::{Array, BooleanArray, FixedSizeListArray, Float32Array, RecordBatch};
+use datafusion::common::tree_node::TreeNode;
+use datafusion::physical_plan::sorts::sort::SortExec;
+use futures::TryStreamExt;
 use lance_arrow::FixedSizeListArrayExt;
-use lance_datafusion::exec::ExecutionSummaryCounts;
+use lance_datafusion::exec::{ExecutionSummaryCounts, execute_plan};
 use lance_datafusion::utils::INDEX_SEGMENTS_SKIPPED_METRIC;
 use lance_datagen::{BatchCount, Dimension, RowCount, array, gen_batch};
 use lance_index::IndexType;
@@ -30,7 +33,7 @@ use crate::dataset::scanner::test_dataset::assert_query_index_field;
 use crate::dataset::{Dataset, WriteParams};
 use crate::index::DatasetIndexExt;
 use crate::index::vector::VectorIndexParams;
-use crate::io::exec::QUERY_INDEX_COL;
+use crate::io::exec::{ANNIvfSubIndexExec, QUERY_INDEX_COL};
 use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 
 const ADAPTIVE_DIM: usize = 8;
@@ -147,20 +150,49 @@ fn rows_for_query(batch: &RecordBatch, query_index: usize) -> RecordBatch {
     arrow::compute::filter_record_batch(batch, &mask).unwrap()
 }
 
+fn narrow_filtered_rq_scan(dataset: &Dataset, k: usize) -> Scanner {
+    let query = Float32Array::from(vec![0.5; ADAPTIVE_DIM]);
+    let mut scan = dataset.scan();
+    scan.nearest("vec", &query, k).unwrap();
+    scan.nprobes(16).approx_mode(ApproxMode::Accurate);
+    scan.with_row_id().project::<&str>(&[]).unwrap();
+    scan.filter("i < 80").unwrap().prefilter(true);
+    scan
+}
+
+#[tokio::test]
+async fn test_narrow_filtered_ivf_rq_exposes_sort_to_external_optimizers() {
+    let dataset = adaptive_batch_dataset("IVF_RQ", false, MetricType::L2).await;
+    let plan = narrow_filtered_rq_scan(&dataset, 250_000)
+        .create_plan()
+        .await
+        .unwrap();
+    // Sophon's UseRemoteAnn locates this parent/child pair.
+    assert!(
+        plan.exists(
+            |node| Ok(node.downcast_ref::<SortExec>().is_some_and(|sort| {
+                sort.fetch() == Some(250_000)
+                    && sort.input().downcast_ref::<ANNIvfSubIndexExec>().is_some()
+            }))
+        )
+        .unwrap()
+    );
+}
+
 #[tokio::test]
 async fn test_narrow_filtered_ivf_rq_uses_ordered_block_selection() {
     let dataset = adaptive_batch_dataset("IVF_RQ", false, MetricType::L2).await;
-    let query = Float32Array::from(vec![0.5; ADAPTIVE_DIM]);
-    let scanner = |k| {
-        let mut scan = dataset.scan();
-        scan.nearest("vec", &query, k).unwrap();
-        scan.nprobes(16).approx_mode(ApproxMode::Accurate);
-        scan.with_row_id().project::<&str>(&[]).unwrap();
-        scan.filter("i < 80").unwrap().prefilter(true);
-        scan
-    };
-
-    let large = scanner(250_000);
+    let scanner = |k| narrow_filtered_rq_scan(&dataset, k);
+    let mut large = scanner(250_000);
+    large.batch_size(16);
+    let batches = large
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert!(batches.iter().all(|batch| batch.num_rows() <= 16));
     assert!(
         large
             .explain_plan(false)
@@ -168,15 +200,20 @@ async fn test_narrow_filtered_ivf_rq_uses_ordered_block_selection() {
             .unwrap()
             .contains("OrderedAnnTopK")
     );
-    let page = large.try_into_batch().await.unwrap();
-    let small = scanner(80);
-    let expected = small.try_into_batch().await.unwrap();
+    let stock = execute_plan(
+        large.create_plan().await.unwrap(),
+        large.execution_options(),
+    )
+    .unwrap()
+    .try_collect::<Vec<_>>()
+    .await
+    .unwrap();
+    let schema = large.schema().await.unwrap();
+    let expected = arrow::compute::concat_batches(&schema, &stock).unwrap();
+    let page = arrow::compute::concat_batches(&schema, &batches).unwrap();
     assert_eq!(page.num_rows(), 80);
-    assert_eq!(large.schema().await.unwrap(), expected.schema());
-    assert_eq!(
-        page.column_by_name(lance_core::ROW_ID),
-        expected.column_by_name(lance_core::ROW_ID)
-    );
+    assert_eq!(page, expected);
+    let small = scanner(80);
     assert!(
         !small
             .explain_plan(false)

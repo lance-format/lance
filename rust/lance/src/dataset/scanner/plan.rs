@@ -321,7 +321,7 @@ impl Scanner {
     ) -> BoxFuture<'_, Result<DatasetRecordBatchStream>> {
         // Future intentionally boxed here to avoid large futures on the stack
         async move {
-            let plan = self.create_plan().await?;
+            let plan = self.create_native_plan().await?;
             // The scanner's optimized plan already owns its offsets and search limits.
             // Cap the merged output so a limit pushed into a source cannot replace them.
             let plan: Arc<dyn ExecutionPlan> = match output_limit {
@@ -345,7 +345,7 @@ impl Scanner {
         &self,
         mut options: LanceExecutionOptions,
     ) -> Result<SendableRecordBatchStream> {
-        let plan = self.create_plan().await?;
+        let plan = self.create_native_plan().await?;
 
         // Use the scan stats callback if the user didn't set an execution stats callback
         if options.execution_stats_callback.is_none() {
@@ -875,7 +875,11 @@ impl Scanner {
     /// 4. Limit / Offset
     /// 5. Take remaining columns / Projection
     pub fn create_plan(&self) -> BoxFuture<'_, Result<Arc<dyn ExecutionPlan>>> {
-        Box::pin(self.create_plan_impl(None).map_ok(|(plan, _)| plan))
+        Box::pin(self.create_plan_impl(None, false).map_ok(|(plan, _)| plan))
+    }
+
+    fn create_native_plan(&self) -> BoxFuture<'_, Result<Arc<dyn ExecutionPlan>>> {
+        Box::pin(self.create_plan_impl(None, true).map_ok(|(plan, _)| plan))
     }
 
     pub(crate) fn create_plan_with_session<'a>(
@@ -883,7 +887,7 @@ impl Scanner {
         session: &'a dyn Session,
     ) -> BoxFuture<'a, Result<Arc<dyn ExecutionPlan>>> {
         Box::pin(
-            self.create_plan_impl(Some(session))
+            self.create_plan_impl(Some(session), false)
                 .map_ok(|(plan, _)| plan),
         )
     }
@@ -892,11 +896,15 @@ impl Scanner {
     // `explain_plan` exceeds rustc's depth limit, and its `Send` check overflows
     // the trait solver in downstream crates (E0275).
     fn create_plan_with_decline(&self) -> BoxFuture<'_, Result<PlanWithDecline>> {
-        Box::pin(self.create_plan_impl(None))
+        Box::pin(self.create_plan_impl(None, true))
     }
 
     #[instrument(level = "debug", skip_all)]
-    async fn create_plan_impl(&self, session: Option<&dyn Session>) -> Result<PlanWithDecline> {
+    async fn create_plan_impl(
+        &self,
+        session: Option<&dyn Session>,
+        native_execution: bool,
+    ) -> Result<PlanWithDecline> {
         log::trace!("creating scanner plan");
         self.validate_options()?;
         if let Some(rows) = &self.physical_row_addr_prefilter {
@@ -1041,8 +1049,10 @@ impl Scanner {
         // Limit block selection to a terminal row-ID/distance page. Raw
         // reranking and merging an unindexed tail each introduce another
         // operator above the ANN sort and keep their existing plans.
+        // External planners can use the ordered ANN sort as a rewrite boundary.
         let physical_projection = &self.projection_plan.physical_projection;
-        if self.ordered_results
+        if native_execution
+            && self.ordered_results
             && self.prefilter
             && !self.is_batch_nearest
             && self.nearest_refine.is_none()
@@ -1334,7 +1344,7 @@ impl Scanner {
 
     #[instrument(level = "info", skip(self))]
     pub async fn analyze_plan(&self) -> Result<String> {
-        let plan = self.create_plan().await?;
+        let plan = self.create_native_plan().await?;
         analyze_plan(
             plan,
             LanceExecutionOptions {

@@ -220,17 +220,30 @@ impl ExecutionPlan for AnnTopK {
                 .with_fetch(Some(self.k))
                 .execute(partition, context);
         }
+        let batch_size = context.session_config().batch_size();
         let input = self.input.execute(partition, context)?;
         let k = self.k;
         let ordered = self.ordered;
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            self.schema(),
-            stream::once(async move {
-                let result = Self::select(input, k, ordered).await;
-                drop(reservation);
-                result
-            }),
-        )))
+        let page = stream::once(async move {
+            let result = Self::select(input, k, ordered).await;
+            drop(reservation);
+            result
+        });
+        let schema = self.schema();
+        if !ordered {
+            return Ok(Box::pin(RecordBatchStreamAdapter::new(schema, page)));
+        }
+        let batches = page
+            .map_ok(move |batch| {
+                let num_rows = batch.num_rows();
+                stream::iter(
+                    (0..num_rows).step_by(batch_size).map(move |offset| {
+                        Ok(batch.slice(offset, batch_size.min(num_rows - offset)))
+                    }),
+                )
+            })
+            .try_flatten();
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, batches)))
     }
 }
 
