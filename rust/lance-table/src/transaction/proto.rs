@@ -414,6 +414,11 @@ impl TryFrom<pb::Transaction> for Transaction {
                     .map(DataOverlayGroup::try_from)
                     .collect::<Result<Vec<_>>>()?,
             },
+            // Reserved format operations remain unsupported until runtime
+            // handling is implemented. Unknown operations fail closed.
+            Some(pb::transaction::Operation::AcquireLease(_))
+            | Some(pb::transaction::Operation::RenewLease(_))
+            | Some(pb::transaction::Operation::ReleaseLease(_)) => Operation::Unknown {},
             Some(pb::transaction::Operation::CompositeOperation(composite_operation)) => {
                 // Action-based transactions (Transaction V2, discussion #5960).
                 // Parsing is fail-closed: an action this build does not implement is an error, never a skipped element.
@@ -868,6 +873,29 @@ mod tests {
     use lance_file::version::ConcreteFileVersion;
     use prost::Message;
     use rstest::rstest;
+
+    #[rstest::rstest]
+    #[case::acquire(pb::transaction::Operation::AcquireLease(Default::default()))]
+    #[case::renew(pb::transaction::Operation::RenewLease(Default::default()))]
+    #[case::release(pb::transaction::Operation::ReleaseLease(Default::default()))]
+    fn test_retention_lease_operations_remain_unsupported(
+        #[case] operation: pb::transaction::Operation,
+    ) {
+        let message = pb::Transaction {
+            read_version: 12,
+            uuid: "lease-operation".to_string(),
+            operation: Some(operation),
+            ..Default::default()
+        };
+        let decoded = pb::Transaction::decode(message.encode_to_vec().as_slice()).unwrap();
+        let transaction = Transaction::try_from(decoded).unwrap();
+        assert!(matches!(transaction.operation, Operation::Unknown {}));
+        assert_eq!(transaction.read_version, 12);
+        assert_eq!(transaction.uuid, "lease-operation");
+        let error = pb::Transaction::try_from(&transaction).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }));
+        assert!(error.to_string().contains("cannot be re-encoded"));
+    }
 
     #[rstest::rstest]
     #[case::suffix(CoveringContract::Suffix, vec![7, 11], vec![11], vec![7])]

@@ -179,8 +179,12 @@ pub const FLAG_BTREE_KEY_LAYOUT: u64 = 1 << 22;
 /// Reserved ahead of its implementation. This build masks the bit out in
 /// `supported_flags_when`, so it refuses to read or write a table that sets it.
 pub const FLAG_DECIMAL32_AND_DECIMAL64: u64 = 1 << 23;
+/// Writer-only retention requirements for retention leases in the current manifest.
+/// Reserved and unsupported until lease-aware writes and maintenance are implemented.
+/// Ordinary reads do not require support for the lease metadata.
+pub const FLAG_RETENTION_LEASES: u64 = 1 << 24;
 /// The first bit that is unknown as a feature flag
-pub const FLAG_UNKNOWN: u64 = 1 << 24;
+pub const FLAG_UNKNOWN: u64 = 1 << 25;
 
 const _: () = assert!(FLAG_COVERED_INDEX_METADATA < FLAG_UNKNOWN);
 // The fence needs a bit the current released build already refuses, which means
@@ -211,6 +215,7 @@ const _: () = assert!(FLAG_BTREE_KEY_LAYOUT < FLAG_UNKNOWN);
 // Same fence for this bit: v16.0.0-beta.5 refuses bit 23 and up.
 const _: () = assert!(FLAG_DECIMAL32_AND_DECIMAL64 >= 1 << 23);
 const _: () = assert!(FLAG_DECIMAL32_AND_DECIMAL64 < FLAG_UNKNOWN);
+const _: () = assert!(FLAG_RETENTION_LEASES < FLAG_UNKNOWN);
 
 pub(crate) const STICKY_PAIRED_FLAGS: u64 = FLAG_MIXED_DATA_FILE_VERSIONS
     | FLAG_FRAGMENT_REUSE_INDEX
@@ -871,6 +876,7 @@ fn supported_flags_when(
     mark_supported(&mut supported, FLAG_OBJECT_METADATA, true);
     mark_supported(&mut supported, FLAG_BTREE_KEY_LAYOUT, false);
     mark_supported(&mut supported, FLAG_DECIMAL32_AND_DECIMAL64, false);
+    mark_supported(&mut supported, FLAG_RETENTION_LEASES, false);
     supported
 }
 
@@ -1200,6 +1206,32 @@ mod tests {
         // the module-level `const _` assertion keeps it at or above that boundary.
     }
 
+    #[rstest::rstest]
+    fn test_retention_lease_flag_fences_writes_without_blocking_reads(
+        #[values(false, true)] overlay_enabled: bool,
+        #[values(false, true)] frag_reuse_with_stable_row_ids_enabled: bool,
+    ) {
+        let flag = FLAG_RETENTION_LEASES;
+        let mut manifest = empty_manifest();
+        manifest.writer_feature_flags = flag;
+        ensure_can_read_manifest(&manifest).unwrap();
+        let error = ensure_can_write_manifest(&manifest).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }));
+        assert!(error.to_string().contains("cannot be written"));
+        assert!(!can_read_dataset(flag));
+        assert!(!can_write_dataset(flag));
+        assert_eq!(flag, 1 << 24);
+        let supported =
+            supported_flags_when(overlay_enabled, frag_reuse_with_stable_row_ids_enabled);
+        assert_eq!(supported & flag, 0);
+        let implemented_flags = FLAG_ROW_ADDR_INDICES | FLAG_INLINE_DELETIONS;
+        assert_eq!(
+            supported & implemented_flags,
+            implemented_flags,
+            "reserving the lease bit must not disable implemented features"
+        );
+    }
+
     #[test]
     fn test_decimal32_and_decimal64_flag_is_reserved() {
         assert_eq!(FLAG_DECIMAL32_AND_DECIMAL64, 1 << 23);
@@ -1247,7 +1279,7 @@ mod tests {
         assert_eq!(FLAG_INLINE_DELETIONS, 1 << 19);
         assert!(can_read_dataset(FLAG_INLINE_DELETIONS));
         assert!(can_write_dataset(FLAG_INLINE_DELETIONS));
-        assert_eq!(FLAG_UNKNOWN, 1 << 24);
+        assert_eq!(FLAG_UNKNOWN, 1 << 25);
         assert!(!can_read_dataset(FLAG_UNKNOWN));
         assert!(!can_write_dataset(FLAG_UNKNOWN));
 
@@ -2183,7 +2215,7 @@ mod tests {
         assert_eq!(FLAG_DELETION_FILE_PATHS, 1 << 21);
         assert!(can_read_dataset(FLAG_DELETION_FILE_PATHS));
         assert!(can_write_dataset(FLAG_DELETION_FILE_PATHS));
-        assert_eq!(FLAG_UNKNOWN, 1 << 24);
+        assert_eq!(FLAG_UNKNOWN, 1 << 25);
         assert!(!can_read_dataset(FLAG_UNKNOWN));
         assert!(!can_write_dataset(FLAG_UNKNOWN));
     }
