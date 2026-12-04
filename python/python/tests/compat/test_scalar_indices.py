@@ -1112,11 +1112,7 @@ class ZonemapConfigSeedNestedNameIndex(UpgradeDowngradeTest):
         )
 
     def create(self):
-        """Create the dataset and index `st.val`.
-
-        The current version then leaves a fragment with a configured seed for
-        the next version's index maintenance.
-        """
+        """Create the dataset and index `st.val`."""
         shutil.rmtree(self.path, ignore_errors=True)
         dataset = lance.write_dataset(
             self._table(range(10)),
@@ -1124,8 +1120,11 @@ class ZonemapConfigSeedNestedNameIndex(UpgradeDowngradeTest):
             data_storage_version=safe_data_storage_version(self.compat_version),
         )
         dataset.create_scalar_index("st.val", "ZONEMAP")
-        if not self._running_in_old_venv:
-            self._append_seeded_fragment()
+
+    def skip_downgrade(self, version: str) -> bool:
+        # Older versions skip an index created by the current version, so
+        # they would run no maintenance on it.
+        return True
 
     def _append_seeded_fragment(self):
         """Append a fragment with a configured seed for `val`, not optimized."""
@@ -1151,29 +1150,38 @@ class ZonemapConfigSeedNestedNameIndex(UpgradeDowngradeTest):
         for filter in self.FILTERS:
             expected = ds.to_table(filter=filter, use_scalar_index=False).num_rows
             assert ds.to_table(filter=filter).num_rows == expected, filter
-        if not self._running_in_old_venv:
-            explain = ds.scanner(filter=self.APPENDED).explain_plan()
-            assert "ScalarIndexQuery" in explain, explain
+        explain = ds.scanner(filter=self.APPENDED).explain_plan()
+        assert "ScalarIndexQuery" in explain, explain
 
     def check_read(self):
         """Indexed filters on `st.val` match a scan."""
         self._check_filters()
 
     def check_write(self):
-        """Append rows, let this version optimize, and compare with a scan.
+        """Hand a seeded fragment to the older version's index maintenance.
 
-        When an older version runs this, the dataset holds a seeded fragment
-        that the current version left without optimizing.
+        The current version only appends a fragment that carries a configured
+        seed for `val`. It does not optimize, which would replace the index
+        the older version created with one that version skips. The older
+        version then appends, optimizes its own index over the seeded
+        fragment, and compares indexed results with a scan.
         """
+        if not self._running_in_old_venv:
+            self._append_seeded_fragment()
+            self._check_filters()
+            return
         ds = lance.dataset(self.path)
         start = ds.count_rows()
         ds.insert(self._table(range(start, start + 10)))
         ds.optimize.optimize_indices()
-        self._check_filters()
         ds = lance.dataset(self.path)
+        covered = set()
+        for index in ds.list_indices():
+            covered |= set(index["fragment_ids"])
+        fragments = {fragment.fragment_id for fragment in ds.get_fragments()}
+        assert fragments <= covered, (fragments, covered)
+        self._check_filters()
         assert ds.to_table(filter=self.APPENDED).num_rows == start
-        if not self._running_in_old_venv:
-            self._append_seeded_fragment()
 
 
 @compat_test(min_version="0.36.0")
