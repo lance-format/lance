@@ -13,6 +13,7 @@ on:
       - java/**
       - rust/**
       - .github/workflows/java.yml
+      - ci/install_mold.sh
 
 env:
   # This env var is used by Swatinem/rust-cache@v2 for the cache
@@ -39,7 +40,8 @@ jobs:
         uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5 # protoc
         with:
           tool: protoc
-      - uses: rui314/setup-mold@725a8794d15fc7563f59595bd9556495c0564878 # v1
+      - name: Install mold
+        run: bash ci/install_mold.sh
       - name: Run cargo fmt
         working-directory: java/lance-jni
         run: cargo fmt --check
@@ -65,7 +67,8 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@a0b538fa0b742a6aa35d6e2c169b4bd06d225a98 # v1
         with:
           toolchain: stable
-      - uses: rui314/setup-mold@725a8794d15fc7563f59595bd9556495c0564878 # v1
+      - name: Install mold
+        run: bash ci/install_mold.sh
       - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
         with:
           workspaces: java/lance-jni -> ../target/rust-maven-plugin/lance-jni
