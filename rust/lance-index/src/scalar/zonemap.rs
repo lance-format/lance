@@ -2538,7 +2538,7 @@ pub struct ZoneMapSeedWriter {
 impl ZoneMapSeedWriter {
     /// Whether configured seed collection covers columns of `data_type`.
     ///
-    /// Must stay in step with the statistics [`ZoneMapProcessor`] computes:
+    /// Must stay in step with the statistics `ZoneMapProcessor` computes:
     /// every type listed here must be one it accepts.
     pub fn supports(data_type: &DataType) -> bool {
         matches!(
