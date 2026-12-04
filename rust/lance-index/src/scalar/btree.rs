@@ -11,7 +11,6 @@ use std::{
     collections::{HashMap, HashSet},
     fmt::{Debug, Display},
     ops::Bound,
-    pin::Pin,
     sync::{Arc, OnceLock},
 };
 
@@ -83,7 +82,6 @@ use lance_datafusion_exec::{
     exec::{LanceExecutionOptions, OneShotExec, execute_plan},
 };
 use lance_io::scheduler::SchedulerConfig;
-use lance_io::stream::RecordBatchStream;
 use lance_select::{NullableRowAddrSet, RowAddrTreeMap, RowSetOps};
 use log::{debug, warn};
 use object_store::Error as ObjectStoreError;
@@ -95,9 +93,11 @@ use tracing::{info, instrument};
 mod flat;
 mod lookup;
 mod ordered;
+mod page_reader;
 mod result_cache;
 
 use lookup::LookupPage;
+use page_reader::LazyIndexReader;
 use result_cache::{CachedResult, MIN_MATCHED_PAGES, QueryResultKey, ResultCacheState};
 
 pub const BTREE_LOOKUP_NAME: &str = "page_lookup.lance";
@@ -820,6 +820,15 @@ where
 ///   without a native fast path (struct-backed intervals, booleans) fall back to the
 ///   boxed [`make_comparator`] via `scan_fallback`.
 /// - Range searches (`pages_between`) currently use [`make_comparator`] directly.
+#[derive(Debug, Default)]
+struct NullPageSet(RoaringBitmap);
+
+impl DeepSizeOf for NullPageSet {
+    fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
+        self.0.serialized_size()
+    }
+}
+
 #[derive(Debug, DeepSizeOf)]
 pub struct BTreeLookup {
     /// One row per page (`min | max | null_count | page_idx`), sorted by `min`.
@@ -828,6 +837,8 @@ pub struct BTreeLookup {
     null_pages: Vec<u32>,
     /// Pages that are entirely null.
     all_null_pages: Vec<u32>,
+    /// O(1) membership index over `null_pages ∪ all_null_pages`.
+    null_page_set: NullPageSet,
     /// Index of the first row whose `max` is non-null. Entirely-null pages sort to
     /// the front (NULLs first) and are skipped when searching value ranges.
     search_start: usize,
@@ -871,6 +882,7 @@ impl BTreeLookup {
     fn try_new(batch: RecordBatch) -> Result<Self> {
         let mut null_pages = Vec::new();
         let mut all_null_pages = Vec::new();
+        let mut null_page_set = RoaringBitmap::new();
         let mut search_start = batch.num_rows();
 
         if batch.num_rows() > 0 {
@@ -891,6 +903,7 @@ impl BTreeLookup {
                 // An entirely-null page has a null `max`; it is never searched by value.
                 if maxs.is_null(idx) {
                     all_null_pages.push(page_number);
+                    null_page_set.insert(page_number);
                     continue;
                 }
                 if search_start == batch.num_rows() {
@@ -898,6 +911,7 @@ impl BTreeLookup {
                 }
                 if null_counts.values()[idx] > 0 {
                     null_pages.push(page_number);
+                    null_page_set.insert(page_number);
                 }
             }
         } else {
@@ -908,9 +922,18 @@ impl BTreeLookup {
             batch,
             null_pages,
             all_null_pages,
+            null_page_set: NullPageSet(null_page_set),
             search_start,
             page_order: Default::default(),
         })
+    }
+
+    fn has_any_nulls(&self) -> bool {
+        !self.null_page_set.0.is_empty()
+    }
+
+    fn page_has_no_nulls(&self, page_id: u32) -> bool {
+        !self.null_page_set.0.contains(page_id)
     }
 
     fn value_bounds(&self) -> Result<(Option<ScalarValue>, Option<ScalarValue>)> {
@@ -1383,213 +1406,6 @@ impl BTreeLookup {
 /// a few more requests than reading everything at once.
 const PAGE_PREFETCH_CHUNK_SIZE: usize = 128;
 
-// We only need to open a file reader for pages if we need to load a page.  If all
-// pages are cached we don't open it.  If we do open it we should only open it once.
-#[derive(Clone)]
-struct LazyIndexReader {
-    index_reader: Arc<tokio::sync::Mutex<Option<Arc<dyn IndexReader>>>>,
-    store: Arc<dyn IndexStore>,
-    ranges_to_files: Option<Arc<RangeInclusiveMap<u32, (String, u32)>>>,
-}
-
-impl LazyIndexReader {
-    fn new(
-        store: Arc<dyn IndexStore>,
-        ranges_to_files: Option<Arc<RangeInclusiveMap<u32, (String, u32)>>>,
-    ) -> Self {
-        Self {
-            index_reader: Arc::new(tokio::sync::Mutex::new(None)),
-            store,
-            ranges_to_files,
-        }
-    }
-
-    async fn get(&self) -> Result<Arc<dyn IndexReader>> {
-        let mut reader = self.index_reader.lock().await;
-        if reader.is_none() {
-            let index_reader = if let Some(ranges_to_files) = &self.ranges_to_files {
-                Arc::new(LazyRangedIndexReader::new(
-                    self.store.clone(),
-                    ranges_to_files.clone(),
-                ))
-            } else {
-                self.store.open_index_file(BTREE_PAGES_NAME).await?
-            };
-            *reader = Some(index_reader);
-        }
-        Ok(reader.as_ref().unwrap().clone())
-    }
-}
-
-/// Index reader to dispatch page query to corresponding ranged page-files.
-struct LazyRangedIndexReader {
-    #[allow(clippy::type_complexity)]
-    readers:
-        Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Arc<dyn IndexReader>>>>>>,
-    store: Arc<dyn IndexStore>,
-    ranges_to_files: Arc<RangeInclusiveMap<u32, (String, u32)>>,
-}
-
-impl LazyRangedIndexReader {
-    fn new(
-        store: Arc<dyn IndexStore>,
-        ranges_to_files: Arc<RangeInclusiveMap<u32, (String, u32)>>,
-    ) -> Self {
-        Self {
-            readers: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-            store,
-            ranges_to_files,
-        }
-    }
-
-    async fn get_reader(&self, file_name: &str) -> Result<Arc<dyn IndexReader>> {
-        let reader_cell = {
-            let mut guard = self.readers.lock().await;
-            guard
-                .entry(file_name.to_string())
-                .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
-                .clone()
-        };
-        let reader = reader_cell
-            .get_or_try_init(|| async { self.store.open_index_file(file_name).await })
-            .await?;
-        Ok(reader.clone())
-    }
-
-    async fn get_reader_and_local_page_idx(
-        &self,
-        page_idx: u32,
-    ) -> Result<(Arc<dyn IndexReader>, u32)> {
-        let (page_file_name, offset) = self.ranges_to_files.get(&page_idx).ok_or_else(|| {
-            Error::internal(format!(
-                "Unexpected page index, index {} is out of range.",
-                page_idx
-            ))
-        })?;
-        let reader = self.get_reader(page_file_name).await?;
-        Ok((reader.clone(), page_idx - *offset))
-    }
-}
-
-#[async_trait]
-impl IndexReader for LazyRangedIndexReader {
-    async fn read_record_batch(&self, n: u64, batch_size: u64) -> Result<RecordBatch> {
-        let (reader, local_page_idx) = self.get_reader_and_local_page_idx(n as u32).await?;
-        reader
-            .read_record_batch(local_page_idx as u64, batch_size)
-            .await
-    }
-
-    /// Group the requested pages by the file that holds them, so each file
-    /// coalesces its own pages into one read rather than one read per page.
-    async fn read_record_batches(
-        &self,
-        batch_numbers: &[u64],
-        batch_size: u64,
-    ) -> Result<Vec<RecordBatch>> {
-        // Keep each page's position in the request so the grouped reads can be
-        // scattered back into the order the caller asked for.
-        let mut by_file: HashMap<String, (Vec<u64>, Vec<usize>)> = HashMap::new();
-        for (position, page) in batch_numbers.iter().enumerate() {
-            let page_idx = *page as u32;
-            let (file_name, offset) = self.ranges_to_files.get(&page_idx).ok_or_else(|| {
-                Error::internal(format!(
-                    "Unexpected page index, index {} is out of range.",
-                    page_idx
-                ))
-            })?;
-            let entry = by_file.entry(file_name.clone()).or_default();
-            entry.0.push((page_idx - *offset) as u64);
-            entry.1.push(position);
-        }
-
-        let groups = by_file
-            .into_iter()
-            .map(|(file_name, (local_pages, positions))| async move {
-                let reader = self.get_reader(&file_name).await?;
-                let batches = reader.read_record_batches(&local_pages, batch_size).await?;
-                Result::Ok(positions.into_iter().zip(batches))
-            });
-        let groups = futures::future::try_join_all(groups).await?;
-
-        let mut results: Vec<Option<RecordBatch>> = vec![None; batch_numbers.len()];
-        for (position, batch) in groups.into_iter().flatten() {
-            results[position] = Some(batch);
-        }
-        results
-            .into_iter()
-            .map(|batch| {
-                batch
-                    .ok_or_else(|| Error::internal("Missing page in ranged index read".to_string()))
-            })
-            .collect()
-    }
-
-    async fn read_range(
-        &self,
-        _range: std::ops::Range<usize>,
-        _projection: Option<&[&str]>,
-    ) -> Result<RecordBatch> {
-        unimplemented!("Read range is not implemented for lazy page file reader.");
-    }
-
-    /// Streams the partition page files one after another in global page order.
-    ///
-    /// Each partition file is streamed on its own so a short final page in one
-    /// partition stays a page of its own (exactly as `read_record_batch` would
-    /// return it) instead of being merged with the next partition's first page.
-    async fn read_record_batch_stream(
-        self: Arc<Self>,
-        batch_size: u64,
-        batch_readahead: u32,
-    ) -> Result<Pin<Box<dyn RecordBatchStream>>> {
-        // `RangeInclusiveMap` iterates in ascending key order, i.e. global page order.
-        let file_names = self
-            .ranges_to_files
-            .iter()
-            .map(|(_, (file_name, _))| file_name.clone())
-            .collect::<Vec<_>>();
-        let schema: Arc<Schema> = match file_names.first() {
-            Some(first) => Arc::new(self.get_reader(first).await?.schema().into()),
-            None => Arc::new(Schema::empty()),
-        };
-        let stream = stream::iter(file_names)
-            .then(move |file_name| {
-                let this = self.clone();
-                async move {
-                    this.get_reader(&file_name)
-                        .await?
-                        .read_record_batch_stream(batch_size, batch_readahead)
-                        .await
-                }
-            })
-            .try_flatten();
-        Ok(Box::pin(lance_io::stream::RecordBatchStreamAdapter::new(
-            schema, stream,
-        )))
-    }
-
-    async fn num_batches(&self, batch_size: u64) -> u32 {
-        let mut total_batches = 0;
-        for (_, (file_name, _)) in self.ranges_to_files.iter() {
-            let reader = self
-                .get_reader(file_name)
-                .await
-                .unwrap_or_else(|_| panic!("Cannot open page file {}.", file_name));
-            total_batches += reader.as_ref().num_batches(batch_size).await;
-        }
-        total_batches
-    }
-
-    fn num_rows(&self) -> usize {
-        unimplemented!("only async functions are available for lazy page index reader.");
-    }
-
-    fn schema(&self) -> &lance_core::datatypes::Schema {
-        unimplemented!("only async functions are available for lazy page index reader.");
-    }
-}
-
 /// A btree index satisfies scalar queries using a b tree
 ///
 /// The upper layers of the btree are expected to be cached and, when unloaded,
@@ -2058,6 +1874,8 @@ pub struct BTreeIndex {
     regular_u64_pages: Option<lookup::RegularU64Pages>,
     /// Digests are populated on demand and never retain cached pages.
     page_keys: Arc<OnceLock<Box<[PageCacheKey]>>>,
+    /// Shared page-file reader reused across queries on remote stores.
+    page_reader: LazyIndexReader,
     index_cache: WeakLanceCache,
     store: Arc<dyn IndexStore>,
     data_type: DataType,
@@ -2130,8 +1948,11 @@ impl BTreeIndex {
     /// The same index, reading through a store whose outstanding bytes are capped at
     /// `bytes`. Only the store differs; the lookup and caches are shared.
     fn with_io_buffer_size(&self, bytes: u64) -> Self {
+        let store = self.store.with_io_buffer_size(bytes);
+        let page_reader = LazyIndexReader::new(store.clone(), self.ranges_to_files.clone());
         Self {
-            store: self.store.with_io_buffer_size(bytes),
+            store,
+            page_reader,
             ..self.clone()
         }
     }
@@ -2153,11 +1974,13 @@ impl BTreeIndex {
         } else {
             None
         };
+        let page_reader = LazyIndexReader::new(store.clone(), ranges_to_files.clone());
         Self {
             page_lookup,
             result_cache,
             regular_u64_pages,
             page_keys: Arc::new(OnceLock::new()),
+            page_reader,
             store,
             data_type,
             index_cache,
@@ -2166,6 +1989,28 @@ impl BTreeIndex {
             frag_reuse_index,
             batch_remapper: None,
             results_are_row_addresses,
+        }
+    }
+
+    /// Whether the underlying index cache is active.
+    ///
+    /// Note that custom backends (e.g. serializing L2 caches) return `None` from
+    /// `capacity_bytes()` when active, whereas `LanceCache::no_cache()` returns `Some(0)`.
+    fn cache_enabled(&self) -> bool {
+        self.index_cache.is_enabled()
+    }
+
+    /// Return a lazy page-file reader for this query.
+    ///
+    /// Remote stores reuse `self.page_reader` across queries (no OS file descriptors
+    /// are pinned). Local stores create a query-scoped reader so open file descriptors
+    /// are released as soon as the query completes, preventing FD exhaustion when many
+    /// BTree segments are open concurrently.
+    fn page_reader(&self) -> LazyIndexReader {
+        if self.store.readers_may_pin_local_files() {
+            LazyIndexReader::new(self.store.clone(), self.ranges_to_files.clone())
+        } else {
+            self.page_reader.clone()
         }
     }
 
@@ -2262,7 +2107,7 @@ impl BTreeIndex {
             }
         }
 
-        let index_reader = LazyIndexReader::new(self.store.clone(), self.ranges_to_files.clone());
+        let index_reader = self.page_reader();
         let page_tasks = by_page.into_iter().map(|(page_number, entries)| {
             let index_reader = index_reader.clone();
             async move {
@@ -2366,6 +2211,19 @@ impl BTreeIndex {
                 )));
             }
 
+            let cache_enabled = self.cache_enabled();
+            if !cache_enabled && self.batch_remapper.is_none() {
+                for (&matches, serialized_page) in chunk.iter().zip(batches) {
+                    let page_number = matches.page_id();
+                    metrics.record_index_cache_miss();
+                    metrics.record_part_load();
+                    info!(target: TRACE_IO_EVENTS, r#type=IO_TYPE_LOAD_SCALAR_PART, index_type="btree", part_id=page_number);
+                    let page =
+                        Self::decode_page(serialized_page, self.frag_reuse_index.as_deref())?;
+                    results.push(evaluate(&page, matches)?);
+                }
+                continue;
+            }
             let page_tasks =
                 chunk
                     .iter()
@@ -2373,6 +2231,13 @@ impl BTreeIndex {
                     .zip(batches)
                     .map(|(matches, serialized_page)| async move {
                         let page_number = matches.page_id();
+                        if !cache_enabled {
+                            metrics.record_index_cache_miss();
+                            let subindex = self
+                                .build_page(page_number, serialized_page, metrics)
+                                .await?;
+                            return Ok::<_, Error>((Arc::new(subindex), matches));
+                        }
                         let (subindex, was_cached) = self
                             .index_cache
                             .get_or_insert_with_key_hit(BTreePageKey { page_number }, move || {
@@ -2532,26 +2397,14 @@ impl BTreeIndex {
             .get_or_init(|| self.index_cache.prepare_key(BTreePageKey { page_number })))
     }
 
-    /// Evaluate pages without pinning the entire query's cache entries. Cached
-    /// pages are consumed after one cache access; misses are read in chunks.
-    async fn evaluate_pages<T: Send, Q: PageQuery>(
-        &self,
-        pages: Vec<Q>,
-        metrics: &dyn MetricsCollector,
-        evaluate: impl FnMut(&FlatIndex, Q) -> Result<T> + Send,
-    ) -> Result<Vec<T>> {
-        self.evaluate_pages_stream(pages, metrics, evaluate)
-            .try_collect()
-            .await
-    }
-
     fn evaluate_pages_stream<'a, T: Send + 'a, Q: PageQuery + 'a>(
         &'a self,
         pages: Vec<Q>,
         metrics: &'a dyn MetricsCollector,
         evaluate: impl FnMut(&FlatIndex, Q) -> Result<T> + Send + 'a,
     ) -> BoxStream<'a, Result<T>> {
-        let reader = LazyIndexReader::new(self.store.clone(), self.ranges_to_files.clone());
+        let reader = self.page_reader();
+        let cache_enabled = self.cache_enabled();
         let state = (
             pages.into_iter(),
             Vec::<Q>::new(),
@@ -2568,21 +2421,25 @@ impl BTreeIndex {
                         if let Some(result) = results.next() {
                             return Ok(Some((result, (pages, missing, offset, results, evaluate))));
                         }
-                        if let Some(query) = pages.next() {
-                            if let Some(page) = self
-                                .index_cache
-                                .get_with_key(self.page_cache_key(query.page_id())?)
-                                .await
-                            {
-                                metrics.record_index_cache_hit();
-                                let result = evaluate(&page, query)?;
-                                return Ok(Some((
-                                    result,
-                                    (pages, missing, offset, results, evaluate),
-                                )));
+                        if cache_enabled {
+                            if let Some(query) = pages.next() {
+                                if let Some(page) = self
+                                    .index_cache
+                                    .get_with_key(self.page_cache_key(query.page_id())?)
+                                    .await
+                                {
+                                    metrics.record_index_cache_hit();
+                                    let result = evaluate(&page, query)?;
+                                    return Ok(Some((
+                                        result,
+                                        (pages, missing, offset, results, evaluate),
+                                    )));
+                                }
+                                missing.push(query);
+                                continue;
                             }
-                            missing.push(query);
-                            continue;
+                        } else if offset.is_none() {
+                            missing.extend(pages.by_ref());
                         }
                         let start = match offset {
                             Some(offset) => offset,
@@ -3019,7 +2876,7 @@ impl Index for BTreeIndex {
     }
 
     async fn prewarm(&self) -> Result<()> {
-        let index_reader = LazyIndexReader::new(self.store.clone(), self.ranges_to_files.clone());
+        let index_reader = self.page_reader();
         let reader = index_reader.get().await?;
         // One sequential pass over the page file(s); pages are decoded
         // concurrently on the compute pool as they arrive.
@@ -3282,7 +3139,10 @@ impl BTreeIndex {
         // page with zero nulls is a true Matches::All, while one with nulls needs
         // Matches::Some only to track the null rows; surfacing `null_count` here
         // could refine that classification (see #6802).
-        if options.track_nulls() && !matches!(query, SargableQuery::IsNull()) {
+        if options.track_nulls()
+            && !matches!(query, SargableQuery::IsNull())
+            && self.page_lookup.has_any_nulls()
+        {
             let existing: HashSet<u32> = pages.iter().map(|m| m.page_id()).collect();
             for &page_id in self
                 .page_lookup
@@ -3306,6 +3166,60 @@ impl BTreeIndex {
         pages: Vec<Matches>,
         metrics: &dyn MetricsCollector,
     ) -> Result<NullableRowAddrSet> {
+        if pages.is_empty() {
+            return Ok(NullableRowAddrSet::empty());
+        }
+
+        let track_nulls = options.track_nulls();
+        let cache_enabled = self.cache_enabled();
+        let can_project_all_ids = !cache_enabled
+            && self.frag_reuse_index.is_none()
+            && self.batch_remapper.is_none()
+            && !matches!(query, SargableQuery::IsNull());
+
+        // Single-page fast path (covers point lookups and narrow ranges without
+        // allocating a `BoxStream` or intermediate `Vec<PageMatches>`).
+        if pages.len() == 1 {
+            let m = pages[0];
+            let page_id = m.page_id();
+            if cache_enabled
+                && let Some(page) = self
+                    .index_cache
+                    .get_with_key(self.page_cache_key(page_id)?)
+                    .await
+            {
+                metrics.record_index_cache_hit();
+                return Self::evaluate_page_matches(&page, m, query, None, track_nulls, metrics)?
+                    .into_row_addr_set();
+            }
+            let page_reader = self.page_reader();
+            if can_project_all_ids
+                && matches!(m, Matches::All(_))
+                && self.page_lookup.page_has_no_nulls(page_id)
+            {
+                let mut ids_results = page_reader::read_ids_only_pages(
+                    &page_reader,
+                    &[page_id],
+                    self.batch_size,
+                    metrics,
+                )
+                .await?;
+                return ids_results
+                    .pop()
+                    .unwrap_or_else(PageMatches::empty)
+                    .into_row_addr_set();
+            }
+            let mut results = self
+                .evaluate_missing_pages(&[m], &page_reader, metrics, &mut |subindex, m| {
+                    Self::evaluate_page_matches(subindex, m, query, None, track_nulls, metrics)
+                })
+                .await?;
+            return results
+                .pop()
+                .unwrap_or_else(PageMatches::empty)
+                .into_row_addr_set();
+        }
+
         // Compile a large IsIn predicate once and reuse it across every page;
         // rebuilding the full IN-list per page is O(pages * values) and dominates
         // the lookup for sets with many values.
@@ -3314,19 +3228,67 @@ impl BTreeIndex {
             _ => None,
         };
 
-        let track_nulls = options.track_nulls();
-        let results = self
-            .evaluate_pages(pages, metrics, |subindex, matches| {
-                Self::evaluate_page_matches(
-                    subindex,
-                    matches,
+        let mut results = Vec::with_capacity(pages.len());
+        let mut missing: Vec<Matches> = Vec::new();
+        for m in pages {
+            let page_id = m.page_id();
+            if cache_enabled
+                && let Some(page) = self
+                    .index_cache
+                    .get_with_key(self.page_cache_key(page_id)?)
+                    .await
+            {
+                metrics.record_index_cache_hit();
+                results.push(Self::evaluate_page_matches(
+                    &page,
+                    m,
                     query,
                     prebuilt.as_ref(),
                     track_nulls,
                     metrics,
+                )?);
+                continue;
+            }
+            missing.push(m);
+        }
+
+        let (missing_ids_only, missing_full) = self
+            .page_lookup
+            .split_ids_only_pages(missing, can_project_all_ids);
+
+        if !missing_ids_only.is_empty() || !missing_full.is_empty() {
+            let page_reader = self.page_reader();
+            let ids_only_fut = page_reader::read_ids_only_pages(
+                &page_reader,
+                &missing_ids_only,
+                self.batch_size,
+                metrics,
+            );
+            let full_fut = async {
+                if missing_full.is_empty() {
+                    return Ok::<_, Error>(Vec::new());
+                }
+                self.evaluate_missing_pages(
+                    &missing_full,
+                    &page_reader,
+                    metrics,
+                    &mut |subindex, m| {
+                        Self::evaluate_page_matches(
+                            subindex,
+                            m,
+                            query,
+                            prebuilt.as_ref(),
+                            track_nulls,
+                            metrics,
+                        )
+                    },
                 )
-            })
-            .await?;
+                .await
+            };
+            let (mut ids_results, mut full_results) = futures::try_join!(ids_only_fut, full_fut)?;
+            results.append(&mut ids_results);
+            results.append(&mut full_results);
+        }
 
         // Assemble the result once. A page holds rows sorted by value, so its
         // ids are scattered across fragments; a per-page `RowAddrTreeMap`

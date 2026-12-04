@@ -1563,6 +1563,13 @@ impl WeakLanceCache {
         self.upgrade()?.capacity_bytes()
     }
 
+    /// Returns `true` if the underlying cache is still alive and active
+    /// (i.e., not a `no_cache()` instance with zero capacity).
+    pub fn is_enabled(&self) -> bool {
+        self.upgrade()
+            .is_some_and(|cache| cache.capacity_bytes() != Some(0))
+    }
+
     pub async fn get_with_key<K>(&self, cache_key: &K) -> Option<Arc<K::ValueType>>
     where
         K: CacheKey,

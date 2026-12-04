@@ -1969,15 +1969,24 @@ impl BatchDecodeStream {
             };
             let num_rows = next_task.num_rows;
             let emitted_batch_size_warning = slf.emitted_batch_size_warning.clone();
+            // When the entire request is a single small batch (e.g. a single BTree
+            // leaf page), spawning onto another worker adds thread-wakeup latency
+            // with zero decode parallelism. Decode inline instead.
+            let inline_single_batch =
+                slf.rows_remaining == 0 && slf.rows_drained == num_rows && num_rows <= 8192;
             let task = async move {
-                // Real decode work happens inside into_batch, which can block the current
-                // thread for a long time. By spawning it as a new task, we allow Tokio's
-                // worker threads to keep making progress.
-                let (batch, _data_size) = lance_core::utils::tokio::spawn(async move {
-                    next_task.into_batch(emitted_batch_size_warning)
-                })
-                .await
-                .map_err(|err| Error::wrapped(err.into()))??;
+                let (batch, _data_size) = if inline_single_batch {
+                    next_task.into_batch(emitted_batch_size_warning)?
+                } else {
+                    // Real decode work happens inside into_batch, which can block the current
+                    // thread for a long time. By spawning it as a new task, we allow Tokio's
+                    // worker threads to keep making progress.
+                    lance_core::utils::tokio::spawn(async move {
+                        next_task.into_batch(emitted_batch_size_warning)
+                    })
+                    .await
+                    .map_err(|err| Error::wrapped(err.into()))??
+                };
                 Ok(batch)
             };
             // This should be true since batch size is u32
@@ -2896,11 +2905,15 @@ async fn create_scheduler_decoder(
     let is_range_request = matches!(&requested_rows, RequestedRows::Ranges(_));
 
     let is_structural = column_infos[0].is_structural();
-    let mode = std::env::var(ENV_LANCE_STRUCTURAL_BATCH_DECODE_SPAWN_MODE);
-    let spawn_structural_batch_decode_tasks = match mode.ok().as_deref() {
-        Some("always") => true,
-        Some("never") => false,
-        _ => is_range_request,
+    let spawn_structural_batch_decode_tasks = if is_structural {
+        let mode = std::env::var(ENV_LANCE_STRUCTURAL_BATCH_DECODE_SPAWN_MODE);
+        match mode.ok().as_deref() {
+            Some("always") => true,
+            Some("never") => false,
+            _ => is_range_request && num_rows > u64::from(config.batch_size).min(8192),
+        }
+    } else {
+        false
     };
 
     let (tx, rx) = mpsc::unbounded_channel();

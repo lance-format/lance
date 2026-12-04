@@ -98,6 +98,22 @@ impl PageMatches {
         Self::new(empty_ids(), empty_ids())
     }
 
+    /// Build a match containing every row id from an `ids`-only projected page.
+    ///
+    /// Disk pages are ordered by value, so row ids may be unsorted; sort them
+    /// in place when needed so downstream `RowAddrTreeMap::from_sorted_runs`
+    /// invariants hold.
+    pub fn from_all_ids(ids: UInt64Array) -> Self {
+        let sorted = if ids.values().windows(2).all(|w| w[0] <= w[1]) {
+            ids
+        } else {
+            let mut vals = ids.values().to_vec();
+            vals.sort_unstable();
+            UInt64Array::from(vals)
+        };
+        Self::new(sorted, empty_ids())
+    }
+
     /// Row ids for which the predicate was TRUE, sorted ascending.
     pub fn selected(&self) -> &[u64] {
         self.selected.values()
@@ -1061,5 +1077,16 @@ mod tests {
             index.calculate_included_frags().unwrap(),
             RoaringBitmap::new()
         );
+    }
+
+    #[test]
+    fn test_page_matches_from_all_ids_sorts_unsorted_ids() {
+        let sorted = PageMatches::from_all_ids(UInt64Array::from(vec![1, 5, 9]));
+        assert_eq!(sorted.selected(), &[1, 5, 9]);
+        assert!(sorted.nulls().is_empty());
+
+        let unsorted = PageMatches::from_all_ids(UInt64Array::from(vec![9, 1, 5, 3]));
+        assert_eq!(unsorted.selected(), &[1, 3, 5, 9]);
+        assert!(unsorted.nulls().is_empty());
     }
 }
