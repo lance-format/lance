@@ -932,7 +932,7 @@
     if (card.collectible) {
       img.src = collectibleUrl(card);
       img.alt = card.name + "'s Lance PMC collectible card";
-      img.style.height = Math.min(window.innerHeight * 0.75, width / 1.6 * 1.35) + "px";
+      img.style.height = width / 1.6 + "px";   // the card's height, so nothing below it moves
     }
     showCollectible(false);
     render($("[data-lc-front]"), card, "front", width);
@@ -985,7 +985,7 @@
     $("[data-lc-collectible]").hidden = !on;
     $("[data-lc-prev]").hidden = !on;
     $("[data-lc-next]").hidden = on;
-    $("[data-lc-hint]").textContent = on ? "Their PMC announcement card" : "Click the card to turn it over";
+    $("[data-lc-hint]").textContent = on ? "Your PMC collectible card" : "Click the card to turn it over";
   }
   function close() {
     var modal = $("[data-lc-modal]");
