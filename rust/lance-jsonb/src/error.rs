@@ -29,6 +29,7 @@ pub enum ParseErrorCode {
     ObjectDuplicateKey(String),
     ObjectKeyInvalidNumber,
     ObjectKeyInvalidCharacter,
+    RecursionLimitExceeded,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -69,6 +70,7 @@ impl Display for ParseErrorCode {
             Self::ObjectKeyInvalidCharacter => {
                 f.write_str("object attribute name cannot be invalid character")
             }
+            Self::RecursionLimitExceeded => f.write_str("recursion limit exceeded"),
         }
     }
 }
