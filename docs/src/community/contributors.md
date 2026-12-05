@@ -1,21 +1,22 @@
 ---
 template: contributors.html
 title: Contributor Roster
-description: Everyone who has landed a change in Lance, from first-time contributors to maintainers and PMC members, each with a contributor card.
+description: A contributor card for everyone on the Lance record, from first-time contributors to maintainers and PMC members.
 ---
 
 # Contributor Roster
 
-Everyone who has landed a change in Lance or one of its [subprojects](./index.md#subprojects) has a contributor card here,
-from first-time contributors to [maintainers](./maintainers.md) and [PMC members](./pmc.md),
-numbered in the order they first showed up.
-Cards are built from the public history of [lance-format/lance](https://github.com/lance-format/lance)
-and every subproject and incubating subproject listed in the [governance](./index.md#subprojects) page,
-and are updated each time the site is published.
-<span data-lc-summary></span>
+Everyone who has made a contribution to Lance is a contributor, and a contribution is not limited to code:
+adopting Lance, reporting bugs, reviewing code, giving talks, organizing events, design and documentation all count.
+See [Lance Community Governance](./index.md#contributors) for everything that counts, and for what each tier means.
 
-Code is only one kind of contribution. See [Lance Community Governance](./index.md#contributors)
-for everything that counts, and for what each tier means.
+This roster has a card for every contributor on the public record: everyone who has landed a change in Lance
+or one of its [subprojects](./index.md#subprojects), and every [maintainer](./maintainers.md) and [PMC member](./pmc.md),
+numbered in the order they first showed up.
+Cards are built from the public history of [lance-format/lance](https://github.com/lance-format/lance),
+every subproject and incubating subproject listed on the [governance](./index.md#subprojects) page,
+and the Maintainer and PMC rosters, and are updated each time the site is published.
+<span data-lc-summary></span>
 
 ## Titles
 
@@ -72,5 +73,5 @@ Every card carries a title for the part of Lance its owner's changes land in mos
 
 ## Your Card
 
-Your card appears once your first change is merged; see [Contributing](./contributing.md) to get started.
+Your card appears once your first change is merged, or when you join the Maintainer or PMC roster; see [Contributing](./contributing.md) to get started.
 To correct or remove your card, [open an issue](https://github.com/lance-format/lance/issues/new?title=Contributor+card%3A+&body=GitHub+login%3A+).

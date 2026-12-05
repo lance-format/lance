@@ -4,7 +4,7 @@
 Reads the full git history of lance-format/lance and of every subproject and
 incubating subproject listed on the governance page (cloned into
 docs/.cache/repos/), and writes one JSON file with a card for everyone who has
-landed a change in any of them: numbered in the order they first
+landed a change in any of them, and for every maintainer and PMC member: numbered in the order they first
 showed up, titled by the part of Lance they work on most, and tagged with their
 governance tier (Contributor, Maintainer or PMC) from the rosters in
 `docs/src/community/`.
@@ -426,6 +426,37 @@ def change(c):
     return ch
 
 
+def roster_cards(tiers, info, joined, extras, carded):
+    """Cards for maintainers and PMC members with no commits, so every roster
+    handle links to a card. They are numbered by when they joined the roster."""
+    cards = []
+    for h, tier in tiers.items():
+        if h in carded or h in EXCLUDE:
+            continue
+        extra = extras.get(h, {})
+        dates = [joined[k] for k in ((h, "maintainer"), (h, "pmc")) if k in joined]
+        cards.append({
+            "id": h, "login": h,
+            "name": extra.get("name") or info[h]["name"],
+            "tier": tier,
+            "affiliation": extra.get("company") or info[h]["affiliation"],
+            "job": extra.get("title", ""),
+            "chibi": extra.get("chibi", ""),
+            "logo": extra.get("logo") or DEFAULT_LOGOS.get(info[h]["affiliation"], ""),
+            "collectible": extra.get("card", ""),
+            "maintainerDate": extra.get("maintainer") or joined.get((h, "maintainer"), ("",))[0],
+            "pmcDate": extra.get("pmc") or joined.get((h, "pmc"), ("",))[0],
+            "founding": extra.get("founding", bool(joined.get((h, tier), ("", False))[1])),
+            "roles": extra.get("roles") or info[h]["roles"],
+            "title": BANNER,
+            "since": "",
+            "first": min(d[2] for d in dates) if dates else dt.date.today().isoformat(),
+            "commits": 0, "releases": [], "areas": {}, "places": [],
+            "firstChange": None, "changes": [],
+        })
+    return cards
+
+
 def build(repo, out, fetch=True, subs=True):
     tiers, info = rosters()
     joined = roster_dates(repo, list(tiers))
@@ -513,32 +544,7 @@ def build(repo, out, fetch=True, subs=True):
             "changes": [change(c) for c in reversed(cs[-60:])],
         })
 
-    carded = {c["login"] for c in cards if c["login"]}
-    for h, tier in tiers.items():
-        if h in carded or h in EXCLUDE:
-            continue
-        extra = extras.get(h, {})
-        dates = [joined[k] for k in ((h, "maintainer"), (h, "pmc")) if k in joined]
-        cards.append({
-            "id": h, "login": h,
-            "name": extra.get("name") or info[h]["name"],
-            "tier": tier,
-            "affiliation": extra.get("company") or info[h]["affiliation"],
-            "job": extra.get("title", ""),
-            "chibi": extra.get("chibi", ""),
-            "logo": extra.get("logo") or DEFAULT_LOGOS.get(info[h]["affiliation"], ""),
-            "collectible": extra.get("card", ""),
-            "maintainerDate": extra.get("maintainer") or joined.get((h, "maintainer"), ("",))[0],
-            "pmcDate": extra.get("pmc") or joined.get((h, "pmc"), ("",))[0],
-            "founding": extra.get("founding", bool(joined.get((h, tier), ("", False))[1])),
-            "roles": extra.get("roles") or info[h]["roles"],
-            "title": BANNER,
-            "since": "",
-            # numbered by when they joined the roster, the day they showed up
-            "first": min(d[2] for d in dates) if dates else dt.date.today().isoformat(),
-            "commits": 0, "releases": [], "areas": {}, "places": [],
-            "firstChange": None, "changes": [],
-        })
+    cards += roster_cards(tiers, info, joined, extras, {c["login"] for c in cards if c["login"]})
 
     if fetch:
         fetch_avatars(cards, COMMUNITY / "avatars")

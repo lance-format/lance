@@ -16,7 +16,7 @@ Adopting Lance in personal or company projects, providing bug reports and featur
 organizing or planning community gatherings, giving talks, creating and assisting in branding and design,
 writing documentation, and many other activities are all counted as contributions.
 
-All contributions, regardless of form, are valued and greatly appreciated. Everyone who has landed a change has a card on the [Contributor Roster](./contributors.md).
+All contributions, regardless of form, are valued and greatly appreciated. Everyone who has landed a change, and every maintainer and PMC member, has a card on the [Contributor Roster](./contributors.md).
 It is entirely possible to advance through the governance tiers without writing code.
 
 ### Maintainers

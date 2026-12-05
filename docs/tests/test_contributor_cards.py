@@ -67,6 +67,40 @@ class SubprojectTests(unittest.TestCase):
         self.assertNotIn("lance", names)
 
 
+class RosterTests(unittest.TestCase):
+    def test_ecosystem_roles_come_from_both_rosters_without_links(self):
+        tiers, info = cards.rosters()
+        self.assertEqual(tiers["walterddr"], "maintainer")
+        self.assertIn("Apache Flink Committer", info["walterddr"]["roles"])   # maintainers.md
+        self.assertIn("Apache OpenDAL PMC Chair", info["xuanwo"]["roles"])     # pmc.yaml
+        self.assertNotIn("](", info["xuanwo"]["roles"])
+
+    def test_roster_members_without_commits_get_a_card(self):
+        tiers = {"carded": "pmc", "newpmc": "pmc", "founder": "maintainer"}
+        info = {
+            "carded": {"name": "Has Commits", "affiliation": "", "roles": ""},
+            "newpmc": {"name": "New Member", "affiliation": "LanceDB", "roles": "Apache Foo PMC Member"},
+            "founder": {"name": "Day One", "affiliation": "Acme", "roles": ""},
+        }
+        joined = {
+            ("newpmc", "maintainer"): ("NOV 2025", True, "2025-11-17"),
+            ("newpmc", "pmc"): ("NOV 2026", False, "2026-11-09"),
+            ("founder", "maintainer"): ("NOV 2025", True, "2025-11-17"),
+        }
+        extras = {"founder": {"founding": False}}
+        made = {c["id"]: c for c in cards.roster_cards(tiers, info, joined, extras, carded={"carded"})}
+
+        self.assertEqual(set(made), {"newpmc", "founder"})
+        pmc = made["newpmc"]
+        self.assertEqual((pmc["title"], pmc["commits"], pmc["changes"]), (cards.BANNER, 0, []))
+        self.assertEqual(pmc["first"], "2025-11-17")   # numbered by when they joined a roster
+        self.assertEqual((pmc["maintainerDate"], pmc["pmcDate"]), ("NOV 2025", "NOV 2026"))
+        self.assertFalse(pmc["founding"])              # founding only counts for their current tier
+        self.assertEqual(pmc["roles"], "Apache Foo PMC Member")
+        self.assertEqual(pmc["logo"], "cards/lancedb.svg")
+        self.assertFalse(made["founder"]["founding"])  # cards.yaml opt-out
+
+
 class RosterLinkTests(unittest.TestCase):
     def test_handles_in_the_roster_link_to_cards(self):
         markdown = "\n".join([
