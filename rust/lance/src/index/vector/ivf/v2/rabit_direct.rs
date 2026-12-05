@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 //! Zero-copy, intra-partition parallel direct search for native `IVF_RQ`
-//! (`IVFIndex<FlatIndex, RabitQuantizer>`) when small columns live in the
-//! resident store and codes are cached as code-only entries or sign planes.
+//! (`IVFIndex<FlatIndex, RabitQuantizer>`), supporting both resident-column
+//! (`EntryColumns::Codes`) and non-resident (`EntryColumns::All`) storage.
 
 use std::cell::RefCell;
 use std::collections::{BinaryHeap, HashMap};
@@ -22,8 +22,9 @@ use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
 use lance_core::{Error, ROW_ID, Result};
 use lance_index::metrics::{IndexTimer, IndexTiming, MetricsCollector};
 use lance_index::prefilter::PreFilter;
+use lance_index::vector::bq::builder::RabitQuantizer;
 use lance_index::vector::bq::partition_codes::{PartitionCodes, PartitionCodesKey};
-use lance_index::vector::bq::planes::PlaneBatch;
+use lance_index::vector::bq::planes::{EntryColumns, PlaneBatch};
 use lance_index::vector::bq::storage::{
     RABIT_BLOCKED_EX_CODE_COLUMN, RABIT_CODE_COLUMN, RabitDistCalculator, f32_to_ordered_u32,
 };
@@ -31,6 +32,7 @@ use lance_index::vector::bq::transform::{
     ADD_FACTORS_COLUMN, ERROR_FACTORS_COLUMN, EX_ADD_FACTORS_COLUMN, EX_SCALE_FACTORS_COLUMN,
     SCALE_FACTORS_COLUMN,
 };
+use lance_index::vector::flat::index::FlatIndex;
 use lance_index::vector::graph::{OrderedFloat, OrderedNode};
 use lance_index::vector::storage::{
     ExIndex, GatherPlan, GatheredRabitEx, OriginLatencyClass, PlaneSource, RabitRawQueryContext,
@@ -44,7 +46,8 @@ use tracing::info;
 use super::rabit_scan::RabitIndex;
 use super::{
     GLOBAL_TOPK_CHUNK_BYTES, GLOBAL_TOPK_CHUNK_MAX_PARTITIONS, IO_TYPE_LOAD_VECTOR_PART,
-    TRACE_IO_EVENTS, global_heap_to_batch, merge_topk_heaps, rotated_partition_centroid_slice,
+    IVFPartitionKey, PartitionEntry, TRACE_IO_EVENTS, global_heap_to_batch, merge_topk_heaps,
+    rotated_partition_centroid_slice,
 };
 
 /// Row count below which scoring runs inline on the current task rather than
@@ -66,6 +69,13 @@ const MIN_TWO_STAGE_EX_CODE_BYTES: usize = 256;
 /// all available cores while high-concurrency workloads avoid oversubscribing
 /// the CPU pool.
 static ACTIVE_DIRECT_SEARCHES: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+static DIRECT_SINGLE_HITS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static DIRECT_BATCH_HITS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static CONSTRAINED_TWO_STAGE_HITS: AtomicUsize = AtomicUsize::new(0);
 
 struct ActiveSearchGuard {
     active: usize,
@@ -111,6 +121,7 @@ fn with_tl_u8_scratch<R>(f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
 
 enum CodeSource {
     Partition(Arc<PartitionCodes>),
+    FullPartition(Arc<PartitionEntry<FlatIndex, RabitQuantizer>>),
     SignPlane(Arc<PlaneBatch>),
 }
 
@@ -118,8 +129,17 @@ impl CodeSource {
     fn batch(&self) -> &RecordBatch {
         match self {
             Self::Partition(codes) => &codes.0,
+            Self::FullPartition(entry) => entry.storage.batch(),
             Self::SignPlane(plane) => &plane.0,
         }
+    }
+
+    fn has_full_ex_codes(&self) -> bool {
+        matches!(self, Self::Partition(_) | Self::FullPartition(_))
+            && self
+                .batch()
+                .column_by_name(RABIT_BLOCKED_EX_CODE_COLUMN)
+                .is_some()
     }
 }
 
@@ -131,7 +151,31 @@ struct LoadedDirectPart {
     translated_row_ids: Option<Arc<TranslatedRowAddresses>>,
 }
 
-struct ResidentSlices<'a> {
+impl LoadedDirectPart {
+    fn num_rows(&self) -> usize {
+        self.codes.batch().num_rows()
+    }
+
+    fn has_tombstones(&self) -> bool {
+        match &self.codes {
+            CodeSource::FullPartition(entry) => entry.storage.sign_rows_may_have_tombstones(),
+            CodeSource::Partition(_) | CodeSource::SignPlane(_) => {
+                self.translated_row_ids.is_some()
+            }
+        }
+    }
+}
+
+fn resolve_resident(handle: Option<&ResidentColumns>) -> Result<Option<&ResidentColumnStore>> {
+    match handle {
+        Some(h) => Ok(Some(h.loaded_store().ok_or_else(|| {
+            Error::internal("resident store unloaded during direct search")
+        })?)),
+        None => Ok(None),
+    }
+}
+
+struct SmallColSlices<'a> {
     row_ids: &'a [u64],
     add_factors: &'a [f32],
     scale_factors: &'a [f32],
@@ -140,40 +184,93 @@ struct ResidentSlices<'a> {
     ex_scale_factors: Option<&'a [f32]>,
 }
 
-fn resident_slices<'a>(
-    store: &'a ResidentColumnStore,
-    row_range: Range<usize>,
-    translated: Option<&'a TranslatedRowAddresses>,
-) -> Result<ResidentSlices<'a>> {
-    let row_ids: &'a [u64] = match translated {
-        Some(t) => t.0.values().as_ref(),
-        None => {
+fn batch_f32_col<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a [f32]> {
+    Ok(batch
+        .column_by_name(name)
+        .ok_or_else(|| Error::internal(format!("partition batch missing {name}")))?
+        .as_primitive::<Float32Type>()
+        .values())
+}
+
+fn opt_batch_f32_col<'a>(batch: &'a RecordBatch, name: &str) -> Option<&'a [f32]> {
+    batch
+        .column_by_name(name)
+        .map(|col| col.as_primitive::<Float32Type>().values().as_ref())
+}
+
+fn small_col_slices<'a>(
+    resident: Option<&'a ResidentColumnStore>,
+    part: &'a LoadedDirectPart,
+) -> Result<SmallColSlices<'a>> {
+    // A full cached partition entry (`EntryColumns::All`) already holds its
+    // own normalized, FRI-remapped small columns directly inside its batch.
+    if let CodeSource::FullPartition(entry) = &part.codes {
+        let batch = entry.storage.batch();
+        let row_ids = batch
+            .column_by_name(ROW_ID)
+            .ok_or_else(|| Error::internal("full partition batch missing _rowid"))?
+            .as_primitive::<UInt64Type>()
+            .values();
+        return Ok(SmallColSlices {
+            row_ids,
+            add_factors: batch_f32_col(batch, ADD_FACTORS_COLUMN)?,
+            scale_factors: batch_f32_col(batch, SCALE_FACTORS_COLUMN)?,
+            error_factors: opt_batch_f32_col(batch, ERROR_FACTORS_COLUMN),
+            ex_add_factors: opt_batch_f32_col(batch, EX_ADD_FACTORS_COLUMN),
+            ex_scale_factors: opt_batch_f32_col(batch, EX_SCALE_FACTORS_COLUMN),
+        });
+    }
+
+    if let Some(store) = resident {
+        let row_range = part.row_range.clone();
+        let row_ids: &'a [u64] = match part.translated_row_ids.as_deref() {
+            Some(t) => t.0.values().as_ref(),
+            None => {
+                let arr = store
+                    .column_values(ROW_ID)
+                    .ok_or_else(|| Error::internal("resident store missing _rowid"))?
+                    .as_primitive::<UInt64Type>();
+                &arr.values()[row_range.clone()]
+            }
+        };
+        let f32_slice = |name: &str| -> Result<&'a [f32]> {
             let arr = store
-                .column_values(ROW_ID)
-                .ok_or_else(|| Error::internal("resident store missing _rowid"))?
-                .as_primitive::<UInt64Type>();
-            &arr.values()[row_range.clone()]
-        }
+                .column_values(name)
+                .ok_or_else(|| Error::internal(format!("resident store missing {name}")))?
+                .as_primitive::<Float32Type>();
+            Ok(&arr.values()[row_range.clone()])
+        };
+        let opt_f32_slice = |name: &str| -> Option<&'a [f32]> {
+            store
+                .column_values(name)
+                .map(|col| &col.as_primitive::<Float32Type>().values()[row_range.clone()])
+        };
+        return Ok(SmallColSlices {
+            row_ids,
+            add_factors: f32_slice(ADD_FACTORS_COLUMN)?,
+            scale_factors: f32_slice(SCALE_FACTORS_COLUMN)?,
+            error_factors: opt_f32_slice(ERROR_FACTORS_COLUMN),
+            ex_add_factors: opt_f32_slice(EX_ADD_FACTORS_COLUMN),
+            ex_scale_factors: opt_f32_slice(EX_SCALE_FACTORS_COLUMN),
+        });
+    }
+
+    let batch = part.codes.batch();
+    let row_ids: &'a [u64] = match part.translated_row_ids.as_deref() {
+        Some(t) => t.0.values().as_ref(),
+        None => batch
+            .column_by_name(ROW_ID)
+            .ok_or_else(|| Error::internal("plane batch missing _rowid"))?
+            .as_primitive::<UInt64Type>()
+            .values(),
     };
-    let f32_slice = |name: &str| -> Result<&'a [f32]> {
-        let arr = store
-            .column_values(name)
-            .ok_or_else(|| Error::internal(format!("resident store missing {name}")))?
-            .as_primitive::<Float32Type>();
-        Ok(&arr.values()[row_range.clone()])
-    };
-    let opt_f32_slice = |name: &str| -> Option<&'a [f32]> {
-        store
-            .column_values(name)
-            .map(|col| &col.as_primitive::<Float32Type>().values()[row_range.clone()])
-    };
-    Ok(ResidentSlices {
+    Ok(SmallColSlices {
         row_ids,
-        add_factors: f32_slice(ADD_FACTORS_COLUMN)?,
-        scale_factors: f32_slice(SCALE_FACTORS_COLUMN)?,
-        error_factors: opt_f32_slice(ERROR_FACTORS_COLUMN),
-        ex_add_factors: opt_f32_slice(EX_ADD_FACTORS_COLUMN),
-        ex_scale_factors: opt_f32_slice(EX_SCALE_FACTORS_COLUMN),
+        add_factors: batch_f32_col(batch, ADD_FACTORS_COLUMN)?,
+        scale_factors: batch_f32_col(batch, SCALE_FACTORS_COLUMN)?,
+        error_factors: opt_batch_f32_col(batch, ERROR_FACTORS_COLUMN),
+        ex_add_factors: opt_batch_f32_col(batch, EX_ADD_FACTORS_COLUMN),
+        ex_scale_factors: opt_batch_f32_col(batch, EX_SCALE_FACTORS_COLUMN),
     })
 }
 
@@ -213,15 +310,11 @@ fn make_calculator<'a>(
     index: &'a RabitIndex,
     raw_query: &'a RabitRawQueryContext,
     part: &'a LoadedDirectPart,
-    resident: &'a ResidentColumnStore,
+    resident: Option<&'a ResidentColumnStore>,
     approx_mode: ApproxMode,
     need_ex: bool,
 ) -> Result<(RabitDistCalculator<'a>, &'a [u64], bool)> {
-    let slices = resident_slices(
-        resident,
-        part.row_range.clone(),
-        part.translated_row_ids.as_deref(),
-    )?;
+    let slices = small_col_slices(resident, part)?;
     let codes = code_slices(part.codes.batch(), need_ex)?;
     let rotated_centroid =
         rotated_partition_centroid_slice(index.rq_search_cache.as_deref(), part.partition_id);
@@ -241,7 +334,7 @@ fn make_calculator<'a>(
         slices.ex_scale_factors,
         approx_mode,
     );
-    Ok((calc, slices.row_ids, part.translated_row_ids.is_some()))
+    Ok((calc, slices.row_ids, part.has_tombstones()))
 }
 
 /// Synchronous warm-hit lookup for a single partition, avoiding async future
@@ -252,8 +345,45 @@ fn try_load_direct_part_immediate(
     partition_id: usize,
     dist_q_c: f32,
     sign_only: bool,
+    resident_enabled: bool,
     metrics: &dyn MetricsCollector,
 ) -> Option<LoadedDirectPart> {
+    if !resident_enabled {
+        let part_key = IVFPartitionKey::<FlatIndex, RabitQuantizer>::new(partition_id);
+        if let Some(entry) = index.index_cache.try_get_immediate_with_key(&part_key) {
+            metrics.record_index_cache_hit();
+            return Some(LoadedDirectPart {
+                partition_id,
+                dist_q_c,
+                row_range: index.storage.partition_row_range(partition_id),
+                codes: CodeSource::FullPartition(entry),
+                translated_row_ids: None,
+            });
+        }
+        if !sign_only {
+            return None;
+        }
+        let translated_row_ids = if index.storage.is_remapped() {
+            Some(
+                index
+                    .storage
+                    .try_get_translated_row_ids_immediate(partition_id)?,
+            )
+        } else {
+            None
+        };
+        let plane_key = index.storage.plane_key(partition_id, 0);
+        let plane = index.raw_cache.try_get_immediate_with_key(&plane_key)?;
+        metrics.record_index_cache_hit();
+        return Some(LoadedDirectPart {
+            partition_id,
+            dist_q_c,
+            row_range: index.storage.partition_row_range(partition_id),
+            codes: CodeSource::SignPlane(plane),
+            translated_row_ids,
+        });
+    }
+
     let translated_row_ids = if index.storage.is_remapped() {
         Some(
             index
@@ -293,12 +423,80 @@ async fn load_direct_part(
     partition_id: usize,
     dist_q_c: f32,
     sign_only: bool,
-    resident: &ResidentColumnStore,
+    resident: Option<&ResidentColumnStore>,
     metrics: &dyn MetricsCollector,
 ) -> Result<LoadedDirectPart> {
-    let _stage_timer = IndexTimer::new(metrics, IndexTiming::PartitionLoad);
     let row_range = index.storage.partition_row_range(partition_id);
     let io_stats = metrics.io_stats();
+
+    if resident.is_none() {
+        let part_key = IVFPartitionKey::<FlatIndex, RabitQuantizer>::new(partition_id);
+        if sign_only {
+            let _stage_timer = IndexTimer::new(metrics, IndexTiming::PartitionLoad);
+            if let Some(entry) = index.index_cache.get_with_key(&part_key).await {
+                metrics.record_index_cache_hit();
+                return Ok(LoadedDirectPart {
+                    partition_id,
+                    dist_q_c,
+                    row_range,
+                    codes: CodeSource::FullPartition(entry),
+                    translated_row_ids: None,
+                });
+            }
+            let plane_key = index.storage.plane_key(partition_id, 0);
+            let was_cached = index.raw_cache.peek_resident_with_key(&plane_key).await;
+            let plane = index
+                .storage
+                .load_plane_entry(partition_id, 0, &index.raw_cache, io_stats)
+                .await?;
+            if was_cached {
+                metrics.record_index_cache_hit();
+            } else {
+                metrics.record_index_cache_miss();
+                info!(
+                    target: TRACE_IO_EVENTS,
+                    r#type = IO_TYPE_LOAD_VECTOR_PART,
+                    index_type = "ivf",
+                    part_id = partition_id
+                );
+                metrics.record_part_load();
+            }
+            let translated_row_ids = if index.storage.is_remapped() {
+                let raw_row_ids = plane
+                    .0
+                    .column_by_name(ROW_ID)
+                    .ok_or_else(|| Error::internal("sign plane missing _rowid"))?
+                    .as_primitive::<UInt64Type>();
+                index
+                    .storage
+                    .load_translated_row_ids(partition_id, raw_row_ids.values())
+                    .await?
+            } else {
+                None
+            };
+            return Ok(LoadedDirectPart {
+                partition_id,
+                dist_q_c,
+                row_range,
+                codes: CodeSource::SignPlane(plane),
+                translated_row_ids,
+            });
+        }
+
+        // Full partition load under `EntryColumns::All` reuses `IVFPartitionKey`
+        // in `index.index_cache` and records its own PartitionLoad timing/metrics.
+        let entry = index.load_partition(partition_id, true, metrics).await?;
+        return Ok(LoadedDirectPart {
+            partition_id,
+            dist_q_c,
+            row_range,
+            codes: CodeSource::FullPartition(entry),
+            translated_row_ids: None,
+        });
+    }
+
+    let resident = resident.expect("checked Some above");
+    let _stage_timer = IndexTimer::new(metrics, IndexTiming::PartitionLoad);
 
     let codes = if sign_only {
         let key = PartitionCodesKey {
@@ -387,23 +585,23 @@ async fn search_rabit_constrained_two_stage(
     heap_capacity: usize,
     max_scoring_tasks: usize,
     mask: Option<Arc<RowAddrMask>>,
-    resident_handle: ResidentColumns,
+    resident_handle: Option<ResidentColumns>,
     metrics: Arc<dyn MetricsCollector>,
 ) -> Result<BinaryHeap<OrderedNode<u64>>> {
     let mut heap = BinaryHeap::<OrderedNode<u64>>::with_capacity(heap_capacity);
     let query_lower = query.lower_bound.unwrap_or(f32::MIN);
     let query_upper = query.upper_bound.unwrap_or(f32::MAX);
+    let resident_enabled = resident_handle.is_some();
 
     for (partition_id, dist_q_c) in non_empty {
-        let resident = resident_handle
-            .loaded_store()
-            .ok_or_else(|| Error::internal("resident store unloaded during direct search"))?;
+        let resident = resolve_resident(resident_handle.as_ref())?;
         let part = Arc::new(
             if let Some(hit) = try_load_direct_part_immediate(
                 &index,
                 partition_id,
                 dist_q_c,
                 true,
+                resident_enabled,
                 metrics.as_ref(),
             ) {
                 hit
@@ -419,7 +617,7 @@ async fn search_rabit_constrained_two_stage(
                 .await?
             },
         );
-        let n = part.row_range.len();
+        let n = part.num_rows();
         if n == 0 {
             continue;
         }
@@ -466,9 +664,7 @@ async fn search_rabit_constrained_two_stage(
             spawn_cpu(move || -> Result<Vec<(f32, f32, u32, u64)>> {
                 metrics_clone.record_timing(IndexTiming::CpuQueueWait, queued.elapsed());
                 let _search_timer = IndexTimer::new(metrics_clone.as_ref(), IndexTiming::Search);
-                let store = res_clone
-                    .loaded_store()
-                    .ok_or_else(|| Error::internal("resident store unloaded during sign stage"))?;
+                let store = resolve_resident(res_clone.as_ref())?;
                 let mut out = Vec::new();
                 with_tl_u8_scratch(|u8_scratch| -> Result<()> {
                     let (calc, row_ids, has_tombstones) = make_calculator(
@@ -515,9 +711,7 @@ async fn search_rabit_constrained_two_stage(
                     metrics_clone.record_timing(IndexTiming::CpuQueueWait, queued.elapsed());
                     let _search_timer =
                         IndexTimer::new(metrics_clone.as_ref(), IndexTiming::Search);
-                    let store = res_clone.loaded_store().ok_or_else(|| {
-                        Error::internal("resident store unloaded during sign stage")
-                    })?;
+                    let store = resolve_resident(res_clone.as_ref())?;
                     let mut out = Vec::new();
                     with_tl_u8_scratch(|u8_scratch| -> Result<()> {
                         let (calc, row_ids, has_tombstones) = make_calculator(
@@ -570,16 +764,10 @@ async fn search_rabit_constrained_two_stage(
             survivors.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
         }
 
-        // Fast path: if Stage 1 already hit a full cached `PartitionCodes`
-        // entry, score survivors directly from its in-memory ex-codes without
-        // issuing any origin or plane gather I/O. Offload large loops to CPU pool.
-        if matches!(part.codes, CodeSource::Partition(_))
-            && part
-                .codes
-                .batch()
-                .column_by_name(RABIT_BLOCKED_EX_CODE_COLUMN)
-                .is_some()
-        {
+        // Fast path: if Stage 1 already hit a full cached partition entry
+        // (`PartitionCodes` or `FullPartition`), score survivors directly from
+        // its in-memory ex-codes without issuing any origin or plane gather I/O.
+        if part.codes.has_full_ex_codes() {
             if survivors.len() > DIRECT_INLINE_ROWS {
                 let idx_clone = index.clone();
                 let rq_clone = raw_query.clone();
@@ -591,9 +779,7 @@ async fn search_rabit_constrained_two_stage(
                     metrics_clone.record_timing(IndexTiming::CpuQueueWait, queued.elapsed());
                     let _search_timer =
                         IndexTimer::new(metrics_clone.as_ref(), IndexTiming::Search);
-                    let store = res_clone
-                        .loaded_store()
-                        .ok_or_else(|| Error::internal("resident store unloaded"))?;
+                    let store = resolve_resident(res_clone.as_ref())?;
                     let (calc, _, _) = make_calculator(
                         &idx_clone,
                         &rq_clone,
@@ -708,13 +894,30 @@ async fn search_rabit_constrained_two_stage(
                     .as_fixed_size_list();
                 let row_bytes = ex_fsl.value_length() as usize;
                 let ex_bytes = ex_fsl.values().as_primitive::<UInt8Type>().values();
+                let batch_ex_factors = if resident.is_none() {
+                    Some((
+                        batch_f32_col(whole_batch, EX_ADD_FACTORS_COLUMN)?,
+                        batch_f32_col(whole_batch, EX_SCALE_FACTORS_COLUMN)?,
+                    ))
+                } else {
+                    None
+                };
                 for &(lb, binary_ip, local_id, rid) in &survivors[cursor..] {
                     if heap.len() >= heap_capacity && heap.peek().is_some_and(|w| lb >= w.dist.0) {
                         break;
                     }
                     let ex_pos = local_id as usize;
                     let ex_row = &ex_bytes[ex_pos * row_bytes..(ex_pos + 1) * row_bytes];
-                    let exact_dist = calc.exact_distance_with_ex_code(ex_pos, binary_ip, ex_row);
+                    let exact_dist = if let Some((ex_add, ex_scale)) = batch_ex_factors {
+                        calc.exact_distance_with_ex_code_and_factors(
+                            binary_ip,
+                            ex_row,
+                            ex_add[ex_pos],
+                            ex_scale[ex_pos],
+                        )
+                    } else {
+                        calc.exact_distance_with_ex_code(ex_pos, binary_ip, ex_row)
+                    };
                     if exact_dist < query_lower || exact_dist >= query_upper {
                         continue;
                     }
@@ -786,6 +989,14 @@ async fn search_rabit_constrained_two_stage(
                 .as_fixed_size_list();
             let row_bytes = ex_fsl.value_length() as usize;
             let ex_bytes = ex_fsl.values().as_primitive::<UInt8Type>().values();
+            let batch_ex_factors = if resident.is_none() {
+                Some((
+                    batch_f32_col(&ex_batch, EX_ADD_FACTORS_COLUMN)?,
+                    batch_f32_col(&ex_batch, EX_SCALE_FACTORS_COLUMN)?,
+                ))
+            } else {
+                None
+            };
 
             for (compact_idx, &(local_id, lb, binary_ip, rid)) in batch_rows.iter().enumerate() {
                 if heap.len() >= heap_capacity && heap.peek().is_some_and(|w| lb >= w.dist.0) {
@@ -796,8 +1007,16 @@ async fn search_rabit_constrained_two_stage(
                     ExIndex::Identity => local_id as usize,
                 };
                 let ex_row = &ex_bytes[ex_pos * row_bytes..(ex_pos + 1) * row_bytes];
-                let exact_dist =
-                    calc.exact_distance_with_ex_code(local_id as usize, binary_ip, ex_row);
+                let exact_dist = if let Some((ex_add, ex_scale)) = batch_ex_factors {
+                    calc.exact_distance_with_ex_code_and_factors(
+                        binary_ip,
+                        ex_row,
+                        ex_add[ex_pos],
+                        ex_scale[ex_pos],
+                    )
+                } else {
+                    calc.exact_distance_with_ex_code(local_id as usize, binary_ip, ex_row)
+                };
                 if exact_dist < query_lower || exact_dist >= query_upper {
                     continue;
                 }
@@ -880,19 +1099,23 @@ pub(super) async fn search_rabit_direct(
             stream::once(async move { Ok(empty) }),
         ))));
     }
-    if pre_filter.needs_partition_row_ids()
-        || (!pre_filter.is_empty() && !pre_filter.is_mask_equivalent())
-    {
+    if !pre_filter.is_empty() && !pre_filter.is_mask_equivalent() {
         return Ok(None);
     }
 
     let Some(raw_query) = index.prepare_rq_raw_query_context(&query.key)? else {
         return Ok(None);
     };
-    let resident_handle = index.storage.resident_columns().clone();
-    if resident_handle.loaded_store().is_none() {
-        return Ok(None);
-    }
+    let resident_handle = if index.storage.entry_columns() == EntryColumns::Codes {
+        let handle = index.storage.resident_columns().clone();
+        if handle.loaded_store().is_none() {
+            return Ok(None);
+        }
+        Some(handle)
+    } else {
+        None
+    };
+    let resident_enabled = resident_handle.is_some();
 
     // Validate partition bounds and filter out empty partitions up front.
     let num_partitions = index.storage.ivf().num_partitions();
@@ -931,6 +1154,7 @@ pub(super) async fn search_rabit_direct(
         && index
             .raw_cache
             .capacity_bytes()
+            .or_else(|| index.index_cache.capacity_bytes())
             .is_some_and(|cap| cap > 0 && estimated_aux_bytes > cap);
 
     let _active_guard = ActiveSearchGuard::enter();
@@ -942,6 +1166,8 @@ pub(super) async fn search_rabit_direct(
     };
 
     let heap = if cache_constrained {
+        #[cfg(test)]
+        CONSTRAINED_TWO_STAGE_HITS.fetch_add(1, Ordering::Relaxed);
         search_rabit_constrained_two_stage(
             index.clone(),
             query.clone(),
@@ -970,6 +1196,7 @@ pub(super) async fn search_rabit_direct(
                 part_id,
                 dist_q_c,
                 sign_only,
+                resident_enabled,
                 metrics.as_ref(),
             );
             if hit.is_none() {
@@ -993,7 +1220,7 @@ pub(super) async fn search_rabit_direct(
                 need_ex,
                 max_scoring_tasks,
                 &mask,
-                &resident_handle,
+                resident_handle.as_ref(),
                 &metrics,
             )
             .await?;
@@ -1007,7 +1234,8 @@ pub(super) async fn search_rabit_direct(
                     )
                 } else {
                     0
-                };
+                }
+                + if resident_enabled { 0 } else { 28 };
             let chunk_bytes = *GLOBAL_TOPK_CHUNK_BYTES;
             let prepare_parallelism = get_num_compute_intensive_cpus().max(1);
 
@@ -1031,9 +1259,7 @@ pub(super) async fn search_rabit_direct(
                     }
                 }
                 if miss_positions.len() <= 1 {
-                    let resident = resident_handle
-                        .loaded_store()
-                        .ok_or_else(|| Error::internal("resident store unloaded"))?;
+                    let resident = resolve_resident(resident_handle.as_ref())?;
                     for (offset, (part_id, dist_q_c)) in miss_positions {
                         let loaded = load_direct_part(
                             &index,
@@ -1053,9 +1279,7 @@ pub(super) async fn search_rabit_direct(
                             let res = resident_handle.clone();
                             let met = metrics.clone();
                             async move {
-                                let store = res
-                                    .loaded_store()
-                                    .ok_or_else(|| Error::internal("resident store unloaded"))?;
+                                let store = resolve_resident(res.as_ref())?;
                                 let loaded = load_direct_part(
                                     &idx,
                                     part_id,
@@ -1097,7 +1321,7 @@ pub(super) async fn search_rabit_direct(
                     need_ex,
                     max_scoring_tasks,
                     &mask,
-                    &resident_handle,
+                    resident_handle.as_ref(),
                     &metrics,
                 )
                 .await?;
@@ -1106,6 +1330,8 @@ pub(super) async fn search_rabit_direct(
         heap
     };
 
+    #[cfg(test)]
+    DIRECT_SINGLE_HITS.fetch_add(1, Ordering::Relaxed);
     let batch = global_heap_to_batch(heap, metrics.as_ref())?;
     Ok(Some(Box::pin(RecordBatchStreamAdapter::new(
         VECTOR_RESULT_SCHEMA.clone(),
@@ -1126,10 +1352,10 @@ async fn score_direct_parts(
     need_ex: bool,
     max_scoring_tasks: usize,
     mask: &Option<Arc<RowAddrMask>>,
-    resident_handle: &ResidentColumns,
+    resident_handle: Option<&ResidentColumns>,
     metrics: &Arc<dyn MetricsCollector>,
 ) -> Result<BinaryHeap<OrderedNode<u64>>> {
-    let total_rows: usize = loaded_parts.iter().map(|p| p.row_range.len()).sum();
+    let total_rows: usize = loaded_parts.iter().map(LoadedDirectPart::num_rows).sum();
     metrics.record_comparisons(total_rows);
     if total_rows == 0 {
         return Ok(heap);
@@ -1137,12 +1363,13 @@ async fn score_direct_parts(
 
     if total_rows <= DIRECT_INLINE_ROWS {
         let _search_timer = IndexTimer::new(metrics.as_ref(), IndexTiming::Search);
-        let resident = resident_handle
-            .loaded_store()
-            .ok_or_else(|| Error::internal("resident store unloaded"))?;
+        let resident = resolve_resident(resident_handle)?;
         with_tl_u8_scratch(|u8_scratch| -> Result<()> {
             for part in &loaded_parts {
-                let n = part.row_range.len();
+                let n = part.num_rows();
+                if n == 0 {
+                    continue;
+                }
                 let (calc, row_ids, has_tombstones) =
                     make_calculator(index, raw_query, part, resident, approx_mode, need_ex)?;
                 calc.accumulate_topk_range_with_scratch(
@@ -1166,19 +1393,20 @@ async fn score_direct_parts(
     if max_scoring_tasks == 1 {
         let idx_clone = index.clone();
         let rq_clone = raw_query.clone();
-        let res_clone = resident_handle.clone();
+        let res_clone = resident_handle.cloned();
         let mask_clone = mask.clone();
         let metrics_clone = metrics.clone();
         let queued = Instant::now();
         return spawn_cpu(move || -> Result<BinaryHeap<OrderedNode<u64>>> {
             metrics_clone.record_timing(IndexTiming::CpuQueueWait, queued.elapsed());
             let _search_timer = IndexTimer::new(metrics_clone.as_ref(), IndexTiming::Search);
-            let resident = res_clone
-                .loaded_store()
-                .ok_or_else(|| Error::internal("resident store unloaded"))?;
+            let resident = resolve_resident(res_clone.as_ref())?;
             with_tl_u8_scratch(|u8_scratch| -> Result<()> {
                 for part in &loaded_parts {
-                    let n = part.row_range.len();
+                    let n = part.num_rows();
+                    if n == 0 {
+                        continue;
+                    }
                     let (calc, row_ids, has_tombstones) = make_calculator(
                         &idx_clone,
                         &rq_clone,
@@ -1215,7 +1443,7 @@ async fn score_direct_parts(
     if heap.len() < heap_capacity
         && let Some(first_part) = loaded_parts.first()
     {
-        let n0 = first_part.row_range.len();
+        let n0 = first_part.num_rows();
         let seed_rows = n0.min(256);
         let seed_end = if seed_rows == n0 {
             n0
@@ -1224,9 +1452,7 @@ async fn score_direct_parts(
         };
         if seed_end > 0 {
             let _search_timer = IndexTimer::new(metrics.as_ref(), IndexTiming::Search);
-            let resident = resident_handle
-                .loaded_store()
-                .ok_or_else(|| Error::internal("resident store unloaded"))?;
+            let resident = resolve_resident(resident_handle)?;
             with_tl_u8_scratch(|u8_scratch| -> Result<()> {
                 let (calc, row_ids, has_tombstones) =
                     make_calculator(index, raw_query, first_part, resident, approx_mode, need_ex)?;
@@ -1261,7 +1487,7 @@ async fn score_direct_parts(
         * BATCH_SIZE;
     let mut shards: Vec<(usize, Range<usize>)> = Vec::new();
     for (part_idx, part) in loaded_parts.iter().enumerate() {
-        let n = part.row_range.len();
+        let n = part.num_rows();
         let mut s = if part_idx == 0 { part0_start } else { 0 };
         if s >= n {
             continue;
@@ -1311,7 +1537,7 @@ async fn score_direct_parts(
             let idx_clone = index.clone();
             let rq_clone = raw_query.clone();
             let parts_clone = loaded_parts.clone();
-            let res_clone = resident_handle.clone();
+            let res_clone = resident_handle.cloned();
             let mask_clone = mask.clone();
             let bound_clone = shared_bound.clone();
             let metrics_clone = metrics.clone();
@@ -1322,9 +1548,7 @@ async fn score_direct_parts(
             spawn_cpu(move || -> Result<BinaryHeap<OrderedNode<u64>>> {
                 metrics_clone.record_timing(IndexTiming::CpuQueueWait, queued.elapsed());
                 let _search_timer = IndexTimer::new(metrics_clone.as_ref(), IndexTiming::Search);
-                let store = res_clone.loaded_store().ok_or_else(|| {
-                    Error::internal("resident store unloaded during parallel search")
-                })?;
+                let store = resolve_resident(res_clone.as_ref())?;
                 with_tl_u8_scratch(|u8_scratch| -> Result<()> {
                     for (part_idx, row_range) in group {
                         let part = &parts_clone[part_idx];
@@ -1424,16 +1648,20 @@ pub(super) async fn search_rabit_direct_batch(
         let empty = RecordBatch::new_empty(VECTOR_RESULT_SCHEMA.clone());
         return Ok(Some(vec![empty; query_count]));
     }
-    if pre_filter.needs_partition_row_ids()
-        || (!pre_filter.is_empty() && !pre_filter.is_mask_equivalent())
-    {
+    if !pre_filter.is_empty() && !pre_filter.is_mask_equivalent() {
         return Ok(None);
     }
 
-    let resident_handle = index.storage.resident_columns().clone();
-    if resident_handle.loaded_store().is_none() {
-        return Ok(None);
-    }
+    let resident_handle = if index.storage.entry_columns() == EntryColumns::Codes {
+        let handle = index.storage.resident_columns().clone();
+        if handle.loaded_store().is_none() {
+            return Ok(None);
+        }
+        Some(handle)
+    } else {
+        None
+    };
+    let resident_enabled = resident_handle.is_some();
 
     let dim = query.key.len() / query_count;
     let mut raw_queries = Vec::with_capacity(query_count);
@@ -1494,11 +1722,13 @@ pub(super) async fn search_rabit_direct_batch(
             )
         } else {
             0
-        })
+        }
+        + if resident_enabled { 0 } else { 28 })
     .max(1);
     let cache_budget = index
         .raw_cache
         .capacity_bytes()
+        .or_else(|| index.index_cache.capacity_bytes())
         .filter(|&cap| cap > 0)
         .map(|cap| (cap / 2).max(4 * 1024 * 1024));
     let chunk_byte_budget = cache_budget
@@ -1541,9 +1771,14 @@ pub(super) async fn search_rabit_direct_batch(
             HashMap::with_capacity(chunk_slice.len());
         let mut misses: Vec<usize> = Vec::new();
         for &(pid, _) in chunk_slice {
-            if let Some(hit) =
-                try_load_direct_part_immediate(&index, pid, 0.0, sign_only, metrics.as_ref())
-            {
+            if let Some(hit) = try_load_direct_part_immediate(
+                &index,
+                pid,
+                0.0,
+                sign_only,
+                resident_enabled,
+                metrics.as_ref(),
+            ) {
                 loaded_map.insert(pid, hit);
             } else {
                 misses.push(pid);
@@ -1557,9 +1792,7 @@ pub(super) async fn search_rabit_direct_batch(
                     let res = resident_handle.clone();
                     let met = metrics.clone();
                     async move {
-                        let store = res
-                            .loaded_store()
-                            .ok_or_else(|| Error::internal("resident store unloaded"))?;
+                        let store = resolve_resident(res.as_ref())?;
                         let part = load_direct_part(&idx, pid, 0.0, sign_only, store, met.as_ref())
                             .await?;
                         Ok::<_, Error>((pid, part))
@@ -1578,7 +1811,7 @@ pub(super) async fn search_rabit_direct_batch(
         let mut chunk_probes: Vec<Vec<(usize, f32)>> = vec![Vec::new(); query_count];
         let mut chunk_comparisons = 0usize;
         for (pid, query_dists) in chunk_slice {
-            let sz = index.storage.partition_size(*pid);
+            let sz = loaded_map.get(pid).map_or(0, LoadedDirectPart::num_rows);
             for &(qi, dist_q_c) in query_dists {
                 chunk_probes[qi].push((*pid, dist_q_c));
                 chunk_comparisons = chunk_comparisons.saturating_add(sz);
@@ -1591,7 +1824,7 @@ pub(super) async fn search_rabit_direct_batch(
                                       rqs: &[Arc<RabitRawQueryContext>],
                                       probes_all: &[Vec<(usize, f32)>],
                                       parts_map: &HashMap<usize, LoadedDirectPart>,
-                                      store: &ResidentColumnStore,
+                                      store: Option<&ResidentColumnStore>,
                                       mask_ref: Option<&RowAddrMask>,
                                       q_start: usize,
                                       local_heaps: &mut [BinaryHeap<OrderedNode<u64>>]|
@@ -1608,12 +1841,11 @@ pub(super) async fn search_rabit_direct_batch(
                         let part = parts_map.get(&pid).ok_or_else(|| {
                             Error::internal(format!("missing preloaded partition {pid}"))
                         })?;
-                        let n = part.row_range.len();
-                        let slices = resident_slices(
-                            store,
-                            part.row_range.clone(),
-                            part.translated_row_ids.as_deref(),
-                        )?;
+                        let n = part.num_rows();
+                        if n == 0 {
+                            continue;
+                        }
+                        let slices = small_col_slices(store, part)?;
                         let codes = code_slices(part.codes.batch(), need_ex)?;
                         let rotated_centroid =
                             rotated_partition_centroid_slice(idx.rq_search_cache.as_deref(), pid);
@@ -1640,7 +1872,7 @@ pub(super) async fn search_rabit_direct_batch(
                             upper_bound,
                             slices.row_ids,
                             mask_ref,
-                            part.translated_row_ids.is_some(),
+                            part.has_tombstones(),
                             None,
                             heap,
                             u8_scratch,
@@ -1653,9 +1885,7 @@ pub(super) async fn search_rabit_direct_batch(
 
         if chunk_comparisons <= DIRECT_INLINE_ROWS {
             let _search_timer = IndexTimer::new(metrics.as_ref(), IndexTiming::Search);
-            let store = resident_handle
-                .loaded_store()
-                .ok_or_else(|| Error::internal("resident store unloaded"))?;
+            let store = resolve_resident(resident_handle.as_ref())?;
             score_query_heaps(
                 &index,
                 &raw_queries,
@@ -1690,9 +1920,7 @@ pub(super) async fn search_rabit_direct_batch(
                 move || -> Result<Vec<BinaryHeap<OrderedNode<u64>>>> {
                     met_clone.record_timing(IndexTiming::CpuQueueWait, queued.elapsed());
                     let _search_timer = IndexTimer::new(met_clone.as_ref(), IndexTiming::Search);
-                    let store = res_clone.loaded_store().ok_or_else(|| {
-                        Error::internal("resident store unloaded during batch search")
-                    })?;
+                    let store = resolve_resident(res_clone.as_ref())?;
                     score_query_heaps(
                         &idx_clone,
                         &rqs_clone,
@@ -1717,6 +1945,8 @@ pub(super) async fn search_rabit_direct_batch(
         // `loaded_map` drops here before the next chunk loads, bounding memory.
     }
 
+    #[cfg(test)]
+    DIRECT_BATCH_HITS.fetch_add(1, Ordering::Relaxed);
     let mut batches = Vec::with_capacity(query_count);
     for heap in heaps {
         batches.push(global_heap_to_batch(heap, metrics.as_ref())?);
@@ -2044,56 +2274,246 @@ mod tests {
         // Build a dataset whose `session.index_cache` (which backs `raw_cache`)
         // has capacity smaller than the auxiliary file bytes, actually triggering
         // `cache_constrained == true` and `search_rabit_constrained_two_stage`.
-        let small_session = Arc::new(crate::session::Session::new(
-            512,
-            1024 * 1024,
-            Arc::default(),
-        ));
-        let mut constrained_ds = ds.clone();
-        constrained_ds.session = small_session.clone();
-        constrained_ds.index_cache = Arc::new(small_session.index_cache.for_dataset(ds.uri()));
-        let constrained_idx = constrained_ds
+        // Verify BOTH resident-enabled and non-resident constrained two-stage paths.
+        for setting in [
+            crate::session::ResidentColumnsSetting::On,
+            crate::session::ResidentColumnsSetting::Off,
+        ] {
+            let small_session = Arc::new(
+                crate::session::Session::new(512, 1024 * 1024, Arc::default())
+                    .with_index_resident_columns(setting),
+            );
+            let mut constrained_ds = ds.clone();
+            constrained_ds.session = small_session.clone();
+            constrained_ds.index_cache = Arc::new(small_session.index_cache.for_dataset(ds.uri()));
+            let constrained_idx = constrained_ds
+                .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
+                .await
+                .unwrap();
+            let constrained_rq = constrained_idx
+                .as_any()
+                .downcast_ref::<RabitIndex>()
+                .expect("expected native RabitIndex");
+            assert_eq!(
+                constrained_rq.resident_columns_enabled(),
+                setting == crate::session::ResidentColumnsSetting::On
+            );
+            let aux_bytes = constrained_rq.storage.reader().metadata().num_data_bytes as usize;
+            assert_eq!(constrained_rq.raw_cache.capacity_bytes(), Some(512));
+            assert!(
+                aux_bytes > 512,
+                "test fixture aux bytes ({aux_bytes}) must exceed 512B cache capacity"
+            );
+            let before_two_stage = CONSTRAINED_TWO_STAGE_HITS.load(Ordering::Relaxed);
+            let two_stage_batches: Vec<RecordBatch> = constrained_idx
+                .search_partitions(
+                    query.clone(),
+                    parts.clone(),
+                    dists.clone(),
+                    0,
+                    parts.len(),
+                    filter.clone(),
+                    None,
+                    metrics.clone(),
+                )
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            assert!(
+                CONSTRAINED_TWO_STAGE_HITS.load(Ordering::Relaxed) > before_two_stage,
+                "constrained two-stage must stay on direct path without falling back (setting={setting:?})"
+            );
+            let mut two_stage_pairs: Vec<(u64, u32)> = two_stage_batches
+                .iter()
+                .flat_map(|b| {
+                    let rids = b
+                        .column_by_name(ROW_ID)
+                        .unwrap()
+                        .as_primitive::<UInt64Type>()
+                        .values();
+                    let dists = b
+                        .column_by_name(lance_index::vector::DIST_COL)
+                        .unwrap()
+                        .as_primitive::<Float32Type>()
+                        .values();
+                    rids.iter()
+                        .copied()
+                        .zip(dists.iter().map(|d| d.to_bits()))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            two_stage_pairs.sort_unstable();
+
+            assert_eq!(two_stage_pairs, ref_pairs);
+        }
+    }
+
+    /// Mask-equivalent filter mimicking `SegmentPreFilter` (`needs_partition_row_ids == true`
+    /// and `is_mask_equivalent == true`).
+    struct SegmentLikeMaskFilter {
+        mask: Arc<RowAddrMask>,
+    }
+
+    #[async_trait::async_trait]
+    impl PreFilter for SegmentLikeMaskFilter {
+        async fn wait_for_ready(&self) -> Result<()> {
+            Ok(())
+        }
+        fn is_empty(&self) -> bool {
+            false
+        }
+        fn needs_partition_row_ids(&self) -> bool {
+            true
+        }
+        fn is_mask_equivalent(&self) -> bool {
+            true
+        }
+        fn mask(&self) -> Arc<RowAddrMask> {
+            self.mask.clone()
+        }
+        fn filter_row_ids<'a>(&self, row_ids: Box<dyn Iterator<Item = &'a u64> + 'a>) -> Vec<u64> {
+            self.mask.selected_indices(row_ids)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_rabit_direct_nonresident_and_segment_prefilter_parity() {
+        let (ds, uuid, resident_index) = build_rq_dataset().await;
+
+        let nonresident_session = Arc::new(
+            crate::session::Session::new(16 * 1024 * 1024, 1024 * 1024, Arc::default())
+                .with_index_resident_columns(crate::session::ResidentColumnsSetting::Off),
+        );
+        let mut nr_ds = ds.clone();
+        nr_ds.session = nonresident_session.clone();
+        nr_ds.index_cache = Arc::new(nonresident_session.index_cache.for_dataset(ds.uri()));
+        let nr_index = nr_ds
             .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
             .await
             .unwrap();
-        let constrained_rq = constrained_idx
-            .as_any()
-            .downcast_ref::<RabitIndex>()
-            .expect("expected native RabitIndex");
-        let aux_bytes = constrained_rq.storage.reader().metadata().num_data_bytes as usize;
-        assert_eq!(constrained_rq.raw_cache.capacity_bytes(), Some(512));
-        assert!(
-            aux_bytes > 512,
-            "test fixture aux bytes ({aux_bytes}) must exceed 512B cache capacity"
-        );
-        let two_stage_batches: Vec<RecordBatch> = constrained_idx
-            .search_partitions(query, parts, dists, 0, 4, filter, None, metrics)
-            .await
-            .unwrap()
-            .try_collect()
-            .await
-            .unwrap();
-        let mut two_stage_pairs: Vec<(u64, u32)> = two_stage_batches
-            .iter()
-            .flat_map(|b| {
-                let rids = b
-                    .column_by_name(ROW_ID)
-                    .unwrap()
-                    .as_primitive::<UInt64Type>()
-                    .values();
-                let dists = b
-                    .column_by_name(lance_index::vector::DIST_COL)
-                    .unwrap()
-                    .as_primitive::<Float32Type>()
-                    .values();
-                rids.iter()
-                    .copied()
-                    .zip(dists.iter().map(|d| d.to_bits()))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        two_stage_pairs.sort_unstable();
+        {
+            let nr_rq = nr_index
+                .as_any()
+                .downcast_ref::<RabitIndex>()
+                .expect("expected native RabitIndex");
+            assert!(!nr_rq.resident_columns_enabled());
+            assert_eq!(nr_rq.storage.entry_columns(), EntryColumns::All);
+        }
 
-        assert_eq!(two_stage_pairs, ref_pairs);
+        let metrics: Arc<dyn MetricsCollector> = Arc::new(NoOpMetricsCollector);
+        let even_rows: lance_select::mask::RowAddrTreeMap =
+            (0u64..256).filter(|r| r % 2 == 0).collect();
+        let seg_filter: Arc<dyn PreFilter> = Arc::new(SegmentLikeMaskFilter {
+            mask: Arc::new(RowAddrMask::from_allowed(even_rows)),
+        });
+
+        let extract_pairs = |batches: &[RecordBatch]| -> Vec<(u64, u32)> {
+            let mut pairs: Vec<(u64, u32)> = batches
+                .iter()
+                .flat_map(|b| {
+                    let rids = b
+                        .column_by_name(ROW_ID)
+                        .unwrap()
+                        .as_primitive::<UInt64Type>()
+                        .values();
+                    let dists = b
+                        .column_by_name(lance_index::vector::DIST_COL)
+                        .unwrap()
+                        .as_primitive::<Float32Type>()
+                        .values();
+                    rids.iter()
+                        .copied()
+                        .zip(dists.iter().map(|d| d.to_bits()))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            pairs.sort_unstable();
+            pairs
+        };
+
+        for mode in [ApproxMode::Fast, ApproxMode::Normal, ApproxMode::Accurate] {
+            let query = make_query(32, 10, mode, 1);
+            let (parts, dists) = resident_index.find_partitions(&query).unwrap();
+            let parts = Arc::new(parts);
+            let dists = Arc::new(dists);
+
+            // Reference on resident index with SegmentLikeMaskFilter.
+            let before_ref = DIRECT_SINGLE_HITS.load(Ordering::Relaxed);
+            let ref_batches: Vec<RecordBatch> = resident_index
+                .clone()
+                .search_partitions(
+                    query.clone(),
+                    parts.clone(),
+                    dists.clone(),
+                    0,
+                    parts.len(),
+                    seg_filter.clone(),
+                    None,
+                    metrics.clone(),
+                )
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            assert!(
+                DIRECT_SINGLE_HITS.load(Ordering::Relaxed) > before_ref,
+                "SegmentLikeMaskFilter must stay on direct path for resident index"
+            );
+            let ref_pairs = extract_pairs(&ref_batches);
+            assert_eq!(ref_pairs.len(), 10);
+            assert!(ref_pairs.iter().all(|(rid, _)| rid % 2 == 0));
+
+            // Non-resident single search MUST stay on direct path and match bit-for-bit.
+            let before_nr_single = DIRECT_SINGLE_HITS.load(Ordering::Relaxed);
+            let nr_batches: Vec<RecordBatch> = nr_index
+                .clone()
+                .search_partitions(
+                    query.clone(),
+                    parts.clone(),
+                    dists.clone(),
+                    0,
+                    parts.len(),
+                    seg_filter.clone(),
+                    None,
+                    metrics.clone(),
+                )
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            assert!(
+                DIRECT_SINGLE_HITS.load(Ordering::Relaxed) > before_nr_single,
+                "non-resident single search with SegmentLikeMaskFilter must use direct path"
+            );
+            assert_eq!(extract_pairs(&nr_batches), ref_pairs);
+
+            // Non-resident batch search MUST stay on direct path and match bit-for-bit.
+            let batch_key = Float32Array::from(vec![0.1f32; 64]);
+            let mut batch_query = query.clone();
+            batch_query.key = Arc::new(batch_key);
+            let before_nr_batch = DIRECT_BATCH_HITS.load(Ordering::Relaxed);
+            let nr_batch_res = nr_index
+                .clone()
+                .search_partitions_batch(
+                    batch_query,
+                    vec![parts.clone(), parts.clone()],
+                    vec![dists.clone(), dists.clone()],
+                    seg_filter.clone(),
+                    metrics.clone(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                DIRECT_BATCH_HITS.load(Ordering::Relaxed) > before_nr_batch,
+                "non-resident batch search with SegmentLikeMaskFilter must use direct path"
+            );
+            assert_eq!(nr_batch_res.len(), 2);
+            assert_eq!(extract_pairs(&nr_batch_res[0..1]), ref_pairs);
+            assert_eq!(extract_pairs(&nr_batch_res[1..2]), ref_pairs);
+        }
     }
 }

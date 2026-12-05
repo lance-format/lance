@@ -3725,11 +3725,11 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
             && control.is_none()
             && self.rabit_scan.is_none()
             && !self.preloads_partitions()
-            && self.caches_partition_codes()
             && !self.uses_rabit_plane_cache()
             && !self.use_query_residual
             && self.storage.supports_rabit_planes()
-            && self.storage.resident_columns().loaded_store().is_some()
+            && (!self.caches_partition_codes()
+                || self.storage.resident_columns().loaded_store().is_some())
         {
             let any_arc: Arc<dyn Any + Send + Sync> = self.clone();
             if let Ok(rabit_index) = any_arc.downcast::<RabitIndex>()
@@ -3809,11 +3809,11 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
         if !has_test_observation
             && self.rabit_scan.is_none()
             && !self.preloads_partitions()
-            && self.caches_partition_codes()
             && !self.uses_rabit_plane_cache()
             && !self.use_query_residual
             && self.storage.supports_rabit_planes()
-            && self.storage.resident_columns().loaded_store().is_some()
+            && (!self.caches_partition_codes()
+                || self.storage.resident_columns().loaded_store().is_some())
         {
             let any_arc: Arc<dyn Any + Send + Sync> = self.clone();
             if let Ok(rabit_index) = any_arc.downcast::<RabitIndex>()

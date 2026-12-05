@@ -650,6 +650,16 @@ impl DeepSizeOf for RabitQuantizationStorage {
 }
 
 impl RabitQuantizationStorage {
+    /// Underlying normalized `RecordBatch` holding row IDs, codes, and factors.
+    pub fn batch(&self) -> &RecordBatch {
+        &self.batch
+    }
+
+    /// Whether rows in [`Self::batch`] may still contain `TOMBSTONE_ROW` entries.
+    pub fn sign_rows_may_have_tombstones(&self) -> bool {
+        self.sign_rows_may_have_tombstones
+    }
+
     fn code_dim(&self) -> usize {
         self.metadata.code_dim()
     }
@@ -2047,12 +2057,15 @@ impl<'a> RabitDistCalculator<'a> {
 
     /// Compute the exact multi-bit distance for a single gathered ex-code row
     /// (with ex_add / ex_scale borrowed from the resident store at `local_id`).
+    /// Compute the exact RaBitQ distance using an externally supplied ex-code
+    /// row and ex-code affine factors (`ex_add`, `ex_scale`).
     #[inline]
-    pub fn exact_distance_with_ex_code(
+    pub fn exact_distance_with_ex_code_and_factors(
         &self,
-        local_id: usize,
         binary_ip: f32,
         ex_code_row: &[u8],
+        ex_add: f32,
+        ex_scale: f32,
     ) -> f32 {
         let ex_bits = self.num_bits - 1;
         let ex_dot_val = self
@@ -2061,15 +2074,25 @@ impl<'a> RabitDistCalculator<'a> {
             .call(&self.ex_query, ex_code_row);
         let code_bias = -((1u32 << ex_bits) as f32 - 0.5);
         let full_dot = (1u32 << ex_bits) as f32 * binary_ip + ex_dot_val + code_bias * self.sum_q;
+        full_dot * ex_scale
+            + self.add_factor_scale * (ex_add - self.add_factor_offset)
+            + self.query_factor
+    }
+
+    #[inline]
+    pub fn exact_distance_with_ex_code(
+        &self,
+        local_id: usize,
+        binary_ip: f32,
+        ex_code_row: &[u8],
+    ) -> f32 {
         let ex_add = self
             .ex_add_factors
             .expect("exact_distance_with_ex_code requires ex_add_factors")[local_id];
         let ex_scale = self
             .ex_scale_factors
             .expect("exact_distance_with_ex_code requires ex_scale_factors")[local_id];
-        full_dot * ex_scale
-            + self.add_factor_scale * (ex_add - self.add_factor_offset)
-            + self.query_factor
+        self.exact_distance_with_ex_code_and_factors(binary_ip, ex_code_row, ex_add, ex_scale)
     }
 
     /// `sum_d query[d] * ex_code[d]` for the candidate's packed ex codes.
