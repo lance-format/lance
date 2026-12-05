@@ -71,6 +71,8 @@ use crate::encodings::logical::primitive::miniblock::{
 use crate::encodings::physical::block::{CompressionConfig, GeneralBufferCompressor};
 use crate::format::EncodingUtils;
 use crate::format::metadata::CompressiveEncoding;
+#[cfg(feature = "bitpacking")]
+use crate::statistics::GetStat;
 use crate::statistics::Stat;
 
 use lance_core::{Error, Result};
@@ -529,6 +531,30 @@ impl RleEncoder {
         self
     }
 
+    /// Whether single-value runs produce the same chunk boundaries as a fixed stride.
+    pub(crate) fn singleton_chunks_match(
+        &self,
+        data: &FixedWidthDataBlock,
+        values_per_chunk: u64,
+    ) -> bool {
+        let entry_bytes = data.bits_per_value / 8 + self.run_length_width.bytes_per_value() as u64;
+        let final_limit = (self.max_miniblock_values as u64).min(MAX_MINIBLOCK_BYTES / entry_bytes);
+        let num_values = data.num_values;
+        if num_values <= values_per_chunk {
+            return num_values <= final_limit;
+        }
+        if final_limit < 2
+            || num_values <= final_limit
+            || (1 << final_limit.ilog2()) != values_per_chunk
+        {
+            return false;
+        }
+        // The rolling encoder uses the full byte/count budget for the tail
+        // and rolls back to a power of two only for non-final chunks.
+        (num_values - final_limit).div_ceil(values_per_chunk)
+            == num_values.div_ceil(values_per_chunk) - 1
+    }
+
     fn encode_data(
         &self,
         data: &LanceBuffer,
@@ -688,6 +714,71 @@ impl RleEncoder {
         ))
     }
 
+    /// Encode the RLE leaf of an FSL page, restarting each run at a whole-row boundary.
+    pub(super) fn compress_rows(
+        &self,
+        data: &FixedWidthDataBlock,
+        rows_per_chunk: usize,
+        items_per_row: usize,
+    ) -> Result<(MiniBlockCompressed, CompressiveEncoding)> {
+        let compressed = match data.bits_per_value {
+            8 => self.encode_row_chunks::<u8>(data, rows_per_chunk, items_per_row)?,
+            16 => self.encode_row_chunks::<u16>(data, rows_per_chunk, items_per_row)?,
+            32 => self.encode_row_chunks::<u32>(data, rows_per_chunk, items_per_row)?,
+            64 => self.encode_row_chunks::<u64>(data, rows_per_chunk, items_per_row)?,
+            bits => {
+                return Err(Error::invalid_input(format!(
+                    "Unsupported FSL RLE width {bits}"
+                )));
+            }
+        };
+        let encoding = EncodingUtils::rle(
+            EncodingUtils::flat(data.bits_per_value, None),
+            EncodingUtils::flat(self.run_length_width.bits_per_value(), None),
+        );
+        Ok((compressed, encoding))
+    }
+
+    fn encode_row_chunks<T: ArrowNativeType + bytemuck::Pod + PartialEq>(
+        &self,
+        data: &FixedWidthDataBlock,
+        rows_per_chunk: usize,
+        items_per_row: usize,
+    ) -> Result<MiniBlockCompressed> {
+        let values = super::checked_fixed_values::<T>(data, "FSL RLE values")?;
+        let items_per_chunk = rows_per_chunk * items_per_row;
+        let mut all_values = Vec::new();
+        let mut all_lengths = Vec::new();
+        let mut chunks = Vec::with_capacity(values.len().div_ceil(items_per_chunk));
+        for values in values.chunks(items_per_chunk) {
+            let values_start = all_values.len();
+            let lengths_start = all_lengths.len();
+            self.encode_values(values, &mut all_values, &mut all_lengths);
+            let buffer_sizes = [
+                all_values.len() - values_start,
+                all_lengths.len() - lengths_start,
+            ]
+            .into_iter()
+            .map(u32::try_from)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| Error::invalid_input("FSL RLE buffer exceeds u32 bytes"))?;
+            chunks.push(MiniBlockChunk {
+                buffer_sizes,
+                log_num_values: MiniBlockChunk::log_for_fixed_width_chunk(
+                    (values.len() / items_per_row) as u64,
+                ),
+            });
+        }
+        Ok(MiniBlockCompressed {
+            data: vec![
+                LanceBuffer::from(all_values),
+                LanceBuffer::from(all_lengths),
+            ],
+            chunks,
+            num_values: data.num_values / items_per_row as u64,
+        })
+    }
+
     fn encode_block_data(
         &self,
         data: &LanceBuffer,
@@ -749,21 +840,30 @@ impl RleEncoder {
         let mut all_values = Vec::with_capacity(estimated_runs * type_size);
         let mut all_lengths =
             Vec::with_capacity(estimated_runs * self.run_length_width.bytes_per_value());
-        match self.run_length_width {
-            RunLengthWidth::U8 => {
-                Self::encode_values_spec::<T, WidthU8>(values, &mut all_values, &mut all_lengths)
-            }
-            RunLengthWidth::U16 => {
-                Self::encode_values_spec::<T, WidthU16>(values, &mut all_values, &mut all_lengths)
-            }
-            RunLengthWidth::U32 => {
-                Self::encode_values_spec::<T, WidthU32>(values, &mut all_values, &mut all_lengths)
-            }
-        }
+        self.encode_values(values, &mut all_values, &mut all_lengths);
         Ok(vec![
             LanceBuffer::from(all_values),
             LanceBuffer::from(all_lengths),
         ])
+    }
+
+    fn encode_values<T: bytemuck::Pod + PartialEq>(
+        &self,
+        values: &[T],
+        all_values: &mut Vec<u8>,
+        all_lengths: &mut Vec<u8>,
+    ) {
+        match self.run_length_width {
+            RunLengthWidth::U8 => {
+                Self::encode_values_spec::<T, WidthU8>(values, all_values, all_lengths);
+            }
+            RunLengthWidth::U16 => {
+                Self::encode_values_spec::<T, WidthU16>(values, all_values, all_lengths);
+            }
+            RunLengthWidth::U32 => {
+                Self::encode_values_spec::<T, WidthU32>(values, all_values, all_lengths);
+            }
+        }
     }
 
     /// Encodes the largest valid mini-block prefix in a single division-free pass.
@@ -1154,10 +1254,7 @@ impl RleEncoder {
 
         Ok(Some(
             RleChildCandidate {
-                encoding: EncodingUtils::out_of_line_bitpacking(
-                    bits_per_value,
-                    EncodingUtils::flat(packed_bits, None),
-                ),
+                encoding: EncodingUtils::out_of_line_bitpacking(bits_per_value, packed_bits),
                 data: LanceBuffer::from(packed),
                 chunk_sizes: packed_sizes,
                 size: 0,
@@ -1263,6 +1360,28 @@ impl RleEncoder {
         let (value_idx, length_idx, _) =
             best.expect("flat RLE child candidates should always be selectable");
         (values[value_idx].clone(), run_lengths[length_idx].clone())
+    }
+
+    /// Minimum payload size with flat or bitpacked children and no general compression.
+    #[cfg(feature = "bitpacking")]
+    pub(crate) fn bitpacked_payload_lower_bound(data: &FixedWidthDataBlock) -> u128 {
+        let run_count = data.expect_single_stat::<UInt64Type>(Stat::RunCount);
+        let value_widths = data.expect_stat(Stat::BitWidth);
+        // Every value appears in some run, so the maximum width of the raw bit
+        // patterns also applies to the values child, including for floats.
+        let packed_value_bits = value_widths
+            .as_primitive::<UInt64Type>()
+            .values()
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        // Only one child can be bitpacked because the other must supply the run
+        // count. Each run needs at least one entry, and bitpacking uses at least
+        // one bit per entry, even before padding.
+        let bits_per_run = (packed_value_bits + u64::from(u8::BITS)).min(data.bits_per_value + 1);
+        (u128::from(run_count) * u128::from(bits_per_run)).div_ceil(8)
     }
 
     /// Estimate child compression from bounded, distributed mini-block samples.
@@ -3315,7 +3434,7 @@ mod tests {
                 .unwrap();
         let encoding = EncodingUtils::rle(
             EncodingUtils::flat(32, None),
-            EncodingUtils::out_of_line_bitpacking(8, EncodingUtils::flat(3, None)),
+            EncodingUtils::out_of_line_bitpacking(8, 3),
         );
 
         let decompressor = DefaultDecompressionStrategy::default()
@@ -3334,8 +3453,8 @@ mod tests {
     #[cfg(feature = "bitpacking")]
     fn test_rle_rejects_two_count_dependent_child_encodings() {
         let encoding = EncodingUtils::rle(
-            EncodingUtils::out_of_line_bitpacking(32, EncodingUtils::flat(3, None)),
-            EncodingUtils::out_of_line_bitpacking(8, EncodingUtils::flat(3, None)),
+            EncodingUtils::out_of_line_bitpacking(32, 3),
+            EncodingUtils::out_of_line_bitpacking(8, 3),
         );
 
         let err = DefaultDecompressionStrategy::default()

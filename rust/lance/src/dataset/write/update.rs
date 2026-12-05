@@ -8,6 +8,7 @@ use std::time::Duration;
 use super::cleanup_data_fragments;
 use super::retry::{RetryConfig, RetryExecutor, execute_with_retry};
 use super::{CommitBuilder, WriteParams, write_fragments_internal_with_file_row_counts};
+use crate::dataset::blob::logical_blob_field;
 use crate::dataset::rowids::{
     get_row_id_index, inline_row_lineage_max_bytes, place_carried_row_lineage,
 };
@@ -20,8 +21,11 @@ use arrow_array::cast::AsArray;
 use arrow_array::{
     Array, ArrayRef, LargeListArray, ListArray, RecordBatch, StructArray, new_null_array,
 };
-use arrow_schema::{DataType, Field, Schema as ArrowSchema, SchemaRef};
+use arrow_buffer::NullBuffer;
+use arrow_cast::CastOptions;
+use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema, SchemaRef};
 use datafusion::common::DFSchema;
+use datafusion::common::nested_struct::cast_column;
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::logical_expr::ExprSchemable;
 use datafusion::physical_plan::PhysicalExpr;
@@ -32,6 +36,7 @@ use lance_arrow::json::{JsonArray, is_json_field};
 use lance_core::datatypes::{BLOB_V2_LOGICAL_FIELDS, BLOB_V2_LOGICAL_TYPE, BlobHandling};
 use lance_core::datatypes::{Field as LanceField, Schema as LanceSchema};
 use lance_core::error::{InvalidInputSnafu, box_error};
+use lance_core::memory::{ObservedOperation, OperationScope};
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::{ROW_ADDR_FIELD, ROW_CREATED_AT_VERSION_FIELD, ROW_ID_FIELD, ROW_OFFSET_FIELD};
 use lance_datafusion::utils::from_datafusion_stream;
@@ -153,6 +158,26 @@ impl UpdateBuilder {
         Ok(self)
     }
 
+    /// Assign the SQL expression `value` to `column` in every matched row.
+    ///
+    /// A Blob v2 field, whether it is `column` itself or nested in its structs
+    /// and lists, takes either bytes, stored as a new blob, or an external
+    /// reference: a struct whose fields are exactly `uri`, or `uri`, `position`
+    /// and `size`, in any order. `uri` is a string that must fall under a
+    /// registered external base; `position` and `size` are integers selecting
+    /// a byte range of that object. Any other struct is refused.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # use lance::dataset::UpdateBuilder;
+    /// # use std::sync::Arc;
+    /// # fn example(dataset: Arc<Dataset>) -> Result<()> {
+    /// let builder = UpdateBuilder::new(dataset)
+    ///     .update_where("id = 1")?
+    ///     .set("payload", "named_struct('uri', 's3://bucket/media/clip.bin')")?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn set(mut self, column: impl AsRef<str>, value: &str) -> Result<Self> {
         let field = self
             .dataset
@@ -185,18 +210,17 @@ impl UpdateBuilder {
             .map_err(box_error)
             .context(InvalidInputSnafu {})?;
 
-        // Cast expression to the column's data type if necessary. Blob v2 fields
-        // are assigned bytes, which `apply_updates` wraps in the logical layout.
-        let dest_type = map_blob_fields(&Field::from(field), &|blob| {
-            Field::new(blob.name(), DataType::LargeBinary, blob.is_nullable())
-        })
-        .data_type()
-        .clone();
         let df_schema = DFSchema::try_from(schema.as_ref().clone())?;
         let src_type = expr
             .get_type(&df_schema)
             .map_err(box_error)
             .context(InvalidInputSnafu {})?;
+        // Cast expression to the column's data type if necessary. Blob v2 fields
+        // take bytes or an external reference struct, which `apply_updates` lays
+        // out in the logical layout.
+        let dest_type = assignment_field(&Field::from(field), Some(&src_type), &field.name)?
+            .data_type()
+            .clone();
         // A string assigned to a JSON field is logical JSON, not its LargeBinary storage.
         // Keep it as UTF-8 here so `apply_updates` can validate and encode it as JSONB.
         let is_json_string = schema.field_with_name(&field.name).is_ok_and(is_json_field)
@@ -398,13 +422,16 @@ impl UpdatePlan {
 
 impl UpdateJob {
     pub async fn execute(self) -> Result<UpdateResult> {
+        let scope = OperationScope::start(ObservedOperation::Update, || None)?;
         let dataset = self.dataset.clone();
         let config = RetryConfig {
             max_retries: self.conflict_retries,
             retry_timeout: self.retry_timeout,
         };
 
-        Box::pin(execute_with_retry(self, dataset, config)).await
+        let result = Box::pin(execute_with_retry(self, dataset, config, &scope.stages())).await?;
+        scope.finish();
+        Ok(result)
     }
 
     async fn execute_impl(self) -> Result<UpdateData> {
@@ -747,6 +774,7 @@ impl UpdateJob {
 
         let new_dataset = CommitBuilder::new(dataset)
             .with_affected_rows(update_data.affected_rows)
+            .with_inserted_row_count(0)
             .execute(transaction)
             .await?;
 
@@ -794,7 +822,7 @@ impl UpdateJob {
                 })?;
                 Arc::new(json_array.into_inner())
             } else if let Some(declared) = blob_columns.get(column) {
-                map_blob_values(&new_values, declared, &logical_blobs_from_bytes)?
+                map_blob_values(&new_values, declared, None, column)?
             } else {
                 new_values
             };
@@ -885,6 +913,87 @@ impl RetryExecutor<Dataset> for UpdateJob {
     }
 }
 
+/// The field an expression of type `source` assigned to `field` is cast to.
+/// Each blob v2 field beneath `field` takes bytes, or keeps the assigned type
+/// where that is an external reference struct. Struct children of `source` are
+/// matched by name and list items by position.
+fn assignment_field(field: &Field, source: Option<&DataType>, column: &str) -> Result<Field> {
+    if field.is_blob_v2() {
+        let data_type = match source {
+            Some(DataType::Struct(reference)) => {
+                check_external_blob_reference(reference, field, column)?;
+                DataType::Struct(reference.clone())
+            }
+            _ => DataType::LargeBinary,
+        };
+        return Ok(Field::new(field.name(), data_type, field.is_nullable()));
+    }
+    let child = |child: &Arc<Field>, source: Option<&DataType>| {
+        assignment_field(child, source, column).map(Arc::new)
+    };
+    let source_item = match source {
+        Some(
+            DataType::List(item) | DataType::LargeList(item) | DataType::FixedSizeList(item, _),
+        ) => Some(item.data_type()),
+        _ => None,
+    };
+    let data_type = match field.data_type() {
+        DataType::Struct(children) => {
+            let source_children = match source {
+                Some(DataType::Struct(source_children)) => Some(source_children),
+                _ => None,
+            };
+            DataType::Struct(
+                children
+                    .iter()
+                    .map(|field| {
+                        let source = source_children
+                            .and_then(|source_children| source_children.find(field.name()))
+                            .map(|(_, source)| source.data_type());
+                        child(field, source)
+                    })
+                    .collect::<Result<_>>()?,
+            )
+        }
+        DataType::List(item) => DataType::List(child(item, source_item)?),
+        DataType::LargeList(item) => DataType::LargeList(child(item, source_item)?),
+        _ => return Ok(field.clone()),
+    };
+    Ok(field.clone().with_data_type(data_type))
+}
+
+/// Refuse a struct assigned to the blob v2 field `blob` of `column` unless it
+/// is an external reference.
+fn check_external_blob_reference(reference: &Fields, blob: &Field, column: &str) -> Result<()> {
+    let mut names = reference
+        .iter()
+        .map(|field| field.name().as_str())
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    let is_reference_shape = matches!(names.as_slice(), ["uri"] | ["position", "size", "uri"]);
+    // Float bounds are refused so a fractional bound cannot be truncated.
+    let has_reference_types = reference.iter().all(|field| match field.data_type() {
+        DataType::Null => true,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => field.name() == "uri",
+        data_type => data_type.is_integer() && field.name() != "uri",
+    });
+    if is_reference_shape && has_reference_types {
+        return Ok(());
+    }
+    let assigned = reference
+        .iter()
+        .map(|field| format!("{}: {}", field.name(), field.data_type()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(Error::invalid_input(format!(
+        "Cannot assign struct {{{assigned}}} to blob v2 field '{}' of column '{column}': \
+         a blob v2 value must be bytes or an external reference struct with fields \
+         {{uri}} or {{uri, position, size}}, where `uri` is a string and `position` and \
+         `size` are integers",
+        blob.name()
+    )))
+}
+
 /// `field` with each blob v2 field beneath it replaced by `blob(field)`.
 fn map_blob_fields(field: &Field, blob: &dyn Fn(&Field) -> Field) -> Field {
     if field.is_blob_v2() {
@@ -900,33 +1009,29 @@ fn map_blob_fields(field: &Field, blob: &dyn Fn(&Field) -> Field) -> Field {
     field.clone().with_data_type(data_type)
 }
 
-fn logical_blob_field(blob: &Field) -> Field {
-    Field::new(
-        blob.name(),
-        BLOB_V2_LOGICAL_TYPE.clone(),
-        blob.is_nullable(),
-    )
-    .with_metadata(blob.metadata().clone())
-}
-
-/// `values` of `field` with each blob v2 field beneath it replaced by
-/// `blob(values)` in the logical layout; nesting, offsets and nulls are kept.
+/// `values` of `field` with each blob v2 field beneath it laid out as logical
+/// blob v2 values by `logical_blobs`; nesting, offsets and nulls are kept.
+/// `live` marks the rows that are logically present (`None`: all of them):
+/// rows under a null parent or outside the live list offsets are dead and are
+/// never refused.
 fn map_blob_values(
     values: &ArrayRef,
     field: &Field,
-    blob: &dyn Fn(&ArrayRef) -> DFResult<ArrayRef>,
+    live: Option<&NullBuffer>,
+    column: &str,
 ) -> DFResult<ArrayRef> {
     if field.is_blob_v2() {
-        return blob(values);
+        return logical_blobs(values, field, live, column);
     }
     let output = map_blob_fields(field, &logical_blob_field);
     Ok(match (field.data_type(), output.data_type()) {
         (DataType::Struct(children), DataType::Struct(fields)) => {
             let values = values.as_struct();
+            let live = NullBuffer::union(live, values.nulls());
             let columns = children
                 .iter()
                 .zip(values.columns())
-                .map(|(child, column)| map_blob_values(column, child, blob))
+                .map(|(child, values)| map_blob_values(values, child, live.as_ref(), column))
                 .collect::<DFResult<Vec<_>>>()?;
             Arc::new(StructArray::try_new(
                 fields.clone(),
@@ -936,19 +1041,21 @@ fn map_blob_values(
         }
         (DataType::List(item), DataType::List(output)) => {
             let values = values.as_list::<i32>();
+            let live = crate::dataset::blob::live_list_items(values, live);
             Arc::new(ListArray::try_new(
                 output.clone(),
                 values.offsets().clone(),
-                map_blob_values(values.values(), item, blob)?,
+                map_blob_values(values.values(), item, live.as_ref(), column)?,
                 values.nulls().cloned(),
             )?)
         }
         (DataType::LargeList(item), DataType::LargeList(output)) => {
             let values = values.as_list::<i64>();
+            let live = crate::dataset::blob::live_list_items(values, live);
             Arc::new(LargeListArray::try_new(
                 output.clone(),
                 values.offsets().clone(),
-                map_blob_values(values.values(), item, blob)?,
+                map_blob_values(values.values(), item, live.as_ref(), column)?,
                 values.nulls().cloned(),
             )?)
         }
@@ -956,22 +1063,76 @@ fn map_blob_values(
     })
 }
 
-/// Wrap assigned bytes as logical blob v2 values with inline `data`.
-fn logical_blobs_from_bytes(bytes: &ArrayRef) -> DFResult<ArrayRef> {
+/// Lay out values assigned to the blob v2 field `blob` of `column` as logical
+/// blob v2 values: an external reference struct is converted by field name,
+/// and bytes become inline `data`. Only rows marked by `live` are checked.
+fn logical_blobs(
+    values: &ArrayRef,
+    blob: &Field,
+    live: Option<&NullBuffer>,
+    column: &str,
+) -> DFResult<ArrayRef> {
+    if let DataType::Struct(reference) = values.data_type() {
+        // The evaluated type can differ from the type `set` checked, for
+        // example after a CASE coerces its branches.
+        check_external_blob_reference(reference, blob, column)
+            .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        let refuse = |reason: String| {
+            DataFusionError::External(Box::new(Error::invalid_input(format!(
+                "Cannot assign the external blob reference in column '{column}': {reason}"
+            ))))
+        };
+        // Safe, so a bound in a dead row cannot fail the batch; live rows are
+        // checked below.
+        let options = CastOptions {
+            safe: true,
+            ..Default::default()
+        };
+        let logical = cast_column(values, &BLOB_V2_LOGICAL_TYPE, &options)
+            .map_err(|error| refuse(error.to_string()))?;
+        let source = values.as_struct();
+        let live = NullBuffer::union(live, source.nulls());
+        for bound in ["position", "size"] {
+            let (Some(source), Some(converted)) = (
+                source.column_by_name(bound),
+                logical.as_struct().column_by_name(bound),
+            ) else {
+                continue;
+            };
+            let source_nulls = source.logical_nulls();
+            let refused = (0..source.len()).any(|row| {
+                let row_live = match &live {
+                    Some(live) => live.is_valid(row),
+                    None => true,
+                };
+                let source_set = match &source_nulls {
+                    Some(nulls) => nulls.is_valid(row),
+                    None => true,
+                };
+                row_live && source_set && converted.is_null(row)
+            });
+            if refused {
+                return Err(refuse(format!(
+                    "`{bound}` must be a non-negative integer that fits in 64 bits"
+                )));
+            }
+        }
+        return Ok(logical);
+    }
     let children = BLOB_V2_LOGICAL_FIELDS
         .iter()
         .map(|field| {
             if field.name() == "data" {
-                bytes.clone()
+                values.clone()
             } else {
-                new_null_array(field.data_type(), bytes.len())
+                new_null_array(field.data_type(), values.len())
             }
         })
         .collect();
     Ok(Arc::new(StructArray::try_new(
         BLOB_V2_LOGICAL_FIELDS.clone(),
         children,
-        bytes.nulls().cloned(),
+        values.nulls().cloned(),
     )?))
 }
 
@@ -993,6 +1154,7 @@ mod tests {
         read_spilled_row_ids, read_spilled_versions,
     };
     use crate::dataset::{NewColumnTransform, WriteDestination, WriteMode};
+    use crate::index::CreateIndexBuilder;
     use crate::index::DatasetIndexExt;
     use crate::index::vector::VectorIndexParams;
     use crate::utils::test::{DatagenExt, FailingProxyStore, FragmentCount, FragmentRowCount};
@@ -1020,7 +1182,7 @@ mod tests {
     use lance_io::object_store::ObjectStoreParams;
     use lance_linalg::distance::MetricType;
     use lance_table::feature_flags::FLAG_MIXED_DATA_FILE_VERSIONS;
-    use lance_table::format::ROW_CREATED_AT_VERSION_FIELD_ID;
+    use lance_table::format::{BasePath, ROW_CREATED_AT_VERSION_FIELD_ID};
     use object_store::throttle::ThrottleConfig;
     use rstest::rstest;
     use tokio::sync::Barrier;
@@ -1881,16 +2043,16 @@ mod tests {
             .await
             .unwrap();
 
-        // Need to use a row-id-domain index (while we still have one)
         let scalar_params = ScalarIndexParams::for_builtin(BuiltinIndexType::Inverted);
+        let segment =
+            CreateIndexBuilder::new(&mut dataset, &["str"], IndexType::Inverted, &scalar_params)
+                .name("str_idx".to_string())
+                .execute_uncommitted()
+                .await
+                .unwrap();
+        let legacy_segment = crate::utils::test::as_legacy_row_id_segment(segment);
         dataset
-            .create_index(
-                &["str"],
-                IndexType::Inverted,
-                Some("str_idx".to_string()),
-                &scalar_params,
-                true,
-            )
+            .commit_existing_index_segments("str_idx", "str", vec![legacy_segment])
             .await
             .unwrap();
 
@@ -3248,7 +3410,10 @@ mod tests {
         );
 
         let error = UpdateBuilder::new(dataset.clone())
-            .set("info", "info")
+            .set(
+                "info",
+                "named_struct('blob', named_struct('uri', arrow_typeof(info)))",
+            )
             .unwrap()
             .build()
             .unwrap_err();
@@ -3311,6 +3476,592 @@ mod tests {
             assert_eq!(bodies.value(row_idx), expected_body);
             assert_eq!(payloads.iter().nth(row_idx).unwrap(), expected[id]);
             assert_eq!(nested.iter().nth(row_idx).unwrap(), expected[id]);
+        }
+    }
+
+    /// Writes `id` and `col` (three rows `old{id}` nested as `shape`, see
+    /// `nested_blob_column`) in two fragments under `{dir}/dataset`, with
+    /// `{dir}/external` registered as external base 1.
+    async fn write_external_base_dataset(shape: &str) -> (TempStrDir, String, Arc<Dataset>) {
+        let (field, values) =
+            nested_blob_column(shape, 3, 1, &|index| format!("old{index}").into_bytes());
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            field,
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![0, 1, 2])), values],
+        )
+        .unwrap();
+        let dir = TempStrDir::default();
+        std::fs::create_dir_all(format!("{}/external/objects", dir.as_str())).unwrap();
+        let dataset_uri = format!("{}/dataset", dir.as_str());
+        let dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            &dataset_uri,
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                max_rows_per_file: 2,
+                initial_bases: Some(vec![BasePath::new(
+                    1,
+                    format!("file://{}/external", dir.as_str()),
+                    Some("external".to_string()),
+                    false,
+                )]),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        (dir, dataset_uri, Arc::new(dataset))
+    }
+
+    /// Writes `bytes` to `{dir}/{relative}` and returns its file URI.
+    fn write_external_object(dir: &TempStrDir, relative: &str, bytes: &[u8]) -> String {
+        let path = format!("{}/{relative}", dir.as_str());
+        std::fs::write(&path, bytes).unwrap();
+        format!("file://{path}")
+    }
+
+    /// A struct of `uri`, or of `uri`, `position` and `size`, assigned to a
+    /// blob v2 column is stored as an external reference to a registered base.
+    #[rstest]
+    #[case::uri("named_struct('uri', '{uri}')", Some(&b"external payload"[..]))]
+    #[case::uri_view(
+        "named_struct('uri', arrow_cast('{uri}', 'Utf8View'))",
+        Some(&b"external payload"[..])
+    )]
+    #[case::range(
+        "named_struct('uri', '{uri}', 'position', 1, 'size', 4)",
+        Some(&b"xter"[..])
+    )]
+    #[case::range_reordered(
+        "named_struct('size', 4, 'position', 1, 'uri', '{uri}')",
+        Some(&b"xter"[..])
+    )]
+    #[case::null_struct("CASE WHEN id < 0 THEN named_struct('uri', '{uri}') END", None)]
+    #[tokio::test]
+    async fn test_update_assigns_external_blob_v2(
+        #[case] value: &str,
+        #[case] expected: Option<&[u8]>,
+    ) {
+        use arrow_array::types::UInt8Type;
+        use lance_core::datatypes::BlobKind;
+
+        let (dir, _, dataset) = write_external_base_dataset("blob").await;
+        let uri = write_external_object(&dir, "external/objects/new.bin", b"external payload");
+        let result = UpdateBuilder::new(dataset)
+            .update_where("id = 1")
+            .unwrap()
+            .set("col", &value.replace("{uri}", &uri))
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(result.rows_updated, 1);
+
+        let dataset = result.new_dataset;
+        let batch = dataset
+            .scan()
+            .project(&["id", "col"])
+            .unwrap()
+            .scan_in_order(true)
+            .try_into_batch()
+            .await
+            .unwrap();
+        let ids = batch["id"].as_primitive::<Int64Type>();
+        let descriptors = batch["col"].as_struct();
+        let kinds = descriptors
+            .column_by_name("kind")
+            .unwrap()
+            .as_primitive::<UInt8Type>();
+        let base_ids = descriptors
+            .column_by_name("blob_id")
+            .unwrap()
+            .as_primitive::<UInt32Type>();
+        let paths = descriptors
+            .column_by_name("blob_uri")
+            .unwrap()
+            .as_string::<i32>();
+        assert_eq!(batch.num_rows(), 3);
+        for row in 0..batch.num_rows() {
+            let id = ids.value(row);
+            let blob = dataset
+                .take_blobs_by_indices(&[row as u64], "col")
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            let bytes = match blob {
+                Some(blob) => Some(blob.read().await.unwrap().to_vec()),
+                None => None,
+            };
+            if id != 1 {
+                assert_eq!(bytes, Some(format!("old{id}").into_bytes()), "id {id}");
+                continue;
+            }
+            assert_eq!(bytes.as_deref(), expected);
+            if expected.is_some() {
+                assert_eq!(kinds.value(row), BlobKind::External as u8);
+                assert_eq!(base_ids.value(row), 1);
+                assert_eq!(paths.value(row), "objects/new.bin");
+            }
+        }
+    }
+
+    /// External references are assignable to blob v2 fields nested in
+    /// structs and lists.
+    #[rstest]
+    #[case::in_struct(
+        "struct",
+        "named_struct('blob', named_struct('uri', '{uri}'))",
+        &b"external payload"[..]
+    )]
+    #[case::in_list(
+        "list",
+        "make_array(named_struct('uri', '{uri}', 'position', 1, 'size', 4))",
+        &b"xter"[..]
+    )]
+    #[case::in_list_of_struct(
+        "list_of_struct",
+        "make_array(named_struct('blob', named_struct('uri', '{uri}')))",
+        &b"external payload"[..]
+    )]
+    #[case::in_large_list(
+        "large_list",
+        "make_array(named_struct('uri', '{uri}'))",
+        &b"external payload"[..]
+    )]
+    #[tokio::test]
+    async fn test_update_assigns_nested_external_blob_v2(
+        #[case] shape: &str,
+        #[case] value: &str,
+        #[case] expected: &[u8],
+    ) {
+        let (dir, _, dataset) = write_external_base_dataset(shape).await;
+        let uri = write_external_object(&dir, "external/objects/new.bin", b"external payload");
+        let result = UpdateBuilder::new(dataset)
+            .update_where("id = 1")
+            .unwrap()
+            .set("col", &value.replace("{uri}", &uri))
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(result.rows_updated, 1);
+
+        let mut scanner = result.new_dataset.scan();
+        scanner.blob_handling(BlobHandling::AllBinary);
+        let batch = scanner.try_into_batch().await.unwrap();
+        let ids = batch["id"].as_primitive::<Int64Type>();
+        let column = &batch["col"];
+        let read = |row: usize| -> Vec<u8> {
+            let blobs = match shape {
+                "struct" => column
+                    .as_struct()
+                    .column_by_name("blob")
+                    .unwrap()
+                    .slice(row, 1),
+                "list" => column.as_list::<i32>().value(row),
+                "large_list" => column.as_list::<i64>().value(row),
+                _ => column
+                    .as_list::<i32>()
+                    .value(row)
+                    .as_struct()
+                    .column_by_name("blob")
+                    .unwrap()
+                    .clone(),
+            };
+            blobs.as_binary::<i64>().value(0).to_vec()
+        };
+        assert_eq!(batch.num_rows(), 3);
+        for row in 0..batch.num_rows() {
+            let id = ids.value(row);
+            let want = if id == 1 {
+                expected.to_vec()
+            } else {
+                format!("old{id}").into_bytes()
+            };
+            assert_eq!(read(row), want, "id {id}");
+        }
+    }
+
+    /// A struct assigned to a blob v2 field, at any nesting, is refused unless
+    /// it is an external reference.
+    #[rstest]
+    #[case::data("blob", "named_struct('data', X'00', 'uri', '{uri}')")]
+    #[case::null_data("blob", "named_struct('data', NULL, 'uri', '{uri}')")]
+    #[case::kind("blob", "named_struct('kind', 3, 'uri', '{uri}')")]
+    #[case::position_without_size("blob", "named_struct('uri', '{uri}', 'position', 1)")]
+    #[case::integer_uri("blob", "named_struct('uri', 5)")]
+    #[case::float_bound("blob", "named_struct('uri', '{uri}', 'position', 1.5, 'size', 4)")]
+    #[case::string_bound("blob", "named_struct('uri', '{uri}', 'position', '1', 'size', '4')")]
+    #[case::in_struct(
+        "struct",
+        "named_struct('blob', named_struct('data', X'00', 'uri', '{uri}'))"
+    )]
+    #[case::in_list("list", "make_array(named_struct('kind', 3, 'uri', '{uri}'))")]
+    #[tokio::test]
+    async fn test_update_rejects_non_reference_blob_v2_struct(
+        #[case] shape: &str,
+        #[case] value: &str,
+    ) {
+        let (dir, _, dataset) = write_external_base_dataset(shape).await;
+        let uri = format!("file://{}/external/objects/new.bin", dir.as_str());
+        let error = UpdateBuilder::new(dataset)
+            .set("col", &value.replace("{uri}", &uri))
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        let message = error.to_string();
+        assert!(message.contains("column 'col'"), "{message}");
+        assert!(
+            message.contains("{uri} or {uri, position, size}"),
+            "{message}"
+        );
+    }
+
+    /// A reference refused by the row checks or the base check fails the
+    /// update, naming the cause, without committing a version.
+    #[rstest]
+    #[case::outside_bases("named_struct('uri', '{outside}')", "'{outside}'")]
+    #[case::later_row_outside_bases(
+        "named_struct('uri', CASE WHEN id = 2 THEN '{outside}' ELSE '{inside}' END)",
+        "'{outside}'"
+    )]
+    #[case::unknown_scheme(
+        "named_struct('uri', 'unknownscheme://bucket/new.bin')",
+        "'unknownscheme://bucket/new.bin'"
+    )]
+    #[case::null_uri(
+        "named_struct('uri', NULL)",
+        "must set exactly one of `data` and `uri`"
+    )]
+    #[case::size_without_position(
+        "named_struct('uri', '{inside}', 'position', NULL, 'size', 4)",
+        "must set both `position` and `size`"
+    )]
+    #[case::zero_size(
+        "named_struct('uri', '{inside}', 'position', 0, 'size', 0)",
+        "`size` must be greater than zero"
+    )]
+    #[case::negative_position(
+        "named_struct('uri', '{inside}', 'position', -1, 'size', 4)",
+        "`position` must be a non-negative integer"
+    )]
+    #[tokio::test]
+    async fn test_update_refuses_invalid_external_blob_v2(
+        #[case] value: &str,
+        #[case] expected: &str,
+    ) {
+        let (dir, dataset_uri, dataset) = write_external_base_dataset("blob").await;
+        let inside = write_external_object(&dir, "external/objects/new.bin", b"external payload");
+        let outside = write_external_object(&dir, "outside.bin", b"outside payload");
+        let fill = |text: &str| {
+            text.replace("{inside}", &inside)
+                .replace("{outside}", &outside)
+        };
+        let version = dataset.version().version;
+
+        let Err(error) = UpdateBuilder::new(dataset)
+            .set("col", &fill(value))
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+        else {
+            panic!("the update is refused")
+        };
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(error.to_string().contains(&fill(expected)), "{error}");
+        let reopened = Dataset::open(&dataset_uri).await.unwrap();
+        assert_eq!(reopened.version().version, version);
+    }
+
+    /// A value whose evaluated type or content is not a valid external
+    /// reference fails the update, whether `set` or the evaluation refuses it,
+    /// without committing a version.
+    #[rstest]
+    #[case::coerced_float_bound(
+        "blob",
+        "named_struct('uri', '{inside}', 'position', CASE WHEN id = 0 THEN 0 ELSE 1.5 END, 'size', 4)",
+        Some("{uri} or {uri, position, size}")
+    )]
+    #[case::mixed_struct_branches(
+        "blob",
+        "CASE WHEN id = 0 THEN named_struct('uri', '{inside}', 'x', 1, 'y', 4) \
+         ELSE named_struct('uri', '{inside}', 'position', 1, 'size', 4) END",
+        None
+    )]
+    #[case::nested_outside_bases(
+        "struct",
+        "named_struct('blob', named_struct('uri', '{outside}'))",
+        Some("'{outside}'")
+    )]
+    #[tokio::test]
+    async fn test_update_refuses_evaluated_external_blob_v2(
+        #[case] shape: &str,
+        #[case] value: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        let (dir, dataset_uri, dataset) = write_external_base_dataset(shape).await;
+        let inside = write_external_object(&dir, "external/objects/new.bin", b"external payload");
+        let outside = write_external_object(&dir, "outside.bin", b"outside payload");
+        let fill = |text: &str| {
+            text.replace("{inside}", &inside)
+                .replace("{outside}", &outside)
+        };
+        let version = dataset.version().version;
+
+        let error = match UpdateBuilder::new(dataset).set("col", &fill(value)) {
+            Ok(builder) => match builder.build().unwrap().execute().await {
+                Ok(_) => panic!("the update is refused"),
+                Err(error) => error,
+            },
+            Err(error) => error,
+        };
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        if let Some(expected) = expected {
+            assert!(error.to_string().contains(&fill(expected)), "{error}");
+        }
+        let reopened = Dataset::open(&dataset_uri).await.unwrap();
+        assert_eq!(reopened.version().version, version);
+    }
+
+    /// An external reference struct of `uri`, `position` and `size`, with
+    /// `valid` as its validity.
+    fn external_reference(positions: Vec<i64>, valid: Option<Vec<bool>>) -> ArrayRef {
+        let rows = positions.len();
+        let fields = Fields::from(vec![
+            Field::new("uri", DataType::Utf8, true),
+            Field::new("position", DataType::Int64, true),
+            Field::new("size", DataType::Int64, true),
+        ]);
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from(vec!["file:///objects/new.bin"; rows])),
+            Arc::new(Int64Array::from(positions)),
+            Arc::new(Int64Array::from(vec![4; rows])),
+        ];
+        Arc::new(StructArray::try_new(fields, columns, valid.map(NullBuffer::from)).unwrap())
+    }
+
+    /// A negative bound is refused only in a live reference: a null
+    /// reference, a null parent struct, or list items outside the live
+    /// offsets never fail the conversion.
+    #[test]
+    fn test_map_blob_values_checks_only_live_bounds() {
+        use crate::blob_field;
+
+        let blob = blob_field("col", true);
+        let converted = map_blob_values(
+            &external_reference(vec![-1, 1], Some(vec![false, true])),
+            &blob,
+            None,
+            "col",
+        )
+        .unwrap();
+        assert!(converted.is_null(0));
+        assert!(converted.is_valid(1));
+
+        let Err(error) =
+            map_blob_values(&external_reference(vec![1, -1], None), &blob, None, "col")
+        else {
+            panic!("a live negative position is refused")
+        };
+        let message = error.to_string();
+        assert!(message.contains("column 'col'"), "{message}");
+        assert!(message.contains("`position`"), "{message}");
+        assert!(
+            matches!(
+                &error,
+                DataFusionError::External(source)
+                    if matches!(source.downcast_ref::<Error>(), Some(Error::InvalidInput { .. }))
+            ),
+            "{error:?}"
+        );
+
+        let item = Arc::new(Field::new(
+            "item",
+            external_reference(vec![], None).data_type().clone(),
+            true,
+        ));
+        let list_field = Field::new(
+            "col",
+            DataType::List(Arc::new(blob_field("item", true))),
+            true,
+        );
+        // The item at index 1 lies only under a null list row.
+        let under_null_row = ListArray::try_new(
+            item.clone(),
+            arrow_buffer::OffsetBuffer::new(vec![0, 1, 2, 3].into()),
+            external_reference(vec![1, -1, 1], None),
+            Some(NullBuffer::from(vec![true, false, true])),
+        )
+        .unwrap();
+        let converted = map_blob_values(
+            &(Arc::new(under_null_row) as ArrayRef),
+            &list_field,
+            None,
+            "col",
+        )
+        .unwrap();
+        assert!(converted.is_null(1));
+        // The item at index 1 lies outside the live offsets.
+        let outside_offsets = ListArray::try_new(
+            item,
+            arrow_buffer::OffsetBuffer::new(vec![0, 1].into()),
+            external_reference(vec![1, -1], None),
+            None,
+        )
+        .unwrap();
+        map_blob_values(
+            &(Arc::new(outside_offsets) as ArrayRef),
+            &list_field,
+            None,
+            "col",
+        )
+        .unwrap();
+        let sliced = ListArray::try_new(
+            Arc::new(Field::new(
+                "item",
+                external_reference(vec![], None).data_type().clone(),
+                true,
+            )),
+            arrow_buffer::OffsetBuffer::new(vec![0, 1, 2].into()),
+            external_reference(vec![-1, 1], None),
+            None,
+        )
+        .unwrap()
+        .slice(1, 1);
+        map_blob_values(&(Arc::new(sliced) as ArrayRef), &list_field, None, "col").unwrap();
+
+        let parent_field = Field::new(
+            "col",
+            DataType::Struct(vec![Arc::new(blob_field("blob", true))].into()),
+            true,
+        );
+        let reference = external_reference(vec![-1], None);
+        let parent = StructArray::try_new(
+            vec![Arc::new(Field::new(
+                "blob",
+                reference.data_type().clone(),
+                true,
+            ))]
+            .into(),
+            vec![reference],
+            Some(NullBuffer::from(vec![false])),
+        )
+        .unwrap();
+        let converted =
+            map_blob_values(&(Arc::new(parent) as ArrayRef), &parent_field, None, "col").unwrap();
+        assert!(converted.is_null(0));
+    }
+
+    /// Only assigned columns are checked against the registered bases: an
+    /// unassigned reference outside them is kept as it was.
+    #[tokio::test]
+    async fn test_update_preserves_unassigned_external_blob_outside_bases() {
+        use crate::{BlobArrayBuilder, blob_field};
+        use lance_core::datatypes::BlobKind;
+
+        let dir = TempStrDir::default();
+        std::fs::create_dir_all(format!("{}/external", dir.as_str())).unwrap();
+        let inside = write_external_object(&dir, "external/inside.bin", b"inside payload");
+        let outside = write_external_object(&dir, "outside.bin", b"outside payload");
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            blob_field("col", true),
+            blob_field("other", true),
+        ]));
+        let mut col = BlobArrayBuilder::new(2);
+        col.push_bytes(b"old0").unwrap();
+        col.push_bytes(b"old1").unwrap();
+        let mut other = BlobArrayBuilder::new(2);
+        other.push_uri(outside.clone()).unwrap();
+        other.push_uri(outside.clone()).unwrap();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![0, 1])),
+                col.finish().unwrap(),
+                other.finish().unwrap(),
+            ],
+        )
+        .unwrap();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            &format!("{}/dataset", dir.as_str()),
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                initial_bases: Some(vec![BasePath::new(
+                    1,
+                    format!("file://{}/external", dir.as_str()),
+                    None,
+                    false,
+                )]),
+                allow_external_blob_outside_bases: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let result = UpdateBuilder::new(Arc::new(dataset))
+            .update_where("id = 1")
+            .unwrap()
+            .set("col", &format!("named_struct('uri', '{inside}')"))
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(result.rows_updated, 1);
+
+        let dataset = result.new_dataset;
+        let batch = dataset
+            .scan()
+            .project(&["id"])
+            .unwrap()
+            .scan_in_order(true)
+            .try_into_batch()
+            .await
+            .unwrap();
+        let ids = batch["id"].as_primitive::<Int64Type>();
+        assert_eq!(batch.num_rows(), 2);
+        for row in 0..batch.num_rows() {
+            let id = ids.value(row);
+            let col = dataset
+                .take_blobs_by_indices(&[row as u64], "col")
+                .await
+                .unwrap()
+                .pop()
+                .unwrap()
+                .unwrap();
+            let want = if id == 1 {
+                b"inside payload".to_vec()
+            } else {
+                format!("old{id}").into_bytes()
+            };
+            assert_eq!(col.read().await.unwrap().to_vec(), want, "id {id}");
+            let other = dataset
+                .take_blobs_by_indices(&[row as u64], "other")
+                .await
+                .unwrap()
+                .pop()
+                .unwrap()
+                .unwrap();
+            assert_eq!(other.kind(), BlobKind::External, "id {id}");
+            assert_eq!(
+                other.read().await.unwrap().as_ref(),
+                b"outside payload",
+                "id {id}"
+            );
         }
     }
 

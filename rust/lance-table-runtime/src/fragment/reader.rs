@@ -28,7 +28,7 @@ use lance_table::utils::stream::{
 };
 use tokio::sync::OnceCell;
 
-use super::{FileFragment, FragReadConfig, GenericFileReader};
+use super::{FileFragment, FragReadConfig, FragmentOpenCache, GenericFileReader};
 use crate::overlay::{
     OverlayReadPlanner, OverlayReadSelection, merge_overlay_batch, plan_overlays, resolve_overlays,
 };
@@ -50,10 +50,34 @@ impl FileFragment {
         self.open_with_io_stats(projection, read_config, None).await
     }
 
+    /// Like [`Self::open`], sharing per-file open state with the other
+    /// fragments a scan opens with `open_cache`. See [`FragmentOpenCache::new`]
+    /// for an example of sharing a cache across fragments.
+    pub async fn open_with_open_cache(
+        &self,
+        projection: &Schema,
+        read_config: FragReadConfig,
+        open_cache: &FragmentOpenCache,
+    ) -> Result<FragmentReader> {
+        self.open_impl(projection, read_config, Some(open_cache), None)
+            .await
+    }
+
     pub(crate) async fn open_with_io_stats(
         &self,
         projection: &Schema,
         read_config: FragReadConfig,
+        io_stats: Option<Arc<dyn IoStatsRecorder>>,
+    ) -> Result<FragmentReader> {
+        self.open_impl(projection, read_config, None, io_stats)
+            .await
+    }
+
+    async fn open_impl(
+        &self,
+        projection: &Schema,
+        read_config: FragReadConfig,
+        open_cache: Option<&FragmentOpenCache>,
         io_stats: Option<Arc<dyn IoStatsRecorder>>,
     ) -> Result<FragmentReader> {
         if read_config.make_deletions_null
@@ -64,7 +88,7 @@ impl FileFragment {
                 "make_deletions_null requires with_row_id or with_row_address".to_string(),
             ));
         }
-        let open_files = self.open_readers(projection, &read_config, io_stats.clone());
+        let open_files = self.open_readers(projection, &read_config, open_cache, io_stats.clone());
         let deletion_vec_load = if read_config.ignore_deletions {
             futures::future::Either::Left(futures::future::ready(Ok(None)))
         } else {
@@ -465,6 +489,11 @@ impl FragmentReader {
     where
         F: Fn(&'a dyn GenericFileReader) -> BoxFuture<'a, Result<ReadBatchTaskStream>>,
     {
+        if batch_size == 0 {
+            return Err(Error::invalid_input(
+                "batch_size must be greater than zero".to_string(),
+            ));
+        }
         let total_num_rows = self.num_physical_rows as u32;
         // Note that the fragment length might be considerably smaller if there are deleted rows.
         // E.g. if a fragment has 100 rows but rows 0..10 are deleted we still need to make
@@ -675,16 +704,22 @@ impl FragmentReader {
         ranges: Arc<[Range<u64>]>,
         batch_size: u32,
     ) -> Result<ReadBatchFutStream> {
+        if batch_size == 0 {
+            return Err(Error::invalid_input(
+                "batch_size must be greater than zero".to_string(),
+            ));
+        }
         let total_num_rows = self.num_physical_rows as u32;
+        let params = ReadBatchParams::Ranges(ranges.clone());
+        // Validate physical ranges before subtracting endpoints to count rows.
+        if !params.valid_given_len(total_num_rows as usize) {
+            return Err(Error::invalid_input(format!(
+                "Invalid read params {} for fragment {} with {} addressable rows",
+                params, self.fragment_id, total_num_rows
+            )));
+        }
         let mut num_requested_rows = 0;
-        // Note that row ranges at this point are physical and not logical.
         for range in ranges.as_ref() {
-            if range.end > total_num_rows as u64 {
-                return Err(Error::internal(format!(
-                    "Invalid read of range {:?} for fragment {} with {} addressable rows",
-                    range, self.fragment_id, total_num_rows
-                )));
-            }
             num_requested_rows += range.end - range.start;
         }
 
@@ -731,7 +766,6 @@ impl FragmentReader {
             lance_table::utils::stream::merge_streams(read_streams)
         };
 
-        let params = ReadBatchParams::Ranges(ranges);
         let merged_stream = self
             .merge_overlays(merged_stream, &params, total_num_rows)
             .await?;

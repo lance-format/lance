@@ -23,7 +23,7 @@ use lance_core::{Error, Result, datatypes::Schema};
 use lance_io::{
     object_store::ObjectStore,
     traits::{WriteExt, Writer},
-    utils::{ChunkedBuf, METADATA_READ_CHUNK_SIZE, read_message, read_range_in_chunks},
+    utils::{ChunkedBuf, METADATA_READ_CHUNK_SIZE, read_message, read_range_in_chunks_u64},
 };
 
 use crate::feature_flags::CoveringContract;
@@ -110,8 +110,17 @@ async fn read_manifest_proto_with_length(
             "Invalid format: magic number does not match".to_string(),
         ));
     }
-    let manifest_pos = LittleEndian::read_i64(&buf[buf.len() - 16..buf.len() - 8]) as usize;
-    let manifest_len = file_size as usize - manifest_pos;
+    let manifest_pos = LittleEndian::read_u64(&buf[buf.len() - 16..buf.len() - 8]);
+    let manifest_len = file_size
+        .checked_sub(manifest_pos)
+        .and_then(|len| usize::try_from(len).ok())
+        .filter(|len| *len >= 20)
+        .ok_or_else(|| {
+            Error::corrupt_file(
+                path.clone(),
+                format!("invalid manifest offset {manifest_pos} for file size {file_size}"),
+            )
+        })?;
 
     let buf: Bytes = if manifest_len <= buf.len() {
         // The prefetch captured the entire manifest. We just need to trim the buffer.
@@ -121,12 +130,10 @@ async fn read_manifest_proto_with_length(
         // as concurrent chunked range requests: a single GET is limited to one
         // connection's throughput, which dominates load time for manifests of
         // datasets with many fragments.
-        let reader = object_store
-            .open_with_size(path, file_size as usize)
-            .await?;
-        let mut chunks = read_range_in_chunks(
+        let reader = object_store.open_with_size_u64(path, file_size).await?;
+        let mut chunks = read_range_in_chunks_u64(
             reader.as_ref(),
-            manifest_pos..(file_size - PREFETCH_SIZE) as usize,
+            manifest_pos..initial_start,
             METADATA_READ_CHUNK_SIZE,
         );
         // Decode straight from the chunks rather than re-copying ~all of the
@@ -260,7 +267,7 @@ async fn read_index_section(
     pos: usize,
 ) -> Result<pb::IndexSection> {
     let reader = if let Some(size) = size {
-        object_store.open_with_size(path, size as usize).await?
+        object_store.open_with_size_u64(path, size).await?
     } else {
         object_store.open(path).await?
     };
@@ -562,6 +569,8 @@ impl V1ManifestProvider for ManifestDescribing {
 mod test {
     use arrow_array::{Int32Array, RecordBatch};
     use std::collections::HashMap;
+    #[cfg(unix)]
+    use std::os::unix::fs::FileExt;
 
     use crate::feature_flags::{
         FLAG_DELETION_FILE_PATHS, FLAG_OBJECT_METADATA, FLAG_STABLE_ROW_IDS,
@@ -653,6 +662,26 @@ mod test {
         test_roundtrip_manifest(0, 100_000).await;
         test_roundtrip_manifest(1000, 100_000).await;
         test_roundtrip_manifest(1000, 1000).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_chunked_manifest_above_4gib() {
+        let (store, path, manifest) = write_test_manifest(0, 100_000).await;
+        let mut bytes = store.read_one_all(&path).await.unwrap().to_vec();
+        let offset = 1u64 << 32;
+        let footer = bytes.len() - 16;
+        bytes[footer..footer + 8].copy_from_slice(&offset.to_le_bytes());
+
+        let temp = lance_core::utils::tempfile::TempDir::default();
+        let path = temp.std_path().join("large.manifest");
+        std::fs::File::create(&path)
+            .unwrap()
+            .write_all_at(&bytes, offset)
+            .unwrap();
+        let (store, path) = ObjectStore::from_uri(path.to_str().unwrap()).await.unwrap();
+        let decoded = read_manifest_proto(&store, &path, None).await.unwrap();
+        assert_eq!(decoded, pb::Manifest::from(&manifest));
     }
 
     #[tokio::test]
@@ -1143,11 +1172,13 @@ mod test {
             manifest_message_len_prefix(u32::MAX as usize).unwrap(),
             u32::MAX
         );
-        let err = manifest_message_len_prefix(u32::MAX as usize + 1).unwrap_err();
-        assert!(
-            err.to_string().contains("exceeds"),
-            "unexpected error: {err}"
-        );
+        if let Some(oversized) = (u32::MAX as usize).checked_add(1) {
+            let err = manifest_message_len_prefix(oversized).unwrap_err();
+            assert!(
+                err.to_string().contains("exceeds"),
+                "unexpected error: {err}"
+            );
+        }
     }
 
     async fn write_manifest_file(store: &ObjectStore, path: &Path, manifest: &mut Manifest) {

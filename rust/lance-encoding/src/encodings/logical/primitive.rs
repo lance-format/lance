@@ -41,8 +41,10 @@ mod all_null;
 mod field;
 mod fullzip_decode;
 mod miniblock_decode;
+mod repetition_index;
 mod structural_encoder;
 mod structure;
+mod wide_value_split;
 
 pub(crate) use all_null::LevelCodec;
 pub use all_null::{
@@ -397,7 +399,7 @@ impl CacheKey for PageDataCacheKey {
 //
 // Note: by "aligned to 8 bytes" we mean BOTH "aligned to 8 bytes from the start of
 // the page" and "aligned to 8 bytes from the start of the file."
-const MINIBLOCK_ALIGNMENT: usize = 8;
+pub(crate) const MINIBLOCK_ALIGNMENT: usize = 8;
 
 #[cfg(test)]
 #[allow(clippy::single_range_in_vec_init)]

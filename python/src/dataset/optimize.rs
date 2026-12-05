@@ -15,8 +15,9 @@
 use lance::dataset::{
     index::DatasetIndexRemapperOptions,
     optimize::{
-        CompactionMetrics, CompactionMode, CompactionOptions, CompactionPlan, CompactionScope,
-        CompactionTask, CompactionTaskKind, RewriteResult, SourceBudgetMode, commit_compaction,
+        CompactionCommitError, CompactionMetrics, CompactionMode, CompactionOptions,
+        CompactionPhaseOutcome, CompactionPlan, CompactionScope, CompactionTask,
+        CompactionTaskKind, RewriteResult, SourceBudgetMode, commit_compaction_with_outcome,
         compact_files, plan_compaction,
     },
 };
@@ -161,6 +162,30 @@ pub struct PyCompactionMetrics {
 
 #[pymethods]
 impl PyCompactionMetrics {
+    #[new]
+    fn new(
+        fragments_removed: usize,
+        fragments_added: usize,
+        files_removed: usize,
+        files_added: usize,
+    ) -> Self {
+        Self {
+            fragments_removed,
+            fragments_added,
+            files_removed,
+            files_added,
+        }
+    }
+
+    fn __getnewargs__(&self) -> (usize, usize, usize, usize) {
+        (
+            self.fragments_removed,
+            self.fragments_added,
+            self.files_removed,
+            self.files_added,
+        )
+    }
+
     fn __repr__(&self) -> PyResult<String> {
         Ok(format!(
             "CompactionMetrics(fragments_removed={}, fragments_added={}, files_removed={}, files_added={})",
@@ -178,6 +203,30 @@ impl From<CompactionMetrics> for PyCompactionMetrics {
             files_added: metrics.files_added,
         }
     }
+}
+
+fn compaction_commit_error(py: Python<'_>, error: CompactionCommitError) -> PyResult<PyErr> {
+    let module = py.import("lance.optimize")?;
+    let outcome = module.getattr("CompactionPhaseOutcome")?;
+    let phase = |value| {
+        let fields = match value {
+            CompactionPhaseOutcome::NotPublished => ("not_published", None, None),
+            CompactionPhaseOutcome::Unknown => ("unknown", None, None),
+            CompactionPhaseOutcome::Published { version, metrics } => (
+                "published",
+                Some(version),
+                Some(PyCompactionMetrics::from(metrics)),
+            ),
+        };
+        outcome.call1(fields)
+    };
+    let cause = crate::error::io_or_commit_conflict(error.source);
+    let exception = module.getattr("CompactionCommitError")?.call1((
+        cause.value(py),
+        phase(error.rewrite)?,
+        phase(error.repack)?,
+    ))?;
+    Ok(PyErr::from_value(exception))
 }
 
 /// A plan to compact small dataset fragments into larger ones.
@@ -553,8 +602,10 @@ impl PyCompaction {
     /// ----------
     /// dataset : lance.Dataset
     ///    The dataset to compact. The dataset instance will be updated to the
-    ///    new version once complete. Rewrites and repacks commit separately,
-    ///    so after an error it may be at a version the rewrites made.
+    ///    new version once complete, unless another thread is using it at that
+    ///    moment; then it stays at its previous version and a warning is logged.
+    ///    Rewrites and repacks commit separately, so after an error it may be at
+    ///    a version the rewrites made.
     /// options : CompactionOptions
     ///    The compaction options.
     ///
@@ -578,7 +629,7 @@ impl PyCompaction {
         // repack commit fails or is interrupted, `new_ds` is at the rewrite's
         // version, which has landed.
         if new_ds.manifest.version != dataset.ds.manifest.version {
-            dataset_ref.borrow_mut().ds = Arc::new(new_ds);
+            set_committed_dataset(&dataset_ref, Arc::new(new_ds));
         }
         let metrics = result?.map_err(|err| PyIOError::new_err(err.to_string()))?;
         Ok(metrics.into())
@@ -628,7 +679,9 @@ impl PyCompaction {
     /// ----------
     /// dataset : lance.Dataset
     ///     The dataset to compact. The dataset instance will be updated to the
-    ///     new version once committed. Rewrites and repacks commit separately,
+    ///     new version once committed, unless another thread is using it at that
+    ///     moment; then it stays at its previous version and a warning is logged.
+    ///     Rewrites and repacks commit separately,
     ///     so after an error it may be at a version the rewrites made; plan
     ///     again rather than passing the same results back.
     /// rewrites : List[RewriteResult]
@@ -640,6 +693,13 @@ impl PyCompaction {
     /// Returns
     /// -------
     /// CompactionMetrics
+    ///
+    /// Raises
+    /// ------
+    /// lance.optimize.CompactionCommitError
+    ///     Inspect the ``rewrite`` and ``repack`` outcomes to see which phases
+    ///     published. Only confirmed phases carry metrics and a version.
+    ///     For example, ``error.rewrite.version`` may be set after a repack fails.
     #[staticmethod]
     #[pyo3(signature = (dataset, rewrites, options = None))]
     pub fn commit(
@@ -656,7 +716,7 @@ impl PyCompaction {
         };
         let rewrites: Vec<RewriteResult> = rewrites.into_iter().map(|r| r.0).collect();
         let mut new_ds = dataset.ds.as_ref().clone();
-        let fut = commit_compaction(
+        let fut = commit_compaction_with_outcome(
             &mut new_ds,
             rewrites,
             Arc::new(DatasetIndexRemapperOptions::default()),
@@ -665,9 +725,11 @@ impl PyCompaction {
         let result = rt().block_on(None, fut);
         // See `execute`: the rewrites may have landed even on an error.
         if new_ds.manifest.version != dataset.ds.manifest.version {
-            dataset_ref.borrow_mut().ds = Arc::new(new_ds);
+            set_committed_dataset(&dataset_ref, Arc::new(new_ds));
         }
-        let metrics = result?.map_err(|err| PyIOError::new_err(err.to_string()))?;
-        Ok(metrics.into())
+        match result? {
+            Ok(metrics) => Ok(metrics.into()),
+            Err(error) => Err(compaction_commit_error(dataset_ref.py(), *error)?),
+        }
     }
 }

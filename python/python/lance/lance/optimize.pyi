@@ -20,6 +20,13 @@ from lance.fragment import FragmentMetadata
 from ..optimize import CompactionOptions
 
 class CompactionMetrics:
+    def __init__(
+        self,
+        fragments_removed: int,
+        fragments_added: int,
+        files_removed: int,
+        files_added: int,
+    ) -> None: ...
     fragments_removed: int
     fragments_added: int
     files_removed: int

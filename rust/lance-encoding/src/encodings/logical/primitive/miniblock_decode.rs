@@ -23,6 +23,7 @@ use lance_core::Result;
 use lance_core::cache::{Context, DeepSizeOf, LanceCache};
 use lance_core::error::Error;
 use lance_core::utils::bit::pad_bytes;
+use lance_core::utils::tokio::spawn_cpu;
 
 use super::structure::{StructuralMetadataIo, StructuralProjection};
 use crate::EncodingsIo;
@@ -41,9 +42,8 @@ use crate::repdef::{DefinitionInterpretation, LevelBuffer, RepDefUnraveler, max_
 mod binary_slices;
 mod structure;
 
-use super::chunk_index::{
-    ItemCounts, MiniBlockChunkIndex, PrefixSums, RowMapping, parse_nested_rep,
-};
+use super::chunk_index::{ItemCounts, MiniBlockChunkIndex, PrefixSums, RowMapping};
+use super::repetition_index::RepetitionIndex;
 use super::{
     CachedPageData, LoadedChunk, MAX_LEGACY_RLE_LEVELS, MINIBLOCK_ALIGNMENT, PageInitialization,
     PageInitializationBuffers, PageLoadTask, StructuralPageScheduler,
@@ -1275,6 +1275,7 @@ impl StructuralPageDecoder for MiniBlockDecoder {
         let mut need_preamble = false;
         let mut skip_in_chunk = self.offset_in_current_chunk;
         let mut instruction_idx = 0usize;
+        let mut previous_chunk_idx = None;
         let mut total_bytes = 0u64;
 
         while rows_desired > 0 || need_preamble {
@@ -1292,10 +1293,19 @@ impl StructuralPageDecoder for MiniBlockDecoder {
                 instruction_idx += 1;
             }
 
+            let chunk_idx = drain_inst.chunk_instructions.chunk_idx;
+            if previous_chunk_idx.replace(chunk_idx) == Some(chunk_idx) {
+                // Non-adjacent selections within a chunk have separate drain
+                // instructions. The decode builder can reserve the whole chunk
+                // again for each instruction, so keep the ordinary batch size.
+                return Err(Error::not_supported(
+                    "Byte planning is unavailable for repeated miniblock chunks",
+                ));
+            }
             let chunk = self
                 .loaded_chunks
                 .iter()
-                .find(|chunk| chunk.chunk_idx == drain_inst.chunk_instructions.chunk_idx)
+                .find(|chunk| chunk.chunk_idx == chunk_idx)
                 .ok_or_else(|| {
                     Error::not_supported(
                         "decoded_bytes: chunk not loaded for miniblock decoder".to_string(),
@@ -1386,11 +1396,16 @@ impl StructuralPageDecoder for MiniBlockDecoder {
                         "decoded_bytes is not implemented for this value decompressor".to_string(),
                     )
                 })?;
-            total_bytes = total_bytes.checked_add(chunk_bytes).ok_or_else(|| {
-                Error::not_supported(
-                    "decoded_bytes: miniblock decoded byte count overflowed u64".to_string(),
-                )
-            })?;
+            // The builder may reserve twice the stored chunk size even if the
+            // selection uses only part of that chunk. The batch planner applies
+            // that factor to this bound.
+            total_bytes = total_bytes
+                .checked_add(chunk_bytes.max(chunk.data.len() as u64))
+                .ok_or_else(|| {
+                    Error::not_supported(
+                        "decoded_bytes: miniblock decoded byte count overflowed u64".to_string(),
+                    )
+                })?;
         }
 
         Ok(total_bytes)
@@ -1524,7 +1539,7 @@ pub struct MiniBlockScheduler {
     pub(super) buffer_offsets_and_sizes: Vec<(u64, u64)>,
     priority: u64,
     items_in_page: u64,
-    repetition_index_depth: u16,
+    repetition_index: Option<RepetitionIndex>,
     num_buffers: u64,
     rep_decompressor: Option<Arc<dyn BlockDecompressor>>,
     def_decompressor: Option<Arc<dyn BlockDecompressor>>,
@@ -1537,10 +1552,13 @@ pub struct MiniBlockScheduler {
 }
 
 impl MiniBlockScheduler {
+    /// `planar_page_rows` carries the top-level row count only for a 2.3 dense
+    /// Planar page. Stable 2.1/2.2 pages pass `None` and keep their historical
+    /// row mapping.
     pub(super) fn try_new(
         buffer_offsets_and_sizes: &[(u64, u64)],
         priority: u64,
-        items_in_page: u64,
+        planar_page_rows: Option<u64>,
         layout: &metadata::MiniBlockLayout,
         decompressors: &dyn DecompressionStrategy,
     ) -> Result<Self> {
@@ -1619,6 +1637,39 @@ impl MiniBlockScheduler {
             None
         };
 
+        let repetition_index = if layout.repetition_index_depth > 0
+            || layout.repetition_index.is_some()
+        {
+            let buffer = buffer_offsets_and_sizes.last().copied().ok_or_else(|| {
+                Error::corrupt_file_named("miniblock", "repetition index buffer is missing")
+            })?;
+            let index = match planar_page_rows {
+                // A 2.3 dense Planar page declares the rows its index must cover, and
+                // its format validator bounds the depth to the u16 chunk level count.
+                Some(page_rows) => {
+                    let depth = u16::try_from(layout.repetition_index_depth).map_err(|_| {
+                        Error::corrupt_file_named(
+                            "miniblock repetition index",
+                            format!(
+                                "index depth {} exceeds the u16 chunk level count",
+                                layout.repetition_index_depth
+                            ),
+                        )
+                    })?;
+                    RepetitionIndex::flat(buffer, depth, Some(page_rows))?
+                }
+                // Stable pages keep the narrow stride they were written with and are
+                // decoded exactly as before.
+                None => RepetitionIndex::flat(buffer, layout.repetition_index_depth as u16, None)?,
+            };
+            Some(match layout.repetition_index.as_deref() {
+                Some(encoding) => index.with_encoding(encoding, buffer_offsets_and_sizes[0].1)?,
+                None => index,
+            })
+        } else {
+            None
+        };
+
         Ok(Self {
             buffer_offsets_and_sizes: buffer_offsets_and_sizes.to_vec(),
             structural_projection: None,
@@ -1626,10 +1677,10 @@ impl MiniBlockScheduler {
             rep_decompressor,
             def_decompressor,
             value_decompressor: value_decompressor.into(),
-            repetition_index_depth: layout.repetition_index_depth as u16,
+            repetition_index,
             num_buffers: layout.num_buffers,
             priority,
-            items_in_page,
+            items_in_page: layout.num_items,
             dictionary,
             def_meaning: def_meaning.into(),
             page_meta: None,
@@ -2005,7 +2056,12 @@ impl Words {
 
     pub fn from_bytes(bytes: Bytes, has_large_chunk: bool) -> Result<Self> {
         let bytes_per_value = if has_large_chunk { 4 } else { 2 };
-        assert_eq!(bytes.len() % bytes_per_value, 0);
+        if !bytes.len().is_multiple_of(bytes_per_value) {
+            return Err(Error::corrupt_file_named(
+                "miniblock_metadata",
+                "invalid metadata word length",
+            ));
+        }
         let buffer = LanceBuffer::from_bytes(bytes, bytes_per_value as u64);
         if has_large_chunk {
             Ok(Self::U32(buffer.borrow_to_typed_slice::<u32>()))
@@ -2109,7 +2165,7 @@ fn flat_value_counts_iter(logs: &[u8], last_chunk_values: u64) -> impl Iterator<
 }
 
 /// Builds the compact per-chunk index from the metadata words and, for nested
-/// pages, the raw repetition-index bytes.  The row axis is picked by page shape:
+/// pages, a repetition index. The row axis is picked by page shape:
 /// `UniformFlat` when all non-last chunks share a value count (fixed-width /
 /// bitpacking), `Flat` for non-uniform flat pages (RLE / FSST), else `Nested`.
 fn build_chunk_index(
@@ -2117,8 +2173,7 @@ fn build_chunk_index(
     items_in_page: u64,
     base: u64,
     data_buf_size: u64,
-    rep_index_bytes: Option<&[u8]>,
-    repetition_index_depth: u16,
+    repetition_index: Option<(&RepetitionIndex, Option<Bytes>)>,
 ) -> Result<MiniBlockChunkIndex> {
     let num_chunks = words.len();
     if num_chunks == 0 {
@@ -2168,27 +2223,8 @@ fn build_chunk_index(
 
     // Nested pages track rows via the repetition index and keep leaf item counts
     // separately; flat pages have row == value index, so value counts are rows.
-    let rows = if let Some(rep_index_data) = rep_index_bytes {
-        if rep_index_data.len() % 8 != 0 {
-            return Err(Error::corrupt_file_named(
-                "miniblock_metadata",
-                format!(
-                    "repetition index has {} bytes, which is not a whole number of u64 words",
-                    rep_index_data.len()
-                ),
-            ));
-        }
-        let stride = repetition_index_depth as usize + 1;
-        let (row_starts, has_trailer) = parse_nested_rep(rep_index_data, stride);
-        if row_starts.num_chunks() != num_chunks || has_trailer.len() != num_chunks.div_ceil(8) {
-            return Err(Error::corrupt_file_named(
-                "miniblock_metadata",
-                format!(
-                    "repetition index covers {} chunks but the page has {num_chunks} chunks",
-                    row_starts.num_chunks()
-                ),
-            ));
-        }
+    let rows = if let Some((repetition_index, bytes)) = repetition_index {
+        let (row_starts, has_trailer) = repetition_index.decode(bytes, num_chunks)?;
         let item_counts = if value_counts.uniform {
             ItemCounts::Uniform {
                 values_per_chunk: value_counts.values_per_chunk,
@@ -2238,17 +2274,10 @@ impl StructuralPageScheduler for MiniBlockScheduler {
                     ..dictionary.dictionary_buf_position_and_size.0
                         + dictionary.dictionary_buf_position_and_size.1
             });
-        let repetition_index_range = if self.repetition_index_depth > 0 {
-            let (rep_index_pos, rep_index_size) =
-                self.buffer_offsets_and_sizes.last().ok_or_else(|| {
-                    Error::invalid_input_source(
-                        "Mini-block page has a repetition index but no buffers".into(),
-                    )
-                })?;
-            Some(*rep_index_pos..*rep_index_pos + *rep_index_size)
-        } else {
-            None
-        };
+        let repetition_index_range = self
+            .repetition_index
+            .as_ref()
+            .and_then(RepetitionIndex::payload_range);
         Ok(PageInitialization::new([
             Some(meta_buf_position..meta_buf_position + meta_buf_size),
             dictionary_range,
@@ -2277,20 +2306,37 @@ impl StructuralPageScheduler for MiniBlockScheduler {
                 self.items_in_page,
                 base,
                 data_buf_size,
-                rep_index_bytes.as_deref(),
-                self.repetition_index_depth,
+                self.repetition_index
+                    .as_ref()
+                    .map(|index| (index, rep_index_bytes)),
             )?;
 
             // decode dictionary
             let dictionary = match (self.dictionary.as_ref(), dictionary_bytes) {
                 (Some(dictionary), Some(dictionary_data)) => {
-                    Some(Arc::new(dictionary.dictionary_decompressor.decompress(
-                        Some(LanceBuffer::from_bytes(
-                            dictionary_data,
-                            dictionary.dictionary_data_alignment,
-                        )),
-                        dictionary.num_dictionary_items,
-                    )?))
+                    // Dispatch large dictionary decompression (>= 16 KiB compressed,
+                    // ~100us+ CPU) onto the CPU pool so multi-column projections
+                    // decompress dictionaries concurrently instead of serially on one
+                    // async task; keep small dictionaries inline to avoid pool overhead.
+                    const ASYNC_DICTIONARY_DECODE_MIN_BYTES: usize = 16 * 1024;
+                    let decompressor = dictionary.dictionary_decompressor.clone();
+                    let alignment = dictionary.dictionary_data_alignment;
+                    let num_items = dictionary.num_dictionary_items;
+                    let decoded = if dictionary_data.len() >= ASYNC_DICTIONARY_DECODE_MIN_BYTES {
+                        spawn_cpu(move || {
+                            decompressor.decompress(
+                                Some(LanceBuffer::from_bytes(dictionary_data, alignment)),
+                                num_items,
+                            )
+                        })
+                        .await?
+                    } else {
+                        decompressor.decompress(
+                            Some(LanceBuffer::from_bytes(dictionary_data, alignment)),
+                            num_items,
+                        )?
+                    };
+                    Some(Arc::new(decoded))
                 }
                 (_, None) if self.structural_projection.is_some() => None,
                 (None, None) => None,
@@ -2423,7 +2469,7 @@ mod tests {
 
     use crate::buffer::LanceBuffer;
     use crate::compression::{
-        BlockCompressor, DefaultDecompressionStrategy, MiniBlockDecompressor,
+        BlockCompressor, DecompressionStrategy, DefaultDecompressionStrategy, MiniBlockDecompressor,
     };
     use crate::data::{BlockInfo, DataBlock, FixedWidthDataBlock};
     use crate::decoder::{DecodePageTask, StructuralPageDecoder};
@@ -2441,7 +2487,7 @@ mod tests {
 
     use super::{
         ChunkDrainInstructions, ChunkInstructions, DecodeMiniBlockTask, MiniBlockDecoder,
-        PreambleAction, Words, build_chunk_index,
+        PreambleAction, RepetitionIndex, Words, build_chunk_index,
     };
 
     #[rstest]
@@ -2818,7 +2864,7 @@ mod tests {
     }
 
     #[rstest::rstest]
-    fn test_miniblock_planned_binary_bytes_match_partial_drain(
+    fn test_miniblock_planned_binary_bytes_bound_partial_drain(
         #[values(32, 64)] bits_per_offset: u8,
         #[values(false, true)] large_header: bool,
     ) {
@@ -2832,6 +2878,7 @@ mod tests {
         let slices = values.iter().map(Vec::as_slice).collect::<Vec<_>>();
         let chunk_data =
             miniblock_chunk(&binary_value_buffer(&slices, bits_per_offset), large_header);
+        let chunk_size = chunk_data.len() as u64;
         let mut decoder = MiniBlockDecoder {
             structural_projection: None,
             rep_decompressor: None,
@@ -2863,7 +2910,7 @@ mod tests {
         let first = decoder.drain(2).unwrap().decode().unwrap();
         let planned = decoder.decoded_bytes(3).unwrap();
         let actual = decoder.drain(3).unwrap().decode().unwrap();
-        assert_eq!(planned, actual.data.data_size());
+        assert_eq!(planned, chunk_size.max(actual.data.data_size()));
         for (decoded, selected) in [(first, &values[..2]), (actual, &values[2..])] {
             let data = decoded.data.as_variable_width_ref().unwrap();
             let offsets = if bits_per_offset == 32 {
@@ -2896,6 +2943,99 @@ mod tests {
                 buffer.capacity()
             );
         }
+    }
+
+    #[rstest]
+    #[case::full(&[8])]
+    #[case::partial(&[1, 4, 3])]
+    fn test_miniblock_planned_packed_struct_bytes(
+        #[case] batch_sizes: &[u64],
+        #[values(false, true)] large_header: bool,
+    ) {
+        let chunks = (0..2)
+            .map(|chunk_idx| {
+                let mut values = Vec::new();
+                for id in (chunk_idx * 4)..(chunk_idx * 4 + 4) {
+                    values.extend_from_slice(&(id as i32).to_le_bytes());
+                    values.extend_from_slice(&(100 + id as i64).to_le_bytes());
+                }
+                let data = miniblock_chunk(&values, large_header);
+                LoadedChunk {
+                    byte_range: 0..data.len() as u64,
+                    data,
+                    items_in_chunk: 4,
+                    chunk_idx,
+                }
+            })
+            .collect::<VecDeque<_>>();
+        let chunk_sizes = chunks
+            .iter()
+            .map(|chunk| chunk.data.len() as u64)
+            .collect::<Vec<_>>();
+        let encoding = EncodingUtils::packed_struct(EncodingUtils::flat(96, None), vec![32, 64]);
+        let strategy = DefaultDecompressionStrategy::default();
+        let mut decoder = MiniBlockDecoder {
+            structural_projection: None,
+            rep_decompressor: None,
+            def_decompressor: None,
+            value_decompressor: strategy
+                .create_miniblock_decompressor(&encoding, &strategy)
+                .unwrap()
+                .into(),
+            def_meaning: Arc::from([]),
+            loaded_chunks: chunks,
+            instructions: (0..2)
+                .map(|chunk_idx| ChunkInstructions {
+                    chunk_idx,
+                    preamble: PreambleAction::Absent,
+                    rows_to_skip: 0,
+                    rows_to_take: 4,
+                    take_trailer: false,
+                })
+                .collect(),
+            offset_in_current_chunk: 0,
+            num_rows: 8,
+            num_buffers: 1,
+            dictionary: None,
+            has_large_chunk: large_header,
+        };
+
+        let mut start = 0;
+        for &num_rows in batch_sizes {
+            let end = start + num_rows;
+            assert_eq!(decoder.decoded_bytes(0).unwrap(), 0);
+            let planned = decoder.decoded_bytes(num_rows).unwrap();
+            assert_eq!(decoder.decoded_bytes(num_rows).unwrap(), planned);
+            // Page planning retains the full chunk bound for a partial selection.
+            let expected = chunk_sizes[(start / 4) as usize..=((end - 1) / 4) as usize]
+                .iter()
+                .sum::<u64>();
+            assert_eq!(planned, expected);
+            let decoded = decoder.drain(num_rows).unwrap().decode().unwrap().data;
+            assert!(planned >= decoded.data_size());
+            let fields = &decoded.as_struct_ref().unwrap().children;
+            let ids = fields[0]
+                .as_fixed_width_ref()
+                .unwrap()
+                .data
+                .borrow_to_typed_slice::<i32>();
+            let values = fields[1]
+                .as_fixed_width_ref()
+                .unwrap()
+                .data
+                .borrow_to_typed_slice::<i64>();
+            assert_eq!(
+                ids.as_ref(),
+                &(start as i32..end as i32).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                values.as_ref(),
+                &(100 + start as i64..100 + end as i64).collect::<Vec<_>>()
+            );
+            start = end;
+        }
+        assert_eq!(start, 8);
+        assert_eq!(decoder.decoded_bytes(0).unwrap(), 0);
     }
 
     #[test]
@@ -4008,8 +4148,13 @@ mod tests {
         (Words::from_bytes(Bytes::from(raw), false).unwrap(), total)
     }
 
-    fn rep_bytes_from(values: &[u64]) -> Vec<u8> {
-        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    fn flat_repetition_index(values: &[u64], page_rows: u64) -> (RepetitionIndex, Option<Bytes>) {
+        let bytes = values
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>();
+        let index = RepetitionIndex::flat((0, bytes.len() as u64), 1, Some(page_rows)).unwrap();
+        (index, Some(Bytes::from(bytes)))
     }
 
     #[rstest]
@@ -4031,7 +4176,7 @@ mod tests {
     ) {
         let base = 100u64;
         let (words, data_buf_size) = words_from(entries);
-        let index = build_chunk_index(&words, items_in_page, base, data_buf_size, None, 0).unwrap();
+        let index = build_chunk_index(&words, items_in_page, base, data_buf_size, None).unwrap();
 
         assert_eq!(index.row_mapping_debug(), expected_kind);
         assert_eq!(index.num_chunks(), entries.len());
@@ -4061,7 +4206,7 @@ mod tests {
     fn test_rejects_mismatched_miniblock_data_size(#[case] data_buf_size: u64) {
         let (words, _) = words_from(&[(1, 8), (0, 8)]);
 
-        let error = build_chunk_index(&words, 3, 0, data_buf_size, None, 0).unwrap_err();
+        let error = build_chunk_index(&words, 3, 0, data_buf_size, None).unwrap_err();
 
         assert!(matches!(error, lance_core::Error::CorruptFile { .. }));
         let message = error.to_string();
@@ -4076,11 +4221,18 @@ mod tests {
     #[test]
     fn test_nested_detection_and_axes() {
         // Repetition index (stride 2): three chunks holding 5, 4, 3 rows, no trailers.
-        let rep = rep_bytes_from(&[5, 0, 4, 0, 3, 0]);
+        let (index_encoding, rep) = flat_repetition_index(&[5, 0, 4, 0, 3, 0], 12);
 
         // Uniform leaf chunking: value counts 4, 4, 2.
         let (words, data_buf_size) = words_from(&[(2, 8), (2, 8), (0, 8)]);
-        let index = build_chunk_index(&words, 10, 0, data_buf_size, Some(&rep), 1).unwrap();
+        let index = build_chunk_index(
+            &words,
+            10,
+            0,
+            data_buf_size,
+            Some((&index_encoding, rep.clone())),
+        )
+        .unwrap();
         assert_eq!(index.row_mapping_debug(), "nested");
         assert_eq!(index.num_chunks(), 3);
         // Rows come from the repetition index, not the value counts.
@@ -4097,7 +4249,8 @@ mod tests {
 
         // Non-uniform leaf chunking: value counts 8, 2, 5.
         let (words_nu, dbs_nu) = words_from(&[(3, 8), (1, 8), (0, 8)]);
-        let index_nu = build_chunk_index(&words_nu, 15, 0, dbs_nu, Some(&rep), 1).unwrap();
+        let index_nu =
+            build_chunk_index(&words_nu, 15, 0, dbs_nu, Some((&index_encoding, rep))).unwrap();
         assert_eq!(index_nu.row_mapping_debug(), "nested");
         assert_eq!(index_nu.items_in_chunk(0), 8);
         assert_eq!(index_nu.items_in_chunk(1), 2);
@@ -4110,7 +4263,7 @@ mod tests {
     fn test_uniform_flat_matches_prefix_sum_flat() {
         // Distribution: 4 chunks of 4 values, last chunk 3 (15 items total).
         let (words, data_buf_size) = words_from(&[(2, 8), (2, 8), (2, 8), (0, 8)]);
-        let uniform = build_chunk_index(&words, 15, 0, data_buf_size, None, 0).unwrap();
+        let uniform = build_chunk_index(&words, 15, 0, data_buf_size, None).unwrap();
         assert_eq!(uniform.row_mapping_debug(), "uniform_flat");
 
         // The same distribution expressed as a non-uniform Flat prefix-sum index.
@@ -4163,20 +4316,27 @@ mod tests {
         let size = |index: &MiniBlockChunkIndex| index.deep_size_of();
 
         let (uniform_words, uniform_dbs) = words_from(&[(2, 8), (2, 8), (0, 8)]);
-        let uniform = build_chunk_index(&uniform_words, 10, 0, uniform_dbs, None, 0).unwrap();
+        let uniform = build_chunk_index(&uniform_words, 10, 0, uniform_dbs, None).unwrap();
         assert_eq!(uniform.row_mapping_debug(), "uniform_flat");
         assert!(size(&uniform) < legacy_size);
 
         let (flat_words, flat_dbs) = words_from(&[(3, 8), (1, 8), (0, 8)]);
-        let flat = build_chunk_index(&flat_words, 11, 0, flat_dbs, None, 0).unwrap();
+        let flat = build_chunk_index(&flat_words, 11, 0, flat_dbs, None).unwrap();
         assert_eq!(flat.row_mapping_debug(), "flat");
         assert!(size(&flat) < legacy_size);
         // Flat carries a value-starts array that UniformFlat derives arithmetically.
         assert!(size(&flat) > size(&uniform));
 
-        let rep = rep_bytes_from(&[4, 0, 3, 0, 3, 0]);
+        let (index_encoding, rep) = flat_repetition_index(&[4, 0, 3, 0, 3, 0], 10);
         let (nested_words, nested_dbs) = words_from(&[(2, 8), (2, 8), (0, 8)]);
-        let nested = build_chunk_index(&nested_words, 10, 0, nested_dbs, Some(&rep), 1).unwrap();
+        let nested = build_chunk_index(
+            &nested_words,
+            10,
+            0,
+            nested_dbs,
+            Some((&index_encoding, rep)),
+        )
+        .unwrap();
         assert_eq!(nested.row_mapping_debug(), "nested");
         let nested_size = size(&nested);
         assert!(
@@ -4190,8 +4350,7 @@ mod tests {
         let rows = 10_000;
         let unique_values = 2_000;
 
-        let dictionary_encoding =
-            EncodingUtils::out_of_line_bitpacking(64, EncodingUtils::flat(11, None));
+        let dictionary_encoding = EncodingUtils::out_of_line_bitpacking(64, 11);
         let layout = metadata::MiniBlockLayout {
             rep_compression: None,
             def_compression: None,
@@ -4201,6 +4360,7 @@ mod tests {
             layers: vec![metadata::RepDefLayer::RepdefAllValidItem as i32],
             num_buffers: 1,
             repetition_index_depth: 0,
+            repetition_index: None,
             num_items: rows,
             has_large_chunk: false,
         };
@@ -4209,7 +4369,7 @@ mod tests {
         let scheduler = super::MiniBlockScheduler::try_new(
             &buffer_offsets_and_sizes,
             /*priority=*/ 0,
-            /*items_in_page=*/ rows,
+            /*planar_page_rows=*/ Some(rows),
             &layout,
             &DefaultDecompressionStrategy::default(),
         )
@@ -4242,6 +4402,7 @@ mod tests {
             layers: vec![metadata::RepDefLayer::RepdefAllValidItem as i32],
             num_buffers: 1,
             repetition_index_depth: 0,
+            repetition_index: None,
             num_items: rows,
             has_large_chunk: false,
         };
@@ -4250,7 +4411,7 @@ mod tests {
         let scheduler = super::MiniBlockScheduler::try_new(
             &buffer_offsets_and_sizes,
             /*priority=*/ 0,
-            /*items_in_page=*/ rows,
+            /*planar_page_rows=*/ Some(rows),
             &layout,
             &DefaultDecompressionStrategy::default(),
         )
@@ -4282,13 +4443,14 @@ mod tests {
             layers: vec![metadata::RepDefLayer::RepdefAllValidItem as i32],
             num_buffers: 1,
             repetition_index_depth: 0,
+            repetition_index: None,
             num_items: 3,
             has_large_chunk: false,
         };
         let scheduler = super::MiniBlockScheduler::try_new(
             &[(0, 0), (0, 0), (0, 0)],
             /*priority=*/ 0,
-            /*items_in_page=*/ 3,
+            /*planar_page_rows=*/ Some(3),
             &layout,
             &DefaultDecompressionStrategy::default(),
         )
@@ -4585,14 +4747,17 @@ mod tests {
     fn test_build_chunk_index_rejects_mismatched_rep_index() {
         // Two chunks in the metadata, but a repetition index that only covers one.
         let words = Words::from_bytes(bytes::Bytes::from(vec![1u8, 0, 0, 0]), false).unwrap();
-        let error = build_chunk_index(&words, 2, 0, 16, Some(&[0u8; 16]), 1)
+        let (index_encoding, rep) = flat_repetition_index(&[1, 0], 1);
+        let error = build_chunk_index(&words, 2, 0, 16, Some((&index_encoding, rep)))
             .expect_err("a repetition index that misses a chunk must fail");
         assert!(
             matches!(error, lance_core::Error::CorruptFile { .. }),
             "expected CorruptFile, got: {error:?}"
         );
         assert!(
-            error.to_string().contains("chunks"),
+            error
+                .to_string()
+                .contains("repetition index covers 1 chunks but the page has 2 chunks"),
             "unexpected error: {error}"
         );
     }

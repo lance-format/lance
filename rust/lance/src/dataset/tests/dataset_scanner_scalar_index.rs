@@ -8,7 +8,8 @@ use arrow::datatypes::Int32Type;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, UInt32Type, UInt64Type};
 use arrow_array::{
-    Array, Int32Array, PrimitiveArray, RecordBatch, RecordBatchIterator, StringArray,
+    Array, Decimal32Array, Decimal64Array, Int32Array, PrimitiveArray, RecordBatch,
+    RecordBatchIterator, StringArray,
 };
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use futures::TryStreamExt;
@@ -2166,6 +2167,92 @@ async fn test_dictionary_string_column_uses_scalar_index() {
     assert_eq!(count, 20);
 }
 
+/// A LIKE prefix on a dictionary column must return the same rows through a
+/// BTree index as through a scan.
+#[tokio::test]
+async fn test_like_prefix_on_dictionary_column_with_btree_index() {
+    use arrow_array::{DictionaryArray, types::Int16Type};
+
+    let fruits: DictionaryArray<Int16Type> = [
+        Some("apple"),
+        Some("apricot"),
+        None,
+        Some("banana"),
+        Some("app"),
+    ]
+    .into_iter()
+    .cycle()
+    .take(30)
+    .collect();
+    let batch = RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("fruit", fruits.data_type().clone(), true),
+        ])),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..30)),
+            Arc::new(fruits),
+        ],
+    )
+    .unwrap();
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 10,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["fruit"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+            false,
+        )
+        .await
+        .unwrap();
+
+    for filter in [
+        "fruit LIKE 'ap%'",
+        "fruit LIKE 'appl%'",
+        "fruit LIKE 'b%'",
+        "fruit LIKE 'c%'",
+    ] {
+        let mut full_scan = dataset.scan();
+        full_scan
+            .use_scalar_index(false)
+            .filter(filter)
+            .unwrap()
+            .project(&["id"])
+            .unwrap();
+        let full = full_scan.try_into_batch().await.unwrap();
+        let full_ids: Vec<i32> = full["id"].as_primitive::<Int32Type>().values().to_vec();
+
+        let mut indexed_scan = dataset.scan();
+        indexed_scan
+            .filter(filter)
+            .unwrap()
+            .project(&["id"])
+            .unwrap();
+        let plan = indexed_scan.explain_plan(false).await.unwrap();
+        assert!(
+            plan.contains("ScalarIndexQuery") && plan.contains("BTree"),
+            "filter {filter} must go through the BTree index: {plan}"
+        );
+        let indexed = indexed_scan.try_into_batch().await.unwrap();
+        let indexed_ids: Vec<i32> = indexed["id"].as_primitive::<Int32Type>().values().to_vec();
+        assert_eq!(
+            indexed_ids, full_ids,
+            "indexed and unindexed scans disagree for filter {filter}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_like_prefix_with_segmented_zone_map() {
     use lance_index::scalar::BuiltinIndexType;
@@ -2848,5 +2935,346 @@ async fn test_fast_search_ignored_scalar_indices(
     if restrict_rows {
         let values = batch["a"].as_primitive::<Int32Type>();
         assert_eq!(values.values().as_ref(), &[97, 99]);
+    }
+}
+
+/// Arrow's `NullArray` has no validity buffer, so its `null_count()` is 0 and
+/// `nulls()` is `None` although every value is NULL. A zone map over a
+/// Null-typed column must still record those rows as NULL, or `IS NULL`
+/// returns nothing and `IS NOT NULL` returns every row.
+#[rstest]
+#[tokio::test]
+async fn test_zonemap_on_null_type_column_matches_unindexed_scan(
+    #[values(false, true)] store_null_bitmap: bool,
+    #[values(false, true)] use_seeds: bool,
+    #[values(false, true)] use_stable_row_ids: bool,
+    #[values(LanceFileVersion::V2_0, LanceFileVersion::Stable)] version: LanceFileVersion,
+) {
+    use arrow_array::NullArray;
+
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("v", DataType::Null, true),
+    ]));
+    let make_batch = |ids: std::ops::Range<i32>| {
+        let len = ids.len();
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(ids)),
+                Arc::new(NullArray::new(len)),
+            ],
+        )
+        .unwrap()
+    };
+    let write_params = |mode| WriteParams {
+        max_rows_per_file: 4,
+        mode,
+        enable_stable_row_ids: use_stable_row_ids,
+        data_storage_version: Some(version),
+        ..Default::default()
+    };
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(make_batch(0..10))], schema.clone()),
+        "memory://",
+        Some(write_params(crate::dataset::WriteMode::Create)),
+    )
+    .await
+    .unwrap();
+    let params =
+        ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap).with_params(&serde_json::json!({
+            "rows_per_zone": 3,
+            "use_seeds": use_seeds,
+            "store_null_bitmap": store_null_bitmap,
+        }));
+    dataset
+        .create_index(&["v"], IndexType::ZoneMap, None, &params, false)
+        .await
+        .unwrap();
+
+    // `expect_index` is false where the zone map covers no fragment. The
+    // negated forms are exact, and so planned on the index, only with the
+    // null bitmap.
+    async fn check(dataset: &Dataset, stage: &str, expect_index: bool, store_null_bitmap: bool) {
+        for filter in ["v IS NULL", "v IS NOT NULL", "NOT (v IS NULL)"] {
+            let mut full_scan = dataset.scan();
+            full_scan
+                .use_scalar_index(false)
+                .filter(filter)
+                .unwrap()
+                .project(&["id"])
+                .unwrap();
+            let full = full_scan.try_into_batch().await.unwrap();
+            let mut full_ids = full["id"].as_primitive::<Int32Type>().values().to_vec();
+            full_ids.sort_unstable();
+
+            let mut indexed_scan = dataset.scan();
+            indexed_scan
+                .filter(filter)
+                .unwrap()
+                .project(&["id"])
+                .unwrap();
+            let plan = indexed_scan.explain_plan(false).await.unwrap();
+            if expect_index && (store_null_bitmap || filter == "v IS NULL") {
+                assert!(
+                    plan.contains("ScalarIndexQuery") && plan.contains("ZoneMap"),
+                    "{stage}: filter {filter} must go through the zone map index: {plan}"
+                );
+            }
+            let indexed = indexed_scan.try_into_batch().await.unwrap();
+            let mut indexed_ids = indexed["id"].as_primitive::<Int32Type>().values().to_vec();
+            indexed_ids.sort_unstable();
+            assert_eq!(
+                indexed_ids, full_ids,
+                "{stage}: indexed and unindexed scans disagree for filter {filter}"
+            );
+            let count = dataset.count_rows(Some(filter.to_string())).await.unwrap();
+            assert_eq!(
+                count,
+                full_ids.len(),
+                "{stage}: count_rows disagrees for filter {filter}"
+            );
+        }
+    }
+
+    check(&dataset, "fresh", true, store_null_bitmap).await;
+
+    // New rows are added to the index by an incremental update.
+    dataset.delete("id = 1 OR id = 6").await.unwrap();
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(make_batch(10..16))], schema.clone()),
+            Some(write_params(crate::dataset::WriteMode::Append)),
+        )
+        .await
+        .unwrap();
+    check(&dataset, "unindexed append", true, store_null_bitmap).await;
+    dataset
+        .optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap();
+    check(&dataset, "optimized", true, store_null_bitmap).await;
+
+    // Compaction rewrites every fragment, which the zone map then no longer
+    // covers; the next optimize indexes the rewritten fragment.
+    compact_files(&mut dataset, CompactionOptions::default(), None)
+        .await
+        .unwrap();
+    check(&dataset, "compacted", false, store_null_bitmap).await;
+    dataset
+        .optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap();
+    check(&dataset, "compacted and optimized", true, store_null_bitmap).await;
+}
+
+/// A row deleted before a zone map is built on a
+/// Null-typed column leaves a gap in the first zone's offsets. That zone stores
+/// the number of rows it has as its null count, the stats API reports that
+/// count, and an append plus `optimize_indices` keeps it, while the indexed
+/// scans match the unindexed ones.
+#[rstest]
+#[tokio::test]
+async fn test_zonemap_on_null_type_column_keeps_null_count_of_gapped_zone(
+    #[values(false, true)] store_null_bitmap: bool,
+) {
+    use arrow_array::NullArray;
+
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("v", DataType::Null, true),
+    ]));
+    let make_batch = |ids: std::ops::Range<i32>| {
+        let len = ids.len();
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(ids)),
+                Arc::new(NullArray::new(len)),
+            ],
+        )
+        .unwrap()
+    };
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(make_batch(0..6))], schema.clone()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    dataset.delete("id = 1").await.unwrap();
+    let params =
+        ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap).with_params(&serde_json::json!({
+            "rows_per_zone": 4,
+            "store_null_bitmap": store_null_bitmap,
+        }));
+    dataset
+        .create_index(
+            &["v"],
+            IndexType::ZoneMap,
+            Some("v_idx".into()),
+            &params,
+            false,
+        )
+        .await
+        .unwrap();
+
+    async fn first_zone(dataset: &Dataset) -> (u32, u64) {
+        let zones = dataset.statistics().zone_statistics("v_idx").await.unwrap();
+        let null_count = zones["null_count"].as_primitive::<UInt32Type>().value(0);
+        let length = zones["zone_length"].as_primitive::<UInt64Type>().value(0);
+        (null_count, length)
+    }
+
+    async fn check(dataset: &Dataset, stage: &str, expected_nulls: usize) {
+        for (filter, expected) in [
+            ("v IS NULL", expected_nulls),
+            ("v IS NOT NULL", 0),
+            ("NOT (v IS NULL)", 0),
+        ] {
+            let mut full_scan = dataset.scan();
+            full_scan.use_scalar_index(false).filter(filter).unwrap();
+            let full = full_scan.try_into_batch().await.unwrap();
+            let mut full_ids = full["id"].as_primitive::<Int32Type>().values().to_vec();
+            full_ids.sort_unstable();
+            assert_eq!(full_ids.len(), expected, "{stage}: full scan for {filter}");
+
+            let mut indexed_scan = dataset.scan();
+            indexed_scan.filter(filter).unwrap();
+            let indexed = indexed_scan.try_into_batch().await.unwrap();
+            let mut indexed_ids = indexed["id"].as_primitive::<Int32Type>().values().to_vec();
+            indexed_ids.sort_unstable();
+            assert_eq!(indexed_ids, full_ids, "{stage}: indexed scan for {filter}");
+            assert_eq!(
+                dataset.count_rows(Some(filter.to_string())).await.unwrap(),
+                expected,
+                "{stage}: count_rows for {filter}"
+            );
+        }
+    }
+
+    assert_eq!(first_zone(&dataset).await, (3, 4));
+    check(&dataset, "fresh", 5).await;
+
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(make_batch(6..9))], schema.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+    dataset
+        .optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(first_zone(&dataset).await, (3, 4));
+    check(&dataset, "optimized", 8).await;
+}
+
+/// Index files follow the dataset's data storage version, so a 2.3 dataset can
+/// index its Decimal32 and Decimal64 columns. Each index must return the rows an
+/// unindexed scan returns.
+#[rstest]
+#[tokio::test]
+async fn test_decimal32_and_decimal64_scalar_indices_match_unindexed_scan(
+    #[values(DataType::Decimal32(9, 2), DataType::Decimal64(18, 2))] data_type: DataType,
+    #[values(
+        BuiltinIndexType::BTree,
+        BuiltinIndexType::Bitmap,
+        BuiltinIndexType::ZoneMap
+    )]
+    index_type: BuiltinIndexType,
+) {
+    let units = (0..60_i64)
+        .map(|i| (i % 10 != 0).then_some(i * 7 - 200))
+        .collect::<Vec<_>>();
+    let values: Arc<dyn Array> = match data_type {
+        DataType::Decimal32(precision, scale) => Arc::new(
+            Decimal32Array::from_iter(units.iter().map(|v| v.map(|v| v as i32)))
+                .with_precision_and_scale(precision, scale)
+                .unwrap(),
+        ),
+        DataType::Decimal64(precision, scale) => Arc::new(
+            Decimal64Array::from_iter(units.iter().copied())
+                .with_precision_and_scale(precision, scale)
+                .unwrap(),
+        ),
+        _ => unreachable!(),
+    };
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from_iter_values(0..60)) as Arc<dyn Array>,
+        ),
+        ("d", values),
+    ])
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_3),
+            max_rows_per_file: 20,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["d"],
+            IndexType::Scalar,
+            None,
+            &ScalarIndexParams::for_builtin(index_type.clone()),
+            true,
+        )
+        .await
+        .unwrap();
+
+    let mut scan = dataset.scan();
+    scan.filter("d < 0").unwrap();
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert!(plan.contains("ScalarIndexQuery"), "{index_type:?}: {plan}");
+
+    let matched = async |filter: &str, use_index: bool| -> Vec<i32> {
+        let batch = dataset
+            .scan()
+            .use_scalar_index(use_index)
+            .filter(filter)
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let mut ids = batch["id"].as_primitive::<Int32Type>().values().to_vec();
+        ids.sort_unstable();
+        ids
+    };
+    let in_range = |low: i64, high: i64| -> Vec<i32> {
+        (0..60)
+            .filter(|&i| units[i as usize].is_some_and(|v| (low..=high).contains(&v)))
+            .collect()
+    };
+    for (filter, expected) in [
+        ("d = -0.53", in_range(-53, -53)),
+        ("d = 0.05", vec![]),
+        ("d < 0", in_range(i64::MIN, -1)),
+        ("d >= 1.5", in_range(150, i64::MAX)),
+        ("d BETWEEN -1 AND 0.5", in_range(-100, 50)),
+        (
+            "d IN (-0.53, 1.71)",
+            [in_range(-53, -53), in_range(171, 171)].concat(),
+        ),
+        ("d IS NULL", (0..60).step_by(10).collect()),
+    ] {
+        assert_eq!(
+            matched(filter, false).await,
+            expected,
+            "{filter} without index"
+        );
+        assert_eq!(
+            matched(filter, true).await,
+            expected,
+            "{filter} with {index_type:?}"
+        );
     }
 }

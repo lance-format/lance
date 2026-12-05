@@ -15,7 +15,7 @@ mod lineage;
 mod overlays;
 mod planning;
 mod repack;
-mod undeferrable_withdrawal;
+pub mod undeferrable_withdrawal;
 mod vector;
 use self::remapping::RemappedIndex;
 use super::*;
@@ -36,7 +36,7 @@ use crate::index::DatasetIndexExt;
 use crate::index::frag_reuse::{load_frag_reuse_index_details, open_frag_reuse_index};
 use crate::index::loading::{DatasetIndexInternalExt, load_all_indices};
 use crate::index::vector::{StageParams, VectorIndexParams};
-use crate::session::caches::{ManifestKey, TransactionKey};
+use crate::session::caches::{ManifestKey, ManifestTransactionKey};
 use crate::session::index_caches::RowIdIndexKey;
 use crate::utils::test::{
     AmbiguousCommitHandler, AmbiguousFailure, DatagenExt, FragmentCount, FragmentRowCount,
@@ -125,6 +125,15 @@ async fn can_use_binary_copy(
 ) -> bool {
     runtime::execution::can_use_binary_copy(&dataset.table_view().to_table(), options, fragments)
         .await
+}
+
+struct SavedCompactionPlan(CompactionPlan);
+
+#[async_trait]
+impl CompactionPlanner for SavedCompactionPlan {
+    async fn plan(&self, _dataset: &Dataset) -> Result<CompactionPlan> {
+        Ok(self.0.clone())
+    }
 }
 
 fn sample_data() -> RecordBatch {
@@ -335,10 +344,10 @@ enum IndexPresence {
 }
 
 /// `cat` is a Utf8 column alongside the numeric `i` one so a test can build
-/// a row-id-domain index (e.g. NGram) over it -- every remaining
-/// row-id-domain scalar index type requires a text column, unlike BTree,
-/// Bitmap, and LabelList, which moved to row-address domain and no longer
-/// serve as that fixture.
+/// a text-column scalar index (e.g. Inverted) over it. No scalar index type
+/// is row-id-domain anymore (Inverted's migration to
+/// `INVERTED_ROW_ADDR_DOMAIN_VERSION` was the last one), so this is purely
+/// about needing a text column, not about domain.
 async fn stable_row_id_dataset(uri: &str, num_fragments: u32) -> Dataset {
     lance_datagen::gen_batch()
         .col("i", lance_datagen::array::step::<Int32Type>())
@@ -461,6 +470,19 @@ async fn frag_reuse_watermarks(dataset: &Dataset) -> Vec<u64> {
         .unwrap_or_default()
 }
 
+/// Names of the immediate children of `_indices`, i.e. one entry per stored
+/// index directory.
+async fn index_dir_names(dataset: &Dataset) -> HashSet<String> {
+    dataset
+        .table_state
+        .object_store
+        .read_dir(dataset.indices_dir())
+        .await
+        .unwrap()
+        .into_iter()
+        .collect()
+}
+
 async fn stored_index(dataset: &Dataset, name: &str) -> IndexMetadata {
     read_manifest_indexes(
         &dataset.table_state.object_store,
@@ -484,6 +506,9 @@ async fn rows_found_through_index(dataset: &Dataset) -> usize {
 #[derive(Clone, Copy, Debug)]
 enum Race {
     Append,
+    /// Deletes rows from a fragment the rewrite is about to publish, so the
+    /// retry's conflict check rejects the rewrite.
+    Delete,
     BuildIndex,
     /// From another session, so the rebase reads its rewrite from the transaction file.
     CompactElsewhere {
@@ -493,6 +518,8 @@ enum Race {
     CompactEagerlyElsewhere {
         excluded: &'static [u32],
     },
+    DeleteThenError,
+    ConflictWithoutWrite,
 }
 
 #[derive(Debug, Default)]
@@ -511,6 +538,12 @@ impl RaceBeforeRewrite {
 
 #[async_trait]
 impl CommitHandler for RaceBeforeRewrite {
+    // Every real write goes through the built-in conditional put handler, whose
+    // "version not found" is definitive.
+    fn is_version_not_found_definitive(&self) -> bool {
+        true
+    }
+
     async fn commit(
         &self,
         manifest: &mut Manifest,
@@ -544,6 +577,9 @@ impl CommitHandler for RaceBeforeRewrite {
                         .await
                         .unwrap();
                 }
+                Race::Delete => {
+                    handle.delete("i < 10").await.unwrap();
+                }
                 Race::BuildIndex => {
                     let index = handle
                         .create_index_builder(
@@ -572,6 +608,13 @@ impl CommitHandler for RaceBeforeRewrite {
                     compact_files(&mut elsewhere, eager_compaction_excluding(excluded), None)
                         .await
                         .unwrap();
+                }
+                Race::ConflictWithoutWrite => return Err(CommitError::CommitConflict),
+                Race::DeleteThenError => {
+                    handle.delete("i < 10").await.unwrap();
+                    return Err(CommitError::OtherError(Error::io(
+                        "injected rewrite commit failure",
+                    )));
                 }
             }
         }
@@ -982,10 +1025,10 @@ async fn assert_id_idx_answers_every_row(dataset: &Dataset, index_name: &str) {
 /// 12 rows over 3 fragments with a zone map on `value`, stable row ids on.
 ///
 /// `cat` is a Utf8 column alongside the numeric `id`/`value` ones so a test
-/// can build a row-id-domain index (e.g. NGram) over it -- every remaining
-/// row-id-domain scalar index type requires a text column, unlike BTree and
-/// Bitmap, which moved to row-address domain and no longer serve as that
-/// fixture.
+/// can build a text-column scalar index (e.g. Inverted) over it. No scalar
+/// index type is row-id-domain anymore (Inverted's migration to
+/// `INVERTED_ROW_ADDR_DOMAIN_VERSION` was the last one), so this is purely
+/// about needing a text column, not about domain.
 async fn zonemap_stable_row_id_dataset(uri: &str) -> Dataset {
     let batch = arrow_array::record_batch!(
         ("id", Int32, (0..12).collect::<Vec<_>>()),

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+pub(crate) mod cache;
+pub(crate) mod group;
+pub(crate) mod resolve;
 mod spill;
 #[cfg(test)]
 mod validate;
@@ -11,10 +14,11 @@ use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt};
 use lance_core::utils::address::RowAddress;
 use lance_select::{
     NullableRowAddrMask, NullableRowAddrSet, RowAddrMask, RowAddrSelection, RowAddrTreeMap,
+    RowSetOps,
 };
 use lance_table::{
-    format::{Fragment, RowDatasetVersionSequence},
-    rowids::{RowIdIndex, RowIdSequence, version::SpilledRowLineage},
+    format::{Fragment, RowDatasetVersionSequence, RowIdMeta},
+    rowids::{RowIdIndex, RowIdSequence, read_row_ids, version::SpilledRowLineage},
 };
 use std::sync::Arc;
 
@@ -35,6 +39,15 @@ pub async fn load_row_id_sequence(
 ) -> Result<Arc<RowIdSequence>> {
     lance_table_runtime::rowids::load_row_id_sequence(&dataset.table_view().to_table(), fragment)
         .await
+}
+
+/// Decode the row id sequence of `fragment`, bypassing every cache.
+async fn read_row_id_sequence(dataset: &Dataset, fragment: &Fragment) -> Result<RowIdSequence> {
+    match &fragment.row_id_meta {
+        None => Err(Error::internal("Missing row id meta")),
+        Some(RowIdMeta::Inline(data)) => read_row_ids(data),
+        Some(RowIdMeta::Column) => read_spilled_row_ids(dataset, fragment).await,
+    }
 }
 
 /// Load one of the fragment's per-row version sequences, wherever it is stored.
@@ -114,6 +127,14 @@ pub async fn get_row_id_index(dataset: &Dataset) -> Result<Option<Arc<RowIdIndex
     get_row_id_index_with(dataset, true).await
 }
 
+pub(crate) use resolve::resolve_row_ids;
+
+/// The row id index, built with or without the deletion vectors.
+///
+/// Without them the index maps a deleted row id to its address instead of
+/// `None`, but reads no deletion file: on a table with many fragments that is
+/// one request per fragment saved for a caller that already knows its ids are
+/// live.
 pub(crate) async fn get_row_id_index_with(
     dataset: &Dataset,
     with_deletions: bool,
@@ -126,6 +147,26 @@ pub(crate) async fn get_row_id_index_with(
     .await
 }
 
+pub(super) async fn resolve_take_row_ids(
+    dataset: &Dataset,
+    row_ids: &[u64],
+    with_deletions: bool,
+) -> Result<Option<Vec<Option<RowAddress>>>> {
+    if !dataset.manifest.uses_stable_row_ids() {
+        return Ok(None);
+    }
+    if let [id] = row_ids
+        && let Some(address) = lance_table_runtime::rowids::try_resolve_point_take_row_id(
+            &dataset.table_view().to_table(),
+            *id,
+            with_deletions,
+        )
+        .await?
+    {
+        return Ok(Some(vec![address]));
+    }
+    resolve_row_ids(dataset, row_ids, with_deletions).await
+}
 /// The [`RowIdIndex`] a row-id -> row-address translation needs, or `None` when
 /// the dataset has no stable row ids and an id already *is* an address, so there
 /// is nothing to translate.
@@ -133,8 +174,8 @@ pub(crate) async fn get_row_id_index_with(
 /// [`get_row_id_index`] returns `None` for exactly that one case, so a stable-row-id
 /// dataset without an index is a broken invariant rather than a case for the caller
 /// to guess at — guessing is how a block-list mask ends up inverted into "allow
-/// nothing". Every caller that brings a row-id-domain value into the address domain
-/// goes through here.
+/// nothing". Use this for callers that require a complete synchronous lookup;
+/// mask translations use [`resolve_row_ids`] to avoid eagerly building one.
 pub(crate) async fn row_id_index_for_translation(
     dataset: &Dataset,
 ) -> Result<Option<Arc<RowIdIndex>>> {
@@ -170,13 +211,19 @@ pub(crate) async fn translate_addr_treemap_to_row_ids(
         };
         let sequence = load_row_id_sequence(dataset, file_fragment.metadata()).await?;
 
+        let deletion_vector = file_fragment.get_deletion_vector().await?;
         match selection {
             RowAddrSelection::Full => {
-                // The whole fragment is selected: every live row's id qualifies.
-                row_ids |= RowAddrTreeMap::from(sequence.as_ref());
+                let mut fragment_ids = RowAddrTreeMap::from(sequence.as_ref());
+                if let Some(deletions) = deletion_vector {
+                    let offsets = deletions.to_sorted_iter().map(|offset| offset as usize);
+                    for deleted_id in sequence.select(offsets) {
+                        fragment_ids.remove(deleted_id);
+                    }
+                }
+                row_ids |= fragment_ids;
             }
             RowAddrSelection::Partial(offsets) => {
-                let deletion_vector = file_fragment.get_deletion_vector().await?;
                 for physical_offset in offsets.iter() {
                     // A deletion does not compact the row id sequence; the deleted row keeps
                     // its slot (the deletion vector tracks it separately). So a physical offset
@@ -207,11 +254,9 @@ pub(crate) async fn translate_addr_treemap_to_row_ids(
     Ok(row_ids)
 }
 
-/// Translate stable row ids into their current physical row addresses, via
-/// the dataset's [`RowIdIndex`] (an id -> address lookup, batched and
-/// amortized O(log n) — cheap, unlike the reverse direction above, which
-/// needs a per-fragment [`RowIdSequence`] scan). This is the opposite
-/// direction from [`translate_addr_treemap_to_row_ids`], used to bring a
+/// Translate stable row ids into their current physical row addresses using
+/// cache-owned fragment lookups instead of a whole-dataset [`RowIdIndex`].
+/// This reverses [`translate_addr_treemap_to_row_ids`] to bring a
 /// row-id-domain scalar-index result into row-address domain (see
 /// `ScalarIndexLoader::row_id_result_to_row_addrs`).
 ///
@@ -222,10 +267,13 @@ pub(crate) async fn translate_addr_treemap_to_row_ids(
 /// shortcut ("this whole physical fragment matches") that no row-id-domain
 /// index ever produces, since a row-id-domain index has no notion of
 /// physical fragment layout to begin with.
-pub(crate) fn translate_row_id_treemap_to_row_addrs(
-    row_id_index: &RowIdIndex,
+pub(crate) async fn translate_row_id_treemap_to_row_addrs(
+    dataset: &Dataset,
     ids: &RowAddrTreeMap,
 ) -> Result<RowAddrTreeMap> {
+    if !dataset.manifest.uses_stable_row_ids() {
+        return Ok(ids.clone());
+    }
     let Some(id_iter) = ids.row_addrs() else {
         return Err(Error::internal(
             "a row-id-domain mask used a 'whole fragment' marker; no row-id-domain index \
@@ -233,20 +281,22 @@ pub(crate) fn translate_row_id_treemap_to_row_addrs(
         ));
     };
     let ids: Vec<u64> = id_iter.map(u64::from).collect();
-    let addrs = row_id_index.get_many(&ids)?;
+    let addrs = resolve_row_ids(dataset, &ids, true).await?.ok_or_else(|| {
+        Error::internal("dataset uses stable row ids but resolver returned no mapping")
+    })?;
     Ok(RowAddrTreeMap::from_iter(
         addrs.into_iter().flatten().map(u64::from),
     ))
 }
 
-fn translate_row_id_set_to_row_addrs(
-    row_id_index: &RowIdIndex,
+async fn translate_row_id_set_to_row_addrs(
+    dataset: &Dataset,
     set: NullableRowAddrSet,
 ) -> Result<NullableRowAddrSet> {
     let (selected, nulls) = set.into_parts();
     Ok(NullableRowAddrSet::new(
-        translate_row_id_treemap_to_row_addrs(row_id_index, &selected)?,
-        translate_row_id_treemap_to_row_addrs(row_id_index, &nulls)?,
+        translate_row_id_treemap_to_row_addrs(dataset, &selected).await?,
+        translate_row_id_treemap_to_row_addrs(dataset, &nulls).await?,
     ))
 }
 
@@ -255,16 +305,16 @@ fn translate_row_id_set_to_row_addrs(
 /// `BlockList` are supported here: either way, only the ids actually listed
 /// in the mask need a lookup, never the full id universe (see
 /// [`translate_row_id_treemap_to_row_addrs`]).
-pub(crate) fn translate_row_id_mask_to_row_addrs(
-    row_id_index: &RowIdIndex,
+pub(crate) async fn translate_row_id_mask_to_row_addrs(
+    dataset: &Dataset,
     mask: NullableRowAddrMask,
 ) -> Result<NullableRowAddrMask> {
     match mask {
         NullableRowAddrMask::AllowList(set) => Ok(NullableRowAddrMask::AllowList(
-            translate_row_id_set_to_row_addrs(row_id_index, set)?,
+            translate_row_id_set_to_row_addrs(dataset, set).await?,
         )),
         NullableRowAddrMask::BlockList(set) => Ok(NullableRowAddrMask::BlockList(
-            translate_row_id_set_to_row_addrs(row_id_index, set)?,
+            translate_row_id_set_to_row_addrs(dataset, set).await?,
         )),
     }
 }
@@ -272,16 +322,16 @@ pub(crate) fn translate_row_id_mask_to_row_addrs(
 /// Plain-[`RowAddrMask`] (post-`drop_nulls`) sibling of
 /// [`translate_row_id_mask_to_row_addrs`], for finalizing an
 /// [`lance_select::IndexExprResult`] to row-address domain.
-pub(crate) fn translate_row_id_plain_mask_to_row_addrs(
-    row_id_index: &RowIdIndex,
+pub(crate) async fn translate_row_id_plain_mask_to_row_addrs(
+    dataset: &Dataset,
     mask: RowAddrMask,
 ) -> Result<RowAddrMask> {
     match mask {
         RowAddrMask::AllowList(set) => Ok(RowAddrMask::AllowList(
-            translate_row_id_treemap_to_row_addrs(row_id_index, &set)?,
+            translate_row_id_treemap_to_row_addrs(dataset, &set).await?,
         )),
         RowAddrMask::BlockList(set) => Ok(RowAddrMask::BlockList(
-            translate_row_id_treemap_to_row_addrs(row_id_index, &set)?,
+            translate_row_id_treemap_to_row_addrs(dataset, &set).await?,
         )),
     }
 }
@@ -417,6 +467,7 @@ mod test {
     use lance_table::format::RowIdMeta;
     use lance_table::rowids::{read_row_ids, segment::U64Segment};
 
+    use rstest::rstest;
     use std::ops::Range;
 
     use crate::dataset::{
@@ -696,7 +747,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_row_id_index_is_not_shared_without_a_generation_token() {
+    async fn test_row_id_index_without_e_tag_is_cached() {
         let batch = sequence_batch(0..10);
         let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
         let write_params = WriteParams {
@@ -706,18 +757,10 @@ mod test {
         let mut dataset = Dataset::write(reader, "memory://", Some(write_params))
             .await
             .unwrap();
-        // Without an e-tag the version-only key could alias a dataset recreated
-        // at the same URI, so the index must be built privately, never cached.
         dataset.table_state.manifest_location.e_tag = None;
-        let session = dataset.session();
-        let entries_before = session.index_cache_stats().await.num_entries;
         let first = get_row_id_index(&dataset).await.unwrap().unwrap();
         let second = get_row_id_index(&dataset).await.unwrap().unwrap();
-        assert!(!Arc::ptr_eq(&first, &second));
-        assert_eq!(
-            session.index_cache_stats().await.num_entries,
-            entries_before
-        );
+        assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(
             second.get(9).unwrap(),
             Some(RowAddress::new_from_parts(0, 9))
@@ -1012,8 +1055,9 @@ mod test {
     /// dropped and recreated at the same URI restarts them at 0 while sharing the
     /// cache namespace of its predecessor (see #7645). The two generations must
     /// still be told apart.
+    #[rstest]
     #[tokio::test]
-    async fn test_row_ids_recreate_at_same_uri() {
+    async fn test_row_ids_recreate_at_same_uri(#[values(false, true)] has_e_tag: bool) {
         let temp_dir = lance_core::utils::tempfile::TempStrDir::default();
         let tmp_path = &temp_dir;
         // Shared so the cache stays warm across the drop, as it would for a host
@@ -1034,7 +1078,10 @@ mod test {
             }
         };
 
-        let dataset = write(0..100).await;
+        let mut dataset = write(0..100).await;
+        if !has_e_tag {
+            dataset.table_state.manifest_location.e_tag = None;
+        }
         let sequence = load_row_id_sequence(&dataset, &dataset.manifest.fragments[0])
             .await
             .unwrap();
@@ -1056,7 +1103,10 @@ mod test {
 
         // Shorter than the dataset it replaces, so a stale hit is observable: an
         // equal-length sequence would be byte-identical and harmless.
-        let dataset = write(0..60).await;
+        let mut dataset = write(0..60).await;
+        if !has_e_tag {
+            dataset.table_state.manifest_location.e_tag = None;
+        }
         assert_eq!(dataset.manifest.fragments[0].id, 0);
 
         let sequence = load_row_id_sequence(&dataset, &dataset.manifest.fragments[0])
@@ -1075,6 +1125,46 @@ mod test {
             index.get(59).unwrap(),
             Some(RowAddress::new_from_parts(0, 59))
         );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_row_id_index_after_manifest_replacement(#[values(false, true)] has_e_tag: bool) {
+        let batch = sequence_batch(0..4);
+        let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        let params = WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        };
+        let mut dataset = Dataset::write(reader, "memory://", Some(params))
+            .await
+            .unwrap();
+        dataset.delete("id = 1").await.unwrap();
+        // Pin an ETag in that arm even if the test store omits one.
+        dataset.table_state.manifest_location.e_tag = has_e_tag.then(|| "published".to_string());
+        let original = get_row_id_index(&dataset).await.unwrap().unwrap();
+        assert!(original.get(1).unwrap().is_none());
+
+        let mut physical_view = dataset.clone();
+        let manifest = Arc::make_mut(&mut physical_view.manifest);
+        assert!(
+            Arc::make_mut(&mut manifest.fragments)[0]
+                .deletion_file
+                .take()
+                .is_some()
+        );
+        assert_eq!(physical_view.manifest.version, dataset.manifest.version);
+
+        let physical = get_row_id_index(&physical_view).await.unwrap().unwrap();
+        assert_eq!(
+            physical.get(1).unwrap(),
+            Some(RowAddress::new_from_parts(0, 1))
+        );
+        let physical_again = get_row_id_index(&physical_view).await.unwrap().unwrap();
+        assert!(Arc::ptr_eq(&physical, &physical_again));
+        let original_again = get_row_id_index(&dataset).await.unwrap().unwrap();
+        assert!(Arc::ptr_eq(&original, &original_again));
+        assert!(original_again.get(1).unwrap().is_none());
     }
 
     #[tokio::test]

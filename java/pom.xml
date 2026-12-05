@@ -7,7 +7,7 @@
     <groupId>org.lance</groupId>
     <artifactId>lance-core</artifactId>
     <name>Lance Core</name>
-    <version>16.0.0-beta.2</version>
+    <version>16.0.0-beta.10</version>
     <packaging>jar</packaging>
 
     <description>Lance Format Java API</description>
@@ -29,7 +29,7 @@
     <properties>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <arrow.version>18.3.0</arrow.version>
-        <opentelemetry.version>1.64.0</opentelemetry.version>
+        <opentelemetry.version>1.67.0</opentelemetry.version>
         <protobuf.version>3.25.5</protobuf.version>
         <substrait.version>0.28.1</substrait.version>
         <spotless.skip>false</spotless.skip>
@@ -107,7 +107,7 @@
         <dependency>
             <groupId>com.google.guava</groupId>
             <artifactId>guava</artifactId>
-            <version>33.7.1-jre</version>
+            <version>33.8.0-jre</version>
         </dependency>
         <dependency>
             <groupId>org.lance</groupId>
@@ -508,7 +508,10 @@
                         <artifactId>maven-surefire-plugin</artifactId>
                         <version>3.2.5</version>
                         <configuration>
+                            <!-- Debug JNI executes Rust futures on JVM caller threads. Give the
+                                 test JVM enough stack for unoptimized native call frames. -->
                             <argLine>
+                                -Xss4m
                                 -XX:+IgnoreUnrecognizedVMOptions
                                 --add-opens=java.base/java.lang=ALL-UNNAMED
                                 --add-opens=java.base/java.lang.invoke=ALL-UNNAMED

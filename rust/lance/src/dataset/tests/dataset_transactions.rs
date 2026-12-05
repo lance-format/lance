@@ -2,14 +2,14 @@ use std::collections::HashMap;
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::vec;
 
 use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::transaction::{Operation, Transaction, UpdateMode, UpdatedFragmentOffsets};
 use crate::dataset::{
-    ColumnAlteration, NewColumnTransform, ReadParams, TRANSACTIONS_DIR, UpdateBuilder,
-    write_manifest_file,
+    ColumnAlteration, MergeInsertBuilder, NewColumnTransform, ReadParams, TRANSACTIONS_DIR,
+    UncommittedMergeInsert, UpdateBuilder, WhenMatched, write_manifest_file,
 };
 use crate::io::ObjectStoreParams;
 use crate::session::Session;
@@ -44,6 +44,7 @@ use lance_core::Error;
 use lance_core::datatypes::{Field as LanceCoreField, LogicalType, Schema as LanceSchema};
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tempfile::{TempDir, TempStrDir};
+use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
 use lance_core::{ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION};
 use lance_datagen::{BatchCount, RowCount, array};
 
@@ -441,23 +442,29 @@ fn test_distinct_unknown_transactions_are_not_equal() {
     assert_ne!(decode("a"), decode("b"));
 }
 
+#[rstest::rstest]
+#[case::current_version(2, false)]
+#[case::older_version(1, false)]
+#[case::strict_overwrite(2, true)]
 #[tokio::test]
-async fn test_migrate_v2_manifest_paths() {
-    let test_uri = TempStrDir::default();
-
-    let data = lance_datagen::gen_batch()
-        .col("key", array::step::<Int32Type>())
-        .into_reader_rows(RowCount::from(10), BatchCount::from(1));
+async fn test_migrate_v2_manifest_paths(
+    #[case] stale_version: u64,
+    #[case] is_strict_overwrite: bool,
+) {
+    let session = Arc::new(Session::default());
     let mut dataset = Dataset::write(
-        data,
-        &test_uri,
+        gen_rows(),
+        "memory://",
         Some(WriteParams {
             enable_v2_manifest_paths: false,
+            session: Some(session.clone()),
             ..Default::default()
         }),
     )
     .await
     .unwrap();
+    dataset.append(gen_rows(), None).await.unwrap();
+    let mut stale_writer = dataset.checkout_version(stale_version).await.unwrap();
     assert_eq!(
         dataset.manifest_location().naming_scheme,
         ManifestNamingScheme::V1
@@ -468,6 +475,70 @@ async fn test_migrate_v2_manifest_paths() {
         dataset.manifest_location().naming_scheme,
         ManifestNamingScheme::V2
     );
+
+    // Migration does not advance the version or refresh other open handles.
+    assert_eq!(dataset.version().version, 2);
+    assert_eq!(
+        stale_writer.manifest_location().naming_scheme,
+        ManifestNamingScheme::V1
+    );
+    if is_strict_overwrite {
+        let transaction = Transaction::new(
+            stale_version,
+            Operation::Overwrite {
+                schema: stale_writer.schema().clone(),
+                fragments: stale_writer.manifest.fragments.as_ref().clone(),
+                config_upsert_values: Some(HashMap::from([(
+                    "feature".to_string(),
+                    "yes".to_string(),
+                )])),
+                initial_bases: None,
+            },
+            None,
+        );
+        stale_writer = CommitBuilder::new(Arc::new(stale_writer))
+            .with_max_retries(0)
+            .execute(transaction)
+            .await
+            .unwrap();
+    } else {
+        stale_writer
+            .update_config([("feature", "yes")])
+            .await
+            .unwrap();
+    }
+    assert_eq!(stale_writer.version().version, 3);
+    assert_eq!(
+        stale_writer.manifest_location().naming_scheme,
+        ManifestNamingScheme::V2
+    );
+
+    let reopened = DatasetBuilder::from_uri("memory://")
+        .with_session(session)
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(reopened.version().version, 3);
+    assert_eq!(reopened.manifest.config["feature"], "yes");
+    assert_eq!(reopened.manifest.fragments.len(), 2);
+    assert_eq!(reopened.count_rows(None).await.unwrap(), 20);
+
+    let versions = reopened
+        .table_state
+        .commit_handler
+        .list_manifest_locations(
+            &reopened.table_state.base,
+            &reopened.table_state.object_store,
+            true,
+        )
+        .map_ok(|location| {
+            assert_eq!(location.naming_scheme, ManifestNamingScheme::V2);
+            location.version
+        })
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(versions, vec![3, 2, 1]);
 }
 
 pub(super) async fn execute_sql(
@@ -628,7 +699,6 @@ async fn test_inline_transaction() {
         ds.table_state.object_store.as_ref(),
         &ds.table_state.base,
         &lance_table::format::pb::Transaction::try_from(&tx).unwrap(),
-        None,
     )
     .await
     .unwrap();
@@ -847,14 +917,18 @@ async fn test_read_version_transaction_same_version_skips_manifest_read() {
     let latest_manifest_size = manifest_size(&ds).await;
     assert!(latest_manifest_size > MANIFEST_PADDING_BYTES as u64);
 
-    // Cost of `read_transaction()` on an equivalent fresh handle is the yardstick.
+    // Measure the underlying storage read independently of either public API.
     let yardstick = DatasetBuilder::from_uri(&test_uri)
         .with_session(Arc::new(Session::default()))
         .load()
         .await
         .unwrap();
     yardstick.table_state.object_store.io_stats_incremental();
-    let expected_transaction = yardstick.read_transaction().await.unwrap();
+    let expected_transaction = yardstick
+        .table_state
+        .read_transaction_from_storage(yardstick.manifest(), yardstick.manifest_location())
+        .await
+        .unwrap();
     let yardstick_stats = yardstick.table_state.object_store.io_stats_incremental();
 
     // Same version as the handle: no resolve, no manifest body, just the
@@ -874,8 +948,7 @@ async fn test_read_version_transaction_same_version_skips_manifest_read() {
     assert_eq!(same_version.timestamp, ds.version().timestamp);
     assert_eq!(same_version.transaction, expected_transaction);
     assert!(same_version.transaction.is_some());
-    // The session transaction cache is keyed only by version, so it is not
-    // populated: `read_transaction()` still pays its own storage read.
+    // Reading the numbered record leaves the session's transaction cache cold.
     assert_eq!(ds.read_transaction().await.unwrap(), expected_transaction);
     let stats = ds.table_state.object_store.io_stats_incremental();
     assert_eq!(stats.read_iops, yardstick_stats.read_iops);
@@ -989,21 +1062,24 @@ async fn test_read_version_transaction_same_version_skips_manifest_read() {
     );
 }
 
-/// A table dropped and recreated at the same URI can reuse a version number
-/// that a long-lived session already holds a cached transaction for. Reading
-/// the recreated table's own version must return its transaction, not the
-/// stale cached one.
+#[rstest::rstest]
+#[case::with_etag(true)]
+#[case::without_etag(false)]
 #[tokio::test]
-async fn test_read_version_transaction_after_recreate_at_same_uri() {
+async fn test_read_transaction_after_recreate_at_same_uri(#[case] has_etag: bool) {
     let uri = TempStrDir::default();
-    let first = write_versions(&uri, 1, true).await;
+    let first = write_versions(&uri, 1, has_etag).await;
+    // Explicit V1 version resolution has no ETag or size. V2 resolves both
+    // from the manifest's object metadata.
     let session = Arc::new(Session::default());
-    let old_reader = DatasetBuilder::from_uri(&uri)
+    let reader = DatasetBuilder::from_uri(&uri)
         .with_session(session.clone())
-        .load()
-        .await
-        .unwrap();
+        .with_version(1);
+    let old_reader = reader.clone().load().await.unwrap();
+    assert_eq!(old_reader.manifest_location().e_tag.is_some(), has_etag);
+    old_reader.table_state.object_store.io_stats_incremental();
     let old_tx = old_reader.read_transaction().await.unwrap().unwrap();
+    let old_read = old_reader.table_state.object_store.io_stats_incremental();
     assert_eq!(old_tx, first.read_transaction().await.unwrap().unwrap());
     std::fs::remove_dir_all(uri.as_str()).unwrap();
 
@@ -1019,7 +1095,7 @@ async fn test_read_version_transaction_after_recreate_at_same_uri() {
         RecordBatchIterator::new([Ok(batch)], schema),
         &uri,
         Some(WriteParams {
-            enable_v2_manifest_paths: true,
+            enable_v2_manifest_paths: has_etag,
             ..Default::default()
         }),
     )
@@ -1028,20 +1104,35 @@ async fn test_read_version_transaction_after_recreate_at_same_uri() {
     let expected = recreated.read_transaction().await.unwrap().unwrap();
     assert_ne!(expected.uuid, old_tx.uuid);
 
-    let reopened = DatasetBuilder::from_uri(&uri)
-        .with_session(session)
-        .load()
-        .await
-        .unwrap();
+    let reopened = reader.clone().load().await.unwrap();
     assert_eq!(reopened.version().version, 1);
-    assert_ne!(
-        reopened.table_state.manifest_location.e_tag,
-        old_reader.table_state.manifest_location.e_tag
+    assert_eq!(reopened.manifest_location().e_tag.is_some(), has_etag);
+    if has_etag {
+        assert_ne!(
+            reopened.manifest_location().e_tag,
+            old_reader.manifest_location().e_tag
+        );
+    }
+
+    let record = reopened.read_version_transaction(1).await.unwrap();
+    assert_eq!(record.timestamp, reopened.version().timestamp);
+    assert_eq!(record.transaction.as_ref(), Some(&expected));
+    assert_eq!(
+        reopened.read_transaction().await.unwrap(),
+        Some(expected.clone())
     );
 
-    let actual = reopened.read_version_transaction(1).await.unwrap();
-    assert_eq!(actual.timestamp, reopened.version().timestamp);
-    assert_eq!(actual.transaction.unwrap().uuid, expected.uuid);
+    let another = reader.load().await.unwrap();
+    another.table_state.object_store.io_stats_incremental();
+    assert_eq!(another.read_transaction().await.unwrap(), Some(expected));
+    let new_read = another.table_state.object_store.io_stats_incremental();
+    assert_eq!(old_read.read_iops == 0, has_etag, "inline prefetch");
+    assert_eq!(new_read.read_iops == 0, has_etag, "shared-session reuse");
+    if !has_etag {
+        // Explicit V1 opens also skip the manifest cache because the location
+        // has no size, so a transaction insert would be visible here.
+        assert_eq!(session.metadata_cache_stats().await.num_entries, 0);
+    }
 }
 
 #[tokio::test]
@@ -1152,6 +1243,146 @@ async fn test_read_version_transaction_on_branch() {
             ..
         })
     ));
+
+    let first = branch_ds.checkout_version(1).await.unwrap();
+    let uncached = DatasetBuilder::from_uri(branch_ds.uri()).with_session(Arc::new(Session::new(
+        0,
+        0,
+        main_ds.session.store_registry(),
+    )));
+    let retained = uncached.clone().load().await.unwrap();
+    assert_eq!(
+        retained.get_transactions(1).await.unwrap(),
+        std::slice::from_ref(&version_transaction.transaction)
+    );
+    main_ds.delete_branch("dev").await.unwrap();
+    let mut replacement = main_ds.create_branch("dev", 1, None).await.unwrap();
+    replacement.append(gen_rows(), None).await.unwrap();
+    let new_commit = replacement.read_version_transaction(latest).await.unwrap();
+    assert_eq!(
+        uncached
+            .load()
+            .await
+            .unwrap()
+            .get_transactions(1)
+            .await
+            .unwrap(),
+        std::slice::from_ref(&new_commit.transaction)
+    );
+    assert!(matches!(
+        retained.get_transactions(1).await,
+        Err(Error::RefNotFound { .. })
+    ));
+    assert_ne!(
+        new_commit.transaction.unwrap().uuid,
+        version_transaction.transaction.unwrap().uuid
+    );
+    for reader in [&branch_ds, &first] {
+        assert!(
+            matches!(
+                reader.read_version_transaction(latest).await,
+                Err(Error::RefNotFound { .. })
+            ),
+            "old handle returned history from a recreated branch"
+        );
+    }
+}
+
+#[rstest::rstest]
+#[case::historical(false)]
+#[case::held(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_read_version_transaction_on_branch_during_recreation(#[case] held: bool) {
+    use mock_instant::thread_local::MockClock;
+    use prost::Message;
+    use std::time::Duration;
+
+    MockClock::set_system_time(Duration::from_secs(1));
+    let uri = TempStrDir::default();
+    let mut root = write_versions(&uri, 1, true).await;
+    let mut old = root.create_branch("dev", 1, None).await.unwrap();
+    old.append(gen_rows(), None).await.unwrap();
+    old.migrate_manifest_paths_v2().await.unwrap();
+
+    let mut reader = root.checkout_version(("dev", 1)).await.unwrap();
+    let target = old.manifest_location().path.clone();
+    let replace = Arc::new(AtomicBool::new(false));
+    let pending = replace.clone();
+    let writer = root.clone();
+    let mut policy = ProxyObjectStorePolicy::new();
+    policy.set_obj_meta_policy(
+        "no_etag",
+        Arc::new(|_, mut meta| {
+            meta.e_tag = None;
+            Ok(meta)
+        }),
+    );
+    policy.set_before_policy(
+        "recreate",
+        Arc::new(move |method, path| {
+            if method == "get_opts" && *path == target && pending.swap(false, Ordering::SeqCst) {
+                let mut writer = writer.clone();
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async {
+                        writer.delete_branch("dev").await.unwrap();
+                        let mut new = writer.create_branch("dev", 1, None).await.unwrap();
+                        MockClock::set_system_time(Duration::from_secs(2));
+                        new.append(gen_rows(), None).await.unwrap();
+                        new.migrate_manifest_paths_v2().await.unwrap();
+                    })
+                });
+            }
+            Ok(())
+        }),
+    );
+    let store = Arc::make_mut(&mut reader.table_state.object_store);
+    store.inner = Arc::new(ProxyObjectStore::new(
+        store.inner.clone(),
+        Arc::new(Mutex::new(policy)),
+    ));
+    let cached = reader.checkout_version(2).await.unwrap();
+    assert!(cached.manifest_location().size.is_some());
+    assert!(cached.manifest_location().e_tag.is_none());
+
+    replace.store(true, Ordering::SeqCst);
+    let in_flight = if held { &cached } else { &reader };
+    let result = in_flight.read_version_transaction(2).await;
+    assert!(!replace.load(Ordering::SeqCst));
+    assert!(matches!(result, Err(Error::RefNotFound { .. })));
+
+    let fresh = root.checkout_version(("dev", 2)).await.unwrap();
+    let expected = fresh.read_version_transaction(2).await.unwrap();
+    assert_ne!(cached.manifest.timestamp(), expected.timestamp);
+
+    // A transferred manifest can predate the registration and location bound at open.
+    let serialized = lance_table::format::pb::Manifest::from(cached.manifest()).encode_to_vec();
+    let transferred = DatasetBuilder::from_uri(fresh.uri())
+        .with_serialized_manifest(&serialized)
+        .unwrap()
+        .load()
+        .await
+        .unwrap();
+    assert!(transferred.manifest_location().e_tag.is_some());
+    assert_eq!(
+        transferred.manifest().timestamp(),
+        cached.manifest.timestamp()
+    );
+    let actual = transferred.read_version_transaction(2).await.unwrap();
+    assert_eq!(actual.timestamp, expected.timestamp);
+    assert_eq!(actual.transaction, expected.transaction);
+
+    let mut shared = root.clone();
+    shared.table_state.object_store = reader.table_state.object_store.clone();
+    let reopened = shared.checkout_version(("dev", 2)).await.unwrap();
+    assert!(reopened.manifest_location().e_tag.is_none());
+    let actual = reopened.read_version_transaction(2).await.unwrap();
+    assert_eq!(actual.timestamp, expected.timestamp);
+    assert_eq!(actual.transaction, expected.transaction);
+    let mut first = fresh.checkout_version(1).await.unwrap();
+    first.table_state.object_store = reader.table_state.object_store;
+    let actual = first.read_version_transaction(2).await.unwrap();
+    assert_eq!(actual.timestamp, expected.timestamp);
+    assert_eq!(actual.transaction, expected.transaction);
 }
 
 #[tokio::test]
@@ -1683,6 +1914,248 @@ impl CommitHandler for GateNextCommitHandler {
             )
             .await
     }
+}
+
+async fn stage_one_row_update(dir: &str) -> (Dataset, UncommittedMergeInsert) {
+    let dataset = InsertBuilder::new(dir)
+        .execute(vec![
+            record_batch!(("id", Int32, [0, 1, 2, 3]), ("value", Int32, [0, 0, 0, 0])).unwrap(),
+        ])
+        .await
+        .unwrap();
+    let staged = MergeInsertBuilder::try_new(Arc::new(dataset.clone()), vec!["id".into()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .try_build()
+        .unwrap()
+        .execute_uncommitted_batches(vec![
+            record_batch!(("id", Int32, [1]), ("value", Int32, [10])).unwrap(),
+        ])
+        .await
+        .unwrap();
+    (dataset, staged)
+}
+
+#[rstest::rstest]
+#[case::another_delete("id = 0", false)]
+#[case::restore_rows("id = 0", true)]
+#[case::restore_after_tentative_removal("id IN (0, 2, 3)", true)]
+#[tokio::test]
+async fn test_staged_merge_row_conflicts_retry_after_publication_race(
+    #[case] first_delete: &str,
+    #[case] restore: bool,
+) {
+    let dir = TempStrDir::default();
+    let (mut dataset, staged) = stage_one_row_update(&dir).await;
+    let read = Arc::new(dataset.clone());
+    let original_fragment = read.fragments()[0].clone();
+    dataset.delete(first_delete).await.unwrap();
+
+    let handler = Arc::new(GateNextCommitHandler {
+        inner: Arc::new(ConditionalPutCommitHandler),
+        gate_next: AtomicBool::new(true),
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let commit = CommitBuilder::new(read)
+        .with_commit_handler(handler.clone())
+        .with_affected_rows(staged.affected_rows.unwrap())
+        .with_inserted_row_count(staged.stats.num_inserted_rows)
+        .execute(staged.transaction);
+    tokio::pin!(commit);
+    tokio::select! {
+        _ = handler.entered.notified() => {}
+        result = &mut commit => panic!("expected staged disjoint rows to commit after retry: {result:?}"),
+    }
+    if restore {
+        let txn = Transaction::new(
+            dataset.version_id(),
+            Operation::Delete {
+                updated_fragments: vec![original_fragment],
+                deleted_fragment_ids: vec![],
+                predicate: String::new(),
+            },
+            None,
+        );
+        CommitBuilder::new(Arc::new(dataset))
+            .execute(txn)
+            .await
+            .unwrap();
+    } else {
+        dataset.delete("id = 2").await.unwrap();
+    }
+    handler.release.notify_one();
+    let committed = commit
+        .await
+        .expect("expected staged disjoint rows to commit after retry");
+    assert_eq!(committed.version().version, 4);
+    let expected = if restore {
+        vec![(0, 0), (1, 10), (2, 0), (3, 0)]
+    } else {
+        vec![(1, 10), (3, 0)]
+    };
+    assert_eq!(sorted_id_values(&committed).await, expected);
+}
+
+async fn sorted_id_values(dataset: &Dataset) -> Vec<(i32, i32)> {
+    let rows = dataset.scan().try_into_batch().await.unwrap();
+    let ids = rows["id"].as_primitive::<Int32Type>();
+    let values = rows["value"].as_primitive::<Int32Type>();
+    let mut rows: Vec<_> = ids
+        .values()
+        .iter()
+        .zip(values.values())
+        .map(|(&id, &value)| (id, value))
+        .collect();
+    rows.sort_unstable();
+    rows
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RowCommitPath {
+    Commit,
+    Rebase,
+    RebaseNewestFirst,
+}
+
+#[rstest::rstest]
+#[case::cleared(false, false)]
+#[case::cleared_then_deleted(false, true)]
+#[case::different_inline_mask(true, false)]
+#[tokio::test]
+async fn test_staged_merge_row_conflicts_after_intermediate_undelete(
+    #[values(false, true)] supply_rows: bool,
+    #[values(0, 1)] concurrent_id: i32,
+    #[values(
+        RowCommitPath::Commit,
+        RowCommitPath::Rebase,
+        RowCommitPath::RebaseNewestFirst
+    )]
+    path: RowCommitPath,
+    #[case] replace_inline: bool,
+    #[case] delete_again: bool,
+) {
+    let dir = TempStrDir::default();
+    let (mut dataset, staged) = stage_one_row_update(&dir).await;
+    let read = Arc::new(dataset.clone());
+    let mut restored = read.fragments()[0].clone();
+    if replace_inline {
+        dataset
+            .update_config([(
+                crate::dataset::deletions::INLINE_DELETIONS_MAX_BYTES_CONFIG_KEY,
+                "4096",
+            )])
+            .await
+            .unwrap();
+    }
+    dataset
+        .delete(&format!("id = {concurrent_id}"))
+        .await
+        .unwrap();
+    if replace_inline {
+        // The row set of an inline deletion file lives in the manifest itself.
+        restored = dataset.fragments()[0].clone();
+        let file = restored.deletion_file.as_mut().unwrap();
+        assert!(file.inline.is_some());
+        let mut bytes = Vec::new();
+        RoaringBitmap::from_iter([2])
+            .serialize_into(&mut bytes)
+            .unwrap();
+        file.inline = Some(bytes.into());
+    }
+    // The final mask omits the concurrent writer's original deletion.
+    let restore_rows = Transaction::new(
+        dataset.version().version,
+        Operation::Delete {
+            updated_fragments: vec![restored],
+            deleted_fragment_ids: vec![],
+            predicate: String::new(),
+        },
+        None,
+    );
+    dataset = CommitBuilder::new(Arc::new(dataset))
+        .execute(restore_rows)
+        .await
+        .unwrap();
+    if delete_again {
+        dataset.delete("id = 2").await.unwrap();
+    }
+    let latest_version = dataset.version().version;
+    let affected = supply_rows.then(|| staged.affected_rows.unwrap());
+    let result = if !matches!(path, RowCommitPath::Commit) {
+        async {
+            let mut rebase = crate::io::commit::conflict_resolver::TransactionRebase::try_new_with_inserted_row_count(
+                &read,
+                staged.transaction,
+                affected.as_ref(),
+                Some(staged.stats.num_inserted_rows),
+            )
+            .await?;
+            let mut versions: Vec<_> = (read.version_id() + 1..=latest_version).collect();
+            if matches!(path, RowCommitPath::RebaseNewestFirst) {
+                versions.reverse();
+            }
+            for version in versions {
+                let other = dataset.read_transaction_by_version(version).await?.unwrap();
+                rebase.check_txn(&other, version)?;
+            }
+            let transaction = rebase.finish(&dataset).await?;
+            CommitBuilder::new(Arc::new(dataset.clone()))
+                .execute(transaction)
+                .await
+        }
+        .await
+    } else {
+        let mut commit =
+            CommitBuilder::new(read).with_inserted_row_count(staged.stats.num_inserted_rows);
+        if let Some(affected) = affected {
+            commit = commit.with_affected_rows(affected);
+        }
+        commit.execute(staged.transaction).await
+    };
+    let conflicts = !supply_rows || concurrent_id == 1;
+    if conflicts {
+        assert!(
+            matches!(result, Err(Error::RetryableCommitConflict { .. })),
+            "{result:?}"
+        );
+    } else {
+        result.expect("the transient deletion was disjoint from the staged write");
+    }
+    dataset.checkout_latest().await.unwrap();
+    assert_eq!(
+        dataset.version().version,
+        latest_version + u64::from(!conflicts)
+    );
+    let value = if conflicts { 0 } else { 10 };
+    let mut expected = vec![(0, 0), (1, value), (3, 0)];
+    if !replace_inline && !delete_again {
+        expected.insert(2, (2, 0));
+    }
+    assert_eq!(sorted_id_values(&dataset).await, expected);
+}
+
+#[tokio::test]
+async fn test_staged_merge_row_conflicts_out_of_bounds_deletion() {
+    let dir = TempStrDir::default();
+    let (mut dataset, staged) = stage_one_row_update(&dir).await;
+    let read = Arc::new(dataset.clone());
+    dataset.delete("id IN (0, 2)").await.unwrap();
+    let mut rows = staged.affected_rows.unwrap();
+    // Cardinality alone is insufficient to prove that every physical row was deleted.
+    rows.insert(RowAddress::new_from_parts(0, 4).into());
+    let result = CommitBuilder::new(read)
+        .with_affected_rows(rows)
+        .with_inserted_row_count(staged.stats.num_inserted_rows)
+        .execute(staged.transaction)
+        .await;
+    assert!(
+        matches!(result, Err(Error::RetryableCommitConflict { .. })),
+        "{result:?}"
+    );
+    let latest = Dataset::open(&dir).await.unwrap();
+    assert_eq!(latest.version_id(), dataset.version_id());
+    assert_eq!(latest.count_rows(Some("id = 3".into())).await.unwrap(), 1);
 }
 
 /// Once the restore has checked its predecessor, a commit that wins the next

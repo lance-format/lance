@@ -153,6 +153,16 @@ impl EncodingsIo for StructuralMetadataIo {
         }))
     }
 
+    fn with_request_planner(
+        &self,
+        planner: Arc<lance_core::utils::request_planner::RequestPlanner>,
+    ) -> Option<Arc<dyn EncodingsIo>> {
+        Some(Arc::new(Self {
+            inner: self.inner.with_request_planner(planner)?,
+            cache: self.cache.clone(),
+        }))
+    }
+
     fn with_bypass_backpressure(&self) -> Option<Arc<dyn EncodingsIo>> {
         Some(Arc::new(Self {
             inner: self.inner.with_bypass_backpressure()?,
