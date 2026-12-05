@@ -1289,11 +1289,10 @@ impl ScanScheduler {
             .object_store
             .open_with_size_u64(path, file_size_bytes)
             .await?;
-        let block_size = self.object_store.block_size() as u64;
         let max_iop_size = self.object_store.max_iop_size();
         Ok(FileScheduler {
             reader: reader.into(),
-            block_size,
+            block_size_override: None,
             root: self.clone(),
             base_priority,
             max_iop_size,
@@ -1328,7 +1327,7 @@ impl ScanScheduler {
     pub fn open_reader(self: &Arc<Self>, reader: Arc<dyn Reader>) -> FileScheduler {
         FileScheduler {
             reader,
-            block_size: self.object_store.block_size() as u64,
+            block_size_override: None,
             root: self.clone(),
             base_priority: 0,
             max_iop_size: self.object_store.max_iop_size(),
@@ -1605,7 +1604,7 @@ impl Drop for ScanScheduler {
 pub struct FileScheduler {
     reader: Arc<dyn Reader>,
     root: Arc<ScanScheduler>,
-    block_size: u64,
+    block_size_override: Option<u64>,
     base_priority: u64,
     max_iop_size: u64,
     bypass_backpressure: bool,
@@ -1625,17 +1624,17 @@ fn is_close_together(range1: &Range<u64>, range2: &Range<u64>, block_size: u64) 
     range2.start <= range1.end.saturating_add(block_size)
 }
 
-fn is_overlapping(range1: &Range<u64>, range2: &Range<u64>) -> bool {
-    range1.start < range2.end && range2.start < range1.end
-}
-
-/// Merges sorted ranges that are at most `block_size` apart into one read.
-fn coalesce_requests(request: &[Range<u64>], block_size: u64) -> Vec<Range<u64>> {
+/// Merges sorted ranges when the gap fits the limit for the next read.
+fn coalesce_requests(
+    request: &[Range<u64>],
+    gap_for: impl Fn(&Range<u64>, &Range<u64>) -> u64,
+) -> Vec<Range<u64>> {
     let mut merged_requests = Vec::with_capacity(request.len());
-    if let Some((first, rest)) = request.split_first() {
+    let mut nonempty = request.iter().filter(|range| !range.is_empty());
+    if let Some(first) = nonempty.next() {
         let mut curr_interval = first.clone();
-        for req in rest {
-            if is_close_together(&curr_interval, req, block_size) {
+        for req in nonempty {
+            if is_close_together(&curr_interval, req, gap_for(&curr_interval, req)) {
                 curr_interval.end = curr_interval.end.max(req.end);
             } else {
                 merged_requests.push(curr_interval);
@@ -1657,7 +1656,7 @@ fn planned_requests(
     block_size: u64,
 ) -> Vec<Range<u64>> {
     if request.len() < 2 || request.iter().any(Range::is_empty) {
-        return coalesce_requests(request, block_size);
+        return coalesce_requests(request, |_, _| block_size);
     }
     let mut intervals: Vec<Range<u64>> = Vec::with_capacity(request.len());
     for range in request {
@@ -1670,7 +1669,7 @@ fn planned_requests(
         Ok(plan) => plan.ranges,
         Err(err) => {
             log::warn!("request planner failed, coalescing ranges instead: {err}");
-            coalesce_requests(request, block_size)
+            coalesce_requests(request, |_, _| block_size)
         }
     }
 }
@@ -1722,32 +1721,54 @@ impl FileScheduler {
             )))));
         }
 
-        let merged_requests = match &self.request_planner {
-            Some(planner) => planned_requests(planner, &request, self.block_size),
-            None => coalesce_requests(&request, self.block_size),
+        let block_size = self
+            .block_size_override
+            .unwrap_or_else(|| self.root.object_store.block_size() as u64);
+        let merged_requests = if let Some(planner) = &self.request_planner {
+            planned_requests(planner, &request, block_size)
+        } else {
+            let measured = self
+                .block_size_override
+                .is_none()
+                .then(|| self.reader.measured_coalescing_gap())
+                .flatten();
+            coalesce_requests(&request, |current, next| {
+                let Some(estimate) = measured else {
+                    return block_size;
+                };
+                if estimate <= block_size {
+                    return estimate;
+                }
+                // Only widen a gap if the combined range fits one IOP and
+                // the added padding fits within the next payload.
+                if next.end.saturating_sub(current.start) > self.max_iop_size {
+                    return block_size;
+                }
+                block_size.max(estimate.min(next.end.saturating_sub(next.start)))
+            })
         };
 
         let mut updated_requests = Vec::with_capacity(merged_requests.len());
         for req in merged_requests {
-            if req.is_empty() {
-                updated_requests.push(req);
-            } else {
-                let len = req.end - req.start;
-                let num_requests = len.div_ceil(self.max_iop_size.min(isize::MAX as u64));
-                let bytes_per_request = len / num_requests;
-                let remainder = len % num_requests;
-                let mut start = req.start;
-                for i in 0..num_requests {
-                    let end = start + bytes_per_request + u64::from(i < remainder);
-                    updated_requests.push(start..end);
-                    start = end;
-                }
+            let len = req.end - req.start;
+            let num_requests = len.div_ceil(self.max_iop_size.min(isize::MAX as u64));
+            let bytes_per_request = len / num_requests;
+            let remainder = len % num_requests;
+            let mut start = req.start;
+            for i in 0..num_requests {
+                let end = start + bytes_per_request + u64::from(i < remainder);
+                updated_requests.push(start..end);
+                start = end;
             }
         }
 
         self.root.stats.record_request(&updated_requests);
         if let Some(extra_stats) = &self.extra_stats {
             extra_stats.record_request_transform(&request, &updated_requests);
+        }
+
+        if updated_requests.is_empty() {
+            return Either::Left(std::future::ready(Ok(vec![Bytes::new(); request.len()])));
         }
 
         let bytes_vec_fut = self.root.submit_request_with_stats(
@@ -1764,47 +1785,43 @@ impl FileScheduler {
         Either::Right(async move {
             let bytes_vec = bytes_vec_fut.await?;
 
-            let mut orig_index = 0;
-            while (updated_index < updated_requests.len()) && (orig_index < request.len()) {
-                let updated_range = &updated_requests[updated_index];
-                let orig_range = &request[orig_index];
-
+            for orig_range in &request {
                 if orig_range.is_empty() {
                     final_bytes.push(Bytes::new());
-                    orig_index += 1;
-                } else if is_overlapping(updated_range, orig_range) {
-                    // We need to undo the coalescing and splitting done earlier
-                    let start = (orig_range.start - updated_range.start) as usize;
-                    if orig_range.end <= updated_range.end {
-                        // The original range is fully contained in the updated range, can do
-                        // zero-copy slice
-                        let end = (orig_range.end - updated_range.start) as usize;
-                        final_bytes.push(bytes_vec[updated_index].slice(start..end));
-                    } else {
-                        // The original read was split into multiple requests, need to copy
-                        // back into a single buffer
-                        let orig_size = orig_range.end - orig_range.start;
-                        let mut merged_bytes = Vec::with_capacity(orig_size as usize);
-                        merged_bytes.extend_from_slice(&bytes_vec[updated_index].slice(start..));
-                        let mut copy_offset = merged_bytes.len() as u64;
-                        // Later ranges may overlap this one, so keep their search
-                        // cursor at this range's first chunk while copying its tail.
-                        let mut copy_index = updated_index;
-                        while copy_offset < orig_size {
-                            copy_index += 1;
-                            let next_range = &updated_requests[copy_index];
-                            let bytes_to_take =
-                                (orig_size - copy_offset).min(next_range.end - next_range.start);
-                            merged_bytes.extend_from_slice(
-                                &bytes_vec[copy_index].slice(0..bytes_to_take as usize),
-                            );
-                            copy_offset += bytes_to_take;
-                        }
-                        final_bytes.push(Bytes::from(merged_bytes));
-                    }
-                    orig_index += 1;
-                } else {
+                    continue;
+                }
+                while updated_requests[updated_index].end <= orig_range.start {
                     updated_index += 1;
+                }
+                let updated_range = &updated_requests[updated_index];
+                // We need to undo the coalescing and splitting done earlier
+                let start = (orig_range.start - updated_range.start) as usize;
+                if orig_range.end <= updated_range.end {
+                    // The original range is fully contained in the updated range, can do
+                    // zero-copy slice
+                    let end = (orig_range.end - updated_range.start) as usize;
+                    final_bytes.push(bytes_vec[updated_index].slice(start..end));
+                } else {
+                    // The original read was split into multiple requests, need to copy
+                    // back into a single buffer
+                    let orig_size = orig_range.end - orig_range.start;
+                    let mut merged_bytes = Vec::with_capacity(orig_size as usize);
+                    merged_bytes.extend_from_slice(&bytes_vec[updated_index].slice(start..));
+                    let mut copy_offset = merged_bytes.len() as u64;
+                    // Later ranges may overlap this one, so keep their search
+                    // cursor at this range's first chunk while copying its tail.
+                    let mut copy_index = updated_index;
+                    while copy_offset < orig_size {
+                        copy_index += 1;
+                        let next_range = &updated_requests[copy_index];
+                        let bytes_to_take =
+                            (orig_size - copy_offset).min(next_range.end - next_range.start);
+                        merged_bytes.extend_from_slice(
+                            &bytes_vec[copy_index].slice(0..bytes_to_take as usize),
+                        );
+                        copy_offset += bytes_to_take;
+                    }
+                    final_bytes.push(Bytes::from(merged_bytes));
                 }
             }
 
@@ -1823,7 +1840,7 @@ impl FileScheduler {
         Self {
             reader: self.reader.clone(),
             root: self.root.clone(),
-            block_size: self.block_size,
+            block_size_override: self.block_size_override,
             max_iop_size: self.max_iop_size,
             base_priority: priority,
             bypass_backpressure: self.bypass_backpressure,
@@ -1887,7 +1904,7 @@ impl FileScheduler {
     /// which pays off where every request is a round trip to remote storage.
     pub fn with_block_size(&self, block_size: u64) -> Self {
         Self {
-            block_size,
+            block_size_override: Some(block_size),
             ..self.clone()
         }
     }
@@ -2513,6 +2530,7 @@ mod tests {
     }
 
     #[rstest]
+    #[case::empty_at_boundary(vec![0..15, 15..15, 24..24, 24..25, 25..25])]
     #[case::nested(vec![0..15, 5..6, 24..25])]
     #[case::overlapping(vec![0..15, 5..20, 24..25])]
     #[case::duplicate(vec![0..15, 0..15, 24..25])]
@@ -2618,16 +2636,16 @@ mod tests {
         );
         // Force both splitting and slicing a coalesced request across the boundary.
         file_scheduler.max_iop_size = 4;
+        let eof = boundary + 8;
+        let ranges = vec![
+            boundary - 3..eof,
+            boundary..boundary,
+            boundary..boundary + 2,
+            boundary + 2..boundary + 5,
+            eof..eof,
+        ];
         let bytes = file_scheduler
-            .submit_request(
-                vec![
-                    boundary - 3..boundary + 8,
-                    boundary..boundary,
-                    boundary..boundary + 2,
-                    boundary + 2..boundary + 5,
-                ],
-                0,
-            )
+            .submit_request(ranges.clone(), 0)
             .await
             .unwrap();
         assert_eq!(
@@ -2636,11 +2654,14 @@ mod tests {
                 Bytes::from_static(b"abcdefghijk"),
                 Bytes::new(),
                 Bytes::from_static(b"de"),
-                Bytes::from_static(b"fgh")
+                Bytes::from_static(b"fgh"),
+                Bytes::new(),
             ]
         );
+        assert_eq!(*stats.logical.lock().unwrap(), ranges);
         let physical = stats.physical.lock().unwrap();
         assert_eq!(physical.len(), 3);
+        assert_eq!(physical.iter().map(|r| r.end - r.start).sum::<u64>(), 11);
         assert!(
             physical.iter().all(|r| r.end - r.start <= 4),
             "{physical:?}"
@@ -2794,6 +2815,10 @@ mod tests {
             0
         }
 
+        fn measured_coalescing_gap(&self) -> Option<u64> {
+            Some(16 << 10)
+        }
+
         fn io_parallelism(&self) -> usize {
             2
         }
@@ -2837,6 +2862,82 @@ mod tests {
             *self.logical.lock().unwrap() = logical_ranges.to_vec();
             *self.physical.lock().unwrap() = physical_ranges.to_vec();
         }
+    }
+
+    #[tokio::test]
+    async fn adaptive_gap_merges_dense_payloads_and_honors_explicit_gap() {
+        let scheduler = ScanScheduler::new(
+            Arc::new(ObjectStore::memory()),
+            SchedulerConfig::default_for_testing(),
+        );
+        let reader = Arc::new(TransportSelectingReader {
+            path: Path::from("measured"),
+            ordinary_reads: Arc::new(AtomicU64::new(0)),
+            observed_reads: Arc::new(AtomicU64::new(0)),
+        });
+        let stats = Arc::new(RangeTransformStats::default());
+        let file = scheduler.open_reader(reader).with_io_stats(stats.clone());
+        // Both gaps are 8 KiB, but only the middle range has enough useful
+        // bytes to justify the extra transfer.
+        let ranges = vec![0..1024, 9216..25600, 33792..33856];
+        let bytes = file.submit_request(ranges.clone(), 0).await.unwrap();
+        assert_eq!(
+            bytes.iter().map(Bytes::len).collect::<Vec<_>>(),
+            vec![1024, 16384, 64]
+        );
+        assert_eq!(
+            *stats.physical.lock().unwrap(),
+            vec![0..25600, 33792..33856]
+        );
+        file.with_block_size(0)
+            .submit_request(ranges.clone(), 0)
+            .await
+            .unwrap();
+        assert_eq!(*stats.physical.lock().unwrap(), ranges);
+
+        // The explicit S3 planner merges all three ranges into a single read.
+        let planner = RequestPlanner::try_new(RequestPlannerConfig::default()).unwrap();
+        let bytes = file
+            .with_request_planner(Arc::new(planner))
+            .submit_request(ranges, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            bytes.iter().map(Bytes::len).collect::<Vec<_>>(),
+            vec![1024, 16384, 64]
+        );
+        let physical = stats.physical.lock().unwrap();
+        assert_eq!(physical.len(), 1);
+        assert_eq!(physical[0], 0..33856);
+    }
+
+    #[tokio::test]
+    async fn adaptive_gap_preserves_empty_range_positions() {
+        let scheduler = ScanScheduler::new(
+            Arc::new(ObjectStore::memory().with_block_size(64 << 10)),
+            SchedulerConfig::default_for_testing(),
+        );
+        let reader = Arc::new(TransportSelectingReader {
+            path: Path::from("measured"),
+            ordinary_reads: Arc::new(AtomicU64::new(0)),
+            observed_reads: Arc::new(AtomicU64::new(0)),
+        });
+        let stats = Arc::new(RangeTransformStats::default());
+        let file = scheduler.open_reader(reader).with_io_stats(stats.clone());
+        let ranges = vec![0..0, 0..1024, 32768..32768, 32768..33792, 33792..33792];
+        let output = file.submit_request(ranges, 0).await.unwrap();
+        assert_eq!(
+            output.iter().map(Bytes::len).collect::<Vec<_>>(),
+            [0, 1024, 0, 1024, 0]
+        );
+        assert_eq!(*stats.physical.lock().unwrap(), [0..1024, 32768..33792]);
+
+        let output = file
+            .submit_request(vec![0..0, 32768..32768], 0)
+            .await
+            .unwrap();
+        assert_eq!(output, [Bytes::new(), Bytes::new()]);
+        assert!(stats.physical.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
