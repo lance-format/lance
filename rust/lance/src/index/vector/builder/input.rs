@@ -174,6 +174,7 @@ pub(in crate::index::vector) enum RawVectorSource {
         dataset: Arc<crate::Dataset>,
         column: String,
         fragments: Option<Vec<u32>>,
+        replay: Arc<tokio::sync::OnceCell<RawReplay>>,
     },
     Replay(RawReplay),
 }
@@ -186,11 +187,27 @@ impl RawVectorSource {
                 dataset,
                 column,
                 fragments,
-            } => Ok(bound_raw_input(
-                super::pipeline::scan_dataset_vectors(dataset, column, fragments.as_deref())
-                    .await?,
-                column,
-            )),
+                replay,
+            } => {
+                // Multivector scans sample row widths to choose batch sizes.
+                // Fix boundaries across assignment passes as well as values,
+                // while retaining dataset origin for setter invalidation.
+                replay
+                    .get_or_try_init(|| async {
+                        let input = super::pipeline::scan_dataset_vectors(
+                            dataset,
+                            column,
+                            fragments.as_deref(),
+                        )
+                        .await?;
+                        RecordingInput::new(bound_raw_input(input, column))
+                            .finish(dataset.session().spill_store())
+                            .await
+                    })
+                    .await?
+                    .open()
+                    .await
+            }
             Self::Replay(replay) => replay.open().await,
         }
     }

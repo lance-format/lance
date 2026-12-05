@@ -1,0 +1,744 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! Join planning and capacity-limited assignment of raw vectors. Quantization
+//! and file writing remain in the common pipeline.
+
+use super::*;
+use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr, expressions::col};
+use datafusion_physical_plan::sorts::sort::SortExec;
+use datafusion_physical_plan::stream::RecordBatchStreamAdapter as DataFusionStream;
+use lance_arrow::deepcopy::deep_copy_batch_sliced;
+use lance_datafusion::exec::{LanceExecutionOptions, OneShotExec, execute_plan};
+use lance_index::vector::CENTROID_DIST_COLUMN;
+
+const OWNER: &str = "__ivf_join_owner";
+const ORDINAL: &str = "__ivf_join_ordinal";
+const RAW_VECTOR: &str = "__ivf_join_raw_vector";
+// One external sorter, independent of the number of removed partitions.
+const SORT_MEMORY_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Immutable inputs to an assignment pass. Each retry owns a new room vector.
+pub(in crate::index::vector) struct JoinAssignment {
+    pub(super) reference: IvfModel,
+    pub(super) kept: Vec<usize>,
+    pub(super) reassign_ids: RoaringTreemap,
+    owners: Vec<u32>,
+    owner_offsets: Vec<(u64, usize)>,
+    room: Vec<usize>,
+    removed: HashSet<usize>,
+    column: String,
+    transformer: Arc<IvfTransformer>,
+    distance_type: DistanceType,
+    multivector: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn update(
+    dataset: &Dataset,
+    column: &str,
+    distance_type: DistanceType,
+    transformer: Arc<IvfTransformer>,
+    reference: &IvfModel,
+    sources: &[ExistingIndex],
+    input: &RawVectorSource,
+    partitions: Vec<usize>,
+    sizes: Vec<usize>,
+    target: usize,
+) -> Result<(IvfModel, IvfUpdate)> {
+    if partitions.is_empty() {
+        return Ok((reference.clone(), IvfUpdate::Unchanged));
+    }
+    let (_, element_type) = get_vector_type(dataset.schema(), column)?;
+    if !matches!(
+        element_type,
+        DataType::Float16 | DataType::Float32 | DataType::Float64 | DataType::UInt8
+    ) {
+        return Err(Error::invalid_input(format!(
+            "unsupported join vector element type {element_type}"
+        )));
+    }
+    let removed: HashSet<_> = partitions.iter().copied().collect();
+    let kept: Vec<_> = (0..reference.num_partitions())
+        .filter(|id| !removed.contains(id))
+        .collect();
+    let centroids = reference
+        .centroids_array()
+        .ok_or_else(|| Error::internal("join reference has no centroids"))?;
+    let mut rows = Vec::with_capacity(partitions.len());
+    for partition in partitions {
+        rows.push((partition, partition_row_ids(sources, partition).await?));
+    }
+    // New values participate in the same whole-row reassignment as old values.
+    let mut batches = input.open().await?;
+    while let Some(batch) = batches.try_next().await? {
+        let transformer = transformer.clone();
+        let assigned = spawn_cpu(move || transformer.transform(&batch)).await?;
+        let ids = row_ids(&assigned)?;
+        let parts = assigned
+            .column_by_name(PART_ID_COLUMN)
+            .ok_or_else(|| Error::internal("join assignment has no partition ids"))?
+            .as_primitive::<datatypes::UInt32Type>();
+        for (id, part) in ids.values().iter().zip(parts.iter()) {
+            let Some(part) = part else {
+                continue;
+            };
+            if let Ok(position) = rows.binary_search_by_key(&(part as usize), |(p, _)| *p) {
+                rows[position].1.insert(*id);
+            }
+        }
+    }
+    let mut reassign_ids = RoaringTreemap::new();
+    for (_, ids) in &mut rows {
+        *ids -= &reassign_ids;
+        reassign_ids |= &*ids;
+    }
+    let owner_count = usize::try_from(reassign_ids.len())
+        .map_err(|_| Error::invalid_input("join row count exceeds addressable memory"))?;
+    // Global roaring rank scans preceding containers. Index their prefix
+    // counts once so each lookup only ranks within one 16-bit container.
+    let mut owner_offsets = Vec::new();
+    for (offset, id) in reassign_ids.iter().enumerate() {
+        let start = id & !u64::from(u16::MAX);
+        if owner_offsets
+            .last()
+            .is_none_or(|&(previous, _)| previous != start)
+        {
+            owner_offsets.push((start, offset));
+        }
+    }
+    let mut owners = vec![0; owner_count];
+    for (partition, ids) in rows {
+        for id in ids {
+            owners[owner_position(&reassign_ids, &owner_offsets, id)?] = partition as u32;
+        }
+    }
+    let mut retained = sizes;
+    if !reassign_ids.is_empty() {
+        // Count occurrences, not distinct ids: all subvectors of a reassigned
+        // row leave every survivor before its new assignments consume room.
+        for &partition in &kept {
+            for source in sources {
+                if partition >= source.index.ivf_model().num_partitions() {
+                    continue;
+                }
+                let filter = source.old_data_filter().await?;
+                let mut batches = source
+                    .index
+                    .partition_reader(partition, false, &NoOpMetricsCollector)
+                    .await?;
+                while let Some(batch) = batches.try_next().await? {
+                    let ids = row_ids(&batch)?;
+                    let allowed = filter.map(|filter| filter.filter_row_ids(ids));
+                    let count = ids
+                        .values()
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, id)| {
+                            reassign_ids.contains(**id)
+                                && allowed.as_ref().is_none_or(|allowed| allowed.value(*i))
+                        })
+                        .count();
+                    subtract_entries(&mut retained, partition, count)?;
+                }
+            }
+        }
+        let mut batches = input.open().await?;
+        while let Some(batch) = batches.try_next().await? {
+            let transformer = transformer.clone();
+            let assigned = spawn_cpu(move || transformer.transform(&batch)).await?;
+            let ids = row_ids(&assigned)?;
+            let parts = assigned
+                .column_by_name(PART_ID_COLUMN)
+                .ok_or_else(|| Error::internal("join assignment has no partition ids"))?
+                .as_primitive::<datatypes::UInt32Type>();
+            for (id, part) in ids.values().iter().zip(parts.iter()) {
+                let Some(part) = part else {
+                    continue;
+                };
+                if reassign_ids.contains(*id) && !removed.contains(&(part as usize)) {
+                    subtract_entries(&mut retained, part as usize, 1)?;
+                }
+            }
+        }
+    }
+    let threshold = MAX_PARTITION_SIZE_FACTOR
+        .checked_mul(target)
+        .ok_or_else(|| Error::invalid_input("join threshold overflow"))?;
+    let room = retained
+        .into_iter()
+        .map(|size| threshold.saturating_sub(size))
+        .collect();
+    let kept_ids = UInt32Array::from(kept.iter().map(|id| *id as u32).collect::<Vec<_>>());
+    let mut model = reference.clone();
+    model.centroids = Some(
+        arrow::compute::take(centroids, &kept_ids, None)?
+            .as_fixed_size_list()
+            .clone(),
+    );
+    let assignment = JoinAssignment {
+        reference: reference.clone(),
+        kept,
+        reassign_ids,
+        owners,
+        owner_offsets,
+        room,
+        removed,
+        column: column.to_owned(),
+        transformer,
+        distance_type,
+        multivector: is_multivector_column(dataset.schema(), column)?,
+    };
+    Ok((model, IvfUpdate::Join(Arc::new(assignment))))
+}
+
+fn subtract_entries(sizes: &mut [usize], partition: usize, count: usize) -> Result<()> {
+    let size = sizes
+        .get_mut(partition)
+        .ok_or_else(|| Error::internal(format!("join partition {partition} has no size")))?;
+    *size = size.checked_sub(count).ok_or_else(|| {
+        Error::invalid_input(format!(
+            "join partition {partition} cannot remove {count} entries from size {size}"
+        ))
+    })?;
+    Ok(())
+}
+
+fn owner_position(ids: &RoaringTreemap, offsets: &[(u64, usize)], id: u64) -> Result<usize> {
+    if !ids.contains(id) {
+        return Err(Error::internal(format!(
+            "reassigned row {id} has no join owner"
+        )));
+    }
+    let start = id & !u64::from(u16::MAX);
+    let container = offsets
+        .binary_search_by_key(&start, |&(start, _)| start)
+        .map_err(|_| Error::internal(format!("join owner container for row {id} is missing")))?;
+    Ok(offsets[container].1 + ids.range_cardinality(start..=id) as usize - 1)
+}
+
+impl JoinAssignment {
+    /// Assign unaffected new rows first, then whole reassigned rows in stable
+    /// owner/id/occurrence order. Only the latter pass needs external sorting.
+    pub(in crate::index::vector::builder) async fn assign(
+        self: &Arc<Self>,
+        new: BatchStream,
+        selected: BatchStream,
+    ) -> Result<BatchStream> {
+        let centroids = self
+            .reference
+            .centroids_array()
+            .ok_or_else(|| Error::internal("join reference has no centroids"))?;
+        let reference_transformer = self.transformer.clone();
+        let vector_bytes = (centroids.value_length() as usize)
+            .checked_mul(centroids.value_type().primitive_width().ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "unsupported join vector type {}",
+                    centroids.value_type()
+                ))
+            })?)
+            .and_then(|bytes| bytes.checked_add(20))
+            .ok_or_else(|| Error::invalid_input("join sort row width overflow"))?;
+        let sort_batch_size =
+            JOIN_VECTORS_PER_BATCH.min((RAW_VECTOR_FETCH_BYTES / vector_bytes).max(1));
+        let kept_ids = UInt32Array::from(self.kept.iter().map(|id| *id as u32).collect::<Vec<_>>());
+        let final_centroids = arrow::compute::take(centroids, &kept_ids, None)?
+            .as_fixed_size_list()
+            .clone();
+        let distances = Arc::new(final_centroids);
+        let mut old_to_new = vec![None; self.reference.num_partitions()];
+        for (new, old) in self.kept.iter().enumerate() {
+            old_to_new[*old] = Some(new as u32);
+        }
+        let old_to_new = Arc::new(old_to_new);
+
+        let assignment = self.clone();
+        let transformer = reference_transformer.clone();
+        let final_distances = distances.clone();
+        let mapping = old_to_new.clone();
+        let new = new
+            .then(move |batch| {
+                let assignment = assignment.clone();
+                let transformer = transformer.clone();
+                let distances = final_distances.clone();
+                let mapping = mapping.clone();
+                async move {
+                    let batch = batch?;
+                    spawn_cpu(move || {
+                        // Keep the reference transform's batch shape: changing it can
+                        // select a different numeric kernel for borderline vectors.
+                        let assigned = assignment.prepare(&batch, &transformer)?;
+                        let keep = BooleanArray::from_iter(
+                            row_ids(&assigned)?
+                                .values()
+                                .iter()
+                                .map(|id| Some(!assignment.reassign_ids.contains(*id))),
+                        );
+                        let assigned = arrow::compute::filter_record_batch(&assigned, &keep)?;
+                        let parts = assigned
+                            .column_by_name(PART_ID_COLUMN)
+                            .ok_or_else(|| Error::internal("new join input has no partition ids"))?
+                            .as_primitive::<datatypes::UInt32Type>();
+                        let final_parts = parts
+                            .values()
+                            .iter()
+                            .map(|part| {
+                                mapping
+                                    .get(*part as usize)
+                                    .copied()
+                                    .flatten()
+                                    .ok_or_else(|| {
+                                        Error::internal(format!(
+                                            "unselected row assigned to removed partition {part}"
+                                        ))
+                                    })
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        assignment.finish(assigned, final_parts, &distances)
+                    })
+                    .await
+                }
+            })
+            .try_filter(|batch| futures::future::ready(batch.num_rows() > 0))
+            .boxed();
+
+        let assignment = self.clone();
+        let selected: BatchStream =
+            stream::try_unfold((selected, 0u64), move |(mut input, ordinal)| {
+                let assignment = assignment.clone();
+                async move {
+                    let Some(batch) = input.try_next().await? else {
+                        return Ok(None);
+                    };
+                    let (batch, next) = spawn_cpu(move || {
+                        let keep = BooleanArray::from_iter(
+                            row_ids(&batch)?
+                                .values()
+                                .iter()
+                                .map(|id| Some(assignment.reassign_ids.contains(*id))),
+                        );
+                        let batch = arrow::compute::filter_record_batch(&batch, &keep)?;
+                        let batch = Flatten::new(&assignment.column).transform(&batch)?;
+                        let mut previous = None;
+                        let owners = row_ids(&batch)?
+                            .values()
+                            .iter()
+                            .map(|id| {
+                                if let Some((previous_id, owner)) = previous
+                                    && previous_id == *id
+                                {
+                                    return Ok(owner);
+                                }
+                                let owner = assignment.owner(*id)?;
+                                previous = Some((*id, owner));
+                                Ok(owner)
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        let next =
+                            ordinal
+                                .checked_add(batch.num_rows() as u64)
+                                .ok_or_else(|| {
+                                    Error::invalid_input("join occurrence ordinal overflow")
+                                })?;
+                        let batch = batch
+                            .try_with_column(
+                                Field::new(OWNER, DataType::UInt32, false),
+                                Arc::new(UInt32Array::from(owners)),
+                            )?
+                            .try_with_column(
+                                Field::new(ORDINAL, DataType::UInt64, false),
+                                Arc::new(UInt64Array::from_iter_values(ordinal..next)),
+                            )?;
+                        Ok::<_, Error>((batch, next))
+                    })
+                    .await?;
+                    Ok::<_, Error>(Some((batch, (input, next))))
+                }
+            })
+            .try_filter(|batch| futures::future::ready(batch.num_rows() > 0))
+            .map_ok(move |batch| {
+                let slices = batch.num_rows().div_ceil(sort_batch_size);
+                stream::iter(slice_evenly(batch, slices).map(Ok))
+            })
+            .try_flatten()
+            .and_then(|batch| async move {
+                // A small slice can retain an entire oversized multivector row.
+                // The sorter accounts for backing allocations, so detach each
+                // bounded slice before it enters the sorter's memory pool.
+                spawn_cpu(move || deep_copy_batch_sliced(&batch).map_err(Error::from)).await
+            })
+            .boxed();
+
+        // Peek only the reassigned stream to discover its flat-vector schema.
+        let mut selected = selected;
+        let Some(first) = selected.try_next().await? else {
+            return Ok(new);
+        };
+        let schema = first.schema();
+        let ordering = [OWNER, ROW_ID, ORDINAL]
+            .into_iter()
+            .map(|name| Ok(PhysicalSortExpr::new_default(col(name, &schema)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let selected = stream::iter([Ok(first)])
+            .chain(selected)
+            .map_err(datafusion::common::DataFusionError::from);
+        let plan = Arc::new(SortExec::new(
+            LexOrdering::new(ordering)
+                .ok_or_else(|| Error::internal("join sort has no ordering"))?,
+            Arc::new(OneShotExec::new(Box::pin(DataFusionStream::new(
+                schema, selected,
+            )))),
+        ));
+        let sorted = execute_plan(
+            plan,
+            LanceExecutionOptions {
+                use_spilling: true,
+                mem_pool_size: Some(SORT_MEMORY_BYTES),
+                target_partition: Some(1),
+                batch_size: Some(sort_batch_size),
+                skip_logging: true,
+                ..Default::default()
+            },
+        )?;
+        let sorted = sorted.map_err(Error::from).boxed();
+        let assignment = self.clone();
+        let room = self.room.clone();
+        let reassigned =
+            stream::try_unfold((sorted, room), move |(mut batches, room)| {
+                let assignment = assignment.clone();
+                let transformer = reference_transformer.clone();
+                let distances = distances.clone();
+                let mapping = old_to_new.clone();
+                async move {
+                    let Some(batch) = batches.try_next().await? else {
+                        return Ok(None);
+                    };
+                    let (batch, room) =
+                        spawn_cpu(move || {
+                            let batch = assignment.prepare(&batch, &transformer)?;
+                            let mut room = room;
+                            let parts =
+                                match batch
+                                    .column_by_name(&assignment.column)
+                                    .ok_or_else(|| Error::internal("join input has no vectors"))?
+                                    .as_fixed_size_list()
+                                    .value_type()
+                                {
+                                    DataType::Float16 => assignment
+                                        .route::<Float16Type>(&batch, &mut room, &mapping)?,
+                                    DataType::Float32 => assignment
+                                        .route::<Float32Type>(&batch, &mut room, &mapping)?,
+                                    DataType::Float64 => assignment
+                                        .route::<Float64Type>(&batch, &mut room, &mapping)?,
+                                    DataType::UInt8 => assignment
+                                        .route::<UInt8Type>(&batch, &mut room, &mapping)?,
+                                    dt => {
+                                        return Err(Error::invalid_input(format!(
+                                            "unsupported join vector type {dt}"
+                                        )));
+                                    }
+                                };
+                            Ok((assignment.finish(batch, parts, &distances)?, room))
+                        })
+                        .await?;
+                    Ok(Some((batch, (batches, room))))
+                }
+            });
+        Ok(new.chain(reassigned).boxed())
+    }
+
+    fn owner(&self, id: u64) -> Result<u32> {
+        let position = owner_position(&self.reassign_ids, &self.owner_offsets, id)?;
+        self.owners.get(position).copied().ok_or_else(|| {
+            Error::internal(format!(
+                "join owner position {position} is missing for row {id}"
+            ))
+        })
+    }
+
+    fn prepare(&self, batch: &RecordBatch, transformer: &IvfTransformer) -> Result<RecordBatch> {
+        let flat = Flatten::new(&self.column).transform(batch)?;
+        let vectors = flat
+            .column_by_name(&self.column)
+            .ok_or_else(|| {
+                Error::invalid_input(format!("join input has no vector column {}", self.column))
+            })?
+            .clone();
+        let flat = flat.try_with_column(
+            Field::new(RAW_VECTOR, vectors.data_type().clone(), true),
+            vectors,
+        )?;
+        let assigned = transformer.transform(&flat)?;
+        let parts = assigned
+            .column_by_name(PART_ID_COLUMN)
+            .ok_or_else(|| Error::internal("join preparation has no partition ids"))?
+            .as_primitive::<datatypes::UInt32Type>();
+        if parts.null_count() == 0 {
+            return Ok(assigned);
+        }
+        // Finite coordinates can still overflow every centroid distance. Match
+        // the ordinary shuffler, which omits these unassigned vectors.
+        let keep = BooleanArray::from_iter(parts.iter().map(|part| Some(part.is_some())));
+        Ok(arrow::compute::filter_record_batch(&assigned, &keep)?)
+    }
+
+    fn finish(
+        &self,
+        batch: RecordBatch,
+        parts: Vec<u32>,
+        centroids: &FixedSizeListArray,
+    ) -> Result<RecordBatch> {
+        let batch = batch
+            .drop_column(PART_ID_COLUMN)?
+            .try_with_column(PART_ID_FIELD.clone(), Arc::new(UInt32Array::from(parts)))?;
+        let metric = if self.distance_type == DistanceType::Cosine {
+            DistanceType::L2
+        } else {
+            self.distance_type
+        };
+        let vectors = batch
+            .column_by_name(&self.column)
+            .ok_or_else(|| Error::internal("join loss has no vectors"))?
+            .as_fixed_size_list();
+        let parts = batch
+            .column_by_name(PART_ID_COLUMN)
+            .ok_or_else(|| Error::internal("join loss has no partition ids"))?
+            .as_primitive::<datatypes::UInt32Type>();
+        let mut loss = 0.0f64;
+        for (row, part) in parts.values().iter().enumerate() {
+            if *part as usize >= centroids.len() {
+                return Err(Error::internal(format!(
+                    "join partition {part} exceeds {} final centroids",
+                    centroids.len()
+                )));
+            }
+            loss += metric
+                .batch(&vectors.value(row), &centroids.slice(*part as usize, 1))?
+                .value(0) as f64;
+        }
+        let measured = batch.add_metadata(LOSS_METADATA_KEY.to_owned(), loss.to_string())?;
+        let raw = measured
+            .column_by_name(RAW_VECTOR)
+            .ok_or_else(|| Error::internal("join lost raw vector values"))?
+            .clone();
+        let measured = measured
+            .replace_column_by_name(&self.column, raw)?
+            .drop_column(CENTROID_DIST_COLUMN)?;
+        let schema = measured.schema();
+        let columns = [ROW_ID, self.column.as_str(), PART_ID_COLUMN]
+            .into_iter()
+            .map(|name| schema.index_of(name).map_err(Error::from))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(measured.project(&columns)?)
+    }
+
+    fn route<T: ArrowPrimitiveType>(
+        &self,
+        batch: &RecordBatch,
+        room: &mut [usize],
+        mapping: &[Option<u32>],
+    ) -> Result<Vec<u32>>
+    where
+        T::Native: Dot + L2 + Normalize,
+    {
+        let vectors = batch
+            .column_by_name(RAW_VECTOR)
+            .ok_or_else(|| Error::internal("join routing has no raw vectors"))?
+            .as_fixed_size_list();
+        let owners = batch
+            .column_by_name(OWNER)
+            .ok_or_else(|| Error::internal("join routing has no owners"))?
+            .as_primitive::<datatypes::UInt32Type>();
+        let mut parts = Vec::with_capacity(batch.num_rows());
+        let mut window = None;
+        let mut previous_owner = None;
+        let mut overflowed = 0usize;
+        for (i, owner) in owners.values().iter().enumerate() {
+            let vector = vectors.value(i);
+            if self.multivector || previous_owner != Some(*owner) {
+                window = Some(if self.multivector {
+                    window_for_vector(self.distance_type, &self.reference, &vector, &self.removed)?
+                } else {
+                    let centroid = self.reference.centroid(*owner as usize).ok_or_else(|| {
+                        Error::internal(format!("missing join owner centroid {owner}"))
+                    })?;
+                    select_reassign_candidates_impl(
+                        self.distance_type,
+                        &self.reference,
+                        *owner as usize,
+                        &centroid,
+                        &self.removed,
+                    )?
+                });
+                previous_owner = Some(*owner);
+            }
+            let (ids, centroids) = window
+                .as_ref()
+                .ok_or_else(|| Error::internal("join candidate window is missing"))?;
+            let (target, had_room) = choose_join_destination(
+                self.distance_type,
+                vector.as_primitive::<T>(),
+                ids,
+                centroids,
+                &self.reference,
+                &self.removed,
+                room,
+            )?;
+            if had_room {
+                room[target as usize] -= 1;
+            } else {
+                overflowed += 1;
+            }
+            parts.push(
+                mapping
+                    .get(target as usize)
+                    .copied()
+                    .flatten()
+                    .ok_or_else(|| {
+                        Error::internal(format!("join chose removed partition {target}"))
+                    })?,
+            );
+        }
+        if overflowed > 0 {
+            log::warn!(
+                "{overflowed} joined vectors found no partition below the split threshold and went to the nearest full one"
+            );
+        }
+        Ok(parts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{Float32Array, RecordBatchIterator};
+
+    #[tokio::test]
+    async fn assignment_orders_owners_and_compacts_retained_buffers() -> Result<()> {
+        let centroids = FixedSizeListArray::try_new_from_values(
+            Float32Array::from((0..129).map(|id| id as f32).collect::<Vec<_>>()),
+            1,
+        )?;
+        let batch =
+            RecordBatch::try_from_iter([("vec", Arc::new(centroids.slice(0, 1)) as ArrayRef)])?;
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            None,
+        )
+        .await?;
+        let reference = IvfModel::new(centroids.clone(), None);
+        let transformer = Arc::new(IvfTransformer::new_partition_transformer(
+            centroids,
+            DistanceType::L2,
+            "vec",
+        ));
+        let ids: Vec<_> = (0..128u64)
+            .map(|id| ((id / 8 + 1) << 32) + ((id % 8 / 4) << 16) + (id % 4) * 3)
+            .collect();
+        // A tiny logical array can retain a larger allocation than the entire
+        // sort budget. Do not initialize a huge fixture just to reproduce it.
+        let mut values = Vec::with_capacity(SORT_MEMORY_BYTES as usize / 4 + 1);
+        let mut input_ids = Vec::new();
+        for owner in (0..128).rev() {
+            values.push(owner as f32);
+            input_ids.push(ids[owner]);
+        }
+        values.push(5.);
+        input_ids.push(ids[100]);
+        for _ in 0..JOIN_VECTORS_PER_BATCH + 1 {
+            values.push(127.);
+            input_ids.push(ids[127]);
+        }
+        let expected_values = values.clone();
+        let vectors = FixedSizeListArray::try_new_from_values(Float32Array::from(values), 1)?;
+        let raw = RecordBatch::try_from_iter([
+            (
+                ROW_ID,
+                Arc::new(UInt64Array::from(input_ids.clone())) as ArrayRef,
+            ),
+            ("vec", Arc::new(vectors) as ArrayRef),
+        ])?;
+        assert!(raw.get_array_memory_size() > SORT_MEMORY_BYTES as usize);
+        let source = RawVectorSource::Replay(
+            RecordingInput::new(stream::iter([Ok(raw.clone())]).boxed())
+                .finish(dataset.session().spill_store())
+                .await?,
+        );
+        let (model, update) = update(
+            &dataset,
+            "vec",
+            DistanceType::L2,
+            transformer,
+            &reference,
+            &[],
+            &source,
+            (0..128).collect(),
+            vec![0; 129],
+            4096,
+        )
+        .await?;
+        assert_eq!(model.num_partitions(), 1);
+        let assignment = update.join_assignment().unwrap();
+        for (owner, id) in ids.iter().enumerate() {
+            assert_eq!(
+                assignment.owner(*id)?,
+                if owner == 100 { 5 } else { owner as u32 }
+            );
+        }
+        let mut expected: Vec<_> = input_ids
+            .into_iter()
+            .zip(expected_values)
+            .enumerate()
+            .map(|(ordinal, (id, value))| (assignment.owner(id).unwrap(), id, ordinal, value))
+            .collect();
+        expected.sort_by_key(|&(owner, id, ordinal, _)| (owner, id, ordinal));
+        for _ in 0..2 {
+            let batches = assignment
+                .assign(
+                    stream::empty().boxed(),
+                    stream::iter([Ok(raw.clone())]).boxed(),
+                )
+                .await?
+                .try_collect::<Vec<_>>()
+                .await?;
+            let mut actual = Vec::new();
+            for batch in batches {
+                assert!(batch.num_rows() <= JOIN_VECTORS_PER_BATCH);
+                assert!(batch.get_array_memory_size() < RAW_VECTOR_FETCH_BYTES);
+                assert_eq!(batch.num_columns(), 3);
+                assert!(
+                    batch[PART_ID_COLUMN]
+                        .as_primitive::<datatypes::UInt32Type>()
+                        .values()
+                        .iter()
+                        .all(|part| *part == 0)
+                );
+                actual.extend(
+                    batch[ROW_ID]
+                        .as_primitive::<UInt64Type>()
+                        .values()
+                        .iter()
+                        .copied()
+                        .zip(
+                            batch["vec"]
+                                .as_fixed_size_list()
+                                .values()
+                                .as_primitive::<Float32Type>()
+                                .values()
+                                .iter()
+                                .copied(),
+                        ),
+                );
+            }
+            assert_eq!(
+                actual,
+                expected
+                    .iter()
+                    .map(|&(_, id, _, value)| (id, value))
+                    .collect::<Vec<_>>()
+            );
+        }
+        Ok(())
+    }
+}
