@@ -275,6 +275,7 @@ mod tests {
         ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, UInt32Array, types::Int32Type,
     };
     use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
+    use lance_arrow::RecordBatchExt;
     use lance_file::version::LanceFileVersion;
 
     struct AppendBeforeCommit {
@@ -1806,5 +1807,22 @@ mod tests {
         let actual = dataset.scan().try_into_batch().await.unwrap();
         assert_eq!(actual["id"].as_ref(), input["id"].as_ref());
         assert_eq!(actual["s"].as_ref(), input["s"].as_ref());
+
+        let projection = Arc::new(dataset.schema().project(&["s.b"]).unwrap());
+        let expected = input
+            .project_by_schema(&ArrowSchema::from(projection.as_ref()))
+            .unwrap();
+        let actual = dataset
+            .scan()
+            .project_with_schema(&projection)
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(actual, expected);
+
+        let actual = dataset.take(&[3, 0, 1], projection).await.unwrap();
+        let expected = expected.take(&UInt32Array::from(vec![3, 0, 1])).unwrap();
+        assert_eq!(actual, expected);
     }
 }

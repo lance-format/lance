@@ -835,14 +835,14 @@ async fn test_v10_0_0_dictionary_merged_past_key_type() {
 /// The v11 writer only packed literal `true`. Truthy aliases in these stable
 /// files must still read their separate child columns, including after appends.
 #[rstest]
-#[case::scan(false, None)]
-#[case::narrow(false, Some(vec!["s.a"]))]
-#[case::project(false, Some(vec!["s.a", "alias", "nested.s.b", "items", "id"]))]
-#[case::append(true, None)]
+#[case::scan(None)]
+#[case::narrow(Some(vec!["s.b"]))]
+#[case::reorder(Some(vec!["s.b", "s.a"]))]
+#[case::project(Some(vec!["s.b", "alias.b", "nested.s.b", "canonical.b", "items", "id"]))]
 #[tokio::test]
 async fn test_v11_0_0_packed_struct_metadata(
     #[values("2.1", "2.2")] version: &str,
-    #[case] append: bool,
+    #[values(false, true)] append: bool,
     #[case] columns: Option<Vec<&str>>,
 ) {
     let dir = copy_test_data_to_tmp("v11.0.0/packed_struct_metadata").unwrap();
@@ -855,10 +855,10 @@ async fn test_v11_0_0_packed_struct_metadata(
     .unwrap()
     .unwrap();
     let uri = format!("{}/v{version}.lance", dir.path_str());
-    let mut dataset = Dataset::open(&uri).await.unwrap();
+    let dataset = Dataset::open(&uri).await.unwrap();
     assert_eq!(dataset.get_fragments().len(), 2);
     if append {
-        dataset = Dataset::write(
+        Dataset::write(
             RecordBatchIterator::new(vec![Ok(expected.clone())], expected.schema()),
             &uri,
             Some(WriteParams {
@@ -870,20 +870,29 @@ async fn test_v11_0_0_packed_struct_metadata(
         .unwrap();
         expected = concat_batches(&expected.schema(), [&expected, &expected]).unwrap();
     }
+    let dataset = Dataset::open(&uri).await.unwrap();
+    let projection = columns
+        .map(|columns| dataset.schema().project(&columns).unwrap())
+        .unwrap_or_else(|| dataset.schema().clone());
     let mut scan = dataset.scan();
-    if let Some(columns) = columns {
-        let projection = dataset.schema().project(&columns).unwrap();
-        scan.project_with_schema(&projection).unwrap();
-    }
+    scan.project_with_schema(&projection).unwrap();
+    let expected = expected
+        .project_by_schema(&scan.schema().await.unwrap())
+        .unwrap();
     let actual = scan.try_into_batch().await.unwrap();
-    assert_eq!(
-        actual,
-        expected.project_by_schema(&actual.schema()).unwrap()
-    );
+    assert_eq!(actual, expected);
 
-    let schema = Arc::new(dataset.schema().clone());
-    let actual = dataset.take(&[3, 0, 1], schema).await.unwrap();
-    let expected = expected.take(&UInt32Array::from(vec![3, 0, 1])).unwrap();
+    let indices = if append {
+        vec![7, 3, 4, 0, 1, 5]
+    } else {
+        vec![3, 0, 1]
+    };
+    let actual = dataset.take(&indices, Arc::new(projection)).await.unwrap();
+    let expected = expected
+        .take(&UInt32Array::from(
+            indices.iter().map(|&i| i as u32).collect::<Vec<_>>(),
+        ))
+        .unwrap();
     assert_eq!(actual, expected);
 }
 
