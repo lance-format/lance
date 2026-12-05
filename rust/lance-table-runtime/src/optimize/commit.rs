@@ -21,6 +21,7 @@ use super::planning::{
     validate_fragment_groups_preserve_index_boundaries,
 };
 use super::{CompactionHooks, remapping};
+use crate::blob::BlobPayloadInventory;
 use crate::commit::{ManifestPublication, ReclaimOnLoss};
 use crate::frag_reuse::{
     build_new_frag_reuse_index, frag_reuse_entry_appending, normalize_source_fragments,
@@ -269,20 +270,23 @@ pub async fn commit_compaction_with_outcome(
 }
 
 /// Commit results that the caller produced in this same call, and delete
-/// their data files when the commit is verified not to have landed.
+/// their data files and the managed blob payloads they created when the
+/// commit is verified not to have landed.
 ///
 /// Unlike a serialized [`RewriteResult`] replayed through
 /// [`commit_compaction_with_outcome`], these files have fresh paths that no
 /// earlier commit can reference, so `NotPublished` proves they are orphans.
 /// Each phase is judged on its own: a landed rewrite keeps its files even if
 /// the repack that followed it was lost. Any other outcome leaves the files
-/// for dataset GC.
+/// for dataset GC. `created_blob_payloads` holds only payloads the rewrite
+/// tasks wrote, never reused ones, and repack tasks write none.
 pub(super) async fn commit_fresh_compaction(
     dataset: &mut Table,
     completed_tasks: Vec<RewriteResult>,
     options: &CompactionOptions,
     hooks: &CompactionHooks<'_>,
     stages: &StageReporter,
+    created_blob_payloads: &BlobPayloadInventory,
 ) -> Result<CompactionMetrics> {
     // The commit consumes the results, so keep only what cleanup needs.
     let staged = |files: &[lance_table::format::DataFile], id: u64| Fragment {
@@ -315,6 +319,7 @@ pub(super) async fn commit_fresh_compaction(
     if result.is_err() {
         if publication.rewrite == CompactionPhaseOutcome::NotPublished {
             cleanup_data_fragments(&store, &base, None, &rewritten).await;
+            created_blob_payloads.delete_all().await;
         }
         if publication.repack == CompactionPhaseOutcome::NotPublished {
             cleanup_data_fragments(&store, &base, None, &repacked).await;

@@ -16,6 +16,7 @@ use lance_core::{Error, Result};
 use tracing::info;
 
 use crate::Table;
+use crate::blob::BlobPayloadInventory;
 
 mod binary_copy;
 mod column_layout;
@@ -147,13 +148,35 @@ pub async fn execute_compaction_plan_with_stages(
     } else {
         "repack_files"
     });
+    // Managed blob payloads sit outside every fragment's file list, so this
+    // inventory is the only record of the ones the rewrite tasks create.
+    let created_blob_payloads = BlobPayloadInventory::default();
     let results = futures::stream::iter(plan.tasks)
-        .map(move |task| async move {
-            execution::execute_task_inner(snapshot, read_version, &task, options, hooks).await
+        .map(|task| {
+            let created_blob_payloads = created_blob_payloads.clone();
+            async move {
+                execution::execute_task_inner(
+                    snapshot,
+                    read_version,
+                    &task,
+                    options,
+                    hooks,
+                    Some(created_blob_payloads),
+                )
+                .await
+            }
         })
         .buffer_unordered(concurrency)
         .try_collect()
         .await?;
     execution_stage.complete();
-    commit::commit_fresh_compaction(table, results, options, hooks, stages).await
+    commit::commit_fresh_compaction(
+        table,
+        results,
+        options,
+        hooks,
+        stages,
+        &created_blob_payloads,
+    )
+    .await
 }
