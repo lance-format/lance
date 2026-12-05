@@ -58,7 +58,10 @@ use std::{
     hash::Hash,
     mem::size_of,
     ops::{Deref, DerefMut, Range},
-    sync::{Arc, LazyLock, Mutex, OnceLock, Weak},
+    sync::{
+        Arc, LazyLock, Mutex, OnceLock, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Instant,
 };
 
@@ -657,6 +660,8 @@ pub enum QueryResidual<'a> {
 pub struct QueryScratchPool {
     scratches: ArrayQueue<QueryScratch>,
     scratch_capacity: QueryScratchCapacity,
+    /// Number of pooled scratches allocated lazily up to `scratches.capacity()`.
+    created: AtomicUsize,
 }
 
 impl QueryScratchPool {
@@ -666,21 +671,27 @@ impl QueryScratchPool {
 
     pub fn with_capacity(size: usize, capacity: QueryScratchCapacity) -> Self {
         let size = size.max(1);
-        let scratches = ArrayQueue::new(size);
-        for _ in 0..size {
-            scratches
-                .push(QueryScratch::with_capacity(capacity))
-                .expect("query scratch pool should have spare capacity during initialization");
-        }
         Self {
-            scratches,
+            scratches: ArrayQueue::new(size),
             scratch_capacity: capacity,
+            created: AtomicUsize::new(0),
         }
+    }
+
+    fn reserve_pooled_slot(&self) -> bool {
+        let limit = self.scratches.capacity();
+        self.created
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < limit).then_some(count + 1)
+            })
+            .is_ok()
     }
 
     pub fn scratch(&self) -> QueryScratchGuard<'_> {
         let (scratch, pooled) = if let Some(scratch) = self.scratches.pop() {
             (scratch, true)
+        } else if self.reserve_pooled_slot() {
+            (QueryScratch::with_capacity(self.scratch_capacity), true)
         } else {
             (QueryScratch::with_capacity(self.scratch_capacity), false)
         };

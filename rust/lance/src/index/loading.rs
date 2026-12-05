@@ -9,7 +9,9 @@
 use super::field_dependencies::input_field_ids;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+#[cfg(test)]
+use std::ffi::OsString;
+use std::sync::{Arc, RwLock, Weak};
 use std::time::Instant;
 
 use arrow_schema::{DataType, Field as ArrowField, Fields};
@@ -77,6 +79,70 @@ use crate::index::vector::{
 };
 use crate::session::index_caches::{FragReuseIndexKey, write_index_identity};
 use crate::{Dataset, Error, Result};
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct OpenedVectorIndexKey {
+    uuid: Uuid,
+    base_id: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OpenedVectorIndexEnvKey {
+    #[cfg(test)]
+    origin_latency: Option<OsString>,
+    #[cfg(test)]
+    resident_columns: Option<OsString>,
+    #[cfg(test)]
+    resident_lifetime: Option<OsString>,
+    #[cfg(test)]
+    entry_columns: Option<OsString>,
+}
+
+impl OpenedVectorIndexEnvKey {
+    #[inline]
+    fn current() -> Self {
+        Self {
+            #[cfg(test)]
+            origin_latency: std::env::var_os("LANCE_RQ_ORIGIN_LATENCY"),
+            #[cfg(test)]
+            resident_columns: std::env::var_os("LANCE_RQ_RESIDENT_COLUMNS"),
+            #[cfg(test)]
+            resident_lifetime: std::env::var_os("LANCE_RQ_RESIDENT_LIFETIME"),
+            #[cfg(test)]
+            entry_columns: std::env::var_os("LANCE_RQ_ENTRY_COLUMNS"),
+        }
+    }
+}
+
+pub(crate) struct OpenedVectorIndexEntry {
+    index: Weak<dyn VectorIndex>,
+    state_weak: Weak<IvfStateEntryBox>,
+    resident_weak: Option<Weak<lance_index::vector::storage::ResidentColumnsEntry>>,
+    manifest_ptr: usize,
+    manifest_version: u64,
+    object_store_ptr: usize,
+    session_ptr: usize,
+    index_cache_ptr: usize,
+    env: OpenedVectorIndexEnvKey,
+}
+
+impl OpenedVectorIndexEntry {
+    fn is_live(&self) -> bool {
+        self.state_weak.strong_count() > 0
+            && self
+                .resident_weak
+                .as_ref()
+                .is_none_or(|w| w.strong_count() > 0)
+            && self.index.strong_count() > 0
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct OpenedVectorIndexCacheInner {
+    by_key: HashMap<OpenedVectorIndexKey, OpenedVectorIndexEntry>,
+}
+
+pub(crate) type OpenedVectorIndexCache = Arc<RwLock<OpenedVectorIndexCacheInner>>;
 
 // Cache keys for different index types
 #[derive(Debug, Clone)]
@@ -1214,6 +1280,40 @@ impl Dataset {
             .await
     }
 
+    /// Query-path open that reuses a live reconstructed `Arc<dyn VectorIndex>`
+    /// handle cached on this [`Dataset`] snapshot, avoiding per-query
+    /// `ScanScheduler` spawning and file reopening on warm searches.
+    pub(crate) async fn open_vector_index_for_query(
+        &self,
+        column: &str,
+        uuid: &Uuid,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<Arc<dyn VectorIndex>> {
+        let index_meta = self
+            .load_index_with_purpose(uuid, frag_reuse::OpenPurpose::Query)
+            .await?
+            .ok_or_else(|| Error::index(format!("Index with id {} does not exist", uuid)))?;
+        self.open_vector_index_from_metadata_for_query(column, &index_meta, metrics)
+            .await
+    }
+
+    pub(crate) async fn open_vector_index_from_metadata_for_query(
+        &self,
+        column: &str,
+        index_meta: &IndexMetadata,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<Arc<dyn VectorIndex>> {
+        self.open_vector_index_from_metadata_with_plan_inner(
+            column,
+            index_meta,
+            None,
+            frag_reuse::OpenPurpose::Query,
+            metrics,
+            true,
+        )
+        .await
+    }
+
     /// [`Self::open_vector_index_from_metadata`] with the reuse translation
     /// settled by the caller: `staged` is the plan of a segment the manifest
     /// does not list (its merge planned it), `None` looks the segment up in
@@ -1225,6 +1325,92 @@ impl Dataset {
         staged: Option<&frag_reuse::SegmentRemappingPlan>,
         purpose: frag_reuse::OpenPurpose,
         metrics: &dyn MetricsCollector,
+    ) -> Result<Arc<dyn VectorIndex>> {
+        self.open_vector_index_from_metadata_with_plan_inner(
+            column, index_meta, staged, purpose, metrics, false,
+        )
+        .await
+    }
+
+    async fn open_vector_index_from_metadata_with_plan_inner(
+        &self,
+        column: &str,
+        index_meta: &IndexMetadata,
+        staged: Option<&frag_reuse::SegmentRemappingPlan>,
+        purpose: frag_reuse::OpenPurpose,
+        metrics: &dyn MetricsCollector,
+        reuse_live: bool,
+    ) -> Result<Arc<dyn VectorIndex>> {
+        let uuid = &index_meta.uuid;
+        let can_reuse_live = reuse_live
+            && purpose == frag_reuse::OpenPurpose::Query
+            && staged.is_none()
+            && self.index_cache.capacity_bytes() != Some(0);
+        let live_key = OpenedVectorIndexKey {
+            uuid: *uuid,
+            base_id: index_meta.base_id,
+        };
+        if can_reuse_live {
+            let env = OpenedVectorIndexEnvKey::current();
+            let manifest_ptr = Arc::as_ptr(&self.manifest) as usize;
+            let manifest_version = self.manifest.version;
+            let object_store_ptr = Arc::as_ptr(&self.table_state.object_store) as usize;
+            let session_ptr = Arc::as_ptr(&self.session) as usize;
+            let index_cache_ptr = Arc::as_ptr(&self.index_cache) as usize;
+            let stale = {
+                let guard = self
+                    .opened_vector_indices
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(cached) = guard.by_key.get(&live_key) {
+                    if cached.is_live()
+                        && cached.manifest_ptr == manifest_ptr
+                        && cached.manifest_version == manifest_version
+                        && cached.object_store_ptr == object_store_ptr
+                        && cached.session_ptr == session_ptr
+                        && cached.index_cache_ptr == index_cache_ptr
+                        && cached.env == env
+                        && let Some(index) = cached.index.upgrade()
+                    {
+                        return Ok(index);
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            if stale {
+                let mut guard = self
+                    .opened_vector_indices
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.by_key.remove(&live_key);
+            }
+        }
+        // Box the cold/reconstruct path so callers keep small async state
+        // machines and the warm live-cache hit above stays zero-allocation.
+        Box::pin(self.open_vector_index_from_metadata_slow(
+            column,
+            index_meta,
+            staged,
+            purpose,
+            metrics,
+            can_reuse_live,
+            live_key,
+        ))
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_vector_index_from_metadata_slow(
+        &self,
+        column: &str,
+        index_meta: &IndexMetadata,
+        staged: Option<&frag_reuse::SegmentRemappingPlan>,
+        purpose: frag_reuse::OpenPurpose,
+        metrics: &dyn MetricsCollector,
+        can_reuse_live: bool,
+        live_key: OpenedVectorIndexKey,
     ) -> Result<Arc<dyn VectorIndex>> {
         let uuid = &index_meta.uuid;
         let object_store = self.object_store_for_index(index_meta).await?;
@@ -1238,11 +1424,10 @@ impl Dataset {
         // Physical file keys also let shallow clones share immutable columns.
         // Translated partitions remain scoped to the dataset and FRI below.
         let file_cache = self.session.index_cache.with_key_prefix("ivf-file");
-        let resident_columns_handle = Some(ResidentColumns::shared(&aux_file_key(
-            &object_store,
-            &index_dir,
-            uuid,
-        )));
+        let aux_key = aux_file_key(&object_store, &index_dir, uuid);
+        let resident_columns_probe = ResidentColumns::shared(&aux_key);
+        let resident_columns_handle = Some(resident_columns_probe.clone());
+        let file_cache_for_live = file_cache.clone();
         // What the session declares about the index, for whichever IVF open
         // or reconstruction below runs, and where a reconstruction adds the
         // I/O of a resident store load.
@@ -1286,8 +1471,8 @@ impl Dataset {
             let partition_cache = query_cache
                 .for_index(uuid, frag_reuse_uuid.as_ref())
                 .with_index_owner(owner);
-            return entry
-                .0
+            let index = entry
+                .state
                 .reconstruct(
                     object_store,
                     self.table_state.metadata_cache.as_ref(),
@@ -1295,7 +1480,20 @@ impl Dataset {
                     remapping,
                     open_context,
                 )
+                .await?;
+            if can_reuse_live {
+                self.record_live_vector_index(
+                    live_key,
+                    &index,
+                    &entry,
+                    true,
+                    &resident_columns_probe,
+                    &file_cache_for_live,
+                    &aux_key,
+                )
                 .await;
+            }
+            return Ok(index);
         }
 
         // Fallback: in-memory cache for legacy indices.
@@ -1603,15 +1801,94 @@ impl Dataset {
             io_stats.add_scan_stats(&open_stats);
         }
         if let Some(ivf_entry) = ivf_entry {
+            let entry_arc = Arc::new(ivf_entry);
             state_cache
-                .insert_with_key(&state_key, Arc::new(ivf_entry))
+                .insert_with_key(&state_key, entry_arc.clone())
                 .await;
+            if can_reuse_live {
+                // Verify the state entry was actually admitted to `state_cache`
+                // before pinning a live handle to it.
+                let state_admitted = state_cache
+                    .get_with_key(&state_key)
+                    .await
+                    .is_some_and(|cached| Arc::ptr_eq(&cached, &entry_arc));
+                self.record_live_vector_index(
+                    live_key,
+                    &index,
+                    &entry_arc,
+                    state_admitted,
+                    &resident_columns_probe,
+                    &file_cache_for_live,
+                    &aux_key,
+                )
+                .await;
+            }
         } else {
             self.index_cache
                 .insert_with_key(&cache_key, Arc::new(CachedLegacyVectorIndex(index.clone())))
                 .await;
         }
         Ok(index)
+    }
+
+    /// Pin a live query handle to the cache entries that actually own and
+    /// account for its memory.
+    ///
+    /// When the index holds a resident column store, pin the handle on
+    /// `ResidentColumnsEntry` and register a weak unpin link on
+    /// `IvfStateEntryBox` so evicting EITHER entry (in either order)
+    /// immediately releases the handle. If either entry was refused admission
+    /// to its cache, do not pin the handle at all.
+    #[allow(clippy::too_many_arguments)]
+    async fn record_live_vector_index(
+        &self,
+        live_key: OpenedVectorIndexKey,
+        index: &Arc<dyn VectorIndex>,
+        state_entry: &Arc<IvfStateEntryBox>,
+        state_admitted: bool,
+        resident_probe: &ResidentColumns,
+        file_cache: &lance_core::cache::LanceCache,
+        aux_key: &lance_index::vector::storage::IndexFileKey,
+    ) {
+        if !state_admitted {
+            return;
+        }
+        let resident_weak = if resident_probe.loaded_store().is_some() {
+            let res_key = lance_index::vector::storage::ResidentColumnsKey::new(aux_key);
+            let Some(res_entry) = file_cache.get_with_key(&res_key).await else {
+                // Resident columns were not admitted to the cache; never pin
+                // the handle outside cache capacity accounting.
+                return;
+            };
+            let handle_id = Arc::as_ptr(index) as *const () as usize;
+            res_entry.pin_live_handle(handle_id, Arc::new(index.clone()));
+            let res_weak = Arc::downgrade(&res_entry);
+            state_entry.link_resident_handle(handle_id, res_weak.clone());
+            Some(res_weak)
+        } else {
+            state_entry.pin_live_handle(index.clone());
+            None
+        };
+
+        let mut guard = self
+            .opened_vector_indices
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.by_key.retain(|_, e| e.is_live());
+        guard.by_key.insert(
+            live_key,
+            OpenedVectorIndexEntry {
+                index: Arc::downgrade(index),
+                state_weak: Arc::downgrade(state_entry),
+                resident_weak,
+                manifest_ptr: Arc::as_ptr(&self.manifest) as usize,
+                manifest_version: self.manifest.version,
+                object_store_ptr: Arc::as_ptr(&self.table_state.object_store) as usize,
+                session_ptr: Arc::as_ptr(&self.session) as usize,
+                index_cache_ptr: Arc::as_ptr(&self.index_cache) as usize,
+                env: OpenedVectorIndexEnvKey::current(),
+            },
+        );
     }
 
     /// The index metadata in the schema of a vector index file of the
