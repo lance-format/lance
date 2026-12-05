@@ -1363,8 +1363,9 @@ async fn test_compaction_managed_blob_payloads_after_commit_failure(#[case] in_p
     // managed 2.2 table makes the compaction create the managed payloads.
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int32, false),
-        Field::new("blob", DataType::LargeBinary, false)
-            .with_metadata([(BLOB_META_KEY.to_string(), "true".to_string())].into()),
+        Field::new("blob", DataType::LargeBinary, false).with_metadata(
+            std::collections::HashMap::from([(BLOB_META_KEY.to_string(), "true".to_string())]),
+        ),
     ]));
     let payloads = [vec![1u8; 100_000], vec![2u8; 100_000]];
     let batch = RecordBatch::try_new(

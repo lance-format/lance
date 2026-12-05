@@ -772,7 +772,7 @@ mod tests {
                     true,
                 ),
             ],
-            Default::default(),
+            std::collections::HashMap::new(),
         ));
 
         let batch = RecordBatch::try_new(
@@ -1647,7 +1647,7 @@ mod tests {
             metadata
                 .iter()
                 .map(|(key, value)| (key.to_string(), value.to_string()))
-                .collect(),
+                .collect::<std::collections::HashMap<_, _>>(),
         );
         let schema = Arc::new(ArrowSchema::new(vec![
             ArrowField::new("id", DataType::Int32, false),

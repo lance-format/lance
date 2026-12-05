@@ -714,14 +714,10 @@ async fn test_merge_insert_subcols_v2_camel_case_column() {
 #[tokio::test]
 async fn test_merge_insert_subcols_v2_bloom_filter() {
     let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::UInt32, false).with_metadata(
-            vec![(
-                "lance-schema:unenforced-primary-key".to_string(),
-                "true".to_string(),
-            )]
-            .into_iter()
-            .collect(),
-        ),
+        Field::new("id", DataType::UInt32, false).with_metadata(HashMap::from([(
+            "lance-schema:unenforced-primary-key".to_string(),
+            "true".to_string(),
+        )])),
         Field::new("value", DataType::UInt32, true),
         Field::new("tag", DataType::Utf8, true),
     ]));
@@ -742,14 +738,10 @@ async fn test_merge_insert_subcols_v2_bloom_filter() {
 
     // Partial source — only `id` and `value`, missing nullable `tag`.
     let partial_schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::UInt32, false).with_metadata(
-            vec![(
-                "lance-schema:unenforced-primary-key".to_string(),
-                "true".to_string(),
-            )]
-            .into_iter()
-            .collect(),
-        ),
+        Field::new("id", DataType::UInt32, false).with_metadata(HashMap::from([(
+            "lance-schema:unenforced-primary-key".to_string(),
+            "true".to_string(),
+        )])),
         Field::new("value", DataType::UInt32, true),
     ]));
     let partial = RecordBatch::try_new(
