@@ -4,9 +4,9 @@
 //! Compaction commit coordination, index remapping, and fragment publication.
 //!
 //! Committing any subset of completed tasks is valid. Once the rewrite commit
-//! is attempted, failures of [`commit_compaction_inner`] leave staged files
+//! is attempted, failures of `commit_compaction_inner` leave staged files
 //! for dataset GC because a replayed result may already be referenced by an
-//! earlier, ambiguous commit. [`commit_fresh_compaction`] is the exception for
+//! earlier, ambiguous commit. `commit_fresh_compaction` is the exception for
 //! results produced by the same call. Tests live in
 //! `optimize/tests/commit.rs` and `optimize/tests/frag_reuse.rs`.
 
