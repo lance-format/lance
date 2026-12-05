@@ -7218,7 +7218,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    // Backtrace formatting during the injected panic must not consume the deadlock timeout.
+    #[tokio::test(start_paused = true)]
     async fn test_failed_build_stops_callbacks_after_worker_panic() -> Result<()> {
         let store = CountingStore::new();
         let batch = make_doc_batch("hello world", 0);
