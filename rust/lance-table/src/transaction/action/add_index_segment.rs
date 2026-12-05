@@ -356,6 +356,8 @@ impl From<&AddIndexSegment> for pb_actions::AddIndexSegment {
                 .created_at
                 .map(|created_at| created_at.timestamp_millis() as u64),
             dataset_version: value.dataset_version,
+            clustering_id: None,
+            metadata: Default::default(),
         }
     }
 }
