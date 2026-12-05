@@ -1612,7 +1612,7 @@ impl FileReader {
             indices
                 .first()
                 .zip(indices.last())
-                .map(|(&start, &end)| start..end),
+                .map(|(&start, &end)| start..=end),
             batch_size,
             column_infos.iter().map(|ci| ci.index).collect::<Vec<_>>()
         );
@@ -1701,7 +1701,7 @@ impl FileReader {
             indices
                 .first()
                 .zip(indices.last())
-                .map(|(&start, &end)| start..end),
+                .map(|(&start, &end)| start..=end),
             batch_size,
             column_infos.iter().map(|ci| ci.index).collect::<Vec<_>>()
         );
@@ -2890,7 +2890,7 @@ mod tests {
         collections::{BTreeMap, HashMap},
         pin::Pin,
         process::Command,
-        sync::Arc,
+        sync::{Arc, Mutex},
     };
 
     use arrow_array::{
@@ -7061,17 +7061,22 @@ mod tests {
         }
 
         const READER_TARGET: &str = "lance_file::reader";
-        struct ReaderLogger;
+        struct ReaderLogger(Mutex<Vec<String>>);
+        static LOGGER: ReaderLogger = ReaderLogger(Mutex::new(Vec::new()));
         impl log::Log for ReaderLogger {
             fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
                 metadata.target() == READER_TARGET && metadata.level() == log::Level::Debug
             }
 
-            fn log(&self, _: &log::Record<'_>) {}
+            fn log(&self, record: &log::Record<'_>) {
+                if self.enabled(record.metadata()) {
+                    self.0.lock().unwrap().push(record.args().to_string());
+                }
+            }
 
             fn flush(&self) {}
         }
-        log::set_logger(&ReaderLogger).unwrap();
+        log::set_logger(&LOGGER).unwrap();
         log::set_max_level(log::LevelFilter::Debug);
         assert!(log::log_enabled!(target: READER_TARGET, log::Level::Debug));
 
@@ -7099,6 +7104,7 @@ mod tests {
 
         let score = data[0].project(&[0]).unwrap();
         let expected_schema = score.schema();
+        let expected_index_row = score.slice(4, 1);
         let expected_rows =
             concat_batches(&expected_schema, &[score.slice(0, 2), score.slice(4, 2)]).unwrap();
         for (params, expected) in [
@@ -7111,6 +7117,10 @@ mod tests {
             (
                 ReadBatchParams::Indices(UInt32Array::from(Vec::<u32>::new())),
                 &[],
+            ),
+            (
+                ReadBatchParams::Indices(UInt32Array::from(vec![4])),
+                std::slice::from_ref(&expected_index_row),
             ),
             (
                 ReadBatchParams::Ranges(Arc::new([0..2, 4..6])),
@@ -7170,6 +7180,17 @@ mod tests {
             assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
             assert!(error.to_string().contains("cannot read"), "{error}");
         }
+
+        let messages = LOGGER.0.lock().unwrap();
+        // The single-index selection logs once for each reader API.
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.starts_with("Taking 1 rows with span Some(4..=4),"))
+                .count(),
+            2,
+            "{messages:?}"
+        );
     }
 
     #[tokio::test]
