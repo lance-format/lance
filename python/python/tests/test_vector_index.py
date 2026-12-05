@@ -1144,6 +1144,18 @@ def test_invalid_subvectors(tmp_path):
         )
 
 
+@pytest.mark.parametrize(
+    "param",
+    ["num_partitions", "num_sub_vectors", "num_bits", "sample_rate", "max_iters"],
+)
+def test_create_index_rejects_negative_params(tmp_path, param):
+    dataset = lance.write_dataset(create_table(nvec=100, ndim=16), tmp_path)
+    params = dict(num_partitions=2, num_sub_vectors=2)
+    params[param] = -1
+    with pytest.raises(ValueError, match=f"{param} is out of range: -1"):
+        dataset.create_index("vector", index_type="IVF_PQ", **params)
+
+
 @pytest.mark.cuda
 def test_invalid_subvectors_cuda(tmp_path):
     tbl = create_table()

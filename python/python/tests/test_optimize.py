@@ -1552,7 +1552,7 @@ def test_min_bytes_per_file(tmp_path: Path, min_bytes):
     dataset.update_config({"lance.compaction.min_bytes_per_file": "1"})
     options = dict(max_bytes_per_file=1024 * 1024, min_bytes_per_file=min_bytes)
     if min_bytes is not None and (min_bytes <= 0 or min_bytes > 1024 * 1024):
-        error = OverflowError if min_bytes < 0 else OSError
+        error = ValueError if min_bytes < 0 else OSError
         with pytest.raises(error):
             Compaction.plan(dataset, options)
         with pytest.raises(error):

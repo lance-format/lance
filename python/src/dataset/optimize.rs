@@ -25,22 +25,6 @@ use pyo3::{exceptions::PyNotImplementedError, pyclass::CompareOp, types::PyTuple
 
 use super::*;
 
-/// Extract a compaction option, reporting out-of-range integers (e.g. negative
-/// values for unsigned options) as a `ValueError` naming the option.
-fn extract_option<'py, T: FromPyObjectOwned<'py>>(
-    key: &str,
-    value: &Bound<'py, PyAny>,
-) -> PyResult<T> {
-    value.extract::<T>().map_err(|err| {
-        let err: PyErr = err.into();
-        if err.is_instance_of::<PyOverflowError>(value.py()) {
-            PyValueError::new_err(format!("{key} is out of range: {value}"))
-        } else {
-            err
-        }
-    })
-}
-
 fn parse_compaction_options(
     options: &Bound<'_, PyDict>,
     config: &std::collections::HashMap<String, String>,
@@ -53,42 +37,42 @@ fn parse_compaction_options(
 
         match key.as_str() {
             "target_rows_per_fragment" => {
-                opts.target_rows_per_fragment = extract_option(&key, &value)?;
+                opts.target_rows_per_fragment = extract_in_range(&key, &value)?;
             }
             "max_rows_per_group" => {
-                opts.max_rows_per_group = extract_option(&key, &value)?;
+                opts.max_rows_per_group = extract_in_range(&key, &value)?;
             }
             "max_bytes_per_file" => {
-                opts.max_bytes_per_file = extract_option(&key, &value)?;
+                opts.max_bytes_per_file = extract_in_range(&key, &value)?;
             }
             "min_bytes_per_file" => {
-                if let Some(bytes) = extract_option::<Option<usize>>(&key, &value)? {
+                if let Some(bytes) = extract_in_range::<Option<usize>>(&key, &value)? {
                     opts.min_bytes_per_file = Some(bytes);
                 }
             }
             "materialize_deletions" => {
-                opts.materialize_deletions = extract_option(&key, &value)?;
+                opts.materialize_deletions = extract_in_range(&key, &value)?;
             }
             "materialize_deletions_threshold" => {
-                opts.materialize_deletions_threshold = extract_option(&key, &value)?;
+                opts.materialize_deletions_threshold = extract_in_range(&key, &value)?;
             }
             "defer_index_remap" => {
-                opts.defer_index_remap = extract_option(&key, &value)?;
+                opts.defer_index_remap = extract_in_range(&key, &value)?;
             }
             "num_threads" => {
-                opts.num_threads = extract_option(&key, &value)?;
+                opts.num_threads = extract_in_range(&key, &value)?;
             }
             "batch_size" => {
-                opts.batch_size = extract_option(&key, &value)?;
+                opts.batch_size = extract_in_range(&key, &value)?;
             }
             "data_cache_bytes" => {
-                opts.data_cache_bytes = extract_option(&key, &value)?;
+                opts.data_cache_bytes = extract_in_range(&key, &value)?;
             }
             "io_buffer_size" => {
-                opts.io_buffer_size = extract_option(&key, &value)?;
+                opts.io_buffer_size = extract_in_range(&key, &value)?;
             }
             "compaction_mode" => {
-                let mode_str: Option<String> = extract_option(&key, &value)?;
+                let mode_str: Option<String> = extract_in_range(&key, &value)?;
                 if let Some(mode_str) = mode_str {
                     opts.compaction_mode = Some(
                         CompactionMode::try_from(mode_str.as_str())
@@ -97,19 +81,19 @@ fn parse_compaction_options(
                 }
             }
             "binary_copy_read_batch_bytes" => {
-                opts.binary_copy_read_batch_bytes = extract_option(&key, &value)?;
+                opts.binary_copy_read_batch_bytes = extract_in_range(&key, &value)?;
             }
             "max_source_fragments" => {
-                opts.max_source_fragments = extract_option(&key, &value)?;
+                opts.max_source_fragments = extract_in_range(&key, &value)?;
             }
             "max_source_rows" => {
-                opts.max_source_rows = extract_option(&key, &value)?;
+                opts.max_source_rows = extract_in_range(&key, &value)?;
             }
             "max_source_bytes" => {
-                opts.max_source_bytes = extract_option(&key, &value)?;
+                opts.max_source_bytes = extract_in_range(&key, &value)?;
             }
             "source_budget_mode" => {
-                let mode_str: Option<String> = extract_option(&key, &value)?;
+                let mode_str: Option<String> = extract_in_range(&key, &value)?;
                 if let Some(mode_str) = mode_str {
                     opts.source_budget_mode = SourceBudgetMode::try_from(mode_str.as_str())
                         .map_err(|e| PyValueError::new_err(e.to_string()))?;
@@ -117,19 +101,19 @@ fn parse_compaction_options(
             }
             "excluded_fragment_ids" => {
                 opts.excluded_fragment_ids =
-                    extract_option::<Option<Vec<u32>>>(&key, &value)?.unwrap_or_default();
+                    extract_in_range::<Option<Vec<u32>>>(&key, &value)?.unwrap_or_default();
             }
             "data_storage_version" => {
-                let version: Option<String> = extract_option(&key, &value)?;
+                let version: Option<String> = extract_in_range(&key, &value)?;
                 if let Some(version) = version {
                     opts.data_storage_version = Some(version.parse().infer_error()?);
                 }
             }
             "max_data_files_per_fragment" => {
-                opts.max_data_files_per_fragment = extract_option(&key, &value)?;
+                opts.max_data_files_per_fragment = extract_in_range(&key, &value)?;
             }
             "scope" => {
-                let scope: Option<String> = extract_option(&key, &value)?;
+                let scope: Option<String> = extract_in_range(&key, &value)?;
                 if let Some(scope) = scope {
                     opts.scope = CompactionScope::try_from(scope.as_str())
                         .map_err(|e| PyValueError::new_err(e.to_string()))?;
