@@ -2469,7 +2469,7 @@ mod tests {
 
     use crate::buffer::LanceBuffer;
     use crate::compression::{
-        BlockCompressor, DefaultDecompressionStrategy, MiniBlockDecompressor,
+        BlockCompressor, DecompressionStrategy, DefaultDecompressionStrategy, MiniBlockDecompressor,
     };
     use crate::data::{BlockInfo, DataBlock, FixedWidthDataBlock};
     use crate::decoder::{DecodePageTask, StructuralPageDecoder};
@@ -2943,6 +2943,99 @@ mod tests {
                 buffer.capacity()
             );
         }
+    }
+
+    #[rstest]
+    #[case::full(&[8])]
+    #[case::partial(&[1, 4, 3])]
+    fn test_miniblock_planned_packed_struct_bytes(
+        #[case] batch_sizes: &[u64],
+        #[values(false, true)] large_header: bool,
+    ) {
+        let chunks = (0..2)
+            .map(|chunk_idx| {
+                let mut values = Vec::new();
+                for id in (chunk_idx * 4)..(chunk_idx * 4 + 4) {
+                    values.extend_from_slice(&(id as i32).to_le_bytes());
+                    values.extend_from_slice(&(100 + id as i64).to_le_bytes());
+                }
+                let data = miniblock_chunk(&values, large_header);
+                LoadedChunk {
+                    byte_range: 0..data.len() as u64,
+                    data,
+                    items_in_chunk: 4,
+                    chunk_idx,
+                }
+            })
+            .collect::<VecDeque<_>>();
+        let chunk_sizes = chunks
+            .iter()
+            .map(|chunk| chunk.data.len() as u64)
+            .collect::<Vec<_>>();
+        let encoding = EncodingUtils::packed_struct(EncodingUtils::flat(96, None), vec![32, 64]);
+        let strategy = DefaultDecompressionStrategy::default();
+        let mut decoder = MiniBlockDecoder {
+            structural_projection: None,
+            rep_decompressor: None,
+            def_decompressor: None,
+            value_decompressor: strategy
+                .create_miniblock_decompressor(&encoding, &strategy)
+                .unwrap()
+                .into(),
+            def_meaning: Arc::from([]),
+            loaded_chunks: chunks,
+            instructions: (0..2)
+                .map(|chunk_idx| ChunkInstructions {
+                    chunk_idx,
+                    preamble: PreambleAction::Absent,
+                    rows_to_skip: 0,
+                    rows_to_take: 4,
+                    take_trailer: false,
+                })
+                .collect(),
+            offset_in_current_chunk: 0,
+            num_rows: 8,
+            num_buffers: 1,
+            dictionary: None,
+            has_large_chunk: large_header,
+        };
+
+        let mut start = 0;
+        for &num_rows in batch_sizes {
+            let end = start + num_rows;
+            assert_eq!(decoder.decoded_bytes(0).unwrap(), 0);
+            let planned = decoder.decoded_bytes(num_rows).unwrap();
+            assert_eq!(decoder.decoded_bytes(num_rows).unwrap(), planned);
+            // Page planning retains the full chunk bound for a partial selection.
+            let expected = chunk_sizes[(start / 4) as usize..=((end - 1) / 4) as usize]
+                .iter()
+                .sum::<u64>();
+            assert_eq!(planned, expected);
+            let decoded = decoder.drain(num_rows).unwrap().decode().unwrap().data;
+            assert!(planned >= decoded.data_size());
+            let fields = &decoded.as_struct_ref().unwrap().children;
+            let ids = fields[0]
+                .as_fixed_width_ref()
+                .unwrap()
+                .data
+                .borrow_to_typed_slice::<i32>();
+            let values = fields[1]
+                .as_fixed_width_ref()
+                .unwrap()
+                .data
+                .borrow_to_typed_slice::<i64>();
+            assert_eq!(
+                ids.as_ref(),
+                &(start as i32..end as i32).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                values.as_ref(),
+                &(100 + start as i64..100 + end as i64).collect::<Vec<_>>()
+            );
+            start = end;
+        }
+        assert_eq!(start, 8);
+        assert_eq!(decoder.decoded_bytes(0).unwrap(), 0);
     }
 
     #[test]

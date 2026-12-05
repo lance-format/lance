@@ -1646,15 +1646,6 @@ pub trait MiniBlockDecompressor: std::fmt::Debug + Send + Sync {
     /// available without decompression. Implementations for variable-width types
     /// (e.g. binary) should override this to read the offset table from
     /// `chunk_buffers` directly.
-    ///
-    /// # Known gaps (byte-budget planning accuracy)
-    ///
-    /// The following mini-block decoders currently return `None`, causing the byte budget
-    /// to fall back to schema-based estimates:
-    ///
-    /// - **`PackedStructFixedWidthMiniBlockDecompressor`**: all child fields are
-    ///   fixed-width so the total decoded size is the sum of `bits_per_values` × rows,
-    ///   but this is not yet wired through `decoded_bytes_from_chunk`.
     fn decoded_bytes_from_chunk(
         &self,
         _chunk_buffers: &[crate::buffer::LanceBuffer],
