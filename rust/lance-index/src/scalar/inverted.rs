@@ -1,6 +1,124 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+//! Full-text search: inverted index construction, storage and querying.
+//!
+//! # Ordering and cutoffs in a bounded search
+//!
+//! A bounded query -- one with a `limit`, or paging with `limit` and `offset`
+//! -- is cut **four** separate times, by four pieces of code that do not share
+//! a key. Most ordering bugs in this subsystem come from reasoning about one
+//! of them in isolation, so they are listed here together.
+//!
+//! | # | level | where | ranks ties by |
+//! |---|-------|-------|---------------|
+//! | 1 | per-partition top-k | `wand::collector` | arrival order (see below) |
+//! | 2 | cross-partition merge | `index::search_candidates::push_scored_key` | nothing -- score only |
+//! | 3 | cross-segment merge | `lance::io::exec::fts::segments` | nothing -- score only |
+//! | 4 | the plan's sort + fetch | `lance::dataset::scanner::fts` | `_rowid` ascending |
+//!
+//! ## The invariant
+//!
+//! **A bounded result must be a prefix of the order it is finally emitted
+//! in.** Equivalently: every cut must rank on the same key as the order above
+//! it.
+//!
+//! When a lower cut ranks on a different key it can discard a document that
+//! the order above would have placed *higher* than one it kept, and nothing
+//! above can recover it -- the document never arrives. Two symptoms follow,
+//! and they are the ones worth recognising:
+//!
+//! * paging skips and repeats rows, because the prefix returned for `limit`
+//!   is not the first `limit` of the answer returned for a larger one;
+//! * the top-k is a legitimate top-k *by score* but not the top-k by the
+//!   order the caller is shown.
+//!
+//! Both only bite on **exactly equal** scores, which is why they hide in
+//! ordinary testing and then show up on a corpus of near-identical documents.
+//!
+//! ## What each level actually ranks on
+//!
+//! **1. The per-partition collector never compares a row identity at all.**
+//! [`ScoredDoc`](builder::ScoredDoc) implements `Ord` as `self.score.cmp(&other.score)`
+//! and nothing else, and the heap entry is a tuple whose later elements are
+//! the document length and the posting doc id. A candidate whose score merely
+//! *ties* the k-th is rejected outright -- only a strictly greater score is
+//! admitted -- so the tie members that survive are whichever arrived first,
+//! which is ascending posting doc id.
+//!
+//! **Posting doc-id order is not row-address order.** It coincides only when
+//! the partition was written in scan order; consolidation, the parallel build
+//! pipeline and any remap all leave the two out of step. Code that resolves
+//! doc ids to addresses and then re-ranks cannot assume the partition handed
+//! it the right candidates to re-rank.
+//!
+//! **2 and 3 compare `score` alone, and that is deliberate rather than
+//! sloppy.** Candidates reach them already in ascending stored-identifier
+//! order -- `combined_maxscore` discovers them by taking the `.min()` over its
+//! cursor heads -- and a candidate that merely ties the heap's worst entry is
+//! rejected rather than swapped in. Sorted arrival plus reject-on-tie keeps
+//! the *lowest* stored identifiers without either merge ever comparing one.
+//! The ordering is carried by arrival order, not by the comparison, which is
+//! also why the pruning is sound: a tying candidate always arrives after, and
+//! so loses to, every incumbent.
+//!
+//! The property holds **per source**. Partitions and segments are searched
+//! concurrently (`buffer_unordered`), so while each contributes a sorted run,
+//! the interleaving between runs is not itself sorted. A tie that straddles
+//! the cutoff across two sources is therefore the case the compensating path
+//! below has to handle.
+//!
+//! **4 sorts on `_rowid`,** while every segment written from
+//! [`INVERTED_ROW_ADDR_DOMAIN_VERSION`] onward stores row *addresses*. On a
+//! dataset with stable row ids those are different numbers for the same row,
+//! so the key levels 1-3 effectively cut on is not the key level 4 orders by.
+//!
+//! ## So why are results deterministic?
+//!
+//! Because of a compensating path in `lance::io::exec::fts::segments`, not
+//! because the merges order ties. When translation is needed -- that is,
+//! exactly when levels 1-3 cut on addresses and level 4 sorts on row ids --
+//! the search:
+//!
+//! 1. runs with `limit + FTS_TIE_RERANK_BUDGET` instead of `limit`
+//!    (`widen_limit_for_tie_rerank`), so a tie group at the cutoff survives
+//!    selection whole rather than being cut at an arbitrary address;
+//! 2. translates the survivors and re-sorts them on `(score, row_id)` before
+//!    applying the real `limit` (`finalize_row_ids_and_scores`), which is what
+//!    makes the kept rows the ones the plan's own order would have picked;
+//! 3. falls back to re-running the search **unbounded** when the tie was
+//!    larger than that budget (`cutoff_tie_unresolved`) -- with no cutoff
+//!    there is no tie to straddle, so the answer is exact.
+//!
+//! When no translation is needed the stored identifier already *is* the row
+//! id, so selection and the plan agree and nothing is widened.
+//!
+//! The thing to take from this: determinism here is a property of that
+//! compensating path. Removing or bypassing it is only safe once every cut
+//! below ranks on the same key the plan sorts by.
+//!
+//! ## Pruning interacts with all of this
+//!
+//! WAND prunes against a competitive floor that sits *at* the k-th score
+//! (`CompetitiveFloorMode::Exclusive` is the default, and the default
+//! `wand_factor` is `1.0`, so the threshold is the k-th score exactly).
+//! Documents scoring exactly the cutoff are therefore pruned before any
+//! collector sees them. Any scheme that wants to consider tied candidates has
+//! to make the floor inclusive first, or it will be handed none to consider.
+//!
+//! ## If you change one of these cuts
+//!
+//! * Say which key the level ranks on, and check it against the level above.
+//! * Test with **exactly equal** scores -- a corpus of identical documents --
+//!   and with a tie that straddles a page boundary. Distinct scores exercise
+//!   none of this.
+//! * Check determinism across runs, not just correctness within one: levels 2
+//!   and 3 merge concurrent work.
+//! * Remember that removing a compensating path (such as the replay above)
+//!   is only safe once *every* cut below it agrees with the order above.
+//!
+//! [`INVERTED_ROW_ADDR_DOMAIN_VERSION`]: index::INVERTED_ROW_ADDR_DOMAIN_VERSION
+
 pub mod builder;
 mod cache_codec;
 mod combined;

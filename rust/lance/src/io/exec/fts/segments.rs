@@ -5,6 +5,12 @@
 //!
 //! Segment algorithms live in `lance-index`; this module only adapts dataset
 //! metadata and prefilters into calls on opened inverted indexes.
+//!
+//! The cross-segment merge here is cut 3 of the four a bounded FTS query
+//! passes through, and the tie-rerank and exhaustive-replay helpers below
+//! exist to compensate for cuts 1-3 ranking on a different key than the
+//! plan's sort. Before changing any of them, read "Ordering and cutoffs in a
+//! bounded search" in the `lance_index::scalar::inverted` module docs.
 
 use std::sync::Arc;
 
