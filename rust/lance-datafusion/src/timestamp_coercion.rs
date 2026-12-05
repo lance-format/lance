@@ -252,20 +252,16 @@ fn unwrap_node(
             negated,
             low,
             high,
-        }) => {
-            let Some(widened) = widened_timestamp(expr, schema) else {
-                return Ok(None);
-            };
-            let (Some(low), Some(high)) = (
-                widened_value(low, &widened.widened_type, simplify)?,
-                widened_value(high, &widened.widened_type, simplify)?,
-            ) else {
-                return Ok(None);
-            };
-            let between = unwrap_comparison(&widened, Operator::GtEq, low)
-                .zip(unwrap_comparison(&widened, Operator::LtEq, high))
-                .map(|(low, high)| low.and(high));
-            Ok(between.map(|between| if *negated { !between } else { between }))
+        }) if [expr, low, high]
+            .into_iter()
+            .any(|operand| widened_timestamp(operand, schema).is_some()) =>
+        {
+            // Expose both comparisons to the rewrite even when only one can
+            // be narrowed. Negate the conjunction to preserve SQL NULLs.
+            let lower = expr.as_ref().clone().gt_eq(low.as_ref().clone());
+            let upper = expr.as_ref().clone().lt_eq(high.as_ref().clone());
+            let between = lower.and(upper);
+            Ok(Some(if *negated { !between } else { between }))
         }
         Expr::InList(InList {
             expr,
@@ -336,12 +332,9 @@ fn unwrap_all(
         let Some(rewritten) = unwrap_node(&node, simplify, schema)? else {
             return Ok(Transformed::no(node));
         };
-        // A rewrite strips one cast, but the expression it wrapped can be a
-        // widening cast itself, such as `CAST(ts AS TIMESTAMP(3))` once
-        // coercion widens it again for a microsecond operand. `simplify` would
-        // unwrap that one by truncation in turn, so every comparison the
-        // rewrite produced, including the bounds of a `BETWEEN` that became an
-        // `AND`, is rewritten again. Each rewrite removes a cast, so this ends.
+        // A rewrite splits a BETWEEN or removes a widening cast. Visit the
+        // replacement subtree to handle both BETWEEN bounds and nested casts
+        // before the simplifier can truncate their operands.
         Ok(Transformed::yes(
             unwrap_all(rewritten, simplify, schema)?.data,
         ))
