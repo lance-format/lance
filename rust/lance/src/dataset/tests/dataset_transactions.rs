@@ -5980,6 +5980,8 @@ mod composite {
             dataset,
             vec![Action::UpdateCompactedSsTables(UpdateCompactedSsTables {
                 compacted_sstables: vec![CompactedSsTable::new(shard, 3)],
+                mem_wal_dir_id: None,
+                sstable_source: None,
             })],
         )
         .await;

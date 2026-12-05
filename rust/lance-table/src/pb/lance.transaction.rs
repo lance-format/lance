@@ -755,10 +755,25 @@ impl ::prost::Name for RefreshRowVersionMetadata {
 ///
 /// Mark MemWAL SSTables as compacted into the base table. Covers
 /// UpdateMemWalState and the compaction bookkeeping of Update.
+///
+/// Must name at least one of compacted_sstables, mem_wal_dir_id or
+/// sstable_source.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct UpdateCompactedSsTables {
     #[prost(message, repeated, tag = "1")]
     pub compacted_sstables: ::prost::alloc::vec::Vec<crate::format::pb::CompactedSsTable>,
+    ///
+    /// The dir_id of the MemWAL this operation was built for. When set, apply
+    /// rejects the operation unless the table's MemWAL index carries it, as
+    /// Update.mem_wal_dir_id does. When absent, the MemWAL is not checked.
+    #[prost(string, optional, tag = "2")]
+    pub mem_wal_dir_id: ::core::option::Option<::prost::alloc::string::String>,
+    ///
+    /// When set, every row of the named fragments came from this SSTable range,
+    /// and apply records them in MemWalIndexDetails.fragment_provenance. When
+    /// absent, no provenance is recorded.
+    #[prost(message, optional, tag = "3")]
+    pub sstable_source: ::core::option::Option<SsTableSource>,
 }
 impl ::prost::Name for UpdateCompactedSsTables {
     const NAME: &'static str = "UpdateCompactedSsTables";
@@ -768,6 +783,36 @@ impl ::prost::Name for UpdateCompactedSsTables {
     }
     fn type_url() -> ::prost::alloc::string::String {
         "/lance.transaction.UpdateCompactedSsTables".into()
+    }
+}
+/// The SSTable range a compaction folded into fragments of the same operation.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SsTableSource {
+    #[prost(message, optional, tag = "1")]
+    pub shard_id: ::core::option::Option<crate::format::pb::Uuid>,
+    /// Oldest generation in the range.
+    #[prost(uint64, tag = "2")]
+    pub min_generation: u64,
+    ///
+    /// Directory name of the oldest generation's SSTable,
+    /// `{random_hash}_gen_{generation}`, which pins one MemWAL incarnation.
+    #[prost(string, tag = "3")]
+    pub min_sstable_path: ::prost::alloc::string::String,
+    /// Newest generation in the range.
+    #[prost(uint64, tag = "4")]
+    pub max_generation: u64,
+    /// The fragments, each committed or added earlier in the same operation.
+    #[prost(message, repeated, tag = "5")]
+    pub fragments: ::prost::alloc::vec::Vec<Ref>,
+}
+impl ::prost::Name for SsTableSource {
+    const NAME: &'static str = "SsTableSource";
+    const PACKAGE: &'static str = "lance.transaction";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.transaction.SsTableSource".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.transaction.SsTableSource".into()
     }
 }
 ///

@@ -4,12 +4,16 @@
 //! Record which MemWAL SSTables have been compacted into the base table.
 
 use super::Footprint;
+use super::Ref;
 use super::apply::ApplyState;
 use crate::format::pb;
 use crate::format::pb_actions;
-use crate::system_index::mem_wal::{CompactedSsTable, MEM_WAL_INDEX_NAME};
+use crate::system_index::mem_wal::{
+    CompactedSsTable, MEM_WAL_INDEX_NAME, MemWalFragmentProvenance,
+};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
+use uuid::Uuid;
 
 /// Mark MemWAL SSTables as compacted into the base table.
 ///
@@ -27,16 +31,74 @@ pub struct UpdateCompactedSsTables {
     /// The generation each shard has been compacted through. A shard's
     /// generation must not go backwards.
     pub compacted_sstables: Vec<CompactedSsTable>,
+    /// The `dir_id` of the MemWAL the operation was built for. Apply rejects
+    /// the operation unless the table's MemWAL index carries it, so a
+    /// compaction of a disabled or replaced MemWAL cannot commit.
+    pub mem_wal_dir_id: Option<String>,
+    /// The SSTable range every row of some of this operation's fragments came
+    /// from, recorded in `MemWalIndexDetails::fragment_provenance`.
+    pub sstable_source: Option<SsTableSource>,
+}
+
+/// The SSTable range a compaction folded into `fragments`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SsTableSource {
+    pub shard_id: Uuid,
+    pub min_generation: u64,
+    /// Directory name of the oldest generation's SSTable,
+    /// `{random_hash}_gen_{generation}`, which pins one MemWAL incarnation.
+    pub min_sstable_path: String,
+    pub max_generation: u64,
+    /// Committed fragments, or ones an earlier action of the operation added.
+    pub fragments: Vec<Ref>,
+}
+
+impl DeepSizeOf for SsTableSource {
+    fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+        self.min_sstable_path.deep_size_of_children(context)
+            + self.fragments.deep_size_of_children(context)
+    }
 }
 
 impl UpdateCompactedSsTables {
     pub(super) fn apply(&self, state: &mut ApplyState) -> Result<()> {
-        if self.compacted_sstables.is_empty() {
+        if self.compacted_sstables.is_empty()
+            && self.mem_wal_dir_id.is_none()
+            && self.sstable_source.is_none()
+        {
             return Err(Error::invalid_input(
-                "UpdateCompactedSsTables names no SSTable, so there is no progress to record",
+                "UpdateCompactedSsTables names no SSTable, MemWAL or source range, so there is \
+                 nothing to record",
             ));
         }
-        state.update_compacted_sstables(self.compacted_sstables.clone())
+        if let Some(dir_id) = &self.mem_wal_dir_id {
+            state.check_mem_wal_dir_id(dir_id)?;
+        }
+        if !self.compacted_sstables.is_empty() {
+            state.update_compacted_sstables(self.compacted_sstables.clone())?;
+        }
+        if let Some(source) = &self.sstable_source {
+            let fragment_ids = source
+                .fragments
+                .iter()
+                .map(|fragment| {
+                    let id = state.resolve_fragment(*fragment)?;
+                    u32::try_from(id).map_err(|_| {
+                        Error::invalid_input(format!(
+                            "fragment {id} does not fit the MemWAL provenance's 32-bit ids"
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            state.record_mem_wal_fragment_provenance(MemWalFragmentProvenance {
+                shard_id: source.shard_id,
+                min_generation: source.min_generation,
+                min_sstable_path: source.min_sstable_path.clone(),
+                max_generation: source.max_generation,
+                fragment_ids,
+            })?;
+        }
+        Ok(())
     }
 
     pub(super) fn is_data_change(&self) -> bool {
@@ -46,7 +108,9 @@ impl UpdateCompactedSsTables {
     /// A rewrite of the whole MemWAL index. Unlike a segment joining an
     /// ordinary index, this restates the index entry outright, so a concurrent
     /// writer touching that index at all would lose what this recorded --
-    /// which is what an unstated reach claims.
+    /// which is what an unstated reach claims. A bare `mem_wal_dir_id` check
+    /// only reads the index, but claims the same so a concurrent disable or
+    /// replace cannot slip past it.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
         footprint.rewrite_index(MEM_WAL_INDEX_NAME.to_string());
     }
@@ -60,6 +124,17 @@ impl From<&UpdateCompactedSsTables> for pb_actions::UpdateCompactedSsTables {
                 .iter()
                 .map(pb::CompactedSsTable::from)
                 .collect(),
+            mem_wal_dir_id: value.mem_wal_dir_id.clone(),
+            sstable_source: value
+                .sstable_source
+                .as_ref()
+                .map(|source| pb_actions::SsTableSource {
+                    shard_id: Some((&source.shard_id).into()),
+                    min_generation: source.min_generation,
+                    min_sstable_path: source.min_sstable_path.clone(),
+                    max_generation: source.max_generation,
+                    fragments: source.fragments.iter().map(|f| (*f).into()).collect(),
+                }),
         }
     }
 }
@@ -68,12 +143,35 @@ impl TryFrom<pb_actions::UpdateCompactedSsTables> for UpdateCompactedSsTables {
     type Error = Error;
 
     fn try_from(message: pb_actions::UpdateCompactedSsTables) -> Result<Self> {
+        let sstable_source = message
+            .sstable_source
+            .map(|source| -> Result<SsTableSource> {
+                let shard_id = source
+                    .shard_id
+                    .as_ref()
+                    .map(Uuid::try_from)
+                    .ok_or_else(|| Error::invalid_input("SsTableSource has no shard_id"))??;
+                Ok(SsTableSource {
+                    shard_id,
+                    min_generation: source.min_generation,
+                    min_sstable_path: source.min_sstable_path,
+                    max_generation: source.max_generation,
+                    fragments: source
+                        .fragments
+                        .into_iter()
+                        .map(Ref::try_from)
+                        .collect::<Result<Vec<_>>>()?,
+                })
+            })
+            .transpose()?;
         Ok(Self {
             compacted_sstables: message
                 .compacted_sstables
                 .into_iter()
                 .map(CompactedSsTable::try_from)
                 .collect::<Result<Vec<_>>>()?,
+            mem_wal_dir_id: message.mem_wal_dir_id,
+            sstable_source,
         })
     }
 }
@@ -99,6 +197,8 @@ mod tests {
                     CompactedSsTable::new(Uuid::from_u128(shard), generation)
                 })
                 .collect(),
+            mem_wal_dir_id: None,
+            sstable_source: None,
         })
     }
 

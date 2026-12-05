@@ -366,6 +366,7 @@ Important fields:
 - `writer_config_defaults`: string map of default writer configuration values persisted for all writers.
 - `compacted_sstables`: per-shard compaction progress, updated atomically with base-table compaction commits.
 - `index_catchup`: per-index coverage progress after data has been compacted into the base table.
+- `fragment_provenance`: base fragments a compaction wrote, each with the SSTable range (`shard_id`, `min_generation`, `max_generation`) every one of its rows came from, and the oldest SSTable's directory name (`min_sstable_path`), which pins one MemWAL incarnation. See [Fragment Provenance](#fragment-provenance).
 - `snapshot_ts_millis`, `num_shards`, and `inline_snapshots`: optional shard snapshot fields for read optimization.
 
 A shard absent from `index_catchup` for an index means that index is *not* known
@@ -622,6 +623,12 @@ For example, with `bucket(user_id, 10)` and predicate `user_id = 123`:
 1. Compute the bucket id for `123`.
 2. Scan only shards whose manifest has the same computed bucket value.
 3. Skip all other bucket shards.
+
+### Fragment Provenance
+
+A compaction commit can record, in the same commit, which of its new fragments hold only rows from a given SSTable range: the `UpdateCompactedSsTables` action carries the range and the fragments, by reference to the `AddFragment` actions of the same operation, and apply resolves them to the ids the commit assigns. Apply also drops every entry whose fragments are all gone or covered by every user index, since no reader would skip them any more.
+
+A reader may skip such a fragment while it is not yet covered by every user index, but only when the MemWAL proves it served that exact range in the same read: every generation from `min_generation` to `max_generation` of `shard_id`, with the oldest one's directory named `min_sstable_path`. Otherwise it must read the fragment. A fragment without an entry is always read.
 
 ### Indexed Read Plan
 
