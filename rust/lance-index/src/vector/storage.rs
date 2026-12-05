@@ -9,12 +9,8 @@ use crate::vector::bq::builder::RabitQuantizer;
 use crate::vector::bq::ex_dot::blocked_ex_code_bytes;
 use crate::vector::bq::partition_codes::{PartitionCodes, PartitionCodesKey};
 use crate::vector::bq::planes::{EntryColumns, PlaneBatch, PlaneKey, plane_columns};
-use crate::vector::bq::resident::{
-    ResidentColumnStore, ResidentLoadTrigger, ResidentRows, is_resident,
-};
-use crate::vector::bq::row_addresses::{
-    SignTombstonesKey, TranslatedRowAddresses, TranslatedRowAddressesKey,
-};
+use crate::vector::bq::resident::{ResidentLoadTrigger, ResidentRows, is_resident};
+use crate::vector::bq::row_addresses::{SignTombstonesKey, TranslatedRowAddressesKey};
 use crate::vector::bq::scan_stats;
 use crate::vector::bq::storage::{
     RABIT_BLOCKED_EX_CODE_COLUMN, RabitQuantizationStorage, RabitQueryEstimator,
@@ -58,7 +54,10 @@ use std::{
     hash::Hash,
     mem::size_of,
     ops::{Deref, DerefMut, Range},
-    sync::{Arc, LazyLock, Mutex, OnceLock, Weak},
+    sync::{
+        Arc, LazyLock, Mutex, OnceLock, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Instant,
 };
 
@@ -88,10 +87,11 @@ use super::quantizer::{Quantizer, QuantizerMetadata};
 use super::{ApproxMode, DISTANCE_TYPE_KEY};
 
 pub use crate::vector::bq::resident::{
-    ResidentColumns, ResidentColumnsEntry, ResidentColumnsKey, ResidentStoreViews,
-    resident_columns_bytes, resident_store_charge, resident_store_count, resident_store_is_live,
-    resident_store_views, shares_resident_store,
+    ResidentColumnStore, ResidentColumns, ResidentColumnsEntry, ResidentColumnsKey,
+    ResidentStoreViews, resident_columns_bytes, resident_store_charge, resident_store_count,
+    resident_store_is_live, resident_store_views, shares_resident_store,
 };
+pub use crate::vector::bq::row_addresses::TranslatedRowAddresses;
 
 /// Coalesce source-index reads independently of the scoring vector batch size.
 const PAIRWISE_READ_BATCH_SIZE: usize = 8192;
@@ -657,6 +657,8 @@ pub enum QueryResidual<'a> {
 pub struct QueryScratchPool {
     scratches: ArrayQueue<QueryScratch>,
     scratch_capacity: QueryScratchCapacity,
+    /// Number of pooled scratches allocated lazily up to `scratches.capacity()`.
+    created: AtomicUsize,
 }
 
 impl QueryScratchPool {
@@ -666,21 +668,27 @@ impl QueryScratchPool {
 
     pub fn with_capacity(size: usize, capacity: QueryScratchCapacity) -> Self {
         let size = size.max(1);
-        let scratches = ArrayQueue::new(size);
-        for _ in 0..size {
-            scratches
-                .push(QueryScratch::with_capacity(capacity))
-                .expect("query scratch pool should have spare capacity during initialization");
-        }
         Self {
-            scratches,
+            scratches: ArrayQueue::new(size),
             scratch_capacity: capacity,
+            created: AtomicUsize::new(0),
         }
+    }
+
+    fn reserve_pooled_slot(&self) -> bool {
+        let limit = self.scratches.capacity();
+        self.created
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < limit).then_some(count + 1)
+            })
+            .is_ok()
     }
 
     pub fn scratch(&self) -> QueryScratchGuard<'_> {
         let (scratch, pooled) = if let Some(scratch) = self.scratches.pop() {
             (scratch, true)
+        } else if self.reserve_pooled_slot() {
+            (QueryScratch::with_capacity(self.scratch_capacity), true)
         } else {
             (QueryScratch::with_capacity(self.scratch_capacity), false)
         };
@@ -2584,16 +2592,25 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
     /// opened, so a hit reads nothing from the file. The entry holds the
     /// codes alone; the storage, which views the store's rows under
     /// [`ResidentAttach::Share`], is built for this read and never cached.
-    pub async fn load_partition_cached(
+    pub fn is_remapped(&self) -> bool {
+        self.batch_remapper.is_some() || self.frag_reuse_index.is_some()
+    }
+
+    pub fn partition_row_range(&self, part_id: usize) -> Range<usize> {
+        self.ivf.row_range(part_id)
+    }
+
+    /// Load the cached code-only entry of native partition `part_id` without
+    /// materializing a `RecordBatch` or attaching resident views.
+    pub async fn load_partition_codes_cached(
         &self,
         part_id: usize,
         cache: &WeakLanceCache,
         write_cache: bool,
-        attach: ResidentAttach,
         io_stats: Option<IoStats>,
-    ) -> Result<(Q::Storage, bool)> {
+    ) -> Result<(Arc<PartitionCodes>, bool)> {
         let key = PartitionCodesKey { partition: part_id };
-        let (codes, hit) = if write_cache {
+        if write_cache {
             cache
                 .get_or_insert_with_key_hit(key, || async {
                     let codes = self
@@ -2605,15 +2622,113 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
                     );
                     Ok(codes)
                 })
-                .await?
+                .await
         } else if let Some(codes) = cache.get_with_key(&key).await {
-            (codes, true)
+            Ok((codes, true))
         } else {
             let codes = self
                 .read_partition_codes(part_id, io_stats.as_ref())
                 .await?;
-            (Arc::new(codes), false)
+            Ok((Arc::new(codes), false))
+        }
+    }
+
+    /// Synchronous fast-path lookup for cached translated FRI row IDs.
+    pub fn try_get_translated_row_ids_immediate(
+        &self,
+        part_id: usize,
+    ) -> Option<Arc<TranslatedRowAddresses>> {
+        let addresses = self
+            .row_address_cache
+            .as_ref()?
+            .try_get_immediate_with_key(&TranslatedRowAddressesKey(part_id))?;
+        scan_stats::counters().row_address_cache_hits.incr();
+        Some(addresses)
+    }
+
+    /// Translate the resident `_rowid` values of partition `part_id` through
+    /// the active FRI remapper, caching the translated array in
+    /// `row_address_cache` so repeated hits never unpack or repack codes.
+    /// Deleted rows are marked with [`RowAddress::TOMBSTONE_ROW`].
+    pub async fn load_translated_row_ids(
+        &self,
+        part_id: usize,
+        raw_row_ids: &[u64],
+    ) -> Result<Option<Arc<TranslatedRowAddresses>>> {
+        if self.batch_remapper.is_none() && self.frag_reuse_index.is_none() {
+            return Ok(None);
+        }
+        let translate = || async {
+            let started = Instant::now();
+            let ids = if let Some(remapper) = &self.batch_remapper {
+                remap_row_ids_async(remapper.as_ref(), raw_row_ids)
+                    .await?
+                    .into_iter()
+                    .map(|id| id.unwrap_or(RowAddress::TOMBSTONE_ROW))
+                    .collect::<Vec<_>>()
+            } else if let Some(remapper) = &self.frag_reuse_index {
+                let remapper = remapper.clone();
+                let owned: Vec<u64> = raw_row_ids.to_vec();
+                if owned.len() <= 4096 {
+                    owned
+                        .into_iter()
+                        .map(|id| {
+                            remapper
+                                .remap_row_id(id)
+                                .unwrap_or(RowAddress::TOMBSTONE_ROW)
+                        })
+                        .collect::<Vec<_>>()
+                } else {
+                    spawn_cpu(move || {
+                        Ok::<_, Error>(
+                            owned
+                                .into_iter()
+                                .map(|id| {
+                                    remapper
+                                        .remap_row_id(id)
+                                        .unwrap_or(RowAddress::TOMBSTONE_ROW)
+                                })
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                    .await?
+                }
+            } else {
+                return Err(Error::internal("row address translation has no remapper"));
+            };
+            let stats = scan_stats::counters();
+            stats.row_address_translation_rows.add(ids.len() as u64);
+            stats.row_address_translation_ns.add_elapsed(started);
+            Ok(TranslatedRowAddresses(UInt64Array::from(ids)))
         };
+        let addresses = match &self.row_address_cache {
+            Some(cache) => {
+                let (addresses, hit) = cache
+                    .get_or_insert_with_key_hit(TranslatedRowAddressesKey(part_id), translate)
+                    .await?;
+                if hit {
+                    scan_stats::counters().row_address_cache_hits.incr();
+                } else {
+                    scan_stats::counters().row_address_cache_misses.incr();
+                }
+                addresses
+            }
+            None => Arc::new(translate().await?),
+        };
+        Ok(Some(addresses))
+    }
+
+    pub async fn load_partition_cached(
+        &self,
+        part_id: usize,
+        cache: &WeakLanceCache,
+        write_cache: bool,
+        attach: ResidentAttach,
+        io_stats: Option<IoStats>,
+    ) -> Result<(Q::Storage, bool)> {
+        let (codes, hit) = self
+            .load_partition_codes_cached(part_id, cache, write_cache, io_stats.clone())
+            .await?;
         let storage = self
             .partition_from_codes(part_id, &codes, attach, io_stats.as_ref())
             .await?;

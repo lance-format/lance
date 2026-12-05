@@ -73,7 +73,6 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::dataset::Dataset;
-use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::prefilter::lookup::PreparedRowAddrMask;
 use crate::index::prefilter::{DatasetPreFilter, mask_selects_nothing};
 use crate::index::vector::ivf::VectorQueryContract;
@@ -147,19 +146,40 @@ impl AnnIndexMetrics {
     }
 }
 
-async fn find_partitions_on_cpu(
+/// Below this centroid-scalar work count (`num_partitions * dim`), finding IVF
+/// partitions takes well under ~100us, so running inline avoids CPU-pool
+/// wakeup latency (~200-600us on large multi-core hosts).
+const INLINE_FIND_PARTITIONS_ELEMENTS: usize = 262_144;
+
+pub async fn find_partitions_on_cpu(
     index: Arc<dyn VectorIndex>,
     query: Query,
 ) -> DataFusionResult<(UInt32Array, Float32Array)> {
+    if index.total_partitions().saturating_mul(query.key.len()) <= INLINE_FIND_PARTITIONS_ELEMENTS {
+        return index
+            .find_partitions(&query)
+            .map_err(|e| DataFusionError::Execution(format!("Failed to find partitions: {}", e)));
+    }
     spawn_cpu(move || index.find_partitions(&query))
         .await
         .map_err(|e| DataFusionError::Execution(format!("Failed to find partitions: {}", e)))
 }
 
+pub async fn apply_auto_probe_policy(
+    query: &mut Query,
+    index: &dyn VectorIndex,
+    prefilter: &dyn PreFilter,
+    q_c_dists: &[f32],
+) -> DataFusionResult<()> {
+    let policy = AutoProbePolicy::from_env(query, index, prefilter, prefilter).await?;
+    policy.apply(query, q_c_dists, index.metric_type());
+    Ok(())
+}
+
 /// Holds the segments of one search to the contract of the first one opened:
 /// merging distances ranked by different metrics or index types would rank
 /// part of the data by the wrong one, whichever path left them under one name.
-fn check_segment_contract(
+pub fn check_segment_contract(
     first: &mut Option<(Uuid, VectorQueryContract)>,
     uuid: Uuid,
     contract: VectorQueryContract,
@@ -178,7 +198,7 @@ fn check_segment_contract(
     }
 }
 
-fn normalize_query_for_index(index: &dyn VectorIndex, query: Query) -> DataFusionResult<Query> {
+pub fn normalize_query_for_index(index: &dyn VectorIndex, query: Query) -> DataFusionResult<Query> {
     if index.metric_type() != DistanceType::Cosine {
         return Ok(query);
     }
@@ -1257,6 +1277,8 @@ pub fn new_knn_exec(
     )
 }
 
+type OpenedIndicesMap = Arc<std::sync::Mutex<HashMap<Uuid, Arc<dyn VectorIndex>>>>;
+
 // Keep the public constructor's signature and conservative behavior for callers
 // that cannot prove the scanner-level eligibility conditions.
 #[allow(clippy::too_many_arguments)]
@@ -1270,11 +1292,14 @@ pub fn new_knn_exec_with_refinement_cache(
     quantized_refine_factor: Option<u32>,
     refinement_cache_options: Option<QuantizedRefinementOptions>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let ivf_node = ANNIvfPartitionExec::try_new(
+    let opened_indices: OpenedIndicesMap =
+        Arc::new(std::sync::Mutex::new(HashMap::with_capacity(indices.len())));
+    let mut ivf_node = ANNIvfPartitionExec::try_new(
         dataset.clone(),
         indices.iter().map(|idx| idx.uuid).collect_vec(),
         query.clone(),
     )?;
+    ivf_node.opened_indices = Some(opened_indices.clone());
 
     let mut sub_index = ANNIvfSubIndexExec::try_new(
         Arc::new(ivf_node),
@@ -1283,6 +1308,7 @@ pub fn new_knn_exec_with_refinement_cache(
         query.clone(),
         prefilter_source,
     )?;
+    sub_index.opened_indices = Some(opened_indices);
     if let Some(overlay_block) = overlay_block {
         sub_index = sub_index.with_overlay_block(overlay_block);
     }
@@ -1333,6 +1359,10 @@ pub struct ANNIvfPartitionExec {
     pub properties: Arc<PlanProperties>,
 
     pub metrics: ExecutionPlanMetricsSet,
+
+    /// Query-scoped cache so [`ANNIvfSubIndexExec`] reuses indices already opened
+    /// by this node instead of calling `open_vector_index` a second time.
+    opened_indices: Option<OpenedIndicesMap>,
 }
 
 impl ANNIvfPartitionExec {
@@ -1359,6 +1389,7 @@ impl ANNIvfPartitionExec {
             index_uuids,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
+            opened_indices: None,
         })
     }
 }
@@ -1451,19 +1482,26 @@ impl ExecutionPlan for ANNIvfPartitionExec {
         let metrics = Arc::new(AnnPartitionMetrics::new(&self.metrics, partition));
         metrics.deltas_searched.add(self.index_uuids.len());
         let metrics_clone = metrics.clone();
+        let opened_indices = self.opened_indices.clone();
 
         let stream = stream::iter(self.index_uuids.clone())
             .map(move |uuid| {
                 let query = query.clone();
                 let ds = ds.clone();
                 let metrics = metrics.clone();
+                let opened_indices = opened_indices.clone();
                 async move {
                     let index = {
                         let _open_timer =
                             IndexTimer::new(&metrics.index_metrics, IndexTiming::IndexOpen);
-                        ds.open_vector_index(&query.column, &uuid, &metrics.index_metrics)
+                        ds.open_vector_index_for_query(&query.column, &uuid, &metrics.index_metrics)
                             .await?
                     };
+                    if let Some(cache) = &opened_indices
+                        && let Ok(mut guard) = cache.lock()
+                    {
+                        guard.insert(uuid, index.clone());
+                    }
                     let contract = VectorQueryContract::of_index(index.as_ref());
                     // Normalize cosine queries once before partition ranking.
                     let query = normalize_query_for_index(index.as_ref(), query.clone())?;
@@ -1591,6 +1629,10 @@ pub struct ANNIvfSubIndexExec {
 
     /// Proven by the scanner; execution also checks masks and prefilters.
     refinement_cache_options: Option<QuantizedRefinementOptions>,
+
+    /// Query-scoped cache shared with [`ANNIvfPartitionExec`] to avoid reopening
+    /// each delta index twice per query.
+    opened_indices: Option<OpenedIndicesMap>,
 }
 
 impl ANNIvfSubIndexExec {
@@ -1635,6 +1677,7 @@ impl ANNIvfSubIndexExec {
             metrics: ExecutionPlanMetricsSet::new(),
             quantized_refine_factor: None,
             refinement_cache_options: None,
+            opened_indices: None,
         })
     }
 
@@ -1949,7 +1992,7 @@ impl PreFilter for SegmentPreFilter {
 
 /// The cached [`SegmentOwnershipMaskKey`] entry of `index` at the dataset's
 /// version; `None` when the segment needs no restriction.
-async fn segment_ownership_mask(
+pub async fn segment_ownership_mask(
     dataset: &Arc<Dataset>,
     index: &IndexMetadata,
 ) -> Result<Option<Arc<RowAddrMask>>> {
@@ -2827,6 +2870,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                 metrics: ExecutionPlanMetricsSet::new(),
                 quantized_refine_factor: self.quantized_refine_factor,
                 refinement_cache_options: self.refinement_cache_options,
+                opened_indices: self.opened_indices.clone(),
             }
         } else {
             return Err(DataFusionError::Internal(
@@ -2933,6 +2977,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
 
         let state = Arc::new(ANNIvfEarlySearchResults::new(indices.len(), query.k));
         let delta_efs = Arc::new(delta_segment_efs(ds.as_ref(), &indices, &query)?);
+        let opened_indices = self.opened_indices.clone();
 
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             schema,
@@ -2946,6 +2991,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                     let state = state.clone();
                     let restricted_segments = restricted_segments.clone();
                     let quantized_refine_factor = quantized_refine_factor;
+                    let opened_indices = opened_indices.clone();
                     let mut query = query.clone();
                     if let Some(ef) = delta_efs.get(&index_uuid) {
                         query.ef = Some(*ef);
@@ -2962,9 +3008,15 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             pre_filter.clone(),
                         )
                         .await?;
-                        let raw_index = {
+                        let cached_index = opened_indices
+                            .as_ref()
+                            .and_then(|cache| cache.lock().ok())
+                            .and_then(|mut guard| guard.remove(&index_uuid));
+                        let raw_index = if let Some(index) = cached_index {
+                            index
+                        } else {
                             let _open_timer = IndexTimer::new(&metrics.index_metrics, IndexTiming::IndexOpen);
-                            ds.open_vector_index(&column, &index_uuid, &metrics.index_metrics).await?
+                            ds.open_vector_index_for_query(&column, &index_uuid, &metrics.index_metrics).await?
                         };
                         let result_cache = if let Some(options) = cache_options.filter(|_| cache_eligible && matches!(raw_index.index_type(), IndexType::IvfRq | IndexType::IvfSq | IndexType::IvfHnswSq)) {
                             QuantizedRefinementCache::for_segment(&ds, index_metadata, &query, options).await?
@@ -3295,6 +3347,7 @@ mod tests {
     use std::any::Any;
 
     use crate::index::DatasetIndexExt;
+    use crate::index::loading::DatasetIndexInternalExt;
     use arrow::compute::{concat_batches, sort_to_indices, take_record_batch};
     use arrow::datatypes::Float32Type;
     use arrow_array::{
@@ -3627,6 +3680,7 @@ mod tests {
     struct ThreadCapturingIndex {
         thread_name: Arc<Mutex<Option<String>>>,
         row_ids: Vec<u64>,
+        num_partitions: usize,
     }
 
     #[derive(Clone, Copy, Debug, DeepSizeOf)]
@@ -3697,7 +3751,7 @@ mod tests {
         }
 
         fn total_partitions(&self) -> usize {
-            1
+            self.num_partitions
         }
 
         async fn search_in_partition(
@@ -4774,6 +4828,7 @@ mod tests {
         let index: Arc<dyn VectorIndex> = Arc::new(ThreadCapturingIndex {
             thread_name: thread_name.clone(),
             row_ids: Vec::new(),
+            num_partitions: INLINE_FIND_PARTITIONS_ELEMENTS + 1,
         });
 
         let (_partitions, _distances) = find_partitions_on_cpu(index, base_query()).await.unwrap();
@@ -4794,6 +4849,7 @@ mod tests {
         let index: Arc<dyn VectorIndex> = Arc::new(ThreadCapturingIndex {
             thread_name: thread_name.clone(),
             row_ids: Vec::new(),
+            num_partitions: 1,
         });
 
         // Two query vectors of dim 1 concatenated into one key.
@@ -6048,7 +6104,6 @@ mod tests {
                 "ANNSubIndexExec_elapsed_compute",
                 "index_partition_load_time",
                 "index_partition_prepare_time",
-                "index_cpu_queue_wait_time",
                 "index_search_time",
                 "index_query_prepare_time",
                 "index_distance_topk_time",
@@ -6060,6 +6115,13 @@ mod tests {
                     stats.all_times
                 );
             }
+            // Small chunks score inline with zero CPU-pool queue wait, so the
+            // metric is present even when its duration is 0.
+            assert!(
+                stats.all_times.contains_key("index_cpu_queue_wait_time"),
+                "missing timing index_cpu_queue_wait_time: {:?}",
+                stats.all_times
+            );
         }
     }
 
