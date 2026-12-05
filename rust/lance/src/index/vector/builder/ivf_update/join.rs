@@ -11,6 +11,7 @@ use datafusion_physical_plan::stream::RecordBatchStreamAdapter as DataFusionStre
 use lance_arrow::deepcopy::deep_copy_batch_sliced;
 use lance_datafusion::exec::{LanceExecutionOptions, OneShotExec, execute_plan};
 use lance_index::vector::CENTROID_DIST_COLUMN;
+use lance_select::{RowAddrTreeMap, RowSetOps};
 
 const OWNER: &str = "__ivf_join_owner";
 const ORDINAL: &str = "__ivf_join_ordinal";
@@ -65,9 +66,19 @@ pub(super) async fn update(
     let centroids = reference
         .centroids_array()
         .ok_or_else(|| Error::internal("join reference has no centroids"))?;
+    let is_multivector = is_multivector_column(dataset.schema(), column)?;
     let mut rows = Vec::with_capacity(partitions.len());
+    let mut source_removed_ids = vec![RoaringTreemap::new(); sources.len()];
     for partition in partitions {
-        rows.push((partition, partition_row_ids(sources, partition).await?));
+        let mut ids = RoaringTreemap::new();
+        for (source, removed_ids) in sources.iter().zip(&mut source_removed_ids) {
+            let source_ids = partition_row_ids(std::slice::from_ref(source), partition).await?;
+            if !is_multivector && source.is_dataset_index {
+                *removed_ids |= &source_ids;
+            }
+            ids |= source_ids;
+        }
+        rows.push((partition, ids));
     }
     // New values participate in the same whole-row reassignment as old values.
     let mut batches = input.open().await?;
@@ -117,12 +128,27 @@ pub(super) async fn update(
     if !reassign_ids.is_empty() {
         // Count occurrences, not distinct ids: all subvectors of a reassigned
         // row leave every survivor before its new assignments consume room.
-        for &partition in &kept {
-            for source in sources {
+        for (source, removed_ids) in sources.iter().zip(source_removed_ids) {
+            let filter = source.old_data_filter().await?;
+            if !is_multivector
+                && source.is_dataset_index
+                && let Some(filter) = filter
+            {
+                // A single-vector dataset row belongs to one old partition.
+                // Other sources and explicit input may reassign its id, so
+                // prove those ids fall outside this source's live coverage.
+                // Public builder inputs may repeat ids across partitions and
+                // must retain the occurrence-counting path.
+                let mut candidates = RowAddrTreeMap::from(&reassign_ids - &removed_ids);
+                filter.retain_old_rows(&mut candidates);
+                if candidates.is_empty() {
+                    continue;
+                }
+            }
+            for &partition in &kept {
                 if partition >= source.index.ivf_model().num_partitions() {
                     continue;
                 }
-                let filter = source.old_data_filter().await?;
                 let mut batches = source
                     .index
                     .partition_reader(partition, false, &NoOpMetricsCollector)
@@ -187,7 +213,7 @@ pub(super) async fn update(
         column: column.to_owned(),
         transformer,
         distance_type,
-        multivector: is_multivector_column(dataset.schema(), column)?,
+        multivector: is_multivector,
     };
     Ok((model, IvfUpdate::Join(Arc::new(assignment))))
 }
@@ -611,7 +637,224 @@ impl JoinAssignment {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::{Float32Array, RecordBatchIterator};
+    use arrow_array::types::UInt32Type;
+    use arrow_array::{Float32Array, ListArray, RecordBatchIterator};
+    use arrow_buffer::OffsetBuffer;
+    use lance_index::vector::flat::index::{FlatIndex, FlatQuantizer};
+    use lance_index::vector::v3::shuffler::create_owned_ivf_shuffler;
+    use lance_io::object_store::ObjectStoreParams;
+    use uuid::Uuid;
+
+    #[derive(Clone, Copy)]
+    enum SurvivorRows {
+        Disjoint,
+        InputOverlap,
+        SourceOverlap,
+        Multivector,
+        RepeatedInput,
+        UnknownCoverage,
+        RepeatedOldRows,
+        CoveredRepeatedOldRows,
+    }
+
+    #[rstest::rstest]
+    #[case::disjoint(SurvivorRows::Disjoint, false, [31, 31])]
+    #[case::input_overlap(SurvivorRows::InputOverlap, true, [32, 31])]
+    #[case::source_overlap(SurvivorRows::SourceOverlap, true, [31, 31])]
+    #[case::multivector(SurvivorRows::Multivector, true, [31, 31])]
+    #[case::repeated_input(SurvivorRows::RepeatedInput, false, [31, 31])]
+    #[case::unknown_coverage(SurvivorRows::UnknownCoverage, true, [31, 31])]
+    #[case::repeated_old_rows(SurvivorRows::RepeatedOldRows, true, [31, 31])]
+    #[case::covered_repeated_old_rows(SurvivorRows::CoveredRepeatedOldRows, true, [31, 31])]
+    #[tokio::test]
+    async fn survivor_reads_follow_row_overlap(
+        #[case] case: SurvivorRows,
+        #[case] reads_survivors: bool,
+        #[case] expected_room: [usize; 2],
+        #[values(false, true)] stable_ids: bool,
+    ) -> Result<()> {
+        let vectors = |values: Vec<f32>| -> ArrayRef {
+            Arc::new(
+                FixedSizeListArray::try_new_from_values(Float32Array::from(values), 1).unwrap(),
+            )
+        };
+        let values = if matches!(case, SurvivorRows::Multivector) {
+            let items = vectors(vec![0., 10., 10., 10., 20., 0.]);
+            Arc::new(ListArray::new(
+                Arc::new(Field::new("item", items.data_type().clone(), true)),
+                OffsetBuffer::new(vec![0, 3, 4, 5, 6].into()),
+                items,
+                None,
+            )) as ArrayRef
+        } else {
+            vectors(vec![0., 10., 20., 0.])
+        };
+        let batch = RecordBatch::try_from_iter([("vec", values)])?;
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(crate::dataset::WriteParams {
+                max_rows_per_file: 3,
+                enable_stable_row_ids: stable_ids,
+                // Avoid caching the entire tiny index file when it is opened,
+                // so survivor partition reads remain visible to the counter.
+                store_params: Some(ObjectStoreParams {
+                    block_size: Some(64),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .await?;
+        assert_eq!(dataset.get_fragments().len(), 2);
+        let rows = dataset.scan().with_row_id().try_into_batch().await?;
+        let reference = IvfModel::new(
+            vectors(vec![0., 10., 20.]).as_fixed_size_list().clone(),
+            None,
+        );
+        let mut source_batches = vec![vec![rows.slice(0, 3)]];
+        if matches!(
+            case,
+            SurvivorRows::SourceOverlap
+                | SurvivorRows::RepeatedOldRows
+                | SurvivorRows::CoveredRepeatedOldRows
+        ) {
+            let duplicate = rows
+                .slice(0, 1)
+                .replace_column_by_name("vec", vectors(vec![10.]))?;
+            if matches!(case, SurvivorRows::SourceOverlap) {
+                source_batches.push(vec![duplicate]);
+            } else {
+                source_batches[0].push(duplicate);
+            }
+        }
+        let mut sources = Vec::new();
+        for batches in source_batches {
+            let id = Uuid::new_v4();
+            let mut builder = IvfIndexBuilder::<FlatIndex, FlatQuantizer>::new(
+                dataset.clone(),
+                "vec".into(),
+                dataset.indices_dir().join(id.to_string()),
+                DistanceType::L2,
+                create_owned_ivf_shuffler(3, dataset_format_version(&dataset), None)?,
+                None,
+                None,
+                (),
+                None,
+            )?;
+            builder
+                .with_ivf(reference.clone())
+                .with_quantizer(FlatQuantizer::new(1, DistanceType::L2))
+                .shuffle_data_input(Some(RecordBatchStreamAdapter::new(
+                    rows.schema(),
+                    stream::iter(batches.into_iter().map(Ok)),
+                )))
+                .build()
+                .await?;
+            let index = Arc::new(
+                IVFIndex::<FlatIndex, FlatQuantizer>::try_new(
+                    dataset.table_state.object_store.clone(),
+                    dataset.indices_dir(),
+                    id,
+                    None,
+                    dataset.table_state.metadata_cache.as_ref(),
+                    dataset.index_cache.for_index(&id, None),
+                    HashMap::new(),
+                    Default::default(),
+                )
+                .await?,
+            );
+            index.prewarm_partitions(&[0]).await?;
+            let source = if matches!(
+                case,
+                SurvivorRows::UnknownCoverage | SurvivorRows::RepeatedOldRows
+            ) {
+                ExistingIndex::unfiltered(index)
+            } else if matches!(case, SurvivorRows::CoveredRepeatedOldRows) {
+                ExistingIndex::with_coverage(
+                    index,
+                    dataset.clone(),
+                    [0].into(),
+                    RoaringBitmap::new(),
+                )
+            } else {
+                ExistingIndex::from_dataset(
+                    index,
+                    dataset.clone(),
+                    [0].into(),
+                    RoaringBitmap::new(),
+                )
+            };
+            source.old_data_filter().await?;
+            sources.push(source);
+        }
+        let mut input_batches = match case {
+            SurvivorRows::InputOverlap => vec![
+                rows.slice(1, 1)
+                    .replace_column_by_name("vec", vectors(vec![0.]))?,
+            ],
+            SurvivorRows::SourceOverlap => Vec::new(),
+            _ => vec![rows.slice(3, 1)],
+        };
+        if matches!(case, SurvivorRows::RepeatedInput) {
+            input_batches.push(
+                rows.slice(3, 1)
+                    .replace_column_by_name("vec", vectors(vec![10.]))?,
+            );
+        }
+        let transformer = Arc::new(IvfTransformer::new_partition_transformer(
+            reference.centroids_array().unwrap().clone(),
+            DistanceType::L2,
+            "vec",
+        ));
+        let mut sizes: Vec<usize> = (0..3)
+            .map(|partition| {
+                sources
+                    .iter()
+                    .map(|source| source.index.partition_size(partition))
+                    .sum()
+            })
+            .collect();
+        for batch in &input_batches {
+            let assigned = transformer.transform(batch)?;
+            for partition in assigned[PART_ID_COLUMN]
+                .as_primitive::<UInt32Type>()
+                .values()
+            {
+                sizes[*partition as usize] += 1;
+            }
+        }
+        let input = RawVectorSource::Replay(
+            RecordingInput::new(stream::iter(input_batches.into_iter().map(Ok)).boxed())
+                .finish(dataset.session().spill_store())
+                .await?,
+        );
+        let store = &dataset.table_state.object_store;
+        store.io_stats_incremental();
+        let (model, update) = update(
+            &dataset,
+            "vec",
+            DistanceType::L2,
+            transformer,
+            &reference,
+            &sources,
+            &input,
+            vec![0],
+            sizes,
+            8,
+        )
+        .await?;
+        let reads = store.io_stats_incremental().read_iops;
+        let assignment = update.join_assignment().unwrap();
+        assert_eq!(model.num_partitions(), 2);
+        assert_eq!(&assignment.room[1..], &expected_room);
+        assert_eq!(
+            reads > 0,
+            reads_survivors,
+            "survivor read operations: {reads}"
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn assignment_orders_owners_and_compacts_retained_buffers() -> Result<()> {

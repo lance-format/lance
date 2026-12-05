@@ -298,6 +298,9 @@ async fn remap_hnsw_partition<S: IvfSubIndex + 'static, Q: Quantization>(
 pub struct ExistingIndex {
     pub index: Arc<dyn VectorIndex>,
     coverage: Option<Arc<SegmentCoverage>>,
+    // Dataset indices contain one entry per single-vector row. Public builder
+    // inputs may instead contain repeated ids, even when coverage is supplied.
+    is_dataset_index: bool,
 }
 
 /// The inputs [`ExistingIndex::old_data_filter`] needs, plus the filter once built.
@@ -314,6 +317,7 @@ impl ExistingIndex {
         Self {
             index,
             coverage: None,
+            is_dataset_index: false,
         }
     }
 
@@ -332,7 +336,21 @@ impl ExistingIndex {
                 deleted_frags,
                 filter: OnceCell::new(),
             })),
+            is_dataset_index: false,
         }
+    }
+
+    /// A registered dataset index, whose single-vector rows have one stored entry.
+    /// Arbitrary caller-built sources must use the public constructors instead.
+    pub(crate) fn from_dataset(
+        index: Arc<dyn VectorIndex>,
+        dataset: Dataset,
+        effective_frags: RoaringBitmap,
+        deleted_frags: RoaringBitmap,
+    ) -> Self {
+        let mut source = Self::with_coverage(index, dataset, effective_frags, deleted_frags);
+        source.is_dataset_index = true;
+        source
     }
 
     /// Whether the filter has already been built. A pass that reads no existing rows

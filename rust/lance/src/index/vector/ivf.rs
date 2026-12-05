@@ -781,7 +781,7 @@ fn existing_index_sources(
             ) else {
                 return ExistingIndex::unfiltered(index.clone());
             };
-            ExistingIndex::with_coverage(index.clone(), dataset.clone(), effective, deleted)
+            ExistingIndex::from_dataset(index.clone(), dataset.clone(), effective, deleted)
         })
         .collect()
 }
