@@ -258,6 +258,9 @@
   letter-spacing: -0.02em;
   margin: 0 0 14px;
 }
+.lc-changes__head { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.lc-changes__profile { font: 500 13px var(--font-mono); color: var(--beam-600) !important; }
+.lc-changes__profile[hidden] { display: none; }
 .lc-changes ol { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line-1); }
 .lc-changes li {
   display: grid;

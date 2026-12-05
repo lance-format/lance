@@ -964,11 +964,17 @@
       li.appendChild(el("span", "lc-mono lc-dim", c.g || c.r || "unreleased"));
       ol.appendChild(li);
     });
-    var more = $("[data-lc-changes-more]");
-    more.hidden = !card.login;
+    var profile = $("[data-lc-profile]");
+    profile.hidden = !card.login;
     if (card.login) {
-      more.href = "https://github.com/" + encodeURIComponent(card.login);
-      more.textContent = "Check out @" + card.login + " on GitHub ↗";
+      profile.href = "https://github.com/" + encodeURIComponent(card.login);
+      profile.textContent = "@" + card.login + " on GitHub ↗";
+    }
+    var more = $("[data-lc-changes-more]");
+    more.hidden = !card.login || !card.commits;
+    if (card.login) {
+      more.href = "https://github.com/search?type=commits&q=" + encodeURIComponent("org:lance-format author:" + card.login);
+      more.textContent = "Everything by @" + card.login + " on GitHub ↗";
     }
     if (!fromLoad) setUrl("?c=" + encodeURIComponent(card.id));
     if (!modal.open) modal.showModal();
