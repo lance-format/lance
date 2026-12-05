@@ -5789,10 +5789,8 @@ mod tests {
         assert_eq!(dataset.manifest.reader_feature_flags & flag, flag);
 
         // ... and the drained entry is trimmed away (simulated -- trim is
-        // future work): the entry is gone, the sticky flag stays. The
-        // fixture writes no transaction file, so the stand-in for the
-        // trim's transaction is supplied through the session cache for the
-        // retry's transaction walk.
+        // future work): the entry is gone, the sticky flag stays. Store a
+        // no-op transaction for the synthetic trim's catch-up record.
         let indices: Vec<IndexMetadata> = crate::index::loading::load_all_indices(&dataset)
             .await
             .unwrap()
@@ -5800,7 +5798,15 @@ mod tests {
             .filter(|idx| idx.name != FRAG_REUSE_INDEX_NAME)
             .cloned()
             .collect();
-        reader_tests::persist_fixture(&mut dataset, indices).await;
+        let trim = Transaction::new(
+            dataset.manifest.version,
+            Operation::ReserveFragments { num_fragments: 0 },
+            None,
+        );
+        let trim = lance_table::format::pb::Transaction::try_from(&trim)
+            .unwrap()
+            .into();
+        reader_tests::persist_fixture_with_transaction(&mut dataset, indices, Some(trim)).await;
         assert_eq!(dataset.manifest.reader_feature_flags & flag, flag);
         assert!(
             crate::index::loading::load_all_indices(&dataset)
@@ -5809,24 +5815,6 @@ mod tests {
                 .iter()
                 .all(|idx| idx.name != FRAG_REUSE_INDEX_NAME)
         );
-        let trim_version = dataset.manifest.version;
-        let transaction_key = crate::session::caches::ManifestTransactionKey::new(
-            &dataset.table_state.object_store,
-            dataset.manifest_location(),
-        )
-        .unwrap();
-        dataset
-            .table_state
-            .metadata_cache
-            .insert_with_key(
-                &transaction_key,
-                Arc::new(Transaction::new(
-                    trim_version - 1,
-                    Operation::ReserveFragments { num_fragments: 0 },
-                    None,
-                )),
-            )
-            .await;
 
         // Fresh coverage over the surviving fragments, as after a real
         // (fully drained) trim.

@@ -942,6 +942,12 @@ pub(crate) fn default_list_manifest_locations_since<'a>(
 #[async_trait::async_trait]
 #[allow(clippy::too_many_arguments)]
 pub trait CommitHandler: Debug + Send + Sync {
+    /// A successful commit returns the generation from the final-path write.
+    #[doc(hidden)]
+    fn returns_written_manifest_etag(&self) -> bool {
+        false
+    }
+
     /// Whether a not-found result from [`Self::resolve_version_location`] is
     /// definitive immediately after a commit attempt.
     ///
@@ -1804,6 +1810,10 @@ pub struct ConditionalPutCommitHandler;
 
 #[async_trait::async_trait]
 impl CommitHandler for ConditionalPutCommitHandler {
+    fn returns_written_manifest_etag(&self) -> bool {
+        true
+    }
+
     fn is_version_not_found_definitive(&self) -> bool {
         true
     }

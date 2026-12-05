@@ -16,7 +16,7 @@ use crate::object_store::{
 };
 use lance_core::error::{Error, Result};
 
-use super::opendal::finish_opendal_operator;
+use super::opendal::finish_opendal_store;
 
 #[derive(Default, Debug)]
 pub struct OssStoreProvider;
@@ -100,9 +100,7 @@ impl OssStoreProvider {
         let max_retries = storage_options.client_max_retries();
         let operator = Operator::from_iter::<Oss>(storage_options.0)
             .map_err(|e| Error::invalid_input(format!("Failed to create OSS operator: {:?}", e)))?;
-        let operator = finish_opendal_operator(operator, max_retries);
-
-        Ok(OpendalStore::new(operator))
+        Ok(finish_opendal_store(operator, max_retries))
     }
 }
 

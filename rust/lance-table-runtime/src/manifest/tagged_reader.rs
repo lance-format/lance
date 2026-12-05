@@ -117,9 +117,16 @@ pub(super) async fn dictionary_snapshot(
     location: &ManifestLocation,
     spills: &dyn SpillStore,
 ) -> Result<Box<dyn Reader>> {
-    let (_, _, mut body) = store
+    let (_, _, body) = store
         .read_object_stream(&location.path, Default::default())
         .await?;
+    spill_snapshot(body, spills).await
+}
+
+pub(super) async fn spill_snapshot(
+    mut body: impl futures::Stream<Item = object_store::Result<Bytes>> + Send + Unpin,
+    spills: &dyn SpillStore,
+) -> Result<Box<dyn Reader>> {
     let (mut writer, spill) = spills.new_spill().await?;
     while let Some(chunk) = body.try_next().await? {
         writer.write_all(&chunk).await?;

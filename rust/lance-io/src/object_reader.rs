@@ -29,6 +29,7 @@ use tracing::instrument;
 
 use crate::{
     object_store::DEFAULT_CLOUD_IO_PARALLELISM,
+    object_store::SnapshotGet,
     object_store::hf_throttle::is_huggingface_rate_limited,
     traits::{ByteStream, Reader, buffer_length, checked_usize, range_length},
 };
@@ -89,6 +90,7 @@ pub struct CloudObjectReader {
     io_parallelism: usize,
     download_retry_count: usize,
     observe_transport: bool,
+    expected_generation: Option<(Arc<str>, u64)>,
 }
 
 impl DeepSizeOf for CloudObjectReader {
@@ -131,6 +133,7 @@ impl CloudObjectReader {
             io_parallelism: DEFAULT_CLOUD_IO_PARALLELISM,
             download_retry_count,
             observe_transport: true,
+            expected_generation: None,
         })
     }
 
@@ -150,6 +153,11 @@ impl CloudObjectReader {
         self
     }
 
+    pub(crate) fn with_expected_generation(mut self, etag: &str, size: u64) -> Self {
+        self.expected_generation = Some((etag.into(), size));
+        self
+    }
+
     fn get_range_observed(
         &self,
         range: Range<u64>,
@@ -158,20 +166,30 @@ impl CloudObjectReader {
         if let Err(error) = buffer_length(&range) {
             return futures::future::ready(Err(error)).boxed();
         }
+        let mut options = GetOptions {
+            range: Some(range.clone().into()),
+            ..Default::default()
+        };
+        if let Some((etag, _)) = &self.expected_generation {
+            options.if_match = Some(etag.to_string());
+            options.extensions.insert(SnapshotGet);
+        }
         let get_request = Arc::new(GetRequest {
             object_store: self.object_store.clone(),
             path: self.path.clone(),
-            options: GetOptions {
-                range: Some(range.clone().into()),
-                ..Default::default()
-            },
+            options,
         });
         let download_retry_count = self.download_retry_count;
+        let expected_range = self
+            .expected_generation
+            .as_ref()
+            .map(|(_, size)| (*size, range.clone()));
         Box::pin(async move {
             do_get_with_outer_retry::<object_store::Error>(
                 download_retry_count,
                 get_request,
                 None,
+                expected_range,
                 move || format!("range {}..{}", range.start, range.end),
                 stats,
             )
@@ -183,6 +201,9 @@ impl CloudObjectReader {
         &self,
         stats: Option<Arc<dyn IoStatsRecorder>>,
     ) -> BoxFuture<'static, OSResult<Bytes>> {
+        if let Some((_, size)) = &self.expected_generation {
+            return self.get_range_observed(0..*size, stats);
+        }
         let get_request = Arc::new(GetRequest {
             object_store: self.object_store.clone(),
             path: self.path.clone(),
@@ -193,6 +214,7 @@ impl CloudObjectReader {
             do_get_with_outer_retry::<object_store::Error>(
                 download_retry_count,
                 get_request,
+                None,
                 None,
                 || "read_all".to_string(),
                 stats,
@@ -244,16 +266,35 @@ async fn do_get_with_outer_retry<E: From<object_store::Error> + From<Error>>(
     download_retry_count: usize,
     get_request: Arc<GetRequest>,
     expected_size: Option<usize>,
+    expected_range: Option<(u64, Range<u64>)>,
     desc: impl Fn() -> String,
     stats: Option<Arc<dyn IoStatsRecorder>>,
 ) -> std::result::Result<Bytes, E> {
     let mut retries = download_retry_count;
     loop {
         let get_request_clone = get_request.clone();
-        let get_result =
-            do_with_retry_observed(move || get_request_clone.get_range(), stats.as_ref())
-                .await
-                .map_err(E::from)?;
+        let get_result = if expected_range.is_some() {
+            // A rejected condition must fall back to the ordinary read path.
+            get_request_clone.get_range().await
+        } else {
+            do_with_retry_observed(move || get_request_clone.get_range(), stats.as_ref()).await
+        }
+        .map_err(E::from)?;
+        if let Some((size, range)) = &expected_range
+            && (get_result.meta.e_tag != get_request.options.if_match
+                || get_result.meta.size != *size
+                || &get_result.range != range
+                || get_result
+                    .extensions
+                    .get::<ConditionalGetSupport>()
+                    .is_some_and(|support| !support.has_if_match))
+        {
+            return Err(object_store::Error::Precondition {
+                path: get_request.path().to_string(),
+                source: "could not establish the object generation for this range".into(),
+            }
+            .into());
+        }
         if let Some(size) = expected_size {
             // Reject stale lengths before consuming or allocating for the body.
             // A partial response cannot establish the complete object's length.
@@ -265,7 +306,7 @@ async fn do_get_with_outer_retry<E: From<object_store::Error> + From<Error>>(
             }
         }
         buffer_length(&get_result.range).map_err(E::from)?;
-        let (body, body_bytes) = match expected_size {
+        let (mut body, body_bytes) = match expected_size {
             Some(size) => {
                 let body = read_sized_body(get_result, size).await;
                 let body_bytes = if stats.is_some() {
@@ -278,6 +319,17 @@ async fn do_get_with_outer_retry<E: From<object_store::Error> + From<Error>>(
             None if stats.is_some() => read_body_observed(get_result).await,
             None => (get_result.bytes().await, 0),
         };
+        if let Some((_, range)) = &expected_range
+            && body
+                .as_ref()
+                .is_ok_and(|bytes| bytes.len() as u64 != range.end - range.start)
+        {
+            body = Err(Error::io(format!(
+                "short read of object '{}' at range {range:?}",
+                get_request.path()
+            ))
+            .into());
+        }
         if let Some(stats) = &stats {
             stats.record_cloud_reader_attempt(body_bytes, body.is_err());
         }
@@ -446,6 +498,11 @@ impl Reader for CloudObjectReader {
     }
 
     fn get_stream(&self) -> BoxFuture<'_, OSResult<ByteStream>> {
+        if self.expected_generation.is_some() {
+            return Box::pin(async move {
+                Ok(stream::once(std::future::ready(Ok(self.get_all().await?))).boxed())
+            });
+        }
         let get_request = GetRequest {
             object_store: self.object_store.clone(),
             path: self.path.clone(),
@@ -462,6 +519,11 @@ impl Reader for CloudObjectReader {
     }
 
     fn get_range_stream_u64(&self, range: Range<u64>) -> BoxFuture<'_, OSResult<ByteStream>> {
+        if self.expected_generation.is_some() {
+            return Box::pin(async move {
+                Ok(stream::once(std::future::ready(Ok(self.get_range_u64(range).await?))).boxed())
+            });
+        }
         if let Err(error) = range_length(&range) {
             return futures::future::ready(Err(error)).boxed();
         }
@@ -584,6 +646,7 @@ impl SmallReader {
                 download_retry_count,
                 request,
                 Some(expected_size),
+                None,
                 || "read_all".to_string(),
                 None,
             )
@@ -1137,6 +1200,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn snapshot_rejects_weak_etag_from_a_resuming_client() {
+        let mut response = stream_response(0..16, vec![]).unwrap();
+        response.meta.e_tag = Some("W/\"original\"".into());
+        let store = streaming_store(vec![Ok(response)]);
+        let mut options = GetOptions::default();
+        options.extensions.insert(SnapshotGet);
+        let error = read_stream_with_meta(store, &Path::from("data.lance"), options, 1)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(error, object_store::Error::Precondition { .. }));
+        assert!(error.to_string().contains("weak ETag"), "{error}");
+    }
+
+    #[tokio::test]
     async fn streamed_copy_resumes_above_4gib() {
         let end = u64::MAX;
         let start = end - 4;
@@ -1240,6 +1318,33 @@ mod tests {
         assert!(matches!(error, object_store::Error::Generic { .. }));
         assert!(error.to_string().contains("single buffer"), "{error}");
         assert_eq!(store.body_polls.load(Ordering::SeqCst), 0);
+    }
+
+    #[rstest]
+    #[case::unsupported_condition(Some("original-etag"), false)]
+    #[case::different_generation(Some("changed-etag"), true)]
+    #[case::missing_generation(None, true)]
+    #[tokio::test]
+    async fn generation_checked_reader_refuses_unbound_body(
+        #[case] response_etag: Option<&str>,
+        #[case] has_if_match: bool,
+    ) {
+        let mut response = stream_response(0..4, vec![Ok(Bytes::from_static(b"new!"))]).unwrap();
+        response.meta.e_tag = response_etag.map(str::to_owned);
+        response.extensions.insert(ConditionalGetSupport {
+            has_if_match,
+            has_version: false,
+        });
+        let store = streaming_store(vec![Ok(response)]);
+        let reader = reader(store.clone(), 2).with_expected_generation("original-etag", 16);
+        let result = reader.get_range_u64(0..4).await;
+        assert!(matches!(
+            result,
+            Err(object_store::Error::Precondition { .. })
+        ));
+        let options = store.request_options.lock().unwrap();
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].if_match.as_deref(), Some("original-etag"));
     }
 
     #[rstest]

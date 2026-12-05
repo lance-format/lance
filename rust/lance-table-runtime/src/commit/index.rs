@@ -31,6 +31,8 @@ impl TableState {
     ) -> Result<Vec<IndexMetadata>> {
         if let Some(binding) = self.selected_manifest(manifest) {
             Box::pin(binding.read_indices(self, manifest)).await
+        } else if let Some(snapshot) = self.catch_up_snapshot(manifest) {
+            Ok(snapshot.indices.as_deref().cloned().unwrap_or_default())
         } else {
             read_manifest_indexes(&self.object_store, &self.manifest_location, manifest).await
         }
@@ -54,6 +56,9 @@ impl TableState {
                     etag,
                 ))
             }),
+            // Ordinary handles can populate shared listings without a
+            // generation-checked read. Derive from the pinned raw indices.
+            None if self.catch_up_snapshot(manifest).is_some() => None,
             None => Some(Cow::Borrowed(parent)),
         }
     }
@@ -66,6 +71,9 @@ impl Table {
     /// This listing retains the stored coverage. A legacy fragment-reuse
     /// history can translate that coverage to different fragment IDs.
     pub async fn load_index_metadata(&self) -> Result<Arc<Vec<IndexMetadata>>> {
+        if let Some(snapshot) = self.state.catch_up_snapshot(&self.manifest) {
+            return Ok(snapshot.indices.clone().unwrap_or_default());
+        }
         let load = || async {
             let indices = self.state.read_index_metadata(&self.manifest).await?;
             // The section is read from the manifest path, which a recreated

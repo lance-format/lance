@@ -39,7 +39,9 @@ use super::publish::{
     write_manifest_file_for_transaction, write_transaction_file,
 };
 use super::retry::{default_commit_retry_timeout, maybe_timeout, timeout_error};
-use super::transactions::{TransactionReadSource, load_and_sort_new_transactions_with_location};
+use super::transactions::{
+    TransactionReadSource, cache_catch_up_transaction, load_and_sort_new_transactions_with_location,
+};
 use super::{CommitHooks, CommitIndexHook, CommitLifecycleHook};
 
 const MANIFEST_COMMIT_LOG_TARGET: &str = "lance::manifest_commit";
@@ -178,6 +180,12 @@ pub(super) async fn prepare_attempt(
     )
 }
 
+struct CachedCommit {
+    transaction: Arc<Transaction>,
+    manifest: Arc<Manifest>,
+    indices: Option<Arc<Vec<IndexMetadata>>>,
+}
+
 /// Cache the publication and run the auto-cleanup hook once the commit succeeds.
 #[allow(clippy::too_many_arguments)]
 async fn record_successful_commit(
@@ -189,13 +197,15 @@ async fn record_successful_commit(
     indices: Vec<IndexMetadata>,
     skip_auto_cleanup: bool,
     lifecycle_hook: Option<&dyn CommitLifecycleHook>,
-) -> Result<()> {
+) -> Result<CachedCommit> {
     dataset.view().ensure_branch_exists().await?;
+    let cached_transaction = Arc::new(transaction.clone());
+    let cached_manifest = Arc::new(manifest.clone());
     if let Some(key) = ManifestTransactionKey::new(object_store, location) {
         dataset
             .state
             .metadata_cache
-            .insert_with_key(&key, Arc::new(transaction.clone()))
+            .insert_with_key(&key, cached_transaction.clone())
             .await;
     }
 
@@ -206,38 +216,47 @@ async fn record_successful_commit(
     dataset
         .state
         .metadata_cache
-        .insert_with_key(&manifest_key, Arc::new(manifest.clone()))
+        .insert_with_key(&manifest_key, cached_manifest.clone())
         .await;
     // Leave unreadable timestamps to the manifest reader. The decoder must be
     // able to narrow the stored u64 and reconstruct the timestamp.
-    if !indices.is_empty()
+    let cached_indices = if !indices.is_empty()
         && indices.iter().all(|index| {
             index.created_at.is_none_or(|created_at| {
                 let millis = created_at.timestamp_millis();
                 millis >= 0 && DateTime::from_timestamp_millis(millis).is_some()
             })
-        })
-    {
+        }) {
         let key = IndexMetadataKey {
             version: manifest.version,
             store_identity: &dataset.state.object_store.store_prefix,
             e_tag: location.e_tag.as_deref(),
         };
         let contract = CoveringContract::of(manifest);
-        let indices = indices
-            .into_iter()
-            .map(|index| index.into_stored_shape(contract))
-            .collect::<Vec<_>>();
+        let indices = Arc::new(
+            indices
+                .into_iter()
+                .map(|index| index.into_stored_shape(contract))
+                .collect::<Vec<_>>(),
+        );
         dataset
             .index_cache()
-            .insert_with_key(&key, Arc::new(indices))
+            .insert_with_key(&key, indices.clone())
             .await;
-    }
+        Some(indices)
+    } else {
+        None
+    };
 
     if !skip_auto_cleanup && let Some(hook) = lifecycle_hook {
         hook.after_commit(dataset, manifest).await;
     }
-    dataset.view().ensure_branch_exists().await
+    dataset.view().ensure_branch_exists().await?;
+    Ok(CachedCommit {
+        transaction: cached_transaction,
+        manifest: cached_manifest,
+        indices: cached_indices,
+    })
 }
 
 /// Best-effort removal of `_indices/{uuid}` directories a commit call minted
@@ -1089,7 +1108,7 @@ async fn commit_transaction_inner(
         let error = match result {
             Ok(manifest_location) => {
                 original_dataset.view().ensure_branch_exists().await?;
-                record_successful_commit(
+                let cached = record_successful_commit(
                     &dataset,
                     object_store,
                     &attempt_transaction,
@@ -1101,6 +1120,18 @@ async fn commit_transaction_inner(
                 )
                 .await?;
                 attempt.publication = ManifestPublication::Published(manifest.version);
+                if commit_handler.returns_written_manifest_etag()
+                    && Arc::ptr_eq(&object_store.inner, &dataset.state.object_store.inner)
+                {
+                    cache_catch_up_transaction(
+                        &dataset,
+                        &manifest_location,
+                        cached.transaction,
+                        Some(&cached.manifest),
+                        cached.indices.as_ref(),
+                    )
+                    .await;
+                }
                 return Ok((manifest, manifest_location));
             }
             Err(error) => error,

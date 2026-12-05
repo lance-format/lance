@@ -4,10 +4,11 @@
 use std::{borrow::Cow, sync::Arc};
 
 use byteorder::{ByteOrder, LittleEndian};
+use futures::TryStreamExt;
 use lance_core::{Error, Result, box_error};
 use lance_file::version::ConcreteFileVersion;
-use lance_io::object_store::ObjectStore;
-use lance_io::traits::Reader;
+use lance_io::object_store::{ObjectStore, strong_etag};
+use lance_io::traits::{ByteStream, Reader};
 use lance_io::utils::{
     read_last_block, read_message, read_message_from_buf, read_metadata_offset, read_struct,
     read_struct_from_buf,
@@ -20,6 +21,7 @@ use lance_table::format::{
 use lance_table::io::{commit::ManifestLocation, manifest::read_manifest};
 use lance_table::transaction::Transaction;
 use prost::Message;
+use sha2::{Digest, Sha256};
 
 use crate::caches::{IndexMetadataKey, ManifestKey, ManifestTransactionKey, TransactionKey};
 use crate::{Table, TableSession, TableState, TableView, VersionTransaction, refs};
@@ -27,6 +29,35 @@ use crate::{Table, TableSession, TableState, TableView, VersionTransaction, refs
 mod tagged_manifest;
 mod tagged_reader;
 pub use tagged_manifest::TaggedManifest;
+
+pub fn decode_index_metadata(
+    section: pb::IndexSection,
+    manifest: &Manifest,
+) -> Result<Vec<IndexMetadata>> {
+    let contract = CoveringContract::of(manifest);
+    section
+        .indices
+        .into_iter()
+        .map(|proto| IndexMetadata::from_manifest_proto(proto, contract))
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+enum ManifestRead<'a> {
+    Ordinary,
+    Tagged(Option<&'a dyn Reader>),
+    CatchUp {
+        reader: &'a dyn Reader,
+        prefetch_indices: bool,
+    },
+}
+
+pub struct ManifestSections {
+    pub manifest: Manifest,
+    pub transaction: Option<Arc<Transaction>>,
+    pub indices: Option<Vec<IndexMetadata>>,
+    tagged: Option<TaggedManifest>,
+}
 
 impl Table {
     /// Read and validate a manifest, prefetching sections available in its tail block.
@@ -37,18 +68,84 @@ impl Table {
         uri: &str,
         session: &TableSession,
     ) -> Result<Manifest> {
-        Ok(
-            Self::load_manifest_sections(
-                object_store,
-                manifest_location,
-                uri,
-                session,
-                false,
-                None,
-            )
-            .await?
-            .0,
+        Ok(Self::load_manifest_sections(
+            object_store,
+            manifest_location,
+            uri,
+            session,
+            ManifestRead::Ordinary,
         )
+        .await?
+        .manifest)
+    }
+
+    /// Read catch-up sections with the supplied object generation or snapshot.
+    /// Keep the sections private until the caller validates the transaction.
+    pub(crate) async fn load_manifest_from_reader(
+        object_store: &ObjectStore,
+        location: &ManifestLocation,
+        uri: &str,
+        session: &TableSession,
+        reader: &dyn Reader,
+        prefetch_indices: bool,
+    ) -> Result<ManifestSections> {
+        Self::load_manifest_sections(
+            object_store,
+            location,
+            uri,
+            session,
+            ManifestRead::CatchUp {
+                reader,
+                prefetch_indices,
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn open_catch_up_snapshot(
+        object_store: &ObjectStore,
+        listed: &ManifestLocation,
+        session: &TableSession,
+    ) -> Result<(ManifestLocation, Box<dyn Reader>)> {
+        let (meta, _, body) = object_store
+            .read_snapshot_stream(&listed.path, Default::default())
+            .await?;
+        let expected = listed.e_tag.as_deref().filter(|etag| strong_etag(etag));
+        let observed = meta.e_tag.as_deref().filter(|etag| strong_etag(etag));
+        if listed.size.is_some_and(|size| size != meta.size) {
+            return Err(snapshot_conflict(listed));
+        }
+        let mut expected_lfs_oid = None;
+        if let (Some(expected), Some(observed)) = (expected, observed)
+            && expected != observed
+        {
+            // The Hub lists an LFS SHA-256 OID. Its HTTP download can report
+            // the Xet storage hash for the same object instead.
+            if object_store.scheme() == "hf"
+                && expected.len() == 64
+                && expected.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                expected_lfs_oid = Some(expected);
+            } else {
+                return Err(snapshot_conflict(listed));
+            }
+        }
+        let mut location = listed.clone();
+        location.size = Some(meta.size);
+        if expected.is_none() || expected != observed {
+            location.e_tag = None;
+            location.last_modified = None;
+        }
+        let reader = buffer_catch_up_snapshot(
+            &location,
+            meta.size,
+            object_store.block_size(),
+            body,
+            session,
+            expected_lfs_oid,
+        )
+        .await?;
+        Ok((location, reader))
     }
 
     pub(crate) async fn load_tagged_manifest(
@@ -78,25 +175,36 @@ impl Table {
             let transaction = TaggedManifest::with_etag(&manifest, etag);
             return Ok((manifest, Some(transaction)));
         }
-        let result =
-            Self::load_manifest_sections(object_store, location, uri, session, true, None).await;
+        let result = Self::load_manifest_sections(
+            object_store,
+            location,
+            uri,
+            session,
+            ManifestRead::Tagged(None),
+        )
+        .await;
         if let Err(Error::NotSupported { source, .. }) = &result
             && source.downcast_ref::<object_store::Error>().is_some()
             && location.e_tag.is_some()
         {
             // Some providers report an ETag but cannot condition their reads on it.
             location.e_tag = None;
-            let (manifest, transaction) =
-                Self::load_manifest_sections(object_store, location, uri, session, true, None)
-                    .await?;
-            return Ok((Arc::new(manifest), transaction));
+            let sections = Self::load_manifest_sections(
+                object_store,
+                location,
+                uri,
+                session,
+                ManifestRead::Tagged(None),
+            )
+            .await?;
+            return Ok((Arc::new(sections.manifest), sections.tagged));
         }
-        let (manifest, transaction) = result?;
-        let manifest = Arc::new(manifest);
+        let sections = result?;
+        let manifest = Arc::new(sections.manifest);
         if let Some(cache) = cache {
             cache.insert_with_key(&key, manifest.clone()).await;
         }
-        Ok((manifest, transaction))
+        Ok((manifest, sections.tagged))
     }
 
     async fn load_manifest_sections(
@@ -104,11 +212,20 @@ impl Table {
         manifest_location: &ManifestLocation,
         uri: &str,
         session: &TableSession,
-        tagged: bool,
-        snapshot_reader: Option<&dyn Reader>,
-    ) -> Result<(Manifest, Option<TaggedManifest>)> {
+        read: ManifestRead<'_>,
+    ) -> Result<ManifestSections> {
+        let tagged = matches!(read, ManifestRead::Tagged(_));
+        let catch_up = matches!(read, ManifestRead::CatchUp { .. });
+        let (provided_reader, prefetch_indices) = match read {
+            ManifestRead::Ordinary => (None, true),
+            ManifestRead::Tagged(snapshot) => (snapshot, manifest_location.e_tag.is_some()),
+            ManifestRead::CatchUp {
+                reader,
+                prefetch_indices,
+            } => (Some(reader), prefetch_indices),
+        };
         let storage_reader;
-        let object_reader = if let Some(reader) = snapshot_reader {
+        let object_reader = if let Some(reader) = provided_reader {
             reader
         } else {
             storage_reader = if let Some(size) = manifest_location.size {
@@ -138,7 +255,7 @@ impl Table {
             Error::invalid_input(format!("manifest size {manifest_size} exceeds usize::MAX"))
         })?;
         if manifest_size < 16 {
-            if manifest_location.size.is_some() {
+            if manifest_location.size.is_some() && !catch_up {
                 let manifest_location = ManifestLocation {
                     size: None,
                     ..manifest_location.clone()
@@ -148,8 +265,7 @@ impl Table {
                     &manifest_location,
                     uri,
                     session,
-                    tagged,
-                    snapshot_reader,
+                    read,
                 ))
                 .await;
             }
@@ -199,7 +315,7 @@ impl Table {
         // lacks the trailing magic) and retry with the true size, like
         // read_manifest. At the true size, the file itself is damaged.
         if !last_block.ends_with(MAGIC) {
-            if manifest_location.size.is_some() {
+            if manifest_location.size.is_some() && !catch_up {
                 let manifest_location = ManifestLocation {
                     size: None,
                     ..manifest_location.clone()
@@ -209,8 +325,7 @@ impl Table {
                     &manifest_location,
                     uri,
                     session,
-                    tagged,
-                    snapshot_reader,
+                    read,
                 ))
                 .await;
             }
@@ -235,7 +350,7 @@ impl Table {
             let manifest_len = manifest_size - offset;
             let offset_in_block = last_block.len() - manifest_len;
             read_struct_from_buf::<pb::Manifest, Manifest>(&last_block.slice(offset_in_block..))
-        } else if tagged && manifest_location.e_tag.is_none() && snapshot_reader.is_none() {
+        } else if tagged && manifest_location.e_tag.is_none() && provided_reader.is_none() {
             let frame = tagged_manifest::read_range(
                 object_store,
                 manifest_location,
@@ -271,7 +386,7 @@ impl Table {
             ));
         }
 
-        let tokenless = tagged && manifest_location.e_tag.is_none() && snapshot_reader.is_none();
+        let tokenless = tagged && manifest_location.e_tag.is_none() && provided_reader.is_none();
         let has_dictionary = |manifest: &Manifest| {
             manifest.data_storage_format.version == ConcreteFileVersion::V1
                 && manifest.schema.has_dictionary_types()
@@ -288,8 +403,7 @@ impl Table {
                 manifest_location,
                 uri,
                 session,
-                true,
-                Some(snapshot.as_ref()),
+                ManifestRead::Tagged(Some(snapshot.as_ref())),
             ))
             .await
         };
@@ -305,7 +419,7 @@ impl Table {
                     manifest_size,
                     offset,
                     &mut last_block,
-                    snapshot_reader,
+                    provided_reader,
                 ))
                 .await?,
             )
@@ -328,8 +442,9 @@ impl Table {
 
         // If indices were also in the last block, we can take the opportunity to
         // decode them now and cache them.
-        if let Some(index_offset) = manifest.index_section
-            && (!tagged || manifest_location.e_tag.is_some())
+        let mut prefetched_indices = None;
+        if prefetch_indices
+            && let Some(index_offset) = manifest.index_section
             && index_offset <= manifest_size
             && manifest_size - index_offset <= last_block.len()
         {
@@ -340,18 +455,15 @@ impl Table {
             // from, and an index this build cannot decode still has to survive
             // into the next manifest. Version filtering happens on the way out,
             // when a consumer chooses indices for a query.
-            let contract = CoveringContract::of(&manifest);
-            let indices: Vec<IndexMetadata> = section
-                .indices
-                .into_iter()
-                .map(|proto| IndexMetadata::from_manifest_proto(proto, contract))
-                .collect::<Result<Vec<_>>>()?;
+            let indices = decode_index_metadata(section, &manifest)?;
             let metadata_key = IndexMetadataKey {
                 version: manifest_location.version,
                 store_identity: &object_store.store_prefix,
                 e_tag: manifest_location.e_tag.as_deref(),
             };
-            if let (Some(_), Some(etag)) = (&tagged_manifest, &manifest_location.e_tag) {
+            if catch_up {
+                prefetched_indices = Some(indices);
+            } else if let (Some(_), Some(etag)) = (&tagged_manifest, &manifest_location.e_tag) {
                 session.observe_index_metadata(&manifest, &indices);
                 TaggedManifest::index_cache(
                     &session.index_cache().with_key_prefix(uri),
@@ -368,10 +480,11 @@ impl Table {
             }
         }
 
-        // Tagged snapshots can use their own transaction identity. For ordinary
-        // reads, prefetch only when the manifest location supplies an ETag.
+        // Ordinary reads prefetch only when the location identifies a generation.
+        // Catch-up and tagged reads can keep the transaction with their snapshot.
         let transaction_key = ManifestTransactionKey::new(object_store, manifest_location);
-        if (tagged_manifest.is_some() || transaction_key.is_some())
+        let mut transaction = None;
+        if (catch_up || tagged_manifest.is_some() || transaction_key.is_some())
             && let Some(transaction_offset) = manifest.transaction_section
             && let Some(distance) = manifest_size.checked_sub(transaction_offset)
             && distance <= last_block.len()
@@ -379,28 +492,34 @@ impl Table {
             let frame = &last_block[last_block.len() - distance..];
             if let Some((prefix, payload)) = frame.split_at_checked(4)
                 && let Some(message_data) = payload.get(..LittleEndian::read_u32(prefix) as usize)
-                && let Some(transaction) =
-                    decode_inline_transaction(message_data, manifest_location.version)
             {
-                let metadata_cache = session.metadata_cache().for_dataset(uri);
-                let transaction = Arc::new(transaction);
-                if let Some(snapshot) = &tagged_manifest {
-                    let key = TransactionKey {
-                        version: manifest_location.version,
-                    };
-                    snapshot
-                        .transaction_cache(&metadata_cache, object_store, manifest_location)
-                        .insert_with_key(&key, transaction)
-                        .await;
-                } else if let Some(key) = transaction_key {
-                    metadata_cache.insert_with_key(&key, transaction).await;
-                }
+                transaction = decode_inline_transaction(message_data, manifest_location.version)
+                    .map(Arc::new);
+            }
+        }
+        if !catch_up && let Some(transaction) = transaction.take() {
+            let metadata_cache = session.metadata_cache().for_dataset(uri);
+            if let Some(snapshot) = &tagged_manifest {
+                let key = TransactionKey {
+                    version: manifest_location.version,
+                };
+                snapshot
+                    .transaction_cache(&metadata_cache, object_store, manifest_location)
+                    .insert_with_key(&key, transaction)
+                    .await;
+            } else if let Some(key) = transaction_key {
+                metadata_cache.insert_with_key(&key, transaction).await;
             }
         }
 
         populate_manifest_schema_dictionaries(&mut manifest, object_reader).await?;
 
-        Ok((manifest, tagged_manifest))
+        Ok(ManifestSections {
+            manifest,
+            transaction,
+            indices: prefetched_indices,
+            tagged: tagged_manifest,
+        })
     }
 
     /// Fetch the manifest for `manifest_location` from the session metadata
@@ -452,6 +571,9 @@ impl TableView<'_> {
         if let Some(snapshot) = self.state.selected_manifest(self.manifest) {
             return Box::pin(snapshot.read_transaction(self.state, self.manifest.version)).await;
         }
+        if let Some(snapshot) = self.state.catch_up_snapshot(self.manifest) {
+            return Ok(Some((*snapshot.transaction).clone()));
+        }
         let state = self.state;
         if state.manifest_location.version == self.manifest.version
             && let Some(key) =
@@ -466,7 +588,7 @@ impl TableView<'_> {
             .map(Arc::unwrap_or_clone))
     }
 
-    pub(crate) async fn load_ordinary_transaction(&self) -> Result<Option<Arc<Transaction>>> {
+    async fn load_ordinary_transaction(&self) -> Result<Option<Arc<Transaction>>> {
         let state = self.state;
         let (record, location) = self
             .read_ordinary_version_transaction(self.manifest.version)
@@ -747,10 +869,104 @@ fn decode_inline_transaction(message_data: &[u8], version: u64) -> Option<Transa
     }
 }
 
+async fn buffer_catch_up_snapshot(
+    location: &ManifestLocation,
+    size: u64,
+    block_size: usize,
+    body: ByteStream,
+    session: &TableSession,
+    expected_lfs_oid: Option<&str>,
+) -> Result<Box<dyn Reader>> {
+    usize::try_from(size)
+        .map_err(|_| Error::invalid_input(format!("manifest size {size} exceeds usize::MAX")))?;
+    let mut hasher = expected_lfs_oid.map(|_| Sha256::new());
+    let body = body.inspect_ok(|chunk| {
+        if let Some(hasher) = &mut hasher {
+            hasher.update(chunk);
+        }
+    });
+    let reader: Box<dyn Reader> = if size <= block_size.min(isize::MAX as usize) as u64 {
+        let bytes = object_store::collect_bytes(body, Some(size)).await?;
+        Box::new(tagged_reader::TaggedReader::from_tail(location, bytes))
+    } else {
+        tagged_reader::spill_snapshot(body, session.spill_store()).await?
+    };
+    if let Some((oid, digest)) = expected_lfs_oid.zip(hasher)
+        && !oid.eq_ignore_ascii_case(&format!("{:x}", digest.finalize()))
+    {
+        return Err(snapshot_conflict(location));
+    }
+    Ok(reader)
+}
+
+fn snapshot_conflict(location: &ManifestLocation) -> Error {
+    Error::commit_conflict_source(
+        location.version,
+        format!("manifest {} changed during commit catch-up", location.path).into(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
+    use futures::StreamExt;
     use lance_table::transaction::Operation;
+
+    #[tokio::test]
+    async fn test_catch_up_snapshot_spills_above_maximum_buffer_size() {
+        let table = crate::test_util::test_commit_table(4, 2).await;
+        let mut location = table.manifest_location().clone();
+        let size = isize::MAX as u64 + 1;
+        location.size = Some(size);
+        let body =
+            futures::stream::iter([Ok(Bytes::from_static(b"a")), Ok(Bytes::from_static(b"b"))])
+                .boxed();
+        let reader = buffer_catch_up_snapshot(
+            &location,
+            size,
+            usize::MAX,
+            body,
+            &table.state.session,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reader.get_all().await.unwrap(), b"ab".as_slice());
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_catch_up_snapshot_verifies_lfs_oid(
+        #[values(4, 64)] block_size: usize,
+        #[values(false, true)] replaced: bool,
+    ) {
+        let table = crate::test_util::test_commit_table(4, 2).await;
+        let mut location = table.manifest_location().clone();
+        let oid = format!("{:x}", Sha256::digest(b"manifest"));
+        let bytes = if replaced { b"maniFEST" } else { b"manifest" };
+        let body = futures::stream::iter([
+            Ok(Bytes::from_static(&bytes[..4])),
+            Ok(Bytes::from_static(&bytes[4..])),
+        ])
+        .boxed();
+        let size = bytes.len() as u64;
+        location.size = Some(size);
+        let result = buffer_catch_up_snapshot(
+            &location,
+            size,
+            block_size,
+            body,
+            &table.state.session,
+            Some(&oid),
+        )
+        .await;
+        if replaced {
+            assert!(matches!(result, Err(Error::CommitConflict { .. })));
+        } else {
+            assert_eq!(result.unwrap().get_all().await.unwrap(), bytes.as_slice());
+        }
+    }
 
     #[test]
     fn test_decode_inline_transaction_tolerates_unknown_operations() {
