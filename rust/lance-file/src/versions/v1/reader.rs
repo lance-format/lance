@@ -368,7 +368,16 @@ impl FileReader {
         if range.is_empty() {
             return Ok(RecordBatch::new_empty(Arc::new(projection.into())));
         }
-        let range_in_batches = self.metadata.range_to_batches(range)?;
+        let range_in_batches = self.metadata.range_to_batches(range.clone())?;
+        if range_in_batches.is_empty() {
+            // `range_to_batches` returns an empty mapping when the request starts
+            // before the first batch offset, which happens with corrupt metadata.
+            // Indexing `batches[0]` below would then panic.
+            return Err(Error::invalid_input(format!(
+                "Range {range:?} does not overlap any batch in a file with {} rows",
+                self.len()
+            )));
+        }
         let batches =
             stream::iter(range_in_batches)
                 .map(|(batch_id, range)| async move {
@@ -1473,6 +1482,20 @@ mod tests {
             actual_batch.column_by_name("i").unwrap().as_ref(),
             &Int64Array::from_iter_values(7..25)
         );
+
+        // Corrupt metadata whose first batch starts past the requested range maps
+        // the range to no batches; `read_range` must report an error, not panic.
+        let mut corrupt_reader = reader.clone();
+        corrupt_reader.metadata = Arc::new(Metadata {
+            batch_offsets: vec![10, 100],
+            ..Default::default()
+        });
+        let error = corrupt_reader
+            .read_range(0..5, corrupt_reader.schema())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(error.to_string().contains("does not overlap"), "{error}");
     }
 
     #[tokio::test]
