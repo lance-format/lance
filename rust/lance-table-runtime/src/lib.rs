@@ -15,6 +15,8 @@ pub mod io;
 pub mod namespace_manifest;
 pub mod optimize;
 pub mod overlay;
+#[doc(hidden)]
+pub mod read_budget;
 pub mod refs;
 pub mod rowids;
 pub mod session;
