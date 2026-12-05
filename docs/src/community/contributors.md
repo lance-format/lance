@@ -33,6 +33,7 @@ Every card carries a title for the part of Lance its owner's changes land in mos
 | Chronicler | Documentation |
 | Armorer | Build, tests and tooling |
 | Knight of the Round Table | Many parts of Lance, none above the rest |
+| Banner Bearer | Outside the codebase: maintainers and PMC members with no commits yet |
 
 ## Roster
 

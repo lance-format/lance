@@ -71,6 +71,10 @@ AREAS = [
     ("infra", "Build & tooling", "Armorer"),
 ]
 POLYMATH = "Knight of the Round Table"
+# Roster members (maintainers, PMC) who have no commits: governance counts
+# work outside the codebase, and their roster handles still link to a card.
+BANNER = "Banner Bearer"
+MD_LINK = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 ENGINE = ("format", "index", "encoding", "query", "io")
 PRIORITY = {**{a: 3 for a in ENGINE}, "bindings": 2, "docs": 1, "infra": 0}
 
@@ -134,7 +138,8 @@ def rosters():
     for m in yaml.safe_load((COMMUNITY / "pmc.yaml").read_text())["members"]:
         h = m["handle"].lower()
         tiers[h] = "pmc"
-        info[h] = {"name": m["name"], "affiliation": m.get("affiliation") or ""}
+        info[h] = {"name": m["name"], "affiliation": m.get("affiliation") or "",
+                   "roles": MD_LINK.sub(r"\1", m.get("ecosystem_roles") or "").strip()}
     md = (COMMUNITY / "maintainers.md").read_text()
     table = md.split("## Roster", 1)[1].split("\n## ", 1)[0]
     for line in table.splitlines():
@@ -143,7 +148,8 @@ def rosters():
             continue
         h = cells[1].lower()
         tiers.setdefault(h, "maintainer")
-        info.setdefault(h, {"name": cells[0], "affiliation": cells[2]})
+        roles = MD_LINK.sub(r"\1", cells[4]).strip() if len(cells) > 4 else ""
+        info.setdefault(h, {"name": cells[0], "affiliation": cells[2], "roles": roles})
     return tiers, info
 
 
@@ -160,7 +166,7 @@ MONTHS = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", 
 
 
 def roster_dates(repo, handles):
-    """{(handle, tier): ("NOV 2026", founding?)} for everyone on a roster today."""
+    """{(handle, tier): ("NOV 2026", founding?, "2026-11-09")} for everyone on a roster today."""
     log = git(repo, "log", "--reverse", "--format=%H %ad", "--date=short", "--", *ROSTER_FILES)
     found, first = {}, None
     for line in log.splitlines():
@@ -174,7 +180,7 @@ def roster_dates(repo, handles):
                 if (h, tier) not in found and re.search(rf"(?<![\w-]){re.escape(h)}(?![\w-])", text):
                     first = first or sha
                     y, m, _ = date.split("-")
-                    found[(h, tier)] = (f"{MONTHS[int(m) - 1]} {y}", sha == first)
+                    found[(h, tier)] = (f"{MONTHS[int(m) - 1]} {y}", sha == first, date)
     return found
 
 
@@ -493,7 +499,9 @@ def build(repo, out, fetch=True, subs=True):
             "maintainerDate": extra.get("maintainer") or joined.get((login, "maintainer"), ("",))[0],
             "pmcDate": extra.get("pmc") or joined.get((login, "pmc"), ("",))[0],
             # on the roster since governance began (Nov 2025), not added later
-            "founding": bool(joined.get((login, tiers.get(login, "")), ("", False))[1]) if login else False,
+            # cards.yaml can set `founding: false` to show the join date instead
+            "founding": extra.get("founding", bool(joined.get((login, tiers.get(login, "")), ("", False))[1]) if login else False),
+            "roles": extra.get("roles") or (info.get(login, {}).get("roles", "") if login else ""),
             "title": title,
             "since": since,
             "first": first["date"][:10],
@@ -503,6 +511,33 @@ def build(repo, out, fetch=True, subs=True):
             "places": places.most_common(3),
             "firstChange": change(first),
             "changes": [change(c) for c in reversed(cs[-60:])],
+        })
+
+    carded = {c["login"] for c in cards if c["login"]}
+    for h, tier in tiers.items():
+        if h in carded or h in EXCLUDE:
+            continue
+        extra = extras.get(h, {})
+        dates = [joined[k] for k in ((h, "maintainer"), (h, "pmc")) if k in joined]
+        cards.append({
+            "id": h, "login": h,
+            "name": extra.get("name") or info[h]["name"],
+            "tier": tier,
+            "affiliation": extra.get("company") or info[h]["affiliation"],
+            "job": extra.get("title", ""),
+            "chibi": extra.get("chibi", ""),
+            "logo": extra.get("logo") or DEFAULT_LOGOS.get(info[h]["affiliation"], ""),
+            "collectible": extra.get("card", ""),
+            "maintainerDate": extra.get("maintainer") or joined.get((h, "maintainer"), ("",))[0],
+            "pmcDate": extra.get("pmc") or joined.get((h, "pmc"), ("",))[0],
+            "founding": extra.get("founding", bool(joined.get((h, tier), ("", False))[1])),
+            "roles": extra.get("roles") or info[h]["roles"],
+            "title": BANNER,
+            "since": "",
+            # numbered by when they joined the roster, the day they showed up
+            "first": min(d[2] for d in dates) if dates else dt.date.today().isoformat(),
+            "commits": 0, "releases": [], "areas": {}, "places": [],
+            "firstChange": None, "changes": [],
         })
 
     if fetch:

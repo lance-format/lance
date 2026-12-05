@@ -15,6 +15,8 @@
 #   maintainer:  when they became a maintainer (JUN 2026); read from the roster's
 #                history when left out
 #   pmc:         when they joined the PMC (NOV 2026); likewise
+#   founding:    false to show their roster join date instead of FOUNDING
+#   roles:       ecosystem roles (falls back to the roster's Ecosystem Roles)
 #
 # Keep this in step with the Lance Maintainer & PMC announcement graphics.
 

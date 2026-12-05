@@ -220,6 +220,8 @@
 .lc-modal__hint a:hover { text-decoration: underline; }
 .lc-actions { display: flex; gap: 12px; flex-wrap: wrap; justify-content: center; }
 .lc-actions button { cursor: pointer; border-style: solid; }
+/* <button>s don't inherit the page font the way the <a> buttons do */
+.lc-actions .ld-btn { font-family: var(--font-body); line-height: 1.6; }
 .lc-actions .ld-btn--primary { border: 0; }
 .lc-actions .ld-btn--outline { background: var(--surface-card); }
 

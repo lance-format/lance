@@ -388,10 +388,19 @@
     if (art) {
       // beside the photo, like the "● MAINTAINER · JUN 2026" line on the graphics
       ctx.fillStyle = BEAM_LIGHT;
-      ctx.beginPath(); ctx.arc(X + 118 + 34, 245, 7, 0, Math.PI * 2); ctx.fill();
+      // with roles, the label moves up to the top of the photo to make room
+      var pmcY = card.roles ? 212 : 251;
+      ctx.beginPath(); ctx.arc(X + 118 + 34, pmcY - 6, 7, 0, Math.PI * 2); ctx.fill();
       ctx.font = "600 18px " + F_MONO;
       ctx.fillStyle = PMC_TEXT;
-      spaced(ctx, "LANCE PMC", X + 118 + 52, 251, 3.5);
+      spaced(ctx, "LANCE PMC", X + 118 + 52, pmcY, 3.5);
+      if (card.roles) {
+        // keep the roles on the plain card, clear of the art fading in on the right
+        var rx = X + 118 + 34, room = Math.max(260, Math.min(400, ax + aw * 0.08 - rx - 24));
+        ctx.font = "400 17px " + F_BODY;   // the size of the "First commit" labels
+        ctx.fillStyle = "rgba(255,255,255,0.7)";
+        wrap(ctx, card.roles, rx, pmcY + 34, room, 23, 5);
+      }
     } else tierMark(ctx, card, W - 84, 112);
     drawAvatar(ctx, card, img, X, 186, 118);
 
@@ -433,8 +442,10 @@
     ctx.fillRect(X, 618, W - 2 * X, 1.5);
 
     {
-      var cols = [[since(card), "First commit"], [String(card.releases.length), "Releases"], [String(card.commits), "Commits"]];
-      var cx = [X, X + 190, X + 330];
+      var cols = card.commits
+        ? [[since(card), "First commit"], [String(card.releases.length), "Releases"], [String(card.commits), "Commits"]]
+        : [[since(card), "Joined the roster"], ["Outside the code", "Where they contribute"]];
+      var cx = [X, X + 230, X + 330];
       cols.forEach(function (c, i) {
         ctx.fillStyle = "#FFFFFF";
         ctx.font = "500 25px " + F_MONO;
@@ -489,7 +500,14 @@
 
     ctx.font = "500 15px " + F_MONO;
     ctx.fillStyle = BEAM_PALE;
-    spaced(ctx, "WHERE THEIR CHANGES LAND", X, 318, 3);
+    if (!card.commits) {
+      spaced(ctx, "OUTSIDE THE CODEBASE", X, 318, 3);
+      ctx.font = "400 21px " + F_BODY;
+      ctx.fillStyle = "rgba(255,255,255,0.8)";
+      wrap(ctx, "Not every contribution is a commit. Lance governance recognizes " +
+        "work beyond the code too: design review, community, advocacy and " +
+        "the ecosystem around Lance.", X, 356, 480, 30, 5);
+    } else spaced(ctx, "WHERE THEIR CHANGES LAND", X, 318, 3);
     var areas = Object.keys(card.areas).map(function (k) { return [k, card.areas[k]]; })
       .sort(function (a, b) { return b[1] - a[1]; }).slice(0, 5);
     var amax = areas.length ? areas[0][1] : 1;
@@ -523,13 +541,22 @@
     var latest = card.changes[0];
     if (pmc) {
       ladder(ctx, card, RX, 196, RW);
-      change("FIRST CHANGE", card.firstChange, 356);
+      if (card.firstChange) change("FIRST CHANGE", card.firstChange, 356);
+      else if (card.roles) {
+        ctx.font = "500 15px " + F_MONO;
+        ctx.fillStyle = BEAM_PALE;
+        spaced(ctx, "ECOSYSTEM ROLES", RX, 356, 3);
+        ctx.font = "400 21px " + F_BODY;
+        ctx.fillStyle = "rgba(255,255,255,0.85)";
+        wrap(ctx, card.roles, RX, 392, RW, 29, 4);
+      }
     } else {
       change("FIRST CHANGE", card.firstChange, 196);
       if (card.commits > 1) change("LATEST CHANGE", latest, 356);
     }
 
     // the release ribbon: a bar for every release, lit where they are in it
+    if (!card.commits) { finish(ctx, card); return; }
     var top = 586, h = 50, n = DATA.releases.length, gap = 1.2;
     var bw = (W - 2 * X - gap * (n - 1)) / n;
     var lit = {};
@@ -608,9 +635,10 @@
         ctx.drawImage(it[4], xx, yy + 14, lw, lh);
         return;
       }
-      ctx.font = "600 23px " + F_DISPLAY;
+      ctx.font = "600 " + (it[5] || 23) + "px " + F_DISPLAY;
       ctx.fillStyle = it[2] || "#FAFAF9";
       var v = it[1];
+      if (it[5]) { wrap(ctx, v, xx, yy + 32, room - 20, it[5] + 5, 2); return; }   // a smaller row that may wrap
       while (ctx.measureText(v).width > room - 20 && v.length > 4) v = v.slice(0, -2) + "…";
       ctx.fillText(v, xx, yy + 34);
     });
@@ -688,10 +716,10 @@
       ["HANDLE", card.login ? "@" + card.login : "—", null, true],
       ["CLASS", card.title, null, true],
       ["GUILD", card.affiliation || "Lance community", null, true, companyLogo]
-    ], X, 372, (R - X) / 2);
+    ].concat(card.roles ? [["ECOSYSTEM", card.roles, null, true, null, 19]] : []), X, 372, (R - X) / 2);
 
     ctx.fillStyle = "rgba(255,255,255,0.1)";
-    ctx.fillRect(X, 628, R - X, 1.5);
+    ctx.fillRect(X, card.roles ? 648 : 628, R - X, 1.5);
     ctx.font = "500 17px " + F_MONO;
     ctx.fillStyle = "rgba(255,255,255,0.5)";
     ctx.fillText("No. " + pad(card.no), X, 682);
@@ -728,7 +756,7 @@
     ctx.font = "500 15px " + F_MONO;
     ctx.fillStyle = BEAM_PALE;
     spaced(ctx, "THE LANCE LADDER", x0, y0, 3);
-    var steps = [["Contributor", since(card)], ["Maintainer", card.maintainerDate || ""], ["PMC", card.pmcDate || ""]];
+    var steps = [["Contributor", card.commits ? since(card) : ""], ["Maintainer", card.maintainerDate || ""], ["PMC", card.pmcDate || ""]];
     if (card.founding) steps[card.tier === "pmc" ? 2 : 1][1] = "FOUNDING";
     var cur = card.tier === "pmc" ? 2 : card.tier === "maintainer" ? 1 : 0;
     var sw = (width - 16) / 3, base = y0 + 112;
@@ -795,7 +823,7 @@
   var filter = { q: "", tier: "", all: false };
   var PAGE = 96;
   function haystack(c) {
-    return [c.name, c.login || "", c.title, c.affiliation, c.tier, c.places.map(function (p) { return p[0]; }).join(" ")]
+    return [c.name, c.login || "", c.title, c.affiliation, c.tier, c.roles || "", c.places.map(function (p) { return p[0]; }).join(" ")]
       .join(" ").toLowerCase();
   }
   function directory() {
@@ -826,7 +854,7 @@
       b.appendChild(el("span", "lc-row__title", c.title));
       var tag = el("span", "lc-row__tier lc-row__tier--" + c.tier, c.tier === "pmc" ? "PMC" : c.tier === "maintainer" ? "Maintainer" : "");
       b.appendChild(tag);
-      b.appendChild(el("span", "lc-row__n", c.commits + (c.commits === 1 ? " commit" : " commits")));
+      b.appendChild(el("span", "lc-row__n", !c.commits ? "Outside the code" : c.commits + (c.commits === 1 ? " commit" : " commits")));
       b.addEventListener("click", function () { open(c); });
       li.appendChild(b);
       li._card = c;
@@ -906,9 +934,11 @@
     $("[data-lc-save-card]").hidden = !card.collectible;
 
     $("[data-lc-linkedin]").href = "https://www.linkedin.com/sharing/share-offsite/?url=" + encodeURIComponent(url);
+    $("[data-lc-changes-link]").hidden = !card.commits;
     $("[data-lc-changes-link]").textContent = "See " + (card.commits === 1 ? "their change" : "all " + card.commits + " changes") + " ↓";
     $("[data-lc-changes-title]").textContent = card.commits > card.changes.length
       ? "Latest " + card.changes.length + " of " + card.commits + " changes"
+      : !card.commits ? "No commits: they contribute outside the codebase"
       : (card.commits === 1 ? "Their change" : "All " + card.commits + " changes");
     var ol = $("[data-lc-changes]");
     ol.innerHTML = "";
@@ -927,8 +957,8 @@
     var more = $("[data-lc-changes-more]");
     more.hidden = !card.login;
     if (card.login) {
-      more.href = "https://github.com/search?type=commits&q=" + encodeURIComponent("org:lance-format author:" + card.login);
-      more.textContent = "Everything by @" + card.login + " on GitHub ↗";
+      more.href = "https://github.com/" + encodeURIComponent(card.login);
+      more.textContent = "Check out @" + card.login + " on GitHub ↗";
     }
     if (!fromLoad) setUrl("?c=" + encodeURIComponent(card.id));
     if (!modal.open) modal.showModal();
