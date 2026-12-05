@@ -24,12 +24,14 @@ use crate::{Dataset, Result};
 /// twice. `is_rebuild_required` disables that passthrough when the caller has
 /// moved coverage into the current fragment space and the stored row addresses
 /// must be rebuilt to match it.
+///
+/// Also returns whether the segment was built from the dataset's rows.
 pub(in crate::index) async fn merge_segments(
     dataset: &Dataset,
     segments: Vec<IndexMetadata>,
     is_rebuild_required: bool,
     staged: Option<&crate::index::frag_reuse::StagedRemappingPlans>,
-) -> Result<IndexMetadata> {
+) -> Result<(IndexMetadata, bool)> {
     let merge = SegmentMerge::new(dataset, "FM-Index", &segments)?;
     let column = merge.field_path();
     let mut fragment_bitmap = merge.stored_coverage_union()?;
@@ -65,11 +67,14 @@ pub(in crate::index) async fn merge_segments(
         )
         .await?;
 
-        return Ok(merge.build_metadata(
-            new_uuid,
-            dataset.manifest.version,
-            fragment_bitmap,
-            created_index,
+        return Ok((
+            merge.build_metadata(
+                new_uuid,
+                dataset.manifest.version,
+                fragment_bitmap,
+                created_index,
+            ),
+            true,
         ));
     }
 
@@ -77,7 +82,7 @@ pub(in crate::index) async fn merge_segments(
         && segments.len() == 1
         && segments[0].fragment_bitmap.as_ref() == Some(&fragment_bitmap)
     {
-        return Ok(segments[0].clone());
+        return Ok((segments[0].clone(), false));
     }
 
     let fragment_ids: Vec<u32> = fragment_bitmap.iter().collect();
@@ -97,10 +102,13 @@ pub(in crate::index) async fn merge_segments(
     )
     .await?;
 
-    Ok(merge.build_metadata(
-        new_uuid,
-        dataset.manifest.version,
-        fragment_bitmap,
-        created_index,
+    Ok((
+        merge.build_metadata(
+            new_uuid,
+            dataset.manifest.version,
+            fragment_bitmap,
+            created_index,
+        ),
+        true,
     ))
 }

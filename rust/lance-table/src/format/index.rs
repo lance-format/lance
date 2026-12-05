@@ -286,7 +286,36 @@ pub fn index_details_are_row_addrs(details: &prost_types::Any, index_version: i3
         .is_some_and(|version| index_version >= version)
 }
 
+/// Key of [`IndexMetadata::metadata`] holding a segment's format generation.
+pub const FORMAT_GENERATION_KEY: &str = "lance.format_generation";
+
 impl IndexMetadata {
+    /// The generation of the layout this segment's files were written in.
+    /// Zero when unrecorded, or when the entry was recorded for another
+    /// segment and copied here.
+    pub fn format_generation(&self) -> u32 {
+        self.metadata
+            .get(FORMAT_GENERATION_KEY)
+            .and_then(|value| value.split_once('@'))
+            .filter(|(_, uuid)| uuid.parse() == Ok(self.uuid))
+            .and_then(|(generation, _)| generation.parse().ok())
+            .unwrap_or(0)
+    }
+
+    /// Record the generation this segment's files were written in, under its
+    /// current `uuid`. Zero removes the entry, so a table without generations
+    /// needs no writer flag.
+    pub fn set_format_generation(&mut self, generation: u32) {
+        if generation == 0 {
+            self.metadata.remove(FORMAT_GENERATION_KEY);
+        } else {
+            self.metadata.insert(
+                FORMAT_GENERATION_KEY.to_string(),
+                format!("{generation}@{}", self.uuid),
+            );
+        }
+    }
+
     /// Returns the run-optimized serialized size of this fragment bitmap.
     ///
     /// Fragment bitmaps are run-optimized before they are persisted. This method
@@ -1455,6 +1484,25 @@ mod tests {
 
         assert_eq!(dependency_fields.as_ref(), expected.as_slice());
         assert_eq!(matches!(dependency_fields, Cow::Borrowed(_)), borrows);
+    }
+
+    /// A generation describes the segment it was recorded for: copied to a
+    /// segment with another UUID, the entry reads as unrecorded.
+    #[test]
+    fn test_format_generation_names_its_segment() {
+        let mut segment = index_metadata_with(vec![1], vec![]);
+        assert_eq!(segment.format_generation(), 0);
+        segment.set_format_generation(2);
+        assert_eq!(segment.format_generation(), 2);
+
+        let mut copy = segment.clone();
+        copy.uuid = Uuid::new_v4();
+        assert_eq!(copy.format_generation(), 0);
+        copy.set_format_generation(segment.format_generation());
+        assert_eq!(copy.format_generation(), 2);
+
+        segment.set_format_generation(0);
+        assert!(segment.metadata.is_empty());
     }
 
     fn index_metadata_with(fields: Vec<i32>, covering_fields: Vec<i32>) -> IndexMetadata {

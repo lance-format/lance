@@ -35,11 +35,13 @@ async fn collect_ngram_segment_stores(
 }
 
 /// Merge one caller-defined group of source NGram segments into a single segment.
+///
+/// Also returns whether the segment was built from the dataset's rows.
 pub(in crate::index) async fn merge_segments(
     dataset: &Dataset,
     segments: Vec<IndexMetadata>,
     staged: Option<&crate::index::frag_reuse::StagedRemappingPlans>,
-) -> Result<IndexMetadata> {
+) -> Result<(IndexMetadata, bool)> {
     let merge = SegmentMerge::new(dataset, "NGram", &segments)?;
     let field_path = merge.field_path();
 
@@ -110,7 +112,10 @@ pub(in crate::index) async fn merge_segments(
         )
     };
 
-    Ok(merge.build_metadata(new_uuid, dataset_version, fragment_bitmap, created_index))
+    Ok((
+        merge.build_metadata(new_uuid, dataset_version, fragment_bitmap, created_index),
+        requires_rebuild,
+    ))
 }
 
 /// Merge the given NGram segments with optional newly appended data into a single

@@ -36,6 +36,9 @@ pub struct RemappedIndex {
     pub index_version: u32,
     /// List of files in the index with their sizes.
     pub files: Option<Vec<IndexFile>>,
+    /// Format generation of the remapped segment's layout: the old segment's,
+    /// and no more than the remapper's current generation for the index type.
+    pub format_generation: u32,
 }
 
 /// When compaction runs the row ids will change.  This typically means that

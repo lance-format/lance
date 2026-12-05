@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use super::segment::current_format_generation;
 use crate::{
     Error, Result,
     dataset::{
@@ -719,7 +720,7 @@ impl<'a> CreateIndexBuilder<'a> {
             }
         };
 
-        let index_metadata = IndexMetadata {
+        let mut index_metadata = IndexMetadata {
             uuid: output_index_uuid,
             name: index_name,
             fields: fields_with_dependencies(
@@ -746,6 +747,7 @@ impl<'a> CreateIndexBuilder<'a> {
             clustering_id: None,
             metadata: Default::default(),
         };
+        index_metadata.set_format_generation(current_format_generation(&index_metadata));
         // A generic scalar request only resolves to an implementation here.
         ensure_index_allowed_with_frag_reuse(&self.dataset.manifest, &indices, &index_metadata)?;
         Ok((index_metadata, observed))
@@ -924,7 +926,7 @@ impl<'a> CreateIndexBuilder<'a> {
                 self.progress.clone(),
             )
             .await?;
-            let metadata = IndexMetadata {
+            let mut metadata = IndexMetadata {
                 uuid: segment_uuid,
                 name: index_name.clone(),
                 fields: vec![field.id],
@@ -939,6 +941,7 @@ impl<'a> CreateIndexBuilder<'a> {
                 clustering_id: None,
                 metadata: Default::default(),
             };
+            metadata.set_format_generation(current_format_generation(&metadata));
             ensure_index_allowed_with_frag_reuse(&self.dataset.manifest, &indices, &metadata)?;
             let segments = vec![metadata.into_index_segment()?];
             let new_indices =
@@ -1009,7 +1012,7 @@ impl<'a> CreateIndexBuilder<'a> {
             )
             .await?;
 
-            let segment = IndexMetadata {
+            let mut segment = IndexMetadata {
                 uuid: segment_uuid,
                 name: index_name.clone(),
                 fields: vec![field.id],
@@ -1024,6 +1027,7 @@ impl<'a> CreateIndexBuilder<'a> {
                 clustering_id: None,
                 metadata: Default::default(),
             };
+            segment.set_format_generation(current_format_generation(&segment));
             ensure_index_allowed_with_frag_reuse(&self.dataset.manifest, &indices, &segment)?;
             segment_metadatas.push(segment);
         }

@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::dataset::WriteParams;
+use crate::index::segment::test_generation;
 use crate::index::{CreateIndexBuilder, vector::VectorIndexParams};
+use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int32Type;
 use arrow_array::{
@@ -19,6 +21,7 @@ use lance_index::vector::pq::{PQBuildParams, ProductQuantizer};
 use lance_index::vector::quantizer::Quantization;
 use lance_index::{IndexType, vector::ivf::IvfBuildParams};
 use lance_linalg::distance::MetricType;
+use lance_table::feature_flags::FLAG_OBJECT_METADATA;
 use lance_testing::datagen::generate_random_array;
 use rstest::rstest;
 
@@ -978,4 +981,1040 @@ async fn invalid_selections_are_rejected() {
         let error = plan_optimize_indices(&dataset, &invalid).await.unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
     }
+}
+
+/// Each segment's recorded generation and whether statistics call it behind,
+/// with the index's count of behind segments.
+async fn format_statistics(dataset: &Dataset, current: u32) -> (Vec<(u32, bool)>, u64) {
+    let statistics: serde_json::Value =
+        serde_json::from_str(&dataset.index_statistics(NAME).await.unwrap()).unwrap();
+    let segments = statistics["segment_formats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|format| {
+            assert_eq!(format["current_generation"], current);
+            (
+                format["generation"].as_u64().unwrap() as u32,
+                format["behind"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    (
+        segments,
+        statistics["num_segments_behind"].as_u64().unwrap(),
+    )
+}
+
+#[rstest]
+#[case(false)]
+#[case(true)]
+#[tokio::test]
+async fn behind_segments_are_upgraded_within_the_budget(#[case] stable: bool) {
+    let dir = TempStrDir::default();
+    let mut dataset = fixture(&dir, stable).await;
+    let old = segments(&dataset).await;
+    let version = dataset.manifest.version;
+
+    // Every segment is current, so there is nothing to do.
+    assert_eq!(
+        format_statistics(&dataset, 0).await,
+        (vec![(0, false); 3], 0)
+    );
+    dataset
+        .optimize_indices(&OptimizeOptions::upgrade(u64::MAX))
+        .await
+        .unwrap();
+    assert_eq!(dataset.manifest.version, version);
+    assert_eq!(
+        dataset.manifest.writer_feature_flags & FLAG_OBJECT_METADATA,
+        0
+    );
+
+    test_generation::set(1);
+    assert_eq!(
+        format_statistics(&dataset, 1).await,
+        (vec![(0, true); 3], 3)
+    );
+
+    // The oldest segment is rebuilt though it alone is over the budget; the
+    // rest wait for a later pass.
+    let options = OptimizeOptions::upgrade(SMALL as u64);
+    let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
+    assert_eq!(
+        plan.merges
+            .iter()
+            .map(|merge| merge.replaces.clone())
+            .collect::<Vec<_>>(),
+        vec![vec![old[0].uuid]]
+    );
+    // Encoded against the model the segment already has.
+    assert_eq!(
+        plan.tasks
+            .iter()
+            .map(|task| task.reference.uuid)
+            .collect::<Vec<_>>(),
+        vec![old[0].uuid]
+    );
+    let model_before = model(&dataset, &old[0]).await;
+    dataset.optimize_indices(&options).await.unwrap();
+    let new = segments(&dataset).await;
+    assert_eq!(new.len(), 3);
+    assert!(old[1..].iter().all(|segment| new.contains(segment)));
+    let upgraded = new
+        .iter()
+        .find(|segment| segment.fragment_bitmap == old[0].fragment_bitmap)
+        .unwrap();
+    assert_ne!(upgraded.uuid, old[0].uuid);
+    assert_eq!(upgraded.format_generation(), 1);
+    assert_eq!(model(&dataset, upgraded).await, model_before);
+    let (mut formats, behind) = format_statistics(&dataset, 1).await;
+    formats.sort_unstable();
+    assert_eq!(
+        (formats, behind),
+        (vec![(0, true), (0, true), (1, false)], 2)
+    );
+    // Writers that would drop the generation can no longer commit.
+    assert_ne!(
+        dataset.manifest.writer_feature_flags & FLAG_OBJECT_METADATA,
+        0
+    );
+    assert_query(&dataset, BASE + 2 * SMALL).await;
+
+    // Both small segments fit the next pass.
+    dataset
+        .optimize_indices(&OptimizeOptions::upgrade(2 * SMALL as u64))
+        .await
+        .unwrap();
+    assert_eq!(
+        format_statistics(&dataset, 1).await,
+        (vec![(1, false); 3], 0)
+    );
+    assert_query(&dataset, BASE + 2 * SMALL).await;
+
+    // Converged: a further pass commits nothing.
+    let version = dataset.manifest.version;
+    dataset
+        .optimize_indices(&OptimizeOptions::upgrade(u64::MAX))
+        .await
+        .unwrap();
+    assert_eq!(dataset.manifest.version, version);
+}
+
+#[tokio::test]
+async fn a_segment_records_the_generation_of_what_it_holds() {
+    let dir = TempStrDir::default();
+    let mut dataset = fixture(&dir, false).await;
+    test_generation::set(1);
+    let generations = async |dataset: &Dataset| {
+        segments(dataset)
+            .await
+            .iter()
+            .map(IndexMetadata::format_generation)
+            .collect::<Vec<_>>()
+    };
+
+    // Built from new rows by the current writer.
+    append(&mut dataset, BASE + 2 * SMALL, SMALL).await;
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    assert_eq!(generations(&dataset).await, [0, 0, 0, 1]);
+
+    // A direct merge copies an older segment's contents with the newer one's.
+    let plan = plan_optimize_indices(&dataset, &OptimizeOptions::consolidate(2 * SMALL as u64))
+        .await
+        .unwrap();
+    assert!(plan.tasks.is_empty());
+    dataset
+        .optimize_indices(&OptimizeOptions::consolidate(2 * SMALL as u64))
+        .await
+        .unwrap();
+    assert_eq!(generations(&dataset).await, [0, 0, 0]);
+
+    // Rebuilt from source rows.
+    dataset
+        .optimize_indices(&OptimizeOptions::retrain())
+        .await
+        .unwrap();
+    assert_eq!(generations(&dataset).await, [1]);
+    assert_query(&dataset, BASE + 3 * SMALL).await;
+}
+
+/// A rebuild can change the segment's details or version, and the generation
+/// it records is the one of what it wrote, not of what it replaced.
+#[tokio::test]
+async fn a_rebuilt_segment_records_the_generation_of_its_own_output() {
+    let dir = TempStrDir::default();
+    let dataset = fixture(&dir, false).await;
+    let template = segments(&dataset).await.remove(0);
+    let output_version = template.index_version + 1;
+    test_generation::set_for_version(output_version, 2);
+    let results = |copied_generation| crate::index::append::IndexMergeResults {
+        new_uuid: Uuid::new_v4(),
+        removed_indices: Vec::new(),
+        new_fragment_bitmap: RoaringBitmap::new(),
+        new_dataset_version: dataset.manifest.version,
+        new_index_version: output_version,
+        new_index_details: template.index_details.as_deref().unwrap().clone(),
+        files: Vec::new(),
+        copied_generation,
+    };
+    assert_eq!(crate::index::current_format_generation(&template), 0);
+    assert_eq!(
+        results(None).into_metadata(&template).format_generation(),
+        2
+    );
+    assert_eq!(
+        results(Some(1))
+            .into_metadata(&template)
+            .format_generation(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn an_upgrade_gives_an_oversized_fragment_its_own_task() {
+    let dir = TempStrDir::default();
+    let mut dataset = fixture(&dir, false).await;
+    let old = segments(&dataset).await;
+    test_generation::set(1);
+    // The base segment's one fragment is larger than a task may read.
+    let options = OptimizeOptions::upgrade(u64::MAX).max_rows_per_task(Some(SMALL as u64));
+    let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
+    assert_eq!(
+        plan.tasks
+            .iter()
+            .map(|task| (task.reference.uuid, task.fragments.clone()))
+            .collect::<Vec<_>>(),
+        vec![
+            (old[0].uuid, vec![0]),
+            (old[1].uuid, vec![1]),
+            (old[2].uuid, vec![2])
+        ]
+    );
+    dataset.optimize_indices(&options).await.unwrap();
+    assert_eq!(format_statistics(&dataset, 1).await.1, 0);
+    assert_query(&dataset, BASE + 2 * SMALL).await;
+}
+
+#[tokio::test]
+async fn invalid_upgrades_are_rejected() {
+    let dir = TempStrDir::default();
+    let dataset = fixture(&dir, false).await;
+    let selected = segments(&dataset).await[0].uuid;
+    let mut with_selection = OptimizeOptions::consolidate_selected(NAME, vec![selected]);
+    with_selection.max_rows_to_upgrade = Some(1);
+    let mut with_budget = OptimizeOptions::upgrade(1);
+    with_budget.max_rows_to_consolidate = Some(1);
+    for options in [
+        OptimizeOptions::upgrade(0),
+        OptimizeOptions::upgrade(1).max_rows_per_segment(Some(1)),
+        OptimizeOptions::upgrade(1).num_indices_to_merge(Some(1)),
+        OptimizeOptions::upgrade(1).with_partition_rebalancing(),
+        with_selection,
+        with_budget,
+    ] {
+        let error = plan_optimize_indices(&dataset, &options).await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    }
+}
+
+const SCALAR: &str = "scalar_idx";
+
+fn scalar_batch(start: usize, rows: usize) -> RecordBatch {
+    let ids = (start..start + rows).map(|id| id as i32);
+    let labels = arrow_array::ListArray::from_iter_primitive::<Int32Type, _, _>(
+        ids.clone()
+            .map(|id| Some(vec![Some(id % 7), Some(id % 11)])),
+    );
+    let json = Field::new("json", DataType::Utf8, true).with_metadata(HashMap::from([(
+        lance_arrow::ARROW_EXT_NAME_KEY.to_string(),
+        lance_arrow::json::ARROW_JSON_EXT_NAME.to_string(),
+    )]));
+    let items = arrow_array::StructArray::from(vec![(
+        Arc::new(Field::new("a", DataType::Int32, true)),
+        Arc::new(Int32Array::from_iter_values(ids.clone().map(|id| id % 7))) as Arc<dyn Array>,
+    )]);
+    let items = arrow_array::ListArray::new(
+        Arc::new(Field::new("item", items.data_type().clone(), true)),
+        arrow_buffer::OffsetBuffer::from_lengths(vec![1; rows]),
+        Arc::new(items),
+        None,
+    );
+    let mut columns: Vec<(Field, Arc<dyn Array>)> = vec![
+        (
+            Field::new("id", DataType::Int32, true),
+            Arc::new(Int32Array::from_iter_values(ids.clone())),
+        ),
+        (
+            Field::new("items", items.data_type().clone(), true),
+            Arc::new(items),
+        ),
+        (
+            Field::new("text", DataType::Utf8, true),
+            Arc::new(arrow_array::StringArray::from_iter_values(
+                ids.clone()
+                    .map(|id| format!("document number{id} group{}", id % 5)),
+            )),
+        ),
+        (
+            Field::new("labels", labels.data_type().clone(), true),
+            Arc::new(labels),
+        ),
+        (
+            json,
+            Arc::new(arrow_array::StringArray::from_iter_values(
+                ids.map(|id| format!(r#"{{"p": "group{}"}}"#, id % 5)),
+            )),
+        ),
+    ];
+    #[cfg(feature = "geo")]
+    columns.push((
+        crate::utils::test::geo::line_string_type().to_field("geometry", true),
+        crate::utils::test::geo::line_strings(start as i32, rows as i32),
+    ));
+    let (fields, arrays): (Vec<_>, Vec<_>) = columns.into_iter().unzip();
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap()
+}
+
+/// How each scalar index type registered by this build is created in these
+/// tests: its column, the type to ask for, and its parameters. `None` for a
+/// type no test here builds, with the reason beside it.
+fn scalar_case(
+    plugin: &str,
+) -> Option<(&'static str, IndexType, Box<dyn lance_index::IndexParams>)> {
+    use lance_index::scalar::{BuiltinIndexType, InvertedIndexParams, ScalarIndexParams};
+    let default = || Box::new(ScalarIndexParams::default()) as Box<dyn lance_index::IndexParams>;
+    Some(match plugin.to_ascii_lowercase().as_str() {
+        "btree" => ("id", IndexType::BTree, default()),
+        "bitmap" => ("id", IndexType::Bitmap, default()),
+        "zonemap" => ("id", IndexType::ZoneMap, default()),
+        "bloomfilter" => ("id", IndexType::BloomFilter, default()),
+        "ngram" => ("text", IndexType::NGram, default()),
+        "labellist" => ("labels", IndexType::LabelList, default()),
+        "fm" => ("text", IndexType::Fm, default()),
+        "inverted" => (
+            "text",
+            IndexType::Inverted,
+            Box::new(InvertedIndexParams::default()),
+        ),
+        "minhashlsh" => (
+            "text",
+            IndexType::MinHashLsh,
+            Box::new(
+                ScalarIndexParams::for_builtin(BuiltinIndexType::MinHashLsh)
+                    .with_params(&serde_json::json!({"num_hashes": 32, "num_bands": 8})),
+            ),
+        ),
+        "json" => (
+            "json",
+            IndexType::Scalar,
+            Box::new(
+                ScalarIndexParams::new("json".to_string()).with_params(&serde_json::json!({
+                    "target_index_type": "btree",
+                    "target_data_type": "Utf8",
+                    "path": "p",
+                })),
+            ),
+        ),
+        "listelement" => (
+            "items",
+            IndexType::Scalar,
+            Box::new(
+                ScalarIndexParams::new("listelement".to_string())
+                    .with_params(&serde_json::json!({"keys": ["a"]})),
+            ),
+        ),
+        #[cfg(feature = "geo")]
+        "rtree" => (
+            "geometry",
+            IndexType::RTree,
+            Box::new(ScalarIndexParams::for_builtin(BuiltinIndexType::RTree)),
+        ),
+        #[cfg(not(feature = "geo"))]
+        "rtree" => return None,
+        other => panic!("index type '{other}' has no upgrade case: add one to scalar_case"),
+    })
+}
+
+/// A segment's statistics are its plugin's: the format report sits beside
+/// them, for a segment whose statistics are of any shape.
+#[tokio::test]
+async fn the_format_report_leaves_segment_statistics_alone() {
+    let dir = TempStrDir::default();
+    let mut dataset = scalar_fixture(&dir, false).await;
+    let (column, index_type, params) = scalar_case("bitmap").unwrap();
+    dataset
+        .create_index(
+            &[column],
+            index_type,
+            Some(SCALAR.to_string()),
+            params.as_ref(),
+            false,
+        )
+        .await
+        .unwrap();
+    let segment = dataset
+        .load_indices_by_name(SCALAR)
+        .await
+        .unwrap()
+        .remove(0);
+    for payload in [
+        serde_json::json!({"format": {"codec": "plugin-v2"}}),
+        serde_json::json!(["rows", 8]),
+    ] {
+        let mut statistics = dataset
+            .index_segment_statistics(SCALAR, &[segment.uuid])
+            .await
+            .unwrap();
+        statistics[0].statistics = payload.clone();
+        let aggregated: serde_json::Value = serde_json::from_str(
+            &dataset
+                .index_statistics_from_segments(SCALAR, statistics)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(aggregated["segments"][0], payload);
+        assert_eq!(
+            aggregated["segment_formats"][0],
+            serde_json::json!({
+                "uuid": segment.uuid.to_string(),
+                "generation": 0,
+                "current_generation": 0,
+                "behind": false,
+            })
+        );
+    }
+}
+
+/// A new index type fails here until `scalar_case` says how it is upgraded.
+#[test]
+fn every_registered_index_type_has_an_upgrade_case() {
+    for plugin in crate::index::scalar::SCALAR_INDEX_PLUGIN_REGISTRY.plugin_names() {
+        scalar_case(plugin);
+    }
+}
+
+/// Two fragments of `SMALL / 2` rows.
+async fn scalar_fixture(uri: &str, stable: bool) -> Dataset {
+    let first = scalar_batch(0, SMALL);
+    Dataset::write(
+        RecordBatchIterator::new(vec![Ok(first.clone())], first.schema()),
+        uri,
+        Some(WriteParams {
+            enable_stable_row_ids: stable,
+            max_rows_per_file: SMALL / 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap()
+}
+
+async fn scalar_statistics(dataset: &Dataset) -> serde_json::Value {
+    serde_json::from_str(&dataset.index_statistics(SCALAR).await.unwrap()).unwrap()
+}
+
+/// An ordinary optimize records what it wrote: a merge copies the old
+/// segment's contents, a type that cannot merge rebuilds them from rows.
+#[rstest]
+#[case::merged("id", IndexType::BTree, 0)]
+#[case::rebuilt("text", IndexType::Fm, 1)]
+#[tokio::test]
+async fn an_optimize_records_whether_it_copied_or_rebuilt(
+    #[case] column: &str,
+    #[case] index_type: IndexType,
+    #[case] generation: u32,
+) {
+    let dir = TempStrDir::default();
+    let mut dataset = scalar_fixture(&dir, false).await;
+    dataset
+        .create_index(
+            &[column],
+            index_type,
+            Some(SCALAR.to_string()),
+            &lance_index::scalar::ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    test_generation::set(1);
+    let batch = scalar_batch(SMALL, SMALL);
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+            None,
+        )
+        .await
+        .unwrap();
+    dataset
+        .optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap();
+    let segments = dataset.load_indices_by_name(SCALAR).await.unwrap();
+    assert_eq!(
+        segments
+            .iter()
+            .map(IndexMetadata::format_generation)
+            .collect::<Vec<_>>(),
+        [generation]
+    );
+}
+
+/// A segment merge records what it wrote: a copy of its sources keeps their
+/// generation, a merge that builds from rows records the output's own.
+#[rstest]
+#[case::ngram_copied(IndexType::NGram, None, false, 0)]
+#[case::ngram_rebuilt_after_compaction(IndexType::NGram, None, true, 1)]
+#[case::fm_rebuilt(IndexType::Fm, Some(serde_json::json!({"num_segments": 2})), false, 1)]
+#[tokio::test]
+async fn a_segment_merge_records_whether_it_copied_or_rebuilt(
+    #[case] index_type: IndexType,
+    #[case] params: Option<serde_json::Value>,
+    #[case] compact: bool,
+    #[case] generation: u32,
+) {
+    use lance_index::scalar::ScalarIndexParams;
+    let dir = TempStrDir::default();
+    let mut dataset = scalar_fixture(&dir, false).await;
+    let mut index_params = ScalarIndexParams::default();
+    if let Some(params) = &params {
+        index_params = index_params.with_params(params);
+    }
+    dataset
+        .create_index(
+            &["text"],
+            index_type,
+            Some(SCALAR.to_string()),
+            &index_params,
+            false,
+        )
+        .await
+        .unwrap();
+    if compact {
+        crate::dataset::optimize::compact_files(
+            &mut dataset,
+            crate::dataset::optimize::CompactionOptions {
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    test_generation::set(1);
+    let sources = dataset.load_indices_by_name(SCALAR).await.unwrap();
+    let merged = dataset
+        .merge_existing_index_segments(sources)
+        .await
+        .unwrap();
+    assert_eq!(merged.format_generation(), generation);
+}
+
+/// A remap gives a segment a new UUID and keeps its layout, so it records
+/// the generation again; an entry carried over as-is reads as unrecorded.
+#[rstest]
+#[tokio::test]
+async fn a_remapped_segment_keeps_its_generation(#[values(false, true)] deferred: bool) {
+    let dir = TempStrDir::default();
+    let mut dataset = scalar_fixture(&dir, false).await;
+    test_generation::set(1);
+    dataset
+        .create_index(
+            &["id"],
+            IndexType::BTree,
+            Some(SCALAR.to_string()),
+            &lance_index::scalar::ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    let before = dataset.load_indices_by_name(SCALAR).await.unwrap();
+    assert_eq!(before[0].format_generation(), 1);
+
+    crate::dataset::optimize::compact_files(
+        &mut dataset,
+        crate::dataset::optimize::CompactionOptions {
+            defer_index_remap: deferred,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    if deferred {
+        crate::dataset::optimize::remapping::remap_column_index(
+            &mut dataset,
+            &["id"],
+            Some(SCALAR.to_string()),
+        )
+        .await
+        .unwrap();
+    }
+    let after = dataset.load_indices_by_name(SCALAR).await.unwrap();
+    assert_ne!(after[0].uuid, before[0].uuid);
+    assert_eq!(after[0].format_generation(), 1);
+
+    let mut carried = after[0].clone();
+    carried.uuid = uuid::Uuid::new_v4();
+    assert!(segment_is_behind(&carried));
+}
+
+/// The generation `plugin` declares for a segment it builds, and that
+/// segment's files with each one's columns and metadata keys.
+async fn layout(plugin: &str) -> (u32, String) {
+    use crate::dataset::index::LanceIndexStoreExt;
+    use lance_index::scalar::{IndexStore, lance_format::LanceIndexStore};
+    let dir = TempStrDir::default();
+    let mut dataset = scalar_fixture(&dir, false).await;
+    let (column, index_type, params) = scalar_case(plugin).unwrap();
+    dataset
+        .create_index(
+            &[column],
+            index_type,
+            Some(SCALAR.to_string()),
+            params.as_ref(),
+            false,
+        )
+        .await
+        .unwrap();
+    let segment = dataset
+        .load_indices_by_name(SCALAR)
+        .await
+        .unwrap()
+        .remove(0);
+    let store = LanceIndexStore::from_dataset_for_existing(&dataset, &segment)
+        .await
+        .unwrap();
+    let mut files = Vec::new();
+    for file in segment.files.as_ref().unwrap() {
+        // Partition numbers vary from build to build.
+        let mut entry = file.path.replace(|c: char| c.is_ascii_digit(), "N");
+        if let Ok(reader) = store.open_index_file(&file.path).await {
+            let schema = reader.schema();
+            let columns = schema
+                .fields
+                .iter()
+                .map(|field| format!("{}:{}", field.name, field.data_type()))
+                .collect::<Vec<_>>();
+            let mut keys = schema.metadata.keys().cloned().collect::<Vec<_>>();
+            keys.sort_unstable();
+            entry = format!("{entry}({})[{}]", columns.join(","), keys.join(","));
+        }
+        files.push(entry);
+    }
+    files.sort_unstable();
+    (
+        crate::index::current_format_generation(&segment),
+        files.join(" "),
+    )
+}
+
+/// The layout each index type writes, by the generation it declares. A change
+/// to what an index writes fails here: raise the type's
+/// `current_format_generation` and record the new layout beside the new number.
+/// Encodings inside a column are not seen here.
+#[rstest]
+#[case(
+    "btree",
+    0,
+    "page_data.lance(values:Int32,ids:UInt64)[] page_lookup.lance(min:Int32,max:Int32,null_count:UInt32,page_idx:UInt32)[batch_size,range_partitioned]"
+)]
+#[case(
+    "bitmap",
+    0,
+    "bitmap_page_lookup.lance(keys:Int32,bitmaps:Binary)[lance:index_stats]"
+)]
+#[case(
+    "zonemap",
+    0,
+    "zonemap.lance(min:Int32,max:Int32,null_count:UInt32,nan_count:UInt32,negative_nan_count:UInt32,fragment_id:UInt64,zone_start:UInt64,zone_length:UInt64)[null_bitmap,rows_per_zone]"
+)]
+#[case(
+    "bloomfilter",
+    0,
+    "bloomfilter.lance(fragment_id:UInt64,zone_start:UInt64,zone_length:UInt64,has_null:Boolean,bloom_filter_data:Binary)[bloomfilter_item,bloomfilter_probability,null_bitmap]"
+)]
+#[case(
+    "ngram",
+    0,
+    "ngram_postings.lance(tokens:UInt32,posting_list:Binary)[]"
+)]
+#[case(
+    "labellist",
+    0,
+    "bitmap_page_lookup.lance(keys:Int32,bitmaps:Binary)[lance:index_stats,lance:label_list_nulls]"
+)]
+#[case(
+    "inverted",
+    0,
+    "metadata.lance(deleted_fragments:Binary)[format_version,params,partitions,posting_block_size,posting_tail_codec,token_set_format] part_N_docs.lance(_rowid:UInt64,_num_tokens:UInt32)[total_tokens] part_N_invert.lance(_posting:List(LargeBinary),_max_score:Float32,_length:UInt32,_impacts:List(LargeBinary))[format_version,posting_block_size,posting_tail_codec] part_N_tokens.lance(_token_fst_bytes:LargeBinary,_token_next_id:UInt32,_token_total_length:UInt64)[]"
+)]
+#[case(
+    "fm",
+    0,
+    "part_N_fm.lance(node_id:UInt32,block_id:UInt32,words:LargeBinary,prefix_rank:UInt64,bit_len:UInt64)[alphabet_size,bwt_len,c_table,doc_start_positions,huffman_codes,num_bwt_nodes,num_sa_blocks,partition_fingerprint,row_ids,sa_sample_rate,sa_samples_len,total_wavelet_rows,tree_topology]"
+)]
+#[case(
+    "minhashlsh",
+    0,
+    "bands.lance(band_key:UInt64,doc_id:UInt32)[minhash_lsh_details,minhash_lsh_index_version,minhash_lsh_num_docs,minhash_lsh_page_rows,minhash_lsh_page_table_buffer] signatures.lance(_rowaddr:UInt64,signature:FixedSizeList(32 x UInt16))[minhash_lsh_details,minhash_lsh_index_version]"
+)]
+#[case(
+    "json",
+    0,
+    "page_data.lance(values:Utf8,ids:UInt64)[] page_lookup.lance(min:Utf8,max:Utf8,null_count:UInt32,page_idx:UInt32)[batch_size,range_partitioned]"
+)]
+#[tokio::test]
+async fn an_index_layout_changes_only_with_its_generation(
+    #[case] plugin: &str,
+    #[case] generation: u32,
+    #[case] expected: &str,
+) {
+    assert_eq!(layout(plugin).await, (generation, expected.to_string()));
+}
+
+#[rstest]
+#[case::btree("btree", "id >= 100 AND id < 300")]
+#[case::bitmap("bitmap", "id = 100")]
+#[case::zonemap("zonemap", "id >= 100 AND id < 300")]
+#[case::bloomfilter("bloomfilter", "id = 100")]
+#[case::ngram("ngram", "contains(text, 'number10')")]
+#[case::label_list("labellist", "array_has_any(labels, [3])")]
+#[case::inverted("inverted", "")]
+#[case::fm("fm", "contains(text, 'number10')")]
+// These compare a scan the index does not serve.
+#[case::minhash_lsh("minhashlsh", "id = 100")]
+#[case::json("json", "id = 100")]
+#[case::list_element("listelement", "id = 100")]
+#[case::rtree("rtree", "id = 100")]
+// A BTree segment from before details were recorded.
+#[case::btree_without_details("btree-without-details", "id >= 100 AND id < 300")]
+#[tokio::test]
+async fn behind_scalar_segments_are_rebuilt(
+    #[case] plugin: &str,
+    #[case] filter: &str,
+    #[values(false, true)] stable: bool,
+) {
+    let dir = TempStrDir::default();
+    let mut dataset = scalar_fixture(&dir, stable).await;
+    let without_details = plugin == "btree-without-details";
+    if without_details && stable {
+        // Such segments predate stable row ids.
+        return;
+    }
+    let Some((column, index_type, params)) =
+        scalar_case(if without_details { "btree" } else { plugin })
+    else {
+        return;
+    };
+    dataset
+        .create_index(
+            &[column],
+            index_type,
+            Some(SCALAR.to_string()),
+            params.as_ref(),
+            false,
+        )
+        .await
+        .unwrap();
+    let matches = async |dataset: &Dataset| {
+        let mut scan = dataset.scan();
+        if filter.is_empty() {
+            scan.full_text_search(lance_index::scalar::FullTextSearchQuery::new(
+                "group3".to_string(),
+            ))
+            .unwrap();
+        } else {
+            scan.filter(filter).unwrap();
+        }
+        scan.project(&["id"]).unwrap();
+        let mut ids = scan
+            .try_into_batch()
+            .await
+            .unwrap()
+            .column_by_name("id")
+            .unwrap()
+            .as_primitive::<Int32Type>()
+            .values()
+            .to_vec();
+        ids.sort_unstable();
+        ids
+    };
+
+    if without_details {
+        let mut indices = crate::index::loading::load_all_indices(&dataset)
+            .await
+            .unwrap()
+            .as_ref()
+            .clone();
+        indices[0].index_details = None;
+        crate::index::frag_reuse_reader::tests::persist_fixture(&mut dataset, indices).await;
+    }
+    test_generation::set(1);
+    // A segment the current writer adds beside the old one.
+    let batch = scalar_batch(SMALL, SMALL);
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+            None,
+        )
+        .await
+        .unwrap();
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    let before = scalar_statistics(&dataset).await;
+    assert_eq!(before["num_segments_behind"], 1);
+    let old = dataset.load_indices_by_name(SCALAR).await.unwrap();
+    assert_eq!(
+        old.iter()
+            .map(IndexMetadata::format_generation)
+            .collect::<Vec<_>>(),
+        [0, 1]
+    );
+    let expected = matches(&dataset).await;
+    assert!(!expected.is_empty());
+
+    // Only the old segment is rebuilt, over the fragments it covers.
+    let options = OptimizeOptions::upgrade(SMALL as u64).index_names(vec![SCALAR.to_string()]);
+    let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
+    assert_eq!(plan.tasks.len(), 1);
+    assert_eq!(plan.tasks[0].fragments, [0, 1]);
+    assert_eq!(plan.merges[0].replaces, [old[0].uuid]);
+    dataset.optimize_indices(&options).await.unwrap();
+    let new = dataset.load_indices_by_name(SCALAR).await.unwrap();
+    let after = scalar_statistics(&dataset).await;
+    assert_eq!(after["num_segments_behind"], 0);
+    assert_eq!(new.len(), old.len());
+    assert!(new.contains(&old[1]));
+    assert!(new.iter().all(|segment| segment.format_generation() == 1));
+    assert_eq!(after["num_indexed_rows"], before["num_indexed_rows"]);
+    assert_eq!(after["num_unindexed_rows"], 0);
+    assert_eq!(matches(&dataset).await, expected);
+}
+
+#[rstest]
+#[case::btree("id", IndexType::BTree, true)]
+#[case::fm("text", IndexType::Fm, false)]
+#[tokio::test]
+async fn a_scalar_upgrade_splits_only_where_the_type_merges(
+    #[case] column: &str,
+    #[case] index_type: IndexType,
+    #[case] merges: bool,
+) {
+    let dir = TempStrDir::default();
+    let mut dataset = scalar_fixture(&dir, false).await;
+    dataset
+        .create_index(
+            &[column],
+            index_type,
+            Some(SCALAR.to_string()),
+            &lance_index::scalar::ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    test_generation::set(1);
+    // Each task may read one of the segment's two fragments.
+    let options = OptimizeOptions::upgrade(u64::MAX).max_rows_per_task(Some(SMALL as u64 / 2));
+    let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
+    assert_eq!(
+        plan.tasks
+            .iter()
+            .map(|task| task.fragments.clone())
+            .collect::<Vec<_>>(),
+        if merges {
+            vec![vec![0], vec![1]]
+        } else {
+            vec![vec![0, 1]]
+        }
+    );
+    dataset.optimize_indices(&options).await.unwrap();
+    let statistics = scalar_statistics(&dataset).await;
+    assert_eq!(statistics["num_segments"], 1);
+    assert_eq!(statistics["num_segments_behind"], 0);
+    assert_eq!(statistics["num_unindexed_rows"], 0);
+    assert_eq!(
+        dataset
+            .count_rows(Some("id = 100".to_string()))
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+/// A clone's segment in its source table is rebuilt into the clone.
+#[tokio::test]
+async fn a_segment_of_the_source_table_is_upgraded() {
+    let dir = TempStrDir::default();
+    let mut source = scalar_fixture(&format!("{}/source", dir.as_str()), false).await;
+    source
+        .create_index(
+            &["id"],
+            IndexType::BTree,
+            Some(SCALAR.to_string()),
+            &lance_index::scalar::ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    let mut dataset = source
+        .shallow_clone(
+            &format!("{}/clone", dir.as_str()),
+            source.version_id(),
+            None,
+        )
+        .await
+        .unwrap();
+    let old = dataset.load_indices_by_name(SCALAR).await.unwrap();
+    assert!(old[0].base_id.is_some());
+    test_generation::set(1);
+    dataset
+        .optimize_indices(&OptimizeOptions::upgrade(1))
+        .await
+        .unwrap();
+    let new = dataset.load_indices_by_name(SCALAR).await.unwrap();
+    assert_eq!(new.len(), 1);
+    assert_eq!((new[0].base_id, new[0].format_generation()), (None, 1));
+    assert_eq!(
+        dataset
+            .count_rows(Some("id >= 100 AND id < 200".to_string()))
+            .await
+            .unwrap(),
+        100
+    );
+}
+
+/// A segment in the v1 file format has no model to keep: it is retrained.
+#[tokio::test]
+async fn a_legacy_vector_segment_is_upgraded() {
+    use crate::index::vector::ivf::v2::tests::build_legacy_v1_segment;
+    let dataset = lance_datagen::gen_batch()
+        .col(
+            "vector",
+            lance_datagen::array::rand_vec::<arrow_array::types::Float32Type>(
+                lance_datagen::Dimension::from(8),
+            ),
+        )
+        .into_dataset(
+            "memory://",
+            FragmentCount::from(2),
+            FragmentRowCount::from(128),
+        )
+        .await
+        .unwrap();
+    let segment = build_legacy_v1_segment(&dataset, MetricType::L2, vec![0, 1]).await;
+    let mut dataset = dataset;
+    dataset
+        .commit_existing_index_segments("shared", "vector", vec![segment])
+        .await
+        .unwrap();
+    test_generation::set(1);
+    dataset
+        .optimize_indices(&OptimizeOptions::upgrade(1))
+        .await
+        .unwrap();
+    let new = dataset.load_indices_by_name("shared").await.unwrap();
+    assert_eq!(new.len(), 1);
+    assert_eq!(new[0].format_generation(), 1);
+    assert_eq!(
+        new[0].fragment_bitmap.as_ref().unwrap(),
+        dataset.table_state.fragment_bitmap.as_ref()
+    );
+    let query = Float32Array::from(vec![0.5; 8]);
+    let hits = dataset
+        .scan()
+        .nearest("vector", &query, 10)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(hits.num_rows(), 10);
+}
+
+#[rstest]
+#[case("btree")]
+#[case("json")]
+#[tokio::test]
+async fn segments_that_cannot_sit_beside_rebuilt_ones_are_upgraded_together(#[case] plugin: &str) {
+    let dir = TempStrDir::default();
+    let mut dataset = scalar_fixture(&dir, true).await;
+    let (column, index_type, params) = scalar_case(plugin).unwrap();
+    let mut segments = Vec::new();
+    for fragment in 0..2 {
+        let segment = CreateIndexBuilder::new(&mut dataset, &[column], index_type, params.as_ref())
+            .name(SCALAR.to_string())
+            .fragments(vec![fragment])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        // Written before the type moved to row addresses.
+        segments.push(crate::utils::test::as_legacy_row_id_segment(segment));
+    }
+    dataset
+        .commit_existing_index_segments(SCALAR, column, segments)
+        .await
+        .unwrap();
+    let old = dataset.load_indices_by_name(SCALAR).await.unwrap();
+    assert!(old.iter().all(|segment| !segment.results_are_row_addrs()));
+    test_generation::set(1);
+
+    // The budget fits one segment, but every segment is rebuilt, each into
+    // its own output.
+    let options = OptimizeOptions::upgrade(SMALL as u64 / 2);
+    let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
+    assert_eq!(
+        plan.tasks
+            .iter()
+            .map(|task| task.fragments.clone())
+            .collect::<Vec<_>>(),
+        [[0], [1]]
+    );
+    assert_eq!(
+        plan.merges
+            .iter()
+            .map(|merge| merge.replaces.clone())
+            .collect::<Vec<_>>(),
+        [[old[0].uuid], [old[1].uuid]]
+    );
+    // Results that keep one of the segments cannot be committed.
+    let mut results = Vec::new();
+    for (task, merge) in plan.tasks.iter().zip(&plan.merges) {
+        let built = task.execute(&dataset).await.unwrap().unwrap();
+        results.push(merge.execute(&dataset, &[built]).await.unwrap().unwrap());
+    }
+    let error = commit_optimize_indices(&mut dataset, vec![results[0].clone()], &options)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("together"), "{error}");
+    commit_optimize_indices(&mut dataset, results, &options)
+        .await
+        .unwrap();
+    let new = dataset.load_indices_by_name(SCALAR).await.unwrap();
+    assert_eq!(
+        new.iter()
+            .map(|segment| segment.fragment_bitmap.clone().unwrap())
+            .collect::<Vec<_>>(),
+        old.iter()
+            .map(|segment| segment.fragment_bitmap.clone().unwrap())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        new.iter()
+            .all(|segment| segment.results_are_row_addrs() && segment.format_generation() == 1)
+    );
+    assert_eq!(scalar_statistics(&dataset).await["num_segments_behind"], 0);
+    assert_eq!(
+        dataset
+            .count_rows(Some("id >= 100 AND id < 200".to_string()))
+            .await
+            .unwrap(),
+        100
+    );
 }

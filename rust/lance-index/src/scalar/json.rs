@@ -84,6 +84,8 @@ pub const JSON_ROW_ID_DOMAIN_VERSION: u32 = 0;
 pub const JSON_ROW_ADDR_DOMAIN_VERSION: u32 = 1;
 
 const JSON_INDEX_VERSION: u32 = JSON_ROW_ADDR_DOMAIN_VERSION;
+/// The generation of what the JSON index writes around its target index.
+const JSON_FORMAT_GENERATION: u32 = 0;
 
 /// Memory budget for batches retained while looking for the first non-null value.
 /// The current batch and the spill I/O buffers are additional.
@@ -1786,6 +1788,19 @@ impl ScalarIndexPlugin for JsonIndexPlugin {
     fn attach_registry(&self, registry: Arc<IndexPluginRegistry>) {
         let mut reg_ref = self.registry.lock().unwrap();
         *reg_ref = Some(registry);
+    }
+
+    fn current_format_generation(&self, index_details: &prost_types::Any) -> u32 {
+        // The files are the target index's, so its generation counts too.
+        let target = crate::pb::JsonIndexDetails::decode(index_details.value.as_slice())
+            .ok()
+            .and_then(|details| details.target_details)
+            .and_then(|target| {
+                let registry = self.registry().ok()?;
+                let plugin = registry.get_plugin_by_details(&target).ok()?;
+                Some(plugin.current_format_generation(&target))
+            });
+        JSON_FORMAT_GENERATION + target.unwrap_or(0)
     }
 
     fn version(&self) -> u32 {

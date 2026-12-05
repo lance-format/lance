@@ -319,6 +319,109 @@ pub(crate) fn index_is_usable(index: &IndexMetadata) -> bool {
         && index_has_supported_field_dependencies(index)
 }
 
+/// The format generation this build writes for a segment of `segment`'s index.
+///
+/// A scalar type answers through
+/// [`ScalarIndexPlugin::current_format_generation`](lance_index::scalar::registry::ScalarIndexPlugin::current_format_generation);
+/// vector indices are at generation 0. A segment of a type this build has no
+/// plugin for is never behind.
+pub fn current_format_generation(segment: &IndexMetadata) -> u32 {
+    #[cfg(test)]
+    if let Some(generation) = test_generation::get(segment) {
+        return generation;
+    }
+    match &segment.index_details {
+        Some(details) if !super::vector::details::is_vector_details_type(&details.type_url) => {
+            IndexDetails(details.clone())
+                .get_plugin()
+                .map_or(segment.format_generation(), |plugin| {
+                    plugin.current_format_generation(details)
+                })
+        }
+        Some(details) => vector_format_generation(Some(details)),
+        // BTree segments from before details were recorded.
+        None if segment_has_btree_details(segment) => {
+            let details =
+                prost_types::Any::from_msg(&lance_index::pbold::BTreeIndexDetails::default())
+                    .expect("an empty message encodes");
+            IndexDetails(std::sync::Arc::new(details.clone()))
+                .get_plugin()
+                .map_or(0, |plugin| plugin.current_format_generation(&details))
+        }
+        None if segment_has_vector_details(segment) => vector_format_generation(None),
+        None => 0,
+    }
+}
+
+/// The generation of a vector segment, by how it stores its vectors. The
+/// match has no catch-all, so a new kind does not compile until it is given
+/// one. A segment that does not record its kind is behind once any kind is.
+fn vector_format_generation(details: Option<&prost_types::Any>) -> u32 {
+    use lance_index::pb::vector_index_details::Compression;
+    const FLAT: u32 = 0;
+    const PQ: u32 = 0;
+    const SQ: u32 = 0;
+    const RQ: u32 = 0;
+    let compression = details
+        .and_then(|details| super::vector::details::decode_vector_details(details).ok())
+        .flatten()
+        .and_then(|details| details.compression);
+    match compression {
+        None => [FLAT, PQ, SQ, RQ].into_iter().max().unwrap_or(0),
+        Some(Compression::Flat(_)) => FLAT,
+        Some(Compression::Pq(_)) => PQ,
+        Some(Compression::Sq(_)) => SQ,
+        Some(Compression::Rq(_)) => RQ,
+    }
+}
+
+/// Whether the current writer would produce a newer layout for `segment`.
+pub fn segment_is_behind(segment: &IndexMetadata) -> bool {
+    segment.format_generation() < current_format_generation(segment)
+}
+
+/// The generation of a segment that copies the contents of `sources`.
+pub(crate) fn merged_format_generation<'a>(
+    sources: impl IntoIterator<Item = &'a IndexMetadata>,
+) -> u32 {
+    sources
+        .into_iter()
+        .map(|source| {
+            source
+                .format_generation()
+                .min(current_format_generation(source))
+        })
+        .min()
+        .unwrap_or(0)
+}
+
+/// Lets a test advance the generation its own thread writes.
+#[cfg(test)]
+pub(crate) mod test_generation {
+    use std::cell::Cell;
+
+    thread_local! {
+        static GENERATION: Cell<Option<u32>> = const { Cell::new(None) };
+        static VERSIONED: Cell<Option<(i32, u32)>> = const { Cell::new(None) };
+    }
+
+    pub(crate) fn set(generation: u32) {
+        GENERATION.set(Some(generation));
+    }
+
+    /// As [`set`], for segments of one `index_version` only.
+    pub(crate) fn set_for_version(index_version: i32, generation: u32) {
+        VERSIONED.set(Some((index_version, generation)));
+    }
+
+    pub(super) fn get(segment: &lance_table::format::IndexMetadata) -> Option<u32> {
+        match VERSIONED.get() {
+            Some((version, generation)) if version == segment.index_version => Some(generation),
+            _ => GENERATION.get(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,5 +470,38 @@ mod tests {
                 .ok()
                 .map(|plugin| plugin.version()),
         );
+    }
+
+    #[test]
+    fn test_only_segments_this_build_writes_can_be_behind() {
+        let mut segment = lance_table::format::IndexMetadata {
+            uuid: uuid::Uuid::new_v4(),
+            fields: vec![0],
+            covering_fields: vec![],
+            name: "idx".to_string(),
+            dataset_version: 1,
+            fragment_bitmap: None,
+            index_details: Some(std::sync::Arc::new(
+                prost_types::Any::from_msg(&lance_index::pbold::BTreeIndexDetails::default())
+                    .unwrap(),
+            )),
+            index_version: 0,
+            created_at: None,
+            base_id: None,
+            files: None,
+            clustering_id: None,
+            metadata: Default::default(),
+        };
+        assert_eq!(current_format_generation(&segment), 0);
+        assert!(!segment_is_behind(&segment));
+        test_generation::set(2);
+        assert!(segment_is_behind(&segment));
+        segment.set_format_generation(1);
+        assert_eq!(merged_format_generation([&segment]), 1);
+        // Written by a newer build: not behind, and a copy is no newer than
+        // what this build writes.
+        segment.set_format_generation(3);
+        assert!(!segment_is_behind(&segment));
+        assert_eq!(merged_format_generation([&segment]), 2);
     }
 }

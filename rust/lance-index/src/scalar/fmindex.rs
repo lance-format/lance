@@ -2319,6 +2319,10 @@ impl ScalarIndexPlugin for FMIndexPlugin {
         // Patterns containing spaces can match NUL values normalized during indexing.
         false
     }
+    fn current_format_generation(&self, _index_details: &prost_types::Any) -> u32 {
+        0
+    }
+
     fn version(&self) -> u32 {
         FMINDEX_INDEX_VERSION
     }
