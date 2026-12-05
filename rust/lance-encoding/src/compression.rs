@@ -45,7 +45,10 @@ use crate::{
     encodings::{
         logical::primitive::{
             fullzip::PerValueCompressor,
-            miniblock::{MAX_MINIBLOCK_VALUES, MiniBlockCompressionContext, MiniBlockCompressor},
+            miniblock::{
+                MAX_MINIBLOCK_VALUES, MiniBlockCompressed, MiniBlockCompressionContext,
+                MiniBlockCompressor,
+            },
         },
         physical::{
             alp::{AlpMiniBlockDecompressor, AlpMiniBlockEncoder, should_use_alp},
@@ -236,6 +239,52 @@ fn try_bss_for_mini_block(
     None
 }
 
+#[derive(Debug)]
+struct AlpWithFallbackCompressor {
+    alp: AlpMiniBlockEncoder,
+    fallback: Box<dyn MiniBlockCompressor>,
+    compare_fallback: bool,
+}
+
+impl AlpWithFallbackCompressor {
+    fn total_cost(compressed: &MiniBlockCompressed) -> usize {
+        let payload: usize = compressed.data.iter().map(|b| b.len()).sum();
+        payload.saturating_add(compressed.chunks.len().saturating_mul(8))
+    }
+}
+
+impl MiniBlockCompressor for AlpWithFallbackCompressor {
+    fn compress(
+        &self,
+        context: MiniBlockCompressionContext,
+        page: DataBlock,
+    ) -> Result<(MiniBlockCompressed, CompressiveEncoding)> {
+        let DataBlock::FixedWidth(data) = page else {
+            return Err(Error::invalid_input(
+                "ALP encoding only supports FixedWidth data blocks",
+            ));
+        };
+        if data.num_values == 0 {
+            return self.alp.compress(context, DataBlock::FixedWidth(data));
+        }
+        let Some(alp_encoded) =
+            self.alp
+                .try_compress_rows(&data, AlpMiniBlockEncoder::VALUES_PER_CHUNK as usize, 1)?
+        else {
+            return self.fallback.compress(context, DataBlock::FixedWidth(data));
+        };
+        if self.compare_fallback {
+            let fallback_encoded = self
+                .fallback
+                .compress(context, DataBlock::FixedWidth(data))?;
+            if Self::total_cost(&fallback_encoded.0) < Self::total_cost(&alp_encoded.0) {
+                return Ok(fallback_encoded);
+            }
+        }
+        Ok(alp_encoded)
+    }
+}
+
 fn try_alp_for_mini_block(
     field: &Field,
     data: &FixedWidthDataBlock,
@@ -259,11 +308,47 @@ fn try_alp_for_mini_block(
     if !should_use_alp(data, mode) {
         return None;
     }
-    match (field.data_type(), data.bits_per_value) {
-        (DataType::Float32, 32) => Some(Box::new(AlpMiniBlockEncoder::new(32))),
-        (DataType::Float64, 64) => Some(Box::new(AlpMiniBlockEncoder::new(64))),
-        _ => None,
+    let alp = match (field.data_type(), data.bits_per_value) {
+        (DataType::Float32, 32) => AlpMiniBlockEncoder::new(32),
+        (DataType::Float64, 64) => AlpMiniBlockEncoder::new(64),
+        _ => return None,
+    };
+
+    if mode == AlpMode::Auto
+        && params.bss != Some(BssMode::On)
+        && let Some((rle_compressor, rle_bytes)) =
+            try_child_rle_for_mini_block_with_estimate(data, params)
+    {
+        // Non-constant 1024-value ALP chunks require >= 1 bit/value plus packet headers,
+        // and constant 1024-value chunks use U16 RLE (6-10B) < ALP packet header (12-20B).
+        // When RLE is already < 1 bit/value on a full chunk+, skip the ALP scan outright.
+        if data.num_values >= AlpMiniBlockEncoder::VALUES_PER_CHUNK
+            && rle_bytes < (data.num_values as u128) / 8
+        {
+            return Some(rle_compressor);
+        }
+        return Some(Box::new(AlpWithFallbackCompressor {
+            alp,
+            fallback: rle_compressor,
+            compare_fallback: true,
+        }));
     }
+
+    let fallback = try_bss_for_mini_block(data, params)
+        .or_else(|| try_child_rle_for_mini_block(data, params))
+        .or_else(|| {
+            try_bitpack_for_mini_block_with_target(
+                &DataBlock::FixedWidth(data.clone()),
+                params,
+                BitpackWidths::WithU128,
+            )
+        })
+        .unwrap_or_else(|| Box::new(ValueEncoder::default()));
+    Some(Box::new(AlpWithFallbackCompressor {
+        alp,
+        fallback,
+        compare_fallback: false,
+    }))
 }
 
 pub(crate) fn rle_is_applicable(
@@ -295,8 +380,8 @@ pub(crate) fn rle_is_applicable(
     Some((data.num_values as u128) * (type_size as u128))
 }
 
-/// Every run yields at least one RLE entry, and every entry stores one value and
-/// at least one length byte, so `RunCount` bounds the RLE payload from below.
+/// Lower bound for RLE with flat children. Each run stores at least one
+/// full-width value and one length byte.
 pub(crate) fn rle_payload_lower_bound(data: &FixedWidthDataBlock) -> u128 {
     let run_count = data.expect_single_stat::<UInt64Type>(Stat::RunCount);
     rle_encoded_size_from_entries(run_count, data.bits_per_value, RunLengthWidth::U8)
@@ -386,7 +471,24 @@ fn try_child_rle_for_mini_block(
     data: &FixedWidthDataBlock,
     params: &CompressionFieldParams,
 ) -> Option<Box<dyn MiniBlockCompressor>> {
+    try_child_rle_for_mini_block_with_estimate(data, params).map(|(compressor, _)| compressor)
+}
+
+fn try_child_rle_for_mini_block_with_estimate(
+    data: &FixedWidthDataBlock,
+    params: &CompressionFieldParams,
+) -> Option<(Box<dyn MiniBlockCompressor>, u128)> {
     let raw_bytes = rle_is_applicable(data, params)?;
+    let child_compression = rle_child_compression_config(params);
+    if child_compression.is_none() {
+        #[cfg(feature = "bitpacking")]
+        let lower_bound = RleEncoder::bitpacked_payload_lower_bound(data);
+        #[cfg(not(feature = "bitpacking"))]
+        let lower_bound = rle_payload_lower_bound(data);
+        if !rle_beats_raw_and_bitpacking(data, lower_bound, raw_bytes) {
+            return None;
+        }
+    }
     // Plain u8 runs retain full blocks. Composite RLE uses smaller blocks to
     // bound child materialization during random reads; estimate both in one pass.
     let (run_length_width, estimated_bytes, max_values) = select_miniblock_run_length_width(
@@ -395,7 +497,6 @@ fn try_child_rle_for_mini_block(
         (*MAX_MINIBLOCK_VALUES).min(2048),
     )
     .ok()?;
-    let child_compression = rle_child_compression_config(params);
     let encoder = RleEncoder::with_child_encoding(
         run_length_width,
         child_compression,
@@ -429,7 +530,12 @@ fn try_child_rle_for_mini_block(
         estimated_bytes
     };
 
-    rle_beats_raw_and_bitpacking(data, selected_bytes, raw_bytes).then(|| Box::new(encoder) as _)
+    rle_beats_raw_and_bitpacking(data, selected_bytes, raw_bytes).then(|| {
+        (
+            Box::new(encoder) as Box<dyn MiniBlockCompressor>,
+            selected_bytes,
+        )
+    })
 }
 
 fn rle_child_compression_config(params: &CompressionFieldParams) -> Option<CompressionConfig> {
@@ -3853,6 +3959,39 @@ mod tests {
                 .unwrap(),
             Compression::Flat(_)
         ));
+    }
+
+    #[test]
+    #[cfg(feature = "bitpacking")]
+    fn test_rle_miniblock_keeps_bitpacked_run_lengths_for_full_width_floats() {
+        // Repeat one value every eight rows. With flat children the length bytes
+        // would outweigh the savings from the short runs.
+        let values = arrow_array::Float32Array::from_iter_values((0..1024_usize).map(|index| {
+            let value_index = index - usize::from(index % 8 == 1);
+            -1.0 - value_index as f32
+        }));
+        let data = DataBlock::from_array(values);
+        let raw_bytes = data.data_size();
+
+        let compressor = try_child_rle_miniblock(&data, &CompressionFieldParams::default())
+            .expect("RLE with bitpacked lengths should beat raw float values");
+        let (compressed, encoding) = compressor.compress(miniblock_context(), data).unwrap();
+        let rle = expect_rle_encoding(&encoding);
+        assert!(matches!(
+            rle.values.as_ref().unwrap().compression.as_ref().unwrap(),
+            Compression::Flat(_)
+        ));
+        assert!(matches!(
+            rle.run_lengths
+                .as_ref()
+                .unwrap()
+                .compression
+                .as_ref()
+                .unwrap(),
+            Compression::OutOfLineBitpacking(_)
+        ));
+        let compressed_bytes: u64 = compressed.data.iter().map(|buf| buf.len() as u64).sum();
+        assert!(compressed_bytes < raw_bytes);
     }
 
     #[test]

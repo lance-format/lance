@@ -30,7 +30,7 @@ use lance_core::utils::tempfile::TempStrDir;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::{
-    Language,
+    InvertedListFormatVersion, Language,
     query::{MatchQuery, Operator},
     tokenizer::InvertedIndexParams,
 };
@@ -3180,6 +3180,57 @@ async fn test_fts_large_tie_pagination_across_query_shapes(
         );
     }
     assert_eq!(pages, vec![0, 1, 2]);
+}
+
+#[tokio::test]
+async fn test_fts_v3_multi_match_tie_pagination_follows_row_id_order() {
+    let dir = TempStrDir::default();
+    let ds = write_fts_dataset(
+        &dir,
+        combined_fields_batch((0..300).collect(), vec!["alpha"; 300], vec!["beta"; 300]),
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await;
+    // Move row id 0 to the end of address order without changing its score.
+    let updated = crate::dataset::UpdateBuilder::new(Arc::new(ds))
+        .update_where("id = 0")
+        .unwrap()
+        .set("title", "'alpha'")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    let mut ds = updated.new_dataset.as_ref().clone();
+    let params = combined_fields_test_params().format_version(InvertedListFormatVersion::V3);
+    create_inverted_indices(&mut ds, &["title", "body"], &params).await;
+
+    let query =
+        MultiMatchQuery::try_new("alpha".into(), vec!["title".into(), "body".into()]).unwrap();
+    // Exercise page depths where a bounded WAND completion can or cannot see
+    // the whole tie before truncating its candidates.
+    let offsets = [0, 1, 2, 170, 171, 172];
+    let mut pages = Vec::with_capacity(offsets.len());
+    for offset in offsets {
+        let batch = ds
+            .scan()
+            .project(&["id"])
+            .unwrap()
+            .full_text_search(FullTextSearchQuery::new_query(query.clone().into()))
+            .unwrap()
+            .limit(Some(1), Some(i64::from(offset)))
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(batch.num_rows(), 1, "page at offset {offset}");
+        pages.push(batch["id"].as_primitive::<Int32Type>().value(0));
+    }
+    assert_eq!(pages, offsets);
 }
 
 /// The identity column in `docs.lance` has to be named for the domain the

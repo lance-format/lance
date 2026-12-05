@@ -39,7 +39,7 @@ pub(super) use bounds::{
     CompetitiveFloorMode, outward_f32_upper_bound, score_sum_upper_bound,
     score_sum_upper_bound_factor,
 };
-pub(super) use cursor::WandCursor;
+pub(super) use cursor::{SingleTermCursor, WandCursor};
 pub use doc_source::DocCandidate;
 // The pre-split `wand::` paths for these two stay valid (issue #10060) even
 // though only `doc_source` itself and the tests name them, so a plain lib build

@@ -1464,9 +1464,9 @@ mod tests {
         CachedPage, CachedPageData, PageCacheView, PageDataCacheKey, SimpleAllNullScheduler,
         StructuralPageScheduler,
     };
-    use crate::encodings::physical::block::{
-        CompressedBufferEncoder, CompressionConfig, CompressionScheme,
-    };
+    use crate::encodings::physical::binary::VariableDecoder;
+    #[cfg(any(feature = "zstd", feature = "lz4"))]
+    use crate::encodings::physical::block::CompressionScheme;
     use crate::format::metadata;
     use crate::repdef::{CompositeRepDefUnraveler, DefinitionInterpretation, RepDefUnraveler};
     use crate::testing::SimulatedScheduler;
@@ -1683,17 +1683,14 @@ mod tests {
 
     #[test]
     fn test_variable_fullzip_plan_rejects_bad_offsets_and_nonzero_start() {
-        let none_encoder = Arc::new(
-            CompressedBufferEncoder::try_new(CompressionConfig::new(CompressionScheme::None, None))
-                .unwrap(),
-        );
+        let raw_decoder = Arc::new(VariableDecoder::default());
         for offsets in [
             vec![0_u32, 3],
             vec![0_u32, 3, 3, 3, 3],
             vec![1_u32, 3, 3, 3],
         ] {
             let task = variable_bridge_raw_task(
-                none_encoder.clone(),
+                raw_decoder.clone(),
                 b"abc".to_vec(),
                 LanceBuffer::reinterpret_vec(offsets),
                 32,
@@ -1705,9 +1702,9 @@ mod tests {
 
         let composite = StructuralCompositeDecodeArrayTask {
             tasks: vec![
-                variable_bridge_test_page("left", 32, Some(CompressionScheme::None)),
+                variable_bridge_test_page("left", 32, None),
                 variable_bridge_raw_task(
-                    none_encoder,
+                    raw_decoder,
                     b"xxright".to_vec(),
                     LanceBuffer::reinterpret_vec(vec![2_u32, 7, 7, 7]),
                     32,
@@ -1737,15 +1734,21 @@ mod tests {
             should_validate: true,
             data_type: data_type.clone(),
         });
-        let plan = task.variable_decode_plan().map(|(plan, _)| plan);
-        assert_eq!(plan.is_some(), compress_second_page);
-        if let Some(plan) = plan {
-            assert_eq!(plan.num_values, 6);
-            assert_eq!(plan.decompressed_bytes, 6);
-            assert_eq!(plan.bits_per_offset, bits_per_offset);
-        }
+        let (plan, page_plans) = task
+            .variable_decode_plan()
+            .expect("valid FullZip pages should bridge");
+        assert_eq!(
+            plan,
+            VariablePageDecodePlan {
+                num_values: 6,
+                decompressed_bytes: 6,
+                bits_per_offset,
+            }
+        );
+        assert_eq!(page_plans, [(3, 4), (3, 2)]);
 
-        let result = task.decode().unwrap().array;
+        let result = task.decode().unwrap();
+        assert_eq!(result.data_size, 6 + 7 * u64::from(bits_per_offset / 8));
         let expected = StringArray::from(vec![
             Some("left"),
             None,
@@ -1755,7 +1758,12 @@ mod tests {
             Some(""),
         ]);
         let expected = arrow_cast::cast(&expected, &data_type).unwrap();
-        assert_eq!(result.as_ref(), expected.as_ref());
+        assert_eq!(result.array.as_ref(), expected.as_ref());
+        assert_eq!(
+            result.array.to_data().buffers()[0],
+            expected.to_data().buffers()[0],
+            "rebased offsets"
+        );
     }
 
     #[cfg(feature = "zstd")]
@@ -1800,6 +1808,7 @@ mod tests {
         #[case::binary(DataType::Binary, 32, true)]
         #[case::large_binary(DataType::LargeBinary, 64, true)]
         #[case::mixed_compression(DataType::Utf8, 32, false)]
+        #[case::mixed_large_binary(DataType::LargeBinary, 64, false)]
         fn test_variable_fullzip_page_bridging(
             #[case] data_type: DataType,
             #[case] bits_per_offset: u8,
@@ -2016,6 +2025,7 @@ mod tests {
         #[case::binary(DataType::Binary, 32, true)]
         #[case::large_binary(DataType::LargeBinary, 64, true)]
         #[case::mixed_compression(DataType::Utf8, 32, false)]
+        #[case::mixed_large_binary(DataType::LargeBinary, 64, false)]
         fn test_variable_fullzip_page_bridging(
             #[case] data_type: DataType,
             #[case] bits_per_offset: u8,
