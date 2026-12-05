@@ -56,5 +56,6 @@ plugins:
 
 hooks:
   - hooks/pmc_roster.py
+  - hooks/contributor_links.py
 
 copyright: © 2025 Lance Format. All rights reserved.

@@ -1,0 +1,94 @@
+"""Tests for the contributor cards: the data build and the roster links."""
+
+import importlib.util
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+DOCS_DIR = Path(__file__).resolve().parents[1]
+
+
+def _load(name, path):
+    spec = importlib.util.spec_from_file_location(name, DOCS_DIR / path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+cards = _load("contributor_cards", "scripts/contributor_cards.py")
+links = _load("contributor_links", "hooks/contributor_links.py")
+
+
+def commit(files, subject="fix: something", repo=cards.REPO):
+    return {"files": files, "subject": subject, "repo": repo}
+
+
+class ClassifyTests(unittest.TestCase):
+    def test_area_follows_the_crate_not_the_bindings(self):
+        area, place = cards.classify(
+            commit(["rust/lance-index/src/ivf.rs", "python/python/lance/indices.py"])
+        )
+        self.assertEqual((area, place), ("index", "index"))
+
+    def test_docs_and_ci_commits(self):
+        self.assertEqual(cards.classify(commit(["docs/src/guide.md"], "docs: typo"))[0], "docs")
+        self.assertEqual(cards.classify(commit([".github/workflows/ci.yml"], "ci: bump"))[0], "infra")
+
+    def test_scope_names_the_place(self):
+        area, place = cards.classify(commit(["rust/lance-index/src/fts.rs"], "feat(fts): faster"))
+        self.assertEqual((area, place), ("index", "fts"))
+
+    def test_subprojects_land_by_repository(self):
+        self.assertEqual(cards.classify(commit(["src/lib.rs"], repo="lance-spark")), ("integrations", "spark"))
+        self.assertEqual(cards.classify(commit(["src/lib.rs"], repo="lance-c")), ("bindings", "c"))
+        self.assertEqual(cards.classify(commit(["README.md"], repo="lance-spark"))[0], "docs")
+
+
+class IdentityTests(unittest.TestCase):
+    def test_name_keys_ignore_spacing_and_order(self):
+        self.assertTrue(cards.name_keys("Yang Jie") & cards.name_keys("YangJie"))
+        self.assertTrue(cards.name_keys("Jie Yang") & cards.name_keys("Yang Jie"))
+
+    def test_people_merge_emails_by_name_and_noreply_login(self):
+        people = cards.People({"wjones127": "pmc"}, {"wjones127": {"name": "Will Jones"}}, {})
+        a = people.get("Will Jones", "will@example.com")
+        b = people.get("Will Jones", "12345+wjones127@users.noreply.github.com")
+        self.assertIs(a, b)
+        self.assertEqual(a["login"], "wjones127")
+
+
+class SubprojectTests(unittest.TestCase):
+    def test_reads_both_subproject_tables(self):
+        names = [name for name, _ in cards.subprojects()]
+        self.assertIn("lance-spark", names)   # Subprojects
+        self.assertIn("lance-trino", names)   # Incubating Subprojects
+        self.assertNotIn("lance", names)
+
+
+class RosterLinkTests(unittest.TestCase):
+    def test_handles_in_the_roster_link_to_cards(self):
+        markdown = "\n".join([
+            "# PMC",
+            "## Roster",
+            "| Name | GitHub Handle | Affiliation |",
+            "|------|---------------|-------------|",
+            "| Will Jones | wjones127 | LanceDB |",
+            "",
+            "## Becoming a PMC Member",
+            "| a | b |",
+        ])
+        page = SimpleNamespace(file=SimpleNamespace(src_uri="community/pmc.md"))
+        out = links.on_page_markdown(markdown, page, {}, None)
+        self.assertIn("[wjones127](../contributors/?c=wjones127)", out)
+        self.assertIn("?tier=pmc#roster", out)
+        self.assertIn("| a | b |", out)   # tables outside the roster are left alone
+
+    def test_other_pages_are_untouched(self):
+        page = SimpleNamespace(file=SimpleNamespace(src_uri="community/voting.md"))
+        self.assertEqual(links.on_page_markdown("| x | y |", page, {}, None), "| x | y |")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,43 @@
+{% extends "main.html" %}
+
+{#- Contributors: a normal docs page (sidebar, article, "On this page") whose
+    Roster section holds the contributor cards. The page text lives in
+    src/community/contributors.md; this template only adds the card view and
+    the assets. Data: community/contributors.json, built by
+    docs/scripts/contributor_cards.py. -#}
+
+{% block container %}
+  <link rel="stylesheet" href="{{ 'assets/contributors.css' | url }}">
+  {{ super() }}
+
+  <dialog class="lc-modal" data-lc-modal aria-label="Contributor card">
+    <div class="lc-modal__inner">
+      <button class="lc-modal__close" type="button" data-lc-close aria-label="Close">Esc</button>
+      <div class="lc-stage" data-lc-stage>
+        <div class="lc-flip" data-lc-flip>
+          <canvas class="lc-face lc-face--front" data-lc-front></canvas>
+          <canvas class="lc-face lc-face--back" data-lc-back></canvas>
+        </div>
+      </div>
+      <div class="lc-modal__hint">
+        <span>Click the card to turn it over</span>
+        <a href="#changes" data-lc-changes-link></a>
+      </div>
+      <div class="lc-actions">
+        <button class="ld-btn ld-btn--primary ld-btn--lg" type="button" data-lc-save>Save image</button>
+        <button class="ld-btn ld-btn--outline ld-btn--lg" type="button" data-lc-save-card hidden>Save collectible card</button>
+        <button class="ld-btn ld-btn--outline ld-btn--lg" type="button" data-lc-copy>Copy link</button>
+        <a class="ld-btn ld-btn--outline ld-btn--lg" target="_blank" rel="noopener" data-lc-share>Share on X</a>
+        <a class="ld-btn ld-btn--outline ld-btn--lg" target="_blank" rel="noopener" data-lc-linkedin>Share on LinkedIn</a>
+      </div>
+      <section class="lc-changes" id="changes">
+        <h3 data-lc-changes-title></h3>
+        <ol data-lc-changes></ol>
+        <a class="lc-changes__more" target="_blank" rel="noopener" data-lc-changes-more></a>
+      </section>
+    </div>
+  </dialog>
+
+  <script>window.LC_DATA = "{{ 'community/contributors.json' | url }}"; window.LC_LOGO = "{{ 'logo/wide.png' | url }}";</script>
+  <script src="{{ 'assets/contributors.js' | url }}" defer></script>
+{% endblock %}
