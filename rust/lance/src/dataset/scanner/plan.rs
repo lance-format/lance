@@ -13,6 +13,7 @@
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use arrow_array::{Array, Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema, SchemaRef, SortOptions};
@@ -71,6 +72,18 @@ type PlanWithDecline = (Arc<dyn ExecutionPlan>, Option<OrderedIndexDecline>);
 
 /// The workload range evaluated for the ordered selector.
 const ORDERED_ANN_BLOCK_K: std::ops::RangeInclusive<usize> = 100_001..=1_000_000;
+
+static DISTANCE_AUTOPROJECTION_WARNED: AtomicBool = AtomicBool::new(false);
+static SCORE_AUTOPROJECTION_WARNED: AtomicBool = AtomicBool::new(false);
+
+fn claim_autoprojection_warning(warned: &AtomicBool) -> bool {
+    // Leave the warning available if the logger filters out this target.
+    !warned.load(Ordering::Relaxed)
+        && log::log_enabled!(log::Level::Warn)
+        && warned
+            .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+}
 
 impl Scanner {
     /// The Arrow schema of the output, including projections and vector / _distance
@@ -189,7 +202,9 @@ impl Scanner {
             if (self.nearest.is_some() || self.minhash_query.is_some())
                 && output_expr.iter().all(|(_, name)| name != DIST_COL)
             {
-                if self.explicit_projection {
+                if self.explicit_projection
+                    && claim_autoprojection_warning(&DISTANCE_AUTOPROJECTION_WARNED)
+                {
                     log::warn!(
                         "Deprecation warning, this behavior will change in the future. This search specified output columns but did not include `_distance`.  Currently the `_distance` column will be included.  In the future it will not.  Call `disable_scoring_autoprojection` to adopt the future behavior and avoid this warning"
                     );
@@ -200,7 +215,9 @@ impl Scanner {
             if self.full_text_query.is_some()
                 && output_expr.iter().all(|(_, name)| name != SCORE_COL)
             {
-                if self.explicit_projection {
+                if self.explicit_projection
+                    && claim_autoprojection_warning(&SCORE_AUTOPROJECTION_WARNED)
+                {
                     log::warn!(
                         "Deprecation warning, this behavior will change in the future. This search specified output columns but did not include `_score`.  Currently the `_score` column will be included.  In the future it will not.  Call `disable_scoring_autoprojection` to adopt the future behavior and avoid this warning"
                     );
