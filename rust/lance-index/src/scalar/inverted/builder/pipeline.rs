@@ -49,7 +49,7 @@ use super::{
 const QUEUE_UNIT_BYTES: u64 = 1024;
 
 #[derive(Clone)]
-struct Stop(watch::Sender<bool>);
+pub(super) struct Stop(watch::Sender<bool>);
 
 impl Default for Stop {
     fn default() -> Self {
@@ -58,11 +58,11 @@ impl Default for Stop {
 }
 
 impl Stop {
-    fn cancel(&self) {
+    pub(super) fn cancel(&self) {
         self.0.send_replace(true);
     }
 
-    async fn cancelled(&self) {
+    pub(super) async fn cancelled(&self) {
         let mut receiver = self.0.subscribe();
         let _ = receiver.wait_for(|stopped| *stopped).await;
     }

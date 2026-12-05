@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering::Relaxed;
+use std::time::Duration;
 
 use arrow_array::StringArray;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
@@ -12,6 +13,7 @@ use lance_core::utils::tempfile::TempObjDir;
 use lance_io::object_store::ObjectStore;
 use lance_select::RowAddrTreeMap;
 use rstest::rstest;
+use tokio::sync::Notify;
 
 use super::*;
 use crate::metrics::{LocalMetricsCollector, NoOpMetricsCollector};
@@ -537,6 +539,146 @@ async fn test_spill_limit_fails_before_writing() {
         err.to_string().contains("LANCE_MAX_TEMP_DIRECTORY_SIZE"),
         "{err}"
     );
+}
+
+#[derive(Clone, Debug)]
+struct PausedSignatureStore {
+    inner: Arc<LanceIndexStore>,
+    finishing: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl DeepSizeOf for PausedSignatureStore {
+    fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+        self.inner.deep_size_of_children(context)
+    }
+}
+
+#[async_trait]
+impl IndexStore for PausedSignatureStore {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn clone_arc(&self) -> Arc<dyn IndexStore> {
+        Arc::new(self.clone())
+    }
+
+    fn io_parallelism(&self) -> usize {
+        self.inner.io_parallelism()
+    }
+
+    fn with_io_priority(&self, io_priority: u64) -> Arc<dyn IndexStore> {
+        self.inner.with_io_priority(io_priority)
+    }
+
+    fn with_io_buffer_size(&self, bytes: u64) -> Arc<dyn IndexStore> {
+        self.inner.with_io_buffer_size(bytes)
+    }
+
+    async fn new_index_file(
+        &self,
+        name: &str,
+        schema: Arc<Schema>,
+    ) -> Result<Box<dyn IndexWriter>> {
+        let inner = self.inner.new_index_file(name, schema).await?;
+        assert_eq!(name, SIGNATURES_FILENAME);
+        Ok(Box::new(PausedSignatureWriter {
+            inner,
+            finishing: self.finishing.clone(),
+            release: self.release.clone(),
+        }))
+    }
+
+    async fn open_index_file(&self, name: &str) -> Result<Arc<dyn IndexReader>> {
+        self.inner.open_index_file(name).await
+    }
+
+    async fn copy_index_file(&self, name: &str, dest_store: &dyn IndexStore) -> Result<IndexFile> {
+        self.inner.copy_index_file(name, dest_store).await
+    }
+
+    async fn rename_index_file(&self, name: &str, new_name: &str) -> Result<IndexFile> {
+        self.inner.rename_index_file(name, new_name).await
+    }
+
+    async fn delete_index_file(&self, name: &str) -> Result<()> {
+        self.inner.delete_index_file(name).await
+    }
+
+    async fn list_files_with_sizes(&self) -> Result<Vec<IndexFile>> {
+        self.inner.list_files_with_sizes().await
+    }
+}
+
+struct PausedSignatureWriter {
+    inner: Box<dyn IndexWriter>,
+    finishing: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl IndexWriter for PausedSignatureWriter {
+    async fn write_record_batch(&mut self, batch: RecordBatch) -> Result<u64> {
+        self.inner.write_record_batch(batch).await
+    }
+
+    async fn finish(&mut self) -> Result<IndexFile> {
+        self.inner.finish().await
+    }
+
+    async fn finish_with_metadata(
+        &mut self,
+        metadata: HashMap<String, String>,
+    ) -> Result<IndexFile> {
+        self.finishing.notify_one();
+        self.release.notified().await;
+        self.inner.finish_with_metadata(metadata).await
+    }
+}
+
+#[tokio::test]
+async fn test_failed_build_waits_for_signatures_after_spill_error() {
+    let (_tmpdir, inner) = test_store();
+    let store = PausedSignatureStore {
+        inner,
+        finishing: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+    };
+    // One spill fails when finish collects it, after the writer has started closing.
+    let builder = default_builder()
+        .with_sort_run_records(1)
+        .unwrap()
+        .with_spill_limit_bytes(0);
+    let input = text_stream(&[(Some("alpha beta gamma delta"), 0)], 1);
+    let mut build = Box::pin(builder.train(input, &store));
+    tokio::time::timeout(Duration::from_millis(500), async {
+        tokio::select! {
+            result = &mut build => panic!("build returned before signature publication: {result:?}"),
+            _ = store.finishing.notified() => {}
+        }
+    })
+    .await
+    .expect("signature publication should start");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut build)
+            .await
+            .is_err(),
+        "a spill error must wait for signature publication"
+    );
+    store.release.notify_one();
+    let error = tokio::time::timeout(Duration::from_millis(500), build)
+        .await
+        .expect("build should finish after signature publication")
+        .unwrap_err();
+    assert!(matches!(error, Error::IO { .. }), "{error}");
+    assert!(
+        error.to_string().contains("LANCE_MAX_TEMP_DIRECTORY_SIZE"),
+        "{error}"
+    );
+    let files = store.list_files_with_sizes().await.unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, SIGNATURES_FILENAME);
 }
 
 #[tokio::test]
