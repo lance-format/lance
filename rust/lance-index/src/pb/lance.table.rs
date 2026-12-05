@@ -275,6 +275,10 @@ pub struct InvertedIndexDetails {
     /// which identifies the overall inverted-index layout.
     #[prost(uint32, optional, tag = "15")]
     pub posting_format_version: ::core::option::Option<u32>,
+    /// JSON document tokenization mode. Absent means SingleDocument JSON tokenization,
+    /// which is how indexes written before flattened JSON sub-docs are interpreted.
+    #[prost(string, optional, tag = "16")]
+    pub json_tokenizer_mode: ::core::option::Option<::prost::alloc::string::String>,
 }
 /// Nested message and enum types in `InvertedIndexDetails`.
 pub mod inverted_index_details {

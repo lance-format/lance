@@ -9,6 +9,104 @@ It's designed for high-performance text search with support for various scoring 
 %%% proto.message.InvertedIndexDetails %%%
 ```
 
+### Flattened JSON documents
+
+`InvertedIndexDetails.json_tokenizer_mode` selects how the index represents a
+JSON row. An absent value or `single_document` selects the original
+representation. The mode is also stored in the JSON `params` of
+`metadata.lance` and is preserved on rebuild.
+
+Writers mark `flattened_sub_docs` segments with `IndexMetadata.index_version = 5`.
+As in version 4, the row identity is a physical row address and
+`posting_format_version` selects the posting codec. Single-document indices
+retain their existing version selection. Readers that do not support version 5
+must skip or reject the segment before interpreting its tokens.
+
+#### Write the element tree and postings
+
+Traverse each source row depth-first. Start with the whole JSON value, an
+empty path and root node 0. Each recursive visit carries a normalized path
+and a node ID local to that row.
+
+1. **Object.** Visit each field on the current node. Append a dot if the path
+   is nonempty, then append the escaped field name.
+2. **Array.** For each element at zero-based index `i`, assign the next
+   row-local node ID, starting at one. Record the current node as its parent
+   and emit `path$idx,ordinal,i` on the child, using the path to the array
+   before this step. Visit the element on the child node with a dot appended
+   to the path. Each sibling starts from the same parent. Two sibling arrays
+   of lengths M and N therefore add M + N element nodes.
+3. **Scalar.** Emit the `path,type,value` tokens on the current node. String
+   values pass through the index's lexical tokenizer. The `ordinal` type is
+   reserved for array positions; a numeric field named `path$idx` uses
+   `number`.
+
+Both kinds of posting list contain **flattened document IDs**. Each ID
+addresses an entry in its partition's `docs.lance` with the source row
+address, token count, row-local node ID and row-local parent ID. The root's
+parent ID is zero. A root with no tokens may be implicit. During a merge,
+posting document IDs may change while the row-local parent links retain
+their meaning. See the [document file schema](#document-file-schema).
+
+#### Read postings at their shared array level
+
+Build a prefix tree from the query paths' array steps. Attach each value
+lookup to its enclosing element, or to the root for a value outside arrays.
+Each fixed subscript adds an ordinal lookup at that step. A wildcard adds
+no ordinal lookup.
+
+Evaluate the tree from the leaves up. Resolve each local posting hit through
+`docs.lance` to its `(row address, node ID)` and parent ID. For each child
+result, follow one parent link and deduplicate the resulting parent identities.
+Local hits and projected child hits now identify elements at the same level.
+Intersect required conditions at that level and union alternatives. A fixed
+subscript constrains its own predicate before that predicate contributes to
+an OR. At the root, return distinct source rows.
+
+For an exact lookup of `foo[0].bar[1] = "y"`, intersect `foo..bar.,str,y` and
+`foo..bar$idx,ordinal,1` on the inner element. Follow its parent link and
+check `foo$idx,ordinal,0` on the outer element. The query `foo[0].bar[*] = "y"`
+uses the same value and outer ordinal lookups.
+
+For sibling paths, consider one AND query for a red item and a VIP coupon in
+the same order. Assume the analyzer preserves `red` and `VIP`. The diagram
+shows two source rows in one partition. F0–F6
+are example posting document IDs. Node IDs start over in each row.
+
+```text
+row 0                                       row 1
+root (node 0)                               root (node 0)
+  +-- order (node 1, F0)                      +-- order (node 1, F4)
+  |     +-- item (node 2, F1) color=red             +-- item (node 2, F5) color=red
+  +-- order (node 3, F2)                            +-- coupon (node 3, F6) code=VIP
+        +-- coupon (node 4, F3) code=VIP
+
+lookup token                  postings    (row, node)      parent orders
+orders..items..color,str,red  [F1, F5] -> (0,2), (1,2) -> (0,1), (1,1)
+orders..coupons..code,str,VIP [F3, F6] -> (0,4), (1,3) -> (0,3), (1,1)
+```
+
+Only order `(1,1)` occurs in both parent sets, so the query returns row 1.
+Projecting straight to source rows would also return row 0, whose hits
+belong to different orders.
+
+#### Path and query escaping
+
+In a field name, encode `.`, `\`, `[`, `]` and `,` as `\.`, `\\`, `\[`, `\]`
+and `\,`, respectively. Encode an empty field name as `\e`. Queries use the
+same field-name escapes. Only unescaped bracketed indices and wildcards
+denote array steps. For example, `a[*].b` looks up `a..b,number,1` when
+searching for 1, while the literal key `a..b` uses `a\.\.b,number,1`.
+
+In a stored token, the first unescaped comma ends the path and the next comma
+ends the type. With raw string values, `{"a":"x,number,1"}` produces
+`a,str,x,number,1`, while `{"a,str,x":1}` produces `a\,str\,x,number,1`.
+
+In query text, an unescaped semicolon separates predicates. Write `\;` for
+a literal semicolon in a field name or value, and `\\` for a literal
+backslash in a value. The query parser removes this quoting before lookup.
+For example, with raw string values, `b\;c,str,x\;y` looks up `b;c,str,x;y`.
+
 ## Storage Layout
 
 The FTS index consists of multiple files storing the token dictionary, document information, and posting lists:
@@ -20,7 +118,7 @@ The FTS index consists of multiple files storing the token dictionary, document 
 
 An FTS index may contain multiple partitions. Each partition has its own set of token, document, and posting list files, prefixed with the partition ID (e.g. `part_0_tokens.lance`, `part_0_docs.lance`, `part_0_invert.lance`). The `metadata.lance` file lists all partition IDs in the index. At query time, every partition must be searched and the results combined to produce the final ranked output. Fewer partitions generally means better query performance, since each partition requires its own token dictionary lookup and posting list scan. The number of partitions is controlled by the training configuration -- specifically `LANCE_FTS_TARGET_SIZE` determines how large each merged partition can grow (see [Training Process](#training-process) for details).
 
-From format version 4 onward, a segment stores a physical row address (`fragment_id << 32 | offset`) in `docs.lance._rowid` instead of the dataset's logical row id. A segment persisted before version 4 stores a row id there instead. The current implementation supports format versions 1 through 3; format version 4 is specified here but is not yet implemented.
+Manifest index versions 4 and 5 store physical row addresses in `docs.lance._rowaddr`. Earlier versions use `docs.lance._rowid`. The posting codec is selected separately.
 
 ### Token Dictionary File Schema
 
@@ -36,6 +134,17 @@ From format version 4 onward, a segment stores a physical row address (`fragment
 | `_rowid`      | UInt64 | false    | Document row ID (only if format version <= 3) |
 | `_rowaddr`    | UInt64 | false    | Physical row address (`fragment_id << 32 \| offset`) of the document (only if format version >= 4) |
 | `_num_tokens` | UInt32 | false    | Number of tokens in the document |
+
+For v5 flattened JSON, the complete document schema is
+
+```python
+pa.schema([
+    pa.field("_rowaddr", pa.uint64(), nullable=False),
+    pa.field("_num_tokens", pa.uint32(), nullable=False),
+    pa.field("_doc_index_0", pa.uint32(), nullable=False),  # row-local node ID
+    pa.field("_doc_index_1", pa.uint32(), nullable=False),  # row-local parent ID
+])
+```
 
 Partitioned `docs.lance` files may include the optional schema metadata key
 `total_tokens`. Its decimal `UInt64` value is the sum of `_num_tokens` in that
@@ -216,7 +325,7 @@ resulting in multiple triplet tokens.
 During querying, the Json Tokenizer uses the triplet format instead of the json format, which simplifies the query
 syntax.
 
-The example below shows how the json document is tokenized. Assume we have the following json document:
+The following example uses `single_document` mode, which preserves literal dots in field names:
 ```json
 {
   "name": "Lance",
