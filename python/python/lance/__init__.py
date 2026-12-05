@@ -40,6 +40,7 @@ from .dataset import (
 )
 from .fragment import FragmentMetadata, LanceFragment
 from .lance import (
+    CancelToken,
     CleanupCandidateFile,
     CleanupExplanation,
     CleanupReferencedBranch,
@@ -49,6 +50,7 @@ from .lance import (
     FragmentAddColumnsCleanup,
     FtsToken,
     InsertedRowsFilter,
+    QueryCancelledError,
     ScanStatistics,
     bytes_read_counter,
     iops_counter,
@@ -80,6 +82,8 @@ if TYPE_CHECKING:
 
 
 __all__ = [
+    "CancelToken",
+    "QueryCancelledError",
     "Blob",
     "BlobArray",
     "BlobColumn",
