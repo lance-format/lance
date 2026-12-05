@@ -1,0 +1,1638 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+
+<title>SQL queries — Lance</title>
+
+
+<meta name="description" content="Documentation for Lance, an open lakehouse format for Multimodal AI">
+
+<link rel="canonical" href="https://lance.org/integrations/context/guide/sql/">
+<link rel="icon" href="../../../../logo/logo.png">
+<link rel="stylesheet" href="../../../../assets/tokens.css">
+<link rel="stylesheet" href="../../../../assets/site.css">
+<script>
+/* Set the theme before first paint to avoid a light-mode flash. */
+(function () {
+  try {
+    var t = localStorage.getItem("ld-theme");
+    if (t !== "light" && t !== "dark") {
+      t = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+    }
+    document.documentElement.dataset.theme = t;
+  } catch (e) { document.documentElement.dataset.theme = "light"; }
+})();
+</script>
+</head>
+<body>
+<div class="ld-shell">
+  <header class="ld-header">
+    <a class="ld-brand" href="../../../.." aria-label="Lance">
+      <img src="../../../../logo/wide.png" alt="Lance">
+    </a>
+    <nav class="ld-topnav" aria-label="Sections">
+      <a class="ld-toptab" href="../../../..">Home</a>
+      <a class="ld-toptab" href="../../../../quickstart/">Getting Started</a>
+      <a class="ld-toptab" href="../../../../guide/read_and_write/">User Guide</a>
+      <a class="ld-toptab" href="../../../../format/">Specification</a>
+      <a class="ld-toptab" href="../../../../examples/python/llm_dataset_creation/">Examples</a>
+      <a class="ld-toptab active" href="../../../">Integrations</a>
+      <a class="ld-toptab" href="../../../../community/">Community</a>
+      <a class="ld-toptab" href="../../../../sdk_docs/">SDK Docs</a>
+    </nav>
+    <div class="ld-header__actions">
+      <button class="ld-btn ld-btn--ghost ld-btn--icon" id="search-open" type="button" aria-label="Search docs" title="Search (/)">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+      </button>
+      <a class="ld-btn ld-btn--ghost" href="https://github.com/lance-format/lance" target="_blank" rel="noopener" aria-label="Lance on GitHub">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.4 7.4 0 0 1 2-.27c.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+        <span class="ld-btn__label">GitHub</span>
+        <span class="ld-btn__count" id="gh-stars" hidden></span>
+      </a>
+      <a class="ld-btn ld-btn--ghost ld-btn--icon" href="https://discord.gg/lance" target="_blank" rel="noopener" aria-label="Join the Lance Discord" title="Discord">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true"><path d="M20.32 4.37a19.8 19.8 0 0 0-4.89-1.52.07.07 0 0 0-.08.04c-.21.38-.44.87-.61 1.25a18.27 18.27 0 0 0-5.48 0 12.64 12.64 0 0 0-.62-1.25.08.08 0 0 0-.08-.04c-1.71.3-3.35.81-4.88 1.52a.07.07 0 0 0-.04.03C.53 9.05-.32 13.58.1 18.06c0 .02.01.04.03.05a19.9 19.9 0 0 0 6 3.03c.03.01.06 0 .08-.02.46-.63.87-1.3 1.22-2a.08.08 0 0 0-.04-.11 13.1 13.1 0 0 1-1.87-.89.08.08 0 0 1-.01-.13c.13-.09.25-.19.37-.29a.07.07 0 0 1 .08-.01c3.93 1.79 8.18 1.79 12.06 0a.07.07 0 0 1 .08.01c.12.1.25.2.37.29a.08.08 0 0 1-.01.13c-.6.35-1.22.64-1.87.89a.08.08 0 0 0-.04.11c.36.7.77 1.36 1.22 2 .02.02.05.03.08.02a19.84 19.84 0 0 0 6.02-3.03.08.08 0 0 0 .03-.05c.5-5.18-.84-9.68-3.55-13.66a.06.06 0 0 0-.03-.03ZM8.02 15.33c-1.18 0-2.16-1.08-2.16-2.42 0-1.33.96-2.42 2.16-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.34-.96 2.42-2.16 2.42Zm7.97 0c-1.18 0-2.15-1.08-2.15-2.42 0-1.33.95-2.42 2.15-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.34-.95 2.42-2.16 2.42Z"/></svg>
+      </a>
+      <button class="ld-btn ld-btn--ghost ld-btn--icon" id="theme-toggle" type="button" aria-label="Toggle light / dark theme" title="Toggle theme">
+        <svg class="ld-icon-sun" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
+        <svg class="ld-icon-moon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79Z"/></svg>
+      </button>
+      <a class="ld-btn ld-btn--primary" href="../../../../quickstart/">Get started</a>
+    </div>
+  </header>
+
+  
+
+  <main class="ld-docs">
+    <button class="ld-sidenav-toggle" type="button" aria-expanded="false" aria-controls="ld-sidenav">
+      Integrations
+      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <aside class="ld-sidenav" id="ld-sidenav" aria-label="Section pages">
+        
+          <div class="ld-sidenav__group">
+    <div class="ld-sidenav__label">Integrations</div>
+      
+    <a href="../../../">Overview</a>
+      
+    <a href="../../../datafusion/">Apache DataFusion</a>
+      
+    <a href="https://github.com/lance-format/pglance" target="_blank" rel="noopener">PostgreSQL <span class="ext">↗</span></a>
+      
+    <a href="../../../pytorch/">PyTorch</a>
+      
+    <a href="../../../tensorflow/">TensorFlow</a>
+  </div>
+        <div class="ld-sidenav__group">
+    <div class="ld-sidenav__label">DuckDB</div>
+      
+    <a href="../../../duckdb/">Overview</a>
+      
+    <a href="../../../duckdb/sql/">SQL Reference</a>
+      
+    <a href="../../../duckdb/rest/">REST Namespace</a>
+      
+    <a href="../../../duckdb/cloud/">Cloud Storage</a>
+  </div>
+        <div class="ld-sidenav__group">
+    <div class="ld-sidenav__label">Huggingface</div>
+      
+    <a href="../../../huggingface/">Home</a>
+      
+    <a href="../../../huggingface/examples/">Examples</a>
+  </div>
+        <div class="ld-sidenav__group">
+    <div class="ld-sidenav__label">Apache Spark</div>
+      
+    <a href="../../../spark/">Welcome</a>
+      
+    <a href="../../../spark/install/">Install</a>
+      
+    <a href="../../../spark/config/">Config</a>
+      
+    <a href="../../../spark/performance/">Performance</a>
+      
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>Operations</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>DDL</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../../spark/operations/ddl/create-namespace/">CREATE NAMESPACE</a>
+        
+    <a href="../../../spark/operations/ddl/drop-namespace/">DROP NAMESPACE</a>
+        
+    <a href="../../../spark/operations/ddl/show-namespaces/">SHOW NAMESPACES</a>
+        
+    <a href="../../../spark/operations/ddl/describe-namespace/">DESCRIBE NAMESPACE</a>
+        
+    <a href="../../../spark/operations/ddl/create-table/">CREATE TABLE</a>
+        
+    <a href="../../../spark/operations/ddl/show-tables/">SHOW TABLES</a>
+        
+    <a href="../../../spark/operations/ddl/describe-table/">DESCRIBE TABLE</a>
+        
+    <a href="../../../spark/operations/ddl/alter-table/">ALTER TABLE</a>
+        
+    <a href="../../../spark/operations/ddl/set-unenforced-primary-key/">SET UNENFORCED PRIMARY KEY</a>
+        
+    <a href="../../../spark/operations/ddl/show-tblproperties/">SHOW TBLPROPERTIES</a>
+        
+    <a href="../../../spark/operations/ddl/drop-table/">DROP TABLE</a>
+        
+    <a href="../../../spark/operations/ddl/create-index/">CREATE INDEX</a>
+        
+    <a href="../../../spark/operations/ddl/drop-index/">DROP INDEX</a>
+        
+    <a href="../../../spark/operations/ddl/refresh-index/">REFRESH INDEX</a>
+        
+    <a href="../../../spark/operations/ddl/show-indexes/">SHOW INDEXES</a>
+        
+    <a href="../../../spark/operations/ddl/optimize-index/">OPTIMIZE INDEX</a>
+        
+    <a href="../../../spark/operations/ddl/create-branch/">CREATE BRANCH</a>
+        
+    <a href="../../../spark/operations/ddl/drop-branch/">DROP BRANCH</a>
+        
+    <a href="../../../spark/operations/ddl/show-branches/">SHOW BRANCHES</a>
+        
+    <a href="../../../spark/operations/ddl/create-tag/">CREATE TAG</a>
+        
+    <a href="../../../spark/operations/ddl/drop-tag/">DROP TAG</a>
+        
+    <a href="../../../spark/operations/ddl/show-tags/">SHOW TAGS</a>
+        
+    <a href="../../../spark/operations/ddl/optimize/">OPTIMIZE</a>
+        
+    <a href="../../../spark/operations/ddl/vacuum/">VACUUM</a>
+      </div>
+    </details>
+        
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>DQL</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../../spark/operations/dql/select/">SELECT</a>
+        
+    <a href="../../../spark/operations/dql/fts/">Full-Text Search</a>
+        
+    <a href="../../../spark/operations/dql/vector-search/">VECTOR_SEARCH</a>
+        
+    <a href="../../../spark/operations/dql/search/">SEARCH</a>
+        
+    <a href="../../../spark/operations/dql/hybrid-search/">HYBRID_SEARCH</a>
+      </div>
+    </details>
+        
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>DML</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../../spark/operations/dml/insert-into/">INSERT INTO</a>
+        
+    <a href="../../../spark/operations/dml/insert-overwrite/">INSERT OVERWRITE</a>
+        
+    <a href="../../../spark/operations/dml/update/">UPDATE SET</a>
+        
+    <a href="../../../spark/operations/dml/delete/">DELETE FROM</a>
+        
+    <a href="../../../spark/operations/dml/add-columns/">ADD COLUMNS FROM</a>
+        
+    <a href="../../../spark/operations/dml/update-columns/">UPDATE COLUMNS FROM</a>
+      </div>
+    </details>
+      </div>
+    </details>
+      
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>Vendors</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../../spark/vendors/databricks/">Databricks</a>
+      </div>
+    </details>
+  </div>
+        <div class="ld-sidenav__group">
+    <div class="ld-sidenav__label">Ray</div>
+      
+    <a href="../../../ray/">Welcome</a>
+      
+    <a href="../../../ray/read/">Read</a>
+      
+    <a href="../../../ray/write/">Write</a>
+      
+    <a href="../../../ray/distributed-indexing/">Index</a>
+      
+    <a href="../../../ray/compaction/">Compaction</a>
+      
+    <a href="../../../ray/data-evolution/">Data Evolution</a>
+      
+    <a href="../../../ray/examples/">Examples</a>
+  </div>
+        <div class="ld-sidenav__group">
+    <div class="ld-sidenav__label">Trino</div>
+      
+    <a href="../../../trino/">Welcome</a>
+      
+    <a href="../../../trino/install/">Install</a>
+      
+    <a href="../../../trino/config/">Config</a>
+      
+    <a href="../../../trino/performance/">Performance</a>
+      
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>Operations</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../../trino/operations/data-types/">Data Types</a>
+        
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>DDL</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../../trino/operations/ddl/show-schemas/">SHOW SCHEMAS</a>
+        
+    <a href="../../../trino/operations/ddl/create-schema/">CREATE SCHEMA</a>
+        
+    <a href="../../../trino/operations/ddl/drop-schema/">DROP SCHEMA</a>
+        
+    <a href="../../../trino/operations/ddl/show-tables/">SHOW TABLES</a>
+        
+    <a href="../../../trino/operations/ddl/describe-table/">DESCRIBE</a>
+        
+    <a href="../../../trino/operations/ddl/create-table/">CREATE TABLE / REPLACE TABLE</a>
+        
+    <a href="../../../trino/operations/ddl/alter-table/">ALTER TABLE</a>
+        
+    <a href="../../../trino/operations/ddl/drop-table/">DROP TABLE</a>
+      </div>
+    </details>
+        
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>DML</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../../trino/operations/dml/insert/">INSERT</a>
+        
+    <a href="../../../trino/operations/dml/update/">UPDATE</a>
+        
+    <a href="../../../trino/operations/dml/delete/">DELETE</a>
+        
+    <a href="../../../trino/operations/dml/merge/">MERGE</a>
+        
+    <a href="../../../trino/operations/dml/truncate/">TRUNCATE TABLE</a>
+      </div>
+    </details>
+        
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>DQL</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../../trino/operations/dql/select/">SELECT</a>
+      </div>
+    </details>
+        
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>Procedures</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../../trino/operations/procedures/vacuum/">VACUUM</a>
+      </div>
+    </details>
+      </div>
+    </details>
+  </div>
+        <div class="ld-sidenav__group">
+    <div class="ld-sidenav__label">Lance Context</div>
+      
+    <a href="../../">Home</a>
+      
+    <details class="ld-sidenav__sub" open="open">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>Guide</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../quickstart/">Quickstart</a>
+        
+    <a href="../rollouts/">Rollouts (RolloutDB)</a>
+        
+    <a href="../storage/">Storage backends</a>
+        
+    <a class="active" href="./">SQL queries</a>
+        
+    <a href="../sql-tpch/">TPC-H benchmark</a>
+        
+    <a href="../development/">Development</a>
+      </div>
+    </details>
+      
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>Specs</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../specs/rollout-schema-design/">Rollout schema</a>
+        
+    <a href="../../specs/rollout-deployment/">Rollout deployment</a>
+        
+    <a href="../../specs/rollout-blob-streaming/">Blob streaming</a>
+        
+    <a href="../../specs/datagen-checkpoint-schema/">Datagen checkpoints</a>
+      </div>
+    </details>
+      
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>Design</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../design/partitioned-namespace/">Partitioned namespace</a>
+        
+    <a href="../../design/auto-dream/">Auto-dream</a>
+        
+    <a href="../../design/using-datagen-store/">Using the datagen store</a>
+        
+    <a href="../../design/sql-owner-recovery/">SQL query owner recovery</a>
+      </div>
+    </details>
+  </div>
+        <div class="ld-sidenav__group">
+    <div class="ld-sidenav__label">Apache Flink</div>
+      
+    <a href="../../../flink/">Welcome</a>
+      
+    <a href="../../../flink/install/">Install</a>
+      
+    <a href="../../../flink/config/">Config</a>
+      
+    <a href="../../../flink/performance/">Performance</a>
+      
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>Operations</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>DDL</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../../flink/operations/ddl/create-catalog/">CREATE CATALOG</a>
+        
+    <a href="../../../flink/operations/ddl/create-table/">CREATE TABLE</a>
+      </div>
+    </details>
+        
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>DQL</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../../flink/operations/dql/select/">SELECT</a>
+        
+    <a href="../../../flink/operations/dql/vector-search/">Vector Search</a>
+        
+    <a href="../../../flink/operations/dql/time-travel/">Time Travel</a>
+      </div>
+    </details>
+        
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>DML</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../../flink/operations/dml/insert-into/">INSERT INTO</a>
+      </div>
+    </details>
+      </div>
+    </details>
+  </div>
+    </aside>
+
+    <div class="ld-article-col">
+      <div class="ld-crumbs">
+        <span>Docs</span>
+        <span>/</span><span>Integrations</span>
+        <span>/</span><span>Lance Context</span>
+        <span>/</span><span>Guide</span>
+        <span>/</span><b>SQL queries</b>
+      </div>
+
+      <article class="ld-article">
+        <h1 id="sql-queries">SQL queries<a class="headerlink" href="#sql-queries" title="Permanent link">&para;</a></h1>
+<p>Lance Context can serve read-only SQL over its registered stores through a
+REST API. It is off by default: a server started without <code>SQL_ENABLED=true</code>
+mounts no SQL routes and starts no query runtime.</p>
+<p>Queries are planned and executed by <a href="https://datafusion.apache.org">DataFusion</a>
+over committed Lance dataset versions; inputs stream from version-bound Lance
+scans rather than being loaded into memory first.</p>
+<h2 id="enabling-sql">Enabling SQL<a class="headerlink" href="#enabling-sql" title="Permanent link">&para;</a></h2>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nv">SQL_ENABLED</span><span class="o">=</span><span class="nb">true</span><span class="w"> </span>lance-context-server<span class="w"> </span>--data-dir<span class="w"> </span>s3://bucket/lance-context
+</span></code></pre></div>
+<table>
+<thead>
+<tr>
+<th>Setting</th>
+<th>Default</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>SQL_ENABLED</code></td>
+<td><code>false</code></td>
+<td>Serve <code>/api/v1/sql</code> and <code>/api/v1/queries/...</code>.</td>
+</tr>
+<tr>
+<td><code>SQL_NODE_ID</code></td>
+<td><code>INSTANCE_ID</code> or <code>HOSTNAME</code></td>
+<td>This node's name in query ids.</td>
+</tr>
+<tr>
+<td><code>SQL_CATALOG</code></td>
+<td><code>lance</code></td>
+<td>SQL catalog name of the store registries.</td>
+</tr>
+<tr>
+<td><code>SQL_DEFAULT_SCHEMA</code></td>
+<td><code>generic</code></td>
+<td>Store kind that unqualified table names refer to.</td>
+</tr>
+<tr>
+<td><code>SQL_TIME_ZONE</code></td>
+<td><code>+00:00</code></td>
+<td>Session time zone of every query.</td>
+</tr>
+<tr>
+<td><code>SQL_THREADS</code></td>
+<td>one per CPU</td>
+<td>Threads of the dedicated query runtime. Query work never runs on the threads that serve the other routes.</td>
+</tr>
+<tr>
+<td><code>SQL_TARGET_PARTITIONS</code></td>
+<td><code>SQL_THREADS</code></td>
+<td>Parallelism of query plans.</td>
+</tr>
+<tr>
+<td><code>SQL_BATCH_SIZE</code></td>
+<td><code>8192</code></td>
+<td>Target rows per batch.</td>
+</tr>
+<tr>
+<td><code>SQL_MEMORY_LIMIT_BYTES</code></td>
+<td>25% of the effective memory limit</td>
+<td>Memory pool shared by all queries. Operators that can spill do so at the limit; others fail with <code>resources_exhausted</code>.</td>
+</tr>
+<tr>
+<td><code>SQL_QUERY_MEMORY_LIMIT_BYTES</code></td>
+<td><code>0</code> (the whole pool)</td>
+<td>Memory of the pool one query may hold; it spills, or fails with <code>resources_exhausted</code>, at this limit too.</td>
+</tr>
+<tr>
+<td><code>SQL_SPILL_DIR</code> / <code>SQL_SPILL_LIMIT_BYTES</code></td>
+<td>OS temp dir / 10 GiB</td>
+<td>Spill location and budget across all queries; <code>0</code> disables spilling.</td>
+</tr>
+<tr>
+<td><code>SQL_INDEX_CACHE_BYTES</code> / <code>SQL_METADATA_CACHE_BYTES</code></td>
+<td>512 MiB / 256 MiB</td>
+<td>Lance caches shared by all queries.</td>
+</tr>
+<tr>
+<td><code>SQL_MAX_RUNNING_QUERIES</code></td>
+<td>CPUs, at most 8</td>
+<td>Queries executing at once.</td>
+</tr>
+<tr>
+<td><code>SQL_MAX_QUEUED_QUERIES</code></td>
+<td><code>64</code></td>
+<td>Admitted queries waiting for a slot; more are rejected with <code>503 overloaded</code>.</td>
+</tr>
+<tr>
+<td><code>SQL_INTERACTIVE_SLOTS</code></td>
+<td>a quarter of the running slots, 1 or 2</td>
+<td>Running slots heavy queries leave to interactive ones (see <a href="#admission">Admission</a>).</td>
+</tr>
+<tr>
+<td><code>SQL_INTERACTIVE_MAX_ESTIMATED_SECONDS</code></td>
+<td><code>10</code></td>
+<td>Queries estimated to run within this many seconds, in the mode they run in, are interactive; the rest, and queries without an estimate, are heavy.</td>
+</tr>
+<tr>
+<td><code>SQL_MEMORY_ADMISSION</code></td>
+<td><code>true</code></td>
+<td>Hold a query until seven eighths of the memory pool can take the state its estimate says cannot spill (see <a href="#admission">Admission</a>); <code>false</code> admits by slots alone.</td>
+</tr>
+<tr>
+<td><code>SQL_MAX_OPEN_QUERIES</code></td>
+<td><code>256</code></td>
+<td>Queries holding state (queued, running, or with unread results); more are rejected.</td>
+</tr>
+<tr>
+<td><code>SQL_DEFAULT_TIMEOUT_MS</code> / <code>SQL_MAX_TIMEOUT_MS</code></td>
+<td>5 min / 6 h</td>
+<td>Deadline of requests without <code>timeout_ms</code>, and the largest allowed.</td>
+</tr>
+<tr>
+<td><code>SQL_RESULT_IDLE_TIMEOUT_MS</code></td>
+<td>5 min</td>
+<td>A query whose results nobody reads or polls for this long expires.</td>
+</tr>
+<tr>
+<td><code>SQL_DRAIN_TIMEOUT_MS</code></td>
+<td>20 s</td>
+<td>On SIGTERM or Ctrl+C, how long open queries, and the tasks this node runs for other members' queries, may finish before they are cancelled (see <a href="#draining">Draining</a>).</td>
+</tr>
+<tr>
+<td><code>SQL_JSON_MAX_ROWS</code> / <code>SQL_JSON_MAX_BYTES</code></td>
+<td>100 000 / 64 MiB</td>
+<td>Bounds of JSON results.</td>
+</tr>
+<tr>
+<td><code>SQL_MAX_TABLES_PER_QUERY</code></td>
+<td><code>256</code></td>
+<td>Tables one query may bind.</td>
+</tr>
+<tr>
+<td><code>SQL_RUNTIME_FILTERS</code></td>
+<td><code>true</code></td>
+<td>Lance scans apply the filters hash joins and top-k sorts derive while a query runs (see <a href="#runtime-filters">Runtime filters</a>); <code>false</code> turns them off.</td>
+</tr>
+<tr>
+<td><code>SQL_COST_BASED_JOINS</code></td>
+<td><code>true</code></td>
+<td>Choose hash join build sides from estimates of what every plan node produces (see <a href="#join-planning">Join planning</a>); <code>false</code> leaves DataFusion with the statistics of the Lance scans alone.</td>
+</tr>
+<tr>
+<td><code>SQL_FILTER_SAMPLE_ROWS</code></td>
+<td><code>4096</code></td>
+<td>Rows a filtered scan of a large table reads from each sampled fragment to measure its filter (see <a href="#join-planning">Join planning</a>); <code>0</code> keeps the guesses.</td>
+</tr>
+<tr>
+<td><code>SQL_FILTER_SAMPLE_FRAGMENTS</code></td>
+<td><code>8</code></td>
+<td>Fragments one scan samples, spread over the table; <code>0</code> keeps the guesses.</td>
+</tr>
+<tr>
+<td><code>SQL_FILTER_SAMPLE_MIN_TABLE_ROWS</code></td>
+<td><code>1000000</code></td>
+<td>Tables with fewer live rows keep the guesses.</td>
+</tr>
+<tr>
+<td><code>SQL_FILTER_SAMPLE_TIMEOUT_MS</code></td>
+<td><code>2000</code></td>
+<td>A sample that takes longer is abandoned, and the scan keeps its guess.</td>
+</tr>
+</tbody>
+</table>
+<p>Every setting is also a <code>--sql-...</code> flag.</p>
+<p><strong>Memory.</strong> The pool bounds what DataFusion accounts for, not everything a
+query allocates: a hash join copies its build side into one batch after
+collecting it, so for a moment it holds about twice what it reserved, and Lance
+scans, caches and the allocator need room besides. That is why the default
+pool is a quarter of the memory limit. A hash join's build side cannot spill:
+a query whose build sides together exceed the pool fails with
+<code>resources_exhausted</code>, while aggregations and sorts spill to <code>SQL_SPILL_DIR</code>.</p>
+<h3 id="join-planning">Join planning<a class="headerlink" href="#join-planning" title="Permanent link">&para;</a></h3>
+<p>DataFusion builds each hash join's table from one input and streams the other
+through it, choosing the smaller input as the build side, and collects a small
+build side into one partition instead of repartitioning both sides, when it
+knows how large the inputs are. Lance scans know their rows exactly (fragment
+metadata, less deleted rows), but joins and aggregations above them report
+nothing without column statistics, which Lance does not keep. With
+<code>SQL_COST_BASED_JOINS</code> (the default), every plan node reports an estimate
+instead, from these documented heuristics:</p>
+<ul>
+<li>a filter keeps a fraction of its input per condition: <code>=</code> 1/10, a range
+  1/3 (bounds on both sides of one column 1/4), <code>LIKE</code> 1/4, <code>IN</code> with n values
+  n/10 (at most 1/2), <code>IS NULL</code> 1/20, anything else 1/2, combined as
+  probabilities for <code>AND</code>, <code>OR</code> and <code>NOT</code>;</li>
+<li>an equi-join is taken to join a foreign key to a key: the input whose
+  largest table has fewer rows holds the key, and the join keeps the rows of
+  the other input whose key survived the key side's filters; semi and anti
+  joins keep that fraction of their input or its complement, outer joins at
+  least their preserved inputs, and other joins a tenth of the Cartesian
+  product;</li>
+<li>an aggregation produces one row without <code>GROUP BY</code>, and otherwise the
+  product of each key's guessed distinct values (2 for a boolean, 2,500 for a
+  date, 1,000 for a string, every row for numbers), at most its input.</li>
+</ul>
+<p>A guessed filter can be far off: at scale factor 100, <code>l_returnflag = 'R'</code>
+keeps a quarter of <code>lineitem</code> (guessed a tenth) and a three-month date range
+4 % of <code>orders</code> (guessed a quarter), enough to build TPC-H Q10's join on 148
+million rows instead of 5.7 million. So before planning a filtered scan of a
+table with at least <code>SQL_FILTER_SAMPLE_MIN_TABLE_ROWS</code> live rows, the node
+reads the first <code>SQL_FILTER_SAMPLE_ROWS</code> rows of <code>SQL_FILTER_SAMPLE_FRAGMENTS</code>
+fragments spread over the table (only the filter's columns, concurrently) and
+counts the rows the filter keeps; the scan is estimated at that fraction, and
+<code>EXPLAIN</code> shows the count as <code>filter_sample=&lt;kept&gt;/&lt;read&gt;</code>. The sampled rows
+are not random, so a sampled estimate's plausible range still spans a factor
+of two either way (a guess's spans four). A sample that fails or takes longer
+than <code>SQL_FILTER_SAMPLE_TIMEOUT_MS</code> leaves the guess in place.</p>
+<p>Each estimate records how uncertain it is. The estimates only decide how a
+query is planned, never its result. At TPC-H scale factor 100, they let Q7,
+Q18 and Q21 run within the default memory pool on one node, where DataFusion
+alone built hash tables over hundreds of millions of lineitem rows and failed
+with <code>resources_exhausted</code>.</p>
+<h3 id="runtime-filters">Runtime filters<a class="headerlink" href="#runtime-filters" title="Permanent link">&para;</a></h3>
+<p>Once a hash join has built its table, it knows which keys its other input
+can match: their bounds, and the keys themselves (a list when there are at
+most 150, otherwise a lookup in the table). With <code>SQL_RUNTIME_FILTERS</code> (the
+default) the join hands that filter to the Lance scans below its other
+input, which apply it before the rows go further: comparisons with constants
+and lists of keys join the scan's own Lance filter, so Lance decodes the
+scan's other columns only for the rows that pass. The rest (lookups in the
+join's table) is evaluated on each batch the scan returns, one filter at a
+time on the rows the ones before it kept, and only while it pays. A scan
+judges a filter on each 65,536 rows it evaluates: if the rows it removed
+would not have cost more on their way to the join, and in it, than the CPU
+time evaluating it took, the scan suspends it for its next 65,536 rows,
+twice as many each further time in a row (up to 64 times as many), then
+tries it again. What a filter costs varies along a scan, and its first
+batches can cost several times its later ones while every partition starts
+at once. The planner estimates what a row costs
+between the scan and the join from the operators in between: routing it to
+a partition (2.5 nanoseconds and 0.5 a byte), another join's lookup (25) or
+table (60), an aggregation (30). The join's own lookup counts as half of
+what the filter costs a row, which also routes the row and checks its
+partition's bounds. So a filter whose rows only pass a repartition on their
+way to the join pays only for wide rows of which it removes nearly all,
+while one that keeps rows out of another join's table, or out of an
+aggregation, pays for far less. A partitioned join's filter is evaluated by
+partition, each row against its own partition's table only. A join whose
+table is empty lets its scans return nothing. A top-k sort (<code>ORDER BY ... LIMIT</code>)
+hands down the bound a row must beat to enter its top rows, which it
+tightens as rows arrive: scans evaluate it as it stands on each batch.
+Runtime filters only remove rows the operator that built them would
+discard, so results do not change. DataFusion's filters from <code>min</code>/<code>max</code>
+aggregations stay off: in DataFusion 54 they can drop rows that change the
+result (a partition that has aggregated no value yet resets the <code>min</code>
+bound they keep rows against). Nor do joins whose result depends on rows
+with NULL keys filter their scans, since a join's filter rejects every such
+row: joins that match NULL to NULL (<code>EXCEPT</code>, <code>INTERSECT</code>,
+<code>IS NOT DISTINCT FROM</code>) and the anti joins of <code>NOT IN</code>, which return nothing
+when the list holds a NULL. <code>EXPLAIN</code> shows a scan's filters as
+<code>runtime_filters=[...]</code> and, in the same order, what a row costs on its way
+to each filter's join as <code>runtime_filter_carry_ns=[...]</code> (their current
+value under <code>EXPLAIN ANALYZE</code>, with <code>runtime_filtered_rows</code>, the rows
+removed after Lance returned them, <code>runtime_filter_time</code>, the CPU time
+spent removing them, <code>runtime_filters_suspended</code>, the times scan partitions
+suspended a filter, and <code>runtime_filter_skipped_rows</code>, the scan's rows while
+one was, summed over the filters).
+Distributed queries do not use them yet: the tasks their workers run are
+encoded without them.</p>
+<h2 id="query-pools">Query pools<a class="headerlink" href="#query-pools" title="Permanent link">&para;</a></h2>
+<p>Several servers that read the same storage (the same <code>--data-dir</code>, so the same
+stores and registries) can form a query pool. Every member lists the same
+members, itself included, and runs the same build:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="nv">SQL_ENABLED</span><span class="o">=</span><span class="nb">true</span><span class="w"> </span><span class="se">\</span>
+</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="nv">SQL_NODE_ID</span><span class="o">=</span>node-a<span class="w"> </span><span class="se">\</span>
+</span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="nv">SQL_POOL</span><span class="o">=</span><span class="s1">'node-a=http://10.0.0.1:3000,http://10.0.0.1:7070;node-b=http://10.0.0.2:3000,http://10.0.0.2:7070'</span><span class="w"> </span><span class="se">\</span>
+</span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a><span class="nv">SQL_POOL_SECRET</span><span class="o">=</span>...<span class="w"> </span><span class="se">\</span>
+</span><span id="__span-1-5"><a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a>lance-context-server<span class="w"> </span>--data-dir<span class="w"> </span>s3://bucket/lance-context
+</span></code></pre></div>
+<p>Each member keeps serving the API on its HTTP port and also serves a worker
+endpoint (gRPC) that runs distributed tasks for every member's queries.
+Queries are submitted to any member; that member owns the query, plans it,
+coordinates its tasks across the ready members, and holds its results.</p>
+<table>
+<thead>
+<tr>
+<th>Setting</th>
+<th>Default</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>SQL_POOL</code></td>
+<td>unset</td>
+<td><code>;</code>-separated members, each <code>&lt;node_id&gt;=&lt;http_url&gt;,&lt;worker_url&gt;</code>. Unset: queries run on the receiving node only.</td>
+</tr>
+<tr>
+<td><code>SQL_WORKER_LISTEN</code></td>
+<td><code>0.0.0.0:&lt;port of this node's worker URL&gt;</code></td>
+<td>Address of this node's worker endpoint.</td>
+</tr>
+<tr>
+<td><code>SQL_POOL_SECRET</code></td>
+<td>unset</td>
+<td>Secret every worker call between members carries (16 or more printable ASCII characters); calls without it are refused.</td>
+</tr>
+<tr>
+<td><code>SQL_WORKER_MAX_TASKS</code></td>
+<td><code>256</code></td>
+<td>Distributed tasks this node runs at once for all members' queries. More are rejected (the query fails with <code>resources_exhausted</code>), never queued.</td>
+</tr>
+<tr>
+<td><code>SQL_STAGE_MAX_TASKS</code></td>
+<td><code>0</code></td>
+<td>Tasks one stage of a query may use; <code>0</code> means one per ready member.</td>
+</tr>
+<tr>
+<td><code>SQL_SCAN_BYTES_PER_TASK</code></td>
+<td>256 MiB</td>
+<td>Estimated stored bytes per distributed scan task; a scan never uses more tasks than it has fragments.</td>
+</tr>
+<tr>
+<td><code>SQL_EXCHANGE_COMPRESSION</code></td>
+<td><code>lz4</code></td>
+<td>Compression of exchanged data: <code>lz4</code>, <code>zstd</code> or <code>none</code>.</td>
+</tr>
+<tr>
+<td><code>SQL_SINGLE_MAX_ESTIMATED_SECONDS</code></td>
+<td><code>600</code></td>
+<td><code>auto</code> runs a query on its owner alone when its estimated time on one reference node is below this.</td>
+</tr>
+<tr>
+<td><code>SQL_STREAMING_MAX_ESTIMATED_SECONDS</code></td>
+<td><code>3600</code></td>
+<td>At or above this, a query is a staged-execution (<code>scales</code>) candidate; below it (and at or above the single threshold), a streaming candidate.</td>
+</tr>
+<tr>
+<td><code>SQL_AUTO_SCALES</code></td>
+<td><code>false</code></td>
+<td>Whether <code>auto</code> runs <code>scales</code> candidates in <code>scales</code> mode (three-way routing). Otherwise they stream, and the routing reason says so.</td>
+</tr>
+<tr>
+<td><code>SQL_ROUTING_UNCERTAINTY</code></td>
+<td><code>expected</code></td>
+<td>Which end of an estimate's plausible range <code>auto</code> compares with the thresholds, the memory pool and the deadline: <code>expected</code>, <code>low</code> or <code>high</code>.</td>
+</tr>
+<tr>
+<td><code>SQL_COST_PROFILE</code></td>
+<td>unset</td>
+<td>A JSON file describing the reference node: <code>cores</code>, throughputs (<code>scan_bytes_per_second</code>, <code>operator_rows_per_second</code>, <code>spill_bytes_per_second</code>, <code>network_bytes_per_second</code>, <code>storage_bytes_per_second</code>, <code>output_bytes_per_second</code>), stage overheads (<code>streaming_stage_seconds</code>, <code>scales_stage_seconds</code>) and operator <code>weights</code>. Fields it leaves out keep their defaults. <code>lance-context-tpch calibrate</code> fits one to measured runs (see <a href="../sql-tpch/#calibrating-routing">Calibrating routing</a>).</td>
+</tr>
+<tr>
+<td><code>SQL_REFERENCE_SCAN_BYTES_PER_SECOND</code> / <code>SQL_REFERENCE_ROWS_PER_SECOND</code></td>
+<td>1 GiB/s / 100 M rows/s</td>
+<td>Throughputs of the reference node: stored bytes scanned, and rows probing a hash join (the unit of operator work). They override <code>SQL_COST_PROFILE</code>.</td>
+</tr>
+<tr>
+<td><code>SQL_SCALES_STORAGE</code></td>
+<td>unset</td>
+<td>Intermediate storage of staged (<code>scales</code>) execution: an object store URI (<code>s3://bucket/prefix</code>, ...) or a directory every member reads and writes, the same on every member and used by no other pool, opened with the member's storage credentials from its environment. Unset: <code>scales</code> is unavailable on this node.</td>
+</tr>
+<tr>
+<td><code>SQL_SCALES_COMPRESSION</code></td>
+<td><code>lz4</code></td>
+<td>Compression of intermediate outputs: <code>lz4</code>, <code>zstd</code> or <code>none</code>.</td>
+</tr>
+<tr>
+<td><code>SQL_SCALES_TASK_ATTEMPTS</code></td>
+<td><code>3</code></td>
+<td>Attempts a staged task gets before its query fails (<code>1</code>: no retries).</td>
+</tr>
+<tr>
+<td><code>SQL_SCALES_MAX_RUNNING_TASKS</code></td>
+<td><code>0</code></td>
+<td>Tasks of one staged query running at once; <code>0</code> means one per ready member.</td>
+</tr>
+<tr>
+<td><code>SQL_SCALES_RETENTION_SECONDS</code></td>
+<td><code>86400</code></td>
+<td>Intermediate outputs a staged query left behind (its owner stopped before removing them, and its node did not start again) are removed once this old; must exceed <code>SQL_MAX_TIMEOUT_MS</code>.</td>
+</tr>
+<tr>
+<td><code>SQL_SCALES_FAULTS</code></td>
+<td>unset</td>
+<td>Fault drills and tests only, in servers built with the <code>sql-fault-injection</code> cargo feature (never in production builds): faults staged execution injects on this node, <code>seed=&lt;n&gt;[,attempts=&lt;n&gt;][,delay_ms=&lt;n&gt;],&lt;point&gt;=&lt;rate&gt;,...</code> with the points <code>slow</code> (the attempt waits <code>delay_ms</code>), <code>before_task</code>, <code>while_writing</code>, <code>after_write</code>, <code>before_read</code>, <code>lose</code> (a committed output is deleted) and <code>duplicate</code> (a second attempt races the first). Choices follow the seed, so members with the same setting make the same ones; only a task's first <code>attempts</code> (default 1) attempts fail.</td>
+</tr>
+</tbody>
+</table>
+<p>A task can read anything the member's storage settings can open, so the worker
+endpoint must only be reachable from the pool's network (for example, a
+Kubernetes NetworkPolicy that admits only pool members to the worker port).
+Set <code>SQL_POOL_SECRET</code> as well; without it the endpoint accepts tasks from every
+client that can reach it, and the server logs a warning at startup.</p>
+<p>Members probe each other's worker endpoints every few seconds. A member that
+does not answer, answers with another build, or refuses this node's secret is
+not ready, and new queries place no tasks on it until it answers again. A
+member that answers it is draining (see <a href="#draining">Draining</a>) gets no new
+tasks either, and finishes those it has. <code>GET /api/v1/sql/pool</code> reports this
+node's state (<code>ready</code>, <code>draining</code> or <code>stopped</code>), each member's state
+(<code>unknown</code>, <code>ready</code>, <code>incompatible</code>, <code>draining</code> or <code>unreachable</code>) and this
+node's worker activity (running, admitted and rejected tasks, refused
+calls).</p>
+<p><strong>Routing.</strong> <code>auto</code> estimates how long a query would take on one reference
+node, described by the defaults below or by <code>SQL_COST_PROFILE</code>: 16 cores,
+1 GiB/s of stored bytes scanned and decoded, 100 M hash-join probe rows per
+second, 512 MiB/s of spill, 1 GiB/s of network per node, 512 MiB/s of
+intermediate storage per node, 128 MiB/s of results encoded for the client,
+and 0.05 s (streaming) or 0.5 s (staged) per distributed stage. The estimate
+walks the final physical plan with the row estimates of
+<a href="#join-planning">join planning</a> and adds:</p>
+<ul>
+<li><strong>scan</strong>: stored bytes of the scanned columns;</li>
+<li><strong>compute</strong>: rows through every operator, weighted per operator (filters
+  0.1, computed projections 0.05, hash builds 1.5, probes 1, join output 0.3,
+  grouped aggregation 1, aggregation without grouping 0.2, sorts 0.1 per row
+  and doubling, top-k 0.2, windows 1, hash repartitioning 0.2), on as many
+  cores as the operator has partitions;</li>
+<li><strong>serial</strong> work on one core: single-partition operators, a hash table
+  collected into one partition, merging sorted partitions;</li>
+<li><strong>spill</strong>: aggregation and sort state beyond the node's memory pool, written
+  and read back once;</li>
+<li><strong>output</strong>: the result's bytes.</li>
+</ul>
+<p>The parts are added, not overlapped, so the estimate leans long when scans and
+compute overlap. Queueing is not included. Every row estimate has a plausible
+range, and the estimate is reported with its range: every row estimate at the
+low, or the high, end of its own range. The query's memory is estimated too:
+hash join build sides (twice their size while they are concatenated) and
+window buffers cannot spill; aggregation and sort state can.</p>
+<p>Below <code>SQL_SINGLE_MAX_ESTIMATED_SECONDS</code> the query is a <code>single</code> candidate,
+below <code>SQL_STREAMING_MAX_ESTIMATED_SECONDS</code> a <code>streaming</code> candidate, and
+otherwise a <code>scales</code> candidate, which runs in <code>scales</code> mode only with
+<code>SQL_AUTO_SCALES</code> on. <code>SQL_ROUTING_UNCERTAINTY</code> picks the end of the range
+compared with the thresholds; when the range spans a threshold the reason
+says so. Each mode the node can run is then weighed for the query, with the
+work and state divided among the ready members for distributed modes (other
+members are assumed to have this node's memory pool and spill space),
+exchanges over the network (streaming) or through intermediate storage
+(staged), and the per-stage overheads:</p>
+<ul>
+<li>A mode is infeasible when it needs more state that cannot spill per member
+  than seven eighths of the memory pool (the budget admission gives such
+  state, see <a href="#admission">Admission</a>), more spill than the spill space left
+  (or any spill with spilling disabled), or, for distributed modes, fewer
+  than two ready members. An infeasible candidate gives way to the next feasible mode
+  (<code>single</code> to <code>streaming</code>, then <code>scales</code>; <code>streaming</code> to <code>scales</code>, then
+  <code>single</code>; <code>scales</code> to <code>streaming</code>, then <code>single</code>), and <code>scales</code> only with
+  <code>SQL_AUTO_SCALES</code> on.</li>
+<li>When the selected mode is estimated to take longer than the time left before
+  the deadline and another feasible mode is not, the query runs in the fastest
+  such mode. The deadline itself never changes.</li>
+</ul>
+<p>The query runs on its owner alone without a pool, when fewer than two members
+are ready, and for metadata statements. A query whose scans do not all know
+their stored size and rows is not estimated: <code>auto</code> uses the fallback mode,
+<code>single</code>. An explicitly requested mode is never replaced; when the estimates
+expect it to run out of memory or spill space, or to pass its deadline, the
+decision carries warnings instead. <code>streaming</code> always distributes (on a node
+with a pool). The response's <code>execution</code> reports the decision: its reason,
+the estimate with its range, breakdown and memory, every candidate with its
+estimate and feasibility, warnings and, for distributed modes, the stages and
+their task counts.</p>
+<p><strong>Staged execution.</strong> <code>scales</code> plans a query exactly as <code>streaming</code> does (the
+same stages, tasks and scan assignments) but runs the stages one after
+another instead of all at once: every task of a stage writes its output to the
+intermediate storage, the owner commits the stage once all its tasks
+succeeded, and the stages above read the committed outputs. The owner runs
+at most <code>SQL_SCALES_MAX_RUNNING_TASKS</code> tasks of a query at once, each a
+distributed task on a ready member. A task that fails for a reason another
+attempt may avoid (the intermediate storage failed, the member had no task
+slot or memory, the member stopped or could not be reached) runs again, on
+another member when there is one, up to <code>SQL_SCALES_TASK_ATTEMPTS</code> attempts;
+other failures, such as an invalid computation, fail the query at once, and
+retries never extend its deadline. Outputs of attempts that were not
+committed are never read, and a read of a committed output that fails for a
+passing reason (a storage timeout, say) is tried again where it stopped.</p>
+<p>When a committed output is lost or damaged (<code>intermediate_missing</code>: it was
+deleted, or no longer decodes), the owner recomputes it from its lineage: it
+finds the producer tasks whose committed outputs are gone, runs them again
+(and the tasks below them whose outputs are gone too), commits the
+producer stage's next generation, and runs the failed consumer tasks again.
+Consumer tasks that already read a recomputed task's old output keep their
+results only when the producer stage is reproducible, that is, running its
+tasks again writes the same rows to the same partitions: no volatile
+functions (<code>random()</code>, ...), limits, windows or order-dependent aggregates
+in it or below it (floating-point sums count as order-dependent). Otherwise
+they run again too, so no consumer combines two runs of one task. The owner's
+last stage verifies what it reads before it starts and can start again only
+before it returned rows; an output lost after that fails the query with
+<code>intermediate_missing</code>. Recomputations count against
+<code>SQL_SCALES_TASK_ATTEMPTS</code> like retries, and never extend the deadline.</p>
+<p>When the query ends, however it ends, its intermediate outputs are removed
+(and once more a few seconds later, for attempts that were still running).
+A query does not outlive its owner's process: when an owner stops before
+removing them, its node removes them as soon as it starts again, and every
+member removes what is still left once it is older than
+<code>SQL_SCALES_RETENTION_SECONDS</code>. Since a node that starts removes what every
+earlier process with its node ID left, give each pool its own intermediate
+storage. Stages run to completion before the next
+starts, so a staged query is slower than a streaming one, in exchange for
+surviving the loss of a member, a failed task or lost intermediate outputs.
+<code>auto</code> selects <code>scales</code> only with <code>SQL_AUTO_SCALES</code> on.</p>
+<p><strong>EXPLAIN.</strong> <code>EXPLAIN</code> reads no data and runs on the node that receives it,
+but it is routed as the statement it explains would be (with the request's
+<code>execution</code> mode), and its <code>execution</code> and <code>estimate</code> are that statement's.
+Its output ends with a <code>routing</code> row (mode, reason, the estimate with its
+range, breakdown, state and basis, the candidates, warnings and, for
+distributed modes, the stages and their tasks) and, when the statement would be
+distributed, a <code>distributed_plan</code> row showing each stage, its tasks and the
+fragments each task scans (for <code>scales</code>, under a <code>ScalesExec</code> line with the
+intermediate storage). <code>EXPLAIN ANALYZE</code> runs the statement in the chosen
+mode; when it streams, its plan includes the metrics of every stage, when it
+is staged, its <code>ScalesExec</code> line reports the attempts, retries,
+recomputations and every stage's tasks, rows and bytes written, followed by the owner's stage reading
+the committed outputs with its metrics; its output ends with the <code>routing</code>
+row.</p>
+<p><strong>Failures.</strong> A streaming query whose member fails or becomes unreachable
+fails with an explicit error; it is not retried or re-run elsewhere (a staged
+query retries the failed task as described above). Status,
+results and cancel requests sent to a member that does not own the query are
+forwarded once to the owner, which answers (the response carries
+<code>x-lance-query-owner</code>); when the owner cannot be reached they fail with
+<code>owner_unreachable</code>, and when it restarted, with <code>owner_lost</code>.</p>
+<h2 id="tables">Tables<a class="headerlink" href="#tables" title="Permanent link">&para;</a></h2>
+<p>Each store registry is a SQL schema, and each registered store is a table:</p>
+<div class="language-text highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a>lance.&lt;kind&gt;.&lt;store name&gt;      kind: rollout | generic | datagen
+</span></code></pre></div>
+<p>Unqualified names use the default schema, so <code>SELECT * FROM events</code> reads
+<code>lance.generic.events</code>. Identifiers follow DataFusion rules: unquoted names are
+lower-cased, so quote names with upper-case letters or punctuation, as in
+<code>lance.rollout."Exp-1"</code>.</p>
+<p>The registries stay authoritative: every query resolves its tables through
+them, and column types, fragments and versions come from each store's Lance
+dataset. A query reads exactly one committed dataset version per table,
+chosen when it is planned (or pinned by the request), even when it references
+a table several times. Rows that are still in a store's write-ahead log
+(appended but not yet merged into its dataset) are not visible to SQL.</p>
+<h2 id="statements">Statements<a class="headerlink" href="#statements" title="Permanent link">&para;</a></h2>
+<p>One read-only statement per request:</p>
+<ul>
+<li><code>SELECT</code>, <code>WITH</code>, <code>VALUES</code> and set operations, with joins, aggregates,
+  windows, subqueries, <code>ORDER BY</code>, <code>LIMIT</code> and <code>OFFSET</code>;</li>
+<li><code>SHOW TABLES</code>, <code>SHOW COLUMNS FROM t</code>, <code>DESCRIBE t</code> and
+  <code>information_schema</code> views;</li>
+<li><code>EXPLAIN</code> and <code>EXPLAIN ANALYZE</code>.</li>
+</ul>
+<p>Writes, DDL, transactions and session statements are rejected with
+<code>statement_not_allowed</code>. Clauses that DataFusion would parse but ignore, such
+as <code>TABLESAMPLE</code>, <code>FOR UPDATE</code> or <code>GROUP BY ... WITH ROLLUP</code>, are rejected with
+<code>unsupported_sql</code> rather than silently changing the result.</p>
+<p>Functions are DataFusion's, except that <code>array_agg</code> and <code>string_agg</code> with
+<code>ORDER BY</code> always sort their own rows. DataFusion runs one of two aggregates
+whose orders are the reverse of each other in reverse, to share one sort, and
+its version 54 returns such an <code>array_agg</code> or <code>string_agg</code> out of order.</p>
+<h2 id="api">API<a class="headerlink" href="#api" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Endpoint</th>
+<th>Behavior</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>POST /api/v1/sql</code></td>
+<td>Parse, bind, plan and submit. Returns <code>202 Accepted</code> with the query's id, schema, bound versions, execution mode and URLs. Planning errors are returned directly and create no query.</td>
+</tr>
+<tr>
+<td><code>GET /api/v1/queries/{id}</code></td>
+<td>Status, error and statistics.</td>
+</tr>
+<tr>
+<td><code>GET /api/v1/queries/{id}/results</code></td>
+<td>The results, once: JSON by default, NDJSON with <code>?format=ndjson</code>.</td>
+</tr>
+<tr>
+<td><code>DELETE /api/v1/queries/{id}</code></td>
+<td>Cancel: stop execution and discard undelivered results.</td>
+</tr>
+<tr>
+<td><code>GET /api/v1/sql/ready</code></td>
+<td>Readiness: <code>200</code> while the node takes queries, <code>503</code> once it drains or has stopped (see <a href="#draining">Draining</a>).</td>
+</tr>
+<tr>
+<td><code>GET /api/v1/sql/pool</code></td>
+<td>This node's state and the state of every query pool member (see <a href="#query-pools">Query pools</a>).</td>
+</tr>
+</tbody>
+</table>
+<h3 id="submitting">Submitting<a class="headerlink" href="#submitting" title="Permanent link">&para;</a></h3>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>curl<span class="w"> </span>-s<span class="w"> </span>http://localhost:3000/api/v1/sql<span class="w"> </span>-H<span class="w"> </span><span class="s1">'content-type: application/json'</span><span class="w"> </span>-d<span class="w"> </span><span class="s1">'{</span>
+</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="s1">  "sql": "SELECT category, COUNT(*) AS n FROM lance.generic.events WHERE value &gt;= $1 GROUP BY category",</span>
+</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="s1">  "parameters": [{"type": "Float64", "value": 10.0}],</span>
+</span><span id="__span-3-4"><a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a><span class="s1">  "format": "json",</span>
+</span><span id="__span-3-5"><a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a><span class="s1">  "execution": "auto",</span>
+</span><span id="__span-3-6"><a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a><span class="s1">  "timeout_ms": 30000</span>
+</span><span id="__span-3-7"><a id="__codelineno-3-7" name="__codelineno-3-7" href="#__codelineno-3-7"></a><span class="s1">}'</span>
+</span></code></pre></div>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>sql</code></td>
+<td>The statement.</td>
+</tr>
+<tr>
+<td><code>parameters</code></td>
+<td>Typed values for <code>$1, $2, ...</code> (an array) or <code>$name</code> (an object), each <code>{"type": ..., "value": ...}</code>. Types are SQL names (<code>BIGINT</code>, <code>DOUBLE</code>, <code>VARCHAR</code>, <code>DATE</code>, <code>TIMESTAMP</code>, <code>DECIMAL(p, s)</code>, <code>BOOLEAN</code>, <code>BYTEA</code>) or the Arrow type names results report. Values convert exactly or fail: 64-bit integers may be strings, decimals and temporal values are strings, binary values are base64, <code>null</code> is a typed NULL.</td>
+</tr>
+<tr>
+<td><code>format</code></td>
+<td><code>json</code> (default) or <code>ndjson</code>: the results format when the results request does not choose.</td>
+</tr>
+<tr>
+<td><code>execution</code></td>
+<td><code>auto</code> (default), <code>single</code>, <code>streaming</code> or <code>scales</code>. <code>single</code> runs on the receiving node; <code>streaming</code> runs across the ready members of the node's <a href="#query-pools">query pool</a>; <code>scales</code> runs across them in stages committed to intermediate storage, retrying failed tasks (<a href="#query-pools">staged execution</a>); <code>auto</code> chooses one of them (<a href="#query-pools">routing</a>). A mode the node cannot run (<code>streaming</code> without a pool, <code>scales</code> without intermediate storage, either for metadata statements) fails with <code>unsupported_mode</code>; it is never replaced by another mode.</td>
+</tr>
+<tr>
+<td><code>timeout_ms</code></td>
+<td>End-to-end deadline from submission, across planning, queueing, execution and result delivery.</td>
+</tr>
+<tr>
+<td><code>default_catalog</code>, <code>default_schema</code></td>
+<td>Override the defaults for unqualified names.</td>
+</tr>
+<tr>
+<td><code>versions</code></td>
+<td>Pin dataset versions: <code>[{"schema": "generic", "table": "events", "version": 12}]</code> (<code>schema</code> and <code>catalog</code> default to the request's defaults). A pin that matches no table the query reads is an error.</td>
+</tr>
+</tbody>
+</table>
+<p>The response describes the query:</p>
+<div class="language-json highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="p">{</span>
+</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="w">  </span><span class="nt">"query_id"</span><span class="p">:</span><span class="w"> </span><span class="s2">"node-a.e3a45f833702.6c3ceb7ada0d4a76b94ca62c74d3d618"</span><span class="p">,</span>
+</span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="w">  </span><span class="nt">"state"</span><span class="p">:</span><span class="w"> </span><span class="s2">"queued"</span><span class="p">,</span>
+</span><span id="__span-4-4"><a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a><span class="w">  </span><span class="nt">"results"</span><span class="p">:</span><span class="w"> </span><span class="s2">"pending"</span><span class="p">,</span>
+</span><span id="__span-4-5"><a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a><span class="w">  </span><span class="nt">"statement"</span><span class="p">:</span><span class="w"> </span><span class="s2">"query"</span><span class="p">,</span>
+</span><span id="__span-4-6"><a id="__codelineno-4-6" name="__codelineno-4-6" href="#__codelineno-4-6"></a><span class="w">  </span><span class="nt">"execution"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"requested"</span><span class="p">:</span><span class="w"> </span><span class="s2">"auto"</span><span class="p">,</span><span class="w"> </span><span class="nt">"mode"</span><span class="p">:</span><span class="w"> </span><span class="s2">"single"</span><span class="p">,</span>
+</span><span id="__span-4-7"><a id="__codelineno-4-7" name="__codelineno-4-7" href="#__codelineno-4-7"></a><span class="w">                </span><span class="nt">"reason"</span><span class="p">:</span><span class="w"> </span><span class="s2">"auto: no query pool is configured, so the query runs locally"</span><span class="p">,</span>
+</span><span id="__span-4-8"><a id="__codelineno-4-8" name="__codelineno-4-8" href="#__codelineno-4-8"></a><span class="w">                </span><span class="nt">"estimate"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"single_node_seconds"</span><span class="p">:</span><span class="w"> </span><span class="mf">0.0012</span><span class="p">,</span><span class="w"> </span><span class="nt">"low_seconds"</span><span class="p">:</span><span class="w"> </span><span class="mf">0.0009</span><span class="p">,</span>
+</span><span id="__span-4-9"><a id="__codelineno-4-9" name="__codelineno-4-9" href="#__codelineno-4-9"></a><span class="w">                             </span><span class="nt">"high_seconds"</span><span class="p">:</span><span class="w"> </span><span class="mf">0.0019</span><span class="p">,</span>
+</span><span id="__span-4-10"><a id="__codelineno-4-10" name="__codelineno-4-10" href="#__codelineno-4-10"></a><span class="w">                             </span><span class="nt">"breakdown"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"scan"</span><span class="p">:</span><span class="w"> </span><span class="mf">5.5e-6</span><span class="p">,</span><span class="w"> </span><span class="nt">"compute"</span><span class="p">:</span><span class="w"> </span><span class="mf">0.0011</span><span class="p">,</span><span class="w"> </span><span class="nt">"serial"</span><span class="p">:</span><span class="w"> </span><span class="mf">0.0001</span><span class="p">,</span>
+</span><span id="__span-4-11"><a id="__codelineno-4-11" name="__codelineno-4-11" href="#__codelineno-4-11"></a><span class="w">                                           </span><span class="nt">"spill"</span><span class="p">:</span><span class="w"> </span><span class="mf">0.0</span><span class="p">,</span><span class="w"> </span><span class="nt">"exchange"</span><span class="p">:</span><span class="w"> </span><span class="mf">0.0</span><span class="p">,</span><span class="w"> </span><span class="nt">"stages"</span><span class="p">:</span><span class="w"> </span><span class="mf">0.0</span><span class="p">,</span>
+</span><span id="__span-4-12"><a id="__codelineno-4-12" name="__codelineno-4-12" href="#__codelineno-4-12"></a><span class="w">                                           </span><span class="nt">"output"</span><span class="p">:</span><span class="w"> </span><span class="mf">2.1e-6</span><span class="p">},</span>
+</span><span id="__span-4-13"><a id="__codelineno-4-13" name="__codelineno-4-13" href="#__codelineno-4-13"></a><span class="w">                             </span><span class="nt">"memory"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"required_bytes"</span><span class="p">:</span><span class="w"> </span><span class="mf">0.0</span><span class="p">,</span><span class="w"> </span><span class="nt">"peak_bytes"</span><span class="p">:</span><span class="w"> </span><span class="mf">3584.0</span><span class="p">,</span>
+</span><span id="__span-4-14"><a id="__codelineno-4-14" name="__codelineno-4-14" href="#__codelineno-4-14"></a><span class="w">                                        </span><span class="nt">"spill_bytes"</span><span class="p">:</span><span class="w"> </span><span class="mf">0.0</span><span class="p">},</span>
+</span><span id="__span-4-15"><a id="__codelineno-4-15" name="__codelineno-4-15" href="#__codelineno-4-15"></a><span class="w">                             </span><span class="nt">"output_rows"</span><span class="p">:</span><span class="w"> </span><span class="mf">40.0</span><span class="p">,</span><span class="w"> </span><span class="nt">"exchange_bytes"</span><span class="p">:</span><span class="w"> </span><span class="mf">9000.0</span><span class="p">,</span><span class="w"> </span><span class="nt">"exchanges"</span><span class="p">:</span><span class="w"> </span><span class="mi">1</span><span class="p">,</span>
+</span><span id="__span-4-16"><a id="__codelineno-4-16" name="__codelineno-4-16" href="#__codelineno-4-16"></a><span class="w">                             </span><span class="nt">"scan_bytes"</span><span class="p">:</span><span class="w"> </span><span class="mi">5938</span><span class="p">,</span><span class="w"> </span><span class="nt">"scan_rows"</span><span class="p">:</span><span class="w"> </span><span class="mi">500</span><span class="p">,</span><span class="w"> </span><span class="nt">"heavy_operators"</span><span class="p">:</span><span class="w"> </span><span class="mi">2</span><span class="p">,</span>
+</span><span id="__span-4-17"><a id="__codelineno-4-17" name="__codelineno-4-17" href="#__codelineno-4-17"></a><span class="w">                             </span><span class="nt">"basis"</span><span class="p">:</span><span class="w"> </span><span class="s2">"..."</span><span class="p">},</span>
+</span><span id="__span-4-18"><a id="__codelineno-4-18" name="__codelineno-4-18" href="#__codelineno-4-18"></a><span class="w">                </span><span class="nt">"candidates"</span><span class="p">:</span><span class="w"> </span><span class="p">[{</span><span class="nt">"mode"</span><span class="p">:</span><span class="w"> </span><span class="s2">"single"</span><span class="p">,</span><span class="w"> </span><span class="nt">"workers"</span><span class="p">:</span><span class="w"> </span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="nt">"seconds"</span><span class="p">:</span><span class="w"> </span><span class="mf">0.0012</span><span class="p">,</span>
+</span><span id="__span-4-19"><a id="__codelineno-4-19" name="__codelineno-4-19" href="#__codelineno-4-19"></a><span class="w">                                </span><span class="nt">"low_seconds"</span><span class="p">:</span><span class="w"> </span><span class="mf">0.0009</span><span class="p">,</span><span class="w"> </span><span class="nt">"high_seconds"</span><span class="p">:</span><span class="w"> </span><span class="mf">0.0019</span><span class="p">,</span>
+</span><span id="__span-4-20"><a id="__codelineno-4-20" name="__codelineno-4-20" href="#__codelineno-4-20"></a><span class="w">                                </span><span class="nt">"required_bytes"</span><span class="p">:</span><span class="w"> </span><span class="mf">0.0</span><span class="p">,</span><span class="w"> </span><span class="nt">"spill_bytes"</span><span class="p">:</span><span class="w"> </span><span class="mf">0.0</span><span class="p">}]},</span>
+</span><span id="__span-4-21"><a id="__codelineno-4-21" name="__codelineno-4-21" href="#__codelineno-4-21"></a><span class="w">  </span><span class="nt">"schema"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"fields"</span><span class="p">:</span><span class="w"> </span><span class="p">[{</span><span class="nt">"name"</span><span class="p">:</span><span class="w"> </span><span class="s2">"category"</span><span class="p">,</span><span class="w"> </span><span class="nt">"type"</span><span class="p">:</span><span class="w"> </span><span class="s2">"Utf8"</span><span class="p">,</span><span class="w"> </span><span class="nt">"nullable"</span><span class="p">:</span><span class="w"> </span><span class="kc">true</span><span class="p">,</span><span class="w"> </span><span class="nt">"encoding"</span><span class="p">:</span><span class="w"> </span><span class="s2">"string"</span><span class="p">},</span>
+</span><span id="__span-4-22"><a id="__codelineno-4-22" name="__codelineno-4-22" href="#__codelineno-4-22"></a><span class="w">                        </span><span class="p">{</span><span class="nt">"name"</span><span class="p">:</span><span class="w"> </span><span class="s2">"n"</span><span class="p">,</span><span class="w"> </span><span class="nt">"type"</span><span class="p">:</span><span class="w"> </span><span class="s2">"Int64"</span><span class="p">,</span><span class="w"> </span><span class="nt">"nullable"</span><span class="p">:</span><span class="w"> </span><span class="kc">false</span><span class="p">,</span><span class="w"> </span><span class="nt">"encoding"</span><span class="p">:</span><span class="w"> </span><span class="s2">"int-string"</span><span class="p">}]},</span>
+</span><span id="__span-4-23"><a id="__codelineno-4-23" name="__codelineno-4-23" href="#__codelineno-4-23"></a><span class="w">  </span><span class="nt">"bindings"</span><span class="p">:</span><span class="w"> </span><span class="p">[{</span><span class="nt">"catalog"</span><span class="p">:</span><span class="w"> </span><span class="s2">"lance"</span><span class="p">,</span><span class="w"> </span><span class="nt">"schema"</span><span class="p">:</span><span class="w"> </span><span class="s2">"generic"</span><span class="p">,</span><span class="w"> </span><span class="nt">"table"</span><span class="p">:</span><span class="w"> </span><span class="s2">"events"</span><span class="p">,</span><span class="w"> </span><span class="nt">"version"</span><span class="p">:</span><span class="w"> </span><span class="mi">3</span><span class="p">,</span><span class="w"> </span><span class="nt">"pinned"</span><span class="p">:</span><span class="w"> </span><span class="kc">false</span><span class="p">}],</span>
+</span><span id="__span-4-24"><a id="__codelineno-4-24" name="__codelineno-4-24" href="#__codelineno-4-24"></a><span class="w">  </span><span class="nt">"estimate"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"scans"</span><span class="p">:</span><span class="w"> </span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="nt">"fragments"</span><span class="p">:</span><span class="w"> </span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="nt">"rows"</span><span class="p">:</span><span class="w"> </span><span class="mi">500</span><span class="p">,</span><span class="w"> </span><span class="nt">"bytes"</span><span class="p">:</span><span class="w"> </span><span class="mi">5938</span><span class="p">},</span>
+</span><span id="__span-4-25"><a id="__codelineno-4-25" name="__codelineno-4-25" href="#__codelineno-4-25"></a><span class="w">  </span><span class="nt">"status_url"</span><span class="p">:</span><span class="w"> </span><span class="s2">"/api/v1/queries/node-a.e3a45f833702.6c3ceb7ada0d4a76b94ca62c74d3d618"</span><span class="p">,</span>
+</span><span id="__span-4-26"><a id="__codelineno-4-26" name="__codelineno-4-26" href="#__codelineno-4-26"></a><span class="w">  </span><span class="nt">"results_url"</span><span class="p">:</span><span class="w"> </span><span class="s2">"/api/v1/queries/node-a.e3a45f833702.6c3ceb7ada0d4a76b94ca62c74d3d618/results"</span>
+</span><span id="__span-4-27"><a id="__codelineno-4-27" name="__codelineno-4-27" href="#__codelineno-4-27"></a><span class="p">}</span>
+</span></code></pre></div>
+<p>A query distributed across a pool (streaming or staged) also reports its
+plan's stages, for example <code>"distribution": {"distributed": true,
+"ready_workers": 2, "stages": [{"stage": 1, "tasks": 2}, {"stage": 2,
+"tasks": 2}]}</code>.</p>
+<p><code>state</code> is <code>queued</code>, <code>running</code>, <code>succeeded</code>, <code>failed</code>, <code>cancelled</code> or
+<code>expired</code>; <code>results</code> is <code>pending</code>, <code>reading</code>, <code>streaming</code>, <code>delivered</code> or
+<code>discarded</code>. <code>stats</code> reports planning, queueing, time to first batch and
+execution time in milliseconds, the rows produced and delivered, and where
+the query ran:</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>execution_tasks</code></td>
+<td>Distributed tasks the query ran, on any pool member (for a staged query, every attempt). <code>0</code> for a query that ran on its owner alone.</td>
+</tr>
+<tr>
+<td><code>remote_execution_tasks</code></td>
+<td>Those tasks that ran on members other than the owner.</td>
+</tr>
+<tr>
+<td><code>task_retries</code></td>
+<td>Staged task attempts that failed and ran again; <code>0</code> for other modes.</td>
+</tr>
+<tr>
+<td><code>recomputed_tasks</code></td>
+<td>Staged tasks that ran again because committed intermediate outputs were lost: the tasks that wrote them, and consumer tasks whose inputs changed; <code>0</code> for other modes.</td>
+</tr>
+<tr>
+<td><code>shuffle_bytes</code></td>
+<td>Bytes the query's stages read from each other over the network (a task's output read in process by the owner is not counted), or for a staged query, wrote to the intermediate storage. <code>0</code> for a query that ran on its owner alone; absent while a streaming query runs, and when some task's metrics never arrived.</td>
+</tr>
+<tr>
+<td><code>stages</code></td>
+<td>For a completed distributed query (for a staged query that did not complete, the stages it committed), per stage: <code>stage</code>, <code>tasks</code>, the rows its tasks produced (<code>output_rows</code>, and <code>min_task_rows</code>/<code>max_task_rows</code> over its tasks, which show skew) and its <code>shuffle_bytes</code>.</td>
+</tr>
+</tbody>
+</table>
+<p>A streaming stage of one task runs on the owner. A larger stage places its
+tasks round-robin over the ready members, starting one member further for each
+stage. Staged tasks are placed round-robin over the ready members, the owner
+included, and a retried task avoids the members it failed on.</p>
+<h3 id="results">Results<a class="headerlink" href="#results" title="Permanent link">&para;</a></h3>
+<p>Results are delivered once. A second results request gets <code>409
+results_consumed</code>; the query is never re-executed. Rows are arrays in schema
+order.</p>
+<p><strong>JSON</strong> (default) returns the complete result in one document:</p>
+<div class="language-json highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="p">{</span><span class="nt">"query_id"</span><span class="p">:</span><span class="w"> </span><span class="s2">"..."</span><span class="p">,</span><span class="w"> </span><span class="nt">"state"</span><span class="p">:</span><span class="w"> </span><span class="s2">"succeeded"</span><span class="p">,</span><span class="w"> </span><span class="nt">"schema"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="err">...</span><span class="p">},</span><span class="w"> </span><span class="nt">"stats"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="err">...</span><span class="p">},</span>
+</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="w"> </span><span class="nt">"row_count"</span><span class="p">:</span><span class="w"> </span><span class="mi">2</span><span class="p">,</span><span class="w"> </span><span class="nt">"rows"</span><span class="p">:</span><span class="w"> </span><span class="p">[[</span><span class="s2">"c0"</span><span class="p">,</span><span class="w"> </span><span class="s2">"96"</span><span class="p">],</span><span class="w"> </span><span class="p">[</span><span class="s2">"c1"</span><span class="p">,</span><span class="w"> </span><span class="s2">"96"</span><span class="p">]]}</span>
+</span></code></pre></div>
+<p>A result over <code>SQL_JSON_MAX_ROWS</code> or <code>SQL_JSON_MAX_BYTES</code> fails with <code>422
+result_too_large</code> instead of being truncated. Nothing is lost: the same
+results can then be read as NDJSON.</p>
+<p><strong>NDJSON</strong> (<code>?format=ndjson</code>, <code>application/x-ndjson</code>) streams one JSON object
+per line:</p>
+<div class="language-text highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a>{"type":"schema","query_id":"...","schema":{"fields":[...]}}
+</span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>{"type":"rows","rows":[["e0000","9007199254740993",true], ...]}
+</span><span id="__span-6-3"><a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a>{"type":"complete","query_id":"...","row_count":500,"stats":{...}}
+</span></code></pre></div>
+<p>The last line is <code>complete</code> on success or
+<code>{"type":"error","error":{"code":...,"message":...},"row_count":...}</code> on
+failure. Only a <code>complete</code> record means the result is complete: an HTTP 200
+response that ends without one (for example because the connection broke) is
+not a successful result. Rows arrive in the order of the query's final plan, so
+<code>ORDER BY</code> order is preserved.</p>
+<h3 id="value-encodings">Value encodings<a class="headerlink" href="#value-encodings" title="Permanent link">&para;</a></h3>
+<p>Values are encoded so that clients recover them exactly, including clients
+whose numbers are doubles. Each schema field reports its <code>encoding</code>:</p>
+<table>
+<thead>
+<tr>
+<th><code>encoding</code></th>
+<th>Arrow types</th>
+<th>JSON value</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>null</code></td>
+<td><code>Null</code></td>
+<td><code>null</code></td>
+</tr>
+<tr>
+<td><code>boolean</code></td>
+<td><code>Boolean</code></td>
+<td><code>true</code> / <code>false</code></td>
+</tr>
+<tr>
+<td><code>number</code></td>
+<td>8–32-bit integers, floats</td>
+<td>number; <code>"NaN"</code>, <code>"Infinity"</code>, <code>"-Infinity"</code> as strings</td>
+</tr>
+<tr>
+<td><code>int-string</code></td>
+<td><code>Int64</code>, <code>UInt64</code>, <code>Duration</code></td>
+<td>decimal integer string (durations count the type's unit)</td>
+</tr>
+<tr>
+<td><code>decimal-string</code></td>
+<td>decimals</td>
+<td>exact decimal string, e.g. <code>"12.30"</code></td>
+</tr>
+<tr>
+<td><code>string</code></td>
+<td>strings</td>
+<td>string</td>
+</tr>
+<tr>
+<td><code>base64</code></td>
+<td>binary</td>
+<td>standard base64</td>
+</tr>
+<tr>
+<td><code>date</code></td>
+<td><code>Date32</code>, <code>Date64</code></td>
+<td><code>"2024-02-29"</code></td>
+</tr>
+<tr>
+<td><code>time</code></td>
+<td><code>Time32</code>, <code>Time64</code></td>
+<td><code>"12:34:56.789"</code></td>
+</tr>
+<tr>
+<td><code>timestamp</code></td>
+<td><code>Timestamp</code></td>
+<td>RFC 3339; with the zone's offset (<code>Z</code> for UTC) when the type has a time zone, without an offset when it has none</td>
+</tr>
+<tr>
+<td><code>interval</code></td>
+<td>intervals</td>
+<td><code>{"months":..,"days":..,"nanoseconds":".."}</code> (the type's components)</td>
+</tr>
+<tr>
+<td><code>array</code></td>
+<td>lists</td>
+<td>array</td>
+</tr>
+<tr>
+<td><code>object</code></td>
+<td>structs</td>
+<td>object</td>
+</tr>
+<tr>
+<td><code>map</code></td>
+<td>maps</td>
+<td>array of <code>[key, value]</code> pairs</td>
+</tr>
+<tr>
+<td><code>display</code></td>
+<td>other types</td>
+<td>Arrow's display text</td>
+</tr>
+</tbody>
+</table>
+<p>SQL <code>NULL</code> is always <code>null</code>. Nested fields list their element or member fields
+under <code>children</code>.</p>
+<h3 id="errors">Errors<a class="headerlink" href="#errors" title="Permanent link">&para;</a></h3>
+<p>Errors are <code>{"error": {"code": "...", "message": "..."}}</code>:</p>
+<table>
+<thead>
+<tr>
+<th>Code</th>
+<th>HTTP</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>invalid_request</code></td>
+<td>400</td>
+<td>Malformed body, parameters, options or version pins.</td>
+</tr>
+<tr>
+<td><code>invalid_sql</code></td>
+<td>400</td>
+<td>Syntax error, unknown table/column/function, type error.</td>
+</tr>
+<tr>
+<td><code>unsupported_sql</code></td>
+<td>400</td>
+<td>Valid SQL this engine does not support.</td>
+</tr>
+<tr>
+<td><code>statement_not_allowed</code></td>
+<td>400</td>
+<td>Not exactly one read-only statement.</td>
+</tr>
+<tr>
+<td><code>too_many_tables</code></td>
+<td>400</td>
+<td>The query binds more than <code>SQL_MAX_TABLES_PER_QUERY</code> tables.</td>
+</tr>
+<tr>
+<td><code>unsupported_mode</code></td>
+<td>400</td>
+<td>The requested execution mode is not available.</td>
+</tr>
+<tr>
+<td><code>query_not_found</code></td>
+<td>404</td>
+<td>Unknown query id, or its record has expired.</td>
+</tr>
+<tr>
+<td><code>results_consumed</code>, <code>results_busy</code></td>
+<td>409</td>
+<td>The results were already read, or another request is reading them.</td>
+</tr>
+<tr>
+<td><code>cancelled</code></td>
+<td>409</td>
+<td>The query was cancelled.</td>
+</tr>
+<tr>
+<td><code>source_unavailable</code></td>
+<td>409</td>
+<td>A bound dataset version or file cannot be read. The query never falls back to another version.</td>
+</tr>
+<tr>
+<td><code>query_expired</code></td>
+<td>410</td>
+<td>The results were not fetched in time.</td>
+</tr>
+<tr>
+<td><code>owner_lost</code></td>
+<td>410</td>
+<td>The process that owned the query restarted; its state is gone.</td>
+</tr>
+<tr>
+<td><code>result_too_large</code></td>
+<td>422</td>
+<td>The result exceeds the JSON bounds; read it as NDJSON.</td>
+</tr>
+<tr>
+<td><code>owner_unreachable</code></td>
+<td>502</td>
+<td>The query's owner node cannot be reached.</td>
+</tr>
+<tr>
+<td><code>catalog_unavailable</code></td>
+<td>503</td>
+<td>A store registry cannot be read.</td>
+</tr>
+<tr>
+<td><code>resources_exhausted</code></td>
+<td>503</td>
+<td>The query exceeded the memory or spill budget, or a pool member had no task slot left, or no pool member was ready.</td>
+</tr>
+<tr>
+<td><code>overloaded</code>, <code>shutting_down</code></td>
+<td>503</td>
+<td>Admission limits reached, or the node is stopping; retry later (<code>Retry-After</code>).</td>
+</tr>
+<tr>
+<td><code>intermediate_missing</code>, <code>intermediate_unavailable</code></td>
+<td>503</td>
+<td>Staged (<code>scales</code>) execution lost an intermediate output it could not produce again, or its intermediate storage failed after the task retries ran out.</td>
+</tr>
+<tr>
+<td><code>deadline_exceeded</code></td>
+<td>504</td>
+<td>The query's deadline passed.</td>
+</tr>
+<tr>
+<td><code>execution_failed</code>, <code>internal</code></td>
+<td>500</td>
+<td>Execution failed.</td>
+</tr>
+</tbody>
+</table>
+<h2 id="query-lifecycle">Query lifecycle<a class="headerlink" href="#query-lifecycle" title="Permanent link">&para;</a></h2>
+<p>A query id names the node and process that own the query
+(<code>&lt;node&gt;.&lt;instance&gt;.&lt;token&gt;</code>). Status, results and cancellation must reach
+that process; pool members forward them to it. A request for a query owned by
+a process that has since restarted fails with <code>owner_lost</code> rather than
+re-running anything. No other process takes over a lost owner's queries;
+<a href="../../design/sql-owner-recovery/">SQL query owner recovery</a> records what that
+would take and when it would pay.</p>
+<p>A query ends when its results have been delivered, or when it fails, is
+cancelled, passes its deadline, or its results go unread for
+<code>SQL_RESULT_IDLE_TIMEOUT_MS</code>. Execution pauses while its result buffer is full,
+so an unread query holds no more than a few batches. Cancelling, a client that
+disconnects from an NDJSON stream, and node shutdown all stop the query's scans
+and release its resources. Finished queries keep their final status for an
+hour (up to 10 000 queries) so clients can still read it.</p>
+<h3 id="draining">Draining<a class="headerlink" href="#draining" title="Permanent link">&para;</a></h3>
+<p>On SIGTERM (or Ctrl+C) a node drains before it stops:</p>
+<ul>
+<li>It takes no new queries. <code>POST /api/v1/sql</code> answers <code>503 shutting_down</code>,
+  and <code>GET /api/v1/sql/ready</code> answers <code>503</code> with <code>"state": "draining"</code>, so a
+  load balancer that probes it stops sending requests. While the node takes
+  queries, that endpoint answers <code>200</code> with <code>"state": "ready"</code>.</li>
+<li>The queries it has keep running, and HTTP keeps serving: clients read
+  their status and results directly or through other members.</li>
+<li>Its worker endpoint answers the other members' probes that it is draining.
+  They place no new tasks on it, and it finishes the tasks it has for their
+  queries.</li>
+<li>Once no query is open, no task runs and the intermediate outputs of the
+  staged queries that ended are removed (a few seconds after the last one
+  ended), or after <code>SQL_DRAIN_TIMEOUT_MS</code>, it stops: queries still open are
+  cancelled with <code>shutting_down</code>. What their intermediate outputs leave
+  behind, the node removes when it starts again. Tasks still
+  running for other members' queries end with the process, and those queries
+  fail with an explicit error, or, in <code>scales</code> mode, retry the task on
+  another member.</li>
+</ul>
+<p>A query whose results nobody reads stays open until the drain's deadline, so
+an idle node stops at once and a busy one within <code>SQL_DRAIN_TIMEOUT_MS</code>. Give
+the process manager a longer grace period than the drain, for example a
+Kubernetes <code>terminationGracePeriodSeconds</code> above it (the default 30 s fits
+the default 20 s drain). Merges stop at the signal as before, and storage
+requests HTTP accepts meanwhile complete.</p>
+<h3 id="admission">Admission<a class="headerlink" href="#admission" title="Permanent link">&para;</a></h3>
+<p>A query that a node accepts (within <code>SQL_MAX_QUEUED_QUERIES</code>) is <code>queued</code>
+until it may run on its owner, and <code>queued_ms</code> in its <code>stats</code> says for how
+long. Two classes share the <code>SQL_MAX_RUNNING_QUERIES</code> slots: queries the
+routing estimate expects to run within <code>SQL_INTERACTIVE_MAX_ESTIMATED_SECONDS</code>
+in the mode they run in are <strong>interactive</strong>; the others, and queries without
+an estimate, are <strong>heavy</strong>. Each class runs in arrival order, but heavy queries
+leave <code>SQL_INTERACTIVE_SLOTS</code> slots to interactive ones, so a burst of heavy
+queries cannot keep short ones waiting, and while a heavy query waits for a
+slot, interactive queries leave it the last one.</p>
+<p>With <code>SQL_MEMORY_ADMISSION</code> (the default), a query also waits until seven
+eighths of the memory pool can hold the state its estimate says cannot spill
+(hash join build sides, window buffers), next to what the running queries'
+estimates hold; queries that hold no such state, such as scans, filters and
+aggregations, which spill, never wait for memory. The last eighth of the pool
+stays for the operators that spill, which need memory to spill too (an
+aggregation sorts its state before writing it out), and for estimates that
+fall short. The first heavy query waiting for memory holds its place:
+interactive queries are admitted next to it only within what it leaves. A
+query estimated to need more than those seven eighths runs when nothing else
+does. Estimates can be wrong, so the pool itself still enforces its limit, and
+<code>SQL_QUERY_MEMORY_LIMIT_BYTES</code> caps what one query holds.</p>
+<p>A query's metadata reports how it was admitted, <code>execution.admission</code>: its
+<code>class</code> and the <code>memory_bytes</code> it holds in the budget while it runs; <code>EXPLAIN</code>
+shows the same in its routing row. Its <code>stats.peak_memory_bytes</code> is the most
+memory its operators held at once in the owner's pool (for a distributed
+query, its part on the owner). A query leaves the queue when it is
+cancelled or its deadline passes.</p>
+<h2 id="metrics">Metrics<a class="headerlink" href="#metrics" title="Permanent link">&para;</a></h2>
+<p>The server's <code>/metrics</code> endpoint exports the SQL engine's series. Labels are
+bounded (mode, state, error code, placement, outcome); per-query detail such as
+stages and their rows is in each query's <code>stats</code>, not in labels.</p>
+<table>
+<thead>
+<tr>
+<th>Series</th>
+<th>Type</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>sql_queries_total{mode, state}</code></td>
+<td>counter</td>
+<td>Queries that finished executing on this node, their owner. <code>mode</code> is <code>single</code>, <code>streaming</code> or <code>scales</code>; <code>state</code> is <code>succeeded</code>, <code>failed</code>, <code>cancelled</code> or <code>expired</code>.</td>
+</tr>
+<tr>
+<td><code>sql_query_duration_seconds{mode}</code></td>
+<td>histogram</td>
+<td>Submission-to-completion time of queries that succeeded (10 ms to 1 h buckets).</td>
+</tr>
+<tr>
+<td><code>sql_rejected_total{code}</code></td>
+<td>counter</td>
+<td>Submissions that created no query, by error code (<code>invalid_sql</code>, <code>overloaded</code>, ...).</td>
+</tr>
+<tr>
+<td><code>sql_running_queries</code></td>
+<td>gauge</td>
+<td>Queries executing on this node now.</td>
+</tr>
+<tr>
+<td><code>sql_queued_queries{class}</code></td>
+<td>gauge</td>
+<td>Queries waiting to run on this node, their owner: <code>interactive</code> or <code>heavy</code>.</td>
+</tr>
+<tr>
+<td><code>sql_admitted_memory_bytes</code></td>
+<td>gauge</td>
+<td>Estimated state that cannot spill the running queries hold in this node's admission budget.</td>
+</tr>
+<tr>
+<td><code>sql_execution_tasks_total{placement}</code></td>
+<td>counter</td>
+<td>Distributed tasks of the queries this node owns: <code>owner</code> (run here) or <code>remote</code>.</td>
+</tr>
+<tr>
+<td><code>sql_shuffle_bytes_total</code></td>
+<td>counter</td>
+<td>Bytes the stages of the queries this node owns read from each other over the network, or in staged (<code>scales</code>) execution wrote to the intermediate storage.</td>
+</tr>
+<tr>
+<td><code>sql_task_retries_total</code></td>
+<td>counter</td>
+<td>Staged task attempts of the queries this node owns that failed and ran again.</td>
+</tr>
+<tr>
+<td><code>sql_task_recomputes_total</code></td>
+<td>counter</td>
+<td>Staged tasks of the queries this node owns that ran again because committed intermediate outputs were lost.</td>
+</tr>
+<tr>
+<td><code>sql_worker_tasks_total{outcome}</code></td>
+<td>counter</td>
+<td>Tasks this node's worker was asked to run for any member's queries: <code>admitted</code> or <code>rejected</code> at <code>SQL_WORKER_MAX_TASKS</code>.</td>
+</tr>
+<tr>
+<td><code>sql_worker_running_tasks</code></td>
+<td>gauge</td>
+<td>Tasks this node's worker runs now.</td>
+</tr>
+<tr>
+<td><code>sql_worker_refused_calls_total</code></td>
+<td>counter</td>
+<td>Worker calls refused for lacking the pool secret.</td>
+</tr>
+<tr>
+<td><code>sql_pool_ready_members</code></td>
+<td>gauge</td>
+<td>Pool members, this node included, ready to run tasks at the last probe.</td>
+</tr>
+</tbody>
+</table>
+<p>Process memory (<code>process_resident_memory_bytes</code>) and CPU are exported as
+well, for watching a node's footprint while it runs queries.</p>
+      </article>
+
+      <div class="ld-pagenav">
+        <a href="../storage/">
+          <div class="ld-pagenav__k">← Previous</div>
+          <div class="ld-pagenav__t">Storage backends</div>
+        </a>
+        <a class="next" href="../sql-tpch/">
+          <div class="ld-pagenav__k">Next →</div>
+          <div class="ld-pagenav__t">TPC-H benchmark</div>
+        </a>
+      </div>
+    </div>
+
+    <aside class="ld-toc" aria-label="On this page">
+      <div class="ld-toc__label">On this page</div>
+      <a class="ld-toc__h2" href="#enabling-sql">Enabling SQL</a>
+      <a class="ld-toc__h3" href="#join-planning">Join planning</a>
+      <a class="ld-toc__h3" href="#runtime-filters">Runtime filters</a>
+      <a class="ld-toc__h2" href="#query-pools">Query pools</a>
+      <a class="ld-toc__h2" href="#tables">Tables</a>
+      <a class="ld-toc__h2" href="#statements">Statements</a>
+      <a class="ld-toc__h2" href="#api">API</a>
+      <a class="ld-toc__h3" href="#submitting">Submitting</a>
+      <a class="ld-toc__h3" href="#results">Results</a>
+      <a class="ld-toc__h3" href="#value-encodings">Value encodings</a>
+      <a class="ld-toc__h3" href="#errors">Errors</a>
+      <a class="ld-toc__h2" href="#query-lifecycle">Query lifecycle</a>
+      <a class="ld-toc__h3" href="#draining">Draining</a>
+      <a class="ld-toc__h3" href="#admission">Admission</a>
+      <a class="ld-toc__h2" href="#metrics">Metrics</a>
+    </aside>
+  </main>
+
+
+  <footer class="ld-footer">
+    <div class="ld-footer__brand">
+      <img src="../../../../logo/wide.png" alt="Lance">
+      <p>Lance is an open-source columnar format for multimodal AI. Apache-2.0. © 2025 Lance Format. All rights reserved.</p>
+    </div>
+    <div class="ld-footer__cols">
+      <div class="ld-footer__col">
+        <h5>Format</h5>
+        <a href="../../../../format/">Specification</a>
+        <a href="../../../../format/file/">File format</a>
+        <a href="../../../../format/table/">Table format</a>
+      </div>
+      <div class="ld-footer__col">
+        <h5>Develop</h5>
+        <a href="../../../../quickstart/">Getting started</a>
+        <a href="../../../../guide/read_and_write/">User guide</a>
+        <a href="../../../../sdk_docs/">SDK docs</a>
+      </div>
+      <div class="ld-footer__col">
+        <h5>Community</h5>
+        <a href="https://github.com/lance-format/lance" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://discord.gg/lance" target="_blank" rel="noopener">Discord</a>
+        <a href="https://groups.google.com/a/lance.org/g/dev" target="_blank" rel="noopener">Mailing list</a>
+        <a href="../../../../community/contributing/">Contributing</a>
+      </div>
+    </div>
+  </footer>
+</div>
+
+<!-- Search overlay -->
+<div class="ld-search" id="search-overlay" hidden>
+  <div class="ld-search__scrim" data-search-close></div>
+  <div class="ld-search__panel" role="dialog" aria-label="Search documentation">
+    <div class="ld-search__bar">
+      <input class="ld-search__input" id="search-input" type="search" placeholder="Search documentation…" autocomplete="off" spellcheck="false">
+      <button class="ld-search__close" type="button" data-search-close aria-label="Close search">Esc</button>
+    </div>
+    <div class="ld-search__results" id="search-results"></div>
+  </div>
+</div>
+
+<script>window.LD_BASE = "../../../..";</script>
+<script src="../../../../assets/site.js" defer></script>
+</body>
+</html>
