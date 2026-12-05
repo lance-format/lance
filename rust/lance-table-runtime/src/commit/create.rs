@@ -19,6 +19,7 @@ use crate::caches::{DSMetadataCache, ManifestTransactionKey};
 use crate::{Table, TableSession};
 
 use super::CommitHooks;
+use super::ManifestPublication;
 use super::migration::fix_schema;
 use super::publish::{
     CommitOutcome, cleanup_spilled_clone_files, cleanup_transaction_file, verify_commit_outcome,
@@ -49,6 +50,43 @@ pub async fn commit_new_dataset(
     session: Arc<TableSession>,
     inherited_field_ids: bool,
     hooks: CommitHooks<'_>,
+) -> Result<(Manifest, ManifestLocation)> {
+    commit_new_dataset_with_publication(
+        object_store,
+        source_store,
+        commit_handler,
+        base_path,
+        uri,
+        transaction,
+        build_config,
+        manifest_naming_scheme,
+        metadata_cache,
+        session,
+        inherited_field_ids,
+        hooks,
+        None,
+    )
+    .await
+}
+
+/// [`commit_new_dataset`], also reporting whether the new manifest reached the
+/// store: a caller that wrote files before committing reclaims them only when
+/// this attempt's manifest is conclusively absent.
+#[allow(clippy::too_many_arguments)]
+pub async fn commit_new_dataset_with_publication(
+    object_store: &ObjectStore,
+    source_store: Option<&ObjectStore>,
+    commit_handler: &Arc<dyn CommitHandler>,
+    base_path: &Path,
+    uri: &str,
+    transaction: &Transaction,
+    build_config: &ManifestBuildConfig,
+    manifest_naming_scheme: ManifestNamingScheme,
+    metadata_cache: &DSMetadataCache,
+    session: Arc<TableSession>,
+    inherited_field_ids: bool,
+    hooks: CommitHooks<'_>,
+    mut publication: Option<&mut ManifestPublication>,
 ) -> Result<(Manifest, ManifestLocation)> {
     let build_config = build_config
         .clone()
@@ -252,6 +290,12 @@ pub async fn commit_new_dataset(
         fix_schema(&mut manifest)?;
     }
 
+    // Unknown until the attempt either returns its location or is read back
+    // from the store: a custom handler may report failure after the manifest
+    // landed, and a partial failure may stop anywhere.
+    if let Some(publication) = publication.as_mut() {
+        **publication = ManifestPublication::Unknown;
+    }
     let result = write_manifest_file_for_transaction(
         object_store,
         commit_handler.as_ref(),
@@ -275,6 +319,9 @@ pub async fn commit_new_dataset(
     // if there is a conflict.
     match result {
         Ok(manifest_location) => {
+            if let Some(publication) = publication.as_mut() {
+                **publication = ManifestPublication::Published(manifest.version);
+            }
             record_new_dataset_commit(
                 metadata_cache,
                 object_store,
@@ -304,6 +351,9 @@ pub async fn commit_new_dataset(
                     manifest: committed_manifest,
                     location,
                 } => {
+                    if let Some(publication) = publication.as_mut() {
+                        **publication = ManifestPublication::Published(committed_manifest.version);
+                    }
                     let committed_manifest = *committed_manifest;
                     record_new_dataset_commit(
                         metadata_cache,
@@ -315,7 +365,15 @@ pub async fn commit_new_dataset(
                     .await;
                     return Ok((committed_manifest, location));
                 }
-                CommitOutcome::Foreign { .. } | CommitOutcome::Absent => {}
+                CommitOutcome::Foreign { .. } | CommitOutcome::Absent => {
+                    // Conclusive: another commit owns the version, or the
+                    // handler guarantees a definitive not-found, so this
+                    // attempt's manifest is not in the store and a caller may
+                    // reclaim what it wrote.
+                    if let Some(publication) = publication.as_mut() {
+                        **publication = ManifestPublication::NotPublished;
+                    }
+                }
                 CommitOutcome::Unknown => {
                     return Err(Error::commit_status_unknown_source(
                         manifest.version,
@@ -345,6 +403,9 @@ pub async fn commit_new_dataset(
                     manifest: committed_manifest,
                     location,
                 } => {
+                    if let Some(publication) = publication.as_mut() {
+                        **publication = ManifestPublication::Published(committed_manifest.version);
+                    }
                     let committed_manifest = *committed_manifest;
                     record_new_dataset_commit(
                         metadata_cache,
@@ -359,7 +420,15 @@ pub async fn commit_new_dataset(
                     }
                     return Ok((committed_manifest, location));
                 }
-                CommitOutcome::Foreign { .. } | CommitOutcome::Absent => {}
+                CommitOutcome::Foreign { .. } | CommitOutcome::Absent => {
+                    // Conclusive: another commit owns the version, or the
+                    // handler guarantees a definitive not-found, so this
+                    // attempt's manifest is not in the store and a caller may
+                    // reclaim what it wrote.
+                    if let Some(publication) = publication.as_mut() {
+                        **publication = ManifestPublication::NotPublished;
+                    }
+                }
                 CommitOutcome::Unknown => {
                     return Err(Error::commit_status_unknown_source(
                         manifest.version,
