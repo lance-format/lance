@@ -65,61 +65,71 @@ pub async fn read_manifest_proto(
     Ok(proto)
 }
 
+async fn read_manifest_tail(
+    object_store: &ObjectStore,
+    path: &Path,
+    known_size: Option<u64>,
+) -> Result<(Bytes, u64, u64)> {
+    const PREFETCH_SIZE: u64 = 64 * 1024;
+    let size_hint = known_size.filter(|&size| size >= 16);
+    let mut can_refresh_size = size_hint.is_some();
+    let mut file_size = match size_hint {
+        Some(size) => size,
+        None => object_store.stat(path).await?.size,
+    };
+
+    loop {
+        if file_size < 16 {
+            return Err(Error::corrupt_file(
+                path.clone(),
+                format!("Invalid format: manifest is only {file_size} bytes (minimum 16)"),
+            ));
+        }
+        let tail_start = file_size.saturating_sub(PREFETCH_SIZE);
+        file_size = match object_store.read_range(path, tail_start..file_size).await {
+            Ok(buf) => {
+                // A bounded read can be clipped at EOF while still ending in a valid footer.
+                let expected_tail_len = file_size - tail_start;
+                let has_expected_tail_len = buf.len() as u64 == expected_tail_len;
+                if has_expected_tail_len && buf.ends_with(MAGIC) {
+                    return Ok((buf, tail_start, file_size));
+                }
+                if !can_refresh_size {
+                    let message = if !has_expected_tail_len {
+                        format!(
+                            "Invalid format: manifest tail read returned {} bytes, expected {expected_tail_len}",
+                            buf.len()
+                        )
+                    } else {
+                        "Invalid format: magic number does not match".to_string()
+                    };
+                    return Err(Error::corrupt_file(path.clone(), message));
+                }
+                object_store.stat(path).await?.size
+            }
+            Err(error @ object_store::Error::Generic { .. })
+                if can_refresh_size && tail_start > 0 =>
+            {
+                // Some stores report a range starting past EOF as a generic error.
+                // Retry only if metadata confirms that the start was out of bounds.
+                match object_store.stat(path).await {
+                    Ok(meta) if meta.size <= tail_start => meta.size,
+                    _ => return Err(error.into()),
+                }
+            }
+            Err(error) => return Err(error.into()),
+        };
+        can_refresh_size = false;
+    }
+}
+
 async fn read_manifest_proto_with_length(
     object_store: &ObjectStore,
     path: &Path,
     known_size: Option<u64>,
 ) -> Result<(pb::Manifest, usize, u64)> {
-    let file_size = if let Some(known_size) = known_size {
-        known_size
-    } else {
-        object_store.stat(path).await?.size
-    };
-    if file_size < 16 {
-        if known_size.is_some() {
-            return Box::pin(read_manifest_proto_with_length(object_store, path, None)).await;
-        }
-        return Err(Error::corrupt_file(
-            path.clone(),
-            format!("Invalid format: manifest is only {file_size} bytes (minimum 16)"),
-        ));
-    }
-    const PREFETCH_SIZE: u64 = 64 * 1024;
-    let initial_start = file_size.saturating_sub(PREFETCH_SIZE);
-    let range = Range {
-        start: initial_start,
-        end: file_size,
-    };
-    let buf = match object_store.read_range(path, range).await {
-        // A severely oversized hint may place the range start at or past EOF.
-        Err(object_store::Error::Generic { .. }) if known_size.is_some() => {
-            return Box::pin(read_manifest_proto_with_length(object_store, path, None)).await;
-        }
-        result => result?,
-    };
-
-    // A bounded read can be clipped at EOF while still ending in a valid footer.
-    let expected_tail_len = file_size - initial_start;
-    let has_expected_tail_len = buf.len() as u64 == expected_tail_len;
-    if (!has_expected_tail_len || !buf.ends_with(MAGIC)) && known_size.is_some() {
-        return Box::pin(read_manifest_proto_with_length(object_store, path, None)).await;
-    }
-
-    if !has_expected_tail_len {
-        return Err(Error::corrupt_file(
-            path.clone(),
-            format!(
-                "Invalid format: manifest tail read returned {} bytes, expected {expected_tail_len}",
-                buf.len()
-            ),
-        ));
-    }
-    if !buf.ends_with(MAGIC) {
-        return Err(Error::corrupt_file(
-            path.clone(),
-            "Invalid format: magic number does not match".to_string(),
-        ));
-    }
+    let (buf, initial_start, file_size) =
+        read_manifest_tail(object_store, path, known_size).await?;
     let manifest_pos = LittleEndian::read_u64(&buf[buf.len() - 16..buf.len() - 8]);
     let manifest_len = file_size
         .checked_sub(manifest_pos)
@@ -600,6 +610,10 @@ mod test {
     use std::collections::HashMap;
     #[cfg(unix)]
     use std::os::unix::fs::FileExt;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
 
     use crate::feature_flags::{
         FLAG_DELETION_FILE_PATHS, FLAG_OBJECT_METADATA, FLAG_STABLE_ROW_IDS,
@@ -608,6 +622,7 @@ mod test {
     use crate::format::{ClusteringDefinition, DeletionFile, DeletionFileType};
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use lance_core::deepsize::DeepSizeOf;
+    use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
     use lance_file::format::{MAGIC, MAJOR_VERSION, MINOR_VERSION};
     use lance_file::versions::v1::{
         reader::FileReader as V1FileReader, writer::FileWriter as V1FileWriter,
@@ -743,6 +758,44 @@ mod test {
 
         assert_eq!(roundtripped_manifest, manifest);
         assert_eq!(observed_size, actual_size);
+    }
+
+    #[tokio::test]
+    async fn test_read_manifest_propagates_tail_read_error_with_current_size() {
+        let (mut store, path, manifest) = write_test_manifest(1000, 100_000).await;
+        let file_size = store.stat(&path).await.unwrap().size;
+        let manifest_path = path.clone();
+        let fail_next_read = AtomicBool::new(true);
+        let mut policy = ProxyObjectStorePolicy::new();
+        // The size hint makes the first request on this path the tail range read.
+        policy.set_before_policy(
+            "fail_manifest_tail",
+            Arc::new(move |method, path| {
+                if method == "get_opts"
+                    && path == &manifest_path
+                    && fail_next_read.swap(false, Ordering::Relaxed)
+                {
+                    return Err(Error::internal("transient manifest tail read"));
+                }
+                Ok(())
+            }),
+        );
+        store.inner = Arc::new(ProxyObjectStore::new(
+            store.inner.clone(),
+            Arc::new(Mutex::new(policy)),
+        ));
+
+        let error = read_manifest_with_size(&store, &path, Some(file_size))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(error.to_string().contains("transient manifest tail read"));
+
+        let (decoded, size) = read_manifest_with_size(&store, &path, Some(file_size))
+            .await
+            .unwrap();
+        assert_eq!(decoded, manifest);
+        assert_eq!(size, file_size);
     }
 
     #[tokio::test]
