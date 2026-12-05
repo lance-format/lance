@@ -137,19 +137,40 @@ impl OpenedVectorIndexEntry {
     }
 }
 
-pub(crate) struct DirectVectorSearchTarget {
+pub(crate) struct DirectVectorSearchSegment {
     pub(crate) index: Arc<dyn VectorIndex>,
+    pub(crate) ownership_mask: Option<Arc<lance_select::RowAddrMask>>,
+}
+
+pub(crate) struct DirectVectorSearchTarget {
+    pub(crate) segments: Vec<DirectVectorSearchSegment>,
     pub(crate) index_metric: lance_linalg::distance::MetricType,
     pub(crate) element_type: DataType,
+}
+
+enum CachedOwnershipMask {
+    /// Segment covers all dataset fragments; no ownership mask needed.
+    None,
+    /// Weak reference into the capacity-accounted cache entry so evicting the
+    /// mask from `LanceCache` frees it immediately.
+    Weak(Weak<lance_select::RowAddrMask>),
+}
+
+struct DirectVectorSearchSegmentEntry {
+    key: OpenedVectorIndexKey,
+    index: Weak<dyn VectorIndex>,
+    ownership_mask: CachedOwnershipMask,
 }
 
 struct DirectVectorSearchTargetEntry {
     column: String,
     requested_metric: Option<lance_linalg::distance::MetricType>,
-    index: Weak<dyn VectorIndex>,
+    /// Canonicalized (sorted, deduplicated) segment UUIDs requested via
+    /// `Scanner::with_index_segments`, or `None` for full-dataset queries.
+    requested_segments: Option<Vec<Uuid>>,
+    segments: Vec<DirectVectorSearchSegmentEntry>,
     index_metric: lance_linalg::distance::MetricType,
     element_type: DataType,
-    key: OpenedVectorIndexKey,
     manifest_ptr: usize,
     manifest_version: u64,
     object_store_ptr: usize,
@@ -157,6 +178,8 @@ struct DirectVectorSearchTargetEntry {
     index_cache_ptr: usize,
     env: OpenedVectorIndexEnvKey,
 }
+
+const MAX_CACHED_DIRECT_TARGETS: usize = 64;
 
 #[derive(Default)]
 pub(crate) struct OpenedVectorIndexCacheInner {
@@ -1312,6 +1335,7 @@ impl Dataset {
         &self,
         column: &str,
         requested_metric: Option<lance_linalg::distance::MetricType>,
+        requested_segments: Option<&[Uuid]>,
     ) -> Option<DirectVectorSearchTarget> {
         if self.index_cache.capacity_bytes() == Some(0) {
             return None;
@@ -1326,24 +1350,39 @@ impl Dataset {
             .opened_vector_indices
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        let target = guard
-            .direct_targets
-            .iter()
-            .find(|t| t.column == column && t.requested_metric == requested_metric)?;
+        let target = guard.direct_targets.iter().find(|t| {
+            t.column == column
+                && t.requested_metric == requested_metric
+                && t.requested_segments.as_deref() == requested_segments
+        })?;
         if target.manifest_ptr == manifest_ptr
             && target.manifest_version == manifest_version
             && target.object_store_ptr == object_store_ptr
             && target.session_ptr == session_ptr
             && target.index_cache_ptr == index_cache_ptr
             && target.env == env
-            && guard
-                .by_key
-                .get(&target.key)
-                .is_some_and(OpenedVectorIndexEntry::is_live)
-            && let Some(index) = target.index.upgrade()
         {
+            let mut segments = Vec::with_capacity(target.segments.len());
+            for seg in &target.segments {
+                if !guard
+                    .by_key
+                    .get(&seg.key)
+                    .is_some_and(OpenedVectorIndexEntry::is_live)
+                {
+                    return None;
+                }
+                let index = seg.index.upgrade()?;
+                let ownership_mask = match &seg.ownership_mask {
+                    CachedOwnershipMask::None => None,
+                    CachedOwnershipMask::Weak(w) => Some(w.upgrade()?),
+                };
+                segments.push(DirectVectorSearchSegment {
+                    index,
+                    ownership_mask,
+                });
+            }
             return Some(DirectVectorSearchTarget {
-                index,
+                segments,
                 index_metric: target.index_metric,
                 element_type: target.element_type.clone(),
             });
@@ -1351,44 +1390,62 @@ impl Dataset {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn cache_direct_vector_target(
         &self,
         column: &str,
         requested_metric: Option<lance_linalg::distance::MetricType>,
-        index_meta: &IndexMetadata,
-        index: &Arc<dyn VectorIndex>,
+        requested_segments: Option<Vec<Uuid>>,
+        segments: &[(&IndexMetadata, DirectVectorSearchSegment)],
         index_metric: lance_linalg::distance::MetricType,
         element_type: DataType,
     ) {
-        if self.index_cache.capacity_bytes() == Some(0) {
+        if self.index_cache.capacity_bytes() == Some(0) || segments.is_empty() {
             return;
         }
-        let key = OpenedVectorIndexKey {
-            uuid: index_meta.uuid,
-            base_id: index_meta.base_id,
-        };
         let mut guard = self
             .opened_vector_indices
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        if !guard
-            .by_key
-            .get(&key)
-            .is_some_and(OpenedVectorIndexEntry::is_live)
-        {
-            return;
+        let mut entries = Vec::with_capacity(segments.len());
+        for (meta, seg) in segments {
+            let key = OpenedVectorIndexKey {
+                uuid: meta.uuid,
+                base_id: meta.base_id,
+            };
+            if !guard
+                .by_key
+                .get(&key)
+                .is_some_and(OpenedVectorIndexEntry::is_live)
+            {
+                return;
+            }
+            let ownership_mask = match &seg.ownership_mask {
+                None => CachedOwnershipMask::None,
+                Some(mask) => CachedOwnershipMask::Weak(Arc::downgrade(mask)),
+            };
+            entries.push(DirectVectorSearchSegmentEntry {
+                key,
+                index: Arc::downgrade(&seg.index),
+                ownership_mask,
+            });
         }
         guard.direct_targets.retain(|t| {
-            t.index.strong_count() > 0
-                && !(t.column == column && t.requested_metric == requested_metric)
+            t.segments.iter().all(|s| s.index.strong_count() > 0)
+                && !(t.column == column
+                    && t.requested_metric == requested_metric
+                    && t.requested_segments == requested_segments)
         });
+        if guard.direct_targets.len() >= MAX_CACHED_DIRECT_TARGETS {
+            guard.direct_targets.remove(0);
+        }
         guard.direct_targets.push(DirectVectorSearchTargetEntry {
             column: column.to_string(),
             requested_metric,
-            index: Arc::downgrade(index),
+            requested_segments,
+            segments: entries,
             index_metric,
             element_type,
-            key,
             manifest_ptr: Arc::as_ptr(&self.manifest) as usize,
             manifest_version: self.manifest.version,
             object_store_ptr: Arc::as_ptr(&self.table_state.object_store) as usize,
@@ -1503,9 +1560,11 @@ impl Dataset {
                     .write()
                     .unwrap_or_else(|e| e.into_inner());
                 guard.by_key.remove(&live_key);
-                guard
-                    .direct_targets
-                    .retain(|t| t.key != live_key && t.index.strong_count() > 0);
+                guard.direct_targets.retain(|t| {
+                    t.segments
+                        .iter()
+                        .all(|s| s.key != live_key && s.index.strong_count() > 0)
+                });
             }
         }
         // Box the cold/reconstruct path so callers keep small async state
