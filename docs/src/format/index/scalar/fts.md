@@ -9,6 +9,52 @@ It's designed for high-performance text search with support for various scoring 
 %%% proto.message.InvertedIndexDetails %%%
 ```
 
+### Flattened JSON documents
+
+For a JSON index, an absent `json_tokenizer_mode` or the value
+`single_document` denotes the original document representation. Rebuilding
+an existing index preserves its tokenizer mode.
+`flattened_sub_docs` denotes one or more independently searchable documents
+for an indexed source row. Each sub-document has its own partition-local
+posting document ID and a separate entry in `docs.lance`. Multiple entries
+can carry the same source row ID or row address. Each entry stores its own
+token count. The document table does not store an extra JSON sub-document
+ordinal, and the posting and document file schemas are unchanged.
+Writers mark flattened JSON segments with `IndexMetadata.index_version = 5`.
+Like version 4, version 5 stores physical row addresses and records the
+posting encoding separately in `posting_format_version`. Single-document
+JSON indices retain their existing version selection. Readers that do not
+support version 5 must skip or reject the segment before interpreting its tokens.
+
+The token dictionary represents a value as `path,type,value`. To construct the
+normalized path, start at the empty root. Append a dot for each array step.
+To enter an object field, append a dot if the path is nonempty, then append
+the escaped field name. Within a field name, encode `.`, `\`, `[` and `]` as
+`\.`, `\\`, `\[` and `\]` respectively. Encode an empty field name as `\e`.
+Queries use the same escapes for literal names. Only unescaped bracketed
+indices and wildcards denote array steps.
+
+For example, `a[*].b` and `a[0].b` both look up `a..b,number,1` when
+searching for the number 1. A literal field named `a..b` instead uses
+`a\.\.b,number,1`. Only the exact-index query also requires `a$idx,ordinal,0`.
+
+The element's zero-based position is encoded
+as `path$idx,ordinal,index`, where `path` is the path to the array before
+that step and `index` is an unsigned decimal integer. The `ordinal` type is
+reserved for generated array positions. A numeric field named `path$idx`
+uses the distinct `number` type. Position and value
+tokens that must refer to the same element are matched on the same document ID.
+
+Sibling arrays use a Cartesian product unless
+`disable_cross_array_unnest` is true, in which case their sub-documents are
+emitted independently. The optional `max_sub_docs_per_row` is a positive
+limit on the number of sub-documents emitted for one row. An absent limit
+allows any count. If the limit is exceeded, `FAIL` stops ingestion and
+`SKIP_ROW` emits no documents for the row.
+
+The JSON `params` in `metadata.lance` use the same field names and defaults.
+The limit actions are encoded there as the strings `fail` and `skip_row`.
+
 ## Storage Layout
 
 The FTS index consists of multiple files storing the token dictionary, document information, and posting lists:
@@ -216,7 +262,7 @@ resulting in multiple triplet tokens.
 During querying, the Json Tokenizer uses the triplet format instead of the json format, which simplifies the query
 syntax.
 
-The example below shows how the json document is tokenized. Assume we have the following json document:
+The following example uses `single_document` mode, which preserves literal dots in field names:
 ```json
 {
   "name": "Lance",
