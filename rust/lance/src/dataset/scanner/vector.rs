@@ -32,7 +32,7 @@ use datafusion_physical_expr::expressions::{Column, Literal};
 use datafusion_physical_expr::{LexOrdering, Partitioning, PhysicalExpr, create_physical_expr};
 use datafusion_physical_plan::empty::EmptyExec;
 use datafusion_physical_plan::projection::ProjectionExec;
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use lance_core::ROW_ID;
 use lance_core::datatypes::OnMissing;
 use lance_core::error::LanceOptionExt;
@@ -50,7 +50,7 @@ use roaring::RoaringBitmap;
 
 use crate::index::DatasetIndexExt;
 use crate::index::append::is_definition_only_segment;
-use crate::index::loading::DatasetIndexInternalExt;
+use crate::index::loading::{DatasetIndexInternalExt, DirectVectorSearchSegment};
 use crate::index::scalar_logical::scalar_index_fragment_bitmap;
 use crate::index::vector::utils::{
     default_distance_type_for, get_vector_dim, get_vector_type, infer_vector_dim,
@@ -60,8 +60,9 @@ use crate::index::visibility::IndexVisibility;
 use crate::io::exec::knn::warp::{WarpExec, WarpParams, warp_supports_segments};
 use crate::io::exec::knn::{
     BatchRefineExec, KnnBatchParams, MultivectorScoringExec, QUERY_INDEX_COL,
-    apply_auto_probe_policy, find_partitions_on_cpu, knn_empty_result_schema, new_knn_batch_exec,
-    new_knn_exec, new_knn_exec_with_refinement_cache, normalize_query_for_index,
+    apply_auto_probe_policy, check_segment_contract, find_partitions_on_cpu,
+    knn_empty_result_schema, new_knn_batch_exec, new_knn_exec, new_knn_exec_with_refinement_cache,
+    normalize_query_for_index, segment_ownership_mask,
 };
 use crate::io::exec::scalar_index::ScalarIndexExec;
 use crate::io::exec::{
@@ -102,11 +103,173 @@ pub(super) struct VectorRefinement {
     pub(super) metric: MetricType,
 }
 
+struct DirectOwnershipPreFilter {
+    mask: Arc<RowAddrMask>,
+}
+
+#[async_trait::async_trait]
+impl lance_index::prefilter::PreFilter for DirectOwnershipPreFilter {
+    async fn wait_for_ready(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn is_empty(&self) -> bool {
+        false
+    }
+
+    fn selects_nothing(&self) -> bool {
+        crate::index::prefilter::mask_selects_nothing(&self.mask)
+    }
+
+    fn deletions_only(&self) -> bool {
+        true
+    }
+
+    fn is_mask_equivalent(&self) -> bool {
+        true
+    }
+
+    fn mask(&self) -> Arc<RowAddrMask> {
+        self.mask.clone()
+    }
+
+    fn filter_row_ids<'a>(&self, row_ids: Box<dyn Iterator<Item = &'a u64> + 'a>) -> Vec<u64> {
+        self.mask.selected_indices(row_ids)
+    }
+
+    fn filter_row_offsets_into(&self, row_ids: &[u64], out: &mut Vec<u32>) {
+        self.mask.selected_offsets_into(row_ids.iter(), out);
+    }
+}
+
+async fn search_direct_segment_initial(
+    index: Arc<dyn lance_index::vector::VectorIndex>,
+    mut q: Query,
+    segment_prefilter: Arc<dyn lance_index::prefilter::PreFilter>,
+    base_prefilter: Arc<dyn lance_index::prefilter::PreFilter>,
+    metrics: Arc<dyn lance_index::metrics::MetricsCollector>,
+) -> Result<(Vec<RecordBatch>, bool)> {
+    q = normalize_query_for_index(index.as_ref(), q)?;
+    let (partitions, q_c_dists) = find_partitions_on_cpu(index.clone(), q.clone()).await?;
+    if q.maximum_nprobes != Some(q.minimum_nprobes) {
+        apply_auto_probe_policy(
+            &mut q,
+            index.as_ref(),
+            base_prefilter.as_ref(),
+            q_c_dists.values(),
+        )
+        .await?;
+    } else {
+        q.validate_search_effort()?;
+    }
+
+    let initial_probes = q.minimum_nprobes.min(partitions.len());
+    let max_probes = q
+        .maximum_nprobes
+        .map_or(partitions.len(), |max| max.min(partitions.len()));
+    let partitions = Arc::new(partitions);
+    let q_c_dists = Arc::new(q_c_dists);
+    let stream = index
+        .search_partitions(
+            q,
+            partitions,
+            q_c_dists,
+            0,
+            initial_probes,
+            segment_prefilter,
+            None,
+            metrics,
+        )
+        .await?;
+    let batches: Vec<RecordBatch> = stream.try_collect().await?;
+    Ok((batches, initial_probes < max_probes))
+}
+
+async fn search_single_direct_segment(
+    index: Arc<dyn lance_index::vector::VectorIndex>,
+    mut q: Query,
+    segment_prefilter: Arc<dyn lance_index::prefilter::PreFilter>,
+    base_prefilter: Arc<dyn lance_index::prefilter::PreFilter>,
+    metrics: Arc<dyn lance_index::metrics::MetricsCollector>,
+) -> Result<Vec<RecordBatch>> {
+    q = normalize_query_for_index(index.as_ref(), q)?;
+    let (partitions, q_c_dists) = find_partitions_on_cpu(index.clone(), q.clone()).await?;
+    if q.maximum_nprobes != Some(q.minimum_nprobes) {
+        apply_auto_probe_policy(
+            &mut q,
+            index.as_ref(),
+            base_prefilter.as_ref(),
+            q_c_dists.values(),
+        )
+        .await?;
+    } else {
+        q.validate_search_effort()?;
+    }
+
+    let initial_probes = q.minimum_nprobes.min(partitions.len());
+    let max_probes = q
+        .maximum_nprobes
+        .map_or(partitions.len(), |max| max.min(partitions.len()));
+    let partitions = Arc::new(partitions);
+    let q_c_dists = Arc::new(q_c_dists);
+    let stream = index
+        .clone()
+        .search_partitions(
+            q.clone(),
+            partitions.clone(),
+            q_c_dists.clone(),
+            0,
+            initial_probes,
+            segment_prefilter.clone(),
+            None,
+            metrics.clone(),
+        )
+        .await?;
+    let mut batches: Vec<RecordBatch> = stream.try_collect().await?;
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    if total_rows < q.k && initial_probes < max_probes {
+        struct DirectLateStopControl {
+            found: std::sync::atomic::AtomicUsize,
+            target: usize,
+        }
+        impl lance_index::vector::PartitionSearchControl for DirectLateStopControl {
+            fn should_stop(&self) -> bool {
+                self.found.load(std::sync::atomic::Ordering::Relaxed) >= self.target
+            }
+            fn record_batch(&self, batch: &RecordBatch) {
+                self.found
+                    .fetch_add(batch.num_rows(), std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let control = Arc::new(DirectLateStopControl {
+            found: std::sync::atomic::AtomicUsize::new(total_rows),
+            target: q.k,
+        });
+        let extra_stream = index
+            .search_partitions(
+                q,
+                partitions,
+                q_c_dists,
+                initial_probes,
+                max_probes,
+                segment_prefilter,
+                Some(control),
+                metrics,
+            )
+            .await?;
+        let extra_batches: Vec<RecordBatch> = extra_stream.try_collect().await?;
+        batches.extend(extra_batches);
+    }
+    Ok(batches)
+}
+
 impl Scanner {
     /// Direct fast path for simple single-query indexed ANN searches that only
     /// project `_rowid` and/or `_distance`, bypassing DataFusion physical
     /// planning, optimizer passes, `TaskContext` setup, `SortExec`, and
     /// `ANNIvfPartitionExec` -> `ANNIvfSubIndexExec` Arrow list round-trips.
+    /// Supports both full-table (single- or multi-segment) indices and explicit
+    /// distributed segment subsets via [`Self::with_index_segments`].
     pub(super) async fn try_direct_vector_search(
         &self,
         output_limit: Option<usize>,
@@ -114,6 +277,9 @@ impl Scanner {
         let Some(raw_q) = self.nearest.as_ref() else {
             return Ok(None);
         };
+        let has_retired_fragments = self.dataset.manifest.max_fragment_id.is_none_or(|max_id| {
+            u64::from(max_id) + 1 != self.dataset.manifest.fragments.len() as u64
+        });
         if self.is_batch_nearest
             || !raw_q.use_index
             || raw_q.refine_factor.is_some()
@@ -129,7 +295,8 @@ impl Scanner {
             || self.offset.is_some()
             || self.ordering.is_some()
             || self.fragments.is_some()
-            || self.index_segments.is_some()
+            || ((self.index_segments.is_some() || has_retired_fragments)
+                && raw_q.maximum_nprobes != Some(raw_q.minimum_nprobes))
             || self.include_deleted_rows
             || self.fragment_id_column.is_some()
             || self.scan_stats_callback.is_some()
@@ -188,11 +355,21 @@ impl Scanner {
             output_cols.push(row_id_col);
         }
 
-        let (index, index_metric, element_type) = if let Some(cached) = self
-            .dataset
-            .get_cached_direct_vector_target(&raw_q.column, raw_q.metric_type)
-        {
-            (cached.index, cached.index_metric, cached.element_type)
+        let canonical_segments: Option<Vec<uuid::Uuid>> =
+            self.index_segments.as_ref().map(|segs| {
+                let mut v = segs.clone();
+                v.sort_unstable();
+                v.dedup();
+                v
+            });
+
+        let (segments, index_metric, element_type) = if let Some(cached) =
+            self.dataset.get_cached_direct_vector_target(
+                &raw_q.column,
+                raw_q.metric_type,
+                canonical_segments.as_deref(),
+            ) {
+            (cached.segments, cached.index_metric, cached.element_type)
         } else {
             // Deletions require the deletion prefilter; fall back to full plan.
             if self
@@ -213,87 +390,211 @@ impl Scanner {
 
             let column_id = self.dataset.schema().field_id(raw_q.column.as_str())?;
             let indices = self.dataset.load_indices().await?;
-            let mut selected: Option<(&IndexMetadata, MetricType)> = None;
-            for index in indices.iter().filter(|i| {
-                i.fields.first() == Some(&column_id)
-                    && crate::index::segment::index_type_is_known(i)
-            }) {
+
+            let (selected_segments, index_metric): (Vec<IndexMetadata>, MetricType) = if let Some(
+                requested_segments,
+            ) =
+                self.index_segments.as_ref()
+            {
+                let requested_segment_set =
+                    requested_segments.iter().copied().collect::<HashSet<_>>();
+                let requested_index_segments = indices
+                    .iter()
+                    .filter(|idx| requested_segment_set.contains(&idx.uuid))
+                    .cloned()
+                    .collect::<Vec<_>>();
+
+                if requested_index_segments.len() != requested_segment_set.len() {
+                    let found_segment_set = requested_index_segments
+                        .iter()
+                        .map(|idx| idx.uuid)
+                        .collect::<HashSet<_>>();
+                    let missing_segments = requested_segment_set
+                        .difference(&found_segment_set)
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>();
+                    return Err(Error::invalid_input(format!(
+                        "with_index_segments referenced unknown index segments: {missing_segments:?}",
+                    )));
+                }
+
+                if requested_index_segments
+                    .iter()
+                    .any(|idx| idx.fields.first() != Some(&column_id))
+                {
+                    return Err(Error::invalid_input(format!(
+                        "with_index_segments contained a segment that does not belong to vector column '{}'",
+                        raw_q.column
+                    )));
+                }
+
+                let index_name = requested_index_segments[0].name.clone();
+                if requested_index_segments
+                    .iter()
+                    .any(|idx| idx.name != index_name)
+                {
+                    return Err(Error::invalid_input(
+                        "with_index_segments must reference segments from a single logical index"
+                            .to_string(),
+                    ));
+                }
+
+                let selected = self.retain_relevant_index_segments(requested_index_segments);
+                if selected.is_empty()
+                    || selected
+                        .iter()
+                        .any(|seg| is_definition_only_segment(seg) || seg.fragment_bitmap.is_none())
+                {
+                    return Ok(None);
+                }
                 let Some(index_metric) =
-                    crate::index::vector::details::metric_type_from_index_metadata(index)
+                    crate::index::vector::details::metric_type_from_index_metadata(&selected[0])
                 else {
                     return Ok(None);
                 };
-                match raw_q.metric_type {
-                    None => {
-                        selected = Some((index, index_metric));
-                        break;
-                    }
-                    Some(user_metric) if user_metric == index_metric => {
-                        selected = Some((index, index_metric));
-                        break;
-                    }
-                    Some(_) => continue,
+                if let Some(user_metric) = raw_q.metric_type
+                    && user_metric != index_metric
+                {
+                    return Err(Error::invalid_input(format!(
+                        "with_index_segments requested metric {:?} but the selected index segments use {:?}",
+                        user_metric, index_metric
+                    )));
                 }
-            }
-            let Some((chosen, index_metric)) = selected else {
-                return Ok(None);
-            };
-
-            let chosen_name = chosen.name.as_str();
-            // `self.fragments` and `self.index_segments` are both `None` here, so we
-            // can verify single-segment full-dataset coverage directly without cloning
-            // `IndexMetadata` or `RoaringBitmap` or calling `load_indices()` a second time.
-            let mut matched_segment: Option<&IndexMetadata> = None;
-            for idx in indices.iter() {
-                if idx.name == chosen_name {
-                    if matched_segment.is_some() {
+                (selected, index_metric)
+            } else {
+                let mut selected: Option<(&IndexMetadata, MetricType)> = None;
+                for index in indices.iter().filter(|i| {
+                    i.fields.first() == Some(&column_id)
+                        && crate::index::segment::index_type_is_known(i)
+                }) {
+                    let Some(index_metric) =
+                        crate::index::vector::details::metric_type_from_index_metadata(index)
+                    else {
                         return Ok(None);
+                    };
+                    match raw_q.metric_type {
+                        None => {
+                            selected = Some((index, index_metric));
+                            break;
+                        }
+                        Some(user_metric) if user_metric == index_metric => {
+                            selected = Some((index, index_metric));
+                            break;
+                        }
+                        Some(_) => continue,
                     }
-                    matched_segment = Some(idx);
                 }
-            }
-            let Some(segment) = matched_segment else {
-                return Ok(None);
-            };
-            if is_definition_only_segment(segment) {
-                return Ok(None);
-            }
-            let all_frags = self.dataset.table_state.fragment_bitmap.as_ref();
-            if all_frags.is_empty() {
-                return Ok(None);
-            }
-            // Require the single segment's bitmap to match the full dataset fragment
-            // bitmap exactly: this simultaneously proves non-empty index coverage,
-            // zero unindexed fallback fragments, and no per-segment ownership mask.
-            if segment.fragment_bitmap.as_ref() != Some(all_frags) {
-                return Ok(None);
-            }
+                let Some((chosen, index_metric)) = selected else {
+                    return Ok(None);
+                };
 
-            let stale_rows = self.overlay_stale_vector_rows(std::slice::from_ref(segment))?;
+                let chosen_name = chosen.name.as_str();
+                let matching: Vec<IndexMetadata> = indices
+                    .iter()
+                    .filter(|idx| idx.name == chosen_name)
+                    .cloned()
+                    .collect();
+                let selected = self.retain_relevant_index_segments(matching);
+                if selected.is_empty()
+                    || selected
+                        .iter()
+                        .any(|seg| is_definition_only_segment(seg) || seg.fragment_bitmap.is_none())
+                {
+                    return Ok(None);
+                }
+                let all_frags = self.dataset.table_state.fragment_bitmap.as_ref();
+                if all_frags.is_empty() {
+                    return Ok(None);
+                }
+                // Require the selected segments' combined coverage to match the full
+                // dataset fragment bitmap so there are zero unindexed fallback fragments.
+                let indexed_frags = self.get_indexed_frags(&selected);
+                if indexed_frags != *all_frags {
+                    return Ok(None);
+                }
+                (selected, index_metric)
+            };
+
+            let stale_rows = self.overlay_stale_vector_rows(&selected_segments)?;
             if !stale_rows.is_empty() {
                 return Ok(None);
             }
 
-            let index = self
-                .dataset
-                .open_vector_index_from_metadata_for_query(
-                    &raw_q.column,
-                    segment,
-                    &NoOpMetricsCollector,
-                )
-                .await?;
-            if !index.supports_prepared_partition_search() || index.auto_query_parallelism(2) != 1 {
-                return Ok(None);
+            let opened_indices = if selected_segments.len() == 1 {
+                vec![
+                    self.dataset
+                        .open_vector_index_from_metadata_for_query(
+                            &raw_q.column,
+                            &selected_segments[0],
+                            &NoOpMetricsCollector,
+                        )
+                        .await?,
+                ]
+            } else {
+                let open_concurrency =
+                    lance_core::utils::tokio::get_num_compute_intensive_cpus().max(1);
+                let ds = self.dataset.clone();
+                let col = raw_q.column.clone();
+                futures::stream::iter(selected_segments.iter().cloned())
+                    .map(move |seg| {
+                        let ds = ds.clone();
+                        let col = col.clone();
+                        async move {
+                            ds.open_vector_index_from_metadata_for_query(
+                                &col,
+                                &seg,
+                                &NoOpMetricsCollector,
+                            )
+                            .await
+                        }
+                    })
+                    .buffered(open_concurrency)
+                    .try_collect::<Vec<_>>()
+                    .await?
+            };
+
+            let mut contract = None;
+            let mut resolved_segments = Vec::with_capacity(selected_segments.len());
+            for (seg_meta, index) in selected_segments.iter().zip(opened_indices) {
+                check_segment_contract(
+                    &mut contract,
+                    seg_meta.uuid,
+                    crate::index::vector::ivf::VectorQueryContract::of_index(index.as_ref()),
+                )?;
+                if !index.supports_prepared_partition_search()
+                    || index.auto_query_parallelism(2) != 1
+                {
+                    return Ok(None);
+                }
+                let ownership_mask = segment_ownership_mask(&self.dataset, seg_meta).await?;
+                resolved_segments.push(DirectVectorSearchSegment {
+                    index,
+                    ownership_mask,
+                });
             }
+
+            let cache_pairs: Vec<(&IndexMetadata, DirectVectorSearchSegment)> = selected_segments
+                .iter()
+                .zip(resolved_segments.iter())
+                .map(|(meta, seg)| {
+                    (
+                        meta,
+                        DirectVectorSearchSegment {
+                            index: seg.index.clone(),
+                            ownership_mask: seg.ownership_mask.clone(),
+                        },
+                    )
+                })
+                .collect();
             self.dataset.cache_direct_vector_target(
                 &raw_q.column,
                 raw_q.metric_type,
-                segment,
-                &index,
+                canonical_segments,
+                &cache_pairs,
                 index_metric,
                 element_type.clone(),
             );
-            (index, index_metric, element_type)
+            (resolved_segments, index_metric, element_type)
         };
 
         let mut q = raw_q.clone();
@@ -316,84 +617,65 @@ impl Scanner {
             )))));
         }
 
-        q = normalize_query_for_index(index.as_ref(), q)?;
-        let (partitions, q_c_dists) = find_partitions_on_cpu(index.clone(), q.clone()).await?;
         static STATIC_NO_FILTER: std::sync::LazyLock<Arc<dyn lance_index::prefilter::PreFilter>> =
             std::sync::LazyLock::new(|| Arc::new(NoFilter));
         static STATIC_NO_OP_METRICS: std::sync::LazyLock<
             Arc<dyn lance_index::metrics::MetricsCollector>,
         > = std::sync::LazyLock::new(|| Arc::new(NoOpMetricsCollector));
-        let pre_filter = STATIC_NO_FILTER.clone();
-        if q.maximum_nprobes != Some(q.minimum_nprobes) {
-            apply_auto_probe_policy(
-                &mut q,
-                index.as_ref(),
-                pre_filter.as_ref(),
-                q_c_dists.values(),
-            )
-            .await?;
-        } else {
-            q.validate_search_effort()?;
-        }
-
-        let initial_probes = q.minimum_nprobes.min(partitions.len());
-        let max_probes = q
-            .maximum_nprobes
-            .map_or(partitions.len(), |max| max.min(partitions.len()));
-        let partitions = Arc::new(partitions);
-        let q_c_dists = Arc::new(q_c_dists);
+        let base_prefilter = STATIC_NO_FILTER.clone();
         let metrics = STATIC_NO_OP_METRICS.clone();
-        let stream = index
-            .clone()
-            .search_partitions(
+
+        let batches: Vec<RecordBatch> = if segments.len() == 1 {
+            let seg = &segments[0];
+            let seg_prefilter: Arc<dyn lance_index::prefilter::PreFilter> =
+                match &seg.ownership_mask {
+                    Some(mask) => Arc::new(DirectOwnershipPreFilter { mask: mask.clone() }),
+                    None => base_prefilter.clone(),
+                };
+            search_single_direct_segment(
+                seg.index.clone(),
                 q.clone(),
-                partitions.clone(),
-                q_c_dists.clone(),
-                0,
-                initial_probes,
-                pre_filter.clone(),
-                None,
-                metrics.clone(),
+                seg_prefilter,
+                base_prefilter,
+                metrics,
             )
-            .await?;
-        let mut batches: Vec<RecordBatch> = stream.try_collect().await?;
-        let mut total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-        if total_rows < q.k && initial_probes < max_probes {
-            struct DirectLateStopControl {
-                found: std::sync::atomic::AtomicUsize,
-                target: usize,
-            }
-            impl lance_index::vector::PartitionSearchControl for DirectLateStopControl {
-                fn should_stop(&self) -> bool {
-                    self.found.load(std::sync::atomic::Ordering::Relaxed) >= self.target
-                }
-                fn record_batch(&self, batch: &RecordBatch) {
-                    self.found
-                        .fetch_add(batch.num_rows(), std::sync::atomic::Ordering::Relaxed);
-                }
-            }
-            let control = Arc::new(DirectLateStopControl {
-                found: std::sync::atomic::AtomicUsize::new(total_rows),
-                target: q.k,
-            });
-            let extra_stream = index
-                .search_partitions(
+            .await?
+        } else {
+            // Run initial probes across all segments first and check the shared
+            // `q.k` budget before deciding whether late search is needed,
+            // matching `ANNIvfSubIndexExec` (`knn.rs`).
+            let per_segment = futures::future::try_join_all(segments.iter().map(|seg| {
+                let seg_prefilter: Arc<dyn lance_index::prefilter::PreFilter> =
+                    match &seg.ownership_mask {
+                        Some(mask) => Arc::new(DirectOwnershipPreFilter { mask: mask.clone() }),
+                        None => base_prefilter.clone(),
+                    };
+                search_direct_segment_initial(
+                    seg.index.clone(),
                     q.clone(),
-                    partitions,
-                    q_c_dists,
-                    initial_probes,
-                    max_probes,
-                    pre_filter,
-                    Some(control),
-                    metrics,
+                    seg_prefilter,
+                    base_prefilter.clone(),
+                    metrics.clone(),
                 )
-                .await?;
-            let extra_batches: Vec<RecordBatch> = extra_stream.try_collect().await?;
-            for b in extra_batches {
-                total_rows += b.num_rows();
-                batches.push(b);
+            }))
+            .await?;
+            let total_initial_rows: usize = per_segment
+                .iter()
+                .flat_map(|(bs, _)| bs.iter())
+                .map(RecordBatch::num_rows)
+                .sum();
+            let any_can_continue = per_segment.iter().any(|(_, can_cont)| *can_cont);
+            if total_initial_rows < q.k && any_can_continue {
+                return Ok(None);
             }
-        }
+            let total_batches: usize = per_segment.iter().map(|(bs, _)| bs.len()).sum();
+            let mut merged = Vec::with_capacity(total_batches);
+            for (mut b, _) in per_segment {
+                merged.append(&mut b);
+            }
+            merged
+        };
+        let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
 
         let cap = output_limit.map_or(q.k, |lim| q.k.min(lim));
         // Zero-copy fast path when the index already emitted one sorted batch
@@ -2660,5 +2942,417 @@ mod tests {
             arrow::compute::concat_batches(&planned_adaptive_schema, &planned_adaptive_batches)
                 .unwrap();
         assert_eq!(adaptive_direct, planned_adaptive);
+    }
+
+    #[tokio::test]
+    async fn test_direct_vector_search_multi_segment_and_with_index_segments() {
+        use crate::index::CreateIndexBuilder;
+        use crate::index::vector::VectorIndexParams;
+        use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
+        use lance_datagen::{Dimension, array, gen_batch};
+        use lance_index::IndexType;
+        use lance_index::vector::bq::RQBuildParams;
+        use lance_index::vector::ivf::IvfBuildParams;
+        use lance_io::stream::RecordBatchStream;
+        use lance_linalg::distance::DistanceType;
+
+        let mut ds = gen_batch()
+            .col(
+                "vector",
+                array::rand_vec::<arrow_array::types::Float32Type>(Dimension::from(32)),
+            )
+            .into_ram_dataset(FragmentCount::from(3), FragmentRowCount::from(128))
+            .await
+            .unwrap();
+
+        let params = VectorIndexParams::with_ivf_rq_params(
+            DistanceType::L2,
+            IvfBuildParams::new(4),
+            RQBuildParams::new(5),
+        );
+        let mut built_segments = Vec::new();
+        for frag_id in 0u32..3 {
+            let seg = CreateIndexBuilder::new(&mut ds, &["vector"], IndexType::Vector, &params)
+                .name("idx_sharded".into())
+                .fragments(vec![frag_id])
+                .execute_uncommitted()
+                .await
+                .unwrap();
+            built_segments.push(seg);
+        }
+        let seg_uuids: Vec<uuid::Uuid> = built_segments.iter().map(|s| s.uuid).collect();
+        ds.commit_existing_index_segments("idx_sharded", "vector", built_segments)
+            .await
+            .unwrap();
+
+        let query = Float32Array::from(vec![0.25f32; 32]);
+
+        let assert_direct_matches_planned = |ds: &crate::Dataset, segs: Option<Vec<uuid::Uuid>>| {
+            let ds = ds.clone();
+            let query = query.clone();
+            async move {
+                let mut s_direct = ds.scan();
+                s_direct
+                    .project(&[ROW_ID])
+                    .unwrap()
+                    .nearest("vector", &query, 10)
+                    .unwrap()
+                    .nprobes(4);
+                if let Some(ref ids) = segs {
+                    s_direct.with_index_segments(ids.clone()).unwrap();
+                }
+                let direct = s_direct
+                    .try_direct_vector_search(None)
+                    .await
+                    .unwrap()
+                    .expect("expected direct vector search fast path");
+
+                let mut s_planned = ds.scan();
+                s_planned
+                    .project(&[ROW_ID])
+                    .unwrap()
+                    .nearest("vector", &query, 10)
+                    .unwrap()
+                    .nprobes(4);
+                if let Some(ids) = segs {
+                    s_planned.with_index_segments(ids).unwrap();
+                }
+                let planned_stream = s_planned
+                    .try_into_planned_stream_with_output_limit(None)
+                    .await
+                    .unwrap();
+                let planned_schema = planned_stream.schema();
+                let planned_batches: Vec<RecordBatch> = planned_stream.try_collect().await.unwrap();
+                let planned =
+                    arrow::compute::concat_batches(&planned_schema, &planned_batches).unwrap();
+                assert_eq!(direct, planned);
+                direct
+            }
+        };
+
+        // 1. Full-table multi-segment scan (cold target cache + warm target cache).
+        let full1 = assert_direct_matches_planned(&ds, None).await;
+        assert_eq!(full1.num_rows(), 10);
+        let full2 = assert_direct_matches_planned(&ds, None).await;
+        assert_eq!(full1, full2);
+
+        // 2. Single-segment distributed worker query (`with_index_segments([seg1])`).
+        let worker_one = assert_direct_matches_planned(&ds, Some(vec![seg_uuids[1]])).await;
+        assert_eq!(worker_one.num_rows(), 10);
+        let rids = worker_one
+            .column_by_name(ROW_ID)
+            .unwrap()
+            .as_primitive::<arrow_array::types::UInt64Type>()
+            .values();
+        assert!(
+            rids.iter().all(|&rid| (rid >> 32) == 1),
+            "segment 1 query must only return rows from fragment 1"
+        );
+
+        // 3. Multi-segment distributed subset (`[seg2, seg0]` and `[seg0, seg2]`).
+        let sub_a =
+            assert_direct_matches_planned(&ds, Some(vec![seg_uuids[2], seg_uuids[0]])).await;
+        let sub_b =
+            assert_direct_matches_planned(&ds, Some(vec![seg_uuids[0], seg_uuids[2]])).await;
+        assert_eq!(sub_a, sub_b);
+
+        // 4. Error parity for unknown segment UUID and mismatched metric.
+        let mut s_unknown = ds.scan();
+        s_unknown
+            .project(&[ROW_ID])
+            .unwrap()
+            .nearest("vector", &query, 5)
+            .unwrap()
+            .nprobes(4)
+            .with_index_segments(vec![uuid::Uuid::new_v4()])
+            .unwrap();
+        assert!(s_unknown.try_direct_vector_search(None).await.is_err());
+
+        let mut s_bad_metric = ds.scan();
+        s_bad_metric
+            .project(&[ROW_ID])
+            .unwrap()
+            .nearest("vector", &query, 5)
+            .unwrap()
+            .nprobes(4)
+            .distance_metric(DistanceType::Dot)
+            .with_index_segments(vec![seg_uuids[0]])
+            .unwrap();
+        assert!(s_bad_metric.try_direct_vector_search(None).await.is_err());
+
+        // 5. Appending an unindexed fragment forces full-table scan to fall back
+        //    to planned path, while explicit `with_index_segments` stays direct.
+        let extra_reader = gen_batch()
+            .col(
+                "vector",
+                array::rand_vec::<arrow_array::types::Float32Type>(Dimension::from(32)),
+            )
+            .into_reader_rows(
+                lance_datagen::RowCount::from(64),
+                lance_datagen::BatchCount::from(1),
+            );
+        ds.append(extra_reader, None).await.unwrap();
+
+        let mut s_full_unindexed = ds.scan();
+        s_full_unindexed
+            .project(&[ROW_ID])
+            .unwrap()
+            .nearest("vector", &query, 10)
+            .unwrap()
+            .nprobes(4);
+        assert!(
+            s_full_unindexed
+                .try_direct_vector_search(None)
+                .await
+                .unwrap()
+                .is_none(),
+            "full-table scan with unindexed fragment must fall back to planned path"
+        );
+        assert_direct_matches_planned(&ds, Some(vec![seg_uuids[0], seg_uuids[1]])).await;
+
+        // 6. Adaptive `with_index_segments` falls back conservatively to planned.
+        let mut s_adaptive_worker = ds.scan();
+        s_adaptive_worker
+            .project(&[ROW_ID])
+            .unwrap()
+            .nearest("vector", &query, 10)
+            .unwrap()
+            .minimum_nprobes(1)
+            .maximum_nprobes(4)
+            .with_index_segments(vec![seg_uuids[0]])
+            .unwrap();
+        assert!(
+            s_adaptive_worker
+                .try_direct_vector_search(None)
+                .await
+                .unwrap()
+                .is_none(),
+            "adaptive with_index_segments must fall back to planned path"
+        );
+
+        // 7. Multi-segment shared `k` stopping: 2 segments each with 4 fixed
+        //    centroids (x = 0, 100, 200, 300) and 6 rows/partition. Query at
+        //    x = 49 is closer to centroid 0 (dist 49) than centroid 1 (dist 51),
+        //    while partition 1's vectors sit at x = 55 (dist 6 << 49). With
+        //    k=10 and search_effort(0.0), initial_probes=1 finds 6 rows per
+        //    segment (< 10 individually, 6 + 6 = 12 >= 10 combined). Direct
+        //    must stop after initial probes matching planned; continuing late
+        //    search per segment would pull in partition 1's dist-6 vectors and
+        //    break parity.
+        use lance_arrow::FixedSizeListArrayExt;
+        let dim = 32usize;
+        let num_parts = 4usize;
+        let rows_per_part = 6usize;
+        let mut centroid_vals = vec![0.0f32; num_parts * dim];
+        for p in 0..num_parts {
+            centroid_vals[p * dim] = (p as f32) * 100.0;
+        }
+        let centroids = Arc::new(
+            arrow_array::FixedSizeListArray::try_new_from_values(
+                Float32Array::from(centroid_vals),
+                dim as i32,
+            )
+            .unwrap(),
+        );
+        let make_seg_batch = |seg_idx: usize| -> RecordBatch {
+            let mut vals = vec![0.0f32; num_parts * rows_per_part * dim];
+            for p in 0..num_parts {
+                for r in 0..rows_per_part {
+                    let row = p * rows_per_part + r;
+                    vals[row * dim] = if p == 1 {
+                        55.0 + (r as f32) * 0.05
+                    } else {
+                        (p as f32) * 100.0 + (r as f32) * 0.1
+                    };
+                    vals[row * dim + 1] = (seg_idx as f32) * 0.05 + (r as f32) * 0.1;
+                }
+            }
+            let fsl = arrow_array::FixedSizeListArray::try_new_from_values(
+                Float32Array::from(vals),
+                dim as i32,
+            )
+            .unwrap();
+            let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+                "vector",
+                fsl.data_type().clone(),
+                false,
+            )]));
+            RecordBatch::try_new(schema, vec![Arc::new(fsl)]).unwrap()
+        };
+        let b0 = make_seg_batch(0);
+        let b1 = make_seg_batch(1);
+        let schema = b0.schema();
+        let mut ds_shared_k = crate::Dataset::write(
+            arrow_array::RecordBatchIterator::new(vec![Ok(b0), Ok(b1)], schema),
+            "memory://multi_seg_shared_k",
+            Some(crate::dataset::WriteParams {
+                max_rows_per_file: num_parts * rows_per_part,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let det_params = VectorIndexParams::with_ivf_rq_params(
+            DistanceType::L2,
+            IvfBuildParams::try_with_centroids(num_parts, centroids).unwrap(),
+            RQBuildParams::new(5),
+        );
+        let mut det_segs = Vec::new();
+        for frag_id in 0u32..2 {
+            det_segs.push(
+                CreateIndexBuilder::new(
+                    &mut ds_shared_k,
+                    &["vector"],
+                    IndexType::Vector,
+                    &det_params,
+                )
+                .name("idx_det".into())
+                .fragments(vec![frag_id])
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+            );
+        }
+        ds_shared_k
+            .commit_existing_index_segments("idx_det", "vector", det_segs)
+            .await
+            .unwrap();
+
+        let mut det_q_vals = vec![0.0f32; dim];
+        det_q_vals[0] = 49.0;
+        let det_query = Float32Array::from(det_q_vals);
+        let mut s_det_direct = ds_shared_k.scan();
+        s_det_direct
+            .project(&[ROW_ID])
+            .unwrap()
+            .nearest("vector", &det_query, 10)
+            .unwrap()
+            .search_effort(0.0)
+            .unwrap()
+            .minimum_nprobes(1)
+            .maximum_nprobes(num_parts);
+        let det_direct = s_det_direct
+            .try_direct_vector_search(None)
+            .await
+            .unwrap()
+            .expect("multi-segment adaptive query reaching k on initial probes must stay direct");
+        assert_eq!(det_direct.num_rows(), 10);
+
+        let mut s_det_planned = ds_shared_k.scan();
+        s_det_planned
+            .project(&[ROW_ID])
+            .unwrap()
+            .nearest("vector", &det_query, 10)
+            .unwrap()
+            .search_effort(0.0)
+            .unwrap()
+            .minimum_nprobes(1)
+            .maximum_nprobes(num_parts);
+        let det_planned_stream = s_det_planned
+            .try_into_planned_stream_with_output_limit(None)
+            .await
+            .unwrap();
+        let det_planned_schema = det_planned_stream.schema();
+        let det_planned_batches: Vec<RecordBatch> = det_planned_stream.try_collect().await.unwrap();
+        let det_planned =
+            arrow::compute::concat_batches(&det_planned_schema, &det_planned_batches).unwrap();
+        assert_eq!(det_direct, det_planned);
+
+        // 8. Whole-fragment deletion: retiring an entire fragment leaves no
+        //    deletion files on remaining fragments. Adaptive queries must fall
+        //    back to planned (so global visibility mask / `+inf` fill stays
+        //    exact), while fixed-nprobes direct queries must filter retired
+        //    fragment rows via `segment_ownership_mask` and match planned.
+        let mut ds_retire = gen_batch()
+            .col("id", array::step::<arrow_array::types::Int32Type>())
+            .col(
+                "vector",
+                array::rand_vec::<arrow_array::types::Float32Type>(Dimension::from(32)),
+            )
+            .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(64))
+            .await
+            .unwrap();
+        ds_retire
+            .create_index(
+                &["vector"],
+                IndexType::Vector,
+                Some("idx_retire".into()),
+                &VectorIndexParams::with_ivf_rq_params(
+                    DistanceType::L2,
+                    IvfBuildParams::new(4),
+                    RQBuildParams::new(5),
+                ),
+                true,
+            )
+            .await
+            .unwrap();
+        // Delete every row of fragment 1 (ids 64..128) so fragment 1 is retired.
+        ds_retire.delete("id >= 64").await.unwrap();
+        assert_eq!(ds_retire.manifest.fragments.len(), 1);
+        assert!(
+            ds_retire
+                .manifest
+                .fragments
+                .iter()
+                .all(|f| f.deletion_file.is_none())
+        );
+
+        let mut s_retire_adaptive = ds_retire.scan();
+        s_retire_adaptive
+            .project(&[ROW_ID])
+            .unwrap()
+            .nearest("vector", &query, 10)
+            .unwrap()
+            .minimum_nprobes(1)
+            .maximum_nprobes(4);
+        assert!(
+            s_retire_adaptive
+                .try_direct_vector_search(None)
+                .await
+                .unwrap()
+                .is_none(),
+            "adaptive query after whole-fragment deletion must fall back to planned"
+        );
+
+        let mut s_retire_fixed = ds_retire.scan();
+        s_retire_fixed
+            .project(&[ROW_ID])
+            .unwrap()
+            .nearest("vector", &query, 10)
+            .unwrap()
+            .nprobes(4);
+        let retire_direct = s_retire_fixed
+            .try_direct_vector_search(None)
+            .await
+            .unwrap()
+            .expect("fixed-nprobes query after whole-fragment deletion stays direct with ownership mask");
+        let retire_rids = retire_direct
+            .column_by_name(ROW_ID)
+            .unwrap()
+            .as_primitive::<arrow_array::types::UInt64Type>()
+            .values();
+        assert!(
+            retire_rids.iter().all(|&rid| (rid >> 32) == 0),
+            "retired fragment 1 rows must not appear in direct search results"
+        );
+
+        let mut s_retire_planned = ds_retire.scan();
+        s_retire_planned
+            .project(&[ROW_ID])
+            .unwrap()
+            .nearest("vector", &query, 10)
+            .unwrap()
+            .nprobes(4);
+        let retire_planned_stream = s_retire_planned
+            .try_into_planned_stream_with_output_limit(None)
+            .await
+            .unwrap();
+        let retire_planned_schema = retire_planned_stream.schema();
+        let retire_planned_batches: Vec<RecordBatch> =
+            retire_planned_stream.try_collect().await.unwrap();
+        let retire_planned =
+            arrow::compute::concat_batches(&retire_planned_schema, &retire_planned_batches)
+                .unwrap();
+        assert_eq!(retire_direct, retire_planned);
     }
 }

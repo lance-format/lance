@@ -179,7 +179,7 @@ pub async fn apply_auto_probe_policy(
 /// Holds the segments of one search to the contract of the first one opened:
 /// merging distances ranked by different metrics or index types would rank
 /// part of the data by the wrong one, whichever path left them under one name.
-fn check_segment_contract(
+pub fn check_segment_contract(
     first: &mut Option<(Uuid, VectorQueryContract)>,
     uuid: Uuid,
     contract: VectorQueryContract,
@@ -1992,7 +1992,7 @@ impl PreFilter for SegmentPreFilter {
 
 /// The cached [`SegmentOwnershipMaskKey`] entry of `index` at the dataset's
 /// version; `None` when the segment needs no restriction.
-async fn segment_ownership_mask(
+pub async fn segment_ownership_mask(
     dataset: &Arc<Dataset>,
     index: &IndexMetadata,
 ) -> Result<Option<Arc<RowAddrMask>>> {
