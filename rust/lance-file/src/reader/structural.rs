@@ -299,14 +299,46 @@ pub fn projection_from_field_ids(
     schema: &Schema,
     field_id_to_column_index: &BTreeMap<u32, u32>,
 ) -> ReaderProjection {
-    let mut column_indices = Vec::new();
-    visit_physical_fields(&schema.fields, &mut |field| {
-        if let Some(&index) = field_id_to_column_index.get(&(field.id as u32)) {
-            column_indices.push(index);
+    fn append_physical_columns(
+        fields: &mut [Field],
+        field_id_to_column_index: &BTreeMap<u32, u32>,
+        column_indices: &mut Vec<u32>,
+    ) {
+        for field in fields {
+            if field.logical_type.is_struct()
+                && !field.is_blob()
+                && field.is_packed_struct()
+                && !field_id_to_column_index.contains_key(&(field.id as u32))
+            {
+                // v11 only packed literal `true`. A struct without its own
+                // physical column must decode its children, even if its metadata
+                // now requests packing. Adapt only this decoder's schema copy.
+                for key in ["packed", "lance-encoding:packed"] {
+                    field.metadata.remove(key);
+                }
+            }
+            let (_, recurse) = field_column_shape(field);
+            if recurse {
+                append_physical_columns(
+                    &mut field.children,
+                    field_id_to_column_index,
+                    column_indices,
+                );
+            } else if let Some(&index) = field_id_to_column_index.get(&(field.id as u32)) {
+                column_indices.push(index);
+            }
         }
-    });
+    }
+
+    let mut schema = schema.clone();
+    let mut column_indices = Vec::new();
+    append_physical_columns(
+        &mut schema.fields,
+        field_id_to_column_index,
+        &mut column_indices,
+    );
     ReaderProjection {
-        schema: Arc::new(schema.clone()),
+        schema: Arc::new(schema),
         column_indices,
     }
 }
