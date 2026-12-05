@@ -1,0 +1,704 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! Resolve partition splits before quantization. Joins retain their existing
+//! implementation until the remaining model update is migrated.
+
+use super::input::{RawReplay, RawVectorSource, RecordingInput, bound_raw_input};
+use super::*;
+
+#[derive(Clone)]
+pub(in crate::index::vector) enum IvfUpdate {
+    Unchanged,
+    Split {
+        reference: IvfModel,
+        reassign_ids: RoaringTreemap,
+    },
+    JoinRequired {
+        reference: IvfModel,
+        partitions: Vec<usize>,
+        sizes: Vec<usize>,
+    },
+}
+
+impl IvfUpdate {
+    pub(super) fn reassign_ids(&self) -> RoaringTreemap {
+        match self {
+            Self::Split { reassign_ids, .. } => reassign_ids.clone(),
+            _ => RoaringTreemap::new(),
+        }
+    }
+
+    pub(super) fn merges_all(&self) -> bool {
+        !matches!(self, Self::Unchanged)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn update_ivf(
+    dataset: &Dataset,
+    column: &str,
+    distance_type: DistanceType,
+    ivf: &IvfModel,
+    sources: &[ExistingIndex],
+    input: &RawVectorSource,
+    target_size: usize,
+) -> Result<(IvfModel, IvfUpdate)> {
+    validate_target_size(target_size)?;
+    let centroids = ivf
+        .centroids_array()
+        .ok_or_else(|| Error::invalid_input("IVF centroids missing before partition update"))?;
+    let (_, element_type) = get_vector_type(dataset.schema(), column)?;
+    let transformer = Arc::new(IvfTransformer::new_partition_transformer(
+        centroids.clone(),
+        distance_type,
+        column,
+    ));
+    let mut sizes = vec![0usize; ivf.num_partitions()];
+    let mut batches = input.open().await?;
+    while let Some(batch) = batches.try_next().await? {
+        let transformer = transformer.clone();
+        row_ids(&batch)?;
+        let assigned = spawn_cpu(move || transformer.transform(&batch)).await?;
+        for partition in assigned
+            .column_by_name(PART_ID_COLUMN)
+            .ok_or_else(|| Error::internal("partition assignment produced no partition ids"))?
+            .as_primitive::<datatypes::UInt32Type>()
+            .iter()
+            .flatten()
+        {
+            let size = sizes.get_mut(partition as usize).ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "partition id {partition} exceeds {} centroids",
+                    ivf.num_partitions()
+                ))
+            })?;
+            *size = size
+                .checked_add(1)
+                .ok_or_else(|| Error::invalid_input("IVF new partition size overflow"))?;
+        }
+    }
+    for (partition, size) in sizes.iter_mut().enumerate() {
+        for source in sources {
+            *size = size
+                .checked_add(source.index.partition_size(partition))
+                .ok_or_else(|| {
+                    Error::invalid_input(format!("IVF partition {partition} size overflow"))
+                })?;
+        }
+    }
+    sizes.iter().try_fold(0usize, |sum, size| {
+        sum.checked_add(*size)
+            .ok_or_else(|| Error::invalid_input("IVF total partition size overflow"))
+    })?;
+    let (splits, joins) = plan_partition_adjustment(&sizes, target_size);
+    if splits.is_empty() {
+        return Ok((ivf.clone(), unchanged_or_join(ivf, joins, sizes)));
+    }
+
+    if !matches!(
+        element_type,
+        DataType::Float16 | DataType::Float32 | DataType::Float64 | DataType::UInt8
+    ) {
+        return Err(Error::invalid_input(format!(
+            "unsupported split vector element type {element_type}"
+        )));
+    }
+
+    // Gather only candidate ids, not vectors. The sample is selected from the
+    // same sorted union as the former reader-based split implementation.
+    let mut candidates = Vec::with_capacity(splits.len());
+    let mut split_positions = HashMap::with_capacity(splits.len());
+    for (position, split) in splits.iter().enumerate() {
+        candidates.push(partition_row_ids(sources, split.partition).await?);
+        split_positions.insert(split.partition, position);
+    }
+    let mut batches = input.open().await?;
+    while let Some(batch) = batches.try_next().await? {
+        let transformer = transformer.clone();
+        row_ids(&batch)?;
+        let assigned = spawn_cpu(move || transformer.transform(&batch)).await?;
+        let ids = row_ids(&assigned)?;
+        let partitions = assigned
+            .column_by_name(PART_ID_COLUMN)
+            .ok_or_else(|| Error::internal("partition assignment produced no partition ids"))?
+            .as_primitive::<datatypes::UInt32Type>();
+        for (row_id, partition) in ids.values().iter().zip(partitions.iter()) {
+            if let Some(position) = partition.and_then(|p| split_positions.get(&(p as usize))) {
+                candidates[*position].insert(*row_id);
+            }
+        }
+    }
+    let samples = splits
+        .iter()
+        .zip(candidates)
+        .map(|(split, ids)| {
+            let limit = SPLIT_SAMPLE_RATE
+                .checked_mul(split.ways)
+                .ok_or_else(|| Error::invalid_input("IVF split sample size overflow"))?;
+            let step = (ids.len() / limit as u64).max(1) as usize;
+            Ok(ids
+                .iter()
+                .step_by(step)
+                .take(limit)
+                .collect::<RoaringTreemap>())
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let new_samples = sample_new_vectors(dataset, input, &samples).await?;
+    let mut applied = Vec::new();
+    for ((split, ids), new_sample) in splits.iter().zip(samples).zip(new_samples) {
+        let Some(vectors) = sample_vectors(dataset, column, ids, new_sample).await? else {
+            continue;
+        };
+        let split = *split;
+        let element_type = element_type.clone();
+        let model = ivf.clone();
+        let trained = spawn_cpu(move || {
+            let vectors = utils::filter_finite_training_data(vectors)?;
+            match element_type {
+                DataType::Float16 => {
+                    train_split_centroids::<Float16Type>(vectors, split, &model, distance_type)
+                }
+                DataType::Float32 => {
+                    train_split_centroids::<Float32Type>(vectors, split, &model, distance_type)
+                }
+                DataType::Float64 => {
+                    train_split_centroids::<Float64Type>(vectors, split, &model, distance_type)
+                }
+                DataType::UInt8 => {
+                    train_split_centroids::<UInt8Type>(vectors, split, &model, distance_type)
+                }
+                _ => Err(Error::invalid_input("unsupported split element type")),
+            }
+        })
+        .await?;
+        if let Some(trained) = trained {
+            applied.push((split.partition, trained));
+        }
+    }
+    if applied.is_empty() {
+        return Ok((ivf.clone(), unchanged_or_join(ivf, joins, sizes)));
+    }
+    let final_count = applied
+        .iter()
+        .try_fold(ivf.num_partitions(), |count, (_, centroids)| {
+            count
+                .checked_add(centroids.len() - 1)
+                .ok_or_else(|| Error::invalid_input("IVF partition count overflow"))
+        })?;
+    u32::try_from(final_count).map_err(|_| {
+        Error::invalid_input(format!("IVF partition count {final_count} exceeds u32"))
+    })?;
+    let centroids = apply_centroid_splits(centroids, &applied)?;
+    let mut affected = RoaringBitmap::new();
+    for (partition, _) in &applied {
+        affected.insert(*partition as u32);
+        let centroid = ivf.centroid(*partition).ok_or_else(|| {
+            Error::invalid_input(format!("missing centroid for partition {partition}"))
+        })?;
+        let (neighbors, _) = select_reassign_candidates_impl(
+            distance_type,
+            ivf,
+            *partition,
+            &centroid,
+            &HashSet::new(),
+        )?;
+        affected.extend(neighbors.values().iter().copied());
+    }
+    let mut reassign_ids = RoaringTreemap::new();
+    for partition in affected {
+        reassign_ids |= partition_row_ids(sources, partition as usize).await?;
+    }
+    let mut model = ivf.clone();
+    model.centroids = Some(centroids);
+    Ok((
+        model,
+        IvfUpdate::Split {
+            reference: ivf.clone(),
+            reassign_ids,
+        },
+    ))
+}
+
+pub(super) async fn validate_reference(
+    dataset: &Dataset,
+    column: &str,
+    model: &IvfModel,
+) -> Result<()> {
+    let centroids = model
+        .centroids_array()
+        .ok_or_else(|| Error::invalid_input("IVF centroids missing before partition update"))?;
+    let dimension = utils::get_vector_dim(dataset.schema(), column)?;
+    let (_, vector_type) = get_vector_type(dataset.schema(), column)?;
+    let centroid_type = match vector_type {
+        DataType::Int8 => DataType::Float32,
+        data_type => data_type,
+    };
+    let count = centroids.len();
+    if count == 0 || u32::try_from(count).is_err() {
+        return Err(Error::invalid_input(format!(
+            "IVF centroid count {count} must be positive and fit u32"
+        )));
+    }
+    if dimension == 0 || centroids.value_length() as usize != dimension {
+        return Err(Error::invalid_input(format!(
+            "IVF centroid dimension {} does not match vector column {column} dimension {dimension}",
+            centroids.value_length()
+        )));
+    }
+    if centroids.value_type() != centroid_type {
+        return Err(Error::invalid_input(format!(
+            "IVF centroid type {} does not match vector column {column} expected centroid type {centroid_type}",
+            centroids.value_type()
+        )));
+    }
+    let centroids = centroids.clone();
+    spawn_cpu(move || {
+        if utils::filter_finite_training_data(centroids)?.len() != count {
+            return Err(Error::invalid_input(format!(
+                "IVF model must contain {count} finite, non-null centroids"
+            )));
+        }
+        Ok(())
+    })
+    .await
+}
+
+pub(super) fn validate_target_size(target: usize) -> Result<()> {
+    if target == 0
+        || target.checked_mul(MAX_PARTITION_SIZE_FACTOR).is_none()
+        || target.checked_mul(MIN_PARTITION_SIZE_PERCENT).is_none()
+    {
+        return Err(Error::invalid_input(format!(
+            "target_partition_size {target} must be positive and support split/join threshold multiplication"
+        )));
+    }
+    Ok(())
+}
+
+fn unchanged_or_join(ivf: &IvfModel, partitions: Vec<usize>, sizes: Vec<usize>) -> IvfUpdate {
+    if partitions.is_empty() {
+        IvfUpdate::Unchanged
+    } else {
+        IvfUpdate::JoinRequired {
+            reference: ivf.clone(),
+            partitions,
+            sizes,
+        }
+    }
+}
+
+fn row_ids(batch: &RecordBatch) -> Result<&UInt64Array> {
+    let ids = batch
+        .column_by_name(ROW_ID)
+        .and_then(|ids| ids.as_primitive_opt::<UInt64Type>())
+        .ok_or_else(|| Error::invalid_input("IVF input must contain a UInt64 _rowid column"))?;
+    if ids.null_count() != 0 {
+        return Err(Error::invalid_input(
+            "IVF input _rowid must not contain nulls",
+        ));
+    }
+    Ok(ids)
+}
+
+async fn partition_row_ids(sources: &[ExistingIndex], partition: usize) -> Result<RoaringTreemap> {
+    let mut ids = RoaringTreemap::new();
+    for source in sources {
+        if partition >= source.index.ivf_model().num_partitions() {
+            continue;
+        }
+        let filter = source.old_data_filter().await?;
+        let mut batches = source
+            .index
+            .partition_reader(partition, false, &NoOpMetricsCollector)
+            .await?;
+        while let Some(batch) = batches.try_next().await? {
+            let batch_ids = row_ids(&batch)?;
+            if let Some(filter) = filter {
+                let keep = filter.filter_row_ids(batch_ids);
+                ids.extend(
+                    batch_ids
+                        .values()
+                        .iter()
+                        .zip(keep.values())
+                        .filter_map(|(id, keep)| keep.then_some(*id)),
+                );
+            } else {
+                ids.extend(batch_ids.values().iter().copied());
+            }
+        }
+    }
+    Ok(ids)
+}
+
+/// Spill the sampled new rows once. Each partition gets a range selection into
+/// the same spill, so training does not rescan all unindexed vectors per split.
+async fn sample_new_vectors(
+    dataset: &Dataset,
+    input: &RawVectorSource,
+    samples: &[RoaringTreemap],
+) -> Result<Vec<RawReplay>> {
+    let mut owners: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (partition, ids) in samples.iter().enumerate() {
+        for id in ids {
+            owners.entry(id).or_default().push(partition);
+        }
+    }
+    let ranges = Arc::new(Mutex::new(vec![Vec::new(); samples.len()]));
+    let selected_ranges = ranges.clone();
+    let mut batch_index = 0usize;
+    let stream = input
+        .open()
+        .await?
+        .try_filter_map(move |batch| {
+            let result = (|| {
+                let ids = row_ids(&batch)?;
+                let mut partitions = RoaringBitmap::new();
+                let keep = BooleanArray::from_iter(ids.values().iter().map(|id| {
+                    let selected = owners.get(id);
+                    if let Some(selected) = selected {
+                        partitions.extend(selected.iter().map(|p| *p as u32));
+                    }
+                    Some(selected.is_some())
+                }));
+                if keep.true_count() == 0 {
+                    return Ok(None);
+                }
+                let mut ranges = selected_ranges
+                    .lock()
+                    .map_err(|_| Error::internal("IVF sample range lock poisoned"))?;
+                for partition in partitions {
+                    ranges[partition as usize].push(batch_index);
+                }
+                batch_index += 1;
+                Ok(Some(arrow::compute::filter_record_batch(&batch, &keep)?))
+            })();
+            futures::future::ready(result)
+        })
+        .boxed();
+    let replay = RecordingInput::new(stream)
+        .finish(dataset.session().spill_store())
+        .await?;
+    let ranges = ranges
+        .lock()
+        .map_err(|_| Error::internal("IVF sample range lock poisoned"))?;
+    ranges
+        .iter()
+        .map(|indices| replay.select(indices))
+        .collect()
+}
+
+async fn sample_vectors(
+    dataset: &Dataset,
+    column: &str,
+    mut ids: RoaringTreemap,
+    new_sample: RawReplay,
+) -> Result<Option<FixedSizeListArray>> {
+    let selected = ids.clone();
+    let mut batches = Vec::new();
+    let mut input = new_sample.open().await?;
+    while let Some(batch) = input.try_next().await? {
+        let batch_ids = row_ids(&batch)?;
+        let keep = BooleanArray::from_iter(batch_ids.values().iter().map(|id| {
+            ids.remove(*id);
+            Some(selected.contains(*id))
+        }));
+        let batch = arrow::compute::filter_record_batch(&batch, &keep)?;
+        if batch.num_rows() > 0 {
+            let batch = Flatten::new(column).transform(&batch)?;
+            batches.push(utils::get_column_from_batch(&batch, column)?);
+        }
+    }
+    if !ids.is_empty() {
+        let field = dataset
+            .schema()
+            .field(column)
+            .ok_or_else(|| Error::invalid_input(format!("column {column} not found")))?;
+        let (rows_per_fetch, prefetch) = raw_vector_fetch_shape(
+            matches!(field.data_type(), DataType::List(_)),
+            utils::get_vector_dim(dataset.schema(), column)?,
+            &Field::from(field),
+            1024,
+        );
+        let ids = ids.iter().collect::<Vec<_>>();
+        let old =
+            PartitionAdjuster::take_vectors_stream(dataset, column, &ids, rows_per_fetch, prefetch)
+                .await?;
+        let mut old = bound_raw_input(old.boxed(), column);
+        while let Some(batch) = old.try_next().await? {
+            let batch = Flatten::new(column).transform(&batch)?;
+            batches.push(utils::get_column_from_batch(&batch, column)?);
+        }
+    }
+    if batches.is_empty() {
+        return Ok(None);
+    }
+    let arrays = batches
+        .iter()
+        .map(|array| array.as_ref())
+        .collect::<Vec<_>>();
+    let vectors = arrow::compute::concat(&arrays)?;
+    Ok(Some(vectors.as_fixed_size_list().clone()))
+}
+
+pub(super) fn train_split_centroids<T: ArrowPrimitiveType>(
+    vectors: FixedSizeListArray,
+    split: PartitionSplit,
+    ivf: &IvfModel,
+    distance_type: DistanceType,
+) -> Result<Option<Vec<ArrayRef>>>
+where
+    T::Native: Dot + L2 + Normalize,
+    PrimitiveArray<T>: From<Vec<T::Native>>,
+{
+    let ways = split.ways.min(vectors.len());
+    if ways < 2 {
+        return Ok(None);
+    }
+
+    let dimension = infer_vector_dim(vectors.data_type())?;
+    let (normalized_dist_type, normalized_vectors) = match distance_type {
+        DistanceType::Cosine => {
+            let vectors = normalize_fsl(&vectors)?;
+            (DistanceType::L2, vectors)
+        }
+        _ => (distance_type, vectors),
+    };
+    // Seeded per partition so a rerun trains the same split.
+    let params =
+        KMeansParams::new(None, 50, 1, normalized_dist_type).with_seed(split.partition as u64);
+    let values = normalized_vectors.values().as_primitive::<T>();
+    let kmeans = match lance_index::vector::kmeans::train_kmeans::<T>(
+        values,
+        params.clone(),
+        dimension,
+        ways,
+        SPLIT_SAMPLE_RATE,
+    ) {
+        Ok(kmeans) => kmeans,
+        Err(err) => {
+            // Above 256 ways the trainer goes hierarchical, which refuses a
+            // sample with fewer distinct rows than pieces rather than return
+            // fewer centroids. Flat k-means leaves the surplus centroids
+            // empty instead, and those are dropped below, so the partition
+            // still splits as far as its distinct rows allow.
+            log::info!(
+                "retrying the {ways}-way split of partition {} with flat k-means: {err}",
+                split.partition
+            );
+            lance_index::vector::kmeans::train_kmeans::<T>(
+                values,
+                params.with_hierarchical_k(1),
+                dimension,
+                ways,
+                SPLIT_SAMPLE_RATE,
+            )?
+        }
+    };
+
+    // The split partition's rows are reassigned among every centroid, so a
+    // new centroid only fills a partition if some sampled row is nearer to
+    // it than to its siblings and to the old centroids around the partition
+    // (the `REASSIGN_RANGE` nearest, the only ones its rows can reach). The
+    // others would produce empty partitions: near-duplicate rows collapse
+    // onto one centroid, and rows that k-means saw but a neighbor already
+    // holds stay there. Keep the centroids that win rows, and leave the
+    // partition alone when fewer than two do: it cannot be split by
+    // clustering. Same assignment routine as the IVF transformer that
+    // places the rows, and an exact tie goes to the old centroid, so the
+    // check never keeps a centroid the transformer would leave empty.
+    let trained_centroids =
+        FixedSizeListArray::try_new_from_values(kmeans.centroids.clone(), dimension as i32)?;
+    let (membership, new_dists) = lance_index::vector::kmeans::compute_partitions_arrow_array(
+        &trained_centroids,
+        &normalized_vectors,
+        normalized_dist_type,
+    )?;
+    let c0 = ivf
+        .centroid(split.partition)
+        .ok_or(Error::invalid_input("original centroid not found"))?;
+    let (_, neighbor_centroids) =
+        select_reassign_candidates_impl(distance_type, ivf, split.partition, &c0, &HashSet::new())?;
+    let (_, old_dists) = lance_index::vector::kmeans::compute_partitions_arrow_array(
+        &neighbor_centroids,
+        &normalized_vectors,
+        normalized_dist_type,
+    )?;
+    let mut attracts_rows = vec![false; ways];
+    for ((cluster, new_dist), old_dist) in membership.into_iter().zip(new_dists).zip(old_dists) {
+        let (Some(cluster), Some(new_dist)) = (cluster, new_dist) else {
+            continue;
+        };
+        if old_dist.is_none_or(|old_dist| new_dist < old_dist) {
+            attracts_rows[cluster as usize] = true;
+        }
+    }
+    let centroids: Vec<ArrayRef> = (0..ways)
+        .filter(|&i| attracts_rows[i])
+        .map(|i| kmeans.centroids.slice(i * dimension, dimension))
+        .collect();
+    if centroids.len() < 2 {
+        log::warn!(
+            "partition {} is oversized but its sampled rows are too alike to split; leaving it as is",
+            split.partition
+        );
+        return Ok(None);
+    }
+    Ok(Some(centroids))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{Float32Array, Int8Array, RecordBatchIterator};
+
+    #[rstest::rstest]
+    #[case::split_precedes_join(false)]
+    #[case::degenerate_split_allows_join(true)]
+    #[tokio::test]
+    async fn split_result_selects_the_join_boundary(#[case] duplicates: bool) -> Result<()> {
+        let mut values = (0..17)
+            .map(|value| if duplicates { 0.0 } else { value as f32 })
+            .collect::<Vec<_>>();
+        values.push(200.0);
+        let vectors = FixedSizeListArray::try_new_from_values(Float32Array::from(values), 1)?;
+        let batch = RecordBatch::try_from_iter([("vec", Arc::new(vectors) as ArrayRef)])?;
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            None,
+        )
+        .await?;
+        let model = IvfModel::new(
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0., 100., 200.]), 1)?,
+            None,
+        );
+        let raw = RawVectorSource::Dataset {
+            dataset: Arc::new(dataset.clone()),
+            column: "vec".into(),
+            fragments: None,
+        };
+        let (updated, result) =
+            update_ivf(&dataset, "vec", DistanceType::L2, &model, &[], &raw, 4).await?;
+        if duplicates {
+            assert!(matches!(result, IvfUpdate::JoinRequired { .. }));
+            assert_eq!(updated.centroids, model.centroids);
+        } else {
+            assert!(matches!(result, IvfUpdate::Split { .. }));
+            assert_eq!(updated.num_partitions(), 7);
+        }
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::float16(DataType::Float16, DistanceType::L2)]
+    #[case::float32(DataType::Float32, DistanceType::L2)]
+    #[case::float64(DataType::Float64, DistanceType::L2)]
+    #[case::cosine(DataType::Float32, DistanceType::Cosine)]
+    #[case::cosine_float64(DataType::Float64, DistanceType::Cosine)]
+    #[case::dot(DataType::Float32, DistanceType::Dot)]
+    #[case::dot_float64(DataType::Float64, DistanceType::Dot)]
+    #[case::binary(DataType::UInt8, DistanceType::Hamming)]
+    #[tokio::test]
+    async fn split_preserves_vector_type_and_metric(
+        #[case] element_type: DataType,
+        #[case] metric: DistanceType,
+    ) -> Result<()> {
+        let (dimension, values, centers) = if metric == DistanceType::Hamming {
+            (1, vec![0., 1., 2., 4., 8., 16.], vec![0., 255.])
+        } else {
+            let values = (0..6)
+                .flat_map(|row| {
+                    let angle = row as f32 * 0.2;
+                    [angle.cos(), angle.sin()]
+                })
+                .collect();
+            let centers = if metric == DistanceType::Dot {
+                // Dot assigns these unit vectors to the large positive
+                // centroid; L2 would assign them to the small one instead.
+                vec![0.5, 0., 100., 0.]
+            } else {
+                vec![1., 0., -1., 0.]
+            };
+            (2, values, centers)
+        };
+        let make_vectors = |values| -> Result<FixedSizeListArray> {
+            let values = arrow::compute::cast(&Float32Array::from(values), &element_type)?;
+            Ok(FixedSizeListArray::try_new(
+                Arc::new(Field::new("item", element_type.clone(), true)),
+                dimension,
+                values,
+                None,
+            )?)
+        };
+        let batch =
+            RecordBatch::try_from_iter([("vec", Arc::new(make_vectors(values)?) as ArrayRef)])?;
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            None,
+        )
+        .await?;
+        let model = IvfModel::new(make_vectors(centers)?, None);
+        validate_reference(&dataset, "vec", &model).await?;
+        let raw = RawVectorSource::Dataset {
+            dataset: Arc::new(dataset.clone()),
+            column: "vec".into(),
+            fragments: None,
+        };
+        let (updated, result) = update_ivf(&dataset, "vec", metric, &model, &[], &raw, 1).await?;
+        assert!(matches!(result, IvfUpdate::Split { .. }));
+        assert_eq!(updated.num_partitions(), 7);
+        let unchanged = usize::from(metric != DistanceType::Dot);
+        assert_eq!(updated.centroid(unchanged), model.centroid(unchanged));
+        assert_eq!(
+            updated.centroids_array().unwrap().value_type(),
+            element_type
+        );
+        validate_reference(&dataset, "vec", &updated).await?;
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::zero(0)]
+    #[case::overflow(usize::MAX)]
+    fn invalid_target_size_is_rejected(#[case] size: usize) {
+        let error = validate_target_size(size).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("target_partition_size {size}"))
+        );
+    }
+
+    #[tokio::test]
+    async fn no_op_does_not_require_a_split_kernel_for_int8() -> Result<()> {
+        let vectors = FixedSizeListArray::try_new_from_values(Int8Array::from(vec![0]), 1)?;
+        let batch = RecordBatch::try_from_iter([("vec", Arc::new(vectors.clone()) as ArrayRef)])?;
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            None,
+        )
+        .await?;
+        let model = IvfModel::new(
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0]), 1)?,
+            None,
+        );
+        validate_reference(&dataset, "vec", &model).await?;
+        let (updated, result) = update_ivf(
+            &dataset,
+            "vec",
+            DistanceType::L2,
+            &model,
+            &[],
+            &RawVectorSource::Empty,
+            4,
+        )
+        .await?;
+        assert!(matches!(result, IvfUpdate::Unchanged));
+        assert_eq!(updated.centroids, model.centroids);
+        Ok(())
+    }
+}
