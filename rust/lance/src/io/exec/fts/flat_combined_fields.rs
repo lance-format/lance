@@ -501,6 +501,9 @@ impl ExecutionPlan for FlatCombinedFieldsExec {
                         // node, so it stays out of the corpus statistics.
                         PreFilterMasks::default(),
                         &metrics_set,
+                        // The flat path scores rows it scans from the dataset,
+                        // keyed by row id, not postings an index stores.
+                        false,
                     )?;
                     pre_filter.wait_for_ready().await?;
                     pre_filter.mask()

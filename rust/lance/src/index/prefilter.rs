@@ -271,21 +271,12 @@ impl DatasetPreFilter {
         filter: Option<Box<dyn FilterLoader>>,
     ) -> Self {
         let filter = filter.map(|filter| filter.load().in_current_span().boxed());
-        Self::new_with_filter_future(dataset, indices, filter)
+        Self::new_with_filter_future(dataset, indices, filter, false)
     }
 
-    pub(crate) fn new_with_filter_future(
-        dataset: Arc<Dataset>,
-        indices: &[IndexMetadata],
-        filter: Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>>,
-    ) -> Self {
-        Self::new_with_filter_future_in_domain(dataset, indices, filter, false)
-    }
-
-    /// Like [`Self::new_with_filter_future`], but `force_address_domain` lets
-    /// the caller request a deletion mask keyed by physical row address even
-    /// on a stable-row-id dataset, instead of the stable-row-id allow-list
-    /// [`Self::new_with_filter_future`] would otherwise build.
+    /// `force_address_domain` lets the caller request a deletion mask keyed by
+    /// physical row address even on a stable-row-id dataset, instead of the
+    /// stable-row-id allow list this otherwise builds.
     ///
     /// Most consumers want the stable-row-id mask: it is what
     /// `ScalarIndexExec` et al. translate an address-domain index's own
@@ -299,7 +290,7 @@ impl DatasetPreFilter {
     /// row's physical address (or vice versa) is wrongly admitted or
     /// excluded. A legacy row-id-domain segment still wants the stable-row-id
     /// mask, which is exactly what its own stored values already are.
-    pub(crate) fn new_with_filter_future_in_domain(
+    pub(crate) fn new_with_filter_future(
         dataset: Arc<Dataset>,
         indices: &[IndexMetadata],
         filter: Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>>,
@@ -344,18 +335,9 @@ impl DatasetPreFilter {
     /// keeps the restriction in whichever id space the indices actually store,
     /// stable row ids or row addresses, which a fragment-address block list cannot
     /// do.
+    /// `force_address_domain` has the same meaning as in
+    /// [`Self::new_with_filter_future`].
     pub(crate) fn new_restricted_to_fragments(
-        dataset: Arc<Dataset>,
-        fragments: RoaringBitmap,
-        filter: Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>>,
-    ) -> Self {
-        Self::new_restricted_to_fragments_in_domain(dataset, fragments, filter, false)
-    }
-
-    /// Like [`Self::new_restricted_to_fragments`], with the same
-    /// `force_address_domain` meaning as
-    /// [`Self::new_with_filter_future_in_domain`].
-    pub(crate) fn new_restricted_to_fragments_in_domain(
         dataset: Arc<Dataset>,
         fragments: RoaringBitmap,
         filter: Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>>,
@@ -593,7 +575,7 @@ impl DatasetPreFilter {
         Self::create_deletion_mask_impl(dataset, fragments, true, false)
     }
 
-    /// `force_address_domain`: see [`Self::new_with_filter_future_in_domain`].
+    /// `force_address_domain`: see [`Self::new_with_filter_future`].
     fn create_deletion_mask_impl(
         dataset: Arc<Dataset>,
         fragments: RoaringBitmap,
@@ -1474,6 +1456,7 @@ mod test {
             datasets.deletions_no_missing_frags,
             RoaringBitmap::from_iter(0..3),
             filter,
+            false,
         );
         if overlay {
             prefilter = prefilter.with_overlay_block(block_mask);
@@ -1725,6 +1708,7 @@ mod test {
             datasets.deletions_no_missing_frags.clone(),
             RoaringBitmap::from_iter(0..3),
             None,
+            false,
         );
         assert!(prefilter.only_deletions());
         prefilter.wait_for_ready().await.unwrap();
