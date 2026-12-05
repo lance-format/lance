@@ -46,7 +46,7 @@ OWNER, REPO = "lance-format", "lance"
 EXCLUDE: set[str] = set()
 
 BOTS = re.compile(
-    r"(\[bot\]|^dependabot|^github-actions|^renovate|^copilot|^claude$|^devin-ai"
+    r"(\[bot\]|^dependabot|^github-actions|^renovate|^copilot|^claude$|^devin-ai|^trae cli$"
     r"|^cursor( ?agent)?$|^ai assistant|\(claude\)|^codex|^lance release|^lancedb robot|^devin|^openhands)",
     re.I,
 )
@@ -469,7 +469,13 @@ def build(repo, out, fetch=True, subs=True):
             history += commits(path, name, slug_)
             repos[name] = f"https://github.com/{slug_}"
     history.sort(key=lambda c: c["date"])   # oldest first, across every repository
-    people = People(tiers, info, api_logins(history, DOCS / ".cache" / "contributor-logins.json"))
+    extras_file = COMMUNITY / "cards.yaml"
+    extras = {k.lower(): v or {} for k, v in (yaml.safe_load(extras_file.read_text()) or {}).items()} if extras_file.exists() else {}
+    logins = api_logins(history, DOCS / ".cache" / "contributor-logins.json")
+    # emails GitHub can't tie to an account, such as a work address that shows
+    # up as Co-authored-by on someone's own squash-merged PRs
+    logins.update({e.lower(): login for login, extra in extras.items() for e in extra.get("emails", [])})
+    people = People(tiers, info, logins)
 
     for c in history:
         c["area"], c["place"] = classify(c)
@@ -484,9 +490,6 @@ def build(repo, out, fetch=True, subs=True):
             if id(p) not in seen:
                 seen.add(id(p))
                 p["commits"].append(c)
-
-    extras_file = COMMUNITY / "cards.yaml"
-    extras = {k.lower(): v or {} for k, v in (yaml.safe_load(extras_file.read_text()) or {}).items()} if extras_file.exists() else {}
 
     cards = []
     for p in people.people:

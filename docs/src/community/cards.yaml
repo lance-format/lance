@@ -17,6 +17,8 @@
 #   pmc:         when they joined the PMC (NOV 2026); likewise
 #   founding:    false to show their roster join date instead of FOUNDING
 #   roles:       ecosystem roles (falls back to the roster's Ecosystem Roles)
+#   emails:      other commit emails of theirs that GitHub can't tie to their account
+#                (e.g. a work address in Co-authored-by lines), so they get one card
 #
 # Keep this in step with the Lance Maintainer & PMC announcement graphics.
 
@@ -58,8 +60,42 @@ chunxutang:
   chibi: cards/chunxutang.jpg
 hamersaw:
   chibi: cards/hamersaw.jpg
+  emails: [dan.rammer@lancedb.com]
 jja725:
   logo: cards/uber.svg
   chibi: cards/jja725.jpg
 wojiaodoubao:
   chibi: cards/wojiaodoubao.jpg
+  emails: [lijinglun@bytedance.com]
+
+# ---- Contributors: other commit emails, so each person has one card
+apoc:
+  emails: [miroslav.drbal@gendigital.com]
+bryancluo:
+  emails: [bryancluo@tencent.com]
+burlacio:
+  emails: [burlacio@adobe.com]
+dcfocus:
+  emails: [allen.cheng@uber.com, dacheng@allens-macbook-pro.local]
+deeps1991:
+  emails: [deepthi.srinivasan@lancedb.com]
+fangbo:
+  emails: [fangbo.0511@bytedance.com]
+farazshaikh:
+  emails: [farazshaikh@gmail.com]
+hfutatzhanghb:
+  emails: [zhanghaobo@kanzhun.com]
+kaiqijinwow:
+  emails: [jinkaiqijason@gmail.com]
+leiyuou:
+  emails: [leiyuou@126.com, leiyuou@leidemacbook-pro.local]
+qianzhu:
+  emails: [qian@eto.ai]
+shlok-temp:
+  emails: [shlok.nemani@hilabs.com]
+smarra:
+  emails: [smarando@adobe.com]
+vishrayk:
+  emails: [vishal@gmail.com]
+yuchen-pipi:
+  emails: [yu.chen@databricks.com]

@@ -271,7 +271,9 @@
 .lc-changes li .lc-mono { font-size: 12.5px; }
 .lc-changes a { color: var(--fg-1); text-decoration: none; }
 .lc-changes a:hover { color: var(--beam-600); text-decoration: underline; }
-.lc-changes__more { display: inline-block; margin-top: 16px; font: 500 13px var(--font-mono); color: var(--beam-600) !important; }
+.lc-changes__head { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.lc-changes__more { font: 500 13px var(--font-mono); color: var(--beam-600) !important; }
+.lc-changes__more[hidden] { display: none; }
 
 .lc-toast {
   position: fixed;

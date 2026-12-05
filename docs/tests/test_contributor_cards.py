@@ -58,6 +58,20 @@ class IdentityTests(unittest.TestCase):
         self.assertIs(a, b)
         self.assertEqual(a["login"], "wjones127")
 
+    def test_known_emails_merge_a_coauthor_into_one_person(self):
+        # a work email in Co-authored-by lines on their own squash-merged PRs
+        people = cards.People({}, {}, {"belanhd@outlook.com": "wojiaodoubao", "lijinglun@bytedance.com": "wojiaodoubao"})
+        self.assertIs(people.get("Jinglun", "belanhd@outlook.com"), people.get("lijinglun", "lijinglun@bytedance.com"))
+
+    def test_cards_yaml_emails_are_valid(self):
+        extras = cards.yaml.safe_load((cards.COMMUNITY / "cards.yaml").read_text())
+        for login, extra in extras.items():
+            for email in (extra or {}).get("emails", []):
+                self.assertIn("@", email, login)
+
+    def test_coding_agents_are_not_people(self):
+        self.assertTrue(cards.BOTS.search("TRAE CLI"))
+
 
 class SubprojectTests(unittest.TestCase):
     def test_reads_both_subproject_tables(self):
