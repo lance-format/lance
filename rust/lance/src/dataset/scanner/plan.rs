@@ -33,7 +33,7 @@ use datafusion_physical_expr::expressions::{BinaryExpr, Column, Literal};
 use datafusion_physical_expr::{Distribution, LexOrdering, PhysicalExpr};
 use futures::future::BoxFuture;
 use futures::stream::StreamExt;
-use futures::{FutureExt, TryStreamExt};
+use futures::{FutureExt, TryFutureExt, TryStreamExt};
 use lance_arrow::DataTypeExt;
 use lance_core::datatypes::{Field, OnMissing, Projection};
 use lance_core::utils::address::RowAddress;
@@ -62,9 +62,15 @@ use crate::{Error, Result};
 use super::aggregate::AggregateExpr;
 use super::source::TakeOperation;
 use super::{
-    ColumnOrdering, DatasetRecordBatchStream, FilterPlan, MaterializationStyle, QueryFilter,
-    ScanRangePlan, Scanner, validate_batch_size,
+    ColumnOrdering, DatasetRecordBatchStream, FilterPlan, MaterializationStyle,
+    OrderedIndexDecline, OrderedIndexMode, QueryFilter, ScanRangePlan, Scanner,
+    validate_batch_size,
 };
+
+type PlanWithDecline = (Arc<dyn ExecutionPlan>, Option<OrderedIndexDecline>);
+
+/// The workload range evaluated for the ordered selector.
+const ORDERED_ANN_BLOCK_K: std::ops::RangeInclusive<usize> = 100_001..=1_000_000;
 
 impl Scanner {
     /// The Arrow schema of the output, including projections and vector / _distance
@@ -315,7 +321,7 @@ impl Scanner {
     ) -> BoxFuture<'_, Result<DatasetRecordBatchStream>> {
         // Future intentionally boxed here to avoid large futures on the stack
         async move {
-            let plan = self.create_plan().await?;
+            let plan = self.create_native_plan().await?;
             // The scanner's optimized plan already owns its offsets and search limits.
             // Cap the merged output so a limit pushed into a source cannot replace them.
             let plan: Arc<dyn ExecutionPlan> = match output_limit {
@@ -339,7 +345,7 @@ impl Scanner {
         &self,
         mut options: LanceExecutionOptions,
     ) -> Result<SendableRecordBatchStream> {
-        let plan = self.create_plan().await?;
+        let plan = self.create_native_plan().await?;
 
         // Use the scan stats callback if the user didn't set an execution stats callback
         if options.execution_stats_callback.is_none() {
@@ -869,21 +875,36 @@ impl Scanner {
     /// 4. Limit / Offset
     /// 5. Take remaining columns / Projection
     pub fn create_plan(&self) -> BoxFuture<'_, Result<Arc<dyn ExecutionPlan>>> {
-        Box::pin(self.create_plan_impl(None))
+        Box::pin(self.create_plan_impl(None, false).map_ok(|(plan, _)| plan))
+    }
+
+    fn create_native_plan(&self) -> BoxFuture<'_, Result<Arc<dyn ExecutionPlan>>> {
+        Box::pin(self.create_plan_impl(None, true).map_ok(|(plan, _)| plan))
     }
 
     pub(crate) fn create_plan_with_session<'a>(
         &'a self,
         session: &'a dyn Session,
     ) -> BoxFuture<'a, Result<Arc<dyn ExecutionPlan>>> {
-        Box::pin(self.create_plan_impl(Some(session)))
+        Box::pin(
+            self.create_plan_impl(Some(session), false)
+                .map_ok(|(plan, _)| plan),
+        )
+    }
+
+    // A boxed `dyn Future`: awaiting the `create_plan_impl` future inline in
+    // `explain_plan` exceeds rustc's depth limit, and its `Send` check overflows
+    // the trait solver in downstream crates (E0275).
+    fn create_plan_with_decline(&self) -> BoxFuture<'_, Result<PlanWithDecline>> {
+        Box::pin(self.create_plan_impl(None, true))
     }
 
     #[instrument(level = "debug", skip_all)]
     async fn create_plan_impl(
         &self,
         session: Option<&dyn Session>,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
+        native_execution: bool,
+    ) -> Result<PlanWithDecline> {
         log::trace!("creating scanner plan");
         self.validate_options()?;
         if let Some(rows) = &self.physical_row_addr_prefilter {
@@ -912,6 +933,16 @@ impl Scanner {
             .create_filter_plan(use_scalar_index, query_filter, fts_document_granularity)
             .await?;
 
+        let (ordered_read, ordered_index_decline) = match self.ordering.as_deref() {
+            Some(ordering) => match self.try_ordered_read(ordering, &mut filter_plan).await {
+                Ok(ordered_read) => (Some(ordered_read), None),
+                Err(decline) if self.ordered_index == OrderedIndexMode::Required => {
+                    return Err(Error::invalid_input_source(decline.into()));
+                }
+                Err(decline) => (None, Some(decline)),
+            },
+            None => (None, None),
+        };
         let mut use_limit_node = true;
         let mut is_index_ordered = false;
         // Source: either a (K|A)NN search, full text search, or a (full|indexed) scan
@@ -955,7 +986,7 @@ impl Scanner {
                         .map(ExprFilterPlan::new_refine_only)
                         .unwrap_or(ExprFilterPlan::default());
                     self.take_source(take_op).await?
-                } else if let Some(ordered_read) = self.try_ordered_read(&mut filter_plan).await {
+                } else if let Some(ordered_read) = ordered_read {
                     is_index_ordered = true;
                     ordered_read
                 } else {
@@ -1008,11 +1039,46 @@ impl Scanner {
                 && let Some(sort) = plan.downcast_ref::<SortExec>()
                 && let Some(k) = sort.fetch()
                 && self.limit.is_none_or(|limit| k <= limit as usize)
-                && let Some(selection) = crate::io::exec::knn::UnorderedAnnTopK::from_sort(sort, k)
+                && let Some(selection) = crate::io::exec::knn::AnnTopK::from_sort(sort, k)
             {
                 plan = Arc::new(selection);
                 unordered_ranked_page = true;
             }
+        }
+
+        // Limit block selection to a terminal row-ID/distance page. Raw
+        // reranking and merging an unindexed tail each introduce another
+        // operator above the ANN sort and keep their existing plans.
+        // External planners can use the ordered ANN sort as a rewrite boundary.
+        let physical_projection = &self.projection_plan.physical_projection;
+        if native_execution
+            && self.ordered_results
+            && self.prefilter
+            && !self.is_batch_nearest
+            && self.nearest_refine.is_none()
+            && self.quantized_refine_factor.is_none()
+            && self.ordering.is_none()
+            && self.aggregate.is_none()
+            && self.offset.unwrap_or(0) == 0
+            && self.filter.query_filter.is_none()
+            && !filter_plan.has_refine()
+            && physical_projection.field_ids.is_empty()
+            && !physical_projection.with_row_addr
+            && !physical_projection.with_row_last_updated_at_version
+            && !physical_projection.with_row_created_at_version
+            && self.nearest.as_ref().is_some_and(|query| {
+                ORDERED_ANN_BLOCK_K.contains(&query.k)
+                    && query.refine_factor.is_none()
+                    && self.limit.is_none_or(|limit| query.k <= limit as usize)
+            })
+            && let Some(sort) = plan.downcast_ref::<SortExec>()
+            && sort
+                .input()
+                .downcast_ref::<crate::io::exec::ANNIvfSubIndexExec>()
+                .is_some_and(crate::io::exec::ANNIvfSubIndexExec::is_filtered_ivf_rq)
+            && let Some(selection) = crate::io::exec::knn::AnnTopK::ordered_from_sort(sort)
+        {
+            plan = Arc::new(selection);
         }
 
         // Load columns needed for filter and ordering
@@ -1068,7 +1134,7 @@ impl Scanner {
                 plan = rule.optimize(plan, &options)?;
             }
 
-            return Ok(plan);
+            return Ok((plan, ordered_index_decline));
         }
 
         // Sort
@@ -1201,7 +1267,7 @@ impl Scanner {
             plan = rule.optimize(plan, &options)?;
         }
 
-        Ok(plan)
+        Ok((plan, ordered_index_decline))
     }
 
     /// Replaces the Lance read nodes in `plan` with ones that know the widths
@@ -1278,7 +1344,7 @@ impl Scanner {
 
     #[instrument(level = "info", skip(self))]
     pub async fn analyze_plan(&self) -> Result<String> {
-        let plan = self.create_plan().await?;
+        let plan = self.create_native_plan().await?;
         analyze_plan(
             plan,
             LanceExecutionOptions {
@@ -1291,15 +1357,14 @@ impl Scanner {
 
     #[instrument(level = "info", skip(self))]
     pub async fn explain_plan(&self, verbose: bool) -> Result<String> {
-        // Box the plan-building future at the call site: `create_plan`'s inlined async
-        // layout otherwise exceeds rustc's depth limit here. It has to be boxed at the
-        // call site rather than inside `create_plan` — boxing internally turns the
-        // future's `Send` check into a `Box<Future>: Send` trait obligation that
-        // overflows the solver through the cache types (E0275 in downstream crates).
-        let plan = Box::pin(self.create_plan()).await?;
-        let display = DisplayableExecutionPlan::new(plan.as_ref());
-
-        Ok(format!("{}", display.indent(verbose)))
+        let (plan, ordered_index_decline) = self.create_plan_with_decline().await?;
+        let explained = DisplayableExecutionPlan::new(plan.as_ref())
+            .indent(verbose)
+            .to_string();
+        Ok(match ordered_index_decline {
+            Some(decline) if verbose => format!("{explained}{decline}\n"),
+            _ => explained,
+        })
     }
 
     /// Run [`Self::count_rows`]'s underlying plan and return it formatted with

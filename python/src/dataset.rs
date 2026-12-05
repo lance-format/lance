@@ -25,7 +25,9 @@ use lance_index::vector::kmeans::KMeansAlgorithm;
 use lance_index::vector::kmeans::emeans::EMeansParams;
 use log::error;
 use object_store::path::Path;
-use pyo3::exceptions::{PyAttributeError, PyRuntimeError, PyStopIteration, PyTypeError};
+use pyo3::exceptions::{
+    PyAttributeError, PyOverflowError, PyRuntimeError, PyStopIteration, PyTypeError,
+};
 use pyo3::types::{PyBool, PyBytes, PyInt, PyList, PyString, PyTuple};
 use pyo3::{IntoPyObjectExt, prelude::*};
 use pyo3::{
@@ -40,7 +42,7 @@ use tokio::sync::{Notify, oneshot};
 use uuid::Uuid;
 
 use lance::dataset::cleanup::{CleanupFileKind, CleanupPolicyBuilder, parse_cleanup_policy};
-use lance::dataset::refs::{Ref, TagContents};
+use lance::dataset::refs::{BranchLocation, Ref, TagContents};
 use lance::dataset::rowids::row_ids_to_row_addrs;
 use lance::dataset::scanner::{
     AggregateExpr, ColumnOrdering, DatasetRecordBatchStream, ExecutionStatsCallback, ExprFilter,
@@ -82,7 +84,7 @@ use lance_io::object_store::{
     LanceNamespaceStorageOptionsProvider, ObjectStoreParams, StorageOptionsAccessor,
 };
 use lance_linalg::distance::MetricType;
-use lance_table::format::{Fragment, IndexMetadata};
+use lance_table::format::{Fragment, IndexMetadata, Manifest, pb};
 use lance_table::io::commit::CommitHandler;
 use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
 use lance_table::transaction::resolve_arrow_field_ids;
@@ -138,6 +140,18 @@ const INDEX_PROGRESS_QUEUE_SIZE: usize = 1024;
 type PyBlobBytes = Option<Py<PyBytes>>;
 type PyReadBlob = (u64, PyBlobBytes);
 type PyReadBlobRange = (usize, u64, PyBlobBytes);
+
+/// The table root of a dataset opened at `uri`. A branch dataset is reopened at
+/// its branch uri, so the branch recorded in the serialized manifest is stripped.
+fn table_root_uri(uri: &str, manifest: Option<&[u8]>) -> PyResult<String> {
+    let Some(bytes) = manifest else {
+        return Ok(uri.to_string());
+    };
+    let manifest = <pb::Manifest as prost::Message>::decode(bytes)
+        .map_err(|e| PyValueError::new_err(e.to_string()))
+        .and_then(|m| Manifest::try_from(m).infer_error())?;
+    BranchLocation::root_uri(uri, manifest.branch.as_deref()).infer_error()
+}
 
 fn read_blobs_to_python(py: Python<'_>, blobs: Vec<lance::dataset::ReadBlob>) -> Vec<PyReadBlob> {
     blobs
@@ -528,6 +542,20 @@ fn cleanup_explanation(
     }
 }
 
+/// Extract a version number, raising `ValueError` instead of `OverflowError`
+/// for negative (or too large) integers.
+fn extract_version_number(value: &Bound<'_, PyAny>) -> PyResult<u64> {
+    value.extract::<u64>().map_err(|err| {
+        if err.is_instance_of::<PyOverflowError>(value.py()) {
+            PyValueError::new_err(format!(
+                "version number must be a non-negative integer, got {value}"
+            ))
+        } else {
+            err
+        }
+    })
+}
+
 fn version_to_py(py: Python<'_>, version: &Version) -> PyResult<Py<PyAny>> {
     let dict = PyDict::new(py);
     dict.set_item("version", version.version)?;
@@ -713,9 +741,8 @@ impl Dataset {
         let mut builder = DatasetBuilder::from_uri(&uri).with_read_params(params);
 
         if let Some(ver) = version {
-            if let Ok(i) = ver.cast::<PyInt>() {
-                let v: u64 = i.extract()?;
-                builder = builder.with_version(v);
+            if ver.cast::<PyInt>().is_ok() {
+                builder = builder.with_version(extract_version_number(&ver)?);
             } else if let Ok(v) = ver.cast::<PyString>() {
                 let t: &str = &v.to_string_lossy();
                 builder = builder.with_tag(t);
@@ -770,10 +797,13 @@ impl Dataset {
             if namespace_client_managed_versioning {
                 // The store derives the branch a request targets from the base
                 // path it is handed, resolved against the table root.
+                // A pickled branch dataset reopens at its branch uri; the store
+                // must be rooted at the table root to target the right branch.
+                let table_uri = table_root_uri(&uri, manifest)?;
                 let external_store = LanceNamespaceExternalManifestStore::for_table_uri(
                     ns_client,
                     tid.clone(),
-                    &uri,
+                    &table_uri,
                 )
                 .infer_error()?;
                 let commit_handler: Arc<dyn CommitHandler> =
@@ -2423,6 +2453,14 @@ impl Dataset {
         Ok(())
     }
 
+    fn restore_from(&mut self, expected_latest_version: u64) -> PyResult<()> {
+        let mut new_self = self.ds.as_ref().clone();
+        rt().block_on(None, new_self.restore_from(expected_latest_version))?
+            .infer_error()?;
+        self.ds = Arc::new(new_self);
+        Ok(())
+    }
+
     /// Truncate the dataset by deleting all rows. The schema is preserved and a new version is created.
     fn truncate_table(&mut self) -> PyResult<()> {
         let mut new_self = self.ds.as_ref().clone();
@@ -2829,6 +2867,17 @@ impl Dataset {
                 .map_err(|err| PyIOError::new_err(err.to_string())),
         )??;
 
+        self.ds = Arc::new(new_self);
+        Ok(())
+    }
+
+    fn cleanup_frag_reuse_index(&mut self, py: Python<'_>) -> PyResult<()> {
+        let mut new_self = self.ds.as_ref().clone();
+        rt().block_on(
+            Some(py),
+            lance::dataset::index::frag_reuse::cleanup_frag_reuse_index(&mut new_self),
+        )?
+        .infer_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
@@ -4916,16 +4965,18 @@ struct IndexProgressHandler {
 impl Dataset {
     fn transform_ref(&self, reference: Option<Bound<PyAny>>) -> PyResult<Ref> {
         if let Some(reference) = reference {
-            if let Ok(i) = reference.cast::<PyInt>() {
-                let version_number: u64 = i.extract()?;
-                Ok(version_number.into())
+            if reference.cast::<PyInt>().is_ok() {
+                Ok(extract_version_number(&reference)?.into())
             } else if let Ok(tag_name) = reference.cast::<PyString>() {
                 let tag: &str = &tag_name.to_string_lossy();
                 Ok(tag.into())
             } else if let Ok(tuple) = reference.cast::<PyTuple>() {
                 if tuple.len() == 2 {
                     let (branch_name, version_number) =
-                        tuple.extract::<(Option<String>, Option<u64>)>()?;
+                        tuple.extract::<(Option<String>, Option<Bound<PyAny>>)>()?;
+                    let version_number = version_number
+                        .map(|v| extract_version_number(&v))
+                        .transpose()?;
                     Ok((branch_name.as_deref(), version_number).into())
                 } else {
                     Err(PyValueError::new_err(
@@ -5082,7 +5133,14 @@ fn get_dict_opt<'py, D: FromPyObjectOwned<'py>>(
             if v.is_none() {
                 None
             } else {
-                Some(v.extract::<D>().map_err(Into::into))
+                Some(v.extract::<D>().map_err(|err| {
+                    let err: PyErr = err.into();
+                    if err.is_instance_of::<PyOverflowError>(dict.py()) {
+                        PyValueError::new_err(format!("{key} is out of range: {v}"))
+                    } else {
+                        err
+                    }
+                }))
             }
         })
         .transpose()

@@ -80,7 +80,7 @@ use lance_index::{
     MIN_PARTITION_SIZE_PERCENT, scalar::OldIndexDataFilter,
 };
 use lance_io::local::to_local_path;
-use lance_io::stream::RecordBatchStream;
+use lance_io::stream::{BatchStream, RecordBatchStream};
 use lance_io::{object_store::ObjectStore, stream::RecordBatchStreamAdapter};
 use lance_linalg::distance::{DistanceType, Dot, L2, Normalize};
 use lance_linalg::kernels::normalize_fsl;
@@ -88,7 +88,7 @@ use lance_table::format::IndexFile;
 use log::info;
 use object_store::path::Path;
 use prost::Message;
-use roaring::RoaringBitmap;
+use roaring::{RoaringBitmap, RoaringTreemap};
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 use tracing::{Level, instrument, span};
 
@@ -114,6 +114,8 @@ use super::{
 
 // the number of partitions to evaluate for reassigning
 const REASSIGN_RANGE: usize = 64;
+
+pub(super) mod pipeline;
 
 /// Training vectors sampled per centroid when a partition is split.
 const SPLIT_SAMPLE_RATE: usize = 256;
@@ -400,7 +402,7 @@ pub struct IvfIndexBuilder<S: IvfSubIndex, Q: Quantization> {
     // unindexed input stream attached by callers; consumed during `build`'s
     // shuffle stage so progress is reported. Wrapped in Mutex so the builder
     // remains `Sync` (the boxed dyn Stream is not Sync on its own).
-    shuffle_data_input: Mutex<Option<UnindexedStream>>,
+    shuffle_data_input: Mutex<Option<BatchStream>>,
 
     // fields for merging indices / remapping
     existing_indices: Vec<ExistingIndex>,
@@ -412,8 +414,6 @@ pub struct IvfIndexBuilder<S: IvfSubIndex, Q: Quantization> {
 
     // optimize options for only incremental build
     optimize_options: Option<OptimizeOptions>,
-    // number of indices merged
-    merged_num: usize,
     // rows per partition the index was created for; `None` falls back to the
     // index type's default when deciding splits and joins
     target_partition_size: Option<usize>,
@@ -578,8 +578,6 @@ struct FreshPartitionInput {
     loss: f64,
 }
 
-type UnindexedStream = Box<dyn Stream<Item = Result<RecordBatch>> + Send + Unpin + 'static>;
-
 pub struct VectorIndexBuildSummary {
     pub indices_merged: usize,
     pub files: Vec<IndexFile>,
@@ -587,6 +585,24 @@ pub struct VectorIndexBuildSummary {
     /// are not indexed and existing indices merged in are not shuffled, so
     /// neither is counted; a train-only build shuffles nothing and counts zero.
     pub num_vectors_shuffled: usize,
+}
+
+/// Retain completed stages and unconsumed input on error or cancellation. The
+/// pipeline only sees the explicit input, never the public adapter.
+struct BuildInputGuard<'a, S: IvfSubIndex + 'static, Q: Quantization + 'static> {
+    builder: &'a mut IvfIndexBuilder<S, Q>,
+    input: pipeline::BuildInput<Q>,
+}
+
+impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> Drop for BuildInputGuard<'_, S, Q> {
+    fn drop(&mut self) {
+        self.builder.ivf = self.input.ivf.take();
+        self.builder.quantizer = self.input.quantizer.take();
+        self.builder.restore_input(std::mem::replace(
+            &mut self.input.vectors,
+            pipeline::VectorInput::Dataset,
+        ));
+    }
 }
 
 impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> {
@@ -633,7 +649,6 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             frag_reuse_index,
             fragment_filter: None,
             optimize_options: None,
-            merged_num: 0,
             target_partition_size: None,
             transpose_codes: true,
             format_version,
@@ -702,7 +717,6 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             frag_reuse_index: None,
             fragment_filter: None,
             optimize_options: None,
-            merged_num: 0,
             target_partition_size: None,
             transpose_codes: true,
             format_version,
@@ -711,69 +725,160 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         })
     }
 
-    // build the index and return the files created by the writer.
+    /// Build the index and return the files created by the writer.
     pub async fn build(&mut self) -> Result<VectorIndexBuildSummary> {
+        if self
+            .optimize_options
+            .as_ref()
+            .is_none_or(pipeline::uses_fixed_partitions)
+        {
+            let count = self
+                .optimize_options
+                .as_ref()
+                .and_then(|options| options.num_indices_to_merge)
+                .unwrap_or(0);
+            let sources =
+                self.existing_indices[self.existing_indices.len().saturating_sub(count)..].to_vec();
+            let input = pipeline::BuildInput {
+                ivf: self.ivf.take(),
+                quantizer: self.quantizer.take(),
+                vectors: self.take_input(),
+            };
+            let mut guard = BuildInputGuard {
+                builder: self,
+                input,
+            };
+            return pipeline::build_ivf_index(
+                &guard.builder.build_options(),
+                &mut guard.input,
+                sources,
+            )
+            .await;
+        }
         let progress = self.progress.clone();
-
-        // step 1. train IVF & quantizer
         let max_iters = self.ivf_params.as_ref().map(|p| p.max_iters as u64);
         progress
             .stage_start("train_ivf", max_iters, "iterations")
             .await?;
-        self.with_ivf(self.load_or_build_ivf().boxed().await?);
+        if self.ivf.is_none() {
+            self.ivf = Some(pipeline::train_ivf(&self.build_options()).boxed().await?);
+        }
+        let ivf = self.ivf.as_ref().expect("IVF model initialized above");
         progress.stage_complete("train_ivf").await?;
 
         progress.stage_start("train_quantizer", None, "").await?;
-        self.with_quantizer(self.load_or_build_quantizer().await?);
+        if self.quantizer.is_none() {
+            self.quantizer = Some(pipeline::train_quantizer(&self.build_options(), ivf).await?);
+        }
+        let quantizer = self
+            .quantizer
+            .as_ref()
+            .expect("quantizer initialized above");
         progress.stage_complete("train_quantizer").await?;
 
-        // step 2. shuffle the dataset
-        if self.shuffle_reader.is_none() {
-            if let Some(reader) = self.open_precomputed_partition_artifact().boxed().await? {
-                progress
-                    .stage_start("shuffle", Some(reader.num_rows() as u64), "rows")
-                    .await?;
-                self.shuffle_reader = Some(Arc::new(reader));
-            } else {
-                let num_rows = self.num_rows_to_shuffle().await?;
-                progress.stage_start("shuffle", num_rows, "rows").await?;
-                let input = self.shuffle_data_input.lock().unwrap().take();
-                if let Some(input) = input {
-                    self.shuffle_data(Some(input)).boxed().await?;
-                } else {
-                    self.shuffle_dataset().boxed().await?;
-                }
+        let reader = match &self.shuffle_reader {
+            Some(reader) => reader.clone(),
+            None => {
+                let reader = self.prepare_shuffle(ivf, quantizer).boxed().await?;
+                self.shuffle_reader = Some(reader.clone());
+                progress.stage_complete("shuffle").await?;
+                reader
             }
-            progress.stage_complete("shuffle").await?;
-        }
+        };
 
-        // Counted before the partitions are built: a split or join replaces the
-        // IVF model, and the shuffle's partition ids belong to the trained one.
-        let num_vectors_shuffled = self.num_vectors_shuffled()?;
-
-        // step 3. build and merge partitions
-        let num_partitions = self.ivf.as_ref().map(|ivf| ivf.num_partitions() as u64);
+        // The shuffle's partition ids belong to this model, even if optimize later rebalances it.
+        let num_partitions = ivf.num_partitions();
+        let num_vectors_shuffled = (0..num_partitions).try_fold(0, |total, partition| {
+            reader.partition_size(partition).map(|size| total + size)
+        })?;
         progress
-            .stage_start("merge_partitions", num_partitions, "partitions")
+            .stage_start(
+                "merge_partitions",
+                Some(num_partitions as u64),
+                "partitions",
+            )
             .await?;
-        let build_idx_stream = self.build_partitions().boxed().await?;
-        let files = self.merge_partitions(build_idx_stream).await?;
+        let (indices_merged, stream) = self.build_incremental_partitions(reader).boxed().await?;
+        // An incremental build may have replaced the centroids while preparing partitions.
+        let files = self.write_partitions(stream).await?;
         progress.stage_complete("merge_partitions").await?;
-
         Ok(VectorIndexBuildSummary {
-            indices_merged: self.merged_num,
+            indices_merged,
             files,
             num_vectors_shuffled,
         })
     }
 
-    fn num_vectors_shuffled(&self) -> Result<usize> {
-        let (Some(ivf), Some(reader)) = (self.ivf.as_ref(), self.shuffle_reader.as_ref()) else {
-            return Ok(0);
+    async fn prepare_shuffle(
+        &self,
+        ivf: &IvfModel,
+        quantizer: &Q,
+    ) -> Result<Arc<dyn ShuffleReader>> {
+        let options = self.build_options();
+        let has_input = self.shuffle_data_input.lock().unwrap().is_some();
+        if let Some(reader) =
+            pipeline::open_precomputed_partition_artifact(&options, ivf, quantizer, has_input)
+                .boxed()
+                .await?
+        {
+            self.progress
+                .stage_start("shuffle", Some(reader.num_rows() as u64), "rows")
+                .await?;
+            return Ok(Arc::new(reader));
+        }
+        self.progress
+            .stage_start(
+                "shuffle",
+                pipeline::num_rows_to_shuffle(&options).await?,
+                "rows",
+            )
+            .await?;
+        let input = self.shuffle_data_input.lock().unwrap().take();
+        let data = match input {
+            Some(data) => data,
+            None => pipeline::dataset_shuffle_input(&options).boxed().await?,
         };
-        (0..ivf.num_partitions()).try_fold(0, |total, partition| {
-            Ok(total + reader.partition_size(partition)?)
-        })
+        pipeline::quantize_stream(&options, ivf, quantizer, data).await
+    }
+
+    fn build_options(&self) -> pipeline::BuildOptions<'_, S, Q> {
+        pipeline::BuildOptions {
+            dataset: self.dataset.clone(),
+            column: self.column.clone(),
+            store: self.store.clone(),
+            index_dir: self.index_dir.clone(),
+            distance_type: self.distance_type,
+            shuffler: self.shuffler.clone(),
+            ivf_params: self.ivf_params.clone(),
+            quantizer_params: self.quantizer_params.as_ref(),
+            sub_index_params: self.sub_index_params.clone(),
+            fragment_filter: self.fragment_filter.clone(),
+            format_version: self.format_version,
+            transpose_codes: self.transpose_codes,
+            frag_reuse_index: self.frag_reuse_index.clone(),
+            progress: self.progress.clone(),
+            merge_write_pipeline_depth: self.merge_write_pipeline_depth,
+        }
+    }
+
+    fn take_input(&self) -> pipeline::VectorInput {
+        if let Some(reader) = &self.shuffle_reader {
+            return pipeline::VectorInput::Prepared(reader.clone());
+        }
+        match self.shuffle_data_input.lock().unwrap().take() {
+            Some(stream) => pipeline::VectorInput::Stream(stream),
+            None => pipeline::VectorInput::Dataset,
+        }
+    }
+
+    fn restore_input(&mut self, input: pipeline::VectorInput) {
+        match input {
+            pipeline::VectorInput::Dataset => {}
+            pipeline::VectorInput::Stream(stream) => {
+                *self.shuffle_data_input.lock().unwrap() = Some(stream);
+            }
+            pipeline::VectorInput::Prepared(reader) => self.shuffle_reader = Some(reader),
+        }
     }
 
     /// Remap through an in-memory mapping (the legacy entry point). The
@@ -866,7 +971,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         // main-thread stack in CI (dev-profile wheel, opt-level 0, where every
         // awaited future is also a separate stack temporary of its caller).
         let files = Box::pin(
-            self.merge_partitions(
+            self.write_partitions(
                 stream::iter(build_iter)
                     .buffered(get_num_compute_intensive_cpus())
                     .boxed(),
@@ -953,276 +1058,6 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
     }
 
     #[instrument(name = "load_or_build_ivf", level = "debug", skip_all)]
-    async fn load_or_build_ivf(&self) -> Result<IvfModel> {
-        match &self.ivf {
-            Some(ivf) => Ok(ivf.clone()),
-            None => {
-                let Some(dataset) = self.dataset.as_ref() else {
-                    return Err(Error::invalid_input(
-                        "dataset not set before loading or building IVF",
-                    ));
-                };
-                let dim = utils::get_vector_dim(dataset.schema(), &self.column)?;
-                let ivf_params = self
-                    .ivf_params
-                    .as_ref()
-                    .ok_or(Error::invalid_input("IVF build params not set"))?;
-                // The merge replaces the model's loss with the shuffle's.
-                super::ivf::build_ivf_model_with_sample_loss(
-                    dataset,
-                    &self.column,
-                    dim,
-                    self.distance_type,
-                    ivf_params,
-                    self.fragment_filter.as_deref(),
-                    self.progress.clone(),
-                    super::ivf::SampleLoss::Skip,
-                )
-                .await
-            }
-        }
-    }
-
-    #[instrument(name = "load_or_build_quantizer", level = "debug", skip_all)]
-    async fn load_or_build_quantizer(&self) -> Result<Q> {
-        if self.quantizer.is_some() {
-            return Ok(self.quantizer.clone().unwrap());
-        }
-
-        let Some(dataset) = self.dataset.as_ref() else {
-            return Err(Error::invalid_input(
-                "dataset not set before loading or building quantizer",
-            ));
-        };
-        let sample_size_hint = match &self.quantizer_params {
-            Some(params) => params.try_sample_size()?,
-            None => 256 * 256, // here it must be retrain, let's just set sample size to the default value
-        };
-
-        let start = std::time::Instant::now();
-        info!(
-            "loading training data for quantizer. sample size: {}",
-            sample_size_hint
-        );
-        let training_data = utils::maybe_sample_training_data(
-            dataset,
-            &self.column,
-            sample_size_hint,
-            self.fragment_filter.as_deref(),
-        )
-        .await?;
-        info!(
-            "Finished loading training data in {:02} seconds",
-            start.elapsed().as_secs_f32()
-        );
-
-        // If metric type is cosine, normalize the training data, and after this point,
-        // treat the metric type as L2.
-        let training_data = if self.distance_type == DistanceType::Cosine {
-            lance_linalg::kernels::normalize_fsl_owned(training_data)?
-        } else {
-            training_data
-        };
-
-        // we filtered out nulls when sampling, but we still need to filter out NaNs and INFs here
-        let training_data = utils::filter_finite_training_data(training_data)?;
-
-        let training_data = match (self.ivf.as_ref(), Q::use_residual(self.distance_type)) {
-            (Some(ivf), true) => {
-                let ivf_transformer = lance_index::vector::ivf::new_ivf_transformer(
-                    ivf.centroids.clone().unwrap(),
-                    DistanceType::L2,
-                    vec![],
-                );
-                span!(Level::INFO, "compute residual for PQ training")
-                    .in_scope(|| ivf_transformer.compute_residual(&training_data))?
-            }
-            _ => training_data,
-        };
-
-        info!("Start to train quantizer");
-        let start = std::time::Instant::now();
-        let quantizer = match &self.quantizer {
-            Some(q) => q.clone(),
-            None => {
-                let quantizer_params = self
-                    .quantizer_params
-                    .as_ref()
-                    .ok_or(Error::invalid_input("quantizer build params not set"))?;
-                Q::build(&training_data, DistanceType::L2, quantizer_params)?
-            }
-        };
-        info!(
-            "Trained quantizer in {:02} seconds",
-            start.elapsed().as_secs_f32()
-        );
-        Ok(quantizer)
-    }
-
-    async fn open_precomputed_partition_artifact(
-        &self,
-    ) -> Result<Option<PartitionArtifactShuffleReader>> {
-        let Some(params) = &self.ivf_params else {
-            return Ok(None);
-        };
-        let Some(uri) = params.precomputed_partition_artifact_uri.as_deref() else {
-            return Ok(None);
-        };
-        let (Some(dataset), Some(ivf), Some(quantizer)) =
-            (&self.dataset, &self.ivf, &self.quantizer)
-        else {
-            return Err(Error::internal(
-                "dataset, IVF model, and quantizer must be set before opening a partition artifact",
-            ));
-        };
-        if self.shuffle_data_input.lock().unwrap().is_some() {
-            return Err(Error::invalid_input(
-                "precomputed_partition_artifact_uri cannot be combined with an input stream",
-            ));
-        }
-        // Use the quantizer's physical code width, including packed 4-bit codes.
-        let code_field = quantizer.field();
-        let code_width = match code_field.data_type() {
-            DataType::FixedSizeList(_, width)
-                if Q::quantization_type() == QuantizationType::Product && *width > 0 =>
-            {
-                *width
-            }
-            _ => {
-                return Err(Error::invalid_input(
-                    "precomputed_partition_artifact_uri requires product quantization with a positive code width",
-                ));
-            }
-        };
-        let reader = PartitionArtifactShuffleReader::try_open(
-            dataset.session().store_registry(),
-            uri,
-            params.storage_options.as_ref(),
-            ivf.num_partitions(),
-            code_width,
-        )
-        .await?;
-        // A fixed-size list contributes at most one vector per live row. A
-        // multivector list can contribute more, and either can omit invalid vectors.
-        let (vector_type, _) = get_vector_type(dataset.schema(), &self.column)?;
-        if matches!(vector_type, DataType::FixedSizeList(_, _)) {
-            let live_rows = dataset.count_rows(None).await?;
-            if reader.num_rows() > live_rows {
-                return Err(Error::invalid_input(format!(
-                    "partition artifact has {} encoded vectors for column '{}', exceeding the {live_rows} live rows in dataset version {}",
-                    reader.num_rows(),
-                    self.column,
-                    dataset.version().version
-                )));
-            }
-        }
-        Ok(Some(reader))
-    }
-
-    async fn num_rows_to_shuffle(&self) -> Result<Option<u64>> {
-        let Some(dataset) = self.dataset.as_ref() else {
-            return Ok(None);
-        };
-        match &self.fragment_filter {
-            Some(fragment_ids) => Ok(Some(
-                dataset
-                    .count_rows_in_existing_fragments(fragment_ids)
-                    .await? as u64,
-            )),
-            None => Ok(Some(dataset.count_rows(None).await? as u64)),
-        }
-    }
-
-    async fn shuffle_dataset(&mut self) -> Result<()> {
-        let Some(dataset) = self.dataset.as_ref() else {
-            return Err(Error::invalid_input("dataset not set before shuffling"));
-        };
-
-        let stream = match self
-            .ivf_params
-            .as_ref()
-            .and_then(|p| p.precomputed_shuffle_buffers.as_ref())
-        {
-            Some((uri, _)) => {
-                let uri = to_local_path(uri);
-                // the uri points to data directory,
-                // so need to trim the "data" suffix for reading the dataset
-                let uri = uri.trim_end_matches("data");
-                log::info!("shuffle with precomputed shuffle buffers from {}", uri);
-                let ds = Dataset::open(uri).await?;
-                ds.scan().try_into_stream().await?
-            }
-            _ => {
-                log::info!("shuffle column {} over dataset", self.column);
-                let mut builder = dataset.scan();
-                builder
-                    .batch_readahead(get_num_compute_intensive_cpus())
-                    .project(&[self.column.as_str()])?
-                    .with_row_id();
-
-                // Apply fragment filter for distributed indexing
-                if let Some(fragment_ids) = &self.fragment_filter {
-                    log::info!(
-                        "applying fragment filter for distributed indexing: {:?}",
-                        fragment_ids
-                    );
-                    builder.with_fragments(
-                        dataset.get_existing_fragment_metadata_from_ids(fragment_ids),
-                    );
-                }
-
-                let (vector_type, _) = get_vector_type(dataset.schema(), &self.column)?;
-                let is_multivector = matches!(vector_type, datatypes::DataType::List(_));
-                if is_multivector {
-                    // A scan batch stays near RAW_VECTOR_FETCH_BYTES however many
-                    // vectors a row holds, and a row over that is sliced, so the
-                    // read-ahead and each transform are bounded in bytes.
-                    let num_rows = self.num_rows_to_shuffle().await?.unwrap_or(0) as usize;
-                    let vectors_per_row = Box::pin(estimate_multivector_vectors_per_row(
-                        dataset,
-                        &self.column,
-                        num_rows,
-                        self.fragment_filter.as_deref(),
-                    ))
-                    .await?;
-                    let field = dataset.schema().field(&self.column).ok_or_else(|| {
-                        Error::invalid_input(format!("column {} not found", self.column))
-                    })?;
-                    let vector_bytes = multivector_row_bytes(&field.data_type(), 1)?;
-                    let (batch_size, readahead) = multivector_scan_shape(
-                        vectors_per_row.saturating_mul(vector_bytes),
-                        get_num_compute_intensive_cpus(),
-                    );
-                    builder.batch_size(batch_size).batch_readahead(readahead);
-                    let max_vectors = (RAW_VECTOR_FETCH_BYTES / vector_bytes).max(1);
-                    let column = self.column.clone();
-                    let slices = builder
-                        .try_into_stream()
-                        .await?
-                        .map(move |batch| {
-                            split_multivector_rows(&batch?, &column, max_vectors)
-                                .map(|slices| stream::iter(slices.into_iter().map(Ok)))
-                        })
-                        .try_flatten();
-                    self.shuffle_data(Some(slices.boxed())).await?;
-                    return Ok(());
-                }
-                builder.try_into_stream().await?
-            }
-        };
-
-        if let Some((row_id_idx, _)) = stream.schema().column_with_name("row_id") {
-            // When using precomputed shuffle buffers we can't use the column name _rowid
-            // since it is reserved.  So we tolerate `row_id` as well here (and rename it
-            // to _rowid to match the non-precomputed path)
-            self.shuffle_data(Some(rename_row_id(stream, row_id_idx)))
-                .await?;
-        } else {
-            self.shuffle_data(Some(stream)).await?;
-        }
-        Ok(())
-    }
-
     /// Attach an unindexed input stream. The shuffle is deferred until
     /// `build()` so progress reporting wraps the actual shuffle work.
     /// Data must have schema | ROW_ID | vector_column |.
@@ -1236,7 +1071,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
     ) -> &mut Self {
         match data {
             Some(d) => {
-                *self.shuffle_data_input.lock().unwrap() = Some(Box::new(d) as UnindexedStream);
+                *self.shuffle_data_input.lock().unwrap() = Some(d.boxed());
             }
             None => {
                 self.shuffle_reader = Some(Arc::new(EmptyReader));
@@ -1264,76 +1099,29 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             return Ok(self);
         };
 
-        let Some(quantizer) = self.quantizer.clone() else {
+        let Some(quantizer) = self.quantizer.as_ref() else {
             return Err(Error::invalid_input(
                 "quantizer not set before shuffle data",
             ));
         };
-        let Some(shuffler) = self.shuffler.as_ref() else {
-            return Err(Error::invalid_input("shuffler not set before shuffle data"));
-        };
-
-        let code_column = quantizer.column();
-
-        let transformer = Arc::new(
-            lance_index::vector::ivf::new_ivf_transformer_with_quantizer(
-                ivf.centroids.clone().unwrap(),
-                self.distance_type,
-                &self.column,
-                quantizer.into(),
-                None,
-            )?,
+        self.shuffle_reader = Some(
+            pipeline::quantize_stream(&self.build_options(), ivf, quantizer, data.boxed()).await?,
         );
-
-        let shuffle_reader = shuffle_transformed(
-            data.boxed(),
-            transformer,
-            code_column,
-            self.ivf_params.as_ref(),
-            shuffler.as_ref(),
-        )
-        .await?;
-        self.shuffle_reader = Some(match shuffle_reader {
-            Some(reader) => reader.into(),
-            None => {
-                log::info!("no data to shuffle");
-                Arc::new(IvfShufflerReader::new(
-                    Arc::new(self.store.clone()),
-                    self.temp_dir.clone(),
-                    vec![0; ivf.num_partitions()],
-                    0.0,
-                ))
-            }
-        });
         Ok(self)
     }
 
     #[instrument(name = "build_partitions", level = "debug", skip_all)]
-    async fn build_partitions(&mut self) -> Result<BuildStream> {
+    async fn build_incremental_partitions(
+        &mut self,
+        reader: Arc<dyn ShuffleReader>,
+    ) -> Result<(usize, BuildStream)> {
         let Some(ivf) = self.ivf.as_ref() else {
             return Err(Error::invalid_input(
                 "IVF not set before building partitions",
             ));
         };
-        let Some(quantizer) = self.quantizer.clone() else {
-            return Err(Error::invalid_input(
-                "quantizer not set before building partition",
-            ));
-        };
-        let Some(sub_index_params) = self.sub_index_params.clone() else {
-            return Err(Error::invalid_input(
-                "sub index params not set before building partition",
-            ));
-        };
-        let Some(reader) = self.shuffle_reader.as_ref() else {
-            return Err(Error::invalid_input(
-                "shuffle reader not set before building partitions",
-            ));
-        };
-
         // Without partition adjustment, honor the requested merge window. An unset
         // count appends a delta; an explicit count still merges the selected segments.
-        let reader = reader.clone();
         let num_indices_to_merge = self
             .optimize_options
             .as_ref()
@@ -1444,36 +1232,22 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                 no_partition_adjustment()
             }
         };
-        self.merged_num = merge_indices.len();
+        let indices_merged = merge_indices.len();
         log::info!(
             "merge {}/{} delta indices",
-            self.merged_num,
+            indices_merged,
             self.existing_indices.len()
         );
 
-        // Only graph builds score rows pairwise, which RQ stages from the centroid.
-        let centroids = (S::name() == HNSW::name())
-            .then(|| self.ivf.as_ref().and_then(|ivf| ivf.centroids.clone()))
-            .flatten();
-        let build_partition = Self::build_partition_fn(
-            self.distance_type,
-            quantizer,
-            sub_index_params,
-            self.column.clone(),
-            self.frag_reuse_index.clone(),
-            centroids,
-        );
-        if self.optimize_options.is_none()
-            && self.existing_indices.is_empty()
-            && partition_adjustment.is_none()
-        {
-            return build_fresh_partitions_windowed(
-                reader,
-                num_partitions,
-                build_partition,
-                FreshPartitionBuildLimits::default(),
-            );
-        }
+        let ivf = self
+            .ivf
+            .as_ref()
+            .ok_or_else(|| Error::invalid_input("IVF model missing after partition adjustment"))?;
+        let quantizer = self
+            .quantizer
+            .as_ref()
+            .ok_or_else(|| Error::invalid_input("quantizer not set before building partition"))?;
+        let build_partition = self.partition_builder(ivf, quantizer)?;
         // Splits, joins and explicit merges reuse each partition's existing
         // HNSW graphs instead of rebuilding it. A retrain moves every centroid,
         // so old graphs would hold unrelated rows. RQ graph builds score rows
@@ -1489,349 +1263,62 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             && !merge_indices.is_empty();
         let load_partition_graphs = reuse_graphs.then(|| {
             Arc::new(|partition, indices: Arc<Vec<ExistingIndex>>| {
-                async move { Self::load_partition_graphs(partition, indices.as_ref()).await }
-                    .boxed()
+                async move {
+                    pipeline::load_partition_graphs::<S, Q>(
+                        partition,
+                        indices.as_ref(),
+                        &RoaringTreemap::new(),
+                    )
+                    .await
+                }
+                .boxed()
             }) as LoadPartitionGraphsFn
         });
-        Ok(build_merged_partitions(
+        let stream = build_merged_partitions(
             reader,
             num_partitions,
             merge_indices,
             partition_adjustment,
             build_partition,
             load_partition_graphs,
+        );
+        Ok((indices_merged, stream))
+    }
+
+    fn partition_builder(&self, ivf: &IvfModel, quantizer: &Q) -> Result<BuildPartitionFn> {
+        let params = self.sub_index_params.clone().ok_or_else(|| {
+            Error::invalid_input("sub index params not set before building partition")
+        })?;
+        // Only graph builds score rows pairwise, which RQ stages from the centroid.
+        let centroids = if S::name() == HNSW::name() {
+            ivf.centroids.clone()
+        } else {
+            None
+        };
+        Ok(pipeline::build_partition_fn::<S, Q>(
+            self.distance_type,
+            quantizer.clone(),
+            params,
+            self.column.clone(),
+            self.frag_reuse_index.clone(),
+            centroids,
         ))
     }
 
-    fn build_partition_fn(
-        distance_type: DistanceType,
-        quantizer: Q,
-        sub_index_params: S::BuildParams,
-        column: String,
-        frag_reuse_index: Option<Arc<CompactFragReuseIndex>>,
-        centroids: Option<FixedSizeListArray>,
-    ) -> BuildPartitionFn {
-        Arc::new(move |partition_id, batches, loss, old_graphs| {
-            let num_rows = batches.iter().map(|b| b.num_rows()).sum::<usize>();
-            if num_rows == 0 {
-                return Ok(None);
-            }
-            let (storage, sub_index) = if old_graphs.is_empty() {
-                Self::build_index(
-                    distance_type,
-                    quantizer.clone(),
-                    sub_index_params.clone(),
-                    batches,
-                    column.clone(),
-                    frag_reuse_index.clone(),
-                    centroids.as_ref().map(|c| c.value(partition_id)),
-                )?
-            } else {
-                Self::merge_partition_graphs(
-                    distance_type,
-                    quantizer.clone(),
-                    sub_index_params.clone(),
-                    batches,
-                    column.clone(),
-                    frag_reuse_index.clone(),
-                    old_graphs,
-                )?
-            };
-            BuiltPartition::new::<S, Q>(storage, sub_index, loss).map(Some)
-        })
-    }
-
-    #[instrument(name = "build_index", level = "debug", skip_all)]
-    #[allow(clippy::too_many_arguments)]
-    fn build_index(
-        distance_type: DistanceType,
-        quantizer: Q,
-        sub_index_params: S::BuildParams,
-        batches: Vec<RecordBatch>,
-        column: String,
-        frag_reuse_index: Option<Arc<CompactFragReuseIndex>>,
-        centroid: Option<ArrayRef>,
-    ) -> Result<(Q::Storage, S)> {
-        let frag_reuse_index = frag_reuse_index
-            .map(|index| Arc::new(CompactFragReuseIndexHandle(index)) as Arc<dyn RowIdRemapper>);
-        let storage =
-            StorageBuilder::new_with_remapper(column, distance_type, quantizer, frag_reuse_index)?
-                .build(batches)?;
-        // Only the graph build reads the rows a centroid stages.
-        let sub_index = match centroid {
-            Some(centroid) => S::index_vectors(
-                &storage.clone().with_centroid(centroid.as_ref())?,
-                sub_index_params,
-            )?,
-            None => S::index_vectors(&storage, sub_index_params)?,
-        };
-
-        Ok((storage, sub_index))
-    }
-
-    /// The HNSW graph of partition `part_id` in each of `existing_indices` that
-    /// holds rows of it, with the row id of each graph node.
-    async fn load_partition_graphs(
-        part_id: usize,
-        existing_indices: &[ExistingIndex],
-    ) -> Result<Vec<OldPartitionGraph>> {
-        let mut graphs = Vec::new();
-        for source in existing_indices {
-            let existing_index = source
-                .index
-                .as_any()
-                .downcast_ref::<IVFIndex<S, Q>>()
-                .ok_or(Error::invalid_input("existing index is not IVF index"))?;
-            if part_id >= existing_index.ivf_model().num_partitions()
-                || existing_index.ivf_model().partition_size(part_id) == 0
-            {
-                continue;
-            }
-            // Resolved before the partition loads, as in `take_partition_batches`.
-            let old_data_filter = source.old_data_filter().await?;
-            let storage = existing_index.load_partition_storage(part_id, None).await?;
-            let storage_row_ids = UInt64Array::from_iter_values(storage.row_ids().copied());
-            // A stable-row-id update keeps the row id but supersedes the vector,
-            // so the filter's rows must not claim the current copy's position.
-            let owned = old_data_filter.map(|filter| filter.filter_row_ids(&storage_row_ids));
-            let row_id_at = |position: usize| {
-                owned
-                    .as_ref()
-                    .is_none_or(|owned| owned.value(position))
-                    .then(|| storage_row_ids.value(position))
-            };
-            // Deferred compaction drops deleted rows while the storage loads,
-            // but graph nodes keep addressing the stored rows by position.
-            let row_ids = match existing_index
-                .dropped_row_positions(part_id, storage.len(), None)
-                .await?
-            {
-                Some(positions) => positions
-                    .iter()
-                    .map(|position| position.and_then(|position| row_id_at(position as usize)))
-                    .collect(),
-                None => (0..storage_row_ids.len()).map(row_id_at).collect(),
-            };
-            graphs.push(OldPartitionGraph {
-                row_ids,
-                graph: existing_index
-                    .read_sub_index_batch(part_id, None, None)
-                    .await?,
-            });
-        }
-        Ok(graphs)
-    }
-
-    /// Build a partition holding the rows of `batches` from its `old_graphs`.
-    ///
-    /// Old graph nodes whose rows are not in `batches`, because a split moved
-    /// them away or their segment may no longer contribute them, count as
-    /// deleted, and rows of `batches` in no old graph are indexed as one more
-    /// delta graph. [`choose_merge_strategy_for_rows`] then either rebuilds the partition
-    /// from scratch or repairs the deleted nodes out of the largest old graph and
-    /// batch inserts the live rows of the others into it.
-    ///
-    /// Row ids of `batches` and `old_graphs` are translated through
-    /// `frag_reuse_index` first, as [`Self::build_index`] does, so a row it
-    /// drops counts as deleted.
-    fn merge_partition_graphs(
-        distance_type: DistanceType,
-        quantizer: Q,
-        sub_index_params: S::BuildParams,
-        batches: Vec<RecordBatch>,
-        column: String,
-        frag_reuse_index: Option<Arc<CompactFragReuseIndex>>,
-        old_graphs: Vec<OldPartitionGraph>,
-    ) -> Result<(Q::Storage, S)> {
-        let rebuild = |batches| {
-            Self::build_index(
-                distance_type,
-                quantizer.clone(),
-                sub_index_params.clone(),
-                batches,
-                column.clone(),
-                frag_reuse_index.clone(),
-                None,
-            )
-        };
-        let remapper = frag_reuse_index
-            .clone()
-            .map(|index| Arc::new(CompactFragReuseIndexHandle(index)) as Arc<dyn RowIdRemapper>);
-        let mut rows = arrow::compute::concat_batches(batches[0].schema_ref(), &batches)?;
-        if let Some(remapper) = &remapper {
-            let row_id_idx = rows.schema().index_of(ROW_ID)?;
-            rows = remapper.remap_row_ids_record_batch(rows, row_id_idx)?;
-            if rows.num_rows() == 0 {
-                return rebuild(batches);
-            }
-        }
-        let storage_builder = StorageBuilder::new_with_remapper(
-            column.clone(),
-            distance_type,
-            quantizer.clone(),
-            None,
+    async fn write_partitions(&self, build_stream: BuildStream) -> Result<Vec<IndexFile>> {
+        let ivf = self
+            .ivf
+            .as_ref()
+            .ok_or_else(|| Error::invalid_input("IVF not set before merge partitions"))?;
+        let quantizer = self
+            .quantizer
+            .as_ref()
+            .ok_or_else(|| Error::invalid_input("quantizer not set before merge partitions"))?;
+        let layout = pipeline::merge_layout::<S, Q>(
+            quantizer,
+            self.sub_index_params.as_ref(),
+            self.transpose_codes,
         )?;
-        let storage_of = |positions: &[u32]| {
-            let positions = UInt32Array::from(positions.to_vec());
-            storage_builder.build(vec![arrow::compute::take_record_batch(&rows, &positions)?])
-        };
-
-        let row_positions: HashMap<u64, u32> = rows[ROW_ID]
-            .as_primitive::<UInt64Type>()
-            .values()
-            .iter()
-            .enumerate()
-            .map(|(position, row_id)| (*row_id, position as u32))
-            .collect();
-        if row_positions.len() != rows.num_rows() {
-            log::warn!("Rebuilding a partition whose rows repeat a row id");
-            return rebuild(batches);
-        }
-
-        let mut graphs = Vec::with_capacity(old_graphs.len() + 1);
-        for old in &old_graphs {
-            let graph = HNSW::load(old.graph.clone())?;
-            if graph.len() != old.row_ids.len() {
-                log::warn!(
-                    "Rebuilding a partition whose old graph has {} nodes for {} rows",
-                    graph.len(),
-                    old.row_ids.len()
-                );
-                return rebuild(batches);
-            }
-            graphs.push(graph);
-        }
-        let old_row_ids: Vec<Vec<Option<u64>>> = old_graphs
-            .iter()
-            .map(|old| match &remapper {
-                Some(remapper) => old
-                    .row_ids
-                    .iter()
-                    .map(|row_id| row_id.and_then(|id| remapper.remap_row_id(id)))
-                    .collect(),
-                None => old.row_ids.clone(),
-            })
-            .collect();
-
-        // Node `i` of graph `g` holds row `positions[g][i]` of `rows`; deleted
-        // nodes keep a placeholder so node ids stay aligned.
-        let mut claimed = vec![false; rows.num_rows()];
-        let mut positions: Vec<Vec<u32>> = Vec::with_capacity(old_graphs.len() + 1);
-        let mut deleted = Vec::with_capacity(old_graphs.len() + 1);
-        for graph_positions in claim_old_nodes(&old_row_ids, &row_positions) {
-            let mut graph_deleted = RoaringBitmap::new();
-            let graph_positions = graph_positions
-                .into_iter()
-                .enumerate()
-                .map(|(node, position)| match position {
-                    Some(position) => {
-                        claimed[position as usize] = true;
-                        position
-                    }
-                    None => {
-                        graph_deleted.insert(node as u32);
-                        u32::MAX
-                    }
-                })
-                .collect();
-            positions.push(graph_positions);
-            deleted.push(graph_deleted);
-        }
-        let new_positions: Vec<u32> = (0..rows.num_rows() as u32)
-            .filter(|position| !claimed[*position as usize])
-            .collect();
-
-        // The old graph with the most live rows is the base.
-        let live = |g: usize| graphs[g].len() - deleted[g].len() as usize;
-        let base = (0..old_graphs.len())
-            .max_by_key(|g| live(*g))
-            .expect("old_graphs is not empty");
-        // The strategy depends only on row counts, so a rebuild is chosen
-        // before the new rows are indexed as a graph it would discard.
-        let mut delta_rows = SegmentRows {
-            rows: new_positions.len(),
-            dead_rows: 0,
-        };
-        for g in (0..old_graphs.len()).filter(|g| *g != base) {
-            delta_rows.rows += graphs[g].len();
-            delta_rows.dead_rows += deleted[g].len() as usize;
-        }
-        let base_rows = SegmentRows {
-            rows: graphs[base].len(),
-            dead_rows: deleted[base].len() as usize,
-        };
-        let strategy = choose_merge_strategy_for_rows(base_rows, delta_rows, &mut rand::rng());
-        if strategy == DeltaMergeStrategy::Rebuild {
-            return rebuild(batches);
-        }
-
-        if !new_positions.is_empty() {
-            let new_graph = S::index_vectors(&storage_of(&new_positions)?, sub_index_params)?;
-            graphs.push(HNSW::load(new_graph.to_batch()?)?);
-            positions.push(new_positions);
-            deleted.push(RoaringBitmap::new());
-        }
-        graphs.swap(0, base);
-        positions.swap(0, base);
-        deleted.swap(0, base);
-
-        let partition: Vec<PartitionGraph<'_>> = graphs
-            .iter()
-            .zip(&deleted)
-            .map(|(graph, deleted)| PartitionGraph { graph, deleted })
-            .collect();
-
-        // A batched insert keeps the base's deleted nodes, but these rows are
-        // gone from the partition, so they are repaired out first.
-        let (repaired, base_positions) = if strategy == DeltaMergeStrategy::BatchedInsert
-            && !deleted[0].is_empty()
-        {
-            let mut kept = Vec::with_capacity(positions[0].len());
-            let new_ids: Vec<Option<u32>> = positions[0]
-                .iter()
-                .enumerate()
-                .map(|(node, position)| {
-                    (!deleted[0].contains(node as u32)).then(|| {
-                        kept.push(*position);
-                        (kept.len() - 1) as u32
-                    })
-                })
-                .collect();
-            let graph = remap_graph_repair(&old_graphs[base].graph, &new_ids, &storage_of(&kept)?)?;
-            (Some(HNSW::load(graph)?), kept)
-        } else {
-            (None, std::mem::take(&mut positions[0]))
-        };
-        let no_deleted = RoaringBitmap::new();
-        let base = match &repaired {
-            Some(graph) => PartitionGraph {
-                graph,
-                deleted: &no_deleted,
-            },
-            None => partition[0],
-        };
-        positions[0] = base_positions;
-
-        let merged = merge_deltas_with(strategy, &base, &partition[1..], |rows| {
-            let rows: Vec<u32> = rows
-                .iter()
-                .map(|row| positions[row.graph][row.row as usize])
-                .collect();
-            storage_of(&rows)
-        })?;
-        Ok((merged.storage, S::load(merged.graph.to_batch()?)?))
-    }
-
-    async fn merge_partitions(&mut self, build_stream: BuildStream) -> Result<Vec<IndexFile>> {
-        let Some(ivf) = self.ivf.as_ref() else {
-            return Err(Error::invalid_input("IVF not set before merge partitions"));
-        };
-        let Some(quantizer) = self.quantizer.as_ref() else {
-            return Err(Error::invalid_input(
-                "quantizer not set before merge partitions",
-            ));
-        };
-        let layout = self.merge_layout(quantizer)?;
         let target = MergeTarget {
             store: &self.store,
             index_dir: &self.index_dir,
@@ -1843,47 +1330,11 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             // keeps the loss unchanged.
             shuffle_loss: self
                 .shuffle_reader
-                .as_ref()
-                .map(|reader| reader.total_loss()),
+                .as_deref()
+                .map(ShuffleReader::total_loss),
             write_pipeline_depth: self.merge_write_pipeline_depth,
         };
         merge_partitions(ivf, target, layout, build_stream).await
-    }
-
-    fn merge_layout(&self, quantizer: &Q) -> Result<MergeLayout> {
-        let quantization_type = Q::quantization_type();
-        let mut storage_fields = vec![ROW_ID_FIELD.clone(), quantizer.field()];
-        storage_fields.extend(quantizer.extra_fields());
-        let transposed = match quantization_type {
-            QuantizationType::Product | QuantizationType::Rabit => self.transpose_codes,
-            _ => false,
-        };
-        // For now, each partition's metadata is just the quantizer,
-        // it's all the same for now, so we just take the first one
-        let mut metadata = quantizer.metadata(Some(QuantizationMetadata {
-            codebook_position: Some(0),
-            codebook: None,
-            transposed,
-        }));
-        let extra_buffer = metadata.extra_metadata()?;
-        Ok(MergeLayout {
-            quantization_type,
-            storage_fields,
-            index_schema: S::schema().as_ref().try_into()?,
-            sub_index_metadata_key: S::metadata_key(),
-            empty_partition_metadata: S::empty_partition_metadata(self.sub_index_params.as_ref())
-                .unwrap_or_default(),
-            index_type: index_type_string(S::name().try_into()?, quantization_type),
-            quantizer_metadata: QuantizerMetadataWriter {
-                extra_buffer,
-                serialize: Box::new(move |buffer_index| {
-                    if let Some(idx) = buffer_index {
-                        metadata.set_buffer_index(idx);
-                    }
-                    Ok(serde_json::to_string(&metadata)?)
-                }),
-            },
-        })
     }
 
     /// Rows per partition that split and join thresholds are derived from: the
@@ -2133,6 +1584,14 @@ fn build_fresh_partitions_windowed(
                     for mut partition in window.partitions.drain(..) {
                         let mut batches = Vec::new();
                         let mut loss = 0.0;
+                        if partition.data.is_none()
+                            && reader.partition_size(partition.partition_id)? > 0
+                        {
+                            return Err(Error::invalid_input(format!(
+                                "partition {} is empty",
+                                partition.partition_id
+                            )));
+                        }
                         if let Some(mut data) = partition.data.take() {
                             while let Some(batch) = data.try_next().await? {
                                 loss += batch
@@ -4169,6 +3628,235 @@ mod tests {
     };
     use tokio::sync::Notify;
 
+    lance_testing::define_stage_event_progress!(BuildProgress, IndexBuildProgress, Result<()>);
+
+    #[derive(Clone, Copy)]
+    enum FreshInput {
+        Dataset,
+        Stream,
+        NoRows,
+        TrainOnly,
+        FailedStream,
+    }
+
+    #[rstest::rstest]
+    #[case::dataset(FreshInput::Dataset)]
+    #[case::stream(FreshInput::Stream)]
+    #[case::no_rows(FreshInput::NoRows)]
+    #[case::train_only(FreshInput::TrainOnly)]
+    #[case::failed_stream(FreshInput::FailedStream)]
+    #[tokio::test]
+    async fn fresh_build_input(#[case] input: FreshInput) -> Result<()> {
+        use crate::dataset::WriteParams;
+        use arrow_array::RecordBatchIterator;
+        use lance_index::vector::v3::shuffler::create_owned_ivf_shuffler;
+        use uuid::Uuid;
+
+        let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            [
+                Some(vec![Some(0.0)]),
+                None,
+                Some(vec![Some(f32::NAN)]),
+                Some(vec![Some(10.0)]),
+            ],
+            1,
+        );
+        let batch = RecordBatch::try_from_iter([("vec", Arc::new(vectors) as ArrayRef)])?;
+        let batches = RecordBatchIterator::new(
+            [Ok(batch.slice(0, 2)), Ok(batch.slice(2, 2))],
+            batch.schema(),
+        );
+        let dataset = Dataset::write(
+            batches,
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        assert_eq!(dataset.get_fragments().len(), 2);
+        let rows = dataset.scan().with_row_id().try_into_batch().await?;
+        let row_ids = rows[ROW_ID].as_primitive::<UInt64Type>();
+        let uuid = Uuid::new_v4();
+        let index_dir = dataset.indices_dir().join(uuid.to_string());
+        let centroids =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0, 10.0, 20.0]), 1)?;
+        let shuffler = create_owned_ivf_shuffler(3, dataset_format_version(&dataset), None)?;
+        let progress = Arc::new(BuildProgress::default());
+        let mut builder = IvfIndexBuilder::<FlatIndex, FlatQuantizer>::new(
+            dataset.clone(),
+            "vec".into(),
+            index_dir.clone(),
+            DistanceType::L2,
+            shuffler,
+            Some(IvfBuildParams::try_with_centroids(
+                3,
+                Arc::new(centroids.clone()),
+            )?),
+            Some(()),
+            (),
+            None,
+        )?;
+        builder.with_progress(progress.clone());
+        let expected = match input {
+            FreshInput::Dataset => [vec![row_ids.value(0)], vec![row_ids.value(3)], vec![]],
+            FreshInput::Stream => {
+                let supplied = rows.slice(3, 1).replace_column_by_name(
+                    "vec",
+                    Arc::new(FixedSizeListArray::try_new_from_values(
+                        Float32Array::from(vec![0.0]),
+                        1,
+                    )?),
+                )?;
+                builder.shuffle_data_input(Some(RecordBatchStreamAdapter::new(
+                    supplied.schema(),
+                    stream::iter([Ok(supplied)]),
+                )));
+                [vec![row_ids.value(3)], vec![], vec![]]
+            }
+            FreshInput::NoRows => {
+                builder
+                    .shuffle_data_input(None::<crate::dataset::scanner::DatasetRecordBatchStream>);
+                Default::default()
+            }
+            FreshInput::TrainOnly => {
+                builder.with_train_only(true);
+                Default::default()
+            }
+            FreshInput::FailedStream => {
+                builder.shuffle_data_input(Some(RecordBatchStreamAdapter::new(
+                    rows.schema(),
+                    stream::iter([Err(Error::invalid_input("test input stream failed"))]),
+                )));
+                let Err(error) = builder.build().await else {
+                    panic!("expected the input error");
+                };
+                assert!(
+                    error.to_string().contains("test input stream failed"),
+                    "{error}"
+                );
+                assert!(
+                    !dataset
+                        .table_state
+                        .object_store
+                        .exists(&index_dir.join(INDEX_FILE_NAME))
+                        .await?
+                );
+                let transitions = progress.recorded_events();
+                assert_eq!(
+                    transitions
+                        .last()
+                        .map(|(event, stage, _)| (event.as_str(), stage.as_str())),
+                    Some(("start", "shuffle"))
+                );
+                return Ok(());
+            }
+        };
+        let summary = builder.build().await?;
+        assert_eq!(summary.indices_merged, 0);
+        assert_eq!(
+            summary.num_vectors_shuffled,
+            expected.iter().map(Vec::len).sum::<usize>()
+        );
+        assert_eq!(summary.files.len(), 2);
+        let transitions: Vec<_> = progress
+            .recorded_events()
+            .into_iter()
+            .filter(|(event, _, _)| event != "progress")
+            .map(|(event, stage, _)| (event, stage))
+            .collect();
+        let mut expected_stages = vec!["train_ivf", "train_quantizer"];
+        if matches!(input, FreshInput::Dataset | FreshInput::Stream) {
+            expected_stages.push("shuffle");
+        }
+        expected_stages.push("merge_partitions");
+        let expected_transitions: Vec<_> = expected_stages
+            .into_iter()
+            .flat_map(|stage| {
+                ["start", "complete"].map(|event| (event.to_owned(), stage.to_owned()))
+            })
+            .collect();
+        assert_eq!(transitions, expected_transitions);
+
+        // The attached stream has been consumed. A second build must use its cached
+        // shuffle, even though the dataset still has other indexable vectors.
+        if matches!(input, FreshInput::Stream) {
+            let repeated_progress = Arc::new(BuildProgress::default());
+            let repeated = builder
+                .with_progress(repeated_progress.clone())
+                .build()
+                .await?;
+            assert_eq!(repeated.num_vectors_shuffled, summary.num_vectors_shuffled);
+            assert!(
+                !repeated_progress
+                    .recorded_events()
+                    .iter()
+                    .any(|(_, stage, _)| stage == "shuffle")
+            );
+        }
+
+        let index = IVFIndex::<FlatIndex, FlatQuantizer>::try_new(
+            dataset.table_state.object_store.clone(),
+            dataset.indices_dir(),
+            uuid,
+            None,
+            dataset.table_state.metadata_cache.as_ref(),
+            dataset.index_cache.for_index(&uuid, None),
+            HashMap::new(),
+            Default::default(),
+        )
+        .await?;
+        assert_eq!(index.ivf_model().centroids.as_ref(), Some(&centroids));
+        for (partition, expected_ids) in expected.iter().enumerate() {
+            assert_eq!(index.partition_size(partition), expected_ids.len());
+            if !expected_ids.is_empty() {
+                let mut stream = index
+                    .partition_reader(partition, false, &NoOpMetricsCollector)
+                    .await?;
+                let mut ids = Vec::new();
+                while let Some(batch) = stream.try_next().await? {
+                    ids.extend_from_slice(batch[ROW_ID].as_primitive::<UInt64Type>().values());
+                }
+                assert_eq!(&ids, expected_ids);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn incremental_build_without_existing_segments_can_join_partitions() -> Result<()> {
+        use crate::dataset::scanner::DatasetRecordBatchStream;
+        use lance_index::vector::v3::shuffler::create_owned_ivf_shuffler;
+
+        let dataset = write_clusters("memory://", &[(2, 0.0)]).await;
+        let centroids =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0; 12]), 4)?;
+        let shuffler = create_owned_ivf_shuffler(3, dataset_format_version(&dataset), None)?;
+        let index_dir = dataset.indices_dir().join("empty-delta");
+        let mut builder = IvfIndexBuilder::<FlatIndex, FlatQuantizer>::new_incremental(
+            dataset,
+            "vec".to_owned(),
+            index_dir,
+            DistanceType::L2,
+            shuffler,
+            (),
+            None,
+            OptimizeOptions::default(),
+        )?;
+        let summary = builder
+            .with_ivf(IvfModel::new(centroids, None))
+            .with_quantizer(FlatQuantizer::new(4, DistanceType::L2))
+            .shuffle_data_input(None::<DatasetRecordBatchStream>)
+            .build()
+            .await?;
+        assert_eq!(summary.indices_merged, 0);
+        assert_eq!(summary.num_vectors_shuffled, 0);
+        // A fresh build with the same empty input would retain all three centroids.
+        assert_eq!(builder.ivf.as_ref().unwrap().num_partitions(), 1);
+        Ok(())
+    }
+
     struct SingleBatchReader {
         batch: RecordBatch,
         partition_id: usize,
@@ -4388,7 +4076,7 @@ mod tests {
         let mut build_stream = build_fresh_partitions_windowed(
             reader,
             num_partitions,
-            IvfIndexBuilder::<FlatIndex, FlatQuantizer>::build_partition_fn(
+            pipeline::build_partition_fn::<FlatIndex, FlatQuantizer>(
                 DistanceType::L2,
                 FlatQuantizer::new(2, DistanceType::L2),
                 (),
@@ -4433,7 +4121,7 @@ mod tests {
             windows_read: windows_read.clone(),
             first_window_gate: Some(first_window_gate.clone()),
         });
-        let build_partition = IvfIndexBuilder::<FlatIndex, FlatQuantizer>::build_partition_fn(
+        let build_partition = pipeline::build_partition_fn::<FlatIndex, FlatQuantizer>(
             DistanceType::L2,
             FlatQuantizer::new(2, DistanceType::L2),
             (),
@@ -4910,11 +4598,10 @@ mod tests {
     ) {
         use lance_index::vector::hnsw::builder::HnswBuildParams;
 
-        type Builder = IvfIndexBuilder<HNSW, FlatQuantizer>;
         let all = random_vectors(0, 600, 0.0, 7);
         let params = HnswBuildParams::default().num_edges(12).ef_construction(40);
         let build = |rows: std::ops::Range<u64>| {
-            Builder::build_index(
+            pipeline::build_index::<HNSW, FlatQuantizer>(
                 DistanceType::L2,
                 FlatQuantizer::new(8, DistanceType::L2),
                 params.clone(),
@@ -4931,7 +4618,7 @@ mod tests {
             graph: old_graph.to_batch().unwrap(),
         }];
 
-        let (storage, graph) = Builder::merge_partition_graphs(
+        let (storage, graph) = pipeline::merge_partition_graphs::<HNSW, FlatQuantizer>(
             DistanceType::L2,
             FlatQuantizer::new(8, DistanceType::L2),
             params.clone(),
@@ -5495,9 +5182,13 @@ mod tests {
         }
         // Partition 0 holds ids 0..1000 and the delta's 1600..1800; one node in
         // five lost its row.
-        let graphs = IvfIndexBuilder::<HNSW, FlatQuantizer>::load_partition_graphs(0, &existing)
-            .await
-            .unwrap();
+        let graphs = pipeline::load_partition_graphs::<HNSW, FlatQuantizer>(
+            0,
+            &existing,
+            &RoaringTreemap::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(graphs.len(), 2);
         for graph in &graphs {
             assert_eq!(

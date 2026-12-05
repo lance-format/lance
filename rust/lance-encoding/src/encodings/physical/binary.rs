@@ -16,7 +16,8 @@ use prost::Message;
 
 use crate::compression::{
     BlockCompressor, BlockDecompressor, MiniBlockDecompressor, VariablePerValueDecompressor,
-    create_fixed_width_block_decompressor, infer_fixed_width_block_bits, require_block_payload,
+    VariableWidthOffsets, create_fixed_width_block_decompressor, infer_fixed_width_block_bits,
+    require_block_payload,
 };
 
 use crate::buffer::LanceBuffer;
@@ -1247,6 +1248,172 @@ pub struct VariableDecoder {}
 impl VariablePerValueDecompressor for VariableDecoder {
     fn decompress(&self, data: VariableWidthBlock) -> Result<DataBlock> {
         Ok(DataBlock::VariableWidth(data))
+    }
+
+    fn appended_size(&self, data: &[u8], offsets_bytes: &[u8], bits_per_offset: u8) -> Option<u64> {
+        match bits_per_offset {
+            32 => {
+                if offsets_bytes.len() < 4 || !offsets_bytes.len().is_multiple_of(4) {
+                    return None;
+                }
+                let first = i32::from_le_bytes(offsets_bytes[..4].try_into().ok()?);
+                let last =
+                    i32::from_le_bytes(offsets_bytes[offsets_bytes.len() - 4..].try_into().ok()?);
+                if first != 0 || last < 0 || (last as usize) > data.len() {
+                    return None;
+                }
+                Some(last as u64)
+            }
+            64 => {
+                if offsets_bytes.len() < 8 || !offsets_bytes.len().is_multiple_of(8) {
+                    return None;
+                }
+                let first = i64::from_le_bytes(offsets_bytes[..8].try_into().ok()?);
+                let last =
+                    i64::from_le_bytes(offsets_bytes[offsets_bytes.len() - 8..].try_into().ok()?);
+                let end = usize::try_from(last).ok()?;
+                if first != 0 || last < 0 || end > data.len() {
+                    return None;
+                }
+                Some(last as u64)
+            }
+            _ => None,
+        }
+    }
+
+    fn decompress_into(
+        &self,
+        data: VariableWidthBlock,
+        out_data: &mut Vec<u8>,
+        out_offsets: &mut VariableWidthOffsets,
+    ) -> Result<()> {
+        let num_values = usize::try_from(data.num_values).map_err(|_| {
+            Error::corrupt_file_named(
+                "variable_width",
+                "variable-width value count overflows usize",
+            )
+        })?;
+        match (data.bits_per_offset, out_offsets) {
+            (32, VariableWidthOffsets::U32(offsets)) => {
+                let required_bytes = (num_values + 1)
+                    .checked_mul(std::mem::size_of::<i32>())
+                    .ok_or_else(|| {
+                        Error::corrupt_file_named(
+                            "variable_width",
+                            "32-bit offsets byte size overflows",
+                        )
+                    })?;
+                if data.offsets.len() < required_bytes {
+                    return Err(Error::corrupt_file_named(
+                        "variable_width",
+                        format!(
+                            "32-bit offsets buffer holds {} bytes, expected at least {required_bytes}",
+                            data.offsets.len()
+                        ),
+                    ));
+                }
+                let base = u32::try_from(out_data.len()).map_err(|_| {
+                    Error::invalid_input("Variable-width output exceeds 32-bit offset capacity")
+                })?;
+                let src = data
+                    .offsets
+                    .slice_with_length(0, required_bytes)
+                    .borrow_to_typed_slice::<i32>();
+                if src[0] != 0 {
+                    return Err(Error::corrupt_file_named(
+                        "variable_width",
+                        format!("expected initial offset 0, got {}", src[0]),
+                    ));
+                }
+                let mut prev = 0_i32;
+                for &off in &src[1..] {
+                    if off < prev {
+                        return Err(Error::corrupt_file_named(
+                            "variable_width",
+                            format!("non-monotonic 32-bit offset {off} after {prev}"),
+                        ));
+                    }
+                    prev = off;
+                    let rebased = base.checked_add(off as u32).ok_or_else(|| {
+                        Error::invalid_input("Variable-width output exceeds 32-bit offset capacity")
+                    })?;
+                    offsets.push(rebased);
+                }
+                let payload_len = prev as usize;
+                if payload_len > data.data.len() {
+                    return Err(Error::corrupt_file_named(
+                        "variable_width",
+                        format!(
+                            "final offset {payload_len} exceeds data buffer length {}",
+                            data.data.len()
+                        ),
+                    ));
+                }
+                out_data.extend_from_slice(&data.data[..payload_len]);
+                Ok(())
+            }
+            (64, VariableWidthOffsets::U64(offsets)) => {
+                let required_bytes = (num_values + 1)
+                    .checked_mul(std::mem::size_of::<i64>())
+                    .ok_or_else(|| {
+                        Error::corrupt_file_named(
+                            "variable_width",
+                            "64-bit offsets byte size overflows",
+                        )
+                    })?;
+                if data.offsets.len() < required_bytes {
+                    return Err(Error::corrupt_file_named(
+                        "variable_width",
+                        format!(
+                            "64-bit offsets buffer holds {} bytes, expected at least {required_bytes}",
+                            data.offsets.len()
+                        ),
+                    ));
+                }
+                let base = out_data.len() as u64;
+                let src = data
+                    .offsets
+                    .slice_with_length(0, required_bytes)
+                    .borrow_to_typed_slice::<i64>();
+                if src[0] != 0 {
+                    return Err(Error::corrupt_file_named(
+                        "variable_width",
+                        format!("expected initial offset 0, got {}", src[0]),
+                    ));
+                }
+                let mut prev = 0_i64;
+                for &off in &src[1..] {
+                    if off < prev {
+                        return Err(Error::corrupt_file_named(
+                            "variable_width",
+                            format!("non-monotonic 64-bit offset {off} after {prev}"),
+                        ));
+                    }
+                    prev = off;
+                    let rebased = base.checked_add(off as u64).ok_or_else(|| {
+                        Error::invalid_input("Variable-width output exceeds 64-bit offset capacity")
+                    })?;
+                    offsets.push(rebased);
+                }
+                let payload_len = usize::try_from(prev).map_err(|_| {
+                    Error::corrupt_file_named("variable_width", "64-bit offset overflows usize")
+                })?;
+                if payload_len > data.data.len() {
+                    return Err(Error::corrupt_file_named(
+                        "variable_width",
+                        format!(
+                            "final offset {payload_len} exceeds data buffer length {}",
+                            data.data.len()
+                        ),
+                    ));
+                }
+                out_data.extend_from_slice(&data.data[..payload_len]);
+                Ok(())
+            }
+            (bits, _) => Err(Error::invalid_input(format!(
+                "Destination offsets do not match the variable-width block's {bits}-bit offsets"
+            ))),
+        }
     }
 
     fn decompressed_size(
@@ -2538,5 +2705,35 @@ mod tests {
         let (compressed, _) = encoder.compress(ctx, block).unwrap();
         assert!(compressed.chunks.len() > 1);
         assert_eq!(compressed.data.last().unwrap().as_ptr(), orig_ptr);
+    }
+
+    #[rstest::rstest]
+    #[case::nonzero_initial(vec![1_i32, 3], "expected initial offset 0")]
+    #[case::non_monotonic(vec![0_i32, 3, 2], "non-monotonic")]
+    #[case::exceeds_data(vec![0_i32, 5], "exceeds data buffer length")]
+    fn test_variable_decoder_decompress_into_validates_offsets(
+        #[case] bad_offsets: Vec<i32>,
+        #[case] expected_msg: &str,
+    ) {
+        let decoder = super::VariableDecoder::default();
+        let num_values = (bad_offsets.len() - 1) as u64;
+        let block = super::VariableWidthBlock {
+            data: LanceBuffer::from(b"abcd".to_vec()),
+            offsets: LanceBuffer::reinterpret_vec(bad_offsets),
+            bits_per_offset: 32,
+            num_values,
+            block_info: super::BlockInfo::new(),
+        };
+        let mut out_data = Vec::new();
+        let mut out_offsets = super::VariableWidthOffsets::U32(vec![0]);
+        let err = <super::VariableDecoder as super::VariablePerValueDecompressor>::decompress_into(
+            &decoder,
+            block,
+            &mut out_data,
+            &mut out_offsets,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::CorruptFile { .. }), "{err:?}");
+        assert!(err.to_string().contains(expected_msg), "{err}");
     }
 }

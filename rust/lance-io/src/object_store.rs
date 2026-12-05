@@ -43,6 +43,8 @@ use url::Url;
 
 use super::local::LocalObjectReader;
 #[cfg(target_os = "linux")]
+use crate::direct::DirectObjectReader;
+#[cfg(target_os = "linux")]
 use crate::uring::{UringCurrentThreadReader, UringReader};
 pub mod copy_diagnostics;
 #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
@@ -129,6 +131,8 @@ pub const DEFAULT_LOCAL_IO_PARALLELISM: usize = 8;
 // Cloud disks often need many many threads to saturate the network
 pub const DEFAULT_CLOUD_IO_PARALLELISM: usize = 64;
 
+const LIST_MAX_RETRIES: usize = 5;
+
 /// State observed for one bulk copy. Streamed byte counts advance after the
 /// destination writer accepts a chunk, which may still be buffered locally.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -176,6 +180,15 @@ const DEFAULT_LOCAL_BLOCK_SIZE: usize = 4 * 1024; // 4KB block size
     feature = "goosefs",
 ))]
 const DEFAULT_CLOUD_BLOCK_SIZE: usize = 64 * 1024; // 64KB block size
+
+/// Minimum IOP size for `file+direct://` stores, so that a data page up to this
+/// size is read as a single zero-copy read instead of being split.
+///
+/// A page is about as large as the arrays the writer hands a column: file
+/// format 2.0 splits them at `max_page_bytes` (32 MiB by default), while
+/// 2.1 and later produced 64 MiB pages from 64 MiB write batches. 64 MiB covers
+/// what we observed; larger pages are split as on any other store.
+pub const DIRECT_IO_MIN_IOP_SIZE: u64 = 64 * 1024 * 1024;
 
 pub static DEFAULT_MAX_IOP_SIZE: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
     std::env::var("LANCE_MAX_IOP_SIZE")
@@ -1295,7 +1308,7 @@ impl ObjectStore {
 
     /// Returns true if the object store pointed to a local file system.
     pub fn is_local(&self) -> bool {
-        self.scheme == "file" || self.scheme == "file+uring"
+        self.scheme == "file" || self.scheme == "file+uring" || self.scheme == "file+direct"
     }
 
     /// Returns true when object paths directly encode absolute local filesystem paths.
@@ -1473,6 +1486,13 @@ impl ObjectStore {
             return false;
         }
         true
+    }
+
+    /// Whether reads from this store use direct I/O (`file+direct://`): each
+    /// read is one `O_DIRECT` read returned as a zero-copy buffer, so
+    /// splitting a request into smaller reads only adds a reassembly copy.
+    pub fn is_direct_io(&self) -> bool {
+        self.scheme == "file+direct"
     }
 
     /// Whether this object store prefers the lite scheduler.
@@ -1704,6 +1724,17 @@ impl ObjectStore {
                 .await
             }
             #[cfg(target_os = "linux")]
+            "file+direct" if self.has_direct_local_paths() => {
+                DirectObjectReader::open_with_tracker(
+                    path,
+                    self.block_size,
+                    None,
+                    Arc::new(self.io_tracker.clone()),
+                    io_parallelism,
+                )
+                .await
+            }
+            #[cfg(target_os = "linux")]
             "file+uring" if self.has_direct_local_paths() => {
                 // Check if current-thread mode enabled
                 let use_current_thread = std::env::var("LANCE_URING_CURRENT_THREAD")
@@ -1801,6 +1832,17 @@ impl ObjectStore {
                     Arc::new(self.io_tracker.clone()),
                     io_parallelism,
                     None,
+                )
+                .await
+            }
+            #[cfg(target_os = "linux")]
+            "file+direct" if self.has_direct_local_paths() => {
+                DirectObjectReader::open_with_tracker(
+                    path,
+                    self.block_size,
+                    Some(known_size),
+                    Arc::new(self.io_tracker.clone()),
+                    io_parallelism,
                 )
                 .await
             }
@@ -2850,7 +2892,7 @@ impl ObjectStore {
         path: Option<Path>,
     ) -> Pin<Box<dyn Stream<Item = Result<ObjectMeta>> + Send>> {
         Box::pin(
-            ListRetryStream::new(self.inner.clone(), path, 5)
+            ListRetryStream::new(self.inner.clone(), path, LIST_MAX_RETRIES)
                 .with_lexical_ordering(self.list_is_lexically_ordered)
                 .map(|m| m.map_err(|e| e.into())),
         )

@@ -11,10 +11,11 @@ Intuitively, it only has 2-3 digits of precision, but it has the same range as
 a 32-bit float: ~1e-38 to ~1e38. By comparison, a 16-bit float has a range of
 ~5.96e-8 to 65504.
 
-Lance provides an Arrow extension array (`lance.arrow.BFloat16Array`)
-and a Pandas extension array (`lance._arrow.PandasBFloat16Type`) for BFloat16.
-These are compatible with the [ml_dtypes](https://github.com/jax-ml/ml_dtypes)
-bfloat16 NumPy extension array.
+Lance provides an Arrow extension array (`lance.arrow.BFloat16Array`) and a
+Pandas extension array (`lance.arrow.PandasBFloat16Array`) for BFloat16. These
+are compatible with the [ml_dtypes](https://github.com/jax-ml/ml_dtypes)
+bfloat16 NumPy extension array. The Pandas extension array is only available
+when Pandas is installed.
 
 If you are using Pandas, you can use the `lance.bfloat16` dtype string to create
 the array:

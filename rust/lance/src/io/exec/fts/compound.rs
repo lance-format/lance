@@ -1274,23 +1274,19 @@ impl ExecutionPlan for CompoundQueryExec {
             let address_domain = fts_segments_are_address_domain(&dataset_for_scope, &segments)?;
             let row_addr_to_row_id =
                 fts_row_addr_to_row_id(&dataset_for_scope, address_domain).await?;
-            // Candidates have to be ordered by row id after translation (see
-            // `finalize_row_ids_and_scores`), which needs any tie at the cutoff
-            // held whole. The siblings widen the limit and complete an
-            // over-large tie by re-running the search; this one cannot, because
-            // the branch structure below consumes its prefilter and candidate
-            // set, so it searches exhaustively and lets `finalize` apply the
-            // limit. Teaching the collectors to keep ties at the k-th score in
-            // one pass would remove both this and the siblings' second search.
+            // Hold a tie group at the cutoff whole so it survives to be ordered
+            // by row id after translation; replay exhaustively only when a tie
+            // group fills the widened cap.
             let requested_limit = params.limit;
-            let params = match (requested_limit, row_addr_to_row_id.is_some()) {
-                (Some(_), true) => {
-                    let mut exact_params = params.clone();
-                    exact_params.limit = None;
-                    exact_params
-                }
-                _ => params.clone(),
-            };
+            let params =
+                match widen_limit_for_tie_rerank(requested_limit, row_addr_to_row_id.is_some()) {
+                    widened if widened != requested_limit => {
+                        let mut widened_params = params.clone();
+                        widened_params.limit = widened;
+                        widened_params
+                    }
+                    _ => params.clone(),
+                };
             if let Some(first_index) = indices.first() {
                 let snapshot = tokenize_compound_query(&query, first_index.as_ref())?;
                 tokenized_query.get_or_init(|| snapshot);
@@ -1342,9 +1338,13 @@ impl ExecutionPlan for CompoundQueryExec {
                     .to_string(),
                 ));
             }
+            // The certificate path can truncate ties by stored address. Use
+            // the compound collector's tie completion when ranking by stable IDs
+            // requires translating those addresses first.
             let certificate_limit = match (&query, params.limit) {
                 (FtsQuery::Match(match_query), Some(limit))
-                    if limit > 0
+                    if row_addr_to_row_id.is_none()
+                        && limit > 0
                         && params.wand_factor == 1.0
                         && match_query.boost.is_finite()
                         && match_query.boost > 0.0
@@ -1567,35 +1567,85 @@ impl ExecutionPlan for CompoundQueryExec {
                                 FTS_SCHEMA.clone(),
                             ));
                         }
-                        compound_search_prepared_leaves(
+                        let (row_ids, scores) = compound_search_prepared_leaves(
                             &indices,
                             &query,
                             &params,
-                            prefilter,
+                            prefilter.clone(),
                             metrics.clone(),
                             &prepared_leaves,
                         )
-                        .await?
+                        .await?;
+                        if cutoff_tie_unresolved(&scores, requested_limit, params.limit) {
+                            let mut exact_params = params.clone();
+                            exact_params.limit = None;
+                            compound_search_prepared_leaves(
+                                &indices,
+                                &query,
+                                &exact_params,
+                                prefilter,
+                                metrics.clone(),
+                                &prepared_leaves,
+                            )
+                            .await?
+                        } else {
+                            (row_ids, scores)
+                        }
                     }
                     (None, Some(base_scorer)) => {
                         // A scorer alone does not fix the vocabulary: fuzzy
                         // expansion still runs over the segments handed in
                         // here, so the candidate set stays complete.
                         drop(candidate_indices);
-                        compound_search_with_base_scorer(
+                        let (row_ids, scores) = compound_search_with_base_scorer(
                             &indices,
                             &query,
                             &params,
-                            prefilter,
+                            prefilter.clone(),
                             metrics.clone(),
-                            base_scorer,
+                            base_scorer.clone(),
                         )
-                        .await?
+                        .await?;
+                        if cutoff_tie_unresolved(&scores, requested_limit, params.limit) {
+                            let mut exact_params = params.clone();
+                            exact_params.limit = None;
+                            compound_search_with_base_scorer(
+                                &indices,
+                                &query,
+                                &exact_params,
+                                prefilter,
+                                metrics.clone(),
+                                base_scorer,
+                            )
+                            .await?
+                        } else {
+                            (row_ids, scores)
+                        }
                     }
                     (None, None) => {
                         drop(candidate_indices);
-                        compound_search(&indices, &query, &params, prefilter, metrics.clone())
+                        let (row_ids, scores) = compound_search(
+                            &indices,
+                            &query,
+                            &params,
+                            prefilter.clone(),
+                            metrics.clone(),
+                        )
+                        .await?;
+                        if cutoff_tie_unresolved(&scores, requested_limit, params.limit) {
+                            let mut exact_params = params.clone();
+                            exact_params.limit = None;
+                            compound_search(
+                                &indices,
+                                &query,
+                                &exact_params,
+                                prefilter,
+                                metrics.clone(),
+                            )
                             .await?
+                        } else {
+                            (row_ids, scores)
+                        }
                     }
                 }
             };

@@ -71,6 +71,8 @@ use crate::encodings::logical::primitive::miniblock::{
 use crate::encodings::physical::block::{CompressionConfig, GeneralBufferCompressor};
 use crate::format::EncodingUtils;
 use crate::format::metadata::CompressiveEncoding;
+#[cfg(feature = "bitpacking")]
+use crate::statistics::GetStat;
 use crate::statistics::Stat;
 
 use lance_core::{Error, Result};
@@ -1358,6 +1360,28 @@ impl RleEncoder {
         let (value_idx, length_idx, _) =
             best.expect("flat RLE child candidates should always be selectable");
         (values[value_idx].clone(), run_lengths[length_idx].clone())
+    }
+
+    /// Minimum payload size with flat or bitpacked children and no general compression.
+    #[cfg(feature = "bitpacking")]
+    pub(crate) fn bitpacked_payload_lower_bound(data: &FixedWidthDataBlock) -> u128 {
+        let run_count = data.expect_single_stat::<UInt64Type>(Stat::RunCount);
+        let value_widths = data.expect_stat(Stat::BitWidth);
+        // Every value appears in some run, so the maximum width of the raw bit
+        // patterns also applies to the values child, including for floats.
+        let packed_value_bits = value_widths
+            .as_primitive::<UInt64Type>()
+            .values()
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        // Only one child can be bitpacked because the other must supply the run
+        // count. Each run needs at least one entry, and bitpacking uses at least
+        // one bit per entry, even before padding.
+        let bits_per_run = (packed_value_bits + u64::from(u8::BITS)).min(data.bits_per_value + 1);
+        (u128::from(run_count) * u128::from(bits_per_run)).div_ceil(8)
     }
 
     /// Estimate child compression from bounded, distributed mini-block samples.

@@ -35,14 +35,16 @@ use super::conflict_resolver::{self, AppendIdempotencyKey, TransactionRebase};
 use super::index::{index_usability, load_attempt_indices, validate_new_segments};
 use super::migration::{check_fragment_ids, fix_schema, migrate_indices, migrate_manifest};
 use super::publish::{
-    CommitOutcome, cleanup_transaction_file, verify_commit_outcome, write_manifest_file,
-    write_transaction_file,
+    CommitOutcome, cleanup_transaction_file, verify_commit_outcome,
+    write_manifest_file_for_transaction, write_transaction_file,
 };
 use super::retry::{default_commit_retry_timeout, maybe_timeout, timeout_error};
 use super::transactions::{
     TransactionReadSource, cache_catch_up_transaction, load_and_sort_new_transactions_with_location,
 };
 use super::{CommitHooks, CommitIndexHook, CommitLifecycleHook};
+
+const MANIFEST_COMMIT_LOG_TARGET: &str = "lance::manifest_commit";
 
 /// The build config for one commit attempt against `dataset`'s current manifest.
 ///
@@ -707,6 +709,20 @@ pub async fn commit_transaction(
     result
 }
 
+fn log_manifest_retry_exhausted(
+    reason: &str,
+    attempts: u32,
+    versions_advanced: u64,
+    retry_start: Instant,
+) {
+    log::info!(
+        target: MANIFEST_COMMIT_LOG_TARGET,
+        "Manifest commit conflict retries exhausted reason={reason} attempts={attempts} \
+         versions_advanced={versions_advanced} elapsed_ms={}",
+        retry_start.elapsed().as_millis()
+    );
+}
+
 async fn commit_transaction_inner(
     dataset: &Table,
     object_store: &ObjectStore,
@@ -1071,7 +1087,7 @@ async fn commit_transaction_inner(
         original_dataset.view().ensure_branch_exists().await?;
         let prior_publication = attempt.publication;
         attempt.publication = ManifestPublication::Unknown;
-        let result = write_manifest_file(
+        let result = write_manifest_file_for_transaction(
             object_store,
             commit_handler,
             &dataset.state.base,
@@ -1084,6 +1100,7 @@ async fn commit_transaction_inner(
             &attempt_build_config,
             manifest_naming_scheme,
             inline_transaction.then(|| pb_transaction.into()),
+            &attempt_transaction,
             may_change_schema,
             hooks,
         )
@@ -1186,7 +1203,7 @@ async fn commit_transaction_inner(
         };
         match error {
             CommitError::CommitConflict => {
-                let next_attempt_i = backoff.attempt() + 1;
+                let attempts = backoff.attempt() + 1;
 
                 if backoff.attempt() == 0 {
                     // We add 10% buffer here, to allow concurrent writes to complete.
@@ -1199,16 +1216,45 @@ async fn commit_transaction_inner(
                         backoff.with_unit((attempt_start.elapsed().as_millis() * 11 / 10) as u32);
                 }
 
-                if next_attempt_i < num_attempts {
-                    if retry_start.elapsed() > retry_timeout {
-                        return Err(timeout_error(retry_timeout, backoff.attempt() + 1));
+                let versions_advanced = dataset
+                    .manifest
+                    .version
+                    .saturating_sub(read_version_dataset.manifest.version);
+                if attempts < num_attempts {
+                    let backoff_result = if retry_start.elapsed() > retry_timeout {
+                        Err(timeout_error(retry_timeout, attempts))
+                    } else {
+                        let sleep_fut = tokio::time::sleep(backoff.next_backoff());
+                        maybe_timeout(backoff.attempt(), retry_start, retry_timeout, sleep_fut)
+                            .await
+                    };
+                    if let Err(error) = backoff_result {
+                        log_manifest_retry_exhausted(
+                            "timeout",
+                            attempts,
+                            versions_advanced,
+                            retry_start,
+                        );
+                        return Err(error);
                     }
-                    let sleep_fut = tokio::time::sleep(backoff.next_backoff());
-                    maybe_timeout(backoff.attempt(), retry_start, retry_timeout, sleep_fut).await?;
+                    // A backoff that timed out did not advance to the next iteration.
+                    log::debug!(
+                        target: MANIFEST_COMMIT_LOG_TARGET,
+                        "Manifest commit conflict retry attempts={attempts} \
+                         versions_advanced={versions_advanced} elapsed_ms={}",
+                        retry_start.elapsed().as_millis()
+                    );
                     continue;
-                } else {
-                    break;
                 }
+                if !conditional_commit && !strict_overwrite {
+                    log_manifest_retry_exhausted(
+                        "attempt_limit",
+                        attempts,
+                        versions_advanced,
+                        retry_start,
+                    );
+                }
+                break;
             }
             CommitError::OtherError(err) => {
                 if conditional_commit {

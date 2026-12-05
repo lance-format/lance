@@ -2714,7 +2714,13 @@ impl PrimitiveStructuralEncoder {
                 .map(DensePageEncoding::Encoded);
         }
 
-        let data_block = DataBlock::from_arrays(&arrays, num_values);
+        let data_block = if dictionary_policy == DictionaryEncodingPolicy::Planar
+            && matches!(field.data_type(), DataType::FixedSizeList(_, _))
+        {
+            DataBlock::from_arrays_with_deferred_bit_width(&arrays, num_values)
+        } else {
+            DataBlock::from_arrays(&arrays, num_values)
+        };
         // The data block owns the normalized page buffers.  Release any
         // detached source snapshots before compression allocates its output.
         drop(arrays);
@@ -2921,7 +2927,7 @@ impl PrimitiveStructuralEncoder {
                 layouts,
                 is_sparse: false,
             })
-            .try_encode(&data_block, None, leaf_validity.as_ref())?
+            .try_encode(Some(&data_block), None, leaf_validity.as_ref())?
         {
             return Ok(DensePageEncoding::Encoded(encoded));
         }

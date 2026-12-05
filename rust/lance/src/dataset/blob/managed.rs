@@ -161,7 +161,12 @@ pub(in crate::dataset) fn may_be_same_store(
     if owner.store_prefix == prefix {
         return true;
     }
-    let local = |scheme: &str| matches!(scheme, "file" | "file-object-store" | "file+uring");
+    let local = |scheme: &str| {
+        matches!(
+            scheme,
+            "file" | "file-object-store" | "file+uring" | "file+direct"
+        )
+    };
     if local(owner.scheme()) && local(scheme) {
         return true;
     }

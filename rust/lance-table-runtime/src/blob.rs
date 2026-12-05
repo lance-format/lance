@@ -22,7 +22,10 @@ mod write_sources;
 pub use clone::copy_blob_columns;
 pub(crate) use external::ExternalBaseCandidate;
 #[doc(hidden)]
-pub use external::{ExternalBaseResolver, validate_external_blob_references};
+pub use external::{
+    ExternalBaseResolver, live_list_items, validate_external_blob_references,
+    validate_updated_external_blob_references,
+};
 pub use managed::preserve_managed_descriptors;
 #[doc(hidden)]
 pub use managed::{blob_leaf_paths, field_contains_blob, managed_references, stored_blob_rows};
