@@ -137,9 +137,31 @@ impl OpenedVectorIndexEntry {
     }
 }
 
+pub(crate) struct DirectVectorSearchTarget {
+    pub(crate) index: Arc<dyn VectorIndex>,
+    pub(crate) index_metric: lance_linalg::distance::MetricType,
+    pub(crate) element_type: DataType,
+}
+
+struct DirectVectorSearchTargetEntry {
+    column: String,
+    requested_metric: Option<lance_linalg::distance::MetricType>,
+    index: Weak<dyn VectorIndex>,
+    index_metric: lance_linalg::distance::MetricType,
+    element_type: DataType,
+    key: OpenedVectorIndexKey,
+    manifest_ptr: usize,
+    manifest_version: u64,
+    object_store_ptr: usize,
+    session_ptr: usize,
+    index_cache_ptr: usize,
+    env: OpenedVectorIndexEnvKey,
+}
+
 #[derive(Default)]
 pub(crate) struct OpenedVectorIndexCacheInner {
     by_key: HashMap<OpenedVectorIndexKey, OpenedVectorIndexEntry>,
+    direct_targets: Vec<DirectVectorSearchTargetEntry>,
 }
 
 pub(crate) type OpenedVectorIndexCache = Arc<RwLock<OpenedVectorIndexCacheInner>>;
@@ -1280,6 +1302,102 @@ impl Dataset {
             .await
     }
 
+    /// Fast snapshot-validated lookup for single-segment full-coverage direct
+    /// vector search on `(column, requested_metric)`, bypassing `load_indices()`,
+    /// protobuf metric decoding, and bitmap validation on warm queries.
+    ///
+    /// Keying by exact `requested_metric` preserves default (`None`) vs explicit
+    /// metric index selection when multiple full-coverage indices exist on one column.
+    pub(crate) fn get_cached_direct_vector_target(
+        &self,
+        column: &str,
+        requested_metric: Option<lance_linalg::distance::MetricType>,
+    ) -> Option<DirectVectorSearchTarget> {
+        if self.index_cache.capacity_bytes() == Some(0) {
+            return None;
+        }
+        let env = OpenedVectorIndexEnvKey::current();
+        let manifest_ptr = Arc::as_ptr(&self.manifest) as usize;
+        let manifest_version = self.manifest.version;
+        let object_store_ptr = Arc::as_ptr(&self.table_state.object_store) as usize;
+        let session_ptr = Arc::as_ptr(&self.session) as usize;
+        let index_cache_ptr = Arc::as_ptr(&self.index_cache) as usize;
+        let guard = self
+            .opened_vector_indices
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let target = guard
+            .direct_targets
+            .iter()
+            .find(|t| t.column == column && t.requested_metric == requested_metric)?;
+        if target.manifest_ptr == manifest_ptr
+            && target.manifest_version == manifest_version
+            && target.object_store_ptr == object_store_ptr
+            && target.session_ptr == session_ptr
+            && target.index_cache_ptr == index_cache_ptr
+            && target.env == env
+            && guard
+                .by_key
+                .get(&target.key)
+                .is_some_and(OpenedVectorIndexEntry::is_live)
+            && let Some(index) = target.index.upgrade()
+        {
+            return Some(DirectVectorSearchTarget {
+                index,
+                index_metric: target.index_metric,
+                element_type: target.element_type.clone(),
+            });
+        }
+        None
+    }
+
+    pub(crate) fn cache_direct_vector_target(
+        &self,
+        column: &str,
+        requested_metric: Option<lance_linalg::distance::MetricType>,
+        index_meta: &IndexMetadata,
+        index: &Arc<dyn VectorIndex>,
+        index_metric: lance_linalg::distance::MetricType,
+        element_type: DataType,
+    ) {
+        if self.index_cache.capacity_bytes() == Some(0) {
+            return;
+        }
+        let key = OpenedVectorIndexKey {
+            uuid: index_meta.uuid,
+            base_id: index_meta.base_id,
+        };
+        let mut guard = self
+            .opened_vector_indices
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if !guard
+            .by_key
+            .get(&key)
+            .is_some_and(OpenedVectorIndexEntry::is_live)
+        {
+            return;
+        }
+        guard.direct_targets.retain(|t| {
+            t.index.strong_count() > 0
+                && !(t.column == column && t.requested_metric == requested_metric)
+        });
+        guard.direct_targets.push(DirectVectorSearchTargetEntry {
+            column: column.to_string(),
+            requested_metric,
+            index: Arc::downgrade(index),
+            index_metric,
+            element_type,
+            key,
+            manifest_ptr: Arc::as_ptr(&self.manifest) as usize,
+            manifest_version: self.manifest.version,
+            object_store_ptr: Arc::as_ptr(&self.table_state.object_store) as usize,
+            session_ptr: Arc::as_ptr(&self.session) as usize,
+            index_cache_ptr: Arc::as_ptr(&self.index_cache) as usize,
+            env: OpenedVectorIndexEnvKey::current(),
+        });
+    }
+
     /// Query-path open that reuses a live reconstructed `Arc<dyn VectorIndex>`
     /// handle cached on this [`Dataset`] snapshot, avoiding per-query
     /// `ScanScheduler` spawning and file reopening on warm searches.
@@ -1385,6 +1503,9 @@ impl Dataset {
                     .write()
                     .unwrap_or_else(|e| e.into_inner());
                 guard.by_key.remove(&live_key);
+                guard
+                    .direct_targets
+                    .retain(|t| t.key != live_key && t.index.strong_count() > 0);
             }
         }
         // Box the cold/reconstruct path so callers keep small async state
