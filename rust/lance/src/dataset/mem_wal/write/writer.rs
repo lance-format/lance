@@ -8,9 +8,15 @@ use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use arrow_array::RecordBatch;
-use arrow_schema::Schema as ArrowSchema;
+use arrow_array::cast::AsArray;
+use arrow_array::{
+    Array, ArrayRef, FixedSizeListArray, LargeListArray, ListArray, MapArray, RecordBatch,
+    StructArray,
+};
+use arrow_schema::{DataType, Schema as ArrowSchema};
+use lance_arrow::deepcopy::deep_copy_array_sliced;
 use lance_core::datatypes::Schema;
+use lance_core::memory::{Component, MemoryObserver, register_component};
 use lance_core::{Error, Result};
 use lance_index::mem_wal::ShardManifest;
 use lance_io::object_store::ObjectStore;
@@ -53,7 +59,6 @@ use crate::dataset::mem_wal::wal::{
     BatchDurableWatcher, TriggerIndexApply, TriggerWalFlush, WalAppender, WalFlushFailure,
     WalFlushResult, WalFlushSource, WalFlusher, WalOnlyState, WalRetryConfig, WriterCursors,
 };
-use crate::dataset::write::ExternalBlobMode;
 
 /// Result of a write operation.
 #[derive(Debug)]
@@ -146,6 +151,124 @@ pub(super) fn publish_memory(memory: &ArcSwap<ResidentMemTables>, state: &Writer
         // Oldest first, so the front of the queue is what a waiter parks on.
         oldest_flush: state.frozen_flush_watchers.front().cloned(),
     }));
+}
+
+/// Copy every column of `prepared` into memory of its own when Blob v2
+/// preparation replaced any column.
+///
+/// The columns it keeps, including children reused inside a rebuilt struct or
+/// list, still share memory with the dropped payloads: one IPC message body, or
+/// one owner for buffers imported through the C data interface. The MemTable
+/// would then keep every payload until it flushes. Addresses cannot tell which
+/// buffers share an owner, so every column is copied; batches with nothing
+/// replaced, as in tables without Blob v2 fields, are returned as they are.
+fn own_prepared_columns(input: &RecordBatch, prepared: RecordBatch) -> Result<RecordBatch> {
+    let unchanged = input.num_columns() == prepared.num_columns()
+        && input
+            .columns()
+            .iter()
+            .zip(prepared.columns())
+            .all(|(before, after)| Arc::ptr_eq(before, after));
+    if unchanged {
+        return Ok(prepared);
+    }
+    let columns = prepared
+        .columns()
+        .iter()
+        .map(|column| own_array(column.as_ref()))
+        .collect::<Vec<_>>();
+    Ok(RecordBatch::try_new(prepared.schema(), columns)?)
+}
+
+/// Copy `array`'s rows into new buffers. `MutableArrayData` keeps view arrays
+/// pointing at their source data buffers, so views (also nested) are then
+/// compacted with `gc`, which copies only the bytes each view references.
+/// Dictionary values arrive in their own IPC messages and stay shared.
+fn own_array(array: &dyn Array) -> ArrayRef {
+    compact_views(deep_copy_array_sliced(array))
+}
+
+fn compact_views(array: ArrayRef) -> ArrayRef {
+    if !contains_views(array.data_type()) {
+        return array;
+    }
+    match array.data_type() {
+        DataType::Utf8View => Arc::new(array.as_string_view().gc()),
+        DataType::BinaryView => Arc::new(array.as_binary_view().gc()),
+        DataType::Struct(_) => {
+            let array = array.as_struct();
+            let columns = array.columns().iter().cloned().map(compact_views).collect();
+            Arc::new(StructArray::new(
+                array.fields().clone(),
+                columns,
+                array.nulls().cloned(),
+            ))
+        }
+        DataType::List(field) => {
+            let array = array.as_list::<i32>();
+            let values = compact_views(array.values().clone());
+            Arc::new(ListArray::new(
+                field.clone(),
+                array.offsets().clone(),
+                values,
+                array.nulls().cloned(),
+            ))
+        }
+        DataType::LargeList(field) => {
+            let array = array.as_list::<i64>();
+            let values = compact_views(array.values().clone());
+            Arc::new(LargeListArray::new(
+                field.clone(),
+                array.offsets().clone(),
+                values,
+                array.nulls().cloned(),
+            ))
+        }
+        DataType::FixedSizeList(field, size) => {
+            let array = array.as_fixed_size_list();
+            let values = compact_views(array.values().clone());
+            Arc::new(FixedSizeListArray::new(
+                field.clone(),
+                *size,
+                values,
+                array.nulls().cloned(),
+            ))
+        }
+        DataType::Map(field, ordered) => {
+            let array = array.as_map();
+            let entries = compact_views(Arc::new(array.entries().clone()));
+            Arc::new(MapArray::new(
+                field.clone(),
+                array.offsets().clone(),
+                entries.as_struct().clone(),
+                array.nulls().cloned(),
+                *ordered,
+            ))
+        }
+        _ => array,
+    }
+}
+
+fn contains_views(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Utf8View | DataType::BinaryView => true,
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::Map(field, _) => contains_views(field.data_type()),
+        DataType::Struct(fields) => fields.iter().any(|field| contains_views(field.data_type())),
+        _ => false,
+    }
+}
+
+/// The bytes a MemTable-mode writer holds, for the memory gauges.
+fn memtable_retained_bytes(memory: &ArcSwap<ResidentMemTables>) -> u64 {
+    ShardMemory::retained_in(&memory.load()) as u64
+}
+
+/// The bytes a WAL-only writer holds, for the memory gauges.
+fn wal_queue_bytes(state: &WalOnlyState) -> u64 {
+    state.queue_bytes() as u64
 }
 
 /// ShardWriter state shared across tasks.
@@ -386,6 +509,9 @@ impl SharedWriterState {
         let Some(target) = memtable.target() else {
             return Ok((batches, None, false));
         };
+        // Reject capacity overflow before preparing Blob sidecars: a shared
+        // open pack may already contain payloads from accepted writes.
+        memtable.reserve_dictionary_values(&batches)?;
         let logical_schema = Schema::try_from(schema.storage.as_ref())?;
         let data_dir = target
             .generation_path(&self.base_path, &self.config.dir_id, &self.shard_id)
@@ -398,19 +524,15 @@ impl SharedWriterState {
             .unwrap_or_default();
         let source_store_params = self.config.store_params.clone().unwrap_or_default();
         let new_preprocessor = || {
-            BlobPreprocessor::new(
+            BlobPreprocessor::for_mem_wal(
                 self.object_store.as_ref().clone(),
                 data_dir.clone(),
                 target.data_file_key().to_string(),
                 &logical_schema,
-                None,
-                true,
-                ExternalBlobMode::Reference,
                 source_store_registry,
                 source_store_params,
-                None,
+                memtable.blob_id_allocator(),
             )
-            .map(|preprocessor| preprocessor.for_mem_wal(memtable.blob_id_allocator()))
         };
 
         // A non-durable put becomes visible when its in-memory index apply
@@ -425,7 +547,8 @@ impl SharedWriterState {
             let prepared = async {
                 let mut prepared = Vec::with_capacity(batches.len());
                 for batch in batches {
-                    prepared.push(preprocessor.preprocess_batch(&batch).await?);
+                    let output = preprocessor.preprocess_batch(&batch).await?;
+                    prepared.push(own_prepared_columns(&batch, output)?);
                 }
                 preprocessor.finish().await?;
                 Ok(prepared)
@@ -452,7 +575,8 @@ impl SharedWriterState {
         let prepared = async {
             let mut prepared = Vec::with_capacity(batches.len());
             for batch in batches {
-                prepared.push(preprocessor.preprocess_batch(&batch).await?);
+                let output = preprocessor.preprocess_batch(&batch).await?;
+                prepared.push(own_prepared_columns(&batch, output)?);
             }
             Ok(prepared)
         }
@@ -896,6 +1020,10 @@ impl ShardWriter {
     /// `schema` should carry each field's id under `lance:field_id` in its
     /// field metadata; without them a replayed entry is matched by name, which
     /// a rename loses.
+    ///
+    /// A writer with a memtable is refused with an invalid-input error while
+    /// `LANCE_MEMORY_OBSERVE` holds a value other than a boolean, since none of
+    /// its flushes could run.
     #[instrument(name = "sw_open", level = "info", skip_all, fields(shard_id = %config.shard_id, index_count = index_specs.len()))]
     pub async fn open(
         object_store: Arc<ObjectStore>,
@@ -925,6 +1053,13 @@ impl ShardWriter {
         schema: Arc<ArrowSchema>,
         index_specs: Vec<MemIndexSpec>,
     ) -> Result<Self> {
+        // Every memtable flush checks LANCE_MEMORY_OBSERVE, and the flush
+        // handler gives up on an invalid value for good; refuse the writer
+        // before it claims the shard or accepts a single put instead. A
+        // WAL-only writer flushes no memtable.
+        if config.enable_memtable {
+            MemoryObserver::global()?;
+        }
         if !config.enable_memtable && !index_specs.is_empty() {
             return Err(Error::invalid_input(
                 "indexes require enable_memtable = true; \
@@ -1267,6 +1402,7 @@ impl ShardWriter {
         let initial_covered_wal_entry_position = next_wal_position.saturating_sub(1);
 
         let memory = Arc::new(ArcSwap::<ResidentMemTables>::default());
+        register_component(Component::MemWal, &memory, memtable_retained_bytes);
 
         let state = WriterState {
             memtable,
@@ -1408,6 +1544,7 @@ impl ShardWriter {
         // no-interval); a non-durable writer may pass no interval and rely on
         // the size/close triggers alone.
         let state = Arc::new(WalOnlyState::default());
+        register_component(Component::MemWal, &state, wal_queue_bytes);
 
         // Background WAL flush handler — no MemTable state to consult, so
         // pass `None` for the frozen-vs-active detection; the pending queue and
@@ -1450,6 +1587,12 @@ impl ShardWriter {
     /// All batches are inserted atomically with a single lock acquisition.
     /// This is more efficient than calling put() multiple times for Arrow IPC
     /// streams that contain multiple batches.
+    ///
+    /// In memtable mode, each narrow-key dictionary must fit its declared key
+    /// capacity across the active generation's encoded values (including values
+    /// stored under null keys). An overflowing write is rejected atomically.
+    /// Call [`Self::force_freeze_active`] and retry; if the write alone exceeds
+    /// capacity, split it into smaller writes with a freeze between them.
     ///
     /// # Arguments
     ///

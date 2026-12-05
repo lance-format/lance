@@ -49,7 +49,7 @@ use tracing::{Level, instrument, span};
 pub use lance_index::vector::pq::PQBuildParams;
 use lance_linalg::kernels::normalize_fsl_owned;
 
-use super::VectorIndex;
+use super::{VectorIndex, reject_hamming_metric};
 use crate::Dataset;
 use crate::index::prefilter::PreFilter;
 use crate::index::vector::utils::maybe_sample_training_data;
@@ -93,7 +93,7 @@ async fn read_legacy_index_values(
     let end = offset
         .checked_add(byte_length)
         .ok_or_else(|| Error::index("legacy IVF page offset overflow".to_string()))?;
-    let bytes = reader.get_range(offset..end).await?;
+    let bytes = reader.get_range_u64(offset as u64..end as u64).await?;
     let buffer = if bytes.len() < byte_length {
         arrow_buffer::Buffer::copy_bytes_bytes(bytes, byte_length)
     } else {
@@ -523,7 +523,7 @@ impl VectorIndex for PQIndex {
     }
 
     fn quantizer(&self) -> Quantizer {
-        unimplemented!("only for IVF")
+        Quantizer::Product(self.pq.clone())
     }
 
     fn partition_size(&self, _: usize) -> usize {
@@ -548,7 +548,8 @@ impl VectorIndex for PQIndex {
 /// - `dim`: The dimension of the vectors.
 /// - `metric_type`: The metric type of the vectors.
 /// - `params`: The parameters to train the PQ model.
-/// - `ivf`: If provided, the IVF model to compute the residual for PQ training.
+/// - `ivf`: Optional IVF model for computing residuals. The model must contain nonempty centroids
+///   when training a new codebook.
 pub async fn build_pq_model(
     dataset: &Dataset,
     column: &str,
@@ -569,6 +570,8 @@ pub async fn build_pq_model_in_fragments(
     ivf: Option<&IvfModel>,
     fragment_ids: Option<&[u32]>,
 ) -> Result<ProductQuantizer> {
+    reject_hamming_metric("PQ", metric_type)?;
+
     if let Some(codebook) = &params.codebook {
         let (_, value_type) =
             crate::index::vector::utils::get_vector_type(dataset.schema(), column)?;
@@ -603,6 +606,18 @@ pub async fn build_pq_model_in_fragments(
             ))),
         };
     }
+
+    let ivf_centroids = ivf
+        .map(|model| {
+            model
+                .centroids_array()
+                .filter(|centroids| !centroids.values().is_empty())
+                .ok_or_else(|| {
+                    Error::invalid_input("PQ residual training requires nonempty IVF centroids")
+                })
+        })
+        .transpose()?;
+
     info!(
         "Start to train PQ code: PQ{}, bits={}",
         params.num_sub_vectors, params.num_bits
@@ -634,12 +649,12 @@ pub async fn build_pq_model_in_fragments(
         training_data = normalize_fsl_owned(training_data)?;
     }
 
-    let training_data = if let Some(ivf) = ivf {
+    let training_data = if let Some(centroids) = ivf_centroids {
         // Compute residual for PQ training.
         //
         // TODO: consolidate IVF models to `lance_index`.
         let ivf2 = lance_index::vector::ivf::new_ivf_transformer(
-            ivf.centroids.clone().unwrap(),
+            centroids.clone(),
             MetricType::L2,
             vec![],
         );
@@ -698,6 +713,7 @@ pub(crate) fn build_pq_storage(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 
     use std::collections::HashMap;
     use std::{ops::Range, sync::Mutex};
@@ -790,6 +806,38 @@ mod tests {
         (Dataset::write(batches, test_uri, None).await.unwrap(), fsl)
     }
 
+    #[rstest::rstest]
+    #[case::train_codebook(false)]
+    #[case::supplied_codebook(true)]
+    #[tokio::test]
+    async fn test_pq_model_rejects_hamming(#[case] supplied_codebook: bool) {
+        const DIM: usize = 8;
+        let dataset = lance_datagen::gen_batch()
+            .col(
+                "vector",
+                lance_datagen::array::rand_vec::<Float32Type>((DIM as u32).into()),
+            )
+            .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(16))
+            .await
+            .unwrap();
+
+        let mut params = PQBuildParams::new(2, 4);
+        if supplied_codebook {
+            params.codebook = Some(Arc::new(Float32Array::from(vec![0.0; 16 * DIM])));
+        }
+        let error = build_pq_model(&dataset, "vector", DIM, MetricType::Hamming, &params, None)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(
+            error
+                .to_string()
+                .contains("PQ does not support the hamming metric"),
+            "{error}"
+        );
+    }
+
     #[tokio::test]
     async fn test_build_pq_model_l2() {
         let test_dir = TempStrDir::default();
@@ -823,6 +871,22 @@ mod tests {
             .for_each(|v| {
                 assert!((99.0..121.0).contains(v));
             });
+    }
+
+    #[tokio::test]
+    async fn test_build_pq_model_rejects_empty_ivf_centroids() {
+        let (dataset, vectors) = generate_dataset("memory://", 100.0..120.0).await;
+        let ivf = IvfModel::new(vectors.as_ref().slice(0, 0), None);
+        let params = PQBuildParams::new(16, 8);
+        let err = build_pq_model(&dataset, "vector", DIM, MetricType::L2, &params, Some(&ivf))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, Error::InvalidInput { .. }), "got {err:?}");
+        assert!(
+            err.to_string().contains("nonempty IVF centroids"),
+            "got {err}"
+        );
     }
 
     #[tokio::test]
@@ -864,7 +928,6 @@ mod tests {
         assert_eq!(pq.num_bits, 8);
         assert_eq!(pq.dimension, DIM);
 
-        #[allow(clippy::redundant_clone)]
         let codebook = pq.codebook.clone();
         assert_eq!(codebook.len(), 256);
         codebook
@@ -1053,6 +1116,8 @@ mod tests {
             query_parallelism: DEFAULT_QUERY_PARALLELISM,
             dist_q_c: 0.0,
             approx_mode: Default::default(),
+            segment_ef: Default::default(),
+            rq_graph_scoring: Default::default(),
         };
         let is_empty_threads = Arc::new(Mutex::new(Vec::new()));
         let pre_filter = Arc::new(TestPreFilter::with_thread_capture(

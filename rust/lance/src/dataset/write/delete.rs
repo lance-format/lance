@@ -11,6 +11,7 @@ use crate::{
 use datafusion::logical_expr::Expr;
 use datafusion::scalar::ScalarValue;
 use futures::{StreamExt, TryStreamExt};
+use lance_core::memory::{ObservedOperation, OperationScope};
 use lance_core::{Error, ROW_ID, Result};
 use lance_select::RowAddrTreeMap;
 use lance_table::format::Fragment;
@@ -72,7 +73,7 @@ async fn apply_deletions(
                 if let Some(bitmap) = bitmaps_ref.get(&(fragment_id as u32)) {
                     match fragment.extend_deletions(*bitmap).await {
                         Ok(Some(new_fragment)) => {
-                            Ok(FragmentChange::Modified(Box::new(new_fragment.metadata)))
+                            Ok(FragmentChange::Modified(Box::new(new_fragment.into())))
                         }
                         Ok(None) => Ok(FragmentChange::Removed(fragment_id as u64)),
                         Err(e) => Err(e),
@@ -82,7 +83,7 @@ async fn apply_deletions(
                 }
             }
         })
-        .buffer_unordered(dataset.object_store.io_parallelism());
+        .buffer_unordered(dataset.table_state.object_store.io_parallelism());
 
     while let Some(res) = stream.next().await.transpose()? {
         match res {
@@ -152,7 +153,9 @@ impl DeleteBuilder {
         self
     }
 
-    /// Set the timeout for retry operations
+    /// Set the timeout for retry operations.
+    ///
+    /// A commit that has already started finishes even if this timeout expires.
     pub fn retry_timeout(mut self, timeout: Duration) -> Self {
         self.retry_timeout = timeout;
         self
@@ -160,6 +163,7 @@ impl DeleteBuilder {
 
     /// Execute the delete operation
     pub async fn execute(self) -> Result<DeleteResult> {
+        let scope = OperationScope::start(ObservedOperation::Delete, || None)?;
         let job = DeleteJob {
             dataset: self.dataset.clone(),
             filter: self.filter,
@@ -170,7 +174,9 @@ impl DeleteBuilder {
             retry_timeout: self.retry_timeout,
         };
 
-        execute_with_retry(job, self.dataset, config).await
+        let result = execute_with_retry(job, self.dataset, config, &scope.stages()).await?;
+        scope.finish();
+        Ok(result)
     }
 
     /// Execute the delete operation without committing the transaction.
@@ -200,11 +206,14 @@ impl DeleteBuilder {
     /// # }
     /// ```
     pub async fn execute_uncommitted(self) -> Result<UncommittedDelete> {
+        let scope = OperationScope::start(ObservedOperation::Delete, || None)?;
         let job = DeleteJob {
             dataset: self.dataset,
             filter: self.filter,
         };
+        let stage = scope.stages().start("execute");
         let data = job.execute_impl().await?;
+        stage.complete();
         let DeleteData {
             updated_fragments,
             deleted_fragment_ids,
@@ -216,6 +225,7 @@ impl DeleteBuilder {
             updated_fragments,
             deleted_fragment_ids,
         );
+        scope.finish();
         Ok(UncommittedDelete {
             transaction,
             affected_rows,
@@ -262,7 +272,7 @@ impl DeleteJob {
     }
 }
 
-impl RetryExecutor for DeleteJob {
+impl RetryExecutor<Dataset> for DeleteJob {
     type Data = DeleteData;
     type Result = DeleteResult;
 
@@ -297,18 +307,36 @@ impl RetryExecutor for DeleteJob {
                 ) {
                     // Predicate evaluated to true - delete all fragments
                     let fragments = self.dataset.get_fragments();
-                    let num_deleted_rows: u64 = fragments
-                        .iter()
-                        .map(|f| f.metadata.num_rows().unwrap_or(0) as u64)
-                        .sum();
-                    let deleted_fragment_ids = fragments.iter().map(|f| f.id() as u64).collect();
+                    let trust_metadata = self.dataset.manifest.writer_version.is_some();
+                    let mut deleted_fragment_ids = Vec::with_capacity(fragments.len());
+                    let mut num_deleted_rows = 0_u64;
+                    let mut fragments_to_count = Vec::new();
+                    for fragment in fragments {
+                        deleted_fragment_ids.push(fragment.id() as u64);
+                        if trust_metadata && let Some(rows) = fragment.metadata().num_rows() {
+                            num_deleted_rows += rows as u64;
+                        } else {
+                            fragments_to_count.push(fragment);
+                        }
+                    }
+
+                    // Resolve missing or untrustworthy counts before preparing the transaction.
+                    if !fragments_to_count.is_empty() {
+                        num_deleted_rows = futures::stream::iter(fragments_to_count)
+                            .map(|fragment| async move { fragment.count_rows(None).await })
+                            .buffer_unordered(16)
+                            .try_fold(num_deleted_rows, |total, rows| async move {
+                                Ok(total + rows as u64)
+                            })
+                            .await?;
+                    }
 
                     // When deleting everything, we don't have specific row addresses,
                     // so better not to emit affected rows.
                     (Vec::new(), deleted_fragment_ids, None, num_deleted_rows)
                 } else {
                     // Regular predicate - scan and collect row addresses to delete
-                    let stream = scanner.try_into_stream().await?.into();
+                    let stream = Box::pin(scanner.try_into_stream().await?);
                     let (stream, row_id_rx) = make_rowid_capture_stream(
                         stream,
                         self.dataset.manifest.uses_stable_row_ids(),
@@ -380,9 +408,12 @@ impl RetryExecutor for DeleteJob {
     }
 }
 
-/// Legacy delete function - uses DeleteBuilder with no retries for backwards compatibility
+/// Legacy delete function.
+///
+/// Uses [`DeleteBuilder`]'s default retry settings. On a retryable commit
+/// conflict, the delete re-evaluates the predicate on the latest version of the
+/// same branch.
 pub async fn delete(ds: &mut Dataset, predicate: &str) -> Result<DeleteResult> {
-    // Use DeleteBuilder with 0 retries to maintain backwards compatibility
     let dataset = Arc::new(ds.clone());
     let result = DeleteBuilder::new(dataset, predicate).execute().await?;
 
@@ -397,19 +428,151 @@ mod tests {
     use crate::dataset::{InsertBuilder, UpdateBuilder};
     use crate::dataset::{WriteMode, WriteParams};
     use crate::index::DatasetIndexExt;
-    use crate::utils::test::TestDatasetGenerator;
+    use crate::utils::test::{TestDatasetGenerator, copy_test_data_to_tmp};
     use arrow::array::AsArray;
     use arrow::datatypes::UInt32Type;
-    use arrow_array::{RecordBatch, UInt32Array};
+    use arrow_array::{RecordBatch, UInt32Array, record_batch};
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use futures::TryStreamExt;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_file::version::LanceFileVersion;
     use lance_index::{IndexType, scalar::ScalarIndexParams};
+    use lance_table::io::deletion::relative_deletion_file_path;
     use rstest::rstest;
     use std::collections::HashSet;
     use std::ops::Range;
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn test_delete_true_legacy_fixture() {
+        let tmp_dir = copy_test_data_to_tmp("v0.7.5/with_deletions").unwrap();
+        let mut dataset = Dataset::open(&tmp_dir.path_str()).await.unwrap();
+        assert_eq!(dataset.count_rows(None).await.unwrap(), 90);
+
+        let result = dataset.delete("true").await.unwrap();
+        assert_eq!(dataset.count_rows(None).await.unwrap(), 0);
+        assert_eq!(dataset.delete("true").await.unwrap().num_deleted_rows, 0);
+        assert_eq!(result.num_deleted_rows, 90);
+    }
+
+    #[rstest]
+    #[case::missing_physical_count(None, Some(1), true)]
+    #[case::missing_deletion_count(Some(3), None, true)]
+    #[case::untrusted_physical_count(Some(2), Some(1), false)]
+    #[tokio::test]
+    async fn test_delete_true_staged_fragment_count(
+        #[case] physical_rows: Option<usize>,
+        #[case] num_deleted_rows: Option<usize>,
+        #[case] has_writer_version: bool,
+    ) {
+        let mut dataset = InsertBuilder::new("memory://")
+            .execute(vec![record_batch!(("i", Int32, [1, 2, 3])).unwrap()])
+            .await
+            .unwrap();
+        assert_eq!(dataset.delete("i = 1").await.unwrap().num_deleted_rows, 1);
+        let manifest = Arc::make_mut(&mut dataset.manifest);
+        if !has_writer_version {
+            manifest.writer_version = None;
+        }
+        let fragment = &mut Arc::make_mut(&mut manifest.fragments)[0];
+        fragment.physical_rows = physical_rows;
+        fragment.deletion_file.as_mut().unwrap().num_deleted_rows = num_deleted_rows;
+
+        let version = dataset.version().version;
+        let staged = DeleteBuilder::new(Arc::new(dataset), "true")
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        assert_eq!(staged.num_deleted_rows, 2);
+        assert!(staged.affected_rows.is_none());
+        assert_eq!(staged.transaction.read_version, version);
+        assert!(matches!(
+            staged.transaction.operation,
+            Operation::Delete { updated_fragments, deleted_fragment_ids, predicate }
+                if updated_fragments.is_empty() && deleted_fragment_ids == [0] && predicate == "true"
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_delete_true_count_error_does_not_commit() {
+        let tmp_dir = copy_test_data_to_tmp("v0.7.5/with_deletions").unwrap();
+        let mut dataset = Dataset::open(&tmp_dir.path_str()).await.unwrap();
+        let version = dataset.version().version;
+        let fragment = &dataset.fragments()[0];
+        let relative_path =
+            relative_deletion_file_path(fragment.id, fragment.deletion_file.as_ref().unwrap());
+        std::fs::remove_file(tmp_dir.std_path().join(&relative_path)).unwrap();
+
+        let error = dataset.delete("true").await.unwrap_err();
+        assert!(error.is_not_found(), "{error}");
+        assert!(error.to_string().contains(&relative_path), "{error}");
+        assert_eq!(dataset.latest_version_id().await.unwrap(), version);
+    }
+
+    #[rstest]
+    #[case::missing_physical_count(None)]
+    #[case::contradictory_manifest_counts(Some(3))]
+    #[tokio::test]
+    async fn test_delete_true_invalid_fragment_counts_do_not_commit(
+        #[case] physical_rows: Option<usize>,
+    ) {
+        let tmp_dir = TempStrDir::default();
+        let mut dataset = InsertBuilder::new(tmp_dir.as_str())
+            .execute(vec![record_batch!(("i", Int32, [1, 2, 3])).unwrap()])
+            .await
+            .unwrap();
+        dataset.delete("i = 1").await.unwrap();
+        let version = dataset.version().version;
+        let manifest = Arc::make_mut(&mut dataset.manifest);
+        let fragment = &mut Arc::make_mut(&mut manifest.fragments)[0];
+        fragment.physical_rows = physical_rows;
+        fragment.deletion_file.as_mut().unwrap().num_deleted_rows = Some(4);
+
+        let staged_error = DeleteBuilder::new(Arc::new(dataset.clone()), "true")
+            .execute_uncommitted()
+            .await
+            .unwrap_err();
+        let committed_error = dataset.delete("true").await.unwrap_err();
+        for error in [staged_error, committed_error] {
+            assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("Fragment 0 has 4 deleted rows but only 3 physical rows"),
+                "{error}"
+            );
+        }
+        let reopened = Dataset::open(tmp_dir.as_str()).await.unwrap();
+        assert_eq!(reopened.version().version, version);
+        assert_eq!(reopened.count_rows(None).await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_delete_true_counts_fileless_fragments_in_u64() {
+        let mut dataset = InsertBuilder::new("memory://")
+            .execute(vec![record_batch!(("i", Int32, [1])).unwrap()])
+            .await
+            .unwrap();
+        // Only stage the delete so this tests aggregation without materializing
+        // the rows or computing fragment offsets for a new manifest.
+        Arc::make_mut(&mut dataset.manifest).fragments = Arc::new(
+            [0, 1 << 31, 1 << 31]
+                .into_iter()
+                .enumerate()
+                .map(|(id, rows)| {
+                    let mut fragment = Fragment::new(id as u64);
+                    fragment.physical_rows = Some(rows);
+                    fragment
+                })
+                .collect(),
+        );
+
+        let staged = DeleteBuilder::new(Arc::new(dataset), "true")
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        assert_eq!(staged.num_deleted_rows, 1_u64 << 32);
+    }
 
     #[rstest]
     #[tokio::test]
@@ -466,8 +629,8 @@ mod tests {
         assert_eq!(dataset.count_fragments(), 2);
         assert_eq!(dataset.count_deleted_rows().await.unwrap(), 0);
         assert_eq!(dataset.manifest.max_fragment_id(), Some(1));
-        assert!(fragments[0].metadata.deletion_file.is_none());
-        assert!(fragments[1].metadata.deletion_file.is_none());
+        assert!(fragments[0].metadata().deletion_file.is_none());
+        assert!(fragments[1].metadata().deletion_file.is_none());
 
         // Delete rows
         let result = dataset.delete("i < 10 OR i >= 90").await.unwrap();
@@ -479,11 +642,11 @@ mod tests {
         let fragments = dataset.get_fragments();
         assert_eq!(fragments.len(), 2);
         assert_eq!(dataset.count_fragments(), 2);
-        assert!(fragments[0].metadata.deletion_file.is_some());
-        assert!(fragments[1].metadata.deletion_file.is_some());
+        assert!(fragments[0].metadata().deletion_file.is_some());
+        assert!(fragments[1].metadata().deletion_file.is_some());
         assert_eq!(
             fragments[0]
-                .metadata
+                .metadata()
                 .deletion_file
                 .as_ref()
                 .unwrap()
@@ -492,7 +655,7 @@ mod tests {
         );
         assert_eq!(
             fragments[1]
-                .metadata
+                .metadata()
                 .deletion_file
                 .as_ref()
                 .unwrap()
@@ -517,7 +680,7 @@ mod tests {
             deletion_vector.iter().collect::<HashSet<_>>(),
             (40..50).collect::<HashSet<_>>()
         );
-        let second_deletion_file = fragments[1].metadata.deletion_file.clone().unwrap();
+        let second_deletion_file = fragments[1].metadata().deletion_file.clone().unwrap();
 
         // Delete more rows (only 10 new rows since 0..10 already deleted)
         let result = dataset.delete("i < 20").await.unwrap();
@@ -528,7 +691,7 @@ mod tests {
         assert_eq!(dataset.count_deleted_rows().await.unwrap(), 30);
         let fragments = dataset.get_fragments();
         assert_eq!(fragments.len(), 2);
-        assert!(fragments[0].metadata.deletion_file.is_some());
+        assert!(fragments[0].metadata().deletion_file.is_some());
         let deletion_vector = fragments[0].get_deletion_vector().await.unwrap().unwrap();
         assert_eq!(deletion_vector.len(), 20);
         assert_eq!(
@@ -537,7 +700,7 @@ mod tests {
         );
         // Second deletion vector was not rewritten
         assert_eq!(
-            fragments[1].metadata.deletion_file.as_ref().unwrap(),
+            fragments[1].metadata().deletion_file.as_ref().unwrap(),
             &second_deletion_file
         );
 
@@ -685,7 +848,8 @@ mod tests {
         let initial_version = dataset.version().version;
 
         // Delete with false predicate - should still commit but not delete anything
-        dataset.delete("false").await.unwrap();
+        let result = dataset.delete("false").await.unwrap();
+        assert_eq!(result.num_deleted_rows, 0);
 
         // Verify version incremented (commit happened)
         assert_eq!(dataset.version().version, initial_version + 1);
@@ -694,7 +858,7 @@ mod tests {
         assert_eq!(dataset.count_rows(None).await.unwrap(), 100);
         let fragments = dataset.get_fragments();
         assert_eq!(fragments.len(), 1);
-        assert!(fragments[0].metadata.deletion_file.is_none());
+        assert!(fragments[0].metadata().deletion_file.is_none());
     }
 
     #[tokio::test]
@@ -1034,6 +1198,7 @@ mod tests {
             .await
             .unwrap();
         // All rows should be deleted, including the updated ones
+        assert_eq!(final_result.num_deleted_rows, 100);
         assert_eq!(final_result.new_dataset.count_rows(None).await.unwrap(), 0);
     }
 

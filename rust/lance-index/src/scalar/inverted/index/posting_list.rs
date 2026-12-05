@@ -480,7 +480,6 @@ impl CompressedPostingList {
             .as_binary::<i64>()
             .clone();
         let positions = if let Some(col) = batch.column_by_name(COMPRESSED_POSITION_COL) {
-            let bytes = bytes::Bytes::from(col.as_binary::<i64>().value(0).to_vec());
             let block_offsets = batch[POSITION_BLOCK_OFFSET_COL]
                 .as_list::<i32>()
                 .value(0)
@@ -492,7 +491,11 @@ impl CompressedPostingList {
                     .expect("shared position stream codec metadata should be valid")
             });
             Some(CompressedPositionStorage::SharedStream(
-                SharedPositionStream::new(codec, block_offsets, bytes),
+                SharedPositionStream::from_arrow(
+                    codec,
+                    block_offsets,
+                    col.as_binary::<i64>().clone(),
+                ),
             ))
         } else {
             batch.column_by_name(POSITION_COL).map(|col| {
@@ -676,6 +679,39 @@ impl EncodedBlocks {
             .map(|offset| *offset as usize)
             .unwrap_or(self.bytes.len());
         (start, end)
+    }
+
+    /// A constant shift changes only the first doc id of a full block. The
+    /// sorted doc-id deltas and frequency payload can be copied as encoded.
+    pub(super) fn push_shifted_full_block(
+        &mut self,
+        block: &[u8],
+        doc_id_offset: u32,
+        block_size: usize,
+    ) -> Result<()> {
+        let prefix_len = super::super::encoding::posting_block_score_prefix_len(block_size);
+        let first = block
+            .get(prefix_len..)
+            .and_then(|payload| payload.first_chunk::<4>())
+            .copied()
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| {
+                Error::index(format!(
+                    "compressed posting block too short ({} bytes) for header shift",
+                    block.len()
+                ))
+            })?;
+        let shifted = first.checked_add(doc_id_offset).ok_or_else(|| {
+            Error::index(format!(
+                "posting block first doc id {first} + offset {doc_id_offset} overflows u32"
+            ))
+        })?;
+        let start = self.bytes.len();
+        self.offsets.push(start as u32);
+        self.bytes.extend_from_slice(block);
+        let first_offset = start + prefix_len;
+        self.bytes[first_offset..first_offset + 4].copy_from_slice(&shifted.to_le_bytes());
+        Ok(())
     }
 
     pub(super) fn set_block_score(&mut self, index: usize, score: f32) {

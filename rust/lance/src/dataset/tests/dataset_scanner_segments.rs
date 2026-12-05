@@ -1,34 +1,53 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use arrow::datatypes::Int32Type;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, UInt64Type};
-use arrow_array::{Array, BooleanArray, FixedSizeListArray, Float32Array, Int32Array, RecordBatch};
+use arrow_array::{
+    Array, BooleanArray, FixedSizeListArray, Float32Array, Int32Array, RecordBatch,
+    RecordBatchIterator, StringArray, record_batch,
+};
 use lance_arrow::FixedSizeListArrayExt;
+use lance_core::cache::CacheSnapshotMode;
 use lance_core::{ROW_ADDR, ROW_ID};
 use lance_datagen::{BatchCount, Dimension, RowCount, array, gen_batch};
 use lance_file::version::LanceFileVersion;
 use lance_index::IndexType;
-use lance_index::scalar::FullTextSearchQuery;
-use lance_index::scalar::inverted::DocumentGranularity;
-use lance_index::scalar::inverted::query::PhraseQuery;
+use lance_index::scalar::btree::{BTREE_ROW_ADDR_DOMAIN_VERSION, BTreeParameters};
+use lance_index::scalar::inverted::query::{
+    BooleanQuery, FtsQuery, MatchQuery, MultiMatchQuery, Occur, Operator, PhraseQuery,
+};
+use lance_index::scalar::inverted::{DocumentGranularity, SCORE_COL};
+use lance_index::scalar::{
+    BuiltinIndexType, FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams,
+};
 use lance_index::vector::DIST_COL;
 use lance_index::vector::ivf::IvfBuildParams;
 use lance_index::vector::pq::PQBuildParams;
+use lance_index::vector::sq::builder::SQBuildParams;
+use lance_io::object_store::ObjectStoreParams;
+use lance_io::utils::tracking_store::IOTracker;
 use lance_linalg::distance::{DistanceType, MetricType};
 use lance_table::format::Fragment;
+use lance_table::format::overlay::OverlayCoverage;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 use roaring::RoaringBitmap;
 use rstest::rstest;
 use uuid::Uuid;
 
 use crate::Error;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
-use crate::dataset::scanner::test_dataset::{TestVectorDataset, assert_query_index_field};
+use crate::dataset::scanner::test_dataset::{
+    TestVectorDataset, assert_query_index_field, batch_knn_two_queries,
+};
 use crate::dataset::scanner::{RowAddrMask, RowAddrTreeMap, Scanner};
+use crate::dataset::tests::dataset_index::create_fragmented_fts_index_with_groups;
+use crate::dataset::tests::dataset_overlay_index_masking::commit_overlay;
 use crate::dataset::{Dataset, WriteParams};
 use crate::index::DatasetIndexExt;
 use crate::index::scalar::inverted::fts_index_fragment_bitmap;
@@ -345,6 +364,135 @@ async fn test_full_snapshot_prefilter_execution_metrics(
     }
 }
 
+#[tokio::test]
+async fn test_ann_btree_prefilter_caches_repeated_result() {
+    const ROWS_PER_PAGE: u64 = 8;
+    let mut dataset = gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .col(
+            "vec",
+            array::cycle_vec(array::step::<Float32Type>(), 2.into()),
+        )
+        .into_ram_dataset_with_params(
+            FragmentCount::from(2),
+            FragmentRowCount::from(520),
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                max_rows_per_file: 520,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree).with_params(
+        &serde_json::to_value(BTreeParameters {
+            zone_size: Some(ROWS_PER_PAGE),
+            range_id: None,
+        })
+        .unwrap(),
+    );
+    dataset
+        .create_index(
+            &["id"],
+            IndexType::BTree,
+            Some("id_btree".to_owned()),
+            &params,
+            false,
+        )
+        .await
+        .unwrap();
+    let btree = dataset.load_indices_by_name("id_btree").await.unwrap();
+    assert_eq!(btree.len(), 1);
+    assert_eq!(btree[0].index_version, BTREE_ROW_ADDR_DOMAIN_VERSION as i32);
+    dataset
+        .create_index(
+            &["vec"],
+            IndexType::Vector,
+            None,
+            &VectorIndexParams::ivf_flat(1, MetricType::L2),
+            false,
+        )
+        .await
+        .unwrap();
+
+    let session = dataset.session();
+    let query = Float32Array::from(vec![14.0, 15.0]);
+    let mut previous_output = None;
+    let mut previous_page_lookups = 0;
+    // Visit the same 129-page range three times: observe, admit, reuse.
+    for (hits, misses, entries) in [(0, 1, 0), (0, 2, 1), (1, 2, 1)] {
+        let mut scan = dataset.scan();
+        scan.project(&["id"]).unwrap();
+        scan.filter("id >= 8").unwrap();
+        scan.prefilter(true)
+            .nearest("vec", &query, 10)
+            .unwrap()
+            .nprobes(1)
+            .with_row_id();
+        if misses == 1 {
+            let plan = scan.explain_plan(false).await.unwrap();
+            assert!(
+                plan.contains("ANNIvf") && plan.contains("ScalarIndexQuery"),
+                "{plan}"
+            );
+        }
+        let batch = scan.try_into_batch().await.unwrap();
+        assert_eq!(
+            batch["id"].as_primitive::<Int32Type>().values(),
+            &(8..18).collect::<Vec<_>>()
+        );
+        let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>().values().to_vec();
+        let distance_bits = batch[DIST_COL]
+            .as_primitive::<Float32Type>()
+            .values()
+            .iter()
+            .map(|distance| distance.to_bits())
+            .collect::<Vec<_>>();
+        let output = (row_ids, distance_bits);
+        if let Some(previous) = &previous_output {
+            assert_eq!(&output, previous);
+        }
+        previous_output = Some(output);
+
+        let by_type = session
+            .cache_diagnostics_by_type(CacheSnapshotMode::Refreshed)
+            .await
+            .index
+            .by_type
+            .unwrap();
+        let result = by_type
+            .activity
+            .iter()
+            .find(|item| item.type_name == "BTreeQueryResult")
+            .expect("the predicate must reach result-cache lookup");
+        assert_eq!(
+            (result.activity.hits, result.activity.misses),
+            (hits, misses)
+        );
+        let result_entries = by_type
+            .occupancy
+            .unwrap()
+            .types
+            .iter()
+            .find(|item| item.type_name == "BTreeQueryResult")
+            .map_or(0, |item| item.num_entries);
+        assert_eq!(result_entries, entries);
+
+        let page = by_type
+            .activity
+            .iter()
+            .find(|item| item.type_name == "BTreePage")
+            .unwrap();
+        let page_lookups = page.activity.hits + page.activity.misses;
+        if hits == 0 {
+            assert!(page_lookups - previous_page_lookups >= 128);
+        } else {
+            assert_eq!(page_lookups, previous_page_lookups);
+        }
+        previous_page_lookups = page_lookups;
+    }
+}
+
 fn assert_values_in_range(array: &Int32Array, range: std::ops::Range<i32>, msg: &str) {
     assert!(!array.is_empty(), "Expected some results but got none");
     assert!(
@@ -533,6 +681,116 @@ async fn test_vector_search_fragment_filter_prunes_segment_fanout() {
 
 #[rstest]
 #[tokio::test]
+async fn test_hybrid_prefilter_consumers(
+    #[values(false, true)] stable_row_ids: bool,
+    #[values(false, true)] fast_search: bool,
+    #[values("ann", "batch", "fts")] consumer: &str,
+) {
+    let mut fixture = TestVectorDataset::new(LanceFileVersion::Stable, stable_row_ids)
+        .await
+        .unwrap();
+    fixture.make_scalar_index().await.unwrap();
+    fixture.append_data_with_range(400, 410).await.unwrap();
+    fixture
+        .dataset
+        .create_index(
+            &["vec"],
+            IndexType::Vector,
+            None,
+            &VectorIndexParams::ivf_flat(1, MetricType::L2),
+            true,
+        )
+        .await
+        .unwrap();
+    fixture.make_fts_index().await.unwrap();
+    let mut before_delete = fixture.dataset.scan();
+    before_delete.use_scalar_index(false).with_row_id();
+    before_delete.filter("i >= 250 AND i % 2 = 0").unwrap();
+    before_delete.with_fragments(fixture.dataset.fragments()[1..].to_vec());
+    let before_delete = before_delete.try_into_batch().await.unwrap();
+    let external = lance_select::RowAddrMask::from_allowed(
+        before_delete[ROW_ID]
+            .as_primitive::<UInt64Type>()
+            .values()
+            .iter()
+            .copied()
+            .collect(),
+    );
+    fixture.dataset.delete("i = 252").await.unwrap();
+    let dataset = &fixture.dataset;
+    let mut oracle = dataset.scan();
+    oracle.use_scalar_index(false).with_row_id();
+    oracle
+        .filter(if consumer == "batch" {
+            "i >= 250"
+        } else {
+            "i >= 250 AND i % 2 = 0"
+        })
+        .unwrap();
+    oracle.with_fragments(dataset.fragments()[1..].to_vec());
+    let expected = oracle.try_into_batch().await.unwrap();
+    let mut scanner = dataset.scan();
+    scanner.with_fragments(dataset.fragments()[1..].to_vec());
+    scanner.filter("i >= 250").unwrap().prefilter(true);
+    if consumer != "batch" {
+        scanner.with_row_id_prefilter(external);
+    }
+    scanner.project(&["i"]).unwrap();
+    if fast_search {
+        scanner.fast_search();
+    }
+    if consumer == "fts" {
+        scanner
+            .full_text_search(FullTextSearchQuery::new("s".to_owned()))
+            .unwrap();
+    } else if consumer == "batch" {
+        scanner
+            .nearest("vec", &batch_knn_two_queries().0, 200)
+            .unwrap()
+            .nprobes(1);
+    } else {
+        scanner
+            .nearest("vec", &Float32Array::from(vec![0.0; 32]), 200)
+            .unwrap()
+            .nprobes(1);
+    }
+    let plan = scanner.explain_plan(true).await.unwrap();
+    assert!(plan.contains("PrefilterUnion:"), "{plan}");
+    if consumer == "batch" {
+        assert!(plan.contains("ANNIvfBatch:"), "{plan}");
+    }
+    assert_eq!(
+        plan.contains("projection=[], num_fragments=1"),
+        !fast_search,
+        "{plan}"
+    );
+    let actual = scanner.try_into_batch().await.unwrap();
+    let ids = |batch: &RecordBatch| {
+        batch["i"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+    };
+    let expected: BTreeSet<_> = ids(&expected)
+        .into_iter()
+        .filter(|id| !fast_search || *id < 400)
+        .collect();
+    let actual_ids = ids(&actual);
+    assert_eq!(actual_ids, expected);
+    assert_eq!(
+        actual.num_rows(),
+        expected.len() * if consumer == "batch" { 2 } else { 1 }
+    );
+    assert_eq!(
+        actual_ids.intersection(&expected).count() as f64 / expected.len() as f64,
+        1.0
+    );
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_vector_prefilter_prunes_scalar_segments(
     #[values(false, true)] stable_row_ids: bool,
     #[values(false, true)] explicit_fragments: bool,
@@ -542,6 +800,28 @@ async fn test_vector_prefilter_prunes_scalar_segments(
         .unwrap();
     let vector_segments = test_ds.make_segmented_vector_index().await.unwrap();
     test_ds.make_segmented_scalar_index().await.unwrap();
+    let excluded_segment = test_ds
+        .dataset
+        .load_indices_by_name("i_idx")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|segment| segment.fragment_bitmap.as_ref().unwrap().contains(0))
+        .unwrap();
+    let excluded_path = test_ds
+        .dataset
+        .indices_dir()
+        .join(excluded_segment.uuid.to_string());
+    let tracker = Arc::new(IOTracker::default());
+    test_ds.dataset = crate::dataset::builder::DatasetBuilder::from_uri(test_ds.tmp_dir.as_str())
+        .with_store_params(ObjectStoreParams {
+            object_store_wrapper: Some(tracker.clone()),
+            ..Default::default()
+        })
+        .load()
+        .await
+        .unwrap();
+    tracker.incremental_stats();
     let fragments = test_ds.dataset.fragments();
     let query: Float32Array = (0..32).map(|value| value as f32).collect();
 
@@ -560,6 +840,15 @@ async fn test_vector_prefilter_prunes_scalar_segments(
     scanner.filter("NOT (i < 250)").unwrap();
 
     let analyzed = scanner.analyze_plan().await.unwrap();
+    let stats = tracker.incremental_stats();
+    assert!(
+        !stats
+            .requests
+            .iter()
+            .any(|request| request.path.as_ref().starts_with(excluded_path.as_ref())),
+        "excluded scalar segment was opened: {:?}",
+        stats.requests
+    );
     let scalar_index_node = analyzed
         .lines()
         .find(|line| line.trim_start().starts_with("ScalarIndexQuery:"))
@@ -568,12 +857,15 @@ async fn test_vector_prefilter_prunes_scalar_segments(
         scalar_index_node.contains("indices_loaded=1,"),
         "expected one scalar segment to be loaded, plan was:\n{analyzed}"
     );
-    if explicit_fragments {
-        assert!(
-            analyzed.contains("projection=[], num_fragments=1"),
-            "segment pruning must preserve the FilteredRead row-ID path, plan was:\n{analyzed}"
-        );
-    }
+    assert_eq!(
+        analyzed.contains("PrefilterUnion:"),
+        explicit_fragments,
+        "{analyzed}"
+    );
+    assert!(
+        !analyzed.contains("projection=[], num_fragments=1"),
+        "{analyzed}"
+    );
 
     let actual = scanner.try_into_batch().await.unwrap();
     let actual = actual["i"]
@@ -941,6 +1233,357 @@ async fn test_fts_respects_fragment_list() {
             .unwrap()
             .as_primitive::<Int32Type>();
         assert_eq!(i_array.values(), &[expected_i]);
+    }
+}
+
+/// A full-text query shape a distributed engine may split by fragment.
+#[derive(Clone, Copy, Debug)]
+enum SplitQuery {
+    ExactOr,
+    ExactAnd,
+    /// Fuzziness left to the dataset planner, which resolves it to an exact match.
+    AutoFuzziness,
+    Fuzzy,
+    Phrase,
+    BooleanShould,
+    BooleanMustNot,
+    MultiMatch,
+}
+
+fn text_match(terms: &str, fuzziness: Option<u32>, operator: Operator) -> FtsQuery {
+    MatchQuery::new(terms.to_string())
+        .with_column(Some("text".to_string()))
+        .with_fuzziness(fuzziness)
+        .with_operator(operator)
+        .into()
+}
+
+impl SplitQuery {
+    fn query(self) -> FtsQuery {
+        match self {
+            Self::ExactOr => text_match("grape fig", Some(0), Operator::Or),
+            Self::ExactAnd => text_match("grape fig", Some(0), Operator::And),
+            Self::AutoFuzziness => text_match("grape", None, Operator::Or),
+            Self::Fuzzy => text_match("grap", Some(1), Operator::Or),
+            Self::Phrase => PhraseQuery::new("grape fig".to_string())
+                .with_column(Some("text".to_string()))
+                .into(),
+            Self::BooleanShould => BooleanQuery::new([
+                (Occur::Should, text_match("grape", Some(0), Operator::Or)),
+                (Occur::Should, text_match("honey", Some(0), Operator::Or)),
+            ])
+            .into(),
+            Self::BooleanMustNot => BooleanQuery::new([
+                (Occur::Must, text_match("grape", Some(0), Operator::Or)),
+                (Occur::MustNot, text_match("fig", Some(0), Operator::Or)),
+            ])
+            .into(),
+            Self::MultiMatch => MultiMatchQuery::try_new(
+                "grape".to_string(),
+                vec!["text".to_string(), "title".to_string()],
+            )
+            .unwrap()
+            .into(),
+        }
+    }
+
+    /// Whether the planner scores rows of unindexed fragments against the whole corpus,
+    /// so selecting some of those fragments leaves every score unchanged. Without a data
+    /// overlay, a root Match, exact or fuzzy, and a row-level Phrase are planned that way;
+    /// the Boolean and MultiMatch shapes here are not
+    /// (https://github.com/lance-format/lance/issues/9058).
+    fn has_global_unindexed_corpus(self) -> bool {
+        matches!(
+            self,
+            Self::ExactOr | Self::ExactAnd | Self::AutoFuzziness | Self::Fuzzy | Self::Phrase
+        )
+    }
+}
+
+const SPLIT_ROWS_PER_FRAGMENT: usize = 60;
+
+/// Seeded texts for one fragment, drawn from the first `width` words of a shared
+/// vocabulary so that term statistics differ between fragments. Offset `null_offset`
+/// is null and the offset after it is empty.
+fn split_texts(seed: u64, width: usize, null_offset: usize) -> Vec<Option<String>> {
+    const VOCAB: [&str; 10] = [
+        "apple", "banana", "cherry", "date", "elder", "fig", "grape", "honey", "kiwi", "lemon",
+    ];
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut texts: Vec<Option<String>> = (0..SPLIT_ROWS_PER_FRAGMENT)
+        .map(|_| {
+            let len = rng.random_range(3..13);
+            let words: Vec<_> = (0..len)
+                .map(|_| VOCAB[rng.random_range(0..width)])
+                .collect();
+            Some(words.join(" "))
+        })
+        .collect();
+    texts[null_offset] = None;
+    texts[null_offset + 1] = Some(String::new());
+    texts
+}
+
+/// Six fragments, with two rows deleted after indexing; fragment `i` holds the ids
+/// `60 * i..60 * (i + 1)`. `text` is indexed as the segments {0, 1}, {2} and {3}, then
+/// {4} and {5} unless `has_unindexed_tail` appends those two fragments after indexing.
+/// `title` has one segment over the fragments that exist when it is built, and `id` a
+/// BTree over all six. `has_overlay` rewrites the `text` of three indexed rows.
+async fn split_merge_dataset(
+    has_unindexed_tail: bool,
+    has_overlay: bool,
+    use_stable_row_ids: bool,
+) -> Dataset {
+    // Every width reaches `fig` and `grape`, so every fragment can match every query.
+    const WIDTHS: [usize; 6] = [7, 10, 8, 8, 9, 10];
+    let fragment = |position: usize| {
+        let start = (position * SPLIT_ROWS_PER_FRAGMENT) as i32;
+        // `title` is null at different offsets from `text`, and matches strongly where `text`
+        // is null, so MultiMatch scores rows that only one of its columns matches.
+        let mut title = split_texts(position as u64 + 100, WIDTHS[position], 7);
+        title[3] = Some("grape grape grape".to_string());
+        let batch = record_batch!(
+            (
+                "id",
+                Int32,
+                (start..start + SPLIT_ROWS_PER_FRAGMENT as i32).collect::<Vec<_>>()
+            ),
+            (
+                "text",
+                Utf8,
+                split_texts(position as u64, WIDTHS[position], 3)
+            ),
+            ("title", Utf8, title)
+        )
+        .unwrap();
+        let schema = batch.schema();
+        RecordBatchIterator::new(vec![Ok(batch)], schema)
+    };
+    let indexed_count = if has_unindexed_tail { 4 } else { 6 };
+    let params = WriteParams {
+        enable_stable_row_ids: use_stable_row_ids,
+        ..Default::default()
+    };
+    let mut dataset = Dataset::write(fragment(0), "memory://", Some(params))
+        .await
+        .unwrap();
+    for position in 1..indexed_count {
+        dataset.append(fragment(position), None).await.unwrap();
+    }
+    let fragment_ids: Vec<u32> = dataset.fragments().iter().map(|f| f.id as u32).collect();
+    let mut groups = vec![fragment_ids[..2].to_vec()];
+    groups.extend(fragment_ids[2..].iter().map(|id| vec![*id]));
+    create_fragmented_fts_index_with_groups(&mut dataset, "text", true, groups).await;
+    dataset
+        .create_index(
+            &["title"],
+            IndexType::Inverted,
+            None,
+            &InvertedIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    for position in indexed_count..WIDTHS.len() {
+        dataset.append(fragment(position), None).await.unwrap();
+    }
+    if has_overlay {
+        // Overlay rows in fragments that different subsets of the test select.
+        for (fragment_id, offsets, texts) in [
+            (
+                fragment_ids[0],
+                vec![2, 5],
+                vec!["grape fig grape", "honey grape"],
+            ),
+            (fragment_ids[2], vec![1], vec!["fig grape honey"]),
+        ] {
+            dataset = commit_overlay(
+                dataset,
+                &format!("split_merge_text_overlay_{fragment_id}"),
+                fragment_id as u64,
+                // Field 1 is `text`.
+                &[1],
+                OverlayCoverage::dense(RoaringBitmap::from_iter(offsets)),
+                vec![Arc::new(StringArray::from(texts))],
+            )
+            .await;
+        }
+    }
+    dataset
+        .create_index(
+            &["id"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    dataset.delete("id = 61 OR id = 125").await.unwrap();
+    dataset
+}
+
+/// `(id, _score)` of the rows `query` returns over `fragments`, or over the whole
+/// dataset when `fragments` is `None`.
+async fn split_scores(
+    dataset: &Dataset,
+    query: &FtsQuery,
+    fragments: Option<&[Fragment]>,
+    fast_search: bool,
+    filter: Option<&str>,
+    limit: Option<i64>,
+) -> Vec<(i32, f32)> {
+    let mut scanner = dataset.scan();
+    scanner
+        .project(&["id", SCORE_COL])
+        .unwrap()
+        .full_text_search(FullTextSearchQuery::new_query(query.clone()))
+        .unwrap()
+        .limit(limit, None)
+        .unwrap();
+    if fast_search {
+        scanner.fast_search();
+    }
+    if let Some(filter) = filter {
+        scanner.prefilter(true).filter(filter).unwrap();
+    }
+    if let Some(fragments) = fragments {
+        scanner.with_fragments(fragments.to_vec());
+    }
+    let batch = scanner.try_into_batch().await.unwrap();
+    let ids = batch["id"].as_primitive::<Int32Type>().values();
+    let scores = batch[SCORE_COL].as_primitive::<Float32Type>().values();
+    ids.iter().copied().zip(scores.iter().copied()).collect()
+}
+
+fn top_scores(mut scores: Vec<f32>, k: usize) -> Vec<f32> {
+    scores.sort_by(|a, b| b.total_cmp(a));
+    scores.truncate(k);
+    scores
+}
+
+fn scores_match(actual: &[f32], expected: &[f32]) -> bool {
+    actual.len() == expected.len()
+        && actual
+            .iter()
+            .zip(expected)
+            .all(|(actual, expected)| (actual - expected).abs() < 1e-4)
+}
+
+/// A full-text search split into fragment subsets, each returning its own top k, merges
+/// by `_score` into the top k of one scan over the whole dataset. This is the contract a
+/// distributed engine relies on to search the subsets independently: every row must
+/// score as it does in the whole scan, whatever fragments are selected with it. Filters
+/// run as prefilters; as a postfilter each subset would filter only its own top k.
+#[rstest]
+#[tokio::test]
+async fn test_fts_fragment_split_merges_to_whole_scan_top_k(
+    #[values(
+        SplitQuery::ExactOr,
+        SplitQuery::ExactAnd,
+        SplitQuery::AutoFuzziness,
+        SplitQuery::Fuzzy,
+        SplitQuery::Phrase,
+        SplitQuery::BooleanShould,
+        SplitQuery::BooleanMustNot,
+        SplitQuery::MultiMatch
+    )]
+    shape: SplitQuery,
+    #[values(false, true)] has_unindexed_tail: bool,
+    #[values(false, true)] has_overlay: bool,
+    #[values(false, true)] use_stable_row_ids: bool,
+) {
+    const TOP_K: usize = 5;
+    let dataset = split_merge_dataset(has_unindexed_tail, has_overlay, use_stable_row_ids).await;
+    let query = shape.query();
+    let fragments = dataset.fragments();
+    // The subsets, as fragment positions, split the {0, 1} segment and join fragments of
+    // different segments; with an unindexed tail, {3, 4} also joins an indexed and an
+    // unindexed fragment.
+    let subsets = [0..1, 1..3, 3..5, 5..6];
+    let position = |id: i32| id as usize / SPLIT_ROWS_PER_FRAGMENT;
+    for fast_search in [false, true] {
+        // Fast search scores only committed index segments, so no selection moves a
+        // score. Without it, the unindexed rows of the shapes `has_global_unindexed_corpus`
+        // excludes score with statistics that depend on the selection, and with an
+        // overlay every shape here scores some rows differently depending on the selection
+        // (https://github.com/lance-format/lance/issues/9058).
+        let depends_on_selection =
+            has_overlay || (has_unindexed_tail && !shape.has_global_unindexed_corpus());
+        if !fast_search && depends_on_selection {
+            continue;
+        }
+        // `id < 270` is served by the BTree and ends inside fragment 4.
+        for filter in [None, Some("id % 3 <> 0"), Some("id < 270")] {
+            let context = format!(
+                "{shape:?}, has_unindexed_tail={has_unindexed_tail}, has_overlay={has_overlay}, \
+                 stable_row_ids={use_stable_row_ids}, fast_search={fast_search}, \
+                 filter={filter:?}"
+            );
+            let whole = split_scores(&dataset, &query, None, fast_search, filter, None).await;
+            assert!(
+                whole.len() > TOP_K,
+                "only {} matches: {context}",
+                whole.len()
+            );
+            let whole_scores: HashMap<i32, f32> = whole.iter().copied().collect();
+            let mut merged = Vec::with_capacity(subsets.len() * TOP_K);
+            for positions in subsets.clone() {
+                let rows = split_scores(
+                    &dataset,
+                    &query,
+                    Some(&fragments[positions.clone()]),
+                    fast_search,
+                    filter,
+                    Some(TOP_K as i64),
+                )
+                .await;
+                assert!(
+                    rows.len() <= TOP_K,
+                    "fragments {positions:?} return {} rows for limit {TOP_K}: {context}",
+                    rows.len()
+                );
+                for (id, score) in &rows {
+                    assert!(
+                        positions.contains(&position(*id)),
+                        "row {id} is outside fragments {positions:?}: {context}"
+                    );
+                    let whole_score = whole_scores.get(id).unwrap_or_else(|| {
+                        panic!(
+                            "row {id} from fragments {positions:?} is not in the whole scan: \
+                             {context}"
+                        )
+                    });
+                    assert!(
+                        (score - whole_score).abs() < 1e-4,
+                        "row {id} scores {score} in fragments {positions:?} but {whole_score} \
+                         in the whole scan: {context}"
+                    );
+                }
+                let subset_top = top_scores(rows.iter().map(|(_, score)| *score).collect(), TOP_K);
+                let expected_top = top_scores(
+                    whole
+                        .iter()
+                        .filter(|(id, _)| positions.contains(&position(*id)))
+                        .map(|(_, score)| *score)
+                        .collect(),
+                    TOP_K,
+                );
+                assert!(
+                    scores_match(&subset_top, &expected_top),
+                    "fragments {positions:?} return top {TOP_K} {subset_top:?} but their rows \
+                     in the whole scan are {expected_top:?}: {context}"
+                );
+                merged.extend(subset_top);
+            }
+            let whole_top = top_scores(whole.iter().map(|(_, score)| *score).collect(), TOP_K);
+            let merged_top = top_scores(merged, TOP_K);
+            assert!(
+                scores_match(&merged_top, &whole_top),
+                "merged top {TOP_K} {merged_top:?} differs from the whole scan {whole_top:?}: \
+                 {context}"
+            );
+        }
     }
 }
 
@@ -1676,4 +2319,114 @@ impl FragmentVectorFixture {
         }
         actual["id"].as_primitive::<Int32Type>().values().to_vec()
     }
+}
+
+/// One supplied centroid: no IVF training, so no k-means randomness or minimum
+/// sample size.
+fn one_centroid() -> IvfBuildParams {
+    let centroids = Arc::new(
+        FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0; 4]), 4).unwrap(),
+    );
+    IvfBuildParams::try_with_centroids(1, centroids).unwrap()
+}
+
+/// Segments of index `idx` on `vec` over fragments 0 and 1, the first an L2
+/// IVF_FLAT and the second built with `second`, published without the commit
+/// check, as an earlier release could have left them.
+async fn mixed_vector_segments(second: VectorIndexParams) -> (Dataset, Uuid, Uuid) {
+    let mut dataset = gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .col("vec", array::rand_vec::<Float32Type>(Dimension::from(4)))
+        .into_ram_dataset_with_params(
+            FragmentCount::from(2),
+            FragmentRowCount::from(16),
+            Some(WriteParams {
+                max_rows_per_file: 16,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    let first = VectorIndexParams::with_ivf_flat_params(DistanceType::L2, one_centroid());
+    let mut segments = Vec::with_capacity(2);
+    for (params, fragment) in [(first, 0), (second, 1)] {
+        let segment = dataset
+            .create_index_builder(&["vec"], IndexType::Vector, &params)
+            .name("idx".to_owned())
+            .fragments(vec![fragment])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        segments.push(segment);
+    }
+    let uuids = (segments[0].uuid, segments[1].uuid);
+    crate::index::frag_reuse_reader::tests::persist_fixture(&mut dataset, segments).await;
+    (dataset, uuids.0, uuids.1)
+}
+
+/// Segments of one index that rank by different metrics or index types cannot
+/// answer one search: merging their distances would rank part of the data by
+/// the wrong one.
+#[rstest]
+#[case::metric(
+    VectorIndexParams::with_ivf_flat_params(DistanceType::Dot, one_centroid()),
+    "Dot"
+)]
+#[case::index_type(
+    VectorIndexParams::with_ivf_sq_params(
+        DistanceType::L2,
+        one_centroid(),
+        SQBuildParams::default()
+    ),
+    "IVF_SQ"
+)]
+#[tokio::test]
+async fn test_vector_search_refuses_segments_with_different_contracts(
+    #[case] second_params: VectorIndexParams,
+    #[case] mismatch: &str,
+    #[values(false, true)] batch: bool,
+) {
+    let (dataset, first, second) = mixed_vector_segments(second_params).await;
+    let query = Float32Array::from(vec![0.5; 4]);
+    let queries =
+        FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.5; 8]), 4).unwrap();
+
+    let mut scanner = dataset.scan();
+    if batch {
+        scanner
+            .nearest("vec", &queries, 5)
+            .unwrap()
+            .minimum_nprobes(1)
+            .maximum_nprobes(1);
+    } else {
+        scanner.nearest("vec", &query, 5).unwrap();
+    }
+    let plan = scanner.explain_plan(false).await.unwrap();
+    let node = if batch {
+        "ANNIvfBatch"
+    } else {
+        "ANNIvfPartition"
+    };
+    assert!(plan.contains(node), "{plan}");
+    let err = scanner.try_into_batch().await.unwrap_err();
+    assert!(
+        matches!(err, Error::Index { .. }),
+        "expected an index error, got {err:?}"
+    );
+    let message = err.to_string();
+    for expected in [first.to_string(), second.to_string(), mismatch.to_string()] {
+        assert!(
+            message.contains(&expected),
+            "the error should name {expected}: {message}"
+        );
+    }
+
+    // One segment alone ranks under one contract.
+    let mut scanner = dataset.scan();
+    scanner
+        .nearest("vec", &query, 5)
+        .unwrap()
+        .with_index_segments(vec![first])
+        .unwrap();
+    assert_eq!(scanner.try_into_batch().await.unwrap().num_rows(), 5);
 }

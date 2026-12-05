@@ -5,9 +5,11 @@
 
 use super::*;
 use crate::compression::{
-    BlockDecompressor, create_fixed_width_block_decompressor, field_metadata_params,
+    BlockDecompressor, VariableWidthOffsets, create_fixed_width_block_decompressor,
+    field_metadata_params,
 };
 use crate::data::DictionaryDataBlock;
+use crate::decoder::VariablePageDecodePlan;
 use crate::encodings::physical::checked_fixed_values;
 use crate::encodings::physical::sequence::{BlockCost, select_block_codec};
 use lance_core::utils::tokio::spawn_cpu;
@@ -91,7 +93,7 @@ pub(super) fn encode(
             "Dictionary item encoder returned non-structural metadata",
         ));
     };
-    let planar = crate::format::planar::from_dense_execution(layout)?;
+    let planar = crate::format::planar::from_dense_execution(*layout)?;
     let Some(pb23::ValuePlane {
         codec: Some(pb23::value_plane::Codec::Zipped(mut items)),
     }) = planar.values
@@ -358,7 +360,20 @@ impl StructuralPageScheduler for IndexedScheduler {
                     decoders.push((task.decoder_fut.await?, task.num_rows));
                 }
                 let items = spawn_cpu(move || -> Result<DataBlock> {
-                    let mut builder = DataBlockBuilder::with_capacity_estimate(0);
+                    let mut decoders = decoders.into_iter();
+                    let Some((mut first_decoder, first_count)) = decoders.next() else {
+                        return Ok(DataBlock::AllNull(crate::data::AllNullDataBlock {
+                            num_values: 0,
+                        }));
+                    };
+                    let first = first_decoder.drain(first_count)?.decode()?.data;
+                    if decoders.len() == 0 {
+                        return Ok(first);
+                    }
+                    let estimated_bytes =
+                        first.data_size().saturating_mul(decoders.len() as u64 + 1);
+                    let mut builder = DataBlockBuilder::with_capacity_estimate(estimated_bytes);
+                    builder.append(&first, 0..first.num_values())?;
                     for (mut decoder, count) in decoders {
                         let data = decoder.drain(count)?.decode()?.data;
                         builder.append(&data, 0..data.num_values())?;
@@ -393,29 +408,37 @@ impl StructuralPageDecoder for IndexedDecoder {
             .checked_add(usize_from_u64(count, "Dictionary drain")?)
             .filter(|&end| end <= self.indices.len())
             .ok_or_else(|| Error::invalid_input("Dictionary drain exceeds selected rows"))?;
-        let indices = LanceBuffer::reinterpret_vec(self.indices[self.offset..end].to_vec());
+        let range = self.offset..end;
         self.offset = end;
         Ok(Box::new(IndexedTask {
-            indices,
-            count,
+            indices: self.indices.clone(),
+            range,
             items: self.items.clone(),
         }))
     }
 }
 #[derive(Debug)]
 struct IndexedTask {
-    indices: LanceBuffer,
-    count: u64,
+    indices: Arc<[u32]>,
+    range: Range<usize>,
     items: Arc<DataBlock>,
+}
+impl IndexedTask {
+    fn selected_indices(&self) -> &[u32] {
+        &self.indices[self.range.clone()]
+    }
 }
 impl DecodePageTask for IndexedTask {
     fn decode(self: Box<Self>) -> Result<DecodedPage> {
+        let selected = self.selected_indices();
+        let count = selected.len() as u64;
+        let indices = LanceBuffer::reinterpret_vec(selected.to_vec());
         Ok(DecodedPage {
             data: DataBlock::Dictionary(DictionaryDataBlock::from_parts(
                 FixedWidthDataBlock {
-                    data: self.indices,
+                    data: indices,
                     bits_per_value: 32,
-                    num_values: self.count,
+                    num_values: count,
                     block_info: BlockInfo::new(),
                 },
                 self.items.as_ref().clone(),
@@ -424,9 +447,42 @@ impl DecodePageTask for IndexedTask {
                 None,
                 None,
                 Arc::new([DefinitionInterpretation::AllValidItem]),
-                self.count,
+                count,
             ),
         })
+    }
+
+    fn variable_decode_plan(&self) -> Option<VariablePageDecodePlan> {
+        let DataBlock::VariableWidth(dictionary) = self.items.as_ref() else {
+            return None;
+        };
+        let selected = self.selected_indices();
+        let decompressed_bytes = dictionary.selected_data_len(selected)?;
+        Some(VariablePageDecodePlan {
+            num_values: selected.len() as u64,
+            decompressed_bytes,
+            bits_per_offset: dictionary.bits_per_offset,
+        })
+    }
+
+    fn decode_variable_into(
+        self: Box<Self>,
+        out_data: &mut Vec<u8>,
+        out_offsets: &mut VariableWidthOffsets,
+    ) -> Result<RepDefUnraveler> {
+        let DataBlock::VariableWidth(dictionary) = self.items.as_ref() else {
+            return Err(Error::internal(
+                "Cannot bridge non-variable-width indexed dictionary values",
+            ));
+        };
+        let selected = self.selected_indices();
+        dictionary.append_selected_variable(selected, out_data, out_offsets)?;
+        Ok(RepDefUnraveler::new(
+            None,
+            None,
+            Arc::new([DefinitionInterpretation::AllValidItem]),
+            selected.len() as u64,
+        ))
     }
 }
 
@@ -479,7 +535,7 @@ impl EncodingsIo for DictionaryItemsIo {
         let io = self.inner.clone();
         // Cache lookup is asynchronous, but reads must start during scheduling.
         // Waiting for a decoder to poll this future serializes sibling pages.
-        tokio::spawn(async move {
+        lance_core::utils::tokio::spawn(async move {
             let mut output = vec![None; ranges.len()];
             let mut misses = Vec::new();
             for (position, range) in ranges.into_iter().enumerate() {

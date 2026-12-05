@@ -1,0 +1,382 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use arrow_schema::DataType;
+use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache};
+use lance_core::{Error, Result};
+use lance_table::format::{IndexMetadata, Manifest};
+use lance_table::io::manifest::read_manifest_indexes;
+use lance_table::system_index::frag_reuse::{
+    CompactFragReuseIndex, FRAG_REUSE_INDEX_NAME, metadata::is_tagged,
+};
+use lance_table::system_index::is_system_index;
+use lance_table::transaction::{Operation, action::Action};
+
+use crate::caches::{DerivedIndexListingKey, FragReuseIndexKey, IndexMetadataKey};
+use crate::frag_reuse::{load_frag_reuse_index_details, v0_cache_identity};
+use crate::{Table, TableState};
+
+use super::CommitIndexHook;
+
+impl TableState {
+    /// Read raw index entries from the physical manifest selected by this handle.
+    #[doc(hidden)]
+    pub async fn read_index_metadata(
+        &self,
+        manifest: &Arc<Manifest>,
+    ) -> Result<Vec<IndexMetadata>> {
+        if let Some(binding) = self.selected_manifest(manifest) {
+            Box::pin(binding.read_indices(self, manifest)).await
+        } else {
+            read_manifest_indexes(&self.object_store, &self.manifest_location, manifest).await
+        }
+    }
+
+    /// Scope index listings and query plans to the selected manifest.
+    /// A tag without a generation token must derive these privately: identical
+    /// index bytes may have different feature flags or fragment coverage.
+    #[doc(hidden)]
+    pub fn index_listing_cache<'a>(
+        &self,
+        manifest: &Arc<Manifest>,
+        parent: &'a LanceCache,
+    ) -> Option<Cow<'a, LanceCache>> {
+        match self.selected_manifest(manifest) {
+            Some(_) => self.manifest_location.e_tag.as_ref().map(|etag| {
+                Cow::Owned(crate::manifest::TaggedManifest::index_cache(
+                    parent,
+                    &self.object_store,
+                    &self.manifest_location,
+                    etag,
+                ))
+            }),
+            None => Some(Cow::Borrowed(parent)),
+        }
+    }
+}
+
+impl Table {
+    /// Read every index entry stored in this snapshot's manifest, including
+    /// entries for unknown index implementations and opaque system metadata.
+    ///
+    /// This listing retains the stored coverage. A legacy fragment-reuse
+    /// history can translate that coverage to different fragment IDs.
+    pub async fn load_index_metadata(&self) -> Result<Arc<Vec<IndexMetadata>>> {
+        let load = || async {
+            let indices = self.state.read_index_metadata(&self.manifest).await?;
+            // The section is read from the manifest path, which a recreated
+            // branch reuses at the same version. Check after the read so a
+            // listing from another incarnation is never published or cached.
+            self.view().ensure_branch_exists().await?;
+            self.state
+                .session
+                .observe_index_metadata(&self.manifest, &indices);
+            Ok(indices)
+        };
+        if let Some(cache) = self.index_listing_cache() {
+            cache
+                .get_or_insert_with_key(self.index_metadata_key(), load)
+                .await
+        } else {
+            Ok(Arc::new(load().await?))
+        }
+    }
+
+    pub(crate) fn index_metadata_key(&self) -> IndexMetadataKey<'_> {
+        IndexMetadataKey {
+            version: self.manifest.version,
+            store_identity: &self.state.object_store.store_prefix,
+            e_tag: self.state.manifest_location.e_tag.as_deref(),
+        }
+    }
+
+    fn index_listing_cache(&self) -> Option<Cow<'_, LanceCache>> {
+        self.state.manifest_location.e_tag.as_ref()?;
+        self.state
+            .index_listing_cache(&self.manifest, self.index_cache())
+    }
+}
+
+struct InferredIndexListingKey<'a> {
+    snapshot: DerivedIndexListingKey<'a>,
+    namespace: &'static str,
+}
+
+impl CacheKey for InferredIndexListingKey<'_> {
+    type ValueType = Vec<IndexMetadata>;
+
+    fn key(&self) -> Cow<'_, str> {
+        Cow::Owned(format!("{}/{}", self.namespace, self.snapshot.key()))
+    }
+
+    fn type_name() -> &'static str {
+        "InferredIndexListing"
+    }
+
+    fn schema() -> CacheKeySchema {
+        CacheKeySchema::new("lance.index.inferred-listing", 1)
+    }
+
+    fn write_key(&self, builder: &mut KeyBuilder) {
+        builder.write_str(self.namespace);
+        self.snapshot.write_key(builder);
+    }
+}
+
+/// The complete index listing for commit bookkeeping. Version-zero FRI
+/// coverage is translated, and tagged histories retain their stored provenance.
+/// Query-time filters and coverage projections must never seed a commit.
+pub async fn load_all_indices(
+    table: &Table,
+    hook: Option<&dyn CommitIndexHook>,
+) -> Result<Arc<Vec<IndexMetadata>>> {
+    let raw = table.load_index_metadata().await?;
+    load_all_indices_from_metadata(table, raw, hook).await
+}
+
+/// Derive the commit listing from raw metadata already loaded for this table snapshot.
+pub async fn load_all_indices_from_metadata(
+    table: &Table,
+    raw: Arc<Vec<IndexMetadata>>,
+    hook: Option<&dyn CommitIndexHook>,
+) -> Result<Arc<Vec<IndexMetadata>>> {
+    let metadata_key = table.index_metadata_key();
+    let key = DerivedIndexListingKey {
+        version: metadata_key.version,
+        store_identity: metadata_key.store_identity,
+        e_tag: metadata_key.e_tag,
+    };
+    let mut indices = listing_with_v0_coverage(table, raw, key).await?;
+    if let Some(hook) = hook
+        && indices
+            .iter()
+            .any(|index| hook.needs_legacy_details(table, index))
+    {
+        let cached_listing = hook
+            .legacy_details_cache_namespace()
+            .zip(table.index_listing_cache())
+            .map(|(namespace, cache)| {
+                (
+                    cache,
+                    InferredIndexListingKey {
+                        snapshot: key,
+                        namespace,
+                    },
+                )
+            });
+        if let Some((cache, key)) = &cached_listing
+            && let Some(cached) = cache.get_with_key(key).await
+        {
+            indices = cached;
+            if !indices
+                .iter()
+                .any(|index| hook.needs_legacy_details(table, index))
+            {
+                return Ok(indices);
+            }
+        }
+        let mut inferred = indices.as_ref().clone();
+        hook.infer_legacy_details(table, &mut inferred).await;
+        if inferred != *indices {
+            indices = Arc::new(inferred);
+            // Keep partial results while retrying unreadable entries on the
+            // next read. The raw listing retains the manifest's original Any.
+            if let Some((cache, key)) = cached_listing {
+                cache.insert_with_key(&key, indices.clone()).await;
+            }
+        }
+    }
+    Ok(indices)
+}
+
+pub async fn open_v0_frag_reuse_index(
+    table: &Table,
+    entry: &IndexMetadata,
+) -> Result<Arc<CompactFragReuseIndex>> {
+    let identity = v0_cache_identity(&table.manifest, entry);
+    table
+        .index_cache()
+        .get_or_insert_with_key(FragReuseIndexKey { uuid: &identity }, || async {
+            let details = load_frag_reuse_index_details(table, entry).await?;
+            CompactFragReuseIndex::try_new(entry.uuid, Arc::unwrap_or_clone(details))
+        })
+        .await
+}
+
+async fn listing_with_v0_coverage(
+    table: &Table,
+    raw: Arc<Vec<IndexMetadata>>,
+    key: DerivedIndexListingKey<'_>,
+) -> Result<Arc<Vec<IndexMetadata>>> {
+    let mut entries = raw
+        .iter()
+        .filter(|index| index.name == FRAG_REUSE_INDEX_NAME);
+    let Some(fri) = entries.next() else {
+        return Ok(raw);
+    };
+    if is_tagged(fri) || entries.clone().any(is_tagged) {
+        if entries.next().is_some() {
+            return Err(Error::corrupt_file_named(
+                "FRI metadata",
+                "tagged history requires a single FRI entry",
+            ));
+        }
+        return Ok(raw);
+    }
+    let cache = table.index_listing_cache();
+    if let Some(cache) = &cache
+        && let Some(cached) = cache.get_with_key(&key).await
+    {
+        return Ok(cached);
+    }
+    let history = open_v0_frag_reuse_index(table, fri).await?;
+    let mut remapped = raw.as_ref().clone();
+    for index in &mut remapped {
+        if let Some(bitmap) = &mut index.fragment_bitmap {
+            history.remap_fragment_bitmap(bitmap)?;
+        }
+    }
+    let remapped = Arc::new(remapped);
+    if let Some(cache) = cache {
+        cache.insert_with_key(&key, remapped.clone()).await;
+    }
+    Ok(remapped)
+}
+
+/// Metadata-only operations can publish the original entries when no user
+/// index implementation is present. Coverage-sensitive operations still use
+/// the version-zero FRI projection.
+pub(super) async fn load_attempt_indices(
+    table: &Table,
+    operation: &Operation,
+    hook: Option<&dyn CommitIndexHook>,
+) -> Result<Arc<Vec<IndexMetadata>>> {
+    if hook.is_none()
+        && matches!(
+            operation,
+            Operation::Append { .. }
+                | Operation::ReserveFragments { .. }
+                | Operation::UpdateConfig { .. }
+                | Operation::UpdateBases { .. }
+                | Operation::UpdateMemWalState { .. }
+        )
+    {
+        table.load_index_metadata().await
+    } else {
+        load_all_indices(table, hook).await
+    }
+}
+
+pub fn index_usability(hook: Option<&dyn CommitIndexHook>) -> fn(&IndexMetadata) -> bool {
+    // Every segment's provenance can pin history. Without an index reader,
+    // no user segment can prove direct coverage that releases that history.
+    hook.map_or(is_system_index, |hook| hook.usability_predicate())
+}
+
+pub(super) async fn validate_new_segments(
+    hook: Option<&dyn CommitIndexHook>,
+    table: &Table,
+    operation: &Operation,
+    candidate: &Manifest,
+    indices: &[IndexMetadata],
+) -> Result<()> {
+    if let Some(hook) = hook {
+        return hook
+            .validate_new_segments(table, operation, candidate, indices)
+            .await;
+    }
+    let added_names: BTreeSet<_> = match operation {
+        Operation::CreateIndex { new_indices, .. } => new_indices
+            .iter()
+            .filter(|index| !is_system_index(index))
+            .map(|index| index.name.as_str())
+            .collect(),
+        Operation::CompositeOperation(composite) => composite
+            .iter_actions()
+            .filter_map(|action| match action {
+                Action::AddIndexSegment(index) => Some(index.name.as_str()),
+                _ => None,
+            })
+            .collect(),
+        _ => return Ok(()),
+    };
+    for name in added_names {
+        let mut segments = indices.iter().filter(|index| index.name == name);
+        if segments.clone().count() > 1
+            && segments.any(|index| {
+                index
+                    .fields
+                    .first()
+                    .and_then(|&id| candidate.schema.field_by_id(id))
+                    .is_some_and(|field| match field.data_type() {
+                        DataType::FixedSizeList(_, _) => true,
+                        DataType::List(inner) => {
+                            matches!(inner.data_type(), DataType::FixedSizeList(_, _))
+                        }
+                        _ => false,
+                    })
+            })
+        {
+            return Err(Error::not_supported(format!(
+                "Cannot validate the files of multiple segments of index '{name}' without a commit index hook"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TableBuilder;
+
+    #[rstest::rstest]
+    #[case::raw(false)]
+    #[case::derived(true)]
+    #[tokio::test]
+    async fn index_listing_does_not_reuse_cache_without_generation(#[case] is_derived: bool) {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test_data/fri_straddle_pre_6610/fri_straddle_dataset");
+        let mut table = TableBuilder::from_uri(path.to_str().unwrap())
+            .load()
+            .await
+            .unwrap();
+        table.state.manifest_location.e_tag = None;
+        let raw = table.load_index_metadata().await.unwrap();
+        assert!(
+            raw.iter()
+                .any(|index| { index.name == FRAG_REUSE_INDEX_NAME && index.index_version == 0 })
+        );
+        // An earlier incarnation at this URI/version left an empty listing.
+        let actual = if is_derived {
+            let key = DerivedIndexListingKey {
+                version: table.version_id(),
+                store_identity: &table.state.object_store.store_prefix,
+                e_tag: None,
+            };
+            table
+                .index_cache()
+                .insert_with_key(&key, Arc::new(Vec::new()))
+                .await;
+            listing_with_v0_coverage(&table, raw.clone(), key)
+                .await
+                .unwrap()
+        } else {
+            table
+                .index_cache()
+                .insert_with_key(&table.index_metadata_key(), Arc::new(Vec::new()))
+                .await;
+            table.load_index_metadata().await.unwrap()
+        };
+        assert_eq!(actual.len(), raw.len());
+        assert!(
+            actual
+                .iter()
+                .any(|index| index.name == FRAG_REUSE_INDEX_NAME)
+        );
+    }
+}

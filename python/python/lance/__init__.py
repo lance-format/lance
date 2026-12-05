@@ -28,6 +28,8 @@ from .blob import (
     PackedBlobWriter,
     blob_array,
     blob_field,
+    read_blob_file_ranges,
+    read_blob_files,
 )
 from .dataset import (
     LanceDataset,
@@ -89,6 +91,8 @@ __all__ = [
     "BlobDescriptor",
     "blob_array",
     "blob_field",
+    "read_blob_files",
+    "read_blob_file_ranges",
     "CleanupCandidateFile",
     "CleanupExplanation",
     "CleanupReferencedBranch",
@@ -139,6 +143,29 @@ __all__ = [
     "ShardingSpec",
     "evaluate_sharding_spec",
 ]
+
+
+def _latest_version_before(ds, ts_cutoff, is_aware):
+    """Return the newest version whose timestamp is earlier than the cutoff.
+
+    A recent cutoff is answered from the newest page of versions. On a miss the
+    whole history is listed once; continuing by offset would skip the answer if
+    cleanup removed versions between two calls. The largest matching version is
+    returned whatever the order of the timestamps.
+    """
+
+    def older(version):
+        # Version timestamps are naive local times. An aware cutoff is compared
+        # as an instant, which their fold keeps exact even in a repeated hour.
+        ts = version["timestamp"].astimezone() if is_aware else version["timestamp"]
+        return ts < ts_cutoff
+
+    page_size = 16
+    newest = ds.versions(limit=page_size, descending=True)
+    matches = [v["version"] for v in newest if older(v)]
+    if not matches and len(newest) == page_size:
+        matches = [v["version"] for v in ds.versions() if older(v)]
+    return max(matches, default=None)
 
 
 def dataset(
@@ -332,10 +359,10 @@ def dataset(
     )
     if version is None and asof is not None:
         ts_cutoff = sanitize_ts(asof)
-        ver_cutoff = max(
-            [v["version"] for v in ds.versions() if v["timestamp"] < ts_cutoff],
-            default=None,
-        )
+        # A tzinfo whose utcoffset() is None does not make the cutoff aware:
+        # Python still compares such datetimes as naive local times.
+        is_aware = ts_cutoff.utcoffset() is not None
+        ver_cutoff = _latest_version_before(ds, ts_cutoff, is_aware)
         if ver_cutoff is None:
             raise ValueError(
                 f"{ts_cutoff} is earlier than the first version of this dataset"

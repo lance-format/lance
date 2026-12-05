@@ -1,0 +1,1093 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! Batch KNN with adaptive nprobes: the shared-scan path must match single-query search.
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+
+use arrow::datatypes::Int32Type;
+use arrow_array::cast::AsArray;
+use arrow_array::types::Float32Type;
+use arrow_array::{Array, BooleanArray, FixedSizeListArray, Float32Array, RecordBatch};
+use datafusion::common::tree_node::TreeNode;
+use datafusion::physical_plan::sorts::sort::SortExec;
+use futures::TryStreamExt;
+use lance_arrow::FixedSizeListArrayExt;
+use lance_datafusion::exec::{ExecutionSummaryCounts, execute_plan};
+use lance_datafusion::utils::INDEX_SEGMENTS_SKIPPED_METRIC;
+use lance_datagen::{BatchCount, Dimension, RowCount, array, gen_batch};
+use lance_index::IndexType;
+use lance_index::optimize::OptimizeOptions;
+use lance_index::scalar::ScalarIndexParams;
+use lance_index::vector::ApproxMode;
+use lance_index::vector::DIST_COL;
+use lance_index::vector::bq::{RQBuildParams, RQRotationType};
+use lance_index::vector::ivf::IvfBuildParams;
+use lance_index::vector::sq::builder::SQBuildParams;
+use lance_linalg::distance::MetricType;
+use rstest::rstest;
+
+use crate::dataset::scanner::Scanner;
+use crate::dataset::scanner::test_dataset::assert_query_index_field;
+use crate::dataset::{Dataset, WriteParams};
+use crate::index::DatasetIndexExt;
+use crate::index::vector::VectorIndexParams;
+use crate::io::exec::{ANNIvfSubIndexExec, QUERY_INDEX_COL};
+use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
+
+const ADAPTIVE_DIM: usize = 8;
+
+const ADAPTIVE_QUERIES: usize = 6;
+
+/// 2,000 random vectors over 4 fragments with a 16-partition index, enough
+/// partitions for the adaptive budget and late search to diverge from a
+/// fixed probe count. With `is_multi_delta`, 500 more rows are appended and
+/// indexed as a second delta.
+async fn adaptive_batch_dataset(
+    index_type: &str,
+    is_multi_delta: bool,
+    metric: MetricType,
+) -> Dataset {
+    let mut dataset = gen_batch()
+        .col("i", array::step::<Int32Type>())
+        .col(
+            "vec",
+            array::rand_vec::<Float32Type>(Dimension::from(ADAPTIVE_DIM as u32)),
+        )
+        .into_ram_dataset(FragmentCount::from(4), FragmentRowCount::from(500))
+        .await
+        .unwrap();
+    let params = match index_type {
+        "IVF_FLAT" => VectorIndexParams::ivf_flat(16, metric),
+        "IVF_PQ" => VectorIndexParams::ivf_pq(16, 8, 4, metric, 10),
+        "IVF_SQ" => VectorIndexParams::with_ivf_sq_params(
+            metric,
+            IvfBuildParams::new(16),
+            SQBuildParams::default(),
+        ),
+        "IVF_RQ" => VectorIndexParams::ivf_rq(16, 8, metric),
+        other => panic!("unsupported index type {other}"),
+    };
+    dataset
+        .create_index(
+            &["vec"],
+            IndexType::Vector,
+            Some("idx".into()),
+            &params,
+            true,
+        )
+        .await
+        .unwrap();
+    if is_multi_delta {
+        let extra = gen_batch()
+            .col("i", array::step_custom::<Int32Type>(2000, 1))
+            .col(
+                "vec",
+                array::rand_vec::<Float32Type>(Dimension::from(ADAPTIVE_DIM as u32)),
+            )
+            .into_reader_rows(RowCount::from(500), BatchCount::from(1));
+        dataset.append(extra, None).await.unwrap();
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        assert!(dataset.load_indices_by_name("idx").await.unwrap().len() >= 2);
+    }
+    dataset
+}
+
+/// The first `ADAPTIVE_QUERIES` stored vectors, shifted slightly so each
+/// query is near (but not exactly on) an indexed row.
+async fn adaptive_batch_queries(dataset: &Dataset) -> Vec<f32> {
+    let batch = dataset
+        .scan()
+        .project(&["vec"])
+        .unwrap()
+        .limit(Some(ADAPTIVE_QUERIES as i64), None)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    batch["vec"]
+        .as_fixed_size_list()
+        .values()
+        .as_primitive::<Float32Type>()
+        .values()
+        .iter()
+        .map(|v| v + 0.01)
+        .collect()
+}
+
+fn configure_adaptive_scan(
+    scan: &mut Scanner,
+    query: &dyn Array,
+    k: usize,
+    filter: Option<&str>,
+    maximum_nprobes: Option<usize>,
+    use_index: bool,
+) {
+    scan.nearest("vec", query, k).unwrap();
+    scan.use_index(use_index);
+    scan.minimum_nprobes(1);
+    if let Some(maximum) = maximum_nprobes {
+        scan.maximum_nprobes(maximum);
+    }
+    if let Some(filter) = filter {
+        scan.filter(filter).unwrap();
+        scan.prefilter(true);
+    }
+    scan.project(&["i"]).unwrap();
+}
+
+fn rows_for_query(batch: &RecordBatch, query_index: usize) -> RecordBatch {
+    let mask = BooleanArray::from_iter(
+        batch[QUERY_INDEX_COL]
+            .as_primitive::<Int32Type>()
+            .iter()
+            .map(|value| value.map(|value| value == query_index as i32)),
+    );
+    arrow::compute::filter_record_batch(batch, &mask).unwrap()
+}
+
+fn narrow_filtered_rq_scan(dataset: &Dataset, k: usize) -> Scanner {
+    let query = Float32Array::from(vec![0.5; ADAPTIVE_DIM]);
+    let mut scan = dataset.scan();
+    scan.nearest("vec", &query, k).unwrap();
+    scan.nprobes(16).approx_mode(ApproxMode::Accurate);
+    scan.with_row_id().project::<&str>(&[]).unwrap();
+    scan.filter("i < 80").unwrap().prefilter(true);
+    scan
+}
+
+#[tokio::test]
+async fn test_narrow_filtered_ivf_rq_exposes_sort_to_external_optimizers() {
+    let dataset = adaptive_batch_dataset("IVF_RQ", false, MetricType::L2).await;
+    let plan = narrow_filtered_rq_scan(&dataset, 250_000)
+        .create_plan()
+        .await
+        .unwrap();
+    // Sophon's UseRemoteAnn locates this parent/child pair.
+    assert!(
+        plan.exists(
+            |node| Ok(node.downcast_ref::<SortExec>().is_some_and(|sort| {
+                sort.fetch() == Some(250_000)
+                    && sort.input().downcast_ref::<ANNIvfSubIndexExec>().is_some()
+            }))
+        )
+        .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn test_narrow_filtered_ivf_rq_uses_ordered_block_selection() {
+    let dataset = adaptive_batch_dataset("IVF_RQ", false, MetricType::L2).await;
+    let scanner = |k| narrow_filtered_rq_scan(&dataset, k);
+    let mut large = scanner(250_000);
+    large.batch_size(16);
+    let batches = large
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert!(batches.iter().all(|batch| batch.num_rows() <= 16));
+    assert!(
+        large
+            .explain_plan(false)
+            .await
+            .unwrap()
+            .contains("OrderedAnnTopK")
+    );
+    let stock = execute_plan(
+        large.create_plan().await.unwrap(),
+        large.execution_options(),
+    )
+    .unwrap()
+    .try_collect::<Vec<_>>()
+    .await
+    .unwrap();
+    let schema = large.schema().await.unwrap();
+    let expected = arrow::compute::concat_batches(&schema, &stock).unwrap();
+    let page = arrow::compute::concat_batches(&schema, &batches).unwrap();
+    assert_eq!(page.num_rows(), 80);
+    assert_eq!(page, expected);
+    let small = scanner(80);
+    assert!(
+        !small
+            .explain_plan(false)
+            .await
+            .unwrap()
+            .contains("OrderedAnnTopK")
+    );
+
+    let mut refined = scanner(250_000);
+    refined.refine(2);
+    assert!(
+        !refined
+            .explain_plan(false)
+            .await
+            .unwrap()
+            .contains("OrderedAnnTopK")
+    );
+    let mut wide = scanner(250_000);
+    wide.project(&["i"]).unwrap();
+    assert!(
+        !wide
+            .explain_plan(false)
+            .await
+            .unwrap()
+            .contains("OrderedAnnTopK")
+    );
+}
+
+#[tokio::test]
+async fn test_ivf_rq_adaptive_range_and_unindexed_tail() {
+    const DIM: usize = 32;
+    fn vectors(angles: impl IntoIterator<Item = f32>) -> FixedSizeListArray {
+        let values = angles.into_iter().flat_map(|angle| {
+            let mut vector = [0.0; DIM];
+            (vector[1], vector[0]) = angle.sin_cos();
+            vector
+        });
+        FixedSizeListArray::try_new_from_values(Float32Array::from_iter_values(values), DIM as i32)
+            .unwrap()
+    }
+
+    fn batch(ids: Vec<i32>, angles: impl IntoIterator<Item = f32>) -> RecordBatch {
+        use arrow_array::{ArrayRef, Int32Array};
+        RecordBatch::try_from_iter([
+            ("i", Arc::new(Int32Array::from(ids)) as ArrayRef),
+            ("vec", Arc::new(vectors(angles))),
+        ])
+        .unwrap()
+    }
+
+    fn scores(batch: &RecordBatch) -> Vec<(i32, f32)> {
+        batch["i"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .copied()
+            .zip(
+                batch[DIST_COL]
+                    .as_primitive::<Float32Type>()
+                    .values()
+                    .iter()
+                    .copied(),
+            )
+            .collect()
+    }
+
+    let rows = batch(
+        (0..64).collect(),
+        [0.2, 0.9, 1.4, 0.03]
+            .into_iter()
+            .chain((4..64).map(|i| if i % 2 == 0 { 0.3 } else { 1.1 })),
+    );
+    let mut dataset = Dataset::write(
+        arrow_array::RecordBatchIterator::new([Ok(rows.clone())], rows.schema()),
+        "memory://",
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let mut ivf = IvfBuildParams::new(2);
+    ivf.centroids = Some(Arc::new(vectors([0.0, 1.5])));
+    dataset
+        .create_index(
+            &["vec"],
+            IndexType::Vector,
+            Some("ivf_rq".into()),
+            &VectorIndexParams::with_ivf_rq_params(
+                MetricType::Cosine,
+                ivf,
+                RQBuildParams::with_rotation_type(8, RQRotationType::Fast),
+            ),
+            true,
+        )
+        .await
+        .unwrap();
+    let query = vectors([0.0]).value(0);
+    let scanner = |dataset: &Dataset, k, filter| {
+        let mut scan = dataset.scan();
+        configure_adaptive_scan(&mut scan, query.as_ref(), k, Some(filter), Some(2), true);
+        scan.search_effort(0.0).unwrap();
+        scan.approx_mode(ApproxMode::Accurate);
+        scan
+    };
+
+    let mut exhaustive = scanner(&dataset, 4, "i < 4");
+    exhaustive.minimum_nprobes(2).fast_search();
+    let exhaustive = scores(&exhaustive.try_into_batch().await.unwrap());
+    assert_eq!(
+        exhaustive.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+        [3, 0, 1, 2]
+    );
+
+    let mut initial_only = scanner(&dataset, 4, "i < 4");
+    initial_only.maximum_nprobes(1).fast_search();
+    let initial_only = scores(&initial_only.try_into_batch().await.unwrap());
+    assert_eq!(
+        initial_only.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+        [3, 0]
+    );
+
+    // Use bounds with slack because the initial and late scoring paths need
+    // not produce bit-identical distances.
+    let mut ranged = scanner(&dataset, 4, "i < 4");
+    ranged.distance_range(Some(0.02), Some(1.2)).fast_search();
+    let ranged = scores(&ranged.try_into_batch().await.unwrap());
+    assert_eq!(ranged.iter().map(|&(id, _)| id).collect::<Vec<_>>(), [0, 1]);
+    assert!(
+        ranged
+            .iter()
+            .all(|&(_, score)| (0.02..1.2).contains(&score))
+    );
+
+    // Check equality at both range edges using the same fixed scorer.
+    let edge_score = initial_only[1].1;
+    for (lower, upper, expected) in [
+        (Some(edge_score), None, initial_only[1]),
+        (None, Some(edge_score), initial_only[0]),
+    ] {
+        let mut edge = scanner(&dataset, 4, "i < 4");
+        edge.maximum_nprobes(1)
+            .distance_range(lower, upper)
+            .fast_search();
+        assert_eq!(scores(&edge.try_into_batch().await.unwrap()), [expected]);
+    }
+
+    let tail = batch(vec![64, 65], [0.0, 0.01]);
+    dataset
+        .append(
+            arrow_array::RecordBatchIterator::new([Ok(tail.clone())], tail.schema()),
+            None,
+        )
+        .await
+        .unwrap();
+    dataset.delete("i = 64").await.unwrap();
+    let filter = "i = 0 OR i >= 64";
+    let mut indexed_only = scanner(&dataset, 1, filter);
+    indexed_only.fast_search();
+    let indexed_only = scores(&indexed_only.try_into_batch().await.unwrap());
+    assert_eq!(indexed_only.len(), 1);
+    assert_eq!(indexed_only[0].0, 0);
+    assert!((indexed_only[0].1 - 2.0 * (1.0 - 0.2_f32.cos())).abs() < 1e-3);
+
+    let complete = scores(&scanner(&dataset, 1, filter).try_into_batch().await.unwrap());
+    assert_eq!(complete.len(), 1);
+    assert_eq!(complete[0].0, 65);
+    assert!((complete[0].1 - (1.0 - 0.01_f32.cos())).abs() < 1e-6);
+}
+
+/// Batch search with adaptive nprobes must return exactly what each query
+/// returns on its own: same initial budget, same late-search stop point, and
+/// the same "fewer than k rows match" shortcut. RQ preserves this through
+/// the per-query fallback until its batch scorer has matching semantics.
+#[rstest]
+#[case::no_filter(None, None)]
+#[case::late_search(Some("i % 97 = 0"), None)]
+#[case::late_search_capped(Some("i % 97 = 0"), Some(3))]
+#[case::maximum_exceeds_partitions(Some("i % 97 = 0"), Some(99))]
+#[case::fewer_than_k_match(Some("i < 5"), None)]
+#[case::no_matches(Some("i < 0"), None)]
+#[tokio::test]
+async fn test_batch_knn_adaptive_nprobes_matches_single(
+    #[values("IVF_FLAT", "IVF_PQ", "IVF_SQ", "IVF_RQ")] index_type: &str,
+    #[case] filter: Option<&str>,
+    #[case] maximum_nprobes: Option<usize>,
+) {
+    let dataset = adaptive_batch_dataset(index_type, false, MetricType::L2).await;
+    let query_values = adaptive_batch_queries(&dataset).await;
+    let queries = FixedSizeListArray::try_new_from_values(
+        Float32Array::from(query_values.clone()),
+        ADAPTIVE_DIM as i32,
+    )
+    .unwrap();
+    let k = 10;
+
+    let mut scan = dataset.scan();
+    configure_adaptive_scan(&mut scan, &queries, k, filter, maximum_nprobes, true);
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert_eq!(
+        plan.contains("ANNIvfBatch"),
+        index_type != "IVF_RQ",
+        "adaptive RQ must preserve the per-query path; other types share scans:\n{plan}"
+    );
+    let batch = scan.try_into_batch().await.unwrap();
+
+    let mut hits = 0;
+    let mut expected_total = 0;
+    for query_index in 0..ADAPTIVE_QUERIES {
+        let query = Float32Array::from(
+            query_values[query_index * ADAPTIVE_DIM..(query_index + 1) * ADAPTIVE_DIM].to_vec(),
+        );
+        let mut single_scan = dataset.scan();
+        configure_adaptive_scan(&mut single_scan, &query, k, filter, maximum_nprobes, true);
+        let single = single_scan.try_into_batch().await.unwrap();
+        let batch_rows = rows_for_query(&batch, query_index);
+        assert_eq!(
+            batch_rows["i"].as_primitive::<Int32Type>().values(),
+            single["i"].as_primitive::<Int32Type>().values(),
+            "{index_type} query {query_index}: batch rows must match single-query rows"
+        );
+        assert_eq!(
+            batch_rows[DIST_COL].as_primitive::<Float32Type>().values(),
+            single[DIST_COL].as_primitive::<Float32Type>().values(),
+            "{index_type} query {query_index}: batch distances must match single-query"
+        );
+
+        let mut flat_scan = dataset.scan();
+        configure_adaptive_scan(&mut flat_scan, &query, k, filter, None, false);
+        let flat = flat_scan.try_into_batch().await.unwrap();
+        let expected: HashSet<i32> = flat["i"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .copied()
+            .collect();
+        expected_total += expected.len();
+        hits += batch_rows["i"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .filter(|i| expected.contains(i))
+            .count();
+    }
+    // Capping maximum_nprobes limits recall by design; the equality above
+    // is what matters there.
+    if maximum_nprobes.is_none() && expected_total > 0 {
+        let recall = hits as f32 / expected_total as f32;
+        assert!(recall >= 0.5, "{index_type} recall {recall} below 0.5");
+    }
+    if filter == Some("i < 0") {
+        assert_eq!(batch.num_rows(), 0);
+    } else if filter == Some("i < 5") {
+        // Only 5 rows can match, and the shortcut returns all of them.
+        assert_eq!(batch.num_rows(), ADAPTIVE_QUERIES * 5);
+    } else if maximum_nprobes.is_none() {
+        // Late search keeps probing until every query has k rows.
+        assert_eq!(batch.num_rows(), ADAPTIVE_QUERIES * k);
+    }
+    if index_type == "IVF_RQ" {
+        let mut fixed_scan = dataset.scan();
+        configure_adaptive_scan(&mut fixed_scan, &queries, k, filter, None, true);
+        // The explicit minimum above takes precedence over `nprobes`, so pin
+        // equal bounds to select fixed probing.
+        fixed_scan.minimum_nprobes(16).maximum_nprobes(16);
+        assert!(
+            fixed_scan
+                .explain_plan(false)
+                .await
+                .unwrap()
+                .contains("ANNIvfBatch"),
+            "fixed-probe RQ must retain its existing shared-scan path"
+        );
+        let fixed = fixed_scan.try_into_batch().await.unwrap();
+        let rows_per_query = match filter {
+            Some("i < 0") => 0,
+            Some("i < 5") => 5,
+            _ => k,
+        };
+        assert_eq!(fixed.num_rows(), ADAPTIVE_QUERIES * rows_per_query);
+    }
+}
+
+#[tokio::test]
+async fn test_rq_batch_probe_routing_with_filtered_deletions() {
+    let mut dataset = adaptive_batch_dataset("IVF_RQ", false, MetricType::L2).await;
+    let values = adaptive_batch_queries(&dataset).await;
+    let queries = FixedSizeListArray::try_new_from_values(
+        Float32Array::from(values[..2 * ADAPTIVE_DIM].to_vec()),
+        ADAPTIVE_DIM as i32,
+    )
+    .unwrap();
+    dataset.delete("i = 3").await.unwrap();
+
+    for minimum in [1, 16] {
+        let mut scan = dataset.scan();
+        configure_adaptive_scan(&mut scan, &queries, 10, Some("i < 8"), Some(16), true);
+        scan.minimum_nprobes(minimum).query_parallelism(1).refine(1);
+        let plan = scan.explain_plan(false).await.unwrap();
+        let fixed = minimum == 16;
+        assert_eq!(plan.contains("ANNIvfBatch"), fixed, "{plan}");
+        assert_eq!(plan.contains("ANNSubIndex"), !fixed, "{plan}");
+
+        let batch = scan.try_into_batch().await.unwrap();
+        assert_eq!(batch.num_rows(), 14);
+        for query_index in 0..2 {
+            let rows = rows_for_query(&batch, query_index);
+            let mut ids = rows["i"].as_primitive::<Int32Type>().values().to_vec();
+            ids.sort_unstable();
+            assert_eq!(ids, [0, 1, 2, 4, 5, 6, 7]);
+        }
+    }
+}
+
+/// Distance ranges are applied while scoring each partition, so with adaptive
+/// probing a narrow range leaves queries short of `k` rows and sends them into
+/// late search. The shared node must still return the single-query rows.
+#[rstest]
+#[tokio::test]
+async fn test_batch_knn_adaptive_distance_range_matches_single(
+    #[values("IVF_FLAT", "IVF_PQ")] index_type: &str,
+    #[values((Some(0.1), Some(0.5)), (Some(0.3), Some(0.4)), (None, Some(0.2)))] range: (
+        Option<f32>,
+        Option<f32>,
+    ),
+    #[values(None, Some("i % 7 = 0"))] filter: Option<&str>,
+) {
+    let dataset = adaptive_batch_dataset(index_type, false, MetricType::L2).await;
+    let query_values = adaptive_batch_queries(&dataset).await;
+    let queries = FixedSizeListArray::try_new_from_values(
+        Float32Array::from(query_values.clone()),
+        ADAPTIVE_DIM as i32,
+    )
+    .unwrap();
+    let k = 10;
+    let (lower, upper) = range;
+
+    let mut scan = dataset.scan();
+    configure_adaptive_scan(&mut scan, &queries, k, filter, None, true);
+    scan.distance_range(lower, upper);
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert!(plan.contains("ANNIvfBatch"), "got:\n{plan}");
+    let batch = scan.try_into_batch().await.unwrap();
+    // A range that excluded every row would make the comparison vacuous.
+    assert!(batch.num_rows() > 0);
+
+    for query_index in 0..ADAPTIVE_QUERIES {
+        let query = Float32Array::from(
+            query_values[query_index * ADAPTIVE_DIM..(query_index + 1) * ADAPTIVE_DIM].to_vec(),
+        );
+        let mut single_scan = dataset.scan();
+        configure_adaptive_scan(&mut single_scan, &query, k, filter, None, true);
+        single_scan.distance_range(lower, upper);
+        let single = single_scan.try_into_batch().await.unwrap();
+        let batch_rows = rows_for_query(&batch, query_index);
+        assert_eq!(
+            batch_rows["i"].as_primitive::<Int32Type>().values(),
+            single["i"].as_primitive::<Int32Type>().values(),
+            "{index_type} {range:?} {filter:?} query {query_index}: rows must match single-query"
+        );
+        assert_eq!(
+            batch_rows[DIST_COL].as_primitive::<Float32Type>().values(),
+            single[DIST_COL].as_primitive::<Float32Type>().values(),
+            "{index_type} {range:?} {filter:?} query {query_index}: distances must match"
+        );
+    }
+}
+
+/// When the prefilter allows `k` rows or fewer, late search can return the
+/// allowed rows it has not reached at an infinite distance instead of probing
+/// further. Those rows are never scored, so a distance range cannot drop them,
+/// and a query with a range must probe for them instead.
+#[rstest]
+#[case::upper_bound(None, Some(0.01))]
+#[case::lower_bound(Some(0.5), None)]
+#[tokio::test]
+async fn test_knn_adaptive_fewer_than_k_match_keeps_distance_range(
+    #[case] lower: Option<f32>,
+    #[case] upper: Option<f32>,
+    #[values(false, true)] is_batch: bool,
+) {
+    let dataset = adaptive_batch_dataset("IVF_FLAT", false, MetricType::L2).await;
+    let query_values = adaptive_batch_queries(&dataset).await;
+    let queries = FixedSizeListArray::try_new_from_values(
+        Float32Array::from(query_values.clone()),
+        ADAPTIVE_DIM as i32,
+    )
+    .unwrap();
+    let k = 10;
+    // Only 5 rows match, fewer than k.
+    let filter = Some("i < 5");
+
+    let batch = if is_batch {
+        let mut scan = dataset.scan();
+        configure_adaptive_scan(&mut scan, &queries, k, filter, None, true);
+        scan.distance_range(lower, upper);
+        Some(scan.try_into_batch().await.unwrap())
+    } else {
+        None
+    };
+
+    for query_index in 0..ADAPTIVE_QUERIES {
+        let query = Float32Array::from(
+            query_values[query_index * ADAPTIVE_DIM..(query_index + 1) * ADAPTIVE_DIM].to_vec(),
+        );
+        let indexed = match &batch {
+            Some(batch) => rows_for_query(batch, query_index),
+            None => {
+                let mut scan = dataset.scan();
+                configure_adaptive_scan(&mut scan, &query, k, filter, None, true);
+                scan.distance_range(lower, upper);
+                scan.try_into_batch().await.unwrap()
+            }
+        };
+        let mut flat_scan = dataset.scan();
+        configure_adaptive_scan(&mut flat_scan, &query, k, filter, None, false);
+        flat_scan.distance_range(lower, upper);
+        let flat = flat_scan.try_into_batch().await.unwrap();
+
+        let rows = |batch: &RecordBatch| {
+            let mut rows = batch["i"].as_primitive::<Int32Type>().values().to_vec();
+            rows.sort_unstable();
+            rows
+        };
+        assert_eq!(
+            rows(&indexed),
+            rows(&flat),
+            "{lower:?}..{upper:?} batch={is_batch} query {query_index}: \
+             indexed rows must match a flat search, got distances {:?}",
+            indexed[DIST_COL].as_primitive::<Float32Type>().values()
+        );
+        for distance in indexed[DIST_COL].as_primitive::<Float32Type>().values() {
+            assert!(
+                lower.is_none_or(|lower| *distance >= lower)
+                    && upper.is_none_or(|upper| *distance < upper),
+                "{lower:?}..{upper:?} batch={is_batch} query {query_index}: \
+                 distance {distance} is outside the range"
+            );
+        }
+    }
+}
+
+/// `search_effort` scales each query's initial budget inside
+/// `AutoProbePolicy`, so the shared-scan batch node must return what
+/// single-query search returns at every effort level.
+#[rstest]
+#[tokio::test]
+async fn test_batch_knn_search_effort_matches_single(
+    #[values("IVF_FLAT", "IVF_PQ", "IVF_SQ")] index_type: &str,
+    #[values(0.0, 0.25, 0.75, 1.0)] effort: f64,
+    #[values(None, Some("i % 97 = 0"))] filter: Option<&str>,
+) {
+    let dataset = adaptive_batch_dataset(index_type, false, MetricType::L2).await;
+    let query_values = adaptive_batch_queries(&dataset).await;
+    let queries = FixedSizeListArray::try_new_from_values(
+        Float32Array::from(query_values.clone()),
+        ADAPTIVE_DIM as i32,
+    )
+    .unwrap();
+    let k = 10;
+
+    let mut scan = dataset.scan();
+    configure_adaptive_scan(&mut scan, &queries, k, filter, None, true);
+    scan.search_effort(effort).unwrap();
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert!(plan.contains("ANNIvfBatch"), "got:\n{plan}");
+    let batch = scan.try_into_batch().await.unwrap();
+
+    for query_index in 0..ADAPTIVE_QUERIES {
+        let query = Float32Array::from(
+            query_values[query_index * ADAPTIVE_DIM..(query_index + 1) * ADAPTIVE_DIM].to_vec(),
+        );
+        let mut single_scan = dataset.scan();
+        configure_adaptive_scan(&mut single_scan, &query, k, filter, None, true);
+        single_scan.search_effort(effort).unwrap();
+        let single = single_scan.try_into_batch().await.unwrap();
+        let batch_rows = rows_for_query(&batch, query_index);
+        assert_eq!(
+            batch_rows["i"].as_primitive::<Int32Type>().values(),
+            single["i"].as_primitive::<Int32Type>().values(),
+            "{index_type} effort {effort} query {query_index}: rows must match single-query"
+        );
+        assert_eq!(
+            batch_rows[DIST_COL].as_primitive::<Float32Type>().values(),
+            single[DIST_COL].as_primitive::<Float32Type>().values(),
+            "{index_type} effort {effort} query {query_index}: distances must match single-query"
+        );
+    }
+}
+
+#[rstest]
+#[case::auto(0, true)]
+#[case::sequential(1, true)]
+#[case::parallel(4, false)]
+#[case::all_cpus(-1, false)]
+#[tokio::test]
+async fn test_batch_knn_adaptive_query_parallelism(
+    #[case] parallelism: i32,
+    #[case] uses_batch: bool,
+) {
+    let dataset = adaptive_batch_dataset("IVF_FLAT", false, MetricType::L2).await;
+    let query_values = adaptive_batch_queries(&dataset).await;
+    let queries = FixedSizeListArray::try_new_from_values(
+        Float32Array::from(query_values.clone()),
+        ADAPTIVE_DIM as i32,
+    )
+    .unwrap();
+    let filter = Some("i % 97 = 0");
+    let mut scan = dataset.scan();
+    configure_adaptive_scan(&mut scan, &queries, 10, filter, Some(3), true);
+    scan.query_parallelism(parallelism);
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert_eq!(plan.contains("ANNIvfBatch"), uses_batch, "got:\n{plan}");
+    let batch = scan.try_into_batch().await.unwrap();
+    assert_query_index_field(&batch);
+    assert!(batch.num_rows() <= ADAPTIVE_QUERIES * 10);
+    // Parallel late search may admit partitions past the sequential cut, so
+    // only the shared sequential path is held to single-query equality.
+    if !uses_batch {
+        return;
+    }
+    for query_index in 0..ADAPTIVE_QUERIES {
+        let query = Float32Array::from(
+            query_values[query_index * ADAPTIVE_DIM..(query_index + 1) * ADAPTIVE_DIM].to_vec(),
+        );
+        let mut single_scan = dataset.scan();
+        configure_adaptive_scan(&mut single_scan, &query, 10, filter, Some(3), true);
+        single_scan.query_parallelism(parallelism);
+        let single = single_scan.try_into_batch().await.unwrap();
+        let batch_rows = rows_for_query(&batch, query_index);
+        assert_eq!(
+            batch_rows["i"].as_primitive::<Int32Type>().values(),
+            single["i"].as_primitive::<Int32Type>().values(),
+            "parallelism {parallelism} query {query_index}: rows must match single-query"
+        );
+        assert_eq!(
+            batch_rows[DIST_COL].as_primitive::<Float32Type>().values(),
+            single[DIST_COL].as_primitive::<Float32Type>().values(),
+            "parallelism {parallelism} query {query_index}: distances must match single-query"
+        );
+    }
+}
+
+/// Across delta segments the late search shares each query's found count,
+/// so every query still reaches k rows without duplicates.
+#[rstest]
+#[case::no_filter(None)]
+#[case::late_search(Some("i % 97 = 0"))]
+// Matches live only in the appended delta, so the late search must advance it
+// alongside the first delta instead of exhausting the first delta beforehand.
+#[case::late_search_newer_delta(Some("i >= 2000 AND i % 7 = 0"))]
+#[tokio::test]
+async fn test_batch_knn_adaptive_nprobes_multiple_deltas(#[case] filter: Option<&str>) {
+    let dataset = adaptive_batch_dataset("IVF_FLAT", true, MetricType::L2).await;
+    let query_values = adaptive_batch_queries(&dataset).await;
+    let queries = FixedSizeListArray::try_new_from_values(
+        Float32Array::from(query_values.clone()),
+        ADAPTIVE_DIM as i32,
+    )
+    .unwrap();
+    let k = 10;
+
+    let mut scan = dataset.scan();
+    configure_adaptive_scan(&mut scan, &queries, k, filter, None, true);
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert!(plan.contains("ANNIvfBatch"), "got:\n{plan}");
+    let batch = scan.try_into_batch().await.unwrap();
+    assert_eq!(batch.num_rows(), ADAPTIVE_QUERIES * k);
+
+    let mut hits = 0;
+    for query_index in 0..ADAPTIVE_QUERIES {
+        let batch_rows = rows_for_query(&batch, query_index);
+        let ids: HashSet<i32> = batch_rows["i"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .copied()
+            .collect();
+        assert_eq!(ids.len(), k, "query {query_index} returned duplicate rows");
+
+        let query = Float32Array::from(
+            query_values[query_index * ADAPTIVE_DIM..(query_index + 1) * ADAPTIVE_DIM].to_vec(),
+        );
+        if filter == Some("i >= 2000 AND i % 7 = 0") {
+            // Only one delta can contribute rows, so the result is deterministic.
+            let mut single_scan = dataset.scan();
+            configure_adaptive_scan(&mut single_scan, &query, k, filter, None, true);
+            let single = single_scan.try_into_batch().await.unwrap();
+            assert_eq!(
+                batch_rows["i"].as_primitive::<Int32Type>().values(),
+                single["i"].as_primitive::<Int32Type>().values(),
+                "query {query_index}: batch rows must match single-query rows"
+            );
+        }
+
+        let mut flat_scan = dataset.scan();
+        configure_adaptive_scan(&mut flat_scan, &query, k, filter, None, false);
+        let flat = flat_scan.try_into_batch().await.unwrap();
+        hits += flat["i"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .filter(|i| ids.contains(i))
+            .count();
+    }
+    let recall = hits as f32 / (ADAPTIVE_QUERIES * k) as f32;
+    assert!(recall >= 0.5, "recall {recall} below 0.5");
+}
+
+#[rstest]
+#[case::unfiltered(None)]
+#[case::prefiltered(Some("i % 97 = 0"))]
+#[tokio::test]
+async fn test_batch_knn_adaptive_metrics(
+    #[values(MetricType::Cosine, MetricType::Dot)] metric: MetricType,
+    #[case] filter: Option<&str>,
+) {
+    let dataset = adaptive_batch_dataset("IVF_FLAT", false, metric).await;
+    let query_values = adaptive_batch_queries(&dataset).await;
+    let queries = FixedSizeListArray::try_new_from_values(
+        Float32Array::from(query_values.clone()),
+        ADAPTIVE_DIM as i32,
+    )
+    .unwrap();
+    let mut scan = dataset.scan();
+    configure_adaptive_scan(&mut scan, &queries, 10, filter, None, true);
+    scan.distance_metric(metric);
+    assert!(
+        scan.explain_plan(false)
+            .await
+            .unwrap()
+            .contains("ANNIvfBatch")
+    );
+    let batch = scan.try_into_batch().await.unwrap();
+    let mut hits = 0;
+    for query_index in 0..ADAPTIVE_QUERIES {
+        let query = Float32Array::from(
+            query_values[query_index * ADAPTIVE_DIM..(query_index + 1) * ADAPTIVE_DIM].to_vec(),
+        );
+        let mut single_scan = dataset.scan();
+        configure_adaptive_scan(&mut single_scan, &query, 10, filter, None, true);
+        single_scan.distance_metric(metric);
+        let single = single_scan.try_into_batch().await.unwrap();
+        let rows = rows_for_query(&batch, query_index);
+        assert_eq!(
+            rows["i"].as_primitive::<Int32Type>().values(),
+            single["i"].as_primitive::<Int32Type>().values()
+        );
+        assert_eq!(
+            rows[DIST_COL].as_primitive::<Float32Type>().values(),
+            single[DIST_COL].as_primitive::<Float32Type>().values()
+        );
+
+        let mut flat_scan = dataset.scan();
+        configure_adaptive_scan(&mut flat_scan, &query, 10, filter, None, false);
+        flat_scan.distance_metric(metric);
+        let flat = flat_scan.try_into_batch().await.unwrap();
+        let expected: HashSet<_> = flat["i"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .copied()
+            .collect();
+        hits += rows["i"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .filter(|id| expected.contains(id))
+            .count();
+    }
+    assert_eq!(batch.num_rows(), ADAPTIVE_QUERIES * 10);
+    let recall = hits as f32 / (ADAPTIVE_QUERIES * 10) as f32;
+    assert!(recall >= 0.5, "{metric:?} recall {recall} below 0.5");
+}
+
+/// The filter selects only rows of the appended delta, so the original delta's
+/// own prefilter selects nothing. Like single-query search, the batch must skip
+/// that delta's late search and count it in `segments_skipped`.
+#[tokio::test]
+async fn test_batch_knn_adaptive_skips_delta_whose_prefilter_selects_nothing() {
+    let dataset = adaptive_batch_dataset("IVF_FLAT", true, MetricType::L2).await;
+    let query_values = adaptive_batch_queries(&dataset).await;
+    let queries = FixedSizeListArray::try_new_from_values(
+        Float32Array::from(query_values.clone()),
+        ADAPTIVE_DIM as i32,
+    )
+    .unwrap();
+    let filter = Some("i >= 2000 AND i % 7 = 0");
+    let segments_skipped = |summary: &Option<ExecutionSummaryCounts>| {
+        summary
+            .as_ref()
+            .and_then(|summary| {
+                summary
+                    .all_counts
+                    .get(INDEX_SEGMENTS_SKIPPED_METRIC)
+                    .copied()
+            })
+            .unwrap_or_default()
+    };
+
+    let batch_stats = Arc::new(Mutex::new(None));
+    let collected = batch_stats.clone();
+    let mut scan = dataset.scan();
+    configure_adaptive_scan(&mut scan, &queries, 10, filter, None, true);
+    scan.scan_stats_callback(Arc::new(move |summary| {
+        *collected.lock().unwrap() = Some(summary.clone());
+    }));
+    assert!(
+        scan.explain_plan(false)
+            .await
+            .unwrap()
+            .contains("ANNIvfBatch")
+    );
+    let batch = scan.try_into_batch().await.unwrap();
+
+    let single_stats = Arc::new(Mutex::new(None));
+    let collected = single_stats.clone();
+    let query = Float32Array::from(query_values[..ADAPTIVE_DIM].to_vec());
+    let mut single_scan = dataset.scan();
+    configure_adaptive_scan(&mut single_scan, &query, 10, filter, None, true);
+    single_scan.scan_stats_callback(Arc::new(move |summary| {
+        *collected.lock().unwrap() = Some(summary.clone());
+    }));
+    let single = single_scan.try_into_batch().await.unwrap();
+
+    let batch_skipped = segments_skipped(&batch_stats.lock().unwrap());
+    let single_skipped = segments_skipped(&single_stats.lock().unwrap());
+    assert!(
+        single_skipped > 0,
+        "fixture must leave a delta the filter cannot reach"
+    );
+    assert_eq!(batch_skipped, single_skipped);
+    let rows = rows_for_query(&batch, 0);
+    assert_eq!(
+        rows["i"].as_primitive::<Int32Type>().values(),
+        single["i"].as_primitive::<Int32Type>().values()
+    );
+}
+
+/// A scoped exact scalar predicate reaches the ANN scan as a hybrid prefilter
+/// producer (`PrefilterUnionExec`): the scalar index masks the fragments it
+/// covers and a row-ID read supplies the rest. The shared adaptive batch node
+/// must consume that producer instead of falling back to per-query search, and
+/// the mask must stay exact through the shared scan.
+#[rstest]
+#[case::explicit_fragments(true)]
+#[case::partial_scalar_coverage(false)]
+#[tokio::test]
+async fn test_batch_knn_adaptive_hybrid_scalar_prefilter(#[case] explicit_fragments: bool) {
+    // The predicate spans both ends of the middle fragments so the scan scope
+    // and the predicate each exclude rows the other would admit.
+    const FILTER: &str = "i >= 250 AND i < 1750";
+    const SCOPE: std::ops::Range<i32> = 500..1500;
+    let mut dataset = adaptive_batch_dataset("IVF_FLAT", false, MetricType::L2).await;
+    let mut scalar_fragments = dataset
+        .fragments()
+        .iter()
+        .map(|fragment| fragment.id as u32)
+        .collect::<Vec<_>>();
+    if !explicit_fragments {
+        // The exact predicate then has no index coverage for the last two
+        // fragments, so the union must read their row IDs through its second
+        // child instead of dropping those fragments from the scan.
+        scalar_fragments.truncate(2);
+    }
+    let segment = dataset
+        .create_index_builder(&["i"], IndexType::BTree, &ScalarIndexParams::default())
+        .name("i_idx".to_owned())
+        .fragments(scalar_fragments)
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    dataset
+        .commit_existing_index_segments("i_idx", "i", vec![segment])
+        .await
+        .unwrap();
+
+    let query_values = adaptive_batch_queries(&dataset).await;
+    let queries = FixedSizeListArray::try_new_from_values(
+        Float32Array::from(query_values.clone()),
+        ADAPTIVE_DIM as i32,
+    )
+    .unwrap();
+    let k = 10;
+    // Only the explicit case scopes the scan; a partial scalar index already
+    // produces the union through its missing-fragment child.
+    let selected = explicit_fragments.then(|| dataset.fragments()[1..3].to_vec());
+
+    let mut scan = dataset.scan();
+    configure_adaptive_scan(&mut scan, &queries, k, Some(FILTER), None, true);
+    if let Some(fragments) = &selected {
+        scan.with_fragments(fragments.clone());
+    }
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert!(plan.contains("ANNIvfBatch:"), "got:\n{plan}");
+    assert!(
+        !plan.contains("ANNSubIndex"),
+        "the adaptive batch must not fall back to per-query search:\n{plan}"
+    );
+    // The union shape is what distinguishes the two producer paths: the
+    // explicit case masks only the two selected fragments, while partial
+    // coverage also evaluates the two fragments the scalar index omits.
+    let expected_union = if explicit_fragments {
+        "PrefilterUnion: scalar_fragments=2, evaluated_fragments=2"
+    } else {
+        "PrefilterUnion: scalar_fragments=2, evaluated_fragments=4"
+    };
+    assert!(
+        plan.contains(expected_union),
+        "expected `{expected_union}` in:\n{plan}"
+    );
+
+    let batch = scan.try_into_batch().await.unwrap();
+    assert_eq!(batch.num_rows(), ADAPTIVE_QUERIES * k);
+
+    let mut hits = 0;
+    let mut expected_total = 0;
+    for query_index in 0..ADAPTIVE_QUERIES {
+        let query = Float32Array::from(
+            query_values[query_index * ADAPTIVE_DIM..(query_index + 1) * ADAPTIVE_DIM].to_vec(),
+        );
+        let mut single_scan = dataset.scan();
+        configure_adaptive_scan(&mut single_scan, &query, k, Some(FILTER), None, true);
+        if let Some(fragments) = &selected {
+            single_scan.with_fragments(fragments.clone());
+        }
+        let single = single_scan.try_into_batch().await.unwrap();
+        let rows = rows_for_query(&batch, query_index);
+        assert_eq!(
+            rows["i"].as_primitive::<Int32Type>().values(),
+            single["i"].as_primitive::<Int32Type>().values(),
+            "query {query_index}: batch rows must match single-query rows"
+        );
+        assert_eq!(
+            rows[DIST_COL].as_primitive::<Float32Type>().values(),
+            single[DIST_COL].as_primitive::<Float32Type>().values(),
+            "query {query_index}: batch distances must match single-query"
+        );
+        // Eligibility comes from the mask the producer built, so validate it on
+        // the rows the shared scan returned rather than trusting the plan.
+        for id in rows["i"].as_primitive::<Int32Type>().values() {
+            assert!(
+                (250..1750).contains(id),
+                "query {query_index}: row {id} violates `{FILTER}`"
+            );
+            if explicit_fragments {
+                assert!(
+                    SCOPE.contains(id),
+                    "query {query_index}: row {id} is outside the selected fragments"
+                );
+            }
+        }
+
+        let mut flat_scan = dataset.scan();
+        configure_adaptive_scan(&mut flat_scan, &query, k, Some(FILTER), None, false);
+        if let Some(fragments) = &selected {
+            flat_scan.with_fragments(fragments.clone());
+        }
+        let flat = flat_scan.try_into_batch().await.unwrap();
+        let expected: HashSet<i32> = flat["i"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .copied()
+            .collect();
+        expected_total += expected.len();
+        hits += rows["i"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .filter(|id| expected.contains(id))
+            .count();
+    }
+    let recall = hits as f32 / expected_total as f32;
+    assert!(recall >= 0.5, "recall {recall} below 0.5");
+}

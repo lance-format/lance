@@ -20,14 +20,14 @@ use datafusion_common::{
 use datafusion_functions::core::getfield::GetFieldFunc;
 use datafusion_substrait::extensions::Extensions;
 use datafusion_substrait::logical_plan::consumer::{
-    DefaultSubstraitConsumer, SubstraitConsumer, from_field_reference, from_substrait_agg_func,
-    from_substrait_named_struct, from_substrait_rex, from_substrait_sorts,
+    DefaultSubstraitConsumer, SubstraitConsumer, from_field_reference, from_singular_or_list,
+    from_substrait_agg_func, from_substrait_named_struct, from_substrait_rex, from_substrait_sorts,
 };
 use datafusion_substrait::substrait::proto::{
     AggregateRel, Expression, ExpressionReference, ExtendedExpression, ExtensionLeafRel,
     ExtensionMultiRel, ExtensionSingleRel, NamedStruct, Plan, Type,
     expression::{
-        FieldReference, Literal, ReferenceSegment, RexType,
+        FieldReference, Literal, ReferenceSegment, RexType, SingularOrList,
         field_reference::{ReferenceType, RootType},
         literal::{LiteralType, PrecisionTimestamp},
         nested::NestedType,
@@ -606,6 +606,7 @@ fn reject_list_and_map_segments(mut segment: Option<&ReferenceSegment>) -> Resul
 /// DuckDB pushes `WHERE s.x = 1` down as that expression.
 struct FilterConsumer<'a> {
     inner: DefaultSubstraitConsumer<'a>,
+    is_acero: bool,
 }
 
 #[async_trait]
@@ -677,6 +678,33 @@ impl SubstraitConsumer for FilterConsumer<'_> {
         field_idx: usize,
     ) -> datafusion_common::Result<Expr> {
         self.inner.lambda_variable(steps_out, field_idx)
+    }
+
+    async fn consume_singular_or_list(
+        &self,
+        expr: &SingularOrList,
+        input_schema: &DFSchema,
+    ) -> datafusion_common::Result<Expr> {
+        // Acero drops Arrow's skip_nulls option when serializing is_in as SQL IN.
+        // Both null matching modes have the same encoding, so neither is safe to infer.
+        if self.is_acero
+            && expr.options.iter().any(|option| {
+                matches!(
+                    &option.rex_type,
+                    Some(RexType::Literal(Literal {
+                        literal_type: Some(LiteralType::Null(_)),
+                        ..
+                    }))
+                )
+            })
+        {
+            return not_impl_err!(
+                "PyArrow is_in filters with nulls in the value set are not supported: \
+                 PyArrow's Substrait serializer discards skip_nulls. Use a null-free \
+                 value set with an explicit is_null() expression, or a SQL filter"
+            );
+        }
+        from_singular_or_list(self, expr, input_schema).await
     }
 
     async fn consume_field_reference(
@@ -759,6 +787,10 @@ async fn decode_filter(
     }
     let consumer = FilterConsumer {
         inner: DefaultSubstraitConsumer::new(&extensions, state),
+        is_acero: extended_expr
+            .version
+            .as_ref()
+            .is_some_and(|version| version.producer.starts_with("Acero ")),
     };
     let Some(base_schema) = &extended_expr.base_schema else {
         return plan_err!(
@@ -1566,6 +1598,42 @@ mod tests {
         assert_eq!(decoded, expr);
     }
 
+    #[rstest]
+    #[case::mixed(vec![Some(1), None])]
+    #[case::all_null(vec![None])]
+    #[case::non_null(vec![Some(1)])]
+    #[case::empty(vec![])]
+    #[tokio::test]
+    async fn test_arrow_in_list_null_semantics(#[case] values: Vec<Option<i32>>) {
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, true)]));
+        let expr = col("x").in_list(
+            values
+                .iter()
+                .map(|value| lit(ScalarValue::Int32(*value)))
+                .collect(),
+            false,
+        );
+        let state = session_state();
+        let bytes = encode_substrait(expr.clone(), schema.clone(), &state).unwrap();
+
+        // SQL IN retains its null semantics when Lance transports its own expressions.
+        let decoded = parse_substrait(&bytes, schema.clone(), &state)
+            .await
+            .unwrap();
+        assert_eq!(decoded, expr);
+
+        let mut envelope = ExtendedExpression::decode(bytes.as_slice()).unwrap();
+        envelope.version.as_mut().unwrap().producer = "Acero 26.0.1".into();
+        let result = parse_substrait(&envelope.encode_to_vec(), schema, &state).await;
+        if values.contains(&None) {
+            let error = result.unwrap_err();
+            assert!(matches!(error, lance_core::Error::NotSupported { .. }));
+            assert!(error.to_string().contains("skip_nulls"), "{error}");
+        } else {
+            assert_eq!(result.unwrap(), expr);
+        }
+    }
+
     /// Helper to create a simple equality filter on the "id" field
     fn id_filter(value: &str) -> Expr {
         Expr::BinaryExpr(BinaryExpr {
@@ -1616,6 +1684,35 @@ mod tests {
         ]);
 
         assert_substrait_roundtrip(schema, id_filter("test-id")).await;
+    }
+
+    #[tokio::test]
+    async fn test_substrait_roundtrip_any_element() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            list_of_struct(
+                "detections",
+                vec![
+                    Field::new("label", DataType::Utf8, true),
+                    Field::new("confidence", DataType::Float32, true),
+                ],
+            ),
+        ]));
+        // The decoder resolves the function by name in the caller's session.
+        let ctx = SessionContext::new();
+        crate::udf::register_functions(&ctx);
+        let state = ctx.state();
+        let any_element = state.scalar_functions()["any_element"].clone();
+        let expr = any_element.call(vec![
+            col("detections"),
+            lit("label = 'car' AND confidence > 0.9"),
+        ]);
+
+        let bytes = encode_substrait(expr.clone(), schema.clone(), &state).unwrap();
+        let decoded = parse_substrait(bytes.as_slice(), schema, &state)
+            .await
+            .unwrap();
+        assert_eq!(decoded, expr);
     }
 
     #[tokio::test]

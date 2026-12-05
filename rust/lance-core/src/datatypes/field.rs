@@ -59,6 +59,68 @@ pub const LANCE_UNENFORCED_CLUSTERING_KEY_POSITION: &str =
 /// The value should be non-negative i32 value. Any negative value will be seen as -1.
 pub const LANCE_FIELD_ID_KEY: &str = "lance:field_id";
 
+/// Copy Lance field IDs into the metadata of an Arrow field and its children.
+///
+/// Match fields by name at each level, using the non-negative IDs in
+/// `among`. Fields with no match retain their original metadata and type.
+/// Other Arrow field metadata and nullability are preserved.
+///
+/// ```
+/// use arrow_schema::{DataType, Field as ArrowField};
+/// use lance_core::datatypes::{Field, LANCE_FIELD_ID_KEY, stamp_field_id};
+///
+/// let arrow = ArrowField::new("value", DataType::Int64, false);
+/// let mut field = Field::try_from(&arrow)?;
+/// field.id = 7;
+/// let stamped = stamp_field_id(&arrow, &[field]);
+/// assert_eq!(stamped.metadata()[LANCE_FIELD_ID_KEY], "7");
+/// # Ok::<(), lance_core::Error>(())
+/// ```
+pub fn stamp_field_id(field: &ArrowField, among: &[Field]) -> ArrowField {
+    let Some(source) = among.iter().find(|f| f.name == *field.name()) else {
+        return field.clone();
+    };
+    let field = match source.id {
+        id if id >= 0 => {
+            let mut metadata = field.metadata().clone();
+            metadata.insert(LANCE_FIELD_ID_KEY.to_string(), id.to_string());
+            field.clone().with_metadata(metadata)
+        }
+        _ => field.clone(),
+    };
+    // A container carries its children inside its own type, and each of them is
+    // a field with an id of its own: a list's element, and that element's
+    // children in turn.
+    match field.data_type() {
+        DataType::Struct(children) => {
+            let children: Vec<ArrowField> = children
+                .iter()
+                .map(|child| stamp_field_id(child, &source.children))
+                .collect();
+            field.with_data_type(DataType::Struct(children.into()))
+        }
+        DataType::List(element) => {
+            let element = stamp_field_id(element, &source.children);
+            field.with_data_type(DataType::List(Arc::new(element)))
+        }
+        DataType::LargeList(element) => {
+            let element = stamp_field_id(element, &source.children);
+            field.with_data_type(DataType::LargeList(Arc::new(element)))
+        }
+        DataType::FixedSizeList(element, size) => {
+            let size = *size;
+            let element = stamp_field_id(element, &source.children);
+            field.with_data_type(DataType::FixedSizeList(Arc::new(element), size))
+        }
+        DataType::Map(entries, sorted) => {
+            let sorted = *sorted;
+            let entries = stamp_field_id(entries, &source.children);
+            field.with_data_type(DataType::Map(Arc::new(entries), sorted))
+        }
+        _ => field,
+    }
+}
+
 const PACKED_KEYS: [&str; 2] = ["packed", "lance-encoding:packed"];
 
 fn has_blob_v2_extension(field: &ArrowField) -> bool {
@@ -641,11 +703,22 @@ impl Field {
         self.is_blob() && other.is_blob() && self.is_blob_v2() == other.is_blob_v2()
     }
 
-    /// If the field is a blob, update this field with the same name and id
-    /// but with the data type set to a struct of the blob description fields.
+    /// Convert a blob field to its descriptor in place, preserving its name and ID.
     ///
-    /// If the field is not a blob, return the field itself.
-    pub fn unloaded_mut(&mut self) {
+    /// Fields without a blob marker are left unchanged, including their children.
+    ///
+    /// ```
+    /// use arrow_schema::DataType;
+    /// use lance_arrow::BLOB_META_KEY;
+    /// use lance_core::datatypes::{BLOB_DESC_TYPE, Field};
+    ///
+    /// let mut field = Field::new_arrow("image", DataType::LargeBinary, true)?;
+    /// field.metadata.insert(BLOB_META_KEY.into(), "true".into());
+    /// field.unload();
+    /// assert_eq!(field.data_type(), *BLOB_DESC_TYPE);
+    /// # Ok::<(), lance_core::Error>(())
+    /// ```
+    pub fn unload(&mut self) {
         if self.is_blob_v2() {
             self.logical_type = BLOB_V2_DESC_LANCE_FIELD.logical_type.clone();
             self.children = BLOB_V2_DESC_LANCE_FIELD.children.clone();
@@ -655,6 +728,12 @@ impl Field {
             self.children = BLOB_DESC_LANCE_FIELD.children.clone();
             self.metadata = BLOB_DESC_LANCE_FIELD.metadata.clone();
         }
+    }
+
+    /// Deprecated alias for [`Self::unload`].
+    #[deprecated(note = "Use `Field::unload` instead")]
+    pub fn unloaded_mut(&mut self) {
+        self.unload();
     }
 
     /// Convert a blob field to the materialized binary payload view.
@@ -685,13 +764,64 @@ impl Field {
     /// Convert blob v2 fields in this field tree to their descriptor view.
     pub fn unload_blobs_recursive(&mut self) {
         if self.is_blob_v2() {
-            self.unloaded_mut();
+            self.unload();
             return;
         }
 
         for child in &mut self.children {
             child.unload_blobs_recursive();
         }
+    }
+
+    /// Return a child path that can carry this field's validity in a projection.
+    ///
+    /// Prefer the narrowest fixed-width leaf among those under the fewest list
+    /// levels. Return `None` for a leaf, a field stored as one physical column
+    /// (blob, packed struct, or map), or a field without a fixed-width leaf.
+    ///
+    /// ```
+    /// # use arrow_schema::{DataType, Field as ArrowField};
+    /// # use lance_core::datatypes::Field;
+    /// let field = Field::try_from(ArrowField::new_struct(
+    ///     "outer",
+    ///     vec![ArrowField::new("child", DataType::Int32, true)],
+    ///     true,
+    /// ))?;
+    /// assert_eq!(field.validity_leaf_path(), Some(vec!["child"]));
+    /// # Ok::<(), lance_core::Error>(())
+    /// ```
+    pub fn validity_leaf_path(&self) -> Option<Vec<&str>> {
+        fn fixed_width(data_type: &DataType) -> Option<usize> {
+            match data_type {
+                DataType::Boolean => Some(1),
+                other => other.byte_width_opt(),
+            }
+        }
+        fn is_atomic(field: &Field) -> bool {
+            field.is_blob()
+                || field.is_packed_struct()
+                || matches!(field.data_type(), DataType::Map(..))
+        }
+        fn walk(field: &Field, list_depth: usize) -> Option<((usize, usize), Vec<&str>)> {
+            if is_atomic(field) {
+                return None;
+            }
+            if let Some(width) = fixed_width(&field.data_type()) {
+                return Some(((list_depth, width), vec![]));
+            }
+            let child_depth = list_depth + usize::from(!field.data_type().is_struct());
+            field
+                .children
+                .iter()
+                .filter_map(|child| {
+                    let (score, mut path) = walk(child, child_depth)?;
+                    path.insert(0, child.name.as_str());
+                    Some((score, path))
+                })
+                .min_by_key(|(score, _)| *score)
+        }
+        let (_, path) = walk(self, 0)?;
+        (!path.is_empty()).then_some(path)
     }
 
     pub fn project(&self, path_components: &[&str]) -> Result<Self> {
@@ -1110,11 +1240,19 @@ impl Field {
     }
 
     /// Recursively set field ID and parent ID for this field and all its children.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the next candidate ID does not fit into `i32` (i.e. the ID
+    /// space is exhausted). Callers that persist the result should prefer
+    /// [`Self::try_set_id`], which reports the same condition as an error.
     pub fn set_id(&mut self, parent_id: i32, id_seed: &mut i32) {
         self.parent_id = parent_id;
         if self.id < 0 {
             self.id = *id_seed;
-            *id_seed += 1;
+            *id_seed = id_seed
+                .checked_add(1)
+                .expect("field ID space is exhausted while assigning IDs");
         }
         self.children
             .iter_mut()
@@ -1505,6 +1643,32 @@ mod tests {
         assert_eq!(
             field.metadata.get("custom").map(String::as_str),
             Some("value")
+        );
+    }
+
+    #[test]
+    fn stamp_field_id_preserves_the_arrow_layout() {
+        let value = ArrowField::new("value", DataType::Int32, false);
+        let source = ArrowField::new_struct("parent", vec![value.clone()], false);
+        let mut source = Field::try_from(&source).unwrap();
+        source.id = 7;
+        source.children[0].id = 9;
+
+        let extra = ArrowField::new("extra", DataType::Utf8, true);
+        let mut metadata = HashMap::from([("custom".to_string(), "kept".to_string())]);
+        let target = ArrowField::new_struct(
+            "parent",
+            vec![extra.clone(), value.clone().with_metadata(metadata.clone())],
+            true,
+        );
+        metadata.insert(LANCE_FIELD_ID_KEY.to_string(), "9".to_string());
+        assert_eq!(
+            stamp_field_id(&target, &[source]),
+            ArrowField::new_struct("parent", vec![extra, value.with_metadata(metadata)], true,)
+                .with_metadata(HashMap::from([(
+                    LANCE_FIELD_ID_KEY.to_string(),
+                    "7".to_string(),
+                )]))
         );
     }
 
@@ -2185,7 +2349,7 @@ mod tests {
     }
 
     #[test]
-    fn blob_unloaded_mut_selects_layout_from_metadata() {
+    fn blob_unload_selects_layout_from_metadata() {
         let metadata = HashMap::from([(BLOB_META_KEY.to_string(), "true".to_string())]);
         let mut binary_field: Field = ArrowField::new("blob", DataType::LargeBinary, true)
             .with_metadata(metadata.clone())
@@ -2199,12 +2363,16 @@ mod tests {
             .with_metadata(metadata)
             .try_into()
             .unwrap();
-        field.unloaded_mut();
+        let mut via_old_name = field.clone();
+        #[expect(deprecated)]
+        via_old_name.unloaded_mut();
+        field.unload();
+        assert_eq!(via_old_name, field);
         assert_eq!(field.children.len(), 2);
         assert_eq!(field.logical_type, BLOB_DESC_LANCE_FIELD.logical_type);
         assert!(field.is_blob());
         assert!(!field.is_blob_v2());
-        field.unloaded_mut();
+        field.unload();
         assert_eq!(field.children.len(), 2);
         assert_eq!(field.logical_type, BLOB_DESC_LANCE_FIELD.logical_type);
         assert!(!field.is_blob_v2());
@@ -2225,12 +2393,12 @@ mod tests {
         .with_metadata(metadata)
         .try_into()
         .unwrap();
-        field.unloaded_mut();
+        field.unload();
         assert_eq!(field.children.len(), 5);
         assert_eq!(field.logical_type, BLOB_V2_DESC_LANCE_FIELD.logical_type);
         assert!(!field.metadata.contains_key(ARROW_EXT_NAME_KEY));
         assert!(field.is_blob_v2());
-        field.unloaded_mut();
+        field.unload();
         assert_eq!(field.children.len(), 5);
         assert_eq!(field.logical_type, BLOB_V2_DESC_LANCE_FIELD.logical_type);
         assert!(!field.metadata.contains_key(ARROW_EXT_NAME_KEY));
@@ -2265,6 +2433,10 @@ mod tests {
         .try_into()
         .unwrap();
 
+        let original = field.clone();
+        field.unload();
+        assert_eq!(field, original);
+
         field.unload_blobs_recursive();
 
         let legacy_blob = field
@@ -2292,7 +2464,7 @@ mod tests {
             .try_into()
             .unwrap();
         let mut unloaded = field.clone();
-        unloaded.unloaded_mut();
+        unloaded.unload();
 
         let projected = field
             .project_by_field(&unloaded, OnTypeMismatch::Error)
@@ -2342,5 +2514,15 @@ mod tests {
 
         let projected = Projection::full(Arc::new(descriptor_schema)).to_bare_schema();
         assert_eq!(projected.fields[0].children.len(), 5);
+    }
+
+    #[test]
+    #[should_panic(expected = "field ID space is exhausted")]
+    fn test_set_id_panics_when_id_space_is_exhausted() {
+        let mut field: Field = ArrowField::new("a", DataType::UInt32, true)
+            .try_into()
+            .unwrap();
+        let mut seed = i32::MAX;
+        field.set_id(-1, &mut seed);
     }
 }

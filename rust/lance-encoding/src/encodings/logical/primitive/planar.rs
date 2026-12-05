@@ -3,17 +3,27 @@
 
 //! The 2.3 writer chooses structure independently from value storage.
 
+use std::collections::HashMap;
+
+use super::fullzip_decode::has_padded_fixed_control_words;
+use super::repetition_index::compress_repetition_index;
 use super::structural_encoder::{
     ComplexNullEncoding, ConstantPrimitiveEncoding, DensePageEncoding, DictionaryEncodingPolicy,
     MiniblockChunkSize, PrimitiveEncodeAttempt, PrimitiveEncodeContext, PrimitivePageData,
     PrimitivePageEncodingBehavior, PrimitivePageStructure, PrimitivePlanContext,
 };
 use super::*;
-use crate::compression::CompressionStrategy;
-use crate::constants::{STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_SPARSE};
+use crate::compression::{CompressionStrategy, PlanarDecompressionStrategy};
+use crate::constants::{
+    COMPRESSION_META_KEY, PCODEC_COMPRESSION, STRUCTURAL_ENCODING_FULLZIP,
+    STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_MINIBLOCK, STRUCTURAL_ENCODING_SPARSE,
+};
 use crate::decoder::{PageEncoding, PageInfo};
+use crate::encodings::physical::fixed_size_list::validate_fixed_size_list_type;
+#[cfg(feature = "bitpacking")]
+use crate::encodings::physical::integer_bitpacking::validate_leaf_type;
 use crate::format::planar::from_dense_execution;
-use crate::repdef::NormalizedStructuralPlan;
+use crate::repdef::{ControlWordParser, NormalizedStructuralPlan};
 use arrow_array::{Array, ArrayRef, cast::AsArray};
 use lance_arrow::DataTypeExt;
 use lance_core::datatypes::Field;
@@ -73,12 +83,38 @@ fn is_narrow(arrays: &[ArrayRef], num_values: u64) -> bool {
     }
 }
 
+fn requests_pcodec(encoding_metadata: &HashMap<String, String>) -> bool {
+    encoding_metadata
+        .get(COMPRESSION_META_KEY)
+        .is_some_and(|scheme| scheme == PCODEC_COMPRESSION)
+}
+
+/// Whether pcodec can store these leaf arrays: it rejects fixed-size lists
+/// with null items, which then keep the usual layout choice.
+fn pcodec_applies(encoding_metadata: &HashMap<String, String>, arrays: &[ArrayRef]) -> bool {
+    requests_pcodec(encoding_metadata)
+        && arrays.iter().all(|array| {
+            let mut array = array.as_ref();
+            while let Some(fsl) = array.as_fixed_size_list_opt() {
+                array = fsl.values().as_ref();
+                if array.null_count() > 0 {
+                    return false;
+                }
+            }
+            true
+        })
+}
+
 #[derive(Debug)]
 pub(super) struct PlanarPrimitiveEncoding {
     pub compression: Arc<dyn CompressionStrategy>,
 }
 
 impl PrimitivePageEncodingBehavior for PlanarPrimitiveEncoding {
+    fn validate_field(&self, field: &Field, _metadata: &HashMap<String, String>) -> Result<()> {
+        self.compression.minichunk_size(field).map(|_| ())
+    }
+
     fn try_plan_pages(
         &self,
         ctx: &PrimitivePlanContext<'_>,
@@ -148,7 +184,9 @@ impl PrimitivePageEncodingBehavior for PlanarPrimitiveEncoding {
             );
         // Wide mostly-null leaves benefit from per-value addressing even when the
         // dense level stream fits a page. Explicit dense requests remain authoritative.
+        // pcodec values stay dense so their chunks can be compressed.
         let sparse_wide = requested.is_none()
+            && !pcodec_applies(ctx.encoding_metadata, arrays)
             && validity
                 .as_ref()
                 .is_some_and(|v| v.count_set_bits() < v.len() / 2)
@@ -167,15 +205,14 @@ impl PrimitivePageEncodingBehavior for PlanarPrimitiveEncoding {
                 num_rows,
             }]));
         }
-        Ok(Some(
-            PrimitiveStructuralEncoder::split_pages_for_miniblock_repdef_budget(
-                arrays.to_vec(),
-                repdef,
-                budget,
-                row_number,
-                num_rows,
-            )?,
-        ))
+        Ok(Some(PrimitiveStructuralEncoder::split_dense_pages(
+            ctx,
+            arrays.to_vec(),
+            repdef,
+            budget,
+            row_number,
+            num_rows,
+        )?))
     }
 
     fn try_encode_page(
@@ -226,7 +263,7 @@ impl PrimitivePageEncodingBehavior for PlanarPrimitiveEncoding {
                 // scalar wire representation in the planar format.
                 if matches!(&layout.layout, Some(metadata::page_layout::Layout::ConstantLayout(c)) if c.inline_value.is_some())
                 {
-                    page.description = PageEncoding::Planar(from_dense_execution(layout)?);
+                    page.description = PageEncoding::from(from_dense_execution(*layout)?);
                     return Ok(PrimitiveEncodeAttempt::Encoded(page));
                 }
                 return Err(Error::internal(
@@ -248,6 +285,27 @@ impl PrimitivePageEncodingBehavior for PlanarPrimitiveEncoding {
             metadata.remove(STRUCTURAL_ENCODING_META_KEY);
             dense_ctx.encoding_metadata = Arc::new(metadata);
         }
+        // pcodec compresses runs of rows, which the per-value full-zip layout
+        // cannot provide, so wide pcodec values use mini-block as well.
+        let requested = dense_ctx
+            .encoding_metadata
+            .get(STRUCTURAL_ENCODING_META_KEY);
+        if requests_pcodec(&dense_ctx.encoding_metadata)
+            && requested.is_some_and(|v| v.eq_ignore_ascii_case(STRUCTURAL_ENCODING_FULLZIP))
+        {
+            return Err(Error::invalid_input(format!(
+                "Field '{}' requests pcodec compression, which cannot be used with {}={}",
+                dense_ctx.field.name, STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_FULLZIP
+            )));
+        }
+        if requested.is_none() && pcodec_applies(&dense_ctx.encoding_metadata, &page.arrays) {
+            let mut metadata = (*dense_ctx.encoding_metadata).clone();
+            metadata.insert(
+                STRUCTURAL_ENCODING_META_KEY.to_string(),
+                STRUCTURAL_ENCODING_MINIBLOCK.to_string(),
+            );
+            dense_ctx.encoding_metadata = Arc::new(metadata);
+        }
         let mut encoded = match PrimitiveStructuralEncoder::encode_dense_page(
             dense_ctx,
             page,
@@ -262,12 +320,26 @@ impl PrimitivePageEncodingBehavior for PlanarPrimitiveEncoding {
                 return Ok(PrimitiveEncodeAttempt::FullZip(request));
             }
         };
-        let PageEncoding::Structural(layout) = encoded.description else {
+        let PageEncoding::Structural(mut layout) = encoded.description else {
             return Err(Error::internal(
                 "Dense encoder returned unexpected metadata",
             ));
         };
-        encoded.description = PageEncoding::Planar(from_dense_execution(layout)?);
+        if let Some(metadata::page_layout::Layout::MiniBlockLayout(miniblock)) = &mut layout.layout
+            && miniblock.repetition_index_depth != 0
+        {
+            let buffer_index = 2 + usize::from(miniblock.dictionary.is_some());
+            let index = encoded.data.get_mut(buffer_index).ok_or_else(|| {
+                Error::internal("Dense mini-block writer omitted its repetition index")
+            })?;
+            if let Some((buffer, codec)) =
+                compress_repetition_index(index, miniblock.repetition_index_depth)?
+            {
+                *index = buffer;
+                miniblock.repetition_index = Some(Box::new(codec));
+            }
+        }
+        encoded.description = PageEncoding::from(from_dense_execution(*layout)?);
         Ok(PrimitiveEncodeAttempt::Encoded(encoded))
     }
 }
@@ -278,7 +350,7 @@ pub(super) fn validate_page(
     page: &PageInfo,
     layout: &crate::format::pb23::PlanarLayout,
     field: &Field,
-    decompressors: &dyn DecompressionStrategy,
+    decompressors: &PlanarDecompressionStrategy<'_>,
 ) -> Result<()> {
     use crate::format::pb23::{structural_plane::Codec as Structure, value_plane::Codec as Values};
     let structure = layout
@@ -303,6 +375,10 @@ pub(super) fn validate_page(
                 .compression
                 .as_ref()
                 .ok_or_else(|| Error::invalid_input("Planar chunked compression is missing"))?;
+            let data_type = field.data_type();
+            validate_fixed_size_list_type(compression, &data_type)?;
+            #[cfg(feature = "bitpacking")]
+            validate_leaf_type(compression, &data_type)?;
             let decoder =
                 decompressors.create_miniblock_decompressor(compression, decompressors)?;
             if v.num_buffers != decoder.num_buffers() as u64 {
@@ -311,11 +387,6 @@ pub(super) fn validate_page(
                     v.num_buffers,
                     decoder.num_buffers()
                 )));
-            }
-            if v.dictionary.is_some() != (v.num_dictionary_items > 0) {
-                return Err(Error::invalid_input(
-                    "Planar dictionary count does not match its encoding",
-                ));
             }
             if let Some(levels) = &v.levels
                 && levels.repetition_index_depth > u16::MAX as u32
@@ -330,9 +401,11 @@ pub(super) fn validate_page(
                 )
         }
         Values::Zipped(v) => {
-            if v.compression.is_none() {
-                return Err(Error::invalid_input("Planar zipped compression is missing"));
-            }
+            let compression = v
+                .compression
+                .as_ref()
+                .ok_or_else(|| Error::invalid_input("Planar zipped compression is missing"))?;
+            validate_fixed_size_list_type(compression, &field.data_type())?;
             if v.levels
                 .as_ref()
                 .is_some_and(|l| l.bits_repetition > 16 || l.bits_definition > 16)
@@ -340,8 +413,45 @@ pub(super) fn validate_page(
                 return Err(Error::invalid_input("Planar control levels exceed 16 bits"));
             }
             match v.addressing {
-                Some(crate::format::pb23::zipped_values::Addressing::BitsPerValue(bits))
-                    if bits > 0 && bits.is_multiple_of(8) => {}
+                Some(crate::format::pb23::zipped_values::Addressing::BitsPerValue(bits)) => {
+                    decompressors.validate_fixed_zip_width(compression, u64::from(bits))?;
+                    if dense
+                        && let Some(levels) = &v.levels
+                        && let Some(&(_, size)) = page.buffer_offsets_and_sizes.first()
+                    {
+                        let parser = ControlWordParser::new(
+                            levels.bits_repetition as u8,
+                            levels.bits_definition as u8,
+                        );
+                        let expected = v
+                            .num_items
+                            .checked_mul(parser.bytes_per_word() as u64)
+                            .and_then(|controls| {
+                                v.num_visible_items
+                                    .checked_mul(u64::from(bits / 8))?
+                                    .checked_add(controls)
+                            })
+                            .ok_or_else(|| {
+                                Error::invalid_input("Planar fixed zipped byte count overflows")
+                            })?;
+                        if size != expected
+                            && !(levels.bits_repetition == 0
+                                && has_padded_fixed_control_words(
+                                    parser,
+                                    u64::from(bits),
+                                    page.num_rows,
+                                    size,
+                                ))
+                        {
+                            return Err(Error::corrupt_file_named(
+                                "full_zip_layout",
+                                format!(
+                                    "Planar fixed zipped value buffer has {size} bytes, expected {expected}"
+                                ),
+                            ));
+                        }
+                    }
+                }
                 Some(crate::format::pb23::zipped_values::Addressing::BitsPerOffset(bits))
                     if [32, 64].contains(&bits) => {}
                 _ => return Err(Error::invalid_input("Planar zipped addressing is invalid")),

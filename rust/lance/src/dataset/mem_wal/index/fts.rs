@@ -48,14 +48,15 @@
 #![allow(clippy::type_complexity)]
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use arc_swap::ArcSwap;
 use arrow_array::{Array, RecordBatch, UInt64Array};
 use crossbeam_skiplist::SkipMap;
-use fst::{Map, Streamer};
+use fst::automaton::{Automaton, Levenshtein, Str};
+use fst::{IntoStreamer, Map, Streamer};
 use lance_bitpacking::{BitPacker, BitPacker4x};
 use lance_core::cache::LanceCache;
 use lance_core::datatypes::Schema as LanceSchema;
@@ -63,8 +64,8 @@ use lance_core::{Error, Result};
 use lance_index::scalar::IndexStore as _;
 use lance_index::scalar::InvertedIndexParams;
 use lance_index::scalar::inverted::query::{FtsQuery, Operator, Tokens, collect_query_tokens};
-use lance_index::scalar::inverted::tokenizer::document_tokenizer::LanceTokenizer;
-use lance_index::scalar::inverted::{DocSet, MemBM25Scorer, Scorer, TokenSet};
+use lance_index::scalar::inverted::tokenizer::document_tokenizer::{DocType, LanceTokenizer};
+use lance_index::scalar::inverted::{DocSet, MemBM25Scorer, Scorer, TokenSet, select_fuzzy_terms};
 use lance_table::format::IndexMetadata;
 use lance_tokenizer::{SimpleTokenizer, TextAnalyzer, TokenStream};
 use rayon::prelude::*;
@@ -72,7 +73,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use lance_index::IndexType;
 use lance_index::pbold;
-use lance_index::scalar::inverted::INVERTED_INDEX_VERSION_V3;
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::{TrainingCriteria, TrainingOrdering};
 use prost::Message as _;
@@ -696,6 +696,38 @@ pub fn levenshtein_distance(a: &str, b: &str) -> u32 {
     prev_row[n]
 }
 
+/// Longest ASCII term, in bytes, that fuzzy expansion builds a Levenshtein
+/// automaton for. The work per automaton state grows with the term length,
+/// and with two edits `fst` already gives up at about 50 bytes for most terms,
+/// so a longer term scans the dictionary.
+const FUZZY_AUTOMATON_MAX_TERM_BYTES: usize = 64;
+
+/// Prefixed partition terms per automaton state that fuzzy expansion may
+/// build. Building a state costs about as much as an edit distance or two, so
+/// with more than a few hundred such terms, a build that reaches this limit
+/// and falls back costs at most about as much as the edit distances the
+/// fallback then computes.
+const FUZZY_AUTOMATON_TERMS_PER_STATE: usize = 4;
+
+/// Most automaton states fuzzy expansion builds, `fst`'s default limit for
+/// `Levenshtein::new`.
+const FUZZY_AUTOMATON_MAX_STATES: usize = 10_000;
+
+/// The Levenshtein automaton that expands `term` over partitions holding
+/// `prefixed_terms` terms with the required prefix, or `None` to check those
+/// terms one by one instead. `fst`'s automaton can miss matches for a non-ASCII
+/// term (lance-index keeps its own Unicode automaton for those), and building
+/// one for a long term or for few terms with the prefix can cost far more
+/// than the scan it replaces.
+fn fuzzy_automaton(term: &str, max_distance: u32, prefixed_terms: usize) -> Option<Levenshtein> {
+    let state_limit =
+        (prefixed_terms / FUZZY_AUTOMATON_TERMS_PER_STATE).min(FUZZY_AUTOMATON_MAX_STATES);
+    if !term.is_ascii() || term.len() > FUZZY_AUTOMATON_MAX_TERM_BYTES || state_limit == 0 {
+        return None;
+    }
+    Levenshtein::new_with_limit(term, max_distance, state_limit).ok()
+}
+
 fn char_prefix(term: &str, prefix_length: u32) -> &str {
     if prefix_length == 0 {
         return "";
@@ -704,6 +736,18 @@ fn char_prefix(term: &str, prefix_length: u32) -> &str {
         .nth(prefix_length as usize)
         .map(|(idx, _)| &term[..idx])
         .unwrap_or(term)
+}
+
+// Counts dictionary terms whose edit distance `expand_fuzzy_term` computed for
+// a partition, so tests can tell an automaton search from a dictionary scan.
+#[cfg(test)]
+thread_local! {
+    static FUZZY_DISTANCES_COMPUTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_fuzzy_distance_computed() {
+    FUZZY_DISTANCES_COMPUTED.with(|count| count.set(count.get() + 1));
 }
 
 fn query_tokens_to_vec(tokens: &Tokens) -> Vec<String> {
@@ -1321,7 +1365,35 @@ struct IndexState {
     tail: Arc<TailIndex>,
 }
 
+/// Pin both the immutable partitions and the visible prefix of the mutable tail
+/// for vocabulary selection, document frequencies and posting traversal.
+struct IndexSnapshot<'a> {
+    state: &'a IndexState,
+    tail: Arc<Snapshot>,
+}
+
+impl IndexSnapshot<'_> {
+    fn contains_term(&self, term: &str, include_tail: bool) -> bool {
+        (include_tail
+            && self.state.tail.terms.get(term).is_some_and(|entry| {
+                has_visible_chunk(&entry.value().load(), self.tail.visible_count)
+            }))
+            || self
+                .state
+                .partitions
+                .iter()
+                .any(|partition| partition.contains_token(term))
+    }
+}
+
 impl IndexState {
+    fn snapshot(&self) -> IndexSnapshot<'_> {
+        IndexSnapshot {
+            state: self,
+            tail: self.tail.snapshot(),
+        }
+    }
+
     fn empty() -> Arc<Self> {
         Arc::new(Self {
             partitions: Arc::from(Vec::<Arc<Partition>>::new().into_boxed_slice()),
@@ -2125,7 +2197,7 @@ impl FtsMemIndex {
                         let run = tokenize_run(
                             docs,
                             row_offset,
-                            tokenizer.get_mut(),
+                            tokenizer.get_mut().as_mut(),
                             preserve_zero_token_documents,
                         );
                         let _ = tx.send((run_idx, run));
@@ -2430,7 +2502,13 @@ impl FtsMemIndex {
     pub fn search(&self, term: &str) -> Vec<FtsEntry> {
         let st = self.state.load_full();
         let tokens = self.analyze_for_search(term);
-        self.search_match(&st, &tokens, Operator::Or, None, true, true)
+        self.search_match(
+            &st.snapshot(),
+            &tokens,
+            Operator::Or,
+            &SearchOptions::new(),
+            RowPosition::MAX,
+        )
     }
 
     /// Search for documents containing an exact phrase, optionally allowing
@@ -2438,7 +2516,7 @@ impl FtsMemIndex {
     pub fn search_phrase(&self, phrase: &str, slop: u32) -> Vec<FtsEntry> {
         let st = self.state.load_full();
         let tokens = self.analyze_for_search(phrase);
-        self.search_phrase_tokens(&st, &tokens, slop, true)
+        self.search_phrase_tokens(&st.snapshot(), &tokens, slop, true)
     }
 
     /// Freeze the current mutable tail into an immutable partition, so a
@@ -2463,7 +2541,7 @@ impl FtsMemIndex {
         max_expansions: usize,
     ) -> Vec<(String, u32)> {
         let st = self.state.load_full();
-        self.expand_fuzzy_term(&st, term, max_distance, 0, max_expansions, true)
+        self.expand_fuzzy_term(&st.snapshot(), term, max_distance, 0, max_expansions, true)
     }
 
     /// Search for documents using fuzzy matching on each query token.
@@ -2476,7 +2554,7 @@ impl FtsMemIndex {
         let st = self.state.load_full();
         let tokens = self.tokenize_fuzzy_query(query, fuzziness);
         self.search_fuzzy_tokens(
-            &st,
+            &st.snapshot(),
             &tokens,
             Operator::Or,
             fuzziness,
@@ -2494,43 +2572,46 @@ impl FtsMemIndex {
     /// Without a limit, an exact O(matches) scan across partitions + tail.
     fn search_match(
         &self,
-        st: &IndexState,
+        view: &IndexSnapshot<'_>,
         query_tokens: &Tokens,
         operator: Operator,
-        limit: Option<usize>,
-        include_tail: bool,
-        tail_skip: bool,
+        options: &SearchOptions,
+        max_visible: RowPosition,
     ) -> Vec<FtsEntry> {
         if operator == Operator::And && has_grouped_terms(query_tokens) {
-            return self.search_grouped_and(st, query_tokens, limit, include_tail, tail_skip);
+            let groups = query_position_groups(query_tokens, false)
+                .into_iter()
+                .map(|group| group.tokens)
+                .collect();
+            return self.search_groups_and(view, groups, options.include_tail);
         }
         let tokens = query_tokens_to_vec(query_tokens);
-        self.search_match_strings(st, &tokens, operator, limit, include_tail, tail_skip)
+        self.search_match_strings(view, &tokens, operator, options, max_visible)
     }
 
     fn search_match_strings(
         &self,
-        st: &IndexState,
+        view: &IndexSnapshot<'_>,
         tokens: &[String],
         operator: Operator,
-        limit: Option<usize>,
-        include_tail: bool,
-        tail_skip: bool,
+        options: &SearchOptions,
+        max_visible: RowPosition,
     ) -> Vec<FtsEntry> {
         if tokens.is_empty() {
             return Vec::new();
         }
         // Snapshot the tail once so the scorer's stats and the scanned tail
         // postings are from the same visibility point.
-        let tail_snap = st.tail.snapshot();
-        let scan_tail = include_tail && tail_snap.visible_count > 0;
-        let scorer = build_scorer(st, &tail_snap, tokens, include_tail);
+        let st = view.state;
+        let tail_snap = &view.tail;
+        let scan_tail = options.include_tail && tail_snap.visible_count > 0;
+        let scorer = build_scorer(st, tail_snap, tokens, options.include_tail);
         if scorer.num_docs() == 0 {
             return Vec::new();
         }
-        match (operator, limit) {
+        match (operator, options.limit) {
             (Operator::Or, Some(k)) if k > 0 => {
-                let mut topk = TopK::new(k);
+                let mut topk = TopK::new(k, max_visible);
                 // Scan the block-max partitions first to warm the shared
                 // threshold, then the (un-skippable) tail last — so the tail
                 // scan can be skipped wholesale when its score bound can't beat
@@ -2539,13 +2620,13 @@ impl FtsMemIndex {
                     p.or_topk_into(tokens, &scorer, &mut topk);
                 }
                 if scan_tail {
-                    let theta = if tail_skip {
+                    let theta = if options.tail_skip {
                         topk.threshold()
                     } else {
                         f32::NEG_INFINITY
                     };
                     for e in score_terms(
-                        &tail_snap,
+                        tail_snap,
                         &st.tail.terms,
                         tokens,
                         Operator::Or,
@@ -2565,7 +2646,7 @@ impl FtsMemIndex {
                 }
                 if scan_tail {
                     results.extend(score_terms(
-                        &tail_snap,
+                        tail_snap,
                         &st.tail.terms,
                         tokens,
                         operator,
@@ -2649,41 +2730,19 @@ impl FtsMemIndex {
         results
     }
 
-    /// Conjunction over the query's logical term groups; see [`Self::search_groups_and`].
-    fn search_grouped_and(
-        &self,
-        st: &IndexState,
-        query_tokens: &Tokens,
-        limit: Option<usize>,
-        include_tail: bool,
-        tail_skip: bool,
-    ) -> Vec<FtsEntry> {
-        self.search_groups_and(
-            st,
-            query_position_groups(query_tokens, false)
-                .into_iter()
-                .map(|group| group.tokens)
-                .collect(),
-            limit,
-            include_tail,
-            tail_skip,
-        )
-    }
-
     /// Conjunction over term groups: a document must match at least one term of
     /// every group, and its score is the sum of the per-group OR scores.
     fn search_groups_and(
         &self,
-        st: &IndexState,
+        view: &IndexSnapshot<'_>,
         groups: Vec<Vec<String>>,
-        limit: Option<usize>,
         include_tail: bool,
-        tail_skip: bool,
     ) -> Vec<FtsEntry> {
         let mut result_map: Option<HashMap<DocumentKey, f32>> = None;
+        let options = SearchOptions::new().with_include_tail(include_tail);
         for group in groups {
             let group_results =
-                self.search_match_strings(st, &group, Operator::Or, None, include_tail, tail_skip);
+                self.search_match_strings(view, &group, Operator::Or, &options, RowPosition::MAX);
             let group_map = group_results
                 .into_iter()
                 .map(|entry| (entry.key(), entry.score))
@@ -2705,7 +2764,7 @@ impl FtsMemIndex {
             }
         }
 
-        let mut results = result_map
+        result_map
             .unwrap_or_default()
             .into_iter()
             .map(|(key, score)| FtsEntry {
@@ -2713,21 +2772,12 @@ impl FtsMemIndex {
                 doc_index: public_doc_index(&key.doc_index),
                 score,
             })
-            .collect::<Vec<_>>();
-        if let Some(limit) = limit {
-            results.sort_by(|a, b| {
-                b.score
-                    .partial_cmp(&a.score)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            results.truncate(limit);
-        }
-        results
+            .collect()
     }
 
     fn search_phrase_tokens(
         &self,
-        st: &IndexState,
+        view: &IndexSnapshot<'_>,
         query_tokens: &Tokens,
         slop: u32,
         include_tail: bool,
@@ -2742,12 +2792,11 @@ impl FtsMemIndex {
         if groups.len() == 1 {
             // A single-token phrase reduces to a regular term search.
             return self.search_match_strings(
-                st,
+                view,
                 &groups[0].tokens,
                 Operator::Or,
-                None,
-                include_tail,
-                true,
+                &SearchOptions::new().with_include_tail(include_tail),
+                RowPosition::MAX,
             );
         }
         // A multi-token phrase needs token positions; without them (the index
@@ -2758,9 +2807,10 @@ impl FtsMemIndex {
         }
         let has_grouped_terms = groups.iter().any(|group| group.tokens.len() > 1);
         let tokens = position_groups_to_tokens(&groups);
-        let tail_snap = st.tail.snapshot();
+        let st = view.state;
+        let tail_snap = &view.tail;
         let scan_tail = include_tail && tail_snap.visible_count > 0;
-        let scorer = build_scorer(st, &tail_snap, &tokens, include_tail);
+        let scorer = build_scorer(st, tail_snap, &tokens, include_tail);
         if scorer.num_docs() == 0 {
             return Vec::new();
         }
@@ -2775,7 +2825,7 @@ impl FtsMemIndex {
         if scan_tail {
             if has_grouped_terms {
                 results.extend(phrase_search_tail_groups(
-                    &tail_snap,
+                    tail_snap,
                     &st.tail.terms,
                     &groups,
                     slop,
@@ -2783,7 +2833,7 @@ impl FtsMemIndex {
                 ));
             } else {
                 results.extend(phrase_search_tail(
-                    &tail_snap,
+                    tail_snap,
                     &st.tail.terms,
                     &tokens,
                     &groups,
@@ -2858,8 +2908,8 @@ impl FtsMemIndex {
     #[allow(clippy::too_many_arguments)]
     fn search_fuzzy_tokens(
         &self,
-        st: &IndexState,
-        tokens: &[String],
+        view: &IndexSnapshot<'_>,
+        tokens: &Tokens,
         operator: Operator,
         fuzziness: Option<u32>,
         prefix_length: u32,
@@ -2869,27 +2919,59 @@ impl FtsMemIndex {
         if tokens.is_empty() {
             return Vec::new();
         }
-        // One leaf-wide budget spent in token order, matching the committed
-        // index's `expand_fuzzy_tokens`.
-        let mut remaining = max_expansions;
-        let mut groups: Vec<Vec<String>> = Vec::with_capacity(tokens.len());
-        for tok in tokens {
-            let max_dist = fuzziness.unwrap_or_else(|| auto_fuzziness(tok));
-            let group: Vec<String> = self
-                .expand_fuzzy_term(st, tok, max_dist, prefix_length, remaining, include_tail)
-                .into_iter()
-                .map(|(matched, _)| matched)
-                .collect();
-            remaining -= group.len();
-            // A token with no expansions (none in range or budget spent) makes
-            // the conjunction unsatisfiable.
-            if group.is_empty() && operator == Operator::And {
-                return Vec::new();
-            }
-            groups.push(group);
+        // OR historically spends its budget on each analyzed token in sequence.
+        let independent;
+        let tokens = if operator == Operator::Or && has_grouped_terms(tokens) {
+            independent = Tokens::new(query_tokens_to_vec(tokens), tokens.token_type().clone());
+            &independent
+        } else {
+            tokens
+        };
+        let expanded = select_fuzzy_terms(
+            tokens,
+            operator,
+            false,
+            max_expansions,
+            |_, term| view.contains_term(term, include_tail),
+            |_, sources, limit| {
+                let mut candidates = BTreeSet::new();
+                for &source in sources {
+                    let distance = fuzziness.unwrap_or_else(|| auto_fuzziness(source));
+                    candidates.extend(
+                        self.expand_fuzzy_term(
+                            view,
+                            source,
+                            distance,
+                            prefix_length,
+                            limit,
+                            include_tail,
+                        )
+                        .into_iter()
+                        .map(|(term, _)| term),
+                    );
+                    while candidates.len() > limit {
+                        candidates.pop_last();
+                    }
+                }
+                Ok::<_, std::convert::Infallible>(candidates)
+            },
+        )
+        .unwrap();
+        let groups: Vec<_> = query_position_groups(&expanded, false)
+            .into_iter()
+            .map(|g| g.tokens)
+            .collect();
+        if operator == Operator::And
+            && groups.len()
+                != (0..tokens.len())
+                    .map(|i| tokens.term_group(i))
+                    .collect::<HashSet<_>>()
+                    .len()
+        {
+            return Vec::new();
         }
         match operator {
-            Operator::And => self.search_groups_and(st, groups, None, include_tail, true),
+            Operator::And => self.search_groups_and(view, groups, include_tail),
             Operator::Or => {
                 let mut seen: HashSet<String> = HashSet::new();
                 let expanded: Vec<String> = groups
@@ -2900,7 +2982,13 @@ impl FtsMemIndex {
                 if expanded.is_empty() {
                     return Vec::new();
                 }
-                self.search_match_strings(st, &expanded, Operator::Or, None, include_tail, true)
+                self.search_match_strings(
+                    view,
+                    &expanded,
+                    Operator::Or,
+                    &SearchOptions::new().with_include_tail(include_tail),
+                    RowPosition::MAX,
+                )
             }
         }
     }
@@ -2910,7 +2998,7 @@ impl FtsMemIndex {
     /// smallest matches, as the committed index does.
     fn expand_fuzzy_term(
         &self,
-        st: &IndexState,
+        view: &IndexSnapshot<'_>,
         term: &str,
         max_distance: u32,
         prefix_length: u32,
@@ -2920,22 +3008,15 @@ impl FtsMemIndex {
         if max_expansions == 0 {
             return Vec::new();
         }
-        let tail_snap = st.tail.snapshot();
         if max_distance == 0 {
-            let in_tail = include_tail
-                && st
-                    .tail
-                    .terms
-                    .get(term)
-                    .map(|e| has_visible_chunk(&e.value().load(), tail_snap.visible_count))
-                    .unwrap_or(false);
-            let in_partition = st.partitions.iter().any(|p| p.contains_token(term));
-            return if in_tail || in_partition {
+            return if view.contains_term(term, include_tail) {
                 vec![(term.to_string(), 0)]
             } else {
                 Vec::new()
             };
         }
+        let st = view.state;
+        let tail_snap = &view.tail;
         let mut matches: BTreeMap<String, u32> = BTreeMap::new();
         let prefix = char_prefix(term, prefix_length);
         for entry in st.tail.terms.iter() {
@@ -2951,14 +3032,49 @@ impl FtsMemIndex {
                 matches.insert(key.to_string(), dist);
             }
         }
+        // A partition's dictionary is an FST, so a Levenshtein automaton
+        // yields only the terms within `max_distance`, as the committed index
+        // does. Without one, every partition term with the prefix is checked.
+        let prefixed_terms = st
+            .partitions
+            .iter()
+            .map(|p| p.count_terms_with_prefix(prefix))
+            .sum();
+        let automaton = fuzzy_automaton(term, max_distance, prefixed_terms);
         for p in st.partitions.iter() {
-            for key in p.collect_terms() {
-                if !key.starts_with(prefix) {
-                    continue;
+            match &automaton {
+                Some(automaton) => {
+                    let mut stream = p
+                        .term_fst
+                        .search(automaton.intersection(Str::new(prefix).starts_with()))
+                        .into_stream();
+                    // Matches stream in term order, and only the
+                    // `max_expansions` smallest are kept overall.
+                    let mut kept = 0;
+                    while kept < max_expansions
+                        && let Some((key, _)) = stream.next()
+                    {
+                        let key = std::str::from_utf8(key).expect("FTS terms are UTF-8");
+                        #[cfg(test)]
+                        count_fuzzy_distance_computed();
+                        matches.insert(key.to_string(), levenshtein_distance(term, key));
+                        kept += 1;
+                    }
                 }
-                let dist = levenshtein_distance(term, key.as_ref());
-                if dist <= max_distance {
-                    matches.insert(key.to_string(), dist);
+                None => {
+                    let mut stream = p
+                        .term_fst
+                        .search(Str::new(prefix).starts_with())
+                        .into_stream();
+                    while let Some((key, _)) = stream.next() {
+                        let key = std::str::from_utf8(key).expect("FTS terms are UTF-8");
+                        #[cfg(test)]
+                        count_fuzzy_distance_computed();
+                        let dist = levenshtein_distance(term, key);
+                        if dist <= max_distance {
+                            matches.insert(key.to_string(), dist);
+                        }
+                    }
                 }
             }
         }
@@ -2973,22 +3089,24 @@ impl FtsMemIndex {
     /// per-batch monotonic visibility contract for compound queries.
     pub fn search_query(&self, query: &FtsQueryExpr) -> Vec<FtsEntry> {
         let st = self.state.load_full();
-        self.search_query_with_state(query, &st, None, true, true)
+        self.search_query_in_snapshot(
+            query,
+            &st.snapshot(),
+            &SearchOptions::new(),
+            RowPosition::MAX,
+        )
     }
 
-    /// `limit` is the caller's top-k, threaded down so a top-level `Match`
+    /// The caller's top-k is threaded down so a top-level `Match`
     /// leaf can prune with WAND. Compound branches (`Boolean`/`Boost`/
     /// `MultiMatch`) need their children's full result sets, so they pass
-    /// `None` downward.
-    /// `include_tail` selects read-your-writes vs immutable-only (see
-    /// [`SearchOptions::include_tail`]) and is threaded uniformly to every leaf.
-    fn search_query_with_state(
+    /// unlimited options downward while preserving the tail policy.
+    fn search_query_in_snapshot(
         &self,
         query: &FtsQueryExpr,
-        st: &IndexState,
-        limit: Option<usize>,
-        include_tail: bool,
-        tail_skip: bool,
+        view: &IndexSnapshot<'_>,
+        options: &SearchOptions,
+        max_visible: RowPosition,
     ) -> Vec<FtsEntry> {
         match query {
             FtsQueryExpr::Boolean { .. }
@@ -2996,11 +3114,12 @@ impl FtsMemIndex {
             | FtsQueryExpr::MultiMatch { .. } => {
                 // Every leaf of this subtree searches this index, so the leaf
                 // evaluator ignores the binding and keeps the one snapshot.
+                let options = SearchOptions::new().with_include_tail(options.include_tail);
                 combine_compound(query, &|leaf| {
-                    self.search_leaf_with_state(leaf, st, None, include_tail, true)
+                    self.search_leaf_in_snapshot(leaf, view, &options, max_visible)
                 })
             }
-            leaf => self.search_leaf_with_state(leaf, st, limit, include_tail, tail_skip),
+            leaf => self.search_leaf_in_snapshot(leaf, view, options, max_visible),
         }
     }
 
@@ -3008,13 +3127,12 @@ impl FtsMemIndex {
     ///
     /// The leaf's own column binding is not consulted: the caller routes a leaf
     /// to the index holding its column.
-    fn search_leaf_with_state(
+    fn search_leaf_in_snapshot(
         &self,
         leaf: &FtsQueryExpr,
-        st: &IndexState,
-        limit: Option<usize>,
-        include_tail: bool,
-        tail_skip: bool,
+        view: &IndexSnapshot<'_>,
+        options: &SearchOptions,
+        max_visible: RowPosition,
     ) -> Vec<FtsEntry> {
         match leaf {
             FtsQueryExpr::Match {
@@ -3024,8 +3142,7 @@ impl FtsMemIndex {
                 ..
             } => {
                 let tokens = self.analyze_for_search(query);
-                let mut results =
-                    self.search_match(st, &tokens, *operator, limit, include_tail, tail_skip);
+                let mut results = self.search_match(view, &tokens, *operator, options, max_visible);
                 apply_boost(&mut results, *boost);
                 results
             }
@@ -3033,7 +3150,8 @@ impl FtsMemIndex {
                 query, slop, boost, ..
             } => {
                 let tokens = self.analyze_for_search(query);
-                let mut results = self.search_phrase_tokens(st, &tokens, *slop, include_tail);
+                let mut results =
+                    self.search_phrase_tokens(view, &tokens, *slop, options.include_tail);
                 apply_boost(&mut results, *boost);
                 results
             }
@@ -3048,13 +3166,13 @@ impl FtsMemIndex {
             } => {
                 let tokens = self.tokenize_fuzzy_query(query, *fuzziness);
                 let mut results = self.search_fuzzy_tokens(
-                    st,
+                    view,
                     &tokens,
                     *operator,
                     *fuzziness,
                     *prefix_length,
                     *max_expansions,
-                    include_tail,
+                    options.include_tail,
                 );
                 apply_boost(&mut results, *boost);
                 results
@@ -3073,18 +3191,26 @@ impl FtsMemIndex {
         query: &FtsQueryExpr,
         options: SearchOptions,
     ) -> Vec<FtsEntry> {
+        self.search_with_options_at(query, options, RowPosition::MAX)
+    }
+
+    fn search_with_options_at(
+        &self,
+        query: &FtsQueryExpr,
+        options: SearchOptions,
+        max_visible: RowPosition,
+    ) -> Vec<FtsEntry> {
         if options.limit == Some(0) {
             return Vec::new();
         }
 
         let st = self.state.load_full();
-        let mut results = self.search_query_with_state(
-            query,
-            &st,
-            options.limit,
-            options.include_tail,
-            options.tail_skip,
-        );
+        let mut results =
+            self.search_query_in_snapshot(query, &st.snapshot(), &options, max_visible);
+        if max_visible != RowPosition::MAX {
+            // Collected query paths have yet to apply any score cutoff or limit.
+            results.retain(|entry| entry.row_position <= max_visible);
+        }
         results.sort_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)
@@ -3108,6 +3234,7 @@ impl FtsMemIndex {
         results
     }
 
+    #[cfg(test)]
     fn tokenize_for_search(&self, text: &str) -> Vec<String> {
         query_tokens_to_vec(&self.analyze_for_search(text))
     }
@@ -3115,9 +3242,9 @@ impl FtsMemIndex {
     /// Tokenize like the committed index's `tokenizer_for_match_query`: an
     /// explicit positive distance uses a bare `SimpleTokenizer` (no stop words
     /// or stemming); otherwise the index analyzer.
-    fn tokenize_fuzzy_query(&self, text: &str, fuzziness: Option<u32>) -> Vec<String> {
+    fn tokenize_fuzzy_query(&self, text: &str, fuzziness: Option<u32>) -> Tokens {
         if !matches!(fuzziness, Some(distance) if distance > 0) {
-            return self.tokenize_for_search(text);
+            return self.analyze_for_search(text);
         }
         let mut analyzer = TextAnalyzer::from(SimpleTokenizer::default());
         let mut stream = analyzer.token_stream(text);
@@ -3125,7 +3252,7 @@ impl FtsMemIndex {
         while let Some(token) = stream.next() {
             tokens.push(token.text.clone());
         }
-        tokens
+        Tokens::new(tokens, DocType::Text)
     }
 
     fn analyze_for_search(&self, text: &str) -> Tokens {
@@ -3143,6 +3270,14 @@ impl FtsMemIndex {
     /// Stored documents are kept in insert order and retain their positions in
     /// the forward-written flush data file. `total_rows` is used only to
     /// validate positions.
+    /// The `index_version` a flushed segment is committed at, and so also the
+    /// column it writes document identities under. A flushed mem-WAL segment
+    /// stays in the pre-migration domain, which
+    /// [`InvertedIndexPlugin::legacy_index_version`] defines for these params.
+    pub(crate) fn flushed_index_version(&self) -> u32 {
+        lance_index::scalar::inverted::InvertedIndexPlugin::legacy_index_version(&self.params)
+    }
+
     pub fn to_index_builder(
         &self,
         partition_id: u64,
@@ -3157,6 +3292,13 @@ impl FtsMemIndex {
         let format_version = self.params.resolved_format_version();
         let posting_tail_codec = format_version.posting_tail_codec();
         let total_rows_u64 = total_rows as u64;
+        // The column follows the version this segment will be committed at, so
+        // the two cannot disagree -- `InvertedIndex::load` rejects a segment
+        // where they do.
+        let identity_column =
+            lance_index::scalar::inverted::InvertedIndexPlugin::identity_column_for_version(
+                self.flushed_index_version(),
+            );
 
         // Step 1: collect (document key, num_tokens) for every doc across all
         // immutable partitions and the visible tail.
@@ -3179,7 +3321,8 @@ impl FtsMemIndex {
                 Default::default(),
                 format_version,
                 block_size,
-            ));
+            )
+            .with_identity_column(identity_column));
         }
 
         // Step 2: assign doc_ids in ascending insert-position order while
@@ -3296,7 +3439,8 @@ impl FtsMemIndex {
             Default::default(),
             format_version,
             block_size,
-        );
+        )
+        .with_identity_column(identity_column);
         builder.set_tokens(tokens);
         builder.set_docs(docs);
         builder.set_posting_lists(posting_lists);
@@ -3767,6 +3911,8 @@ fn phrase_search_tail(
             None => return Vec::new(),
         }
     }
+    // Constant per token; resolved once instead of once per matched document.
+    let query_weights: Vec<f32> = tokens.iter().map(|tok| scorer.query_weight(tok)).collect();
     // Drive the intersection from the rarest token to bound work.
     let smallest_idx = (0..per_token_chunks.len())
         .min_by_key(|&i| {
@@ -3815,10 +3961,10 @@ fn phrase_search_tail(
                 continue;
             }
             let dl = lookup_dl(snap, document_position).unwrap_or(1);
-            let score: f32 = tokens
+            let score: f32 = query_weights
                 .iter()
-                .enumerate()
-                .map(|(ti, tok)| scorer.query_weight(tok) * scorer.doc_weight(frequencies[ti], dl))
+                .zip(&frequencies)
+                .map(|(&qw, &f)| qw * scorer.doc_weight(f, dl))
                 .sum();
             if let Some(document) = lookup_document(snap, document_position) {
                 results.push(FtsEntry {
@@ -4785,7 +4931,7 @@ impl Partition {
     }
 
     /// All terms, indexed by term id (recovered from the FST). Used by the
-    /// flush, merge, and fuzzy-expansion paths; not on the hot search path.
+    /// flush and merge paths; not on the hot search path.
     fn collect_terms(&self) -> Vec<Arc<str>> {
         let mut out: Vec<Arc<str>> = vec![Arc::from(""); self.term_fst.len()];
         let mut stream = self.term_fst.stream();
@@ -4793,6 +4939,29 @@ impl Partition {
             out[id as usize] = Arc::from(std::str::from_utf8(key).expect("utf8 term"));
         }
         out
+    }
+
+    /// Number of terms that start with `prefix`. Term ids are dense and follow
+    /// term order, so this is the difference between the ids of the first
+    /// terms at or after `prefix` and after every term with it, found without
+    /// walking the terms in between.
+    fn count_terms_with_prefix(&self, prefix: &str) -> usize {
+        if prefix.is_empty() {
+            return self.term_fst.len();
+        }
+        let first_id_at_or_after = |key: &[u8]| {
+            self.term_fst
+                .range()
+                .ge(key)
+                .into_stream()
+                .next()
+                .map_or(self.term_fst.len(), |(_, id)| id as usize)
+        };
+        // A UTF-8 term never contains the byte 0xFF, so every term with the
+        // prefix sorts before the prefix followed by 0xFF.
+        let mut end = prefix.as_bytes().to_vec();
+        end.push(0xFF);
+        first_id_at_or_after(&end) - first_id_at_or_after(prefix.as_bytes())
     }
 
     /// Exact upper bound on a term's BM25 contribution to any doc: the max over
@@ -5166,9 +5335,14 @@ impl Partition {
         scorer: &MemBM25Scorer,
     ) -> Vec<FtsEntry> {
         let mut term_ids: Vec<u32> = Vec::with_capacity(tokens.len());
+        // Constant per token; resolved once instead of once per matched document.
+        let mut query_weights: Vec<f32> = Vec::with_capacity(tokens.len());
         for token in tokens {
             match self.term_id(token) {
-                Some(id) => term_ids.push(id),
+                Some(id) => {
+                    term_ids.push(id);
+                    query_weights.push(scorer.query_weight(token));
+                }
                 // A phrase needs every token present in this partition.
                 None => return Vec::new(),
             }
@@ -5202,10 +5376,10 @@ impl Partition {
             }
             if present && phrase_matches(&all_positions, query_groups, slop) {
                 let dl = self.docs.num_tokens(doc);
-                let score: f32 = tokens
+                let score: f32 = query_weights
                     .iter()
                     .zip(&freqs)
-                    .map(|(t, &f)| scorer.query_weight(t) * scorer.doc_weight(f, dl))
+                    .map(|(&qw, &f)| qw * scorer.doc_weight(f, dl))
                     .sum();
                 let key = doc_set_key(&self.docs, doc);
                 results.push(FtsEntry {
@@ -5308,13 +5482,15 @@ impl Ord for ScoredEntry {
 /// the WAND pruning bound — and rises monotonically as entries are offered.
 struct TopK {
     k: usize,
+    max_visible: RowPosition,
     heap: BinaryHeap<Reverse<ScoredEntry>>,
 }
 
 impl TopK {
-    fn new(k: usize) -> Self {
+    fn new(k: usize, max_visible: RowPosition) -> Self {
         Self {
             k,
+            max_visible,
             heap: BinaryHeap::with_capacity(k + 1),
         }
     }
@@ -5329,6 +5505,10 @@ impl TopK {
     }
 
     fn offer(&mut self, score: f32, key: DocumentKey) {
+        // An out-of-prefix hit cannot fill a slot or raise the pruning threshold.
+        if key.row_position > self.max_visible {
+            return;
+        }
         if self.heap.len() < self.k {
             self.heap.push(Reverse(ScoredEntry { score, key }));
         } else if score > self.heap.peek().unwrap().0.score {
@@ -5569,17 +5749,13 @@ impl MemIndex for FtsMemIndex {
         Self::resident_bytes(self)
     }
 
-    /// A limit in the query's options applies before rows past
-    /// [`SearchContext::max_visible`] are dropped; set one only when every row
-    /// is visible.
     fn search(&self, query: &dyn MemQuery, ctx: &SearchContext) -> Result<Option<MemMatches>> {
         let Some(query) = self.text_query(query) else {
             return Ok(None);
         };
         Ok(Some(MemMatches::Ranked(
-            self.search_with_options(&query.expr, query.options.clone())
+            self.search_with_options_at(&query.expr, query.options.clone(), ctx.max_visible)
                 .into_iter()
-                .filter(|entry| entry.row_position <= ctx.max_visible)
                 .map(RankedMatch::from)
                 .collect(),
         )))
@@ -5606,11 +5782,7 @@ impl MemIndex for FtsMemIndex {
         let details =
             prost_types::Any::from_msg(&pbold::InvertedIndexDetails::try_from(&self.params)?)
                 .map_err(|e| Error::internal(format!("failed to encode index details: {e}")))?;
-        let index_version = if self.params.get_document_granularity().is_list_element() {
-            INVERTED_INDEX_VERSION_V3
-        } else {
-            self.params.resolved_format_version().index_version()
-        };
+        let index_version = self.flushed_index_version();
         Ok(FlushOutcome::Wrote(Box::new(generation.index_metadata(
             uuid,
             vec![self.field_id],
@@ -5734,10 +5906,10 @@ impl FtsMemIndexPlugin {
         schema: &LanceSchema,
         index_meta: &IndexMetadata,
     ) -> Result<ResolvedIndex> {
-        let [field_id] = index_meta.fields.as_slice() else {
+        let [field_id] = index_meta.keyed_fields() else {
             return Err(Error::invalid_input(format!(
                 "index '{name}' covers {} columns, but this kind covers exactly one",
-                index_meta.fields.len()
+                index_meta.keyed_fields().len()
             )));
         };
 
@@ -6250,6 +6422,44 @@ mod tests {
             .collect::<Vec<_>>();
         rows.sort_unstable();
         assert_eq!(rows, vec![0, 1]);
+    }
+
+    #[test]
+    fn test_grouped_and_top_k_keeps_visible_hit() {
+        let index = FtsMemIndex::with_params(
+            1,
+            "description".to_string(),
+            InvertedIndexParams::code().split_identifiers(true),
+        );
+        let batch = arrow_array::record_batch!((
+            "description",
+            Utf8,
+            vec![
+                "get user name alpha beta gamma delta epsilon zeta theta omega",
+                "get user name",
+            ]
+        ))
+        .unwrap();
+        index.insert(&batch, 0).unwrap();
+        let terms = "getUserName";
+        assert!(has_grouped_terms(&index.analyze_for_search(terms)));
+        let query = FtsQueryExpr::match_query_with_operator(terms, Operator::And);
+        let options = SearchOptions::new().with_limit(1).with_wand_factor(0.8);
+        assert_eq!(
+            index.search_with_options(&query, options.clone())[0].row_position,
+            1
+        );
+        let query = FtsMemQuery {
+            expr: query,
+            options,
+            granularity: index.document_granularity(),
+        };
+        let matches = MemIndex::search(&index, &query, &SearchContext::new(0))
+            .unwrap()
+            .unwrap();
+        let hits = matches.as_ranked().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].position, 0);
     }
 
     #[rstest]
@@ -7180,6 +7390,191 @@ mod tests {
         assert!(matches.len() <= 3);
     }
 
+    #[rstest]
+    #[case::two_edits("bravo", 2, 10_000, true)]
+    #[case::small_dictionary("bravo", 2, 100, false)]
+    #[case::no_partitions("bravo", 2, 0, false)]
+    #[case::non_ascii("café", 1, usize::MAX, false)]
+    #[case::longest_term(
+        "bravobravobravobravobravobravobravobravobravobravobravobravobrav",
+        1,
+        usize::MAX,
+        true
+    )]
+    #[case::too_long(
+        "bravobravobravobravobravobravobravobravobravobravobravobravobravo",
+        1,
+        usize::MAX,
+        false
+    )]
+    #[case::too_many_states("bravobravobravob", 3, usize::MAX, false)]
+    fn test_fuzzy_automaton_bounds(
+        #[case] term: &str,
+        #[case] max_distance: u32,
+        #[case] prefixed_terms: usize,
+        #[case] builds: bool,
+    ) {
+        assert_eq!(
+            fuzzy_automaton(term, max_distance, prefixed_terms).is_some(),
+            builds
+        );
+    }
+
+    #[rstest]
+    #[case::empty("", 7)]
+    #[case::shared("bra", 3)]
+    #[case::whole_term("brave", 2)]
+    #[case::longer_than_a_term("bravest", 0)]
+    #[case::before_all("a", 0)]
+    #[case::between_terms("zz", 0)]
+    #[case::shared_with_non_ascii_term("caf", 2)]
+    #[case::non_ascii("ü", 1)]
+    #[case::after_all("ž", 0)]
+    fn test_count_terms_with_prefix(#[case] prefix: &str, #[case] expected: usize) {
+        let terms = [
+            "banana", "brava", "brave", "bravery", "cafe", "café", "über",
+        ];
+        let mut docs = DocSet::default();
+        docs.append(0, terms.len() as u32);
+        let entries = terms
+            .iter()
+            .map(|term| (Arc::from(*term), vec![(0, 1, vec![0])]))
+            .collect();
+        let partition = build_partition(entries, docs);
+        assert_eq!(partition.count_terms_with_prefix(prefix), expected);
+    }
+
+    /// Partitions expand an ASCII term with a Levenshtein automaton over their
+    /// term FST; the result must equal a scan of every dictionary term,
+    /// including non-ASCII terms, prefix lengths, and a `max_expansions` cap.
+    #[rstest]
+    #[case::one_edit("cafe", 1, 0, 50, 2_000, true)]
+    #[case::two_edits("bravo", 2, 0, 50, 2_000, true)]
+    #[case::prefix("bravo", 2, 1, 50, 2_000, true)]
+    #[case::capped("cafe", 2, 0, 3, 2_000, true)]
+    #[case::non_ascii_query("café", 1, 0, 50, 2_000, false)]
+    // Too few terms to pay for building the automaton.
+    #[case::small_dictionary("bravo", 2, 0, 50, 0, false)]
+    // Plenty of terms, but few of them with the prefix.
+    #[case::few_prefixed_terms("cafe", 2, 1, 50, 2_000, false)]
+    fn test_expand_fuzzy_matches_dictionary_scan(
+        #[case] term: &str,
+        #[case] max_distance: u32,
+        #[case] prefix_length: u32,
+        #[case] max_expansions: usize,
+        #[case] fillers_per_partition: usize,
+        #[case] uses_automaton: bool,
+    ) {
+        let schema = create_test_schema();
+        let params = InvertedIndexParams::default()
+            .ascii_folding(false)
+            .stem(false)
+            .remove_stop_words(false);
+        let mut index = FtsMemIndex::with_params(1, "description".to_string(), params)
+            .with_freeze_threshold_rows(1);
+        let rows = [
+            "cafe café cave care face cafes bravo brave bravos grave crave",
+            "cafe cake safe caff brava bravi bravo drove über uber naïve naive banana cucumber",
+            "zebra cafeteria calf cage bravado bravery bravobravobravo",
+        ];
+        let batch = |text: &str| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(vec![0])),
+                    Arc::new(StringArray::from(vec![text])),
+                ],
+            )
+            .unwrap()
+        };
+        // Far from every query term, these only grow the dictionary, and the
+        // set of terms starting with "b".
+        let fillers: Vec<String> = (0..fillers_per_partition)
+            .map(|i| format!("b{i:05}"))
+            .collect();
+        let fillers = fillers.join(" ");
+        // The first two rows freeze into separate partitions, the third stays
+        // in the tail.
+        index
+            .insert(&batch(&format!("{} {fillers}", rows[0])), 0)
+            .unwrap();
+        index
+            .insert(&batch(&format!("{} {fillers}", rows[1])), 1)
+            .unwrap();
+        index.freeze_threshold_rows = usize::MAX;
+        index.insert(&batch(rows[2]), 2).unwrap();
+        let st = index.state.load_full();
+        assert_eq!(st.partitions.len(), 2);
+
+        let prefix = char_prefix(term, prefix_length);
+        let mut dictionary: BTreeMap<String, u32> = BTreeMap::new();
+        let tail_terms = st.tail.terms.iter().map(|entry| entry.key().to_string());
+        let partition_terms = st
+            .partitions
+            .iter()
+            .flat_map(|partition| partition.collect_terms())
+            .map(|key| key.to_string());
+        for key in tail_terms.chain(partition_terms) {
+            let distance = levenshtein_distance(term, &key);
+            if key.starts_with(prefix) && distance <= max_distance {
+                dictionary.insert(key, distance);
+            }
+        }
+        let expected: Vec<(String, u32)> = dictionary.into_iter().take(max_expansions).collect();
+        assert!(!expected.is_empty());
+
+        FUZZY_DISTANCES_COMPUTED.with(|count| count.set(0));
+        let expanded = index.expand_fuzzy_term(
+            &st.snapshot(),
+            term,
+            max_distance,
+            prefix_length,
+            max_expansions,
+            true,
+        );
+        assert_eq!(expanded, expected);
+
+        // The automaton reaches only the matching partition terms; the
+        // fallback scans every partition term with the prefix.
+        let partition_matches: usize = st
+            .partitions
+            .iter()
+            .map(|partition| {
+                partition
+                    .collect_terms()
+                    .iter()
+                    .filter(|key| {
+                        key.starts_with(prefix) && levenshtein_distance(term, key) <= max_distance
+                    })
+                    .count()
+                    .min(max_expansions)
+            })
+            .sum();
+        let partition_terms: usize = st
+            .partitions
+            .iter()
+            .map(|partition| {
+                partition
+                    .collect_terms()
+                    .iter()
+                    .filter(|key| key.starts_with(prefix))
+                    .count()
+            })
+            .sum();
+        // Otherwise the count cannot tell the two paths apart.
+        assert_ne!(partition_matches, partition_terms);
+        let computed = FUZZY_DISTANCES_COMPUTED.with(|count| count.get());
+        assert_eq!(
+            fuzzy_automaton(term, max_distance, partition_terms).is_some(),
+            uses_automaton
+        );
+        if uses_automaton {
+            assert_eq!(computed, partition_matches);
+        } else {
+            assert_eq!(computed, partition_terms);
+        }
+    }
+
     #[test]
     fn test_search_fuzzy_basic() {
         let schema = create_test_schema();
@@ -7212,10 +7607,10 @@ mod tests {
         let index = FtsMemIndex::new(1, "description".to_string());
         index.insert(&create_fuzzy_test_batch(&schema), 0).unwrap();
         let st = index.state.load_full();
-        let tokens = ["alpho".to_string(), "beta".to_string()];
+        let tokens = index.tokenize_fuzzy_query("alpho beta", Some(1));
         let rows = |operator: Operator| {
             let mut rows: Vec<RowPosition> = index
-                .search_fuzzy_tokens(&st, &tokens, operator, Some(1), 0, 50, true)
+                .search_fuzzy_tokens(&st.snapshot(), &tokens, operator, Some(1), 0, 50, true)
                 .into_iter()
                 .map(|entry| entry.row_position)
                 .collect();
@@ -7225,24 +7620,80 @@ mod tests {
         assert_eq!(rows(Operator::And), vec![0, 1]);
         assert_eq!(rows(Operator::Or), vec![0, 1, 2, 3]);
 
-        // `alpho` spends the whole two-term budget, leaving `beta` none.
-        assert!(
-            index
-                .search_fuzzy_tokens(&st, &tokens, Operator::And, Some(1), 0, 2, true)
-                .is_empty()
-        );
+        for query in ["alpho beta", "beta alpho"] {
+            let query =
+                FtsQueryExpr::fuzzy_with_options(query, Some(1), 0, 2).with_operator(Operator::And);
+            let matched: Vec<_> = index
+                .search_query(&query)
+                .into_iter()
+                .map(|hit| hit.row_position)
+                .collect();
+            assert_eq!(matched, vec![1]);
+        }
 
         // A term that expands to nothing empties the conjunction.
-        let unmatched = ["alpho".to_string(), "xyz".to_string()];
+        let unmatched = index.tokenize_fuzzy_query("alpho xyz", Some(1));
         assert!(
             index
-                .search_fuzzy_tokens(&st, &unmatched, Operator::And, Some(1), 0, 50, true)
+                .search_fuzzy_tokens(
+                    &st.snapshot(),
+                    &unmatched,
+                    Operator::And,
+                    Some(1),
+                    0,
+                    50,
+                    true
+                )
                 .is_empty()
         );
     }
 
-    /// AUTO leaves `xy` exact, but it still needs budget: `alpha` spends the
-    /// only slot, so the conjunction fails.
+    #[test]
+    fn test_fuzzy_and_budget_pins_tail_during_expansion_and_scoring() {
+        let schema = create_test_schema();
+        let index = FtsMemIndex::new(1, "description".into());
+        let insert = |id: i32, text: &str| {
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(vec![id])),
+                    Arc::new(StringArray::from(vec![text])),
+                ],
+            )
+            .unwrap();
+            index.insert(&batch, id as RowPosition).unwrap();
+        };
+        insert(0, "bat dig");
+        let state = index.state.load_full();
+        let view = state.snapshot();
+        let leaf =
+            FtsQueryExpr::fuzzy_with_options("cat dog", Some(1), 0, 2).with_operator(Operator::And);
+        let compound = FtsQueryExpr::boolean()
+            .must(leaf.clone())
+            .must(leaf)
+            .build();
+        let results = |view: &IndexSnapshot<'_>| {
+            index
+                .search_query_in_snapshot(&compound, view, &SearchOptions::new(), RowPosition::MAX)
+                .into_iter()
+                .map(|hit| (hit.row_position, hit.score.to_bits()))
+                .collect::<Vec<_>>()
+        };
+        let before = results(&view);
+        assert_eq!(before.iter().map(|h| h.0).collect::<Vec<_>>(), vec![0]);
+        insert(1, "cat dog");
+        assert!(Arc::ptr_eq(&state, &index.state.load_full()));
+        assert_eq!(results(&view), before);
+        assert_eq!(
+            results(&state.snapshot())
+                .iter()
+                .map(|h| h.0)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+    }
+
+    /// AUTO leaves `xy` exact, but each required group still needs a slot.
     #[test]
     fn test_search_fuzzy_and_zero_distance_term_respects_exhausted_budget() {
         let schema = create_test_schema();
@@ -8161,6 +8612,59 @@ mod tests {
         assert!(index.search_phrase("world hello", 0).is_empty());
     }
 
+    /// Phrase scores are exact BM25 sums on both the partition and the tail
+    /// path. Row 1 has different frequencies for the two tokens, so pairing a
+    /// token's weight with the other token's frequency changes its score.
+    #[rstest]
+    #[case::partition(3, 1)]
+    #[case::tail(usize::MAX, 0)]
+    fn test_phrase_exact_bm25_scores(
+        #[case] freeze_threshold_rows: usize,
+        #[case] partitions: usize,
+    ) {
+        let schema = create_test_schema();
+        let index =
+            position_index(1, "description").with_freeze_threshold_rows(freeze_threshold_rows);
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2, 3, 4])),
+                Arc::new(StringArray::from(vec![
+                    "alpha beta",
+                    "beta alpha beta gamma delta epsilon omega",
+                    "alpha beta alpha beta",
+                    "alpha gamma delta alpha",
+                    "sigma tau omega",
+                ])),
+            ],
+        )
+        .unwrap();
+        index.insert(&batch, 0).unwrap();
+        let st = index.state.load_full();
+        assert_eq!(st.partitions.len(), partitions);
+
+        let entries = index.search_phrase("alpha beta", 0);
+        assert_eq!(rows(entries.clone()), vec![0, 1, 2]);
+
+        // Corpus stats the query scorer sees: 5 docs, 20 tokens total;
+        // "alpha" occurs in 4 docs, "beta" in 3.
+        let scorer = MemBM25Scorer::new(
+            20,
+            5,
+            HashMap::from([("alpha".to_string(), 4), ("beta".to_string(), 3)]),
+        );
+        // Bit-exact: query_weight(token) * doc_weight(freq, doc_length),
+        // summed over the tokens.
+        let expected = |fa: u32, fb: u32, dl: u32| {
+            scorer.query_weight("alpha") * scorer.doc_weight(fa, dl)
+                + scorer.query_weight("beta") * scorer.doc_weight(fb, dl)
+        };
+        let by_row: HashMap<u64, f32> = entries.iter().map(|e| (e.row_position, e.score)).collect();
+        assert_eq!(by_row[&0], expected(1, 1, 2));
+        assert_eq!(by_row[&1], expected(1, 2, 7));
+        assert_eq!(by_row[&2], expected(2, 2, 4));
+    }
+
     #[test]
     fn test_merge_caps_partition_count() {
         // freeze_threshold_rows = 1 freezes every 3-row batch; past
@@ -8679,7 +9183,7 @@ mod parallel_insert_tests {
             ];
             const SYLLABLES: &[&str] = &[
                 "ka", "lo", "mi", "ter", "son", "pra", "vel", "dun", "ex", "qui", "ra", "to",
-                "ing", "ed", "ment", "al", "ous", "be", "con", "re", "st", "an", "or", "ly",
+                "ing", "ed", "ness", "al", "ous", "be", "con", "re", "st", "an", "or", "ly",
             ];
             let mut rng = Rng(seed | 1);
             let mut vocab: Vec<String> = COMMON.iter().map(|w| w.to_string()).collect();

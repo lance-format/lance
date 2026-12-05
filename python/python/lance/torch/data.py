@@ -34,6 +34,7 @@ from ..sampler import (
     Sampler,
     ShardedBatchSampler,
     ShardedFragmentSampler,
+    _SharedEpoch,
     maybe_sample,
 )
 from .dist import get_global_rank, get_global_world_size
@@ -50,6 +51,20 @@ class ToTensorFn(Protocol):
         use_blob_api: bool = False,
         **kwargs: Any,
     ) -> Union[dict[str, torch.Tensor], torch.Tensor]: ...
+
+
+def _is_blob_column(field: pa.Field) -> bool:
+    """Check if a field is a Blob v1 (``large_binary``) or Blob v2 column."""
+    if (
+        isinstance(field.type, pa.ExtensionType)
+        and field.type.extension_name == "lance.blob.v2"
+    ):
+        return True
+    return (
+        field.type == pa.large_binary()
+        and field.metadata is not None
+        and field.metadata.get(b"lance-encoding:blob") == b"true"
+    )
 
 
 def _is_bfloat16_type(t: pa.DataType) -> bool:
@@ -291,6 +306,9 @@ class LanceDataset(torch.utils.data.IterableDataset):
         cache : str or bool, optional
             If set true, the dataset will be cached on disk from the first iteration.
             The following iterations will read from the cache.
+            An interrupted first iteration discards its partial cache; the next
+            iteration rebuilds it from the source. Interrupting a later iteration
+            preserves the completed cache.
         with_row_id : bool, optional
             If set true, the returned batch will have an additional column named
             `_rowid` that contains the row id of the batch.
@@ -307,7 +325,11 @@ class LanceDataset(torch.utils.data.IterableDataset):
             The number of batches to read ahead in different (Rust) threads for each
             fragment.
         sampler: callable, optional
-            A function that samples the dataset.
+            A function that samples the dataset. The epoch of a
+            :class:`lance.sampler.ShardedFragmentSampler` or
+            :class:`lance.sampler.ShardedBatchSampler` is moved into shared memory
+            so that ``sampler.set_epoch()`` reaches DataLoader workers, including
+            persistent ones.
         to_tensor_fn : callable, optional
             A function that converts a pyarrow RecordBatch to torch.Tensor.
             Should accept a batch (RecordBatch or Dict[str, pa.Array]) as the first
@@ -340,7 +362,7 @@ class LanceDataset(torch.utils.data.IterableDataset):
         self.world_size = world_size
         if rank is not None and world_size is not None:
             warnings.warn("rank and world_size are deprecated", DeprecationWarning)
-        self.sampler: Optional[Sampler] = sampler
+        self.sampler = sampler
 
         # Dataset with huggingface metadata
         if (
@@ -358,6 +380,40 @@ class LanceDataset(torch.utils.data.IterableDataset):
 
     def __repr__(self) -> str:
         return f"LanceTorchDataset({self.dataset.uri}, size={self.samples})"
+
+    @property
+    def sampler(self) -> Optional[Sampler]:
+        """The sampler, or None to let iteration choose one.
+
+        Assigning a sharded sampler moves its epoch into shared memory, as
+        passing it to the constructor does.
+        """
+        return self._sampler
+
+    @sampler.setter
+    def sampler(self, sampler: Optional[Sampler]) -> None:
+        if isinstance(sampler, _SharedEpoch):
+            # Let set_epoch in the main process reach persistent DataLoader workers.
+            sampler._share_epoch_with_workers()
+        self._sampler = sampler
+
+    def __setstate__(self, state: Any) -> None:
+        # A subclass with __slots__ pickles as (__dict__, slots).
+        state, slots = state if isinstance(state, tuple) else (state, None)
+        state = dict(state or {})
+        # Datasets pickled by earlier releases stored the sampler as ``sampler``,
+        # which the property now shadows.
+        if "sampler" in state:
+            state.setdefault("_sampler", state.pop("sampler"))
+        self.__dict__.update(state)
+        for name, value in (slots or {}).items():
+            setattr(self, name, value)
+        # Deep copies and plain pickles carry an unshared epoch tensor; fork
+        # workers only see set_epoch through shared storage, so share it again.
+        # A subclass that skips LanceDataset.__init__ may have no sampler at all.
+        sampler = getattr(self, "_sampler", None)
+        if sampler is not None:
+            self.sampler = sampler
 
     @property
     def schema(self) -> pa.Schema:
@@ -391,7 +447,7 @@ class LanceDataset(torch.utils.data.IterableDataset):
             elif self.shard_granularity == "fragment":
                 sampler = ShardedFragmentSampler(rank, world_size)
             else:
-                raise ValueError("Invalid shard_granularity: {}")
+                raise ValueError(f"Invalid shard_granularity: {self.shard_granularity}")
         else:
             sampler = self.sampler
 
@@ -402,6 +458,14 @@ class LanceDataset(torch.utils.data.IterableDataset):
             ]
 
         stream: Iterable[pa.RecordBatch]
+        if (
+            self.cached_ds is not None
+            and not self.cached_ds.finished_origin_stream
+            and self.cached_ds.cache_dir is None
+        ):
+            # The first cache fill was cancelled and its partial files removed.
+            # Build a new scanner rather than reuse the interrupted source stream.
+            self.cached_ds = None
         if self.cached_ds:
             stream = self.cached_ds
         else:
@@ -412,6 +476,7 @@ class LanceDataset(torch.utils.data.IterableDataset):
                     columns=projected_columns,
                     batch_size=self.batch_size,
                     filt=self.filter,
+                    with_row_id=self.with_row_id,
                 )
             else:
                 raw_stream = sampler(
@@ -450,19 +515,15 @@ class LanceDataset(torch.utils.data.IterableDataset):
             del batch
 
     def _blob_columns(self) -> List[str]:
-        """Returns True if one of the projected column is Large Blob encoded."""
+        """Returns the projected columns that are Blob (v1 or v2) encoded."""
         cols = self.columns
         if not cols:
             cols = self.dataset.schema.names
         blob_cols = []
         for col in cols:
             field = self.dataset.schema.field(col)
-            if (
-                field.type == pa.large_binary()
-                and field.metadata is not None
-                and field.metadata.get(b"lance-encoding:blob") == b"true"
-            ):
-                logging.debug("Column %s is a Large Blob column", col)
+            if _is_blob_column(field):
+                logging.debug("Column %s is a Blob column", col)
                 blob_cols.append(col)
         return blob_cols
 
@@ -518,22 +579,23 @@ def get_safe_loader(dataset, batch_size=32, num_workers=4, **kwargs):
         **kwargs: Additional DataLoader arguments. Note:
                  - Forces 'spawn' context for Windows compatibility
                  - Sets persistent_workers=True by default
+                 - Both defaults apply only when num_workers > 0
                  - User-provided args override defaults
 
     Returns:
         Configured DataLoader instance with process-safe settings
     """
 
-    # Force spawn context for Windows/multiprocessing compatibility
-    ctx = torch.multiprocessing.get_context("spawn")
-
-    # Configure default parameters with process safety
-    loader_args = {
-        "batch_size": batch_size,
-        "num_workers": num_workers,
-        "persistent_workers": kwargs.pop("persistent_workers", True),
-        "multiprocessing_context": ctx,
-        **kwargs,  # User-provided arguments take priority
-    }
+    loader_args = {"batch_size": batch_size, "num_workers": num_workers}
+    # DataLoader rejects persistent_workers=True and multiprocessing_context
+    # when num_workers == 0, so only set them for multi-process loading.
+    if num_workers > 0:
+        loader_args["persistent_workers"] = True
+        # Force spawn context for Windows/multiprocessing compatibility
+        loader_args["multiprocessing_context"] = torch.multiprocessing.get_context(
+            "spawn"
+        )
+    # User-provided arguments take priority
+    loader_args.update(kwargs)
 
     return torch.utils.data.DataLoader(dataset, **loader_args)

@@ -61,6 +61,16 @@ Now, perform nearest neighbor search without an index:
 
 Without the index, the search will scan throughout the whole dataset to compute the distance between each data point. For practical real-time performance on large datasets, you will get much better performance with an ANN index.
 
+If you consume the selected neighbors as a set, you can allow Lance to deliver
+them in any order. This preserves the query's candidate selection and distances.
+
+```python
+hits = dataset.to_table(
+    nearest={"column": "vector", "q": samples.iloc[0], "k": 5},
+    ordered_results=False,
+)
+```
+
 ## Build the Search Index
 
 If you build an ANN index, you can dramatically speed up vector search operations while maintaining high accuracy. We recommend starting with the `IVF_RQ` index for most workloads:
@@ -122,13 +132,14 @@ Pass a two-dimensional query array to refine several queries together:
 --8<-- "snippets/quickstart/outputs/vector_search_quickstart.py.batch-search.txt"
 ```
 
-Results include a `query_index` column identifying each query. With fixed,
-positive `nprobes` and fully indexed IVF_FLAT/PQ/SQ/RQ data, Lance shares index
-partition scans and reads duplicate refinement candidates once per input batch.
-Each query still ranks only its own candidates. Vector reads are split into
-chunks targeting 32 MiB of decoded vector data; candidate metadata and per-query
-top-k results consume additional memory. Adaptive probes, HNSW, incomplete index
-coverage, stale vector overlays, and external row masks use per-query execution.
+Results include a `query_index` column identifying each query. On fully indexed
+IVF_FLAT/PQ/SQ/RQ data, Lance shares index partition scans across the batch, with
+fixed `nprobes` and, except on IVF_RQ, adaptive `nprobes`. With fixed `nprobes`
+it also reads duplicate refinement candidates once per input batch. Each query still ranks only its own
+candidates. Vector reads are split into chunks targeting 32 MiB of decoded vector
+data; candidate metadata and per-query top-k results consume additional memory.
+See [Batch Queries](../guide/vector_search.md#batch-queries) for the cases that
+use per-query execution.
 
 !!! note "Memory Usage"
     The latencies above include file I/O as Lance currently doesn't hold anything in memory. Along with index building speed, creating a purely in-memory version of the dataset would make the biggest impact on performance.
@@ -160,6 +171,59 @@ You can then query both vectors and metadata together:
 ```output
 --8<-- "snippets/quickstart/outputs/vector_search_quickstart.py.search-with-metadata.txt"
 ```
+
+## Refine Using Another Vector Column
+
+If a dataset stores two vector representations of each row, you can generate
+candidates with one column and rerank them with the other. For example, index a
+128-dimensional projection and compute final distances with the original
+1024-dimensional vectors. Both columns must be `FixedSizeList<Float32>`.
+
+Given a dataset `ds` with `short_vector` and `full_vector` columns, and a query
+represented in both spaces:
+
+```python
+results = ds.to_table(
+    columns=["_distance"],
+    with_row_id=True,
+    nearest={
+        "column": "short_vector",
+        "q": short_query,
+        "metric": "l2",
+        "k": 10,
+        "nprobes": 4,
+        "refine_factor": 2,
+        "refine_column": "full_vector",
+        "refine_q": full_query,
+        "refine_metric": "cosine",
+    },
+)
+```
+
+Lance selects up to 20 coarse candidates, reads their `full_vector` values from
+the same dataset snapshot, computes cosine distances, and returns the best 10.
+The refinement column does not need an index. The final `_distance` and
+`distance_range` refer to the refinement metric. Supply all three new parameters
+together and set a positive `refine_factor`; omitting them preserves ordinary
+same-column refinement. Batched queries must have matching query counts.
+
+For a fully indexed coarse search, quantized candidates are selected using the
+index's approximate distances. Cross-column refinement replaces the ordinary
+same-column exact refinement step. If appended or updated coarse vectors must be
+merged with index results, Lance's existing merge path may read and rescore coarse
+vectors before selecting the final coarse TopM.
+With `use_index=False`, Lance selects exact coarse TopM before refinement, which
+is still different from a full scan in the final vector space.
+
+Scalar prefilters restrict candidates before selection. Postfilters run after
+the final TopK and may return fewer than `k` rows. Vector and full-text query
+filters cannot be combined with cross-column refinement. Null or invalid
+refinement vectors can also reduce the result count.
+
+Produce both query representations before calling Lance. For a PCA projection,
+apply the same fitted transform and preprocessing used for the stored short
+vectors. Increasing the candidate budget can improve recall, but increases
+random reads of the refinement column, especially on remote storage.
 
 ## Next Steps
 

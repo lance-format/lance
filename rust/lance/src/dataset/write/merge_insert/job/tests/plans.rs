@@ -2,7 +2,10 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
-use arrow_array::record_batch;
+use crate::dataset::MergeInsertJoinStrategy;
+use arrow_array::{record_batch, types::Int32Type};
+use prost::Message;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 #[tokio::test]
 async fn test_plan_upsert() {
@@ -65,7 +68,7 @@ async fn test_plan_upsert() {
 /// writes the join in. `create_plan` always puts the target on the left, so
 /// without a swap the target is always the build side.
 ///
-/// The target here is one row past DataFusion's
+/// The target here is past DataFusion's
 /// `hash_join_single_partition_threshold_rows`, and its estimated width puts it
 /// past the 1 MiB byte threshold too, so the target cannot be collected on
 /// either count. That leaves the source: a materialized one reports exact
@@ -113,8 +116,7 @@ async fn test_plan_join_build_side_follows_source_statistics() {
         (render(join.left()), render(join.right()))
     }
 
-    // One row past datafusion.optimizer.hash_join_single_partition_threshold_rows.
-    const TARGET_ROWS: u64 = 128 * 1024 + 1;
+    const TARGET_ROWS: u64 = MIN_TARGET_ROWS_FOR_SOURCE_STATS as u64;
 
     let target = lance_datagen::gen_batch()
         .with_seed(Seed::from(1))
@@ -134,11 +136,11 @@ async fn test_plan_join_build_side_follows_source_statistics() {
     )
     .unwrap();
 
-    let new_job = || {
+    let new_job = |when_not_matched| {
         crate::dataset::MergeInsertBuilder::try_new(ds.clone(), vec!["key".to_string()])
             .unwrap()
             .when_matched(crate::dataset::WhenMatched::UpdateAll)
-            .when_not_matched(crate::dataset::WhenNotMatched::InsertAll)
+            .when_not_matched(when_not_matched)
             .try_build()
             .unwrap()
     };
@@ -147,7 +149,10 @@ async fn test_plan_join_build_side_follows_source_statistics() {
         datafusion::datasource::MemTable::try_new(source.schema(), vec![vec![source.clone()]])
             .unwrap(),
     );
-    let plan = new_job().create_plan(materialized).await.unwrap();
+    let plan = new_job(WhenNotMatched::InsertAll)
+        .create_plan(materialized)
+        .await
+        .unwrap();
     let join = find_hash_join(plan.as_ref()).expect("materialized source must plan a hash join");
     let (build, probe) = sides(join);
     assert_eq!(
@@ -167,7 +172,7 @@ async fn test_plan_join_build_side_follows_source_statistics() {
     );
 
     let reader = RecordBatchIterator::new([Ok(source.clone())], source.schema());
-    let stream_plan = new_job()
+    let stream_plan = new_job(WhenNotMatched::InsertAll)
         .create_plan(one_shot_provider(reader_to_stream(Box::new(reader))).unwrap())
         .await
         .unwrap();
@@ -188,6 +193,408 @@ async fn test_plan_join_build_side_follows_source_statistics() {
         probe.contains("StreamingTableExec"),
         "the source stays the probe side:\n{probe}"
     );
+
+    let stream = RecordBatchStreamAdapter::new(source.schema(), stream::iter([Ok(source)]));
+    let report = new_job(WhenNotMatched::DoNothing)
+        .analyze_plan_report(Box::pin(stream))
+        .await
+        .unwrap();
+    assert_eq!(report.execution.outcome, ExecutionOutcome::Complete);
+    assert_eq!(report.joins[0].join_type, JoinType::Inner);
+    assert_eq!(
+        report.joins[0].strategy,
+        MergeInsertJoinStrategy::Hash(PartitionMode::CollectLeft)
+    );
+
+    let mut builder = MergeInsertBuilder::try_new(ds.clone(), vec!["key".to_string()]).unwrap();
+    let job = builder
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .spill_for_retry(false)
+        .try_build()
+        .unwrap();
+    let missing_key = record_batch!(("value", UInt32, [10])).unwrap();
+    let polls = Arc::new(AtomicU32::new(0));
+    let poll_count = polls.clone();
+    let batch = missing_key.clone();
+    let stream = RecordBatchStreamAdapter::new(
+        missing_key.schema(),
+        stream::once(async move {
+            poll_count.fetch_add(1, Ordering::Relaxed);
+            Ok(batch)
+        }),
+    );
+    let error = job.execute(Box::pin(stream)).await.unwrap_err();
+    assert!(error.to_string().contains("key"), "{error}");
+    assert_eq!(polls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn test_source_stats_invalid_update_condition_leaves_reader_unpolled() {
+    let rows = MIN_TARGET_ROWS_FOR_SOURCE_STATS;
+    let target = record_batch!(
+        ("key", UInt32, UInt32Array::from_iter_values(0..rows as u32)),
+        ("value", UInt32, UInt32Array::from_value(9, rows))
+    )
+    .unwrap();
+    let reader = RecordBatchIterator::new([Ok(target.clone())], target.schema());
+    let dataset = Arc::new(Dataset::write(reader, "memory://", None).await.unwrap());
+    let job = MergeInsertBuilder::try_new(dataset, vec!["key".into()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateIf("source.value >".into()))
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .spill_for_retry(false)
+        .try_build()
+        .unwrap();
+
+    let source = record_batch!(("key", UInt32, [0]), ("value", UInt32, [7])).unwrap();
+    let schema = source.schema();
+    let polls = Arc::new(AtomicU32::new(0));
+    let source_polls = polls.clone();
+    let reader = RecordBatchIterator::new(
+        std::iter::once_with(move || {
+            source_polls.fetch_add(1, Ordering::Relaxed);
+            Ok(source)
+        }),
+        schema,
+    );
+    let error = job.execute_reader(reader).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Failed to parse UpdateIf condition"),
+        "{error}"
+    );
+    assert_eq!(polls.load(Ordering::Relaxed), 0);
+}
+
+#[rstest::rstest]
+#[case::wide_row_rewrite(100_000, false, MergeInsertWriteMode::RewriteRows, true)]
+#[case::below_byte_limit(50_000, false, MergeInsertWriteMode::Auto, false)]
+#[case::full_replacement(100_000, true, MergeInsertWriteMode::Auto, false)]
+#[case::column_patch(100_000, false, MergeInsertWriteMode::RewriteColumns, false)]
+#[tokio::test(start_paused = true)]
+async fn test_source_stats_uses_optimized_target_projection(
+    #[case] target_rows: usize,
+    #[case] full_source: bool,
+    #[case] write_mode: MergeInsertWriteMode,
+    #[case] should_probe: bool,
+) {
+    let vector_type =
+        DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2048);
+    let target = lance_datagen::gen_batch()
+        .col("key", array::step::<UInt32Type>())
+        .col("value", array::step::<UInt32Type>())
+        .col("vector", array::rand_type(&vector_type))
+        .into_batch_rows(RowCount::from(2))
+        .unwrap();
+    let ds = Dataset::write(
+        RecordBatchIterator::new([Ok(target.clone())], target.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            max_rows_per_group: 1,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    // Plan against realistic manifest row counts without writing a half-GiB test
+    // fixture. The target scan is planned but never executed.
+    let mut manifest = ds.manifest().clone();
+    let fragments = Arc::make_mut(&mut manifest.fragments);
+    assert_eq!(fragments.len(), 2);
+    for fragment in fragments {
+        fragment.physical_rows = Some(target_rows / 2);
+    }
+    let ds = Arc::new(ds.with_manifest_view(Arc::new(manifest)));
+    let source = if full_source {
+        target.slice(0, 1)
+    } else {
+        target.slice(0, 1).project(&[0, 1]).unwrap()
+    };
+    let polls = Arc::new(AtomicU32::new(0));
+    let source_polls = polls.clone();
+    let stream = RecordBatchStreamAdapter::new(
+        source.schema(),
+        stream::once(async move {
+            source_polls.fetch_add(1, Ordering::Relaxed);
+            Ok(source)
+        }),
+    );
+    let job = MergeInsertBuilder::try_new(ds, vec!["key".into()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .write_mode(write_mode)
+        .try_build()
+        .unwrap();
+    let plan = job
+        .create_plan_with_source(
+            one_shot_provider(Box::pin(stream)).unwrap(),
+            SourceProviderMode::OneShot,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(polls.load(Ordering::Relaxed), u32::from(should_probe));
+    let rendered = datafusion::physical_plan::displayable(plan.as_ref())
+        .indent(true)
+        .to_string();
+    assert_eq!(
+        rendered.contains("StreamingTableExec"),
+        !should_probe,
+        "{rendered}"
+    );
+}
+
+#[tokio::test]
+async fn test_source_stats_retry_crosses_target_byte_threshold() {
+    let dir = TempStrDir::default();
+    let key = Field::new("id", DataType::UInt32, false).with_metadata(HashMap::from([(
+        "lance-schema:unenforced-primary-key".to_owned(),
+        "true".to_owned(),
+    )]));
+    let schema = Arc::new(Schema::new(vec![
+        key,
+        Field::new("value", DataType::UInt32, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    let target_batch = |ids: Vec<u32>, payload: Vec<&str>| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(UInt32Array::from(ids.clone())),
+                Arc::new(UInt32Array::from(ids)),
+                Arc::new(StringArray::from(payload)),
+            ],
+        )
+        .unwrap()
+    };
+    let original = Arc::new(
+        InsertBuilder::new(dir.as_str())
+            .execute(vec![target_batch(vec![0, 1], vec!["keep", "delete"])])
+            .await
+            .unwrap(),
+    );
+    let job = MergeInsertBuilder::try_new(original.clone(), vec!["id".into()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .when_not_matched_by_source(WhenNotMatchedBySource::Delete)
+        .conflict_retries(1)
+        .try_build()
+        .unwrap();
+    InsertBuilder::new(original.clone())
+        .with_params(&WriteParams {
+            mode: crate::dataset::WriteMode::Append,
+            ..Default::default()
+        })
+        .execute(vec![target_batch(vec![2], vec!["concurrent append"])])
+        .await
+        .unwrap();
+
+    // The refreshed version has a cached payload width that crosses the limit.
+    // Seed the measurement instead of allocating the payload in a unit test.
+    let mut refreshed = original.as_ref().clone();
+    refreshed.checkout_latest().await.unwrap();
+    assert_eq!(refreshed.version().version, 2);
+    let payload_schema = Schema::new(vec![schema.field(2).clone()]);
+    let generation = refreshed.manifest_location().e_tag.as_deref().unwrap();
+    let mut payload_width = column_width::ColumnBytes::default();
+    payload_width.observe(192 * 1024 * 1024, 1);
+    column_width::record(
+        &refreshed.table_state.metadata_cache,
+        refreshed.version().version,
+        generation,
+        &payload_schema,
+        &[payload_width],
+    )
+    .await;
+
+    let source = record_batch!(("id", UInt32, [0]), ("value", UInt32, [7])).unwrap();
+    let reads = Arc::new(AtomicU32::new(0));
+    let source_reads = reads.clone();
+    let stream = RecordBatchStreamAdapter::new(
+        source.schema(),
+        stream::once(async move {
+            source_reads.fetch_add(1, Ordering::Relaxed);
+            Ok(source)
+        }),
+    );
+    let (provider, source_mode) = job
+        .stream_source_to_provider(Box::pin(stream))
+        .await
+        .unwrap();
+    assert!(matches!(source_mode, SourceProviderMode::RetryReplay));
+    let prepared = Arc::new(PreparedSource::new());
+    let executor = MergeInsertJobWithProvider {
+        job,
+        provider,
+        source_mode,
+        prepared_source: Some(prepared.clone()),
+        attempt_count: Arc::new(AtomicU32::new(0)),
+    };
+    let (merged, stats) = execute_with_retry(
+        executor,
+        original,
+        RetryConfig {
+            max_retries: 1,
+            retry_timeout: Duration::from_secs(10),
+        },
+        &OperationScope::unobserved().stages(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stats.num_attempts, 2);
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+    assert!(
+        matches!(prepared.get(), Some(Some(_))),
+        "the refreshed target must admit and complete the replay probe: {:?}",
+        prepared.get().map(Option::is_some)
+    );
+    let result = merged.scan().try_into_batch().await.unwrap();
+    assert_eq!(result.num_rows(), 1);
+    assert_eq!(result["id"].as_primitive::<UInt32Type>().value(0), 0);
+    assert_eq!(result["value"].as_primitive::<UInt32Type>().value(0), 7);
+    assert_eq!(result["payload"].as_string::<i32>().value(0), "keep");
+}
+
+#[tokio::test]
+async fn test_source_stats_preserve_unmatched_actions() {
+    let rows = MIN_TARGET_ROWS_FOR_SOURCE_STATS;
+    let keys = UInt32Array::from_iter((0..rows as u32 - 1).map(Some).chain([None]));
+    let target = record_batch!(
+        ("key", UInt32, keys),
+        ("value", UInt32, UInt32Array::from_value(9, rows))
+    )
+    .unwrap();
+    let target = RecordBatchIterator::new([Ok(target.clone())], target.schema());
+    let dataset = Arc::new(Dataset::write(target, "memory://", None).await.unwrap());
+
+    let source = record_batch!(
+        ("key", UInt32, [Some(0), Some(rows as u32), None]),
+        ("value", UInt32, [7, 8, 10])
+    )
+    .unwrap();
+    let full = MergeInsertBuilder::try_new(dataset.clone(), vec!["key".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .when_not_matched_by_source(WhenNotMatchedBySource::Delete)
+        .try_build()
+        .unwrap();
+    let stream = RecordBatchStreamAdapter::new(source.schema(), stream::iter([Ok(source)]));
+    let report = full.analyze_plan_report(Box::pin(stream)).await.unwrap();
+    assert_eq!(report.execution.outcome, ExecutionOutcome::Complete);
+    assert_eq!(report.joins[0].join_type, JoinType::Full);
+    let stats = report.stats.unwrap();
+    assert_eq!(stats.num_updated_rows, 1);
+    // The NULL-key source and target rows are independently unmatched.
+    assert_eq!(stats.num_inserted_rows, 2);
+    assert_eq!(stats.num_deleted_rows, rows as u64 - 1);
+
+    let source = record_batch!(("key", UInt32, [Some(0), Some(0), None])).unwrap();
+    let anti = MergeInsertBuilder::try_new(dataset, vec!["key".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::DoNothing)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .when_not_matched_by_source(WhenNotMatchedBySource::Delete)
+        .try_build()
+        .unwrap();
+    let stream = RecordBatchStreamAdapter::new(source.schema(), stream::iter([Ok(source)]));
+    let report = anti.analyze_plan_report(Box::pin(stream)).await.unwrap();
+    assert_eq!(report.execution.outcome, ExecutionOutcome::Complete);
+    assert_eq!(report.joins[0].join_type, JoinType::RightAnti);
+    let stats = report.stats.unwrap();
+    assert_eq!(stats.num_deleted_rows, rows as u64 - 1);
+    assert_eq!(stats.num_inserted_rows, 0);
+    assert_eq!(stats.num_updated_rows, 0);
+}
+
+#[rstest::rstest]
+#[case::replay(true, None, 1)]
+#[case::one_shot(false, None, 1)]
+#[case::retry_deadline(true, Some(Duration::from_millis(20)), 1)]
+#[case::fallback_replay(true, None, 34)]
+#[tokio::test]
+async fn test_source_stats_conflict_retry(
+    #[case] spill_for_retry: bool,
+    #[case] retry_timeout: Option<Duration>,
+    #[case] source_batches: u32,
+) {
+    let rows = MIN_TARGET_ROWS_FOR_SOURCE_STATS as u32;
+    let key = Field::new("id", DataType::UInt32, false).with_metadata(HashMap::from([(
+        "lance-schema:unenforced-primary-key".to_owned(),
+        "true".to_owned(),
+    )]));
+    let schema = Arc::new(Schema::new(vec![key]));
+    let batch =
+        |keys: UInt32Array| RecordBatch::try_new(schema.clone(), vec![Arc::new(keys)]).unwrap();
+    let original = Arc::new(
+        InsertBuilder::new("memory://")
+            .execute(vec![batch(UInt32Array::from_iter_values(0..rows))])
+            .await
+            .unwrap(),
+    );
+    let mut builder = MergeInsertBuilder::try_new(original.clone(), vec!["id".into()]).unwrap();
+    builder
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .when_not_matched_by_source(WhenNotMatchedBySource::Delete)
+        .conflict_retries(1)
+        .spill_for_retry(spill_for_retry);
+    if let Some(timeout) = retry_timeout {
+        builder.retry_timeout(timeout);
+    }
+    let job = builder.try_build().unwrap();
+
+    let appended = InsertBuilder::new(original)
+        .with_params(&WriteParams {
+            mode: crate::dataset::WriteMode::Append,
+            ..Default::default()
+        })
+        .execute(vec![batch(UInt32Array::from(vec![rows]))])
+        .await
+        .unwrap();
+    let reads = Arc::new(AtomicU32::new(0));
+    let source_reads = reads.clone();
+    let sources: Vec<_> = (0..source_batches)
+        .map(|key| batch(UInt32Array::from(vec![key])))
+        .collect();
+    let reader = RecordBatchIterator::new(
+        sources.into_iter().enumerate().map(move |(index, source)| {
+            assert_eq!(source_reads.fetch_add(1, Ordering::Relaxed) as usize, index);
+            if retry_timeout.is_some() {
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            Ok(source)
+        }),
+        schema,
+    );
+    let result = job.execute_reader(reader).await;
+    assert_eq!(reads.load(Ordering::Relaxed), source_batches);
+    if spill_for_retry && retry_timeout.is_none() {
+        let (latest, stats) = result.unwrap();
+        assert_eq!(stats.num_attempts, 2);
+        let result = latest.scan().try_into_batch().await.unwrap();
+        let keys = result
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .unwrap();
+        let mut keys = keys.values().to_vec();
+        keys.sort_unstable();
+        assert_eq!(keys, (0..source_batches).collect::<Vec<_>>());
+    } else {
+        let error = result.unwrap_err();
+        let expected = if retry_timeout.is_some() {
+            "failed on retry_timeout"
+        } else {
+            "Attempted 0 retries"
+        };
+        assert!(error.to_string().contains(expected), "{error}");
+        assert_eq!(appended.count_rows(None).await.unwrap(), rows as usize + 1);
+    }
 }
 
 /// The same build-side choice, now driven by a width measured from the target's
@@ -385,6 +792,36 @@ async fn test_analyze_plan_reports_the_given_source_shape() {
             .try_build()
             .unwrap()
     };
+
+    let report = new_job()
+        .analyze_plan_report_batches(vec![source.clone()])
+        .await
+        .unwrap();
+    assert_eq!(report.execution.outcome, ExecutionOutcome::Complete);
+    assert_eq!(report.execution.error, None);
+    assert!(
+        report
+            .execution
+            .summary
+            .all_times
+            .contains_key("merge_write_time")
+    );
+    assert!(report.execution.pool_peak_reserved_bytes.is_some());
+    assert_eq!(report.write_mode, MergeInsertWriteStrategy::RewriteRows);
+    let stats = report.stats.unwrap();
+    assert_eq!(stats.num_updated_rows, 1);
+    assert_eq!(stats.num_inserted_rows, 1);
+    assert!(stats.bytes_written > 0);
+    assert_eq!(report.fragments_touched, Some(1));
+    assert!(report.execution.plan.contains("DataSourceExec"));
+    assert_eq!(report.joins.len(), 1);
+    assert!(matches!(
+        report.joins[0].strategy,
+        MergeInsertJoinStrategy::Hash(PartitionMode::CollectLeft)
+    ));
+    assert_eq!(report.joins[0].join_type, JoinType::Left);
+    assert_eq!(ds.version().version, 1);
+    assert_eq!(ds.count_rows(None).await.unwrap(), 64);
 
     let materialized = new_job()
         .analyze_plan_batches(vec![source.clone()])
@@ -757,6 +1194,72 @@ async fn test_when_matched_delete_full_schema(
     assert_eq!(remaining_keys, vec![1, 2, 3]);
 }
 
+#[tokio::test]
+async fn test_delete_unmatched_targets_by_composite_key() {
+    let integers = |values: &[Option<i32>]| {
+        Arc::new(arrow_array::Int32Array::from(values.to_vec())) as ArrayRef
+    };
+    let target = RecordBatch::try_from_iter([
+        (
+            "a",
+            integers(&[Some(1), Some(1), None, Some(2), Some(2), Some(1)]),
+        ),
+        (
+            "b",
+            integers(&[Some(1), Some(2), Some(1), None, Some(1), Some(1)]),
+        ),
+        (
+            "payload",
+            integers(&[Some(0), Some(1), Some(2), Some(3), Some(4), Some(5)]),
+        ),
+    ])
+    .unwrap();
+    let source = RecordBatch::try_from_iter([
+        ("a", integers(&[Some(1), Some(1), None, Some(2), Some(9)])),
+        ("b", integers(&[Some(1), Some(1), Some(1), None, Some(9)])),
+    ])
+    .unwrap();
+    for stable in [false, true] {
+        let dir = TempStrDir::default();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(target.clone())], target.schema()),
+            &dir,
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                enable_stable_row_ids: stable,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let mut builder =
+            MergeInsertBuilder::try_new(Arc::new(dataset), vec!["a".into(), "b".into()]).unwrap();
+        let job = builder
+            .when_matched(WhenMatched::DoNothing)
+            .when_not_matched(WhenNotMatched::DoNothing)
+            .when_not_matched_by_source(WhenNotMatchedBySource::Delete)
+            .try_build()
+            .unwrap();
+        let plan = job
+            .explain_plan(Some(&source.schema()), false)
+            .await
+            .unwrap();
+        assert!(
+            plan.contains("Anti") && plan.contains("_rowaddr") && !plan.contains("payload"),
+            "{plan}"
+        );
+        let (dataset, stats) = job.execute_batches(vec![source.clone()]).await.unwrap();
+        assert_eq!(stats.num_deleted_rows, 4);
+        let remaining = dataset.scan().try_into_batch().await.unwrap();
+        let mut payload = remaining["payload"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .to_vec();
+        payload.sort_unstable();
+        assert_eq!(payload, [0, 5]);
+    }
+}
+
 /// Test WhenMatched::Delete with ID-only source data (just key column).
 /// This is the optimized bulk delete case where we only need key columns for matching.
 #[rstest::rstest]
@@ -1115,9 +1618,12 @@ async fn test_is_delete_only() {
             .indent(true)
             .to_string();
 
-        let expected_delete_only = matches!(when_matched, WhenMatched::Delete)
-            && matches!(when_not_matched, WhenNotMatched::DoNothing)
-            && matches!(when_not_matched_by_source, WhenNotMatchedBySource::Keep);
+        let expected_delete_only = matches!(when_not_matched, WhenNotMatched::DoNothing)
+            && matches!(
+                (&when_matched, &when_not_matched_by_source),
+                (WhenMatched::Delete, WhenNotMatchedBySource::Keep)
+                    | (WhenMatched::DoNothing, WhenNotMatchedBySource::Delete)
+            );
 
         if expected_delete_only {
             assert!(
@@ -1157,9 +1663,7 @@ async fn test_apply_deletions_invalid_row_address() {
     // Row address format: high 32 bits = fragment_id, low 32 bits = row_offset
     // Each fragment has only 3 rows (offsets 0, 1, 2).
     //
-    // The error in extend_deletions is triggered when deletion_vector.len() >= physical_rows
-    // AND at least one row ID is >= physical_rows.
-    // So we need to add enough deletions (at least 3) with some being invalid (>= 3).
+    // extend_deletions rejects any row offset >= physical_rows.
     let mut invalid_row_addrs = RoaringTreemap::new();
     let base = (fragment_id as u64) << 32;
     // Add 4 deletions: rows 10, 11, 12, 13 (all invalid since only rows 0-2 exist)
@@ -1288,7 +1792,10 @@ enum AnalyzedWriteNode {
 #[case::in_place_update(AnalyzedWriteNode::InPlace)]
 #[case::delete_only(AnalyzedWriteNode::DeleteOnly)]
 #[tokio::test]
-async fn test_analyze_plan_removes_written_files(#[case] write_node: AnalyzedWriteNode) {
+async fn test_analyze_plan_removes_written_files(
+    #[case] write_node: AnalyzedWriteNode,
+    #[values(false, true)] structured: bool,
+) {
     let tempdir = TempStrDir::default();
     let data = lance_datagen::gen_batch()
         .col("key", array::step::<UInt32Type>())
@@ -1345,7 +1852,23 @@ async fn test_analyze_plan_removes_written_files(#[case] write_node: AnalyzedWri
         ),
     };
 
-    let analysis = job.analyze_plan_batches(vec![source]).await.unwrap();
+    let analysis = if structured {
+        let report = job.analyze_plan_report_batches(vec![source]).await.unwrap();
+        assert_eq!(report.execution.outcome, ExecutionOutcome::Complete);
+        assert_eq!(report.fragments_touched, Some(2));
+        assert!(report.stats.is_some());
+        assert_eq!(
+            report.write_mode,
+            match write_node {
+                AnalyzedWriteNode::FullSchema => MergeInsertWriteStrategy::RewriteRows,
+                AnalyzedWriteNode::InPlace => MergeInsertWriteStrategy::RewriteColumns,
+                AnalyzedWriteNode::DeleteOnly => MergeInsertWriteStrategy::DeleteOnly,
+            }
+        );
+        report.execution.plan
+    } else {
+        job.analyze_plan_batches(vec![source]).await.unwrap()
+    };
     assert!(
         analysis.trim_start().starts_with(expected_node),
         "expected the {expected_node} write node:\n{analysis}"
@@ -1358,36 +1881,77 @@ async fn test_analyze_plan_removes_written_files(#[case] write_node: AnalyzedWri
     assert_eq!(dataset.count_rows(None).await.unwrap(), 8);
 }
 
+/// The merge shape exercised by the blob-payload cleanup cases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlobAnalysisMerge {
+    FullSchemaUpsert,
+    PartialIndexedInsert,
+}
+
 /// With managed blobs enabled, Blob v2 payloads above the inline threshold
 /// live in their own `_blobs/<uuid>.blob` objects rather than beside the
 /// data file, so removing the analyzed data files alone leaves them behind. Repeated
 /// analyses must not accumulate those objects, and the committed blobs the
 /// target rows still reference must stay readable.
 #[rstest::rstest]
-#[case::packed(65 * 1024)]
-#[case::dedicated(4 * 1024 * 1024 + 1)]
+#[case::packed_text(65 * 1024, false, false, BlobAnalysisMerge::FullSchemaUpsert)]
+#[case::packed_report(65 * 1024, true, false, BlobAnalysisMerge::FullSchemaUpsert)]
+#[case::packed_indexed(65 * 1024, true, true, BlobAnalysisMerge::FullSchemaUpsert)]
+#[case::packed_partial_indexed_report(65 * 1024, true, true, BlobAnalysisMerge::PartialIndexedInsert)]
+#[case::dedicated_text(4 * 1024 * 1024 + 1, false, false, BlobAnalysisMerge::FullSchemaUpsert)]
+#[case::dedicated_report(4 * 1024 * 1024 + 1, true, false, BlobAnalysisMerge::FullSchemaUpsert)]
+#[case::dedicated_indexed(4 * 1024 * 1024 + 1, true, true, BlobAnalysisMerge::FullSchemaUpsert)]
+#[case::dedicated_partial_indexed_report(
+    4 * 1024 * 1024 + 1,
+    true,
+    true,
+    BlobAnalysisMerge::PartialIndexedInsert
+)]
 #[tokio::test]
-async fn test_analyze_plan_removes_written_blob_payloads(#[case] payload_size: usize) {
+async fn test_analyze_plan_removes_written_blob_payloads(
+    #[case] payload_size: usize,
+    #[case] structured: bool,
+    #[case] indexed: bool,
+    #[case] merge: BlobAnalysisMerge,
+) {
     let tempdir = TempStrDir::default();
-    let schema = Arc::new(crate::dataset::blob::test_util::managed_blob_schema(vec![
+    let target_schema = Arc::new(crate::dataset::blob::test_util::managed_blob_schema(
+        match merge {
+            BlobAnalysisMerge::FullSchemaUpsert => vec![
+                Field::new("id", DataType::Int64, true),
+                crate::blob_field("payload", true),
+            ],
+            BlobAnalysisMerge::PartialIndexedInsert => vec![
+                Field::new("id", DataType::Int64, true),
+                crate::blob_field("payload", true),
+                Field::new("note", DataType::Utf8, true),
+            ],
+        },
+    ));
+    let source_schema = Arc::new(crate::dataset::blob::test_util::managed_blob_schema(vec![
         Field::new("id", DataType::Int64, true),
         crate::blob_field("payload", true),
     ]));
-    let make_batch = |ids: Vec<i64>, value: u8| {
+    let make_batch = |schema: &Arc<Schema>, ids: Vec<i64>, value: u8| {
+        let row_count = ids.len();
         let payload = vec![value; payload_size];
-        let mut blobs = crate::BlobArrayBuilder::new(ids.len());
-        for _ in &ids {
+        let mut blobs = crate::BlobArrayBuilder::new(row_count);
+        for _ in 0..row_count {
             blobs.push_bytes(&payload).unwrap();
         }
-        RecordBatch::try_new(
-            schema.clone(),
-            vec![Arc::new(Int64Array::from(ids)), blobs.finish().unwrap()],
-        )
-        .unwrap()
+        let mut columns: Vec<ArrayRef> =
+            vec![Arc::new(Int64Array::from(ids)), blobs.finish().unwrap()];
+        if schema.column_with_name("note").is_some() {
+            columns.push(Arc::new(StringArray::from(vec!["target"; row_count])) as ArrayRef);
+        }
+        RecordBatch::try_new(schema.clone(), columns).unwrap()
     };
     let dataset = Arc::new(
         Dataset::write(
-            RecordBatchIterator::new(vec![Ok(make_batch(vec![0, 1], 1))], schema.clone()),
+            RecordBatchIterator::new(
+                vec![Ok(make_batch(&target_schema, vec![0, 1], 1))],
+                target_schema.clone(),
+            ),
             &tempdir,
             Some(WriteParams {
                 max_rows_per_file: 1,
@@ -1399,6 +1963,21 @@ async fn test_analyze_plan_removes_written_blob_payloads(#[case] payload_size: u
         .unwrap(),
     );
     assert_eq!(dataset.get_fragments().len(), 2);
+    let mut dataset = Arc::unwrap_or_clone(dataset);
+    if indexed {
+        dataset
+            .create_index(
+                &["id"],
+                IndexType::Scalar,
+                None,
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    let dataset = Arc::new(dataset);
+    let version = dataset.version().version;
     let files_before = list_dataset_files(&tempdir);
     let blobs_dir = std::path::Path::new(tempdir.as_ref() as &str).join("_blobs");
     assert!(
@@ -1406,25 +1985,49 @@ async fn test_analyze_plan_removes_written_blob_payloads(#[case] payload_size: u
         "the fixture must store its payloads as managed objects: {files_before:?}"
     );
 
-    let job = MergeInsertBuilder::try_new(dataset.clone(), vec!["id".to_string()])
-        .unwrap()
-        .when_matched(WhenMatched::UpdateAll)
-        .when_not_matched(WhenNotMatched::InsertAll)
-        .try_build()
-        .unwrap();
+    let mut builder = MergeInsertBuilder::try_new(dataset.clone(), vec!["id".to_string()]).unwrap();
+    let job = match merge {
+        BlobAnalysisMerge::FullSchemaUpsert => builder
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(WhenNotMatched::InsertAll),
+        BlobAnalysisMerge::PartialIndexedInsert => builder
+            .when_matched(WhenMatched::DoNothing)
+            .when_not_matched(WhenNotMatched::InsertAll),
+    }
+    .try_build()
+    .unwrap();
     for _ in 0..2 {
-        let analysis = job
-            .analyze_plan_batches(vec![make_batch(vec![0, 2], 2)])
-            .await
-            .unwrap();
+        let batch = match merge {
+            BlobAnalysisMerge::FullSchemaUpsert => make_batch(&target_schema, vec![0, 2], 2),
+            BlobAnalysisMerge::PartialIndexedInsert => make_batch(&source_schema, vec![2], 2),
+        };
+        let analysis = if structured {
+            let report = job.analyze_plan_report_batches(vec![batch]).await.unwrap();
+            assert_eq!(report.execution.outcome, ExecutionOutcome::Complete);
+            assert_eq!(report.index_used, Some(indexed));
+            if merge == BlobAnalysisMerge::PartialIndexedInsert {
+                assert_eq!(report.join_index_segments, Some(1));
+                assert_eq!(report.fragments_touched, Some(0));
+                let stats = report.stats.as_ref().unwrap();
+                assert_eq!(stats.num_updated_rows, 0);
+                assert_eq!(stats.num_inserted_rows, 1);
+                assert_eq!(report.write_mode, MergeInsertWriteStrategy::RewriteRows);
+            }
+            report.execution.plan
+        } else {
+            job.analyze_plan_batches(vec![batch]).await.unwrap()
+        };
         assert!(
-            analysis.trim_start().starts_with("MergeInsert:"),
+            analysis
+                .trim_start()
+                .starts_with(if indexed { "Subplan " } else { "MergeInsert:" }),
             "expected the full-schema write node:\n{analysis}"
         );
     }
 
     assert_eq!(list_dataset_files(&tempdir), files_before);
-    assert_eq!(dataset.version().version, 1);
+    assert_eq!(dataset.version().version, version);
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 2);
     for blob in dataset
         .take_blobs_by_indices(&[0, 1], "payload")
         .await
@@ -1435,4 +2038,483 @@ async fn test_analyze_plan_removes_written_blob_payloads(#[case] payload_size: u
             vec![1; payload_size]
         );
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PartialIndexedAnalysisCase {
+    InsertOnly,
+    Mixed,
+    NoOp,
+}
+
+/// The indexed partial-schema path always persists `RewriteColumns` for the
+/// transaction, but an insert-only execution updates no fragment. The report
+/// must name the sink that actually ran without changing the transaction.
+#[rstest::rstest]
+#[case::insert_only(
+    PartialIndexedAnalysisCase::InsertOnly,
+    MergeInsertWriteStrategy::RewriteRows,
+    0,
+    1,
+    0
+)]
+#[case::mixed(
+    PartialIndexedAnalysisCase::Mixed,
+    MergeInsertWriteStrategy::RewriteColumns,
+    1,
+    1,
+    1
+)]
+#[case::noop(
+    PartialIndexedAnalysisCase::NoOp,
+    MergeInsertWriteStrategy::RewriteColumns,
+    0,
+    0,
+    0
+)]
+#[tokio::test]
+async fn test_analyze_plan_reports_partial_indexed_write_strategy(
+    #[case] case: PartialIndexedAnalysisCase,
+    #[case] expected_mode: MergeInsertWriteStrategy,
+    #[case] expected_updated: u64,
+    #[case] expected_inserted: u64,
+    #[case] expected_touched: usize,
+) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("value", DataType::Int64, true),
+        Field::new("note", DataType::Utf8, true),
+    ]));
+    let target = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(vec![0, 1])),
+            Arc::new(Int64Array::from(vec![10, 20])),
+            Arc::new(StringArray::from(vec!["a", "b"])),
+        ],
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(target)], schema.clone()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["id"],
+            IndexType::Scalar,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    let dataset = Arc::new(dataset);
+    let version = dataset.version().version;
+    let source = match case {
+        PartialIndexedAnalysisCase::InsertOnly => {
+            record_batch!(("id", Int64, [2]), ("value", Int64, [30])).unwrap()
+        }
+        PartialIndexedAnalysisCase::Mixed | PartialIndexedAnalysisCase::NoOp => {
+            record_batch!(("id", Int64, [0, 2]), ("value", Int64, [100, 30])).unwrap()
+        }
+    };
+    let source = match case {
+        PartialIndexedAnalysisCase::NoOp => source.slice(0, 1),
+        _ => source,
+    };
+    let mut builder = MergeInsertBuilder::try_new(dataset.clone(), vec!["id".to_string()]).unwrap();
+    let job = match case {
+        PartialIndexedAnalysisCase::Mixed => builder
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(WhenNotMatched::InsertAll),
+        PartialIndexedAnalysisCase::InsertOnly | PartialIndexedAnalysisCase::NoOp => builder
+            .when_matched(WhenMatched::DoNothing)
+            .when_not_matched(WhenNotMatched::InsertAll),
+    }
+    .try_build()
+    .unwrap();
+
+    let report = job
+        .analyze_plan_report_batches(vec![source.clone()])
+        .await
+        .unwrap();
+    assert_eq!(report.execution.outcome, ExecutionOutcome::Complete);
+    assert_eq!(report.index_used, Some(true));
+    assert_eq!(report.join_index_segments, Some(1));
+    assert_eq!(report.write_mode, expected_mode);
+    assert_eq!(report.fragments_touched, Some(expected_touched));
+    let stats = report.stats.unwrap();
+    assert_eq!(stats.num_updated_rows, expected_updated);
+    assert_eq!(stats.num_inserted_rows, expected_inserted);
+    assert_eq!(dataset.version().version, version);
+
+    let (executed, stats) = job.execute_batches(vec![source]).await.unwrap();
+    assert_eq!(stats.num_updated_rows, expected_updated);
+    assert_eq!(stats.num_inserted_rows, expected_inserted);
+    assert_eq!(
+        executed.count_rows(None).await.unwrap(),
+        2 + expected_inserted as usize
+    );
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn test_structured_merge_subplans(
+    #[values(false, true)] indexed: bool,
+    #[values(false, true)] streaming: bool,
+) {
+    if run_trace_test_in_child() {
+        return;
+    }
+    let directory = TempStrDir::default();
+    let data = lance_datagen::gen_batch()
+        .col("key", array::step::<UInt32Type>())
+        .col("value", array::step::<UInt32Type>())
+        .col("other", array::cycle_utf8_literals(&["a", "b"]))
+        .into_reader_rows(RowCount::from(3), BatchCount::from(2));
+    let mut dataset = Dataset::write(
+        data,
+        &directory,
+        Some(WriteParams {
+            max_rows_per_file: 3,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    if indexed {
+        dataset
+            .create_index(
+                &["key"],
+                IndexType::Scalar,
+                None,
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    let dataset = Arc::new(dataset);
+    let before = dataset.scan().try_into_batch().await.unwrap();
+    let version = dataset.version().version;
+    let files = list_dataset_files(&directory);
+    let job = MergeInsertBuilder::try_new(dataset.clone(), vec!["key".to_owned()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .source_dedupe_behavior(SourceDedupeBehavior::FirstSeen)
+        .write_mode(MergeInsertWriteMode::RewriteColumns)
+        .try_build()
+        .unwrap();
+    let source =
+        record_batch!(("key", UInt32, [1, 1, 4]), ("value", UInt32, [99, 88, 44])).unwrap();
+    let trace_dir = TempStrDir::default();
+    let trace_path = std::path::Path::new(trace_dir.as_ref()).join("analysis.log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::NEW)
+        .with_writer(std::fs::File::create(&trace_path).unwrap())
+        .finish();
+    let report = tracing::instrument::WithSubscriber::with_subscriber(
+        async {
+            if streaming {
+                job.analyze_plan_report(reader_to_stream(Box::new(RecordBatchIterator::new(
+                    [Ok(source.clone())],
+                    source.schema(),
+                ))))
+                .await
+                .unwrap()
+            } else {
+                job.analyze_plan_report_batches(vec![source.clone()])
+                    .await
+                    .unwrap()
+            }
+        },
+        subscriber,
+    )
+    .await;
+    let trace = std::fs::read_to_string(trace_path).unwrap();
+    assert!(trace.contains(&format!("operation_id={}", report.operation_id)));
+    assert!(trace.lines().any(|line| {
+        line.contains("merge_analysis_subplan")
+            && line.contains(&format!("operation_id={}", report.operation_id))
+    }));
+    assert_eq!(
+        report.execution.outcome,
+        ExecutionOutcome::Complete,
+        "{:?}",
+        report.execution.error
+    );
+    assert_eq!(report.index_used, Some(indexed));
+    assert_eq!(report.join_index_segments, Some(usize::from(indexed)));
+    assert_eq!(report.stats.as_ref().unwrap().num_updated_rows, 2);
+    assert_eq!(report.stats.as_ref().unwrap().num_skipped_duplicates, 1);
+    assert!(report.stats.as_ref().unwrap().bytes_written > 0);
+    assert_eq!(report.fragments_touched, Some(2));
+    assert!(report.replay_spills.bytes_written > 0);
+    assert!(report.replay_spills.bytes_read > 0);
+    assert!(report.scratch_spills.is_none());
+    assert!(report.join_duration.is_some());
+    assert_eq!(
+        report.mapped_target_rows,
+        if indexed { Some(2) } else { None }
+    );
+    assert!(
+        report
+            .subplans
+            .iter()
+            .any(|plan| plan.purpose == "fragment_update_sort")
+    );
+    let mut ids = report
+        .subplans
+        .iter()
+        .map(|plan| plan.id)
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), report.subplans.len());
+    let counted: usize = report
+        .subplans
+        .iter()
+        .map(|plan| plan.execution.summary.spilled_bytes().unwrap_or(0))
+        .sum();
+    assert_eq!(
+        report.operator_spills.bytes_written,
+        report.execution.summary.spilled_bytes().unwrap_or(0) + counted
+    );
+    let wire = crate::pb::MergeAnalysisReport::decode(report.to_bytes().as_slice()).unwrap();
+    assert_eq!(wire.join_index_segments, Some(u64::from(indexed)));
+    assert_eq!(wire.scratch_spills, None);
+    assert_eq!(wire.subplans.len(), report.subplans.len());
+    assert_eq!(dataset.version().version, version);
+    assert_eq!(dataset.scan().try_into_batch().await.unwrap(), before);
+    assert_eq!(list_dataset_files(&directory), files);
+    let (updated, stats) = job.execute_batches(vec![source]).await.unwrap();
+    assert_eq!(stats.num_updated_rows, 2);
+    let result = updated
+        .scan()
+        .filter("key = 1")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(result["value"].as_primitive::<UInt32Type>().value(0), 99);
+}
+
+#[tokio::test]
+async fn test_structured_merge_replay_quota_failure() {
+    if run_trace_test_in_child() {
+        return;
+    }
+    let data = lance_datagen::gen_batch()
+        .col("key", array::step::<UInt32Type>())
+        .col("value", array::step::<UInt32Type>())
+        .col("other", array::step::<UInt32Type>())
+        .into_reader_rows(RowCount::from(2), BatchCount::from(2));
+    let dataset = Arc::new(
+        Dataset::write(
+            data,
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap(),
+    );
+    let before = dataset.scan().try_into_batch().await.unwrap();
+    let mut job = MergeInsertBuilder::try_new(dataset.clone(), vec!["key".to_owned()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .write_mode(MergeInsertWriteMode::RewriteColumns)
+        .try_build()
+        .unwrap();
+    // The source must omit a non-key column to use column rewriting.
+    let data = record_batch!(("key", UInt32, [1]), ("value", UInt32, [10])).unwrap();
+    job.spill_execution_options.max_temp_directory_size = Some(1);
+    let trace_dir = TempStrDir::default();
+    let trace_path = std::path::Path::new(trace_dir.as_ref()).join("failed-analysis.log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::NEW)
+        .with_writer(std::fs::File::create(&trace_path).unwrap())
+        .finish();
+    let report = tracing::instrument::WithSubscriber::with_subscriber(
+        job.analyze_plan_report_batches(vec![data]),
+        subscriber,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.execution.outcome, ExecutionOutcome::Failed);
+    assert!(
+        std::fs::read_to_string(trace_path)
+            .unwrap()
+            .contains(&format!("operation_id={}", report.operation_id))
+    );
+    assert!(report.execution.error.as_ref().unwrap().contains("limit"));
+    assert!(report.stats.is_none());
+    assert!(report.fragments_touched.is_none());
+    assert!(report.replay_spills.spill_count > 0);
+    assert_eq!(dataset.version().version, 1);
+    assert_eq!(dataset.scan().try_into_batch().await.unwrap(), before);
+}
+
+// Other tests install global subscribers and change tracing callsite interest.
+// Run each capture assertion in a fresh process without weakening its checks.
+fn run_trace_test_in_child() -> bool {
+    if std::env::var_os("LANCE_MERGE_TRACE_TEST_CHILD").is_some() {
+        return false;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            std::thread::current().name().unwrap(),
+            "--nocapture",
+        ])
+        .env("LANCE_MERGE_TRACE_TEST_CHILD", "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "isolated trace test failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
+
+#[tokio::test]
+async fn test_concurrent_merge_analysis_scopes() {
+    let data = lance_datagen::gen_batch()
+        .col("key", array::step::<UInt32Type>())
+        .col("value", array::step::<UInt32Type>())
+        .col("other", array::step::<UInt32Type>())
+        .into_reader_rows(RowCount::from(2), BatchCount::from(2));
+    let dataset = Arc::new(
+        Dataset::write(
+            data,
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap(),
+    );
+    let job = MergeInsertBuilder::try_new(dataset.clone(), vec!["key".to_owned()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .write_mode(MergeInsertWriteMode::RewriteColumns)
+        .try_build()
+        .unwrap();
+    let source = record_batch!(("key", UInt32, [1, 3]), ("value", UInt32, [99, 44])).unwrap();
+    let baseline = job
+        .analyze_plan_report_batches(vec![source.clone()])
+        .await
+        .unwrap();
+    let (first, second) = tokio::join!(
+        job.analyze_plan_report_batches(vec![source.clone()]),
+        job.analyze_plan_report_batches(vec![source])
+    );
+    let (first, second) = (first.unwrap(), second.unwrap());
+    assert_ne!(first.operation_id, second.operation_id);
+    for report in [first, second] {
+        assert_eq!(report.execution.outcome, ExecutionOutcome::Complete);
+        assert_eq!(
+            report.replay_spills.bytes_written,
+            baseline.replay_spills.bytes_written
+        );
+        assert_eq!(
+            report.replay_spills.spill_count,
+            baseline.replay_spills.spill_count
+        );
+        assert_eq!(report.stats.unwrap().num_updated_rows, 2);
+        assert!(report.execution.pool_peak_reserved_bytes.is_some());
+    }
+    assert_eq!(dataset.version().version, 1);
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 4);
+}
+
+#[tokio::test]
+async fn test_structured_analysis_failure_after_writing() {
+    #[derive(Debug, Default)]
+    struct FailAfterFile {
+        completed: AtomicU32,
+    }
+    #[async_trait::async_trait]
+    impl crate::dataset::progress::WriteFragmentProgress for FailAfterFile {
+        async fn begin(&self, _: &Fragment) -> Result<()> {
+            if self.completed.load(Ordering::Relaxed) > 0 {
+                Err(Error::io("analysis second-file failure"))
+            } else {
+                Ok(())
+            }
+        }
+        async fn complete(&self, _: &Fragment) -> Result<()> {
+            self.completed.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+    let directory = TempStrDir::default();
+    let data = lance_datagen::gen_batch()
+        .col("key", array::step::<UInt32Type>())
+        .col("value", array::step::<UInt32Type>())
+        .into_reader_rows(RowCount::from(2), BatchCount::from(2));
+    let dataset = Arc::new(
+        Dataset::write(
+            data,
+            &directory,
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap(),
+    );
+    let files = list_dataset_files(&directory);
+    let before = dataset.scan().try_into_batch().await.unwrap();
+    let progress = Arc::new(FailAfterFile::default());
+    let params = WriteParams {
+        max_rows_per_file: 1,
+        max_rows_per_group: 1,
+        progress: progress.clone(),
+        ..Default::default()
+    };
+    let job = MergeInsertBuilder::try_new(dataset.clone(), vec!["key".to_owned()])
+        .unwrap()
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .with_params(&params)
+        .try_build()
+        .unwrap();
+    let source = record_batch!(
+        ("key", UInt32, [100, 101, 102]),
+        ("value", UInt32, [1, 2, 3])
+    )
+    .unwrap();
+    let report = job.analyze_plan_report_batches(vec![source]).await.unwrap();
+    assert_eq!(progress.completed.load(Ordering::Relaxed), 1);
+    assert_eq!(report.execution.outcome, ExecutionOutcome::Failed);
+    assert!(
+        report
+            .execution
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("analysis second-file failure")
+    );
+    assert!(report.stats.is_none());
+    assert_eq!(list_dataset_files(&directory), files);
+    assert_eq!(dataset.version().version, 1);
+    assert_eq!(dataset.scan().try_into_batch().await.unwrap(), before);
 }

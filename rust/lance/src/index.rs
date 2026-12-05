@@ -10,14 +10,16 @@
 //! `statistics` reports persisted metadata, including the existing legacy
 //! auto-migration needed to recompute incomplete fragment statistics.
 
-use lance_index::IndexType;
+use lance_index::{IndexType, scalar::registry::ScalarIndexPlugin};
 
 mod api;
 pub(crate) mod append;
 mod create;
+pub(crate) mod field_dependencies;
 pub mod frag_reuse;
 pub mod frag_reuse_reader;
 mod frag_reuse_remapping;
+mod frag_reuse_v0_cache;
 pub(crate) mod frag_reuse_with_stable_row_ids;
 mod lifecycle;
 pub(crate) mod loading;
@@ -30,10 +32,12 @@ pub(crate) mod provenance;
 pub(crate) mod remap;
 pub mod scalar;
 pub(crate) mod scalar_logical;
+mod scan_statistics;
 pub(crate) mod segment;
 pub(crate) mod segment_coverage;
 mod statistics;
 pub mod vector;
+pub(crate) mod visibility;
 
 pub use crate::index::api::{
     DatasetIndexExt, IndexSegment, IndexSegmentStatistics, IntoIndexSegment,
@@ -45,7 +49,37 @@ pub use create::CreateIndexBuilder;
 pub use lance_index::IndexDescription;
 pub use lance_index::IndexParams;
 pub use lance_index::progress::{IndexBuildProgress, NoopIndexBuildProgress};
-pub use lance_index::registry::register_scalar_index_plugin;
+pub use scan_statistics::{
+    IndexLabelStatistics, IndexNGramStatistics, IndexScanCoverage, IndexScanEntryCount,
+    IndexScanEntryUnit, IndexScanFtsStatistics, IndexScanIvfStatistics, IndexScanScalarStatistics,
+    IndexScanSegmentStatistics, IndexScanStatistics, IndexScanStatisticsOptions,
+    IndexTermStatistics,
+};
+pub use vector::hnsw_statistics::{IndexScanHnswPartitionStatistics, IndexScanHnswStatistics};
+
+/// Register a statically linked scalar index plugin before using any datasets.
+///
+/// See [`lance_index::registry::register_scalar_index_plugin`] for the startup
+/// registration and collision rules.
+///
+/// ```
+/// # use lance_index::scalar::registry::ScalarIndexPlugin;
+/// # fn register<D, P>() -> lance::Result<()>
+/// # where D: prost::Message + prost::Name,
+/// #       P: ScalarIndexPlugin + Default + 'static,
+/// # {
+/// lance::index::register_scalar_index_plugin::<D, P>()?;
+/// # Ok(())
+/// # }
+/// ```
+pub fn register_scalar_index_plugin<
+    DetailsType: prost::Message + prost::Name,
+    PluginType: ScalarIndexPlugin + Default + 'static,
+>() -> crate::Result<()> {
+    lance_index::registry::register_scalar_index_plugin_with_registry::<DetailsType, PluginType>(
+        Some(|| &scalar::SCALAR_INDEX_PLUGIN_REGISTRY),
+    )
+}
 
 /// Builds an index.
 #[async_trait::async_trait]

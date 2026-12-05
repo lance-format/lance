@@ -1,160 +1,184 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Write seed collection shared by every writer that produces a data file.
+//! Write seed selection for Lance datasets.
 //!
-//! A [`SeedCollector`] decides which columns of a data file get a seed, feeds
-//! each written batch to the seed writers, and embeds the finished seeds in the
-//! file before it is closed. Writers that create whole fragments and writers
-//! that add or replace a column inside an existing fragment all go through it,
-//! so a seeded column keeps its seed in whichever data file serves it.
+//! Columns with a seeded index get the seeds that index asks for. Columns
+//! without one get seeds only when the dataset config asks for them
+//! ([`ZoneWriteSeedsConfig`]):
 //!
-//! Seed formats that readers must opt into declare dataset feature flags
-//! ([`IndexSeedWriter::required_feature_flags`]). The collector embeds such a
-//! seed only when the writer's snapshot already carries the flags, and the
-//! commit path sets them for every index that requests such a seed
-//! ([`apply_seed_feature_flags`]), so no manifest references a seed its flags
-//! do not announce.
+//! - `lance.zone_write_seeds.enabled`: `"true"` collects a zone map seed for
+//!   every top-level column of a candidate scalar type that no seeded
+//!   ZoneMap index covers, so a ZoneMap index created later can be built
+//!   from seeds instead of scanning. Nested, vector, dictionary,
+//!   extension and blob columns are never seeded by the config. Absent
+//!   or `"false"` disables this. An index build reads these seeds only when
+//!   the index uses seeds; without an explicit `use_seeds`, that defaults to
+//!   `false` for fixed-width types of 8 bytes or less and `true` otherwise.
+//! - `lance.zone_write_seeds.rows_per_zone`: rows per seed zone for those
+//!   columns, an integer in `1..=u32::MAX`. Absent, it is
+//!   [`ROWS_PER_ZONE_DEFAULT`](lance_table::format::index_seed::ROWS_PER_ZONE_DEFAULT).
+//! - `lance.zone_write_seeds.store_null_bitmap`: whether those seeds record
+//!   null positions, so they can serve a ZoneMap index with
+//!   `store_null_bitmap = true` (the index default). Absent or `"true"`,
+//!   they do; `"false"` records none, and the seeds then only serve indices
+//!   that store no null bitmap.
+//!
+//! Setting any of these keys to an invalid value is rejected by the commit
+//! that sets it. Other keys under `lance.zone_write_seeds.` are not validated.
+//!
+//! These keys only choose which columns are seeded. The seed format follows
+//! `lance.zone_write_seeds.version` exactly as for index-requested seeds:
+//! enabling collection never sets `FLAG_ZONE_WRITE_SEEDS`, and a table that
+//! has not opted into version 1 writes version 0 seeds.
+//!
+//! A column with a seeded ZoneMap index keeps following that index's
+//! `rows_per_zone` and null-position policy. When a seeded index's
+//! requirements cannot be resolved for a file (its details or stored
+//! null-bitmap policy cannot be read), the column falls back to the
+//! configured seed if the setting is on.
 
 use std::collections::{HashMap, HashSet};
 
-use arrow_array::RecordBatch;
+use std::sync::Arc;
+
+use async_trait::async_trait;
 use lance_core::Result;
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{Field, Schema};
 use lance_file::version::ConcreteFileVersion;
 use lance_index::pbold;
-use lance_index::scalar::seed::IndexSeedWriter;
-use lance_index::scalar::zonemap::ZoneMapSeedWriter;
-use lance_table::format::{IndexMetadata, Manifest};
+use lance_index::scalar::zonemap::{ZoneMapSeedVersion, ZoneMapSeedWriter};
+use lance_table::feature_flags::write_v1_zone_write_seeds;
+pub use lance_table::feature_flags::{
+    ZONE_WRITE_SEEDS_ENABLED_KEY, ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY,
+    ZONE_WRITE_SEEDS_STORE_NULL_BITMAP_KEY, ZoneWriteSeedsConfig,
+};
+use lance_table::format::IndexMetadata;
+use lance_table::format::index_seed::IndexSeedWriter;
 
-use super::GenericWriter;
-use crate::Dataset;
 use crate::index::scalar::zonemap::stored_null_bitmap_policy;
 use crate::index::scalar::{IndexDetails, fetch_index_details};
 use crate::index::{loading::load_all_indices, segment::index_is_usable};
+use crate::{Dataset, session::Session};
+use lance_table_runtime::write::SeedCollector;
+use lance_table_runtime::{Table, WriteSeedHook};
 
 /// The unresolved same-column conflict is a configuration fact, so it is
 /// reported once per process and at debug level afterwards.
 static SEED_CONFLICT_WARNED: std::sync::Once = std::sync::Once::new();
 
-/// Collects write seeds for the columns of one data file.
-#[derive(Debug, Default)]
-pub struct SeedCollector {
-    writers: Vec<Box<dyn IndexSeedWriter>>,
+/// Selects seed writers using Lance's scalar index registry.
+pub struct LanceWriteSeedHook {
+    session: Arc<Session>,
 }
 
-impl SeedCollector {
-    /// A collector that writes no seeds.
-    pub fn disabled() -> Self {
-        Self::default()
+impl LanceWriteSeedHook {
+    pub(crate) fn new(session: Arc<Session>) -> Self {
+        Self { session }
     }
+}
 
-    /// Build the seed writers for the top-level columns of `write_schema`.
-    ///
-    /// A column gets a seed writer when an existing, usable index on it asks
-    /// for one through its plugin and the dataset already carries the feature
-    /// flags that seed format requires. `consult_indices` is false for writes
-    /// that discard the dataset's indices (overwrite), where seeds have no
-    /// consumer.
-    pub async fn for_write(
-        version: ConcreteFileVersion,
-        dataset: Option<&Dataset>,
-        write_schema: &Schema,
-        consult_indices: bool,
-    ) -> Result<Self> {
-        // Legacy files have no global buffers to hold a seed.
-        if version == ConcreteFileVersion::V1 || !consult_indices {
-            return Ok(Self::disabled());
-        }
-        let Some(dataset) = dataset else {
-            return Ok(Self::disabled());
+#[async_trait]
+impl WriteSeedHook for LanceWriteSeedHook {
+    async fn seed_writers(
+        &self,
+        table: &Table,
+        _: ConcreteFileVersion,
+        schema: &Schema,
+    ) -> Result<Vec<Box<dyn IndexSeedWriter>>> {
+        let dataset = Dataset::from_committed_table(table.clone(), self.session.clone());
+        let indices = load_all_indices(&dataset).await?;
+        let zone_map_seed_version = if write_v1_zone_write_seeds(table.manifest()) {
+            ZoneMapSeedVersion::V1
+        } else {
+            ZoneMapSeedVersion::V0
         };
+        let config = ZoneWriteSeedsConfig::from_config(&table.manifest().config);
+        seed_writers_for(&dataset, &indices, schema, config, zone_map_seed_version).await
+    }
 
-        let indices = load_all_indices(dataset).await?;
-        let manifest = dataset.manifest.as_ref();
-        let writers = seed_writers_for(dataset, &indices, write_schema, SeedWriterPurpose::Collect)
+    async fn index_rows_per_zone(&self, table: &Table) -> Result<HashMap<i32, u64>> {
+        let dataset = Dataset::from_committed_table(table.clone(), self.session.clone());
+        let mut zone_maps: HashMap<i32, Vec<(bool, Option<u64>)>> = HashMap::new();
+        for index in load_all_indices(&dataset)
             .await?
+            .iter()
+            .filter(|index| index_is_usable(index))
+        {
+            let Some(field_id) = index.keyed_field() else {
+                continue;
+            };
+            let Some(field) = dataset
+                .schema()
+                .fields
+                .iter()
+                .find(|field| field.id == field_id)
+            else {
+                continue;
+            };
+            let Ok(details) = fetch_index_details(&dataset, &field.name, index).await else {
+                continue;
+            };
+            if let Ok(zone_map) = details.to_msg::<pbold::ZoneMapIndexDetails>() {
+                zone_maps
+                    .entry(field_id)
+                    .or_default()
+                    .push((zone_map.use_seeds.unwrap_or(false), zone_map.rows_per_zone));
+            }
+        }
+        Ok(zone_maps
             .into_iter()
-            .filter(|writer| {
-                let required = writer.required_feature_flags();
-                let activated = manifest.reader_feature_flags & required == required
-                    && manifest.writer_feature_flags & required == required;
-                if !activated {
-                    // Readers could not be told about this seed yet; the next
-                    // commit activates the flags and later writes embed it.
-                    log::debug!(
-                        "skipping write seed for column {}: dataset version {} does not \
-                         carry feature flags {:#x}",
-                        writer.column_name(),
-                        manifest.version,
-                        required
-                    );
-                }
-                activated
+            .filter_map(|(field_id, indices)| {
+                seeded_rows_per_zone(indices).map(|rows_per_zone| (field_id, rows_per_zone))
             })
-            .collect();
-        Ok(Self { writers })
+            .collect())
     }
+}
 
-    /// Number of columns that will receive a seed.
-    #[cfg(test)]
-    pub fn len(&self) -> usize {
-        self.writers.len()
-    }
+/// The seed zone size of one column, given each of its ZoneMap indices as
+/// `(use_seeds, rows_per_zone)`.
+///
+/// Only seeded indices decide a column's seed zone size: an unseeded index
+/// never reads seeds, so its zone size must not shape them. Several seeded
+/// indices share one seed of the finest size, which serves every coarser
+/// index through whole-record reuse, as the write path chooses it. An index
+/// without `rows_per_zone` contributes nothing. `None` means no seeded index
+/// decides the size, so the configured size applies.
+fn seeded_rows_per_zone(indices: impl IntoIterator<Item = (bool, Option<u64>)>) -> Option<u64> {
+    indices
+        .into_iter()
+        .filter(|(use_seeds, _)| *use_seeds)
+        .filter_map(|(_, rows_per_zone)| rows_per_zone)
+        .min()
+}
 
-    #[cfg(test)]
-    pub fn is_empty(&self) -> bool {
-        self.writers.is_empty()
-    }
-
-    /// Feed one written batch to every seed writer whose column it contains.
-    pub fn observe(&mut self, batch: &RecordBatch) -> Result<()> {
-        for writer in self.writers.iter_mut() {
-            if let Some(column) = batch.column_by_name(writer.column_name()) {
-                writer.observe_batch(column)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Embed the finished seeds in `writer` before its `finish()` and reset
-    /// the seed writers for the next data file.
-    pub async fn flush(&mut self, writer: &mut dyn GenericWriter) -> Result<()> {
-        for seed_writer in self.writers.iter_mut() {
-            if let Some(bytes) = seed_writer.finish()? {
-                let buf_index = writer.add_global_buffer(bytes).await?;
-                let key = seed_writer.schema_metadata_key();
-                let value = seed_writer.schema_metadata_value(buf_index);
-                writer.add_schema_metadata(key, value);
-            }
-        }
-        Ok(())
-    }
+pub async fn collect_write_seeds(
+    version: ConcreteFileVersion,
+    dataset: &Dataset,
+    schema: &Schema,
+) -> Result<SeedCollector> {
+    let hook = LanceWriteSeedHook::new(dataset.session.clone());
+    let table = dataset.table_view().to_table();
+    SeedCollector::for_write(version, Some(&table), schema, Some(&hook)).await
 }
 
 /// The seed writers that the usable indices in `indices` request for the
-/// top-level columns of `schema`.
+/// top-level columns of `schema`, plus, when `config` is set, a zone map seed
+/// of the configured size for every other column of a candidate scalar type.
+/// Every zone map seed uses `zone_map_seed_version`.
+///
+/// When a seeded index's requirements cannot be resolved for a file (its
+/// details or stored null-bitmap policy cannot be read), the column falls
+/// back to the configured seed if the setting is on.
 ///
 /// `dataset` resolves index details that are not inline in the metadata; it
-/// only has to share its index store with `indices`, which may belong to a
-/// manifest that is still being built.
-/// Why seed writers are being selected.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SeedWriterPurpose {
-    /// Embedding seeds in a file being written: each writer is fully
-    /// configured, which for a zone map includes the null-position policy
-    /// stored in its index file.
-    Collect,
-    /// Computing the feature flags the seed formats require. The flags do
-    /// not depend on the null-position policy, so no index file is read.
-    FeatureFlags,
-}
-
+/// only has to share its index store with `indices`.
 async fn seed_writers_for(
     dataset: &Dataset,
     indices: &[IndexMetadata],
     schema: &Schema,
-    purpose: SeedWriterPurpose,
+    config: Option<ZoneWriteSeedsConfig>,
+    zone_map_seed_version: ZoneMapSeedVersion,
 ) -> Result<Vec<Box<dyn IndexSeedWriter>>> {
     let mut writers: Vec<Box<dyn IndexSeedWriter>> = Vec::new();
     // Zone map requirements per column: every ZoneMap index on the column
@@ -190,21 +214,16 @@ async fn seed_writers_for(
             // The policy is optional metadata: a segment that cannot be read
             // right now costs this file its seed for that index, never the
             // write itself.
-            let positions = match purpose {
-                SeedWriterPurpose::FeatureFlags => false,
-                SeedWriterPurpose::Collect => {
-                    match stored_null_bitmap_policy(dataset, index).await {
-                        Ok(positions) => positions,
-                        Err(err) => {
-                            log::warn!(
-                                "column {}: zone map {} could not be read ({err}); no zone map \
-                                 seed is written for it in this file",
-                                field.name,
-                                index.name
-                            );
-                            continue;
-                        }
-                    }
+            let positions = match stored_null_bitmap_policy(dataset, index).await {
+                Ok(positions) => positions,
+                Err(err) => {
+                    log::warn!(
+                        "column {}: zone map {} could not be read ({err}); no zone map \
+                         seed is written for it in this file",
+                        field.name,
+                        index.name
+                    );
+                    continue;
                 }
             };
             zone_map_columns.entry(field_id).or_default().push((
@@ -226,6 +245,22 @@ async fn seed_writers_for(
             writers.push(writer);
         }
     }
+    // A column served by a seeded index follows that index; the configured
+    // size only applies to the rest.
+    let config_columns: Vec<_> = config
+        .map(|config| {
+            schema
+                .fields
+                .iter()
+                .filter(|field| {
+                    !zone_map_columns.contains_key(&field.id)
+                        && !other_columns.contains(&field.id)
+                        && config_seed_supports(field)
+                })
+                .map(|field| (field, config.rows_per_zone, config.store_null_bitmap))
+                .collect()
+        })
+        .unwrap_or_default();
     for (field_id, consumers) in zone_map_columns {
         let Some(field) = schema.fields.iter().find(|f| f.id == field_id) else {
             continue;
@@ -253,10 +288,9 @@ async fn seed_writers_for(
             continue;
         };
         let positions = consumers.iter().any(|c| c.2);
-        if purpose == SeedWriterPurpose::Collect
-            && consumers
-                .iter()
-                .any(|c| c.1 != rows_per_zone || c.2 != positions)
+        if consumers
+            .iter()
+            .any(|c| c.1 != rows_per_zone || c.2 != positions)
         {
             log::info!(
                 "column {}: zone maps {:?} share one seed of {rows_per_zone} rows per record{}",
@@ -271,50 +305,39 @@ async fn seed_writers_for(
         }
         writers.push(Box::new(
             ZoneMapSeedWriter::new(&field.name, rows_per_zone, field.data_type())?
+                .with_version(zone_map_seed_version)
                 .with_null_positions(positions),
         ));
+    }
+    // Configured seeds record null positions unless the config turns them
+    // off, at either seed version. A column whose seed writer cannot be
+    // constructed gets no configured seed; errors while observing batches or
+    // finishing a seed still fail the write, as for index-requested seeds.
+    for (field, rows_per_zone, positions) in config_columns {
+        match ZoneMapSeedWriter::new(&field.name, rows_per_zone, field.data_type()) {
+            Ok(writer) => writers.push(Box::new(
+                writer
+                    .with_version(zone_map_seed_version)
+                    .with_null_positions(positions),
+            )),
+            Err(err) => log::debug!(
+                "column {}: no configured zone write seed ({err})",
+                field.name
+            ),
+        }
     }
     Ok(writers)
 }
 
-/// The feature flags the seeds of `writers` require, combined.
-fn required_seed_feature_flags(writers: &[Box<dyn IndexSeedWriter>]) -> u64 {
-    writers
-        .iter()
-        .fold(0, |flags, writer| flags | writer.required_feature_flags())
-}
-
-/// Set, in both feature words of a manifest being built, the flags required
-/// by every seed its indices request.
-///
-/// `indices` is the prepared index list of that manifest. An index that
-/// requests a flagged seed format activates the flags in the commit that
-/// publishes it (`CreateIndex` of a seeded ZoneMap), before any file carries
-/// such a seed; an index left behind by a build that did not set them
-/// activates them in the next commit of any kind. Until then the write path
-/// embeds no such seed ([`SeedCollector::for_write`]), and afterwards the
-/// flags are sticky, so no manifest references a seed its flags do not
-/// announce. Nothing is read from data files or index files; `dataset`
-/// only serves as the index store for details that are not inline.
-pub async fn apply_seed_feature_flags(
-    manifest: &mut Manifest,
-    indices: &[IndexMetadata],
-    dataset: &Dataset,
-) -> Result<()> {
-    if indices.is_empty() {
-        return Ok(());
+/// Whether the dataset config seeds `field`: flat columns of a candidate
+/// scalar type only. The list is a conservative gate, not a guarantee about
+/// collection cost. Blob and extension-typed columns are excluded because
+/// the written values are not the column's logical values.
+fn config_seed_supports(field: &Field) -> bool {
+    if field.is_blob() || field.is_blob_v2() || field.extension_name().is_some() {
+        return false;
     }
-    let writers = seed_writers_for(
-        dataset,
-        indices,
-        &manifest.schema,
-        SeedWriterPurpose::FeatureFlags,
-    )
-    .await?;
-    let required = required_seed_feature_flags(&writers);
-    manifest.reader_feature_flags |= required;
-    manifest.writer_feature_flags |= required;
-    Ok(())
+    ZoneMapSeedWriter::supports(&field.data_type())
 }
 
 #[cfg(test)]
@@ -323,7 +346,7 @@ mod tests {
     use arrow_array::ArrayRef;
     use arrow_schema::DataType;
     use bytes::Bytes;
-    use lance_index::scalar::zonemap::ZoneMapSeedWriter;
+    use lance_index::scalar::zonemap::{ZoneMapSeedVersion, ZoneMapSeedWriter};
     use lance_table::feature_flags::FLAG_ZONE_WRITE_SEEDS;
 
     /// A seed format that needs no reader support.
@@ -352,19 +375,85 @@ mod tests {
         }
     }
 
+    #[rstest::rstest]
+    #[case::boolean(DataType::Boolean, true)]
+    #[case::int64(DataType::Int64, true)]
+    #[case::uint8(DataType::UInt8, true)]
+    #[case::float16(DataType::Float16, true)]
+    #[case::date32(DataType::Date32, true)]
+    #[case::time64(DataType::Time64(arrow_schema::TimeUnit::Nanosecond), true)]
+    #[case::timestamp_tz(
+        DataType::Timestamp(arrow_schema::TimeUnit::Millisecond, Some("UTC".into())),
+        true
+    )]
+    #[case::duration(DataType::Duration(arrow_schema::TimeUnit::Second), true)]
+    #[case::utf8(DataType::Utf8, true)]
+    #[case::large_binary(DataType::LargeBinary, true)]
+    #[case::fixed_size_binary_narrow(DataType::FixedSizeBinary(4), true)]
+    #[case::fixed_size_binary_wide(DataType::FixedSizeBinary(16), true)]
+    #[case::decimal128(DataType::Decimal128(10, 2), true)]
+    #[case::null(DataType::Null, false)]
+    #[case::fixed_size_list(
+        DataType::FixedSizeList(
+            Arc::new(arrow_schema::Field::new("item", DataType::Float32, true)),
+            4
+        ),
+        false
+    )]
+    #[case::list(
+        DataType::List(Arc::new(arrow_schema::Field::new("item", DataType::Int32, true))),
+        false
+    )]
+    #[case::struct_(
+        DataType::Struct(vec![arrow_schema::Field::new("a", DataType::Int32, true)].into()),
+        false
+    )]
+    #[case::dictionary(
+        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+        false
+    )]
+    fn test_config_seed_supports_type(#[case] data_type: DataType, #[case] expected: bool) {
+        let field = Field::try_from(&arrow_schema::Field::new("col", data_type, true)).unwrap();
+        assert_eq!(config_seed_supports(&field), expected);
+    }
+
+    #[rstest::rstest]
+    #[case::no_indices(vec![], None)]
+    #[case::only_unseeded(vec![(false, Some(8))], None)]
+    #[case::two_seeded(vec![(true, Some(8)), (true, Some(16))], Some(8))]
+    #[case::seeded_and_unseeded_finer(vec![(true, Some(16)), (false, Some(8))], Some(16))]
+    #[case::seeded_without_size(vec![(true, None)], None)]
+    fn test_seeded_rows_per_zone(
+        #[case] indices: Vec<(bool, Option<u64>)>,
+        #[case] expected: Option<u64>,
+    ) {
+        assert_eq!(seeded_rows_per_zone(indices), expected);
+    }
+
+    #[test]
+    fn test_config_seed_skips_blob_columns() {
+        let blob_v2 = Field::try_from(&crate::blob::blob_field("blob", true)).unwrap();
+        assert!(!config_seed_supports(&blob_v2));
+        let legacy_blob = Field::try_from(
+            &arrow_schema::Field::new("blob", DataType::LargeBinary, true).with_metadata(
+                HashMap::from([(lance_arrow::BLOB_META_KEY.to_string(), "true".to_string())]),
+            ),
+        )
+        .unwrap();
+        assert!(!config_seed_supports(&legacy_blob));
+    }
+
     #[test]
     fn test_required_flags_follow_the_seed_format() {
-        let plain: Vec<Box<dyn IndexSeedWriter>> = vec![Box::new(PlainSeedWriter)];
-        assert_eq!(required_seed_feature_flags(&plain), 0);
-        assert_eq!(required_seed_feature_flags(&[]), 0);
+        assert_eq!(PlainSeedWriter.required_feature_flags(), 0);
+        let v0 = ZoneMapSeedWriter::new("val", 8, DataType::Int32)
+            .unwrap()
+            .with_version(ZoneMapSeedVersion::V0);
+        assert_eq!(v0.required_feature_flags(), 0);
 
-        let zone_map: Vec<Box<dyn IndexSeedWriter>> = vec![
-            Box::new(PlainSeedWriter),
-            Box::new(ZoneMapSeedWriter::new("val", 8, DataType::Int32).unwrap()),
-        ];
-        assert_eq!(
-            required_seed_feature_flags(&zone_map),
-            FLAG_ZONE_WRITE_SEEDS
-        );
+        let v1 = ZoneMapSeedWriter::new("val", 8, DataType::Int32)
+            .unwrap()
+            .with_version(ZoneMapSeedVersion::V1);
+        assert_eq!(v1.required_feature_flags(), FLAG_ZONE_WRITE_SEEDS);
     }
 }

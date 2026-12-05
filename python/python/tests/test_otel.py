@@ -4,13 +4,126 @@
 import os
 import subprocess
 import sys
+from dataclasses import FrozenInstanceError
+from pathlib import Path
 
 import lance
 import pyarrow as pa
 import pytest
+from lance.progress import IndexProgress, MemorySnapshot
 
 # The metrics recorder is process-global and installed once, so the whole
 # bridge is exercised in a single test to avoid cross-test global-state coupling.
+
+
+def test_index_progress_memory_dataclasses():
+    event = IndexProgress("progress", "shuffle", 2, 4, "rows")
+    assert event.memory is None
+    assert event.fraction == 0.5
+    snapshot = MemorySnapshot(1024, None, 4096, None)
+    assert MemorySnapshot() == MemorySnapshot(None, None, None, None)
+    assert IndexProgress("start", "shuffle", memory=snapshot).memory is snapshot
+    with pytest.raises(FrozenInstanceError):
+        snapshot.rss_bytes = 2048
+    with pytest.raises(FrozenInstanceError):
+        event.memory = snapshot
+
+
+@pytest.mark.parametrize(
+    "module,test",
+    [
+        ("test_scalar_index", "test_create_inverted_index_progress_callback"),
+        (
+            "test_scalar_index",
+            "test_merge_index_metadata_inverted_index_progress_callback",
+        ),
+        (
+            "test_scalar_index",
+            "test_create_inverted_index_progress_callback_error_after_completion_is_ignored",
+        ),
+        ("test_vector_index", "test_create_index_progress_callback_vector"),
+        (
+            "test_vector_index",
+            "test_create_index_progress_callback_error_before_completion_propagates",
+        ),
+    ],
+)
+def test_index_progress_memory_in_observed_subprocess(tmp_path, module, test):
+    # Reuse the existing multi-fragment, event-order and callback-error tests.
+    # Isolation keeps the global switch out of the parent test process.
+    script = """
+import importlib
+import sys
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+getattr(importlib.import_module(sys.argv[2]), sys.argv[3])(Path(sys.argv[4]))
+assert "opentelemetry" not in sys.modules
+"""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            script,
+            str(Path(__file__).parent),
+            module,
+            test,
+            str(tmp_path),
+        ],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "LANCE_MEMORY_OBSERVE": "1"},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+_PROGRESS_MEMORY_SWITCH = """
+import sys
+
+import lance
+import pyarrow as pa
+from conftest import assert_progress_memory
+from lance.otel import set_memory_observation
+
+dataset = lance.write_dataset(pa.table({"text": ["one two", "two three"]}), sys.argv[1])
+
+for enabled in (False, True, False, True):
+    set_memory_observation(enabled)
+    events = []
+
+    def callback(event):
+        events.append(event)
+        # The operation keeps the decision it made before its first stage,
+        # including when its callback changes the switch while it runs.
+        set_memory_observation(not enabled)
+
+    dataset.create_scalar_index("text", "INVERTED", progress_callback=callback)
+    assert {event.event for event in events} == {"start", "progress", "complete"}
+    assert_progress_memory(events, enabled)
+
+set_memory_observation(True)
+definition_events = []
+dataset.create_scalar_index(
+    "text", "BTREE", name="text_btree", train=False,
+    progress_callback=definition_events.append,
+)
+assert_progress_memory(definition_events, observed=False)
+assert "opentelemetry" not in sys.modules
+"""
+
+
+def test_index_progress_memory_switch_is_captured_per_operation(tmp_path):
+    result = subprocess.run(
+        [sys.executable, "-c", _PROGRESS_MEMORY_SWITCH, str(tmp_path / "switch.lance")],
+        capture_output=True,
+        text=True,
+        env={
+            **os.environ,
+            "LANCE_MEMORY_OBSERVE": "0",
+            "PYTHONPATH": str(Path(__file__).parent),
+        },
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def _metrics_by_name(reader):
@@ -43,17 +156,24 @@ def test_instrument_lance_metrics_exports_object_store_metrics(tmp_path):
     # export even when a plain write doesn't happen to emit them.
     assert catalog["lance_object_store_retryable_responses_total"].kind == "counter"
     assert catalog["lance_object_store_in_flight_requests"].kind == "gauge"
-    # Memory metrics are described whether or not LANCE_MEMORY_OBSERVE is set;
-    # they only carry values while it is.
+    # Memory metrics are described whether or not memory observation is on;
+    # they stay empty until it is first switched on.
     for name in (
         "lance_memory_rss_bytes",
         "lance_memory_rss_peak_bytes",
         "lance_memory_cgroup_bytes",
         "lance_memory_cgroup_limit_bytes",
+        "lance_memory_component_bytes",
+        "lance_memory_heap_in_use_bytes",
+        "lance_memory_heap_free_bytes",
     ):
         assert catalog[name].kind == "gauge"
     assert catalog["lance_memory_stage_peak_bytes"].kind == "histogram"
     assert catalog["lance_memory_operation_peak_bytes"].kind == "histogram"
+    assert catalog["lance_spill_write_bytes_total"].kind == "counter"
+    assert catalog["lance_spill_write_bytes_total"].unit == "B"
+    assert catalog["lance_spill_charged_bytes"].kind == "gauge"
+    assert catalog["lance_spill_io_duration_seconds"].kind == "histogram"
 
     # Generate object store activity on the local filesystem (scheme "file").
     table = pa.table({"id": pa.array(range(256))})
@@ -97,6 +217,7 @@ def test_instrument_lance_metrics_exports_object_store_metrics(tmp_path):
 
 
 _OBSERVED_BUILD = """
+import ctypes
 import sys
 
 import lance
@@ -117,6 +238,14 @@ for resource_metrics in reader.get_metrics_data().resource_metrics:
             points[metric.name] = list(metric.data.data_points)
 
 assert points["lance_memory_rss_bytes"][0].value > 0
+heap_in_use = points.get("lance_memory_heap_in_use_bytes", [])
+heap_free = points.get("lance_memory_heap_free_bytes", [])
+if hasattr(ctypes.CDLL(None), "mallinfo2"):
+    assert len(heap_in_use) == 1 and heap_in_use[0].value >= 0, heap_in_use
+    assert len(heap_free) == 1 and heap_free[0].value >= 0, heap_free
+else:
+    assert not heap_in_use, heap_in_use
+    assert not heap_free, heap_free
 build = {"operation": "create_index", "index_type": "btree"}
 builds = [
     point.value
@@ -150,11 +279,13 @@ def test_instrument_lance_metrics_exports_memory_while_observed(tmp_path):
 
 
 _NATIVE_MEMORY_SNAPSHOT_BUILD = """
+import ctypes
 import sys
 
 import lance
 import pyarrow as pa
 from lance.lance import register_lance_metrics_recorder, snapshot_lance_metrics
+from lance.otel import set_memory_observation
 
 assert register_lance_metrics_recorder()
 dataset = lance.write_dataset(pa.table({"id": pa.array(range(256))}), sys.argv[1])
@@ -169,6 +300,16 @@ rss = by_name["lance_memory_rss_bytes"]
 assert len(rss) == 1 and rss[0].value > 0, rss
 peak = by_name["lance_memory_rss_peak_bytes"]
 assert len(peak) == 1 and peak[0].value >= rss[0].value, peak
+heap_available = hasattr(ctypes.CDLL(None), "mallinfo2")
+heap_in_use = by_name.get("lance_memory_heap_in_use_bytes")
+heap_free = by_name.get("lance_memory_heap_free_bytes")
+if heap_available:
+    assert len(heap_in_use) == 1 and heap_in_use[0].value >= 0, heap_in_use
+    assert len(heap_free) == 1 and heap_free[0].value >= 0, heap_free
+    heap_before = heap_in_use[0].value
+else:
+    assert heap_in_use is None, heap_in_use
+    assert heap_free is None, heap_free
 
 build = {"operation": "create_index", "index_type": "btree"}
 builds = [
@@ -195,6 +336,77 @@ for stage in stages:
     assert "stage" in stage.attributes, stage.attributes
     assert stage.count > 0, stage.count
     assert dict(stage.buckets)["+Inf"] == stage.count, stage.buckets
+
+
+def snapshot(name):
+    return [point for point in snapshot_lance_metrics() if point.name == name]
+
+
+def observed(name):
+    # How many builds, or stages of builds, have reported a peak.
+    points = snapshot(name)
+    return sum(p.count for p in points if build.items() <= p.attributes.items())
+
+
+def resident_bytes():
+    with open("/proc/self/status") as status:
+        for line in status:
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) * 1024
+    raise AssertionError("no VmRSS in /proc/self/status")
+
+
+build_count = observed("lance_memory_operation_peak_bytes")
+stage_count = observed("lance_memory_stage_peak_bytes")
+# A call takes over from LANCE_MEMORY_OBSERVE=1.
+set_memory_observation(False)
+dataset.create_scalar_index("id", "BTREE")
+assert observed("lance_memory_operation_peak_bytes") == build_count
+assert observed("lance_memory_stage_peak_bytes") == stage_count
+# While observation is off, a snapshot leaves the gauges as they were, even
+# once the process has grown by 64 MiB.
+(frozen,) = snapshot("lance_memory_rss_bytes")
+if heap_available:
+    (frozen_heap_in_use,) = snapshot("lance_memory_heap_in_use_bytes")
+    (frozen_heap_free,) = snapshot("lance_memory_heap_free_bytes")
+before = resident_bytes()
+libc = ctypes.CDLL("libc.so.6" if heap_available else None)
+libc.malloc.argtypes = [ctypes.c_size_t]
+libc.malloc.restype = ctypes.c_void_p
+libc.free.argtypes = [ctypes.c_void_p]
+libc.free.restype = None
+ballast = libc.malloc(64 << 20)
+assert ballast, "libc malloc failed"
+ctypes.memset(ballast, 0, 64 << 20)
+assert resident_bytes() - before >= 48 << 20, "the ballast is not resident"
+(current,) = snapshot("lance_memory_rss_bytes")
+assert current.value == frozen.value, (current.value, frozen.value)
+if heap_available:
+    (current_heap_in_use,) = snapshot("lance_memory_heap_in_use_bytes")
+    assert current_heap_in_use.value == frozen_heap_in_use.value
+    (current_heap_free,) = snapshot("lance_memory_heap_free_bytes")
+    assert current_heap_free.value == frozen_heap_free.value
+else:
+    assert not snapshot("lance_memory_heap_in_use_bytes")
+    assert not snapshot("lance_memory_heap_free_bytes")
+# Switched back on, the gauges follow the process again. The live ballast
+# raises glibc's in-use bytes, including its mmap-backed allocation.
+set_memory_observation(True)
+(current,) = snapshot("lance_memory_rss_bytes")
+assert current.value >= before + (48 << 20), (current.value, before)
+if heap_available:
+    (current_heap_in_use,) = snapshot("lance_memory_heap_in_use_bytes")
+    assert current_heap_in_use.value >= heap_before + (48 << 20), (
+        current_heap_in_use.value,
+        heap_before,
+    )
+else:
+    assert not snapshot("lance_memory_heap_in_use_bytes")
+    assert not snapshot("lance_memory_heap_free_bytes")
+dataset.create_scalar_index("id", "BTREE")
+assert observed("lance_memory_operation_peak_bytes") == build_count + 1
+assert observed("lance_memory_stage_peak_bytes") > stage_count
+libc.free(ballast)
 """
 
 
@@ -203,7 +415,8 @@ for stage in stages:
 )
 def test_native_snapshot_reports_memory_while_observed(tmp_path):
     # This exercises the recorder and snapshot directly, without the optional
-    # OpenTelemetry SDK used by the export test above.
+    # OpenTelemetry SDK used by the export test above, and then switches
+    # observation from code.
     result = subprocess.run(
         [
             sys.executable,
@@ -218,28 +431,153 @@ def test_native_snapshot_reports_memory_while_observed(tmp_path):
     assert result.returncode == 0, result.stderr
 
 
-_INVALID_SWITCH_BUILD = """
+_UNOBSERVED_HEAP_SNAPSHOT = """
+from lance.lance import register_lance_metrics_recorder, snapshot_lance_metrics
+
+assert register_lance_metrics_recorder()
+heap = [
+    point
+    for point in snapshot_lance_metrics()
+    if point.name.startswith("lance_memory_heap_")
+]
+assert not heap, heap
+"""
+
+
+def test_native_snapshot_omits_heap_while_unobserved():
+    env = {k: v for k, v in os.environ.items() if k != "LANCE_MEMORY_OBSERVE"}
+    result = subprocess.run(
+        [sys.executable, "-c", _UNOBSERVED_HEAP_SNAPSHOT],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+_BOUNDED_HEAP_REFRESHES = """
+import lance.otel as otel
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+snapshots = 0
+heap_refreshes = 0
+real_snapshot = otel.snapshot_lance_metrics
+
+
+def counted_snapshot(refresh_heap=True):
+    global snapshots, heap_refreshes
+    snapshots += 1
+    heap_refreshes += int(refresh_heap)
+    return real_snapshot(refresh_heap=refresh_heap)
+
+
+otel.snapshot_lance_metrics = counted_snapshot
+reader = InMemoryMetricReader()
+assert otel.instrument_lance_metrics(MeterProvider(metric_readers=[reader]))
+reader.get_metrics_data()
+assert heap_refreshes == 2, (heap_refreshes, snapshots)
+assert snapshots > heap_refreshes, (heap_refreshes, snapshots)
+reader.get_metrics_data()
+assert heap_refreshes == 4, (heap_refreshes, snapshots)
+"""
+
+
+def test_otel_collection_bounds_heap_refreshes():
+    pytest.importorskip("opentelemetry.sdk.metrics")
+    result = subprocess.run(
+        [sys.executable, "-c", _BOUNDED_HEAP_REFRESHES],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "LANCE_MEMORY_OBSERVE": "1"},
+    )
+    assert result.returncode == 0, result.stderr
+
+
+_OBSERVED_SCAN = """
 import sys
 
 import lance
 import pyarrow as pa
+from lance.lance import register_lance_metrics_recorder, snapshot_lance_metrics
+from lance.otel import set_memory_observation
 
-dataset = lance.write_dataset(pa.table({"id": pa.array(range(16))}), sys.argv[1])
-try:
-    dataset.create_scalar_index("id", "BTREE")
-except ValueError as error:
-    assert 'LANCE_MEMORY_OBSERVE="maybe" is invalid' in str(error), error
-else:
-    raise AssertionError("the build ignored an invalid LANCE_MEMORY_OBSERVE")
+if sys.argv[2] == "call":
+    set_memory_observation(True)
+assert register_lance_metrics_recorder()
+dataset = lance.write_dataset(pa.table({"id": pa.array(range(256))}), sys.argv[1])
+assert dataset.to_table().num_rows == 256
+
+components = {
+    point.attributes["component"]: point.value
+    for point in snapshot_lance_metrics()
+    if point.name == "lance_memory_component_bytes"
+}
+# The scan has finished, so its schedulers and pools may hold nothing by now.
+assert {"io_scheduler", "datafusion_pool"} <= components.keys(), components
+assert all(value >= 0 for value in components.values()), components
 """
 
 
-def test_invalid_memory_switch_fails_index_builds(tmp_path):
-    # LANCE_MEMORY_OBSERVE is read once per process, so the failure is
-    # exercised in a child. Invalid values are rejected before the
-    # Linux-only observation support is checked.
+@pytest.mark.parametrize("switch", ["variable", "call"])
+def test_native_snapshot_reports_components_while_observed(tmp_path, switch):
+    # The component gauges come from Lance's own accounting rather than /proc,
+    # so unlike the process gauges they are checked on every platform.
+    env = {k: v for k, v in os.environ.items() if k != "LANCE_MEMORY_OBSERVE"}
+    if switch == "variable":
+        env["LANCE_MEMORY_OBSERVE"] = "1"
     result = subprocess.run(
-        [sys.executable, "-c", _INVALID_SWITCH_BUILD, str(tmp_path / "ds.lance")],
+        [sys.executable, "-c", _OBSERVED_SCAN, str(tmp_path / "ds.lance"), switch],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+_INVALID_SWITCH = """
+import sys
+
+import lance
+import pyarrow as pa
+from lance.otel import set_memory_observation
+
+invalid = 'LANCE_MEMORY_OBSERVE="maybe" is invalid'
+dataset = lance.dataset(sys.argv[1])
+try:
+    dataset.create_scalar_index("id", "BTREE")
+except ValueError as error:
+    assert invalid in str(error), error
+else:
+    raise AssertionError("the build ignored an invalid LANCE_MEMORY_OBSERVE")
+try:
+    lance.write_dataset(
+        pa.table({"id": pa.array(range(4))}), sys.argv[1], mode="append"
+    )
+except OSError as error:
+    assert invalid in str(error), error
+else:
+    raise AssertionError("the write ignored an invalid LANCE_MEMORY_OBSERVE")
+
+# A call takes over from the invalid variable, whichever way it switches.
+for enabled in (True, False):
+    set_memory_observation(enabled)
+    dataset.create_scalar_index("id", "BTREE")
+    lance.write_dataset(
+        pa.table({"id": pa.array(range(4))}), sys.argv[1], mode="append"
+    )
+"""
+
+
+def test_invalid_memory_switch_fails_observed_operations(tmp_path):
+    # LANCE_MEMORY_OBSERVE is read once per process, so the failures are
+    # exercised in a child, which finds the dataset this process wrote.
+    # Invalid values are rejected before the Linux-only observation support
+    # is checked, until a call takes over.
+    uri = str(tmp_path / "ds.lance")
+    lance.write_dataset(pa.table({"id": pa.array(range(16))}), uri)
+    result = subprocess.run(
+        [sys.executable, "-c", _INVALID_SWITCH, uri],
         capture_output=True,
         text=True,
         env={**os.environ, "LANCE_MEMORY_OBSERVE": "maybe"},

@@ -38,7 +38,7 @@
 //!    bridging".  If we are trying to decode into a batch of 1024 rows and
 //!    the rows 0..1024 are spread across two pages then we can avoid a memory
 //!    copy by allocating once and decoding each page into the outer allocation.
-//!    (note: page bridging is not actually implemented yet)
+//!    Variable-width full-zip tasks can opt into this path.
 //!
 //! However, there are some limitations for physical decoders:
 //!
@@ -247,7 +247,9 @@ use crate::array_encoding::logical::{
     binary::BinaryFieldScheduler, blob::BlobFieldScheduler, list::ListFieldScheduler,
     primitive::PrimitiveFieldScheduler,
 };
-use crate::compression::{DecompressionStrategy, DefaultDecompressionStrategy};
+use crate::compression::{
+    DecompressionStrategy, DefaultDecompressionStrategy, VariableWidthOffsets,
+};
 use crate::data::DataBlock;
 use crate::encoder::EncodedBatch;
 use crate::encodings::logical::fixed_size_list::StructuralFixedSizeListScheduler;
@@ -446,20 +448,26 @@ pub enum PageEncoding {
     /// The frozen 2.0 array grammar.
     Legacy(pb::ArrayEncoding),
     /// Execution metadata decoded from or destined for the stable 2.1/2.2 grammar.
-    Structural(metadata::PageLayout),
+    Structural(Box<metadata::PageLayout>),
     /// The unstable 2.3 independent structure and value planes.
-    Planar(crate::format::pb23::PlanarLayout),
+    Planar(Box<crate::format::pb23::PlanarLayout>),
 }
 
 impl From<metadata::PageLayout> for PageEncoding {
     fn from(layout: metadata::PageLayout) -> Self {
-        Self::Structural(layout)
+        Self::Structural(Box::new(layout))
     }
 }
 
 impl From<crate::format::pb21::PageLayout> for PageEncoding {
     fn from(layout: crate::format::pb21::PageLayout) -> Self {
-        Self::Structural(layout.into())
+        Self::Structural(Box::new(layout.into()))
+    }
+}
+
+impl From<crate::format::pb23::PlanarLayout> for PageEncoding {
+    fn from(layout: crate::format::pb23::PlanarLayout) -> Self {
+        Self::Planar(Box::new(layout))
     }
 }
 
@@ -468,7 +476,10 @@ impl DeepSizeOf for PageEncoding {
         match self {
             Self::Legacy(encoding) => encoding.encoded_len() * 4,
             Self::Structural(encoding) => encoding.estimated_size(),
-            Self::Planar(encoding) => encoding.encoded_len() * 4,
+            Self::Planar(encoding) => {
+                std::mem::size_of::<crate::format::pb23::PlanarLayout>()
+                    + encoding.encoded_len() * 4
+            }
         }
     }
 }
@@ -846,8 +857,10 @@ impl CoreFieldDecoderStrategy {
             file_buffers: buffers,
             positions_and_sizes: &offsets_column.buffer_offsets_and_sizes,
         };
-        let items_scheduler =
-            self.create_array_field_scheduler(&list_field.children[0], column_infos, buffers)?;
+        let items_field = &list_field.children[0];
+        let items_scheduler = self
+            .create_array_field_scheduler(items_field, column_infos, buffers)
+            .map_err(|source| wrap_scheduler_error(items_field, source))?;
 
         let mut inner_infos = Vec::with_capacity(offsets_column.page_infos.len());
         let mut null_offset_adjustments = Vec::with_capacity(offsets_column.page_infos.len());
@@ -987,10 +1000,12 @@ impl CoreFieldDecoderStrategy {
                     let column_info = column_infos.peek();
                     if column_info.page_infos.iter().any(|page| {
                         matches!(
-                            page.encoding,
-                            PageEncoding::Structural(metadata::PageLayout {
-                                layout: Some(metadata::page_layout::Layout::BlobLayout(_))
-                            })
+                            &page.encoding,
+                            PageEncoding::Structural(layout)
+                                if matches!(
+                                    layout.layout,
+                                    Some(metadata::page_layout::Layout::BlobLayout(_))
+                                )
                         )
                     }) {
                         let column_info = column_infos.expect_next()?;
@@ -1009,12 +1024,14 @@ impl CoreFieldDecoderStrategy {
                 }
 
                 let mut child_schedulers = Vec::with_capacity(field.children.len());
-                for field in field.children.iter() {
-                    let field_scheduler = self.create_structural_field_scheduler_with_mode(
-                        field,
-                        column_infos,
-                        mode.map(|_| ListReadMode::Length),
-                    )?;
+                for child_field in field.children.iter() {
+                    let field_scheduler = self
+                        .create_structural_field_scheduler_with_mode(
+                            child_field,
+                            column_infos,
+                            mode.map(|_| ListReadMode::Length),
+                        )
+                        .map_err(|source| wrap_scheduler_error(child_field, source))?;
                     child_schedulers.push(field_scheduler);
                 }
 
@@ -1033,11 +1050,9 @@ impl CoreFieldDecoderStrategy {
                         ListReadMode::Length
                     }
                 });
-                let child_scheduler = self.create_structural_field_scheduler_with_mode(
-                    child,
-                    column_infos,
-                    child_mode,
-                )?;
+                let child_scheduler = self
+                    .create_structural_field_scheduler_with_mode(child, column_infos, child_mode)
+                    .map_err(|source| wrap_scheduler_error(child, source))?;
                 Ok(Box::new(StructuralListScheduler::new(child_scheduler))
                     as Box<dyn StructuralFieldScheduler>)
             }
@@ -1045,11 +1060,13 @@ impl CoreFieldDecoderStrategy {
                 if matches!(inner.data_type(), DataType::Struct(_)) =>
             {
                 let child = field.children.first().expect_ok()?;
-                let child_scheduler = self.create_structural_field_scheduler_with_mode(
-                    child,
-                    column_infos,
-                    mode.map(|_| ListReadMode::Length),
-                )?;
+                let child_scheduler = self
+                    .create_structural_field_scheduler_with_mode(
+                        child,
+                        column_infos,
+                        mode.map(|_| ListReadMode::Length),
+                    )
+                    .map_err(|source| wrap_scheduler_error(child, source))?;
                 Ok(Box::new(StructuralFixedSizeListScheduler::new(
                     child_scheduler,
                     *dimension,
@@ -1063,11 +1080,13 @@ impl CoreFieldDecoderStrategy {
                     return Err(Error::not_supported_source(format!("Map data type is not supported with keys_sorted=true now, current value is {}", *keys_sorted).into()));
                 }
                 let entries_child = field.children.first().expect_ok()?;
-                let child_scheduler = self.create_structural_field_scheduler_with_mode(
-                    entries_child,
-                    column_infos,
-                    mode.map(|_| ListReadMode::Length),
-                )?;
+                let child_scheduler = self
+                    .create_structural_field_scheduler_with_mode(
+                        entries_child,
+                        column_infos,
+                        mode.map(|_| ListReadMode::Length),
+                    )
+                    .map_err(|source| wrap_scheduler_error(entries_child, source))?;
                 Ok(Box::new(StructuralMapScheduler::new(child_scheduler))
                     as Box<dyn StructuralFieldScheduler>)
             }
@@ -1193,10 +1212,11 @@ impl CoreFieldDecoderStrategy {
                         .map(|page| page.num_rows)
                         .sum();
                     let mut child_schedulers = Vec::with_capacity(field.children.len());
-                    for field in &field.children {
+                    for child_field in &field.children {
                         column_infos.next_top_level();
-                        let field_scheduler =
-                            self.create_array_field_scheduler(field, column_infos, buffers)?;
+                        let field_scheduler = self
+                            .create_array_field_scheduler(child_field, column_infos, buffers)
+                            .map_err(|source| wrap_scheduler_error(child_field, source))?;
                         child_schedulers.push(Arc::from(field_scheduler));
                     }
 
@@ -1652,6 +1672,140 @@ pub struct ReadBatchTask {
     pub num_rows: u32,
 }
 
+/// The top-level column context attached to decode errors.
+#[derive(Debug, Clone)]
+pub(crate) struct ColumnContext {
+    /// The name of the top-level column.
+    pub(crate) name: String,
+    /// The Lance field id of the top-level column.
+    pub(crate) id: i32,
+}
+
+/// An error wrapper that adds column context to decoding errors.
+///
+/// Decode errors are often raised deep inside a page decoder where the field
+/// name and field id are no longer available. This wrapper carries that context
+/// and keeps the underlying message visible:
+///
+/// ```text
+/// failed to decode column 'age' (id 7): LanceError(Arrow): malformed page layout
+/// ```
+///
+/// The underlying error is also exposed through [`std::error::Error::source`].
+#[derive(Debug)]
+pub struct DecodeColumnError {
+    /// The name of the column being decoded.
+    pub field_name: String,
+    /// The Lance field id of the column being decoded.
+    pub field_id: i32,
+    /// The underlying decode error.
+    pub source: Error,
+}
+
+impl std::fmt::Display for DecodeColumnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "failed to decode column '{}' (id {}): {}",
+            self.field_name, self.field_id, self.source
+        )
+    }
+}
+
+impl std::error::Error for DecodeColumnError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+impl From<DecodeColumnError> for Error {
+    fn from(err: DecodeColumnError) -> Self {
+        Self::wrapped(Box::new(err))
+    }
+}
+
+/// A display-only wrapper used to add column context to a corrupt-file error
+/// without changing the outer error variant.
+#[derive(Debug)]
+struct ColumnContextError {
+    field_name: String,
+    field_id: i32,
+    source: Box<dyn std::error::Error + Send + Sync + 'static>,
+}
+
+impl std::fmt::Display for ColumnContextError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "failed to decode column '{}' (id {}): {}",
+            self.field_name, self.field_id, self.source
+        )
+    }
+}
+
+impl std::error::Error for ColumnContextError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.source)
+    }
+}
+
+/// Whether this error already carries column context from an inner field.
+fn has_column_context(err: &Error) -> bool {
+    match err {
+        Error::Wrapped { error, .. } => error.downcast_ref::<DecodeColumnError>().is_some(),
+        Error::CorruptFile { source, .. } => source.downcast_ref::<ColumnContextError>().is_some(),
+        _ => false,
+    }
+}
+
+/// Attach column context to a decode error.
+///
+/// `CorruptFile` keeps its variant and gets the column context on its inner
+/// source, because callers match on that variant to identify corruption.
+/// Invalid-input and not-supported errors are left untouched so callers keep
+/// seeing those categories.
+pub(crate) fn with_column_context(field_name: &str, field_id: i32, source: Error) -> Error {
+    if has_column_context(&source) {
+        return source;
+    }
+    match source {
+        Error::CorruptFile {
+            path,
+            source,
+            location,
+            backtrace,
+        } => Error::CorruptFile {
+            path,
+            source: Box::new(ColumnContextError {
+                field_name: field_name.to_string(),
+                field_id,
+                source,
+            }),
+            location,
+            backtrace,
+        },
+        source
+            if matches!(
+                source.find_root(),
+                Error::InvalidInput { .. } | Error::NotSupported { .. }
+            ) =>
+        {
+            source
+        }
+        source => DecodeColumnError {
+            field_name: field_name.to_string(),
+            field_id,
+            source,
+        }
+        .into(),
+    }
+}
+
+/// Attach column context to an error raised while building a field scheduler.
+fn wrap_scheduler_error(field: &Field, source: Error) -> Error {
+    with_column_context(&field.name, field.id, source)
+}
+
 /// A stream that takes scheduled jobs and generates decode tasks from them.
 pub struct BatchDecodeStream {
     context: DecoderContext,
@@ -1819,10 +1973,11 @@ impl BatchDecodeStream {
                 // Real decode work happens inside into_batch, which can block the current
                 // thread for a long time. By spawning it as a new task, we allow Tokio's
                 // worker threads to keep making progress.
-                let (batch, _data_size) =
-                    tokio::spawn(async move { next_task.into_batch(emitted_batch_size_warning) })
-                        .await
-                        .map_err(|err| Error::wrapped(err.into()))??;
+                let (batch, _data_size) = lance_core::utils::tokio::spawn(async move {
+                    next_task.into_batch(emitted_batch_size_warning)
+                })
+                .await
+                .map_err(|err| Error::wrapped(err.into()))??;
                 Ok(batch)
             };
             // This should be true since batch size is u32
@@ -2131,6 +2286,8 @@ pub struct StructuralBatchDecodeStream {
     /// Post-decode feedback: actual bytes-per-row measured from the most
     /// recently decoded batch.  Zero means no feedback yet (use schema estimate).
     bytes_per_row_feedback: Arc<AtomicU64>,
+    /// Driven by either the consumer or the next pull from a task-first reader.
+    pending_probe: Option<Shared<BoxFuture<'static, ()>>>,
 }
 
 impl StructuralBatchDecodeStream {
@@ -2172,6 +2329,7 @@ impl StructuralBatchDecodeStream {
             schema_bytes_per_row,
             has_variable_width,
             bytes_per_row_feedback: Arc::new(AtomicU64::new(0)),
+            pending_probe: None,
         }
     }
 
@@ -2218,6 +2376,40 @@ impl StructuralBatchDecodeStream {
             return Err(error);
         }
         Ok(scheduled_need.min(self.rows_scheduled))
+    }
+
+    /// A page already loaded for the first speculative batch can hold the rest of
+    /// a small fragment. Reuse it only when the decoder can size the UTF-8 data.
+    fn initial_utf8_batch_rows(&self, original_rows: u64, byte_target: u64) -> u64 {
+        if !matches!(
+            self.root_decoder.data_type(),
+            DataType::Struct(fields) if fields.len() == 1 && fields[0].data_type() == &DataType::Utf8
+        ) {
+            return original_rows;
+        }
+        let available_rows = (self.rows_scheduled - self.rows_drained)
+            .min(self.rows_remaining)
+            .min(self.rows_per_batch as u64);
+        if available_rows <= original_rows {
+            return original_rows;
+        }
+        let Ok(sizes) = self.root_decoder.plan_decoded_bytes(available_rows) else {
+            return original_rows;
+        };
+        CANDIDATE_BATCH_SIZES
+            .into_iter()
+            .zip(sizes)
+            .rev()
+            .find_map(|(candidate, bytes)| {
+                let rows = u64::from(candidate).min(available_rows);
+                // Skip all-null pages. Leave room for offset and validity buffers
+                // and for the allocation used to combine decoded page slices.
+                let fits = bytes > rows.div_ceil(8)
+                    && bytes <= I32_OFFSET_BYTE_BUDGET
+                    && bytes.saturating_mul(2).saturating_add(5 * (rows + 1)) <= byte_target;
+                (rows > original_rows && fits).then_some(rows)
+            })
+            .unwrap_or(original_rows)
     }
 
     #[instrument(level = "debug", skip_all)]
@@ -2270,6 +2462,12 @@ impl StructuralBatchDecodeStream {
             return Ok(None);
         }
 
+        if self.has_variable_width
+            && self.bytes_per_row_feedback.load(Ordering::Relaxed) == 0
+            && let Some(byte_target) = self.batch_size_bytes
+        {
+            to_take = self.initial_utf8_batch_rows(to_take, byte_target);
+        }
         let limit = StructuralFieldDecoder::max_rows_to_drain(
             &self.root_decoder,
             to_take,
@@ -2282,7 +2480,14 @@ impl StructuralBatchDecodeStream {
     }
 
     pub fn into_stream(self) -> BoxStream<'static, ReadBatchTask> {
-        let stream = futures::stream::unfold(self, |mut slf| async move {
+        self.into_stream_with_probe(false)
+    }
+
+    fn into_stream_with_probe(self, probe_width: bool) -> BoxStream<'static, ReadBatchTask> {
+        let stream = futures::stream::unfold(self, move |mut slf| async move {
+            if let Some(probe) = slf.pending_probe.take() {
+                probe.await;
+            }
             let next_task = match slf.next_batch_task().await {
                 Ok(Some(next_task)) => next_task,
                 Ok(None) => return None,
@@ -2306,9 +2511,11 @@ impl StructuralBatchDecodeStream {
             let has_variable_width = slf.has_variable_width;
             let task = async move {
                 let (batch, data_size) = if spawn_batch_decode_tasks {
-                    tokio::spawn(async move { next_task.into_batch(emitted_batch_size_warning) })
-                        .await
-                        .map_err(|err| Error::wrapped(err.into()))??
+                    lance_core::utils::tokio::spawn(async move {
+                        next_task.into_batch(emitted_batch_size_warning)
+                    })
+                    .await
+                    .map_err(|err| Error::wrapped(err.into()))??
                 } else {
                     next_task.into_batch(emitted_batch_size_warning)?
                 };
@@ -2341,11 +2548,33 @@ impl StructuralBatchDecodeStream {
                 }
                 Ok(batch)
             };
+            // Readahead can queue an entire window of small probes before one runs.
+            let task = if probe_width
+                && has_variable_width
+                && slf.rows_remaining > 0
+                && num_rows <= INITIAL_BYTE_ESTIMATE_ROWS
+                && num_rows < u64::from(slf.rows_per_batch)
+                && slf.bytes_per_row_feedback.load(Ordering::Relaxed) == 0
+            {
+                // The remote handle cancels on drop, including before its first poll.
+                // Sharing the driver lets a reader collect tasks before polling them.
+                // Completion, error, panic and cancellation all release the next pull.
+                let (probe, result) = task.remote_handle();
+                let probe = probe.boxed().shared();
+                slf.pending_probe = Some(probe.clone());
+                async move {
+                    probe.await;
+                    result.await
+                }
+                .boxed()
+            } else {
+                task.boxed()
+            };
             // This should be true since batch size is u32
             debug_assert!(num_rows <= u32::MAX as u64);
             Some((
                 ReadBatchTask {
-                    task: task.boxed(),
+                    task,
                     num_rows: num_rows as u32,
                 },
                 slf,
@@ -2496,7 +2725,7 @@ pub struct SchedulerDecoderConfig {
 
 fn check_scheduler_on_drop(
     stream: BoxStream<'static, ReadBatchTask>,
-    scheduler_handle: tokio::task::JoinHandle<()>,
+    scheduler_handle: lance_core::utils::tokio::JoinHandle<()>,
 ) -> BoxStream<'static, ReadBatchTask> {
     // This is a bit weird but we create an "empty stream" that unwraps the scheduler handle (which
     // will panic if the scheduler panicked).  This let's us check if the scheduler panicked
@@ -2538,7 +2767,7 @@ pub fn create_decode_stream(
     rx: mpsc::UnboundedReceiver<Result<DecoderMessage>>,
     batch_size_bytes: Option<u64>,
 ) -> Result<BoxStream<'static, ReadBatchTask>> {
-    create_decode_stream_with_i32_offset_limit(
+    create_decode_stream_with_options(
         schema,
         num_rows,
         batch_size,
@@ -2548,11 +2777,23 @@ pub fn create_decode_stream(
         rx,
         batch_size_bytes,
         true,
+        false,
     )
 }
 
+fn root_column_contexts(schema: &Schema) -> Vec<ColumnContext> {
+    schema
+        .fields
+        .iter()
+        .map(|field| ColumnContext {
+            name: field.name.clone(),
+            id: field.id,
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
-fn create_decode_stream_with_i32_offset_limit(
+fn create_decode_stream_with_options(
     schema: &Schema,
     num_rows: u64,
     batch_size: u32,
@@ -2562,6 +2803,7 @@ fn create_decode_stream_with_i32_offset_limit(
     rx: mpsc::UnboundedReceiver<Result<DecoderMessage>>,
     batch_size_bytes: Option<u64>,
     limit_i32_offset_batch_size: bool,
+    probe_width: bool,
 ) -> Result<BoxStream<'static, ReadBatchTask>> {
     if is_structural {
         let arrow_schema = ArrowSchema::from(schema);
@@ -2570,7 +2812,8 @@ fn create_decode_stream_with_i32_offset_limit(
             should_validate,
             /*is_root=*/ true,
             /*nullable=*/ false,
-        )?;
+        )?
+        .with_column_contexts(root_column_contexts(schema));
         Ok(StructuralBatchDecodeStream::new(
             rx,
             batch_size,
@@ -2579,7 +2822,7 @@ fn create_decode_stream_with_i32_offset_limit(
             spawn_structural_batch_decode_tasks,
             batch_size_bytes,
         )
-        .into_stream())
+        .into_stream_with_probe(probe_width))
     } else {
         if batch_size_bytes.is_some() {
             warn!("batch_size_bytes is not supported for v2.0 files and will be ignored");
@@ -2587,7 +2830,8 @@ fn create_decode_stream_with_i32_offset_limit(
         let arrow_schema = ArrowSchema::from(schema);
         let root_fields = arrow_schema.fields;
 
-        let simple_struct_decoder = SimpleStructDecoder::new(root_fields, num_rows);
+        let simple_struct_decoder = SimpleStructDecoder::new(root_fields, num_rows)
+            .with_column_contexts(root_column_contexts(schema));
         Ok(BatchDecodeStream::new_with_i32_offset_limit(
             rx,
             batch_size,
@@ -2618,7 +2862,8 @@ pub fn create_decode_iterator(
             should_validate,
             /*is_root=*/ true,
             /*nullable=*/ false,
-        )?;
+        )?
+        .with_column_contexts(root_column_contexts(schema));
         Ok(Box::new(BatchDecodeIterator::new(
             messages,
             batch_size,
@@ -2627,7 +2872,8 @@ pub fn create_decode_iterator(
             arrow_schema,
         )))
     } else {
-        let root_decoder = SimpleStructDecoder::new(root_fields, num_rows);
+        let root_decoder = SimpleStructDecoder::new(root_fields, num_rows)
+            .with_column_contexts(root_column_contexts(schema));
         Ok(Box::new(BatchDecodeIterator::new(
             messages,
             batch_size,
@@ -2659,7 +2905,7 @@ async fn create_scheduler_decoder(
 
     let (tx, rx) = mpsc::unbounded_channel();
 
-    let decode_stream = create_decode_stream(
+    let decode_stream = create_decode_stream_with_options(
         &target_schema,
         num_rows,
         config.batch_size,
@@ -2668,6 +2914,8 @@ async fn create_scheduler_decoder(
         spawn_structural_batch_decode_tasks,
         rx,
         config.batch_size_bytes,
+        true,
+        is_range_request && filter.is_noop(),
     )?;
 
     // The scheduler's `initialize` may perform I/O to load column metadata
@@ -2711,7 +2959,7 @@ async fn create_scheduler_decoder(
         let scheduling = async move {
             decode_scheduler.schedule_ranges(&requested_ranges, &filter, tx, config.io)
         };
-        let scheduler_handle = tokio::task::spawn(scheduling);
+        let scheduler_handle = lance_core::utils::tokio::spawn(scheduling);
         Ok(check_scheduler_on_drop(decode_stream, scheduler_handle))
     }
 }
@@ -3353,6 +3601,13 @@ impl EncodingsIo for RequestBatch {
     fn with_coalesce_gap(&self, gap: u64) -> Option<Arc<dyn EncodingsIo>> {
         self.shared.inner.with_coalesce_gap(gap)
     }
+
+    fn with_request_planner(
+        &self,
+        planner: Arc<lance_core::utils::request_planner::RequestPlanner>,
+    ) -> Option<Arc<dyn EncodingsIo>> {
+        self.shared.inner.with_request_planner(planner)
+    }
 }
 
 pub struct SchedulerContext {
@@ -3613,14 +3868,62 @@ impl DecoderContext {
     }
 }
 
+#[derive(Debug)]
 pub struct DecodedPage {
     pub data: DataBlock,
     pub repdef: RepDefUnraveler,
 }
 
+/// Output requirements for appending a variable-width page to shared buffers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VariablePageDecodePlan {
+    /// Number of physical output values, including null slots.
+    pub num_values: u64,
+    /// Exact size of the output values buffer in bytes.
+    pub decompressed_bytes: u64,
+    /// Offset width in bits, either 32 or 64.
+    pub bits_per_offset: u8,
+}
+
 pub trait DecodePageTask: Send + std::fmt::Debug {
     /// Decodes the data into an Arrow array
     fn decode(self: Box<Self>) -> Result<DecodedPage>;
+
+    /// Returns the exact output counts required to decode this page directly into
+    /// shared variable-width buffers via [`Self::decode_variable_into`].
+    ///
+    /// Returns `None` when direct decoding is unsupported or when exact counts are
+    /// unavailable without decompressing.
+    ///
+    /// Implementations returning `Some` must also implement
+    /// [`Self::decode_variable_into`], append exactly `decompressed_bytes` bytes to
+    /// `out_data`, and append exactly `num_values` end offsets to `out_offsets`.
+    fn variable_decode_plan(&self) -> Option<VariablePageDecodePlan> {
+        None
+    }
+
+    /// Appends this page's decoded values to `out_data` and their end offsets,
+    /// measured from the start of `out_data`, to `out_offsets`, returning its
+    /// repetition and definition levels for restoring validity and nested structure.
+    ///
+    /// Callers must only invoke this after [`Self::variable_decode_plan`] returns
+    /// `Some`, passing an `out_offsets` variant matching `plan.bits_per_offset`
+    /// that already contains the initial starting offset.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotSupported` when direct variable-width decoding is
+    /// unsupported, or a corruption/decompression error if the page payload is
+    /// invalid.
+    fn decode_variable_into(
+        self: Box<Self>,
+        _out_data: &mut Vec<u8>,
+        _out_offsets: &mut VariableWidthOffsets,
+    ) -> Result<RepDefUnraveler> {
+        Err(Error::not_supported(
+            "Direct variable-width decoding is not supported for this page".to_string(),
+        ))
+    }
 }
 
 pub trait StructuralPageDecoder: std::fmt::Debug + Send {
@@ -3765,7 +4068,7 @@ pub async fn decode_batch(
     let spawn_structural_batch_decode_tasks = !matches!(mode.ok().as_deref(), Some("never"));
     // `EncodedBatch` is created from one RecordBatch, so every i32-offset array is
     // already known to fit in one Arrow array. Preserve the single-batch contract here.
-    let mut decode_stream = create_decode_stream_with_i32_offset_limit(
+    let mut decode_stream = create_decode_stream_with_options(
         &batch.schema,
         batch.num_rows,
         batch.num_rows as u32,
@@ -3775,6 +4078,7 @@ pub async fn decode_batch(
         rx,
         None,
         false,
+        false,
     )?;
     decode_stream.next().await.unwrap().task.await
 }
@@ -3783,7 +4087,9 @@ pub async fn decode_batch(
 // test coalesce indices to ranges
 mod tests {
     use super::*;
+    use crate::encoder::{EncodingOptions, encode_batch};
     use crate::repdef::DefinitionInterpretation;
+    use crate::testing::{TestEncoding, test_encoding_strategy};
     use arrow_array::{StringArray, UInt32Array, types::UInt32Type};
     use futures::TryStreamExt;
     use std::{collections::VecDeque, sync::atomic::AtomicUsize, time::Duration};
@@ -3831,16 +4137,33 @@ mod tests {
     struct StaticStructuralPageDecoder {
         num_rows: u64,
         dictionary_len: Option<u64>,
+        task: StaticStructuralDecodeTask,
     }
 
-    #[derive(Debug)]
-    struct StaticStructuralDecodeTask;
+    #[derive(Clone, Copy, Debug)]
+    enum StaticStructuralDecodeTask {
+        Error,
+        Empty,
+        Panic,
+    }
 
     impl DecodePageTask for StaticStructuralDecodeTask {
         fn decode(self: Box<Self>) -> Result<DecodedPage> {
-            Err(Error::internal(
-                "static structural decoder plans rows but does not decode".to_string(),
-            ))
+            match *self {
+                Self::Error => Err(Error::internal("injected decode error")),
+                Self::Panic => panic!("injected decode panic"),
+                Self::Empty => Ok(DecodedPage {
+                    data: DataBlock::from_decoded_array(arrow_array::new_empty_array(
+                        &DataType::LargeUtf8,
+                    )),
+                    repdef: RepDefUnraveler::new(
+                        None,
+                        None,
+                        Arc::new([DefinitionInterpretation::AllValidItem]),
+                        0,
+                    ),
+                }),
+            }
         }
     }
 
@@ -3850,7 +4173,7 @@ mod tests {
         }
 
         fn drain(&mut self, _num_rows: u64) -> Result<Box<dyn DecodePageTask>> {
-            Ok(Box::new(StaticStructuralDecodeTask))
+            Ok(Box::new(self.task))
         }
 
         fn num_rows(&self) -> u64 {
@@ -4170,6 +4493,70 @@ mod tests {
         }
     }
 
+    struct FailingDecodeTask {
+        source: Error,
+    }
+
+    impl DecodeArrayTask for FailingDecodeTask {
+        fn decode(self: Box<Self>) -> Result<(ArrayRef, u64)> {
+            Err(self.source)
+        }
+    }
+
+    #[test]
+    fn with_column_context_leaves_invalid_input_untouched() {
+        let err = with_column_context("age", 7, Error::invalid_input("bad value"));
+        assert!(matches!(err, Error::InvalidInput { .. }));
+    }
+
+    #[test]
+    fn with_column_context_leaves_not_supported_untouched() {
+        let err = with_column_context("age", 7, Error::not_supported("unsupported page"));
+        assert!(matches!(err, Error::NotSupported { .. }));
+    }
+
+    #[test]
+    fn with_column_context_preserves_first_leaf_context() {
+        let inner = with_column_context("zip", 9, Error::internal("bad page"));
+        let outer = with_column_context("address", 2, inner);
+
+        assert!(
+            outer
+                .to_string()
+                .contains("failed to decode column 'zip' (id 9)"),
+            "unexpected error: {outer}"
+        );
+        assert!(
+            !outer
+                .to_string()
+                .contains("failed to decode column 'address' (id 2)"),
+            "outer context must not replace the first leaf: {outer}"
+        );
+        let context = std::error::Error::source(&outer)
+            .expect("wrapped error should expose the first-leaf context");
+        assert!(
+            std::error::Error::source(context)
+                .expect("first-leaf context should expose the decode error")
+                .to_string()
+                .contains("bad page")
+        );
+    }
+
+    #[test]
+    fn with_column_context_preserves_corrupt_file_variant() {
+        let err = with_column_context(
+            "age",
+            7,
+            Error::corrupt_file_named("some_file", "bad bytes"),
+        );
+        assert!(matches!(err, Error::CorruptFile { .. }));
+        assert!(
+            err.to_string()
+                .contains("failed to decode column 'age' (id 7)"),
+            "unexpected error: {err}"
+        );
+    }
+
     #[test]
     fn next_decode_task_preserves_invalid_input_errors() {
         let err = NextDecodeTask {
@@ -4179,6 +4566,172 @@ mod tests {
         .into_batch(Arc::new(Once::new()))
         .unwrap_err();
         assert!(matches!(err, Error::InvalidInput { .. }));
+    }
+
+    #[test]
+    fn decode_column_error_reports_column_id_and_source_message() {
+        let err = DecodeColumnError {
+            field_name: "age".to_string(),
+            field_id: 7,
+            source: Error::arrow("malformed page layout"),
+        };
+        let display = err.to_string();
+        assert!(
+            display.starts_with(
+                "failed to decode column 'age' (id 7): LanceError(Arrow): malformed page layout"
+            ),
+            "unexpected display: {display}"
+        );
+
+        let lance_err: Error = err.into();
+        assert!(
+            lance_err
+                .to_string()
+                .contains("failed to decode column 'age' (id 7)"),
+            "unexpected error: {lance_err}"
+        );
+        let wrapper = std::error::Error::source(&lance_err)
+            .expect("wrapped error should expose the column context");
+        assert!(
+            std::error::Error::source(wrapper)
+                .expect("column context should expose the decode error")
+                .to_string()
+                .contains("malformed page layout")
+        );
+    }
+
+    #[derive(Debug)]
+    struct FailingDecodePageDecoder {
+        data_type: DataType,
+        num_rows: u64,
+        source: Option<Error>,
+    }
+
+    impl LogicalPageDecoder for FailingDecodePageDecoder {
+        fn wait_for_loaded(&mut self, _loaded_need: u64) -> BoxFuture<'_, Result<()>> {
+            std::future::ready(Ok(())).boxed()
+        }
+
+        fn rows_loaded(&self) -> u64 {
+            self.num_rows
+        }
+
+        fn num_rows(&self) -> u64 {
+            self.num_rows
+        }
+
+        fn rows_drained(&self) -> u64 {
+            0
+        }
+
+        fn drain(&mut self, num_rows: u64) -> Result<NextDecodeTask> {
+            let source = self
+                .source
+                .take()
+                .expect("failing decode page should only be drained once");
+            Ok(NextDecodeTask {
+                task: Box::new(FailingDecodeTask { source }),
+                num_rows,
+            })
+        }
+
+        fn data_type(&self) -> &DataType {
+            &self.data_type
+        }
+    }
+
+    async fn decode_task_error(root: SimpleStructDecoder, source: Error) -> Error {
+        let (tx, rx) = unbounded_channel();
+        tx.send(Ok(DecoderMessage {
+            scheduled_so_far: 1,
+            decoders: vec![MessageType::DecoderReady(DecoderReady {
+                decoder: Box::new(FailingDecodePageDecoder {
+                    data_type: DataType::Int32,
+                    num_rows: 1,
+                    source: Some(source),
+                }),
+                path: VecDeque::from([0]),
+            })],
+        }))
+        .unwrap();
+        drop(tx);
+
+        let mut stream = BatchDecodeStream::new(rx, 1, 1, root).into_stream();
+        stream
+            .next()
+            .await
+            .expect("stream should emit a decode task")
+            .task
+            .await
+            .expect_err("decode task should fail")
+    }
+
+    fn age_column_root() -> SimpleStructDecoder {
+        SimpleStructDecoder::new(
+            Fields::from(vec![ArrowField::new("age", DataType::Int32, false)]),
+            1,
+        )
+        .with_column_contexts(vec![ColumnContext {
+            name: "age".to_string(),
+            id: 7,
+        }])
+    }
+
+    #[tokio::test]
+    async fn decode_task_corrupt_file_error_preserves_variant_and_column_context() {
+        let err = decode_task_error(
+            age_column_root(),
+            Error::corrupt_file_named("miniblock", "malformed sparse page"),
+        )
+        .await;
+
+        assert!(
+            matches!(err, Error::CorruptFile { .. }),
+            "corrupt-file variant must be preserved, got: {err}"
+        );
+        assert!(
+            err.to_string().contains(
+                "Encountered corrupt file miniblock: failed to decode column 'age' (id 7): \
+                 malformed sparse page"
+            ),
+            "unexpected error: {err}"
+        );
+        let context = std::error::Error::source(&err)
+            .expect("corrupt-file error should expose the column context");
+        let inner = std::error::Error::source(context)
+            .expect("column context should expose the decode error");
+        assert!(
+            inner.to_string().contains("malformed sparse page"),
+            "unexpected source: {inner}"
+        );
+    }
+
+    #[tokio::test]
+    async fn decode_task_internal_error_is_wrapped_with_column_context() {
+        let err =
+            decode_task_error(age_column_root(), Error::internal("unexpected page layout")).await;
+
+        assert!(
+            matches!(err, Error::Wrapped { .. }),
+            "internal decode failures must be wrapped, got: {err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("failed to decode column 'age' (id 7)"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string().contains("unexpected page layout"),
+            "underlying cause must stay visible: {err}"
+        );
+        let context = std::error::Error::source(&err)
+            .expect("wrapped error should expose the column context");
+        let inner = std::error::Error::source(context)
+            .expect("column context should expose the decode error");
+        assert!(
+            inner.to_string().contains("unexpected page layout"),
+            "unexpected source: {inner}"
+        );
     }
 
     #[test]
@@ -4463,6 +5016,7 @@ mod tests {
                 decoder: Box::new(StaticStructuralPageDecoder {
                     num_rows: 300 * 8,
                     dictionary_len: Some(129),
+                    task: StaticStructuralDecodeTask::Error,
                 }),
                 path: VecDeque::from([0, 0]),
             })
@@ -4528,27 +5082,22 @@ mod tests {
         assert_eq!(estimate_bytes_per_row(&struct_type), 16.0);
     }
 
-    /// Helper: encode a batch, then decode it as a stream with optional
-    /// `batch_size_bytes`, collecting all output batches.
-    async fn decode_batches_with_byte_limit(
-        batch: &RecordBatch,
-        batch_size: u32,
-        batch_size_bytes: Option<u64>,
-        readahead: usize,
-    ) -> Vec<RecordBatch> {
-        use crate::{
-            encoder::{EncodingOptions, encode_batch},
-            testing::{TestEncoding, test_encoding_strategy},
-        };
-
+    async fn encode_structural_batch(batch: &RecordBatch) -> EncodedBatch {
         let version = TestEncoding::StructuralU16;
         let options = EncodingOptions::default();
         let strategy = test_encoding_strategy(version);
         let schema = Schema::try_from(batch.schema().as_ref()).unwrap();
-        let encoded = encode_batch(batch, Arc::new(schema.clone()), strategy.as_ref(), &options)
+        encode_batch(batch, Arc::new(schema), strategy.as_ref(), &options)
             .await
-            .unwrap();
+            .unwrap()
+    }
 
+    async fn byte_limited_decode_tasks(
+        batch: &RecordBatch,
+        batch_size: u32,
+        batch_size_bytes: Option<u64>,
+    ) -> BoxStream<'static, ReadBatchTask> {
+        let encoded = encode_structural_batch(batch).await;
         let io_scheduler =
             Arc::new(BufferScheduler::new(encoded.data.clone())) as Arc<dyn EncodingsIo>;
         let cache = Arc::new(lance_core::cache::LanceCache::with_capacity(
@@ -4579,7 +5128,7 @@ mod tests {
             io_scheduler,
         );
 
-        let decode_stream = create_decode_stream(
+        create_decode_stream(
             &encoded.schema,
             encoded.num_rows,
             batch_size,
@@ -4589,9 +5138,17 @@ mod tests {
             rx,
             batch_size_bytes,
         )
-        .unwrap();
+        .unwrap()
+    }
 
-        decode_stream
+    async fn decode_batches_with_byte_limit(
+        batch: &RecordBatch,
+        batch_size: u32,
+        batch_size_bytes: Option<u64>,
+        readahead: usize,
+    ) -> Vec<RecordBatch> {
+        byte_limited_decode_tasks(batch, batch_size, batch_size_bytes)
+            .await
             .map(|task| task.task)
             .buffered(readahead)
             .try_collect()
@@ -4706,6 +5263,178 @@ mod tests {
         let batches = decode_batches_with_byte_limit(&input_batch, 100, Some(10_000), 1).await;
         assert_eq!(batches.len(), 10);
         assert!(batches.iter().all(|batch| batch.num_rows() == 100));
+    }
+
+    #[tokio::test]
+    async fn test_byte_sized_batches_reuses_loaded_narrow_utf8_page() {
+        let values = arrow_array::StringArray::from_iter_values(
+            (0..397).map(|row| format!("company-{row:035}")),
+        );
+        let input =
+            RecordBatch::try_from_iter([("company_id", Arc::new(values) as ArrayRef)]).unwrap();
+        let target_bytes = 64 * 1024;
+        let batches = decode_batches_with_byte_limit(&input, 8192, Some(target_bytes), 4).await;
+
+        assert_eq!(batches.len(), 1);
+        assert!(batches[0].column(0).get_buffer_memory_size() <= target_bytes as usize);
+        assert_eq!(batches[0], input);
+    }
+
+    #[rstest::rstest]
+    #[case::empty(StaticStructuralDecodeTask::Empty)]
+    #[case::error(StaticStructuralDecodeTask::Error)]
+    #[case::panic(StaticStructuralDecodeTask::Panic)]
+    #[tokio::test]
+    async fn probe_without_feedback_releases_next_task(#[case] task: StaticStructuralDecodeTask) {
+        let fields = Fields::from(vec![ArrowField::new("text", DataType::LargeUtf8, false)]);
+        let root = StructuralStructDecoder::new(fields, false, true, false).unwrap();
+        let (tx, rx) = unbounded_channel();
+        let page = LoadedPageShard {
+            decoder: Box::new(StaticStructuralPageDecoder {
+                num_rows: 512,
+                dictionary_len: None,
+                task,
+            }),
+            path: VecDeque::from([0]),
+        };
+        tx.send(Ok(DecoderMessage {
+            scheduled_so_far: 512,
+            decoders: vec![MessageType::UnloadedPage(UnloadedPageShard(
+                async move { Ok(page) }.boxed(),
+            ))],
+        }))
+        .unwrap();
+        drop(tx);
+        let mut tasks =
+            StructuralBatchDecodeStream::new(rx, 8192, 512, root, false, Some(16 << 20))
+                .into_stream_with_probe(true);
+        let first = tasks.next().await.unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(1), tasks.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.num_rows, 128);
+        let result = std::panic::AssertUnwindSafe(first.task)
+            .catch_unwind()
+            .await;
+        match task {
+            StaticStructuralDecodeTask::Empty => assert_eq!(result.unwrap().unwrap().num_rows(), 0),
+            StaticStructuralDecodeTask::Error => assert!(matches!(
+                result.unwrap(), Err(Error::Internal { message, .. }) if message == "injected decode error"
+            )),
+            StaticStructuralDecodeTask::Panic => assert_eq!(
+                result.unwrap_err().downcast_ref::<&str>(),
+                Some(&"injected decode panic")
+            ),
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::buffered(false)]
+    #[case::drop_unpolled_probe(true)]
+    #[tokio::test]
+    async fn narrow_mixed_batch_probe(
+        #[case] drop_probe: bool,
+        #[values(false, true)] collect_tasks_first: bool,
+    ) {
+        let rows = 50_000;
+        let input = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(UInt32Array::from_iter_values(0..rows)) as ArrayRef,
+            ),
+            (
+                "text",
+                Arc::new(StringArray::from_iter_values(
+                    (0..rows).map(|_| "a narrow string"),
+                )) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let encoded = encode_structural_batch(&input).await;
+        let mut tasks = schedule_and_decode(
+            encoded.page_table,
+            RequestedRows::Ranges(std::iter::once(0..encoded.num_rows).collect()),
+            FilterExpression::no_filter(),
+            encoded.top_level_columns,
+            encoded.schema,
+            SchedulerDecoderConfig {
+                decoder_plugins: Arc::default(),
+                batch_size: 8192,
+                io: Arc::new(BufferScheduler::new(encoded.data)),
+                cache: Arc::new(LanceCache::with_capacity(1 << 20)),
+                decoder_config: DecoderConfig::default(),
+                batch_size_bytes: Some(16 << 20),
+            },
+        )
+        .await
+        .unwrap();
+        if drop_probe {
+            let first = tasks.next().await.unwrap();
+            assert_eq!(first.num_rows, 128);
+            drop(first);
+        }
+        let batches = tokio::time::timeout(Duration::from_secs(5), async {
+            // A task-first caller can retain the first handle while it drains the stream.
+            let tasks = if collect_tasks_first {
+                stream::iter(tasks.collect::<Vec<_>>().await).boxed()
+            } else {
+                tasks
+            };
+            tasks
+                .map(|task| task.task)
+                .buffered(62)
+                .try_collect::<Vec<_>>()
+                .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let counts: Vec<_> = batches.iter().map(RecordBatch::num_rows).collect();
+        assert_eq!(counts.len(), 8, "{counts:?}");
+        assert_eq!(counts[0], 128, "{counts:?}");
+        assert!(
+            counts[1..counts.len() - 1].iter().all(|&rows| rows == 8192),
+            "{counts:?}"
+        );
+        let start = if drop_probe { 128 } else { 0 };
+        assert_eq!(
+            arrow_select::concat::concat_batches(&input.schema(), &batches).unwrap(),
+            input.slice(start, rows as usize - start)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_byte_sized_batches_preserves_utf8_fallback_before_feedback() {
+        let long_value = "x".repeat(400);
+        let inputs = [
+            StringArray::from_iter_values((0..512).map(|_| long_value.as_str())),
+            StringArray::new_null(512),
+        ];
+        let target_bytes = 64 * 1024;
+        for values in inputs {
+            let input =
+                RecordBatch::try_from_iter([("text", Arc::new(values) as ArrayRef)]).unwrap();
+            let tasks = byte_limited_decode_tasks(&input, 8192, Some(target_bytes))
+                .await
+                .collect::<Vec<_>>()
+                .await;
+            // Drain all tasks before polling any decode future, so no feedback is visible.
+            assert_eq!(tasks.len(), 4);
+            for task in &tasks {
+                assert_eq!(task.num_rows, 128);
+            }
+            let batches = futures::future::try_join_all(tasks.into_iter().map(|task| task.task))
+                .await
+                .unwrap();
+            assert!(
+                batches
+                    .iter()
+                    .all(|batch| batch.column(0).get_buffer_memory_size() <= target_bytes as usize)
+            );
+            let output = arrow_select::concat::concat_batches(&input.schema(), &batches).unwrap();
+            assert_eq!(output, input);
+        }
     }
 
     #[tokio::test]
@@ -4849,5 +5578,28 @@ mod tests {
             error.to_string().contains("start is after end"),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn page_encoding_keeps_inline_size_bounded() {
+        // PageEncoding sits inline inside PageInfo, EncodedPage, and async
+        // read/write futures across all file versions. Keep large layout
+        // payloads boxed so adding fields to format metadata does not bloat
+        // stack frames (for example on 1 MiB JVM threads driving lance-jni).
+        let page_encoding_size = std::mem::size_of::<super::PageEncoding>();
+        let legacy_size = std::mem::size_of::<crate::format::pb::ArrayEncoding>();
+        let structural_size = std::mem::size_of::<crate::format::metadata::PageLayout>();
+        let planar_size = std::mem::size_of::<crate::format::pb23::PlanarLayout>();
+        assert!(
+            page_encoding_size
+                <= legacy_size + std::mem::align_of::<crate::format::pb::ArrayEncoding>(),
+            "PageEncoding inline size ({page_encoding_size} B) should stay bounded by Legacy ({legacy_size} B), not Structural ({structural_size} B) or Planar ({planar_size} B)",
+        );
+        assert!(page_encoding_size < structural_size);
+        assert!(page_encoding_size < planar_size);
+        let structural = super::PageEncoding::from(crate::format::metadata::PageLayout::default());
+        assert!(structural.deep_size_of() >= structural_size);
+        let planar = super::PageEncoding::from(crate::format::pb23::PlanarLayout::default());
+        assert!(planar.deep_size_of() >= planar_size);
     }
 }

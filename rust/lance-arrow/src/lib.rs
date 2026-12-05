@@ -45,6 +45,7 @@ pub mod json;
 pub mod list;
 pub mod memory;
 pub mod scalar;
+pub mod stats;
 pub mod stream;
 pub mod r#struct;
 
@@ -124,6 +125,8 @@ impl DataTypeExt for DataType {
                 | Float16
                 | Float32
                 | Float64
+                | Decimal32(_, _)
+                | Decimal64(_, _)
                 | Decimal128(_, _)
                 | Decimal256(_, _)
                 | FixedSizeList(_, _)
@@ -160,6 +163,8 @@ impl DataTypeExt for DataType {
             Self::Time64(_) => Some(8),
             Self::Timestamp(_, _) => Some(8),
             Self::Duration(_) => Some(8),
+            Self::Decimal32(_, _) => Some(4),
+            Self::Decimal64(_, _) => Some(8),
             Self::Decimal128(_, _) => Some(16),
             Self::Decimal256(_, _) => Some(32),
             Self::Interval(unit) => match unit {
@@ -167,11 +172,11 @@ impl DataTypeExt for DataType {
                 IntervalUnit::DayTime => Some(8),
                 IntervalUnit::MonthDayNano => Some(16),
             },
-            Self::FixedSizeBinary(s) => Some(*s as usize),
-            Self::FixedSizeList(dt, s) => dt
-                .data_type()
-                .byte_width_opt()
-                .map(|width| width * *s as usize),
+            Self::FixedSizeBinary(s) => usize::try_from(*s).ok(),
+            Self::FixedSizeList(dt, s) => {
+                let size = usize::try_from(*s).ok()?;
+                dt.data_type().byte_width_opt()?.checked_mul(size)
+            }
             _ => None,
         }
     }
@@ -219,8 +224,13 @@ where
             true,
         )))
     };
+    let len = offsets.len().checked_sub(1).ok_or_else(|| {
+        ArrowError::InvalidArgumentError(
+            "ListArray offsets must contain at least one offset".to_string(),
+        )
+    })?;
     let data = ArrayDataBuilder::new(data_type)
-        .len(offsets.len() - 1)
+        .len(len)
         .add_buffer(offsets.into_data().buffers()[0].clone())
         .add_child_data(values.into_data())
         .build()?;
@@ -450,9 +460,21 @@ pub trait FixedSizeBinaryArrayExt {
 
 impl FixedSizeBinaryArrayExt for FixedSizeBinaryArray {
     fn try_new_from_values(values: &UInt8Array, stride: i32) -> Result<Self> {
-        let data_type = DataType::FixedSizeBinary(stride);
+        if stride <= 0 {
+            return Err(ArrowError::InvalidArgumentError(format!(
+                "FixedSizeBinary stride must be positive, got {stride}"
+            )));
+        }
+        let stride = stride as usize;
+        if !values.len().is_multiple_of(stride) {
+            return Err(ArrowError::InvalidArgumentError(format!(
+                "FixedSizeBinary values length {} must be a multiple of stride {stride}",
+                values.len()
+            )));
+        }
+        let data_type = DataType::FixedSizeBinary(stride as i32);
         let data = ArrayDataBuilder::new(data_type)
-            .len(values.len() / stride as usize)
+            .len(values.len() / stride)
             .add_buffer(values.into_data().buffers()[0].clone())
             .build()?;
         Ok(Self::from(data))
@@ -715,11 +737,7 @@ impl RecordBatchExt for RecordBatch {
                 index
             )));
         }
-        fields[index] = Arc::new(Field::new(
-            new_name,
-            fields[index].data_type().clone(),
-            fields[index].is_nullable(),
-        ));
+        fields[index] = Arc::new(fields[index].as_ref().clone().with_name(new_name));
         Self::try_new(
             Arc::new(Schema::new_with_metadata(
                 fields,
@@ -1009,7 +1027,14 @@ fn merge_list_struct_helper<T: OffsetSizeTrait>(
         )
     } else {
         if left_list.offsets().inner() != right_list.offsets().inner() {
-            panic!("Attempt to merge list struct arrays which do not have same offsets");
+            return Err(ArrowError::InvalidArgumentError(format!(
+                "Cannot merge list struct arrays with different offsets \
+                 (left: {} rows, {} values; right: {} rows, {} values)",
+                left_list.len(),
+                left_list.values().len(),
+                right_list.len(),
+                right_list.values().len(),
+            )));
         }
         // The lists share offsets, and an entry is valid if either side has it,
         // as for struct rows. Each side's items under its own null entries are
@@ -1038,7 +1063,7 @@ fn merge_list_struct_helper<T: OffsetSizeTrait>(
 }
 
 /// Merge two lists whose items hold structs. Only succeeds if both lists have
-/// the same offsets or one of them is all-null; panics otherwise.
+/// the same offsets or one of them is all-null; returns an error otherwise.
 ///
 /// `left_parent` and `right_parent`, when given, null each side's entries under
 /// its null parent rows before the merge.
@@ -1344,7 +1369,7 @@ fn merge(left_struct_array: &StructArray, right_struct_array: &StructArray) -> R
                         } else {
                             // The struct fields differ, so merge them structurally. merge_list_struct
                             // only succeeds when both lists share offsets or one side is all-null;
-                            // it panics otherwise.
+                            // it returns an error otherwise.
                             let merged_sub_array = merge_list_struct(
                                 left_column,
                                 right_column,
@@ -1632,7 +1657,7 @@ pub trait BufferExt {
 }
 
 fn is_pwr_two(n: u64) -> bool {
-    n & (n - 1) == 0
+    n.is_power_of_two()
 }
 
 impl BufferExt for arrow_buffer::Buffer {
@@ -1682,6 +1707,22 @@ mod tests {
     use arrow_buffer::OffsetBuffer;
     use arrow_ipc::{reader::StreamReader, writer::StreamWriter};
     use std::io::Cursor;
+
+    #[test]
+    fn test_try_new_generic_list_array_rejects_empty_offsets() {
+        let values = Int32Array::from(Vec::<i32>::new());
+        let offsets = Int32Array::from(Vec::<i32>::new());
+        assert!(try_new_generic_list_array(values, &offsets).is_err());
+    }
+
+    #[test]
+    fn test_try_new_from_values_rejects_invalid_stride() {
+        let values = arrow_array::UInt8Array::from_iter(0..10);
+        assert!(FixedSizeBinaryArray::try_new_from_values(&values, 0).is_err());
+        assert!(FixedSizeBinaryArray::try_new_from_values(&values, -1).is_err());
+        assert!(FixedSizeBinaryArray::try_new_from_values(&values, 3).is_err());
+        assert!(FixedSizeBinaryArray::try_new_from_values(&values, 2).is_ok());
+    }
 
     #[rstest::rstest]
     #[case::same_byte(1, 0, 4)]
@@ -2055,6 +2096,44 @@ mod tests {
             RecordBatch::try_new(Arc::new(both_schema), vec![Arc::new(both_null_list)]).unwrap();
         let merged = x_batch.merge(&y_null_batch).unwrap();
         assert_eq!(merged, expected);
+    }
+
+    #[rstest::rstest]
+    #[case::different_lengths(vec![1, 1], vec![2, 1])]
+    #[case::same_total_length(vec![1, 1], vec![2, 0])]
+    fn test_merge_list_struct_mismatched_offsets(
+        #[case] left_lengths: Vec<usize>,
+        #[case] right_lengths: Vec<usize>,
+        #[values(false, true)] large: bool,
+    ) {
+        let batch = |name: &str, lengths: &[usize]| {
+            let values = StructArray::from(vec![(
+                Arc::new(Field::new(name, DataType::Int32, true)),
+                Arc::new(Int32Array::from(vec![0; lengths.iter().sum()])) as ArrayRef,
+            )]);
+            let field = Arc::new(Field::new("item", values.data_type().clone(), true));
+            let list: ArrayRef = if large {
+                Arc::new(LargeListArray::new(
+                    field,
+                    OffsetBuffer::from_lengths(lengths.iter().copied()),
+                    Arc::new(values),
+                    None,
+                ))
+            } else {
+                Arc::new(ListArray::new(
+                    field,
+                    OffsetBuffer::from_lengths(lengths.iter().copied()),
+                    Arc::new(values),
+                    None,
+                ))
+            };
+            RecordBatch::try_from_iter([("cells", list)]).unwrap()
+        };
+        let error = batch("idx", &left_lengths)
+            .merge(&batch("timestamp", &right_lengths))
+            .unwrap_err();
+        assert!(matches!(error, ArrowError::InvalidArgumentError(_)));
+        assert!(error.to_string().contains("different offsets"), "{error}");
     }
 
     #[test]
@@ -2772,6 +2851,24 @@ mod tests {
                 .byte_width_opt(),
             None
         );
+        // A negative size is not a fixed stride; it must not be cast to a huge
+        // usize width.
+        assert_eq!(DataType::FixedSizeBinary(-1).byte_width_opt(), None);
+        assert_eq!(
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Int8, true)), -1)
+                .byte_width_opt(),
+            None
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::decimal32(DataType::Decimal32(9, 2), 4)]
+    #[case::decimal64(DataType::Decimal64(18, 2), 8)]
+    #[case::decimal128(DataType::Decimal128(38, 2), 16)]
+    #[case::decimal256(DataType::Decimal256(76, 2), 32)]
+    fn test_decimal_is_fixed_stride(#[case] data_type: DataType, #[case] byte_width: usize) {
+        assert!(data_type.is_fixed_stride(), "{data_type}");
+        assert_eq!(data_type.byte_width_opt(), Some(byte_width), "{data_type}");
     }
 
     #[test]
@@ -3760,5 +3857,53 @@ mod tests {
             panic!("expected an error for non-binary array");
         };
         assert!(error.to_string().contains("Expecting a binary type"));
+    }
+
+    #[test]
+    fn test_rename_column_preserves_field_metadata() {
+        let field_metadata = HashMap::from([
+            (
+                ARROW_EXT_NAME_KEY.to_string(),
+                "example.extension".to_string(),
+            ),
+            (
+                ARROW_EXT_META_KEY.to_string(),
+                "extension metadata".to_string(),
+            ),
+        ]);
+        let schema_metadata =
+            HashMap::from([("schema-key".to_string(), "schema-value".to_string())]);
+        let batch = arrow_array::record_batch!(("old_name", Int32, [1, 2])).unwrap();
+        let field = batch
+            .schema()
+            .field(0)
+            .clone()
+            .with_nullable(false)
+            .with_metadata(field_metadata.clone());
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new_with_metadata(
+                vec![field],
+                schema_metadata.clone(),
+            )),
+            batch.columns().to_vec(),
+        )
+        .unwrap();
+
+        let renamed = batch.rename_column(0, "new_name").unwrap();
+        let renamed_field = renamed.schema().field(0).clone();
+
+        assert_eq!(renamed_field.name(), "new_name");
+        assert_eq!(renamed_field.data_type(), &DataType::Int32);
+        assert!(!renamed_field.is_nullable());
+        assert_eq!(renamed_field.metadata(), &field_metadata);
+        assert_eq!(renamed.schema().metadata(), &schema_metadata);
+    }
+
+    #[test]
+    fn test_is_pwr_two_rejects_zero() {
+        assert!(!is_pwr_two(0));
+        assert!(is_pwr_two(1));
+        assert!(is_pwr_two(8));
+        assert!(!is_pwr_two(12));
     }
 }

@@ -1,10 +1,10 @@
 [package]
 name = "pylance"
-version = "15.0.0-beta.11"
+version = "16.0.0-beta.10"
 edition = "2024"
 authors = ["Lance Devs <dev@lance.org>"]
 license = "Apache-2.0"
-rust-version = "1.94"
+rust-version = "1.98.0"
 exclude = ["python/lance/conftest.py"]
 publish = false
 
@@ -27,12 +27,8 @@ arrow-schema = "59.2.0"
 object_store = "0.14.2"
 url = "2.5.7"
 datafusion = { version = "55.0.0", default-features = false }
-datafusion-ffi = "55.0.0"
+datafusion-ffi = { version = "55.0.0", default-features = false }
 datafusion-common = "55.0.0"
-# Keep the Python FFI build on the working Brotli allocator resolution until
-# datafusion-ffi no longer enables datafusion-proto/default.
-# See https://github.com/lance-format/lance/issues/7271.
-alloc-stdlib = "=0.2.2"
 async-trait = "0.1"
 chrono = "0.4.42"
 env_logger = "0.11.7"

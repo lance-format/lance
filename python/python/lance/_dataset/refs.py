@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, TypedDict
 
 if TYPE_CHECKING:
@@ -44,10 +44,13 @@ class Version(TypedDict):
 def _convert_version_timestamp(version: Version) -> Version:
     # TODO: python datetime supports only microsecond precision. When a
     # separate Version object is implemented, expose the precise timestamp
-    # (ns) to python.
+    # (ns) to python. delta() treats this floored value as the microsecond
+    # boundary, so passing it back still names this version.
     ts_nanos = version["timestamp"]
-    version["timestamp"] = datetime.fromtimestamp(ts_nanos // 1e9) + timedelta(
-        microseconds=(ts_nanos % 1e9) // 1e3
+    # replace() keeps the fold that marks the second pass through a repeated
+    # local hour, which adding a timedelta would reset.
+    version["timestamp"] = datetime.fromtimestamp(ts_nanos // 1_000_000_000).replace(
+        microsecond=ts_nanos % 1_000_000_000 // 1_000
     )
     return version
 
@@ -71,7 +74,8 @@ class Tags:
         Parameters
         ----------
         tag: str
-            The name of the tag to retrieve.
+            A tag name or an escaped key from :meth:`list` for a historical
+            record written through a different S3 adapter.
 
         Returns
         -------
@@ -107,7 +111,8 @@ class Tags:
         dict[str, Tag]
             A dictionary mapping tag names to tag metadata, including the
             referenced branch, version, timestamps, manifest size, and any
-            attached metadata.
+            attached metadata. If two historical S3 records have the same name,
+            the other record has an escaped key accepted by :meth:`get`.
         """
         return self._ds.tags()
 
@@ -118,7 +123,7 @@ class Tags:
         Parameters
         ----------
         tag: str
-            The name of the tag to retrieve.
+            A tag name or an escaped key accepted by :meth:`get`.
 
         Returns
         -------
@@ -154,6 +159,8 @@ class Tags:
         self,
         tag: str,
         reference: Optional[int | str | Tuple[Optional[str], Optional[int]]] = None,
+        *,
+        metadata: Optional[Dict[str, str]] = None,
     ) -> None:
         """
         Create a tag for a given dataset version.
@@ -169,8 +176,16 @@ class Tags:
             a version number in a specified branch. (None, None) means the latest
             version_number on the default branch. ``("main", version)`` is an
             explicit alias for the default branch in this reference context.
+        metadata : dict[str, str], optional
+            Metadata stored with the tag when it is created.
+
+        Examples
+        --------
+        .. code-block:: python
+
+            ds.tags.create("release", metadata={"owner": "analytics"})
         """
-        self._ds.create_tag(tag, reference)
+        self._ds.create_tag(tag, reference, metadata=metadata)
 
     def delete(self, tag: str) -> None:
         """

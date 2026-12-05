@@ -28,7 +28,10 @@ use arrow_array::{
         UInt32Type, UInt64Type,
     },
 };
-use arrow_buffer::{ArrowNativeType, BooleanBuffer, BooleanBufferBuilder, NullBuffer};
+use arrow_buffer::{
+    ArrowNativeType, BooleanBuffer, BooleanBufferBuilder, Buffer, MutableBuffer, NullBuffer,
+    ScalarBuffer,
+};
 use arrow_data::{ArrayData, ArrayDataBuilder};
 use arrow_schema::DataType;
 use arrow_select::dictionary::garbage_collect_dictionary;
@@ -38,6 +41,8 @@ use lance_core::{Error, Result};
 
 use crate::{
     buffer::LanceBuffer,
+    compression::VariableWidthOffsets,
+    decoder::VariablePageDecodePlan,
     statistics::{ComputeStat, Stat},
 };
 
@@ -379,8 +384,15 @@ impl DataBlockBuilderImpl for FixedWidthDataBlockBuilder {
 
     fn finish(self: Box<Self>) -> DataBlock {
         let num_values = (self.values.len() / self.bytes_per_value as usize) as u64;
+        let data = if self.values.is_empty() {
+            // A zero-capacity Vec<u8> has a byte-aligned dangling pointer.
+            // Arrow validates alignment even for empty wider primitive arrays.
+            LanceBuffer::from(Buffer::from(MutableBuffer::new(0)))
+        } else {
+            LanceBuffer::from(self.values)
+        };
         DataBlock::FixedWidth(FixedWidthDataBlock {
-            data: LanceBuffer::from(self.values),
+            data,
             bits_per_value: self.bits_per_value,
             num_values,
             block_info: BlockInfo::new(),
@@ -464,6 +476,18 @@ pub struct FixedSizeListBlock {
 impl FixedSizeListBlock {
     pub fn num_values(&self) -> u64 {
         self.child.num_values() / self.dimension
+    }
+
+    /// The terminal child after traversing fixed-size-list layers and their validity.
+    pub(crate) fn leaf(&self) -> &DataBlock {
+        let mut child = self.child.as_ref();
+        loop {
+            child = match child {
+                DataBlock::FixedSizeList(inner) => &inner.child,
+                DataBlock::Nullable(inner) => &inner.data,
+                _ => return child,
+            };
+        }
     }
 
     /// Try to flatten a FixedSizeListBlock into a FixedWidthDataBlock
@@ -947,8 +971,9 @@ impl VariableWidthBlock {
         _proof: ValidVariableWidthLayout,
     ) -> ArrayData {
         let builder = self.into_arrow_builder(data_type);
-        // SAFETY: `_proof` witnesses that `validate_layout` proved this block
-        // satisfies the Arrow layout contract for `data_type`.
+        // SAFETY: `_proof` witnesses that `validate_layout` checked this block's offsets and
+        // values against `data_type`. It does not check buffer alignment; Arrow checks that
+        // when the offsets are read as typed values and panics on a misaligned buffer.
         unsafe { builder.build_unchecked() }
     }
 
@@ -984,11 +1009,52 @@ impl VariableWidthBlock {
     /// Returns how many `data` bytes the values at `indices` span, or `None` if
     /// decoding them cannot succeed.  Runs before the offsets are validated, so it
     /// checks every offset it reads.
-    fn selected_data_len<I: ArrowNativeType>(&self, indices: &[I]) -> Option<u64> {
+    pub(crate) fn selected_data_len<I: ArrowNativeType>(&self, indices: &[I]) -> Option<u64> {
         match self.bits_per_offset {
             32 => self.selected_data_len_typed::<i32, I>(indices),
             64 => self.selected_data_len_typed::<i64, I>(indices),
             _ => None,
+        }
+    }
+
+    pub(crate) fn append_selected_variable<I: ArrowNativeType>(
+        &self,
+        indices: &[I],
+        out_data: &mut Vec<u8>,
+        out_offsets: &mut VariableWidthOffsets,
+    ) -> Result<()> {
+        fn append<T, I, O>(
+            dictionary: &VariableWidthBlock,
+            indices: &[I],
+            out_data: &mut Vec<u8>,
+            out_offsets: &mut Vec<O>,
+        ) where
+            T: OffsetSizeTrait + bytemuck::Pod,
+            I: ArrowNativeType,
+            O: ArrowNativeType,
+        {
+            let offsets = dictionary.offsets.borrow_to_typed_view::<T>();
+            for &index in indices {
+                let index = index.as_usize();
+                let start = offsets[index].as_usize();
+                let end = offsets[index + 1].as_usize();
+                out_data.extend_from_slice(&dictionary.data[start..end]);
+                out_offsets.push(O::usize_as(out_data.len()));
+            }
+        }
+
+        match (self.bits_per_offset, out_offsets) {
+            (32, VariableWidthOffsets::U32(offsets)) => {
+                append::<i32, _, _>(self, indices, out_data, offsets);
+                Ok(())
+            }
+            (64, VariableWidthOffsets::U64(offsets)) => {
+                append::<i64, _, _>(self, indices, out_data, offsets);
+                Ok(())
+            }
+            _ => Err(Error::internal(
+                "Dictionary page offset width does not match output",
+            )),
         }
     }
 
@@ -1115,6 +1181,727 @@ pub struct DictionaryDataBlock {
 }
 
 impl DictionaryDataBlock {
+    fn index_out_of_range_error(idx: u64, dict_num_values: u64) -> Error {
+        Error::corrupt_file_named(
+            "data block",
+            format!(
+                "cannot append selection {}..{} from a block with {} values",
+                idx,
+                idx.saturating_add(1),
+                dict_num_values
+            ),
+        )
+    }
+
+    fn gather_variable_width_typed<T, I>(
+        dictionary: &VariableWidthBlock,
+        indices: &[I],
+    ) -> Option<Result<VariableWidthBlock>>
+    where
+        T: OffsetSizeTrait + bytemuck::Pod,
+        I: ArrowNativeType,
+    {
+        if dictionary
+            .validate_offsets_for_append::<T>(&(0..dictionary.num_values))
+            .is_err()
+        {
+            return None;
+        }
+        let Ok(dict_len) = usize::try_from(dictionary.num_values) else {
+            return Some(Err(Error::corrupt_file_named(
+                "dictionary",
+                "dictionary size does not fit in usize",
+            )));
+        };
+        let dict_offsets = dictionary.offsets.borrow_to_typed_view::<T>();
+        let dict_data = dictionary.data.as_ref();
+
+        // Pass 1: validate every index against `dict_len` and compute exact byte output size.
+        // Using `u128` avoids per-row checked arithmetic (`usize::MAX * usize::MAX < u128::MAX`).
+        let mut total_bytes_u128 = 0_u128;
+        for &raw_idx in indices {
+            let Some(idx) = raw_idx.to_usize() else {
+                return Some(Err(Self::index_out_of_range_error(
+                    u64::MAX,
+                    dictionary.num_values,
+                )));
+            };
+            if idx >= dict_len {
+                return Some(Err(Self::index_out_of_range_error(
+                    idx as u64,
+                    dictionary.num_values,
+                )));
+            }
+            // SAFETY: `validate_offsets_for_append` proved `dict_offsets.len() > dict_len` and
+            // that all offsets in `0..=dict_len` are non-negative and monotonically non-decreasing.
+            let len = unsafe {
+                (*dict_offsets.get_unchecked(idx + 1)).as_usize()
+                    - (*dict_offsets.get_unchecked(idx)).as_usize()
+            };
+            total_bytes_u128 += len as u128;
+        }
+
+        let Ok(total_bytes) = usize::try_from(total_bytes_u128) else {
+            return Some(Err(Error::not_supported_source(
+                "appending variable-width data would overflow usize".into(),
+            )));
+        };
+        if T::from_usize(total_bytes).is_none() {
+            return Some(Err(Error::not_supported_source(
+                format!(
+                    "appending variable-width data would require {} bytes, which exceeds the capacity of {}-bit offsets",
+                    total_bytes,
+                    T::get_byte_width() * 8
+                )
+                .into(),
+            )));
+        }
+
+        // Pass 2: gather string/binary payloads and write rebased offsets in a single tight pass
+        // with zero reallocations or virtual dispatch.
+        let num_indices = indices.len();
+        let mut out_offsets = Vec::<T>::with_capacity(num_indices + 1);
+        let mut out_bytes = Vec::<u8>::with_capacity(total_bytes);
+        // SAFETY: `validate_offsets_for_append(0..dict_len)` proved `dict_offsets.len()` exceeds
+        // `dict_len` and that offsets in `0..=dict_len` are non-negative, non-decreasing, and at
+        // most `dict_data.len()`. Pass 1 proved every index converts to `usize`, so `as_usize`
+        // agrees, and that `idx < dict_len`: the unchecked reads stay within `0..=dict_len` and
+        // every `start..end` payload range is in bounds. `total_bytes` is their exact sum and fits
+        // both `usize` and `T`, so every rebased offset fits `T`. Both outputs are fresh
+        // allocations disjoint from `dict_data`, with capacity `num_indices + 1` and
+        // `total_bytes`, and the loop writes all `num_indices + 1` offsets and fills
+        // `0..total_bytes` contiguously before the two `set_len` calls.
+        unsafe {
+            let out_off_ptr = out_offsets.as_mut_ptr();
+            let out_byte_ptr = out_bytes.as_mut_ptr();
+            let dict_data_ptr = dict_data.as_ptr();
+            *out_off_ptr = T::usize_as(0);
+            let mut running = 0usize;
+            for (pos, &raw_idx) in indices.iter().enumerate() {
+                let idx = raw_idx.as_usize();
+                let start = (*dict_offsets.get_unchecked(idx)).as_usize();
+                let end = (*dict_offsets.get_unchecked(idx + 1)).as_usize();
+                let len = end - start;
+                std::ptr::copy_nonoverlapping(
+                    dict_data_ptr.add(start),
+                    out_byte_ptr.add(running),
+                    len,
+                );
+                running += len;
+                *out_off_ptr.add(pos + 1) = T::usize_as(running);
+            }
+            debug_assert_eq!(running, total_bytes);
+            out_offsets.set_len(num_indices + 1);
+            out_bytes.set_len(total_bytes);
+        }
+
+        Some(Ok(VariableWidthBlock {
+            data: LanceBuffer::from(out_bytes),
+            offsets: LanceBuffer::reinterpret_vec(out_offsets),
+            bits_per_offset: dictionary.bits_per_offset,
+            num_values: num_indices as u64,
+            block_info: BlockInfo::new(),
+        }))
+    }
+
+    fn gather_variable_width<I: ArrowNativeType>(
+        dictionary: &VariableWidthBlock,
+        indices: &[I],
+    ) -> Option<Result<DataBlock>> {
+        match dictionary.bits_per_offset {
+            32 => Self::gather_variable_width_typed::<i32, I>(dictionary, indices)
+                .map(|res| res.map(DataBlock::VariableWidth)),
+            64 => Self::gather_variable_width_typed::<i64, I>(dictionary, indices)
+                .map(|res| res.map(DataBlock::VariableWidth)),
+            _ => None,
+        }
+    }
+
+    fn gather_fixed_width_typed<V, I>(
+        dictionary: &FixedWidthDataBlock,
+        dict_len: usize,
+        indices: &[I],
+    ) -> Result<DataBlock>
+    where
+        V: ArrowNativeType + bytemuck::Pod,
+        I: ArrowNativeType,
+    {
+        let elem_bytes = std::mem::size_of::<V>();
+        let required_dict_bytes = dict_len.checked_mul(elem_bytes).ok_or_else(|| {
+            Error::corrupt_file_named("dictionary", "fixed-width dictionary byte size overflows")
+        })?;
+        if dictionary.data.len() < required_dict_bytes {
+            return Err(Error::corrupt_file_named(
+                "dictionary",
+                format!(
+                    "fixed-width dictionary holds {} bytes, expected at least {} bytes for {} values",
+                    dictionary.data.len(),
+                    required_dict_bytes,
+                    dict_len
+                ),
+            ));
+        }
+        let dict_buf = dictionary.data.slice_with_length(0, required_dict_bytes);
+        let dict_vals = dict_buf.borrow_to_typed_slice::<V>();
+        let dict_slice = dict_vals.as_ref();
+
+        let mut out = Vec::<V>::with_capacity(indices.len());
+        let out_ptr = out.as_mut_ptr();
+        for (pos, &raw_idx) in indices.iter().enumerate() {
+            let Some(idx) = raw_idx.to_usize() else {
+                return Err(Self::index_out_of_range_error(
+                    u64::MAX,
+                    dictionary.num_values,
+                ));
+            };
+            if idx >= dict_len {
+                return Err(Self::index_out_of_range_error(
+                    idx as u64,
+                    dictionary.num_values,
+                ));
+            }
+            // SAFETY: `idx < dict_len == dict_slice.len()` and `pos < indices.len() == out.capacity()`.
+            unsafe {
+                *out_ptr.add(pos) = *dict_slice.get_unchecked(idx);
+            }
+        }
+        // SAFETY: Every slot `0..indices.len()` was initialized in the loop above.
+        unsafe {
+            out.set_len(indices.len());
+        }
+        Ok(DataBlock::FixedWidth(FixedWidthDataBlock {
+            data: LanceBuffer::reinterpret_vec(out),
+            bits_per_value: dictionary.bits_per_value,
+            num_values: indices.len() as u64,
+            block_info: BlockInfo::new(),
+        }))
+    }
+
+    fn gather_fixed_width<I: ArrowNativeType>(
+        dictionary: &FixedWidthDataBlock,
+        indices: &[I],
+    ) -> Option<Result<DataBlock>> {
+        if dictionary.bits_per_value == 0 || !dictionary.bits_per_value.is_multiple_of(8) {
+            return None;
+        }
+        let Ok(dict_len) = usize::try_from(dictionary.num_values) else {
+            return Some(Err(Error::corrupt_file_named(
+                "dictionary",
+                "dictionary size does not fit in usize",
+            )));
+        };
+        match dictionary.bits_per_value {
+            8 => Some(Self::gather_fixed_width_typed::<u8, I>(
+                dictionary, dict_len, indices,
+            )),
+            16 => Some(Self::gather_fixed_width_typed::<u16, I>(
+                dictionary, dict_len, indices,
+            )),
+            32 => Some(Self::gather_fixed_width_typed::<u32, I>(
+                dictionary, dict_len, indices,
+            )),
+            64 => Some(Self::gather_fixed_width_typed::<u64, I>(
+                dictionary, dict_len, indices,
+            )),
+            128 => Some(Self::gather_fixed_width_typed::<i128, I>(
+                dictionary, dict_len, indices,
+            )),
+            bits => {
+                let Ok(bytes_per_value) = usize::try_from(bits / 8) else {
+                    return None;
+                };
+                let Some(required_dict_bytes) = dict_len.checked_mul(bytes_per_value) else {
+                    return Some(Err(Error::corrupt_file_named(
+                        "dictionary",
+                        "fixed-width dictionary byte size overflows",
+                    )));
+                };
+                if dictionary.data.len() < required_dict_bytes {
+                    return Some(Err(Error::corrupt_file_named(
+                        "dictionary",
+                        format!(
+                            "fixed-width dictionary holds {} bytes, expected at least {} bytes for {} values",
+                            dictionary.data.len(),
+                            required_dict_bytes,
+                            dict_len
+                        ),
+                    )));
+                }
+                let Some(total_bytes) = indices.len().checked_mul(bytes_per_value) else {
+                    return Some(Err(Error::not_supported_source(
+                        "decoded fixed-width dictionary size overflows usize".into(),
+                    )));
+                };
+                let mut out = Vec::<u8>::with_capacity(total_bytes);
+                let out_ptr = out.as_mut_ptr();
+                let dict_ptr = dictionary.data.as_ptr();
+                for (pos, &raw_idx) in indices.iter().enumerate() {
+                    let Some(idx) = raw_idx.to_usize() else {
+                        return Some(Err(Self::index_out_of_range_error(
+                            u64::MAX,
+                            dictionary.num_values,
+                        )));
+                    };
+                    if idx >= dict_len {
+                        return Some(Err(Self::index_out_of_range_error(
+                            idx as u64,
+                            dictionary.num_values,
+                        )));
+                    }
+                    // SAFETY: `idx < dict_len`, `dict_len * bytes_per_value <= dictionary.data.len()`,
+                    // and `(pos + 1) * bytes_per_value <= total_bytes == out.capacity()`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            dict_ptr.add(idx * bytes_per_value),
+                            out_ptr.add(pos * bytes_per_value),
+                            bytes_per_value,
+                        );
+                    }
+                }
+                // SAFETY: Every byte `0..total_bytes` was initialized above.
+                unsafe {
+                    out.set_len(total_bytes);
+                }
+                Some(Ok(DataBlock::FixedWidth(FixedWidthDataBlock {
+                    data: LanceBuffer::from(out),
+                    bits_per_value: dictionary.bits_per_value,
+                    num_values: indices.len() as u64,
+                    block_info: BlockInfo::new(),
+                })))
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn read_bits_le_u56(bytes: &[u8], bit_offset: usize, num_bits: usize) -> u64 {
+        debug_assert!((1..=56).contains(&num_bits));
+        let byte_idx = bit_offset >> 3;
+        let bit_shift = bit_offset & 7;
+        let raw = if byte_idx + 8 <= bytes.len() {
+            // SAFETY: `byte_idx + 8 <= bytes.len()`.
+            u64::from_le_bytes(unsafe { *(bytes.as_ptr().add(byte_idx) as *const [u8; 8]) })
+        } else {
+            let mut tail = [0u8; 8];
+            let rem = bytes.len() - byte_idx;
+            tail[..rem].copy_from_slice(&bytes[byte_idx..]);
+            u64::from_le_bytes(tail)
+        };
+        (raw >> bit_shift) & ((1u64 << num_bits) - 1)
+    }
+
+    #[inline]
+    fn all_bits_set(bytes: &[u8], num_bits: usize) -> bool {
+        let full_bytes = num_bits >> 3;
+        if !bytes[..full_bytes].iter().all(|&b| b == 0xFF) {
+            return false;
+        }
+        let rem_bits = num_bits & 7;
+        if rem_bits == 0 {
+            return true;
+        }
+        let mask = (1u8 << rem_bits) - 1;
+        (bytes[full_bytes] & mask) == mask
+    }
+
+    fn gather_validity_strided<I: ArrowNativeType>(
+        null_bytes: &[u8],
+        dict_bits: usize,
+        indices: &[I],
+        stride: usize,
+    ) -> Result<LanceBuffer> {
+        let total_bits = indices.len().checked_mul(stride).ok_or_else(|| {
+            Error::not_supported_source(
+                "decoded dictionary validity bit count overflows usize".into(),
+            )
+        })?;
+        if total_bits == 0 {
+            return Ok(LanceBuffer::empty());
+        }
+        if stride == 1 {
+            // SAFETY in closure: caller verified `indices[i].as_usize() < dict_bits <= null_bytes.len() * 8`.
+            let validity = BooleanBuffer::collect_bool(indices.len(), |i| {
+                arrow_buffer::bit_util::get_bit(null_bytes, indices[i].as_usize())
+            });
+            return Ok(LanceBuffer::from(validity.into_inner()));
+        }
+        if dict_bits >= 64 && Self::all_bits_set(null_bytes, dict_bits) {
+            let mut out = vec![0xFFu8; total_bits.div_ceil(8)];
+            let rem_bits = total_bits & 7;
+            if rem_bits != 0
+                && let Some(last) = out.last_mut()
+            {
+                *last &= (1u8 << rem_bits) - 1;
+            }
+            return Ok(LanceBuffer::from(out));
+        }
+        if stride.is_multiple_of(8) {
+            let bytes_per_entry = stride / 8;
+            let total_bytes = indices.len() * bytes_per_entry;
+            let mut out = Vec::<u8>::with_capacity(total_bytes);
+            let out_ptr = out.as_mut_ptr();
+            let src_ptr = null_bytes.as_ptr();
+            for (pos, &raw_idx) in indices.iter().enumerate() {
+                let idx = raw_idx.as_usize();
+                // SAFETY: caller verified `idx * stride + stride <= dict_bits <= null_bytes.len() * 8`,
+                // so `idx * bytes_per_entry + bytes_per_entry <= null_bytes.len()`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src_ptr.add(idx * bytes_per_entry),
+                        out_ptr.add(pos * bytes_per_entry),
+                        bytes_per_entry,
+                    );
+                }
+            }
+            // SAFETY: Every byte in `0..total_bytes` was initialized above.
+            unsafe {
+                out.set_len(total_bytes);
+            }
+            return Ok(LanceBuffer::from(out));
+        }
+
+        let mut out = Vec::<u8>::with_capacity(total_bits.div_ceil(8));
+        let mut acc = 0u64;
+        let mut acc_bits = 0usize;
+        if stride <= 56 {
+            for &raw_idx in indices {
+                let bits = Self::read_bits_le_u56(null_bytes, raw_idx.as_usize() * stride, stride);
+                acc |= bits << acc_bits;
+                acc_bits += stride;
+                if acc_bits >= 64 {
+                    out.extend_from_slice(&acc.to_le_bytes());
+                    acc_bits -= 64;
+                    acc = if acc_bits > 0 {
+                        bits >> (stride - acc_bits)
+                    } else {
+                        0
+                    };
+                }
+            }
+        } else {
+            for &raw_idx in indices {
+                let mut bit_pos = raw_idx.as_usize() * stride;
+                let mut rem = stride;
+                while rem > 0 {
+                    let take = rem.min(56);
+                    let bits = Self::read_bits_le_u56(null_bytes, bit_pos, take);
+                    acc |= bits << acc_bits;
+                    acc_bits += take;
+                    if acc_bits >= 64 {
+                        out.extend_from_slice(&acc.to_le_bytes());
+                        acc_bits -= 64;
+                        acc = if acc_bits > 0 {
+                            bits >> (take - acc_bits)
+                        } else {
+                            0
+                        };
+                    }
+                    bit_pos += take;
+                    rem -= take;
+                }
+            }
+        }
+        if acc_bits > 0 {
+            let tail_bytes = acc_bits.div_ceil(8);
+            out.extend_from_slice(&acc.to_le_bytes()[..tail_bytes]);
+        }
+        Ok(LanceBuffer::from(out))
+    }
+
+    fn gather_fixed_width_strided<I: ArrowNativeType>(
+        dictionary: &FixedWidthDataBlock,
+        indices: &[I],
+        stride: usize,
+    ) -> Option<Result<DataBlock>> {
+        if stride == 1 {
+            return Self::gather_fixed_width(dictionary, indices);
+        }
+        if stride == 0
+            || dictionary.bits_per_value == 0
+            || !dictionary.bits_per_value.is_multiple_of(8)
+        {
+            return None;
+        }
+        let stride_u64 = stride as u64;
+        if !dictionary.num_values.is_multiple_of(stride_u64) {
+            return Some(Err(Error::corrupt_file_named(
+                "dictionary",
+                format!(
+                    "fixed-width dictionary has {} values, which is not a multiple of list stride {}",
+                    dictionary.num_values, stride
+                ),
+            )));
+        }
+        let dict_entries = dictionary.num_values / stride_u64;
+        let Ok(dict_len) = usize::try_from(dict_entries) else {
+            return Some(Err(Error::corrupt_file_named(
+                "dictionary",
+                "fixed-width dictionary size does not fit in usize",
+            )));
+        };
+        let Ok(bytes_per_elem) = usize::try_from(dictionary.bits_per_value / 8) else {
+            return None;
+        };
+        let Some(bytes_per_entry) = stride.checked_mul(bytes_per_elem) else {
+            return Some(Err(Error::corrupt_file_named(
+                "dictionary",
+                "fixed-width dictionary entry byte size overflows",
+            )));
+        };
+        let Some(required_dict_bytes) = dict_len.checked_mul(bytes_per_entry) else {
+            return Some(Err(Error::corrupt_file_named(
+                "dictionary",
+                "fixed-width dictionary byte size overflows",
+            )));
+        };
+        if dictionary.data.len() < required_dict_bytes {
+            return Some(Err(Error::corrupt_file_named(
+                "dictionary",
+                format!(
+                    "fixed-width dictionary holds {} bytes, expected at least {} bytes for {} entries",
+                    dictionary.data.len(),
+                    required_dict_bytes,
+                    dict_len
+                ),
+            )));
+        }
+        let Some(total_values) = indices.len().checked_mul(stride) else {
+            return Some(Err(Error::not_supported_source(
+                "decoded fixed-width dictionary value count overflows usize".into(),
+            )));
+        };
+        let Some(total_bytes) = indices.len().checked_mul(bytes_per_entry) else {
+            return Some(Err(Error::not_supported_source(
+                "decoded fixed-width dictionary size overflows usize".into(),
+            )));
+        };
+        let mut out = Vec::<u8>::with_capacity(total_bytes);
+        let out_ptr = out.as_mut_ptr();
+        let dict_ptr = dictionary.data.as_ptr();
+        for (pos, &raw_idx) in indices.iter().enumerate() {
+            let Some(idx) = raw_idx.to_usize() else {
+                return Some(Err(Self::index_out_of_range_error(u64::MAX, dict_entries)));
+            };
+            if idx >= dict_len {
+                return Some(Err(Self::index_out_of_range_error(
+                    idx as u64,
+                    dict_entries,
+                )));
+            }
+            // SAFETY: `idx < dict_len`, `dict_len * bytes_per_entry <= dictionary.data.len()`,
+            // and `(pos + 1) * bytes_per_entry <= total_bytes == out.capacity()`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    dict_ptr.add(idx * bytes_per_entry),
+                    out_ptr.add(pos * bytes_per_entry),
+                    bytes_per_entry,
+                );
+            }
+        }
+        // SAFETY: Every byte `0..total_bytes` was initialized above.
+        unsafe {
+            out.set_len(total_bytes);
+        }
+        Some(Ok(DataBlock::FixedWidth(FixedWidthDataBlock {
+            data: LanceBuffer::from(out),
+            bits_per_value: dictionary.bits_per_value,
+            num_values: total_values as u64,
+            block_info: BlockInfo::new(),
+        })))
+    }
+
+    fn gather_all_null_strided<I: ArrowNativeType>(
+        dictionary: &AllNullDataBlock,
+        indices: &[I],
+        stride: usize,
+    ) -> Option<Result<DataBlock>> {
+        if stride == 0 {
+            return None;
+        }
+        let stride_u64 = stride as u64;
+        if !dictionary.num_values.is_multiple_of(stride_u64) {
+            return Some(Err(Error::corrupt_file_named(
+                "dictionary",
+                format!(
+                    "all-null dictionary has {} values, which is not a multiple of list stride {}",
+                    dictionary.num_values, stride
+                ),
+            )));
+        }
+        let dict_entries = dictionary.num_values / stride_u64;
+        for &raw_idx in indices {
+            let Some(idx) = raw_idx.to_usize() else {
+                return Some(Err(Self::index_out_of_range_error(u64::MAX, dict_entries)));
+            };
+            if (idx as u64) >= dict_entries {
+                return Some(Err(Self::index_out_of_range_error(
+                    idx as u64,
+                    dict_entries,
+                )));
+            }
+        }
+        let Some(total_values) = indices.len().checked_mul(stride) else {
+            return Some(Err(Error::not_supported_source(
+                "decoded all-null dictionary value count overflows usize".into(),
+            )));
+        };
+        Some(Ok(DataBlock::AllNull(AllNullDataBlock {
+            num_values: total_values as u64,
+        })))
+    }
+
+    fn gather_strided<I: ArrowNativeType>(
+        dictionary: &DataBlock,
+        indices: &[I],
+        stride: usize,
+    ) -> Option<Result<DataBlock>> {
+        match dictionary {
+            DataBlock::VariableWidth(var_dict) if stride == 1 => {
+                Self::gather_variable_width(var_dict, indices)
+            }
+            DataBlock::FixedWidth(fixed_dict) => {
+                Self::gather_fixed_width_strided(fixed_dict, indices, stride)
+            }
+            DataBlock::AllNull(all_null) => {
+                Self::gather_all_null_strided(all_null, indices, stride)
+            }
+            DataBlock::FixedSizeList(fsl) => {
+                let dim = usize::try_from(fsl.dimension).ok().filter(|&d| d > 0)?;
+                let child_stride = stride.checked_mul(dim)?;
+                let child = match Self::gather_strided(fsl.child.as_ref(), indices, child_stride)? {
+                    Ok(block) => block,
+                    Err(err) => return Some(Err(err)),
+                };
+                Some(Ok(DataBlock::FixedSizeList(FixedSizeListBlock {
+                    child: Box::new(child),
+                    dimension: fsl.dimension,
+                })))
+            }
+            DataBlock::Nullable(nullable) => {
+                let inner = match Self::gather_strided(nullable.data.as_ref(), indices, stride)? {
+                    Ok(block) => block,
+                    Err(err) => return Some(Err(err)),
+                };
+                let dict_num_values = nullable.data.num_values();
+                if (nullable.nulls.len() as u64) * 8 < dict_num_values {
+                    return Some(Err(Error::corrupt_file_named(
+                        "dictionary",
+                        "nullable dictionary validity buffer is shorter than dictionary length",
+                    )));
+                }
+                let Ok(dict_bits) = usize::try_from(dict_num_values) else {
+                    return Some(Err(Error::corrupt_file_named(
+                        "dictionary",
+                        "nullable dictionary length overflows usize",
+                    )));
+                };
+                let nulls = match Self::gather_validity_strided(
+                    nullable.nulls.as_ref(),
+                    dict_bits,
+                    indices,
+                    stride,
+                ) {
+                    Ok(buf) => buf,
+                    Err(err) => return Some(Err(err)),
+                };
+                Some(Ok(DataBlock::Nullable(NullableDataBlock {
+                    data: Box::new(inner),
+                    nulls,
+                    block_info: BlockInfo::new(),
+                })))
+            }
+            _ => None,
+        }
+    }
+
+    fn try_fast_gather<I: ArrowNativeType>(
+        dictionary: &DataBlock,
+        indices: &[I],
+    ) -> Option<Result<DataBlock>> {
+        Self::gather_strided(dictionary, indices, 1)
+    }
+
+    fn indices_slice<I: ArrowNativeType>(&self) -> Result<ScalarBuffer<I>> {
+        let num_indices = usize::try_from(self.indices.num_values).map_err(|_| {
+            Error::corrupt_file_named("dictionary", "dictionary index count overflows usize")
+        })?;
+        let elem_bytes = std::mem::size_of::<I>();
+        let required_bytes = num_indices.checked_mul(elem_bytes).ok_or_else(|| {
+            Error::corrupt_file_named("dictionary", "dictionary indices byte size overflows")
+        })?;
+        if self.indices.data.len() < required_bytes {
+            return Err(Error::corrupt_file_named(
+                "dictionary",
+                format!(
+                    "dictionary indices buffer holds {} bytes, expected at least {} bytes",
+                    self.indices.data.len(),
+                    required_bytes
+                ),
+            ));
+        }
+        let sliced_indices = self.indices.data.slice_with_length(0, required_bytes);
+        Ok(sliced_indices.borrow_to_typed_slice::<I>())
+    }
+
+    /// Plan direct expansion of a dictionary whose validity is carried by the page's
+    /// definition levels. Logical Arrow dictionary columns use the ordinary decode path.
+    pub(crate) fn variable_decode_plan(&self) -> Option<VariablePageDecodePlan> {
+        let DataBlock::VariableWidth(dictionary) = self.dictionary.as_ref() else {
+            return None;
+        };
+        let decompressed_bytes = match self.indices.bits_per_value {
+            8 => dictionary.selected_data_len(&self.indices_slice::<u8>().ok()?)?,
+            16 => dictionary.selected_data_len(&self.indices_slice::<u16>().ok()?)?,
+            32 => dictionary.selected_data_len(&self.indices_slice::<u32>().ok()?)?,
+            64 => dictionary.selected_data_len(&self.indices_slice::<u64>().ok()?)?,
+            _ => return None,
+        };
+        Some(VariablePageDecodePlan {
+            num_values: self.indices.num_values,
+            decompressed_bytes,
+            bits_per_offset: dictionary.bits_per_offset,
+        })
+    }
+
+    /// Append after planning has checked every selected key and value range. The
+    /// composite allocator has already reserved the payload and checked its offset width.
+    pub(crate) fn append_planned_variable(
+        &self,
+        out_data: &mut Vec<u8>,
+        out_offsets: &mut VariableWidthOffsets,
+    ) -> Result<()> {
+        let DataBlock::VariableWidth(dictionary) = self.dictionary.as_ref() else {
+            return Err(Error::internal(
+                "Cannot bridge non-variable-width dictionary values",
+            ));
+        };
+
+        match self.indices.bits_per_value {
+            8 => dictionary.append_selected_variable(
+                &self.indices_slice::<u8>()?,
+                out_data,
+                out_offsets,
+            ),
+            16 => dictionary.append_selected_variable(
+                &self.indices_slice::<u16>()?,
+                out_data,
+                out_offsets,
+            ),
+            32 => dictionary.append_selected_variable(
+                &self.indices_slice::<u32>()?,
+                out_data,
+                out_offsets,
+            ),
+            64 => dictionary.append_selected_variable(
+                &self.indices_slice::<u64>()?,
+                out_data,
+                out_offsets,
+            ),
+            width => Err(Error::internal(format!(
+                "Unsupported dictionary index bit width: {width}"
+            ))),
+        }
+    }
+
     fn decode_helper<K: ArrowDictionaryKeyType>(self) -> Result<DataBlock> {
         // Handle empty batch - this can happen when decoding a range that contains
         // only empty/null lists, or when reading sparse data
@@ -1122,16 +1909,18 @@ impl DictionaryDataBlock {
             return Ok(DataBlock::AllNull(AllNullDataBlock { num_values: 0 }));
         }
 
-        let indices = self.indices.data.borrow_to_typed_slice::<K::Native>();
+        let indices = self.indices_slice::<K::Native>()?;
         let indices = indices.as_ref();
 
-        // Input that cannot be decoded gets no reservation; the append below fails on it.
+        if let Some(result) = Self::try_fast_gather(&self.dictionary, indices) {
+            return result;
+        }
+
+        // Fallback for nested/composite dictionary blocks (e.g. Struct / FixedSizeList / Bitmap).
         let selected_values = match self.dictionary.as_ref() {
-            // Value sizes can be skewed, so the average can be off by orders of magnitude.
             DataBlock::VariableWidth(dictionary) if dictionary.has_large_average_value() => {
                 Some((dictionary, false))
             }
-            // Dictionary values containing NULLs are wrapped in a nullable block.
             DataBlock::Nullable(nullable) => match nullable.data.as_ref() {
                 DataBlock::VariableWidth(dictionary) if dictionary.has_large_average_value() => {
                     Some((dictionary, true))
@@ -1145,14 +1934,12 @@ impl DictionaryDataBlock {
                 .selected_data_len(indices)
                 .and_then(|data_len| {
                     if is_nullable {
-                        // The nullable builder assigns one sixteenth of its estimate to validity.
                         data_len.checked_add(data_len.div_ceil(15))
                     } else {
                         Some(data_len)
                     }
                 })
                 .unwrap_or(0),
-            // assume the indices are uniformly distributed.
             None => (self.dictionary.data_size()
                 * (self.indices.num_values + self.dictionary.num_values() - 1))
                 .checked_div(self.dictionary.num_values())
@@ -1283,10 +2070,69 @@ impl DictionaryDataBlock {
 
     fn into_arrow(self, data_type: DataType, validate: bool) -> Result<ArrayData> {
         if let DataType::Dictionary(key_type, value_type) = data_type {
-            self.into_arrow_dict(key_type, value_type, validate)
-        } else {
-            self.decode()?.into_arrow_impl(data_type, validate)
+            return self.into_arrow_dict(key_type, value_type, validate);
         }
+
+        // When expanding a variable-width dictionary into Utf8 / LargeUtf8 / Binary / LargeBinary,
+        // validate the small dictionary once instead of re-validating UTF-8 and monotonicity
+        // across all N expanded rows. If the dictionary has unreferenced corrupt entries, fall
+        // back to per-output validation so behavior on partially referenced dictionaries is
+        // preserved identically.
+        if self.indices.num_values > 0
+            && let Some(expected_bits) = VariableWidthBlock::expected_bits_per_offset(&data_type)
+        {
+            let dict_proof = match self.dictionary.as_ref() {
+                DataBlock::VariableWidth(dict)
+                    if dict.num_values > 0 && dict.bits_per_offset == expected_bits =>
+                {
+                    dict.validate_layout(&data_type).ok()
+                }
+                DataBlock::Nullable(nullable) => match nullable.data.as_ref() {
+                    DataBlock::VariableWidth(dict)
+                        if dict.num_values > 0 && dict.bits_per_offset == expected_bits =>
+                    {
+                        dict.validate_layout(&data_type).ok()
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+
+            if let Some(proof) = dict_proof {
+                let decoded = self.decode()?;
+                return match decoded {
+                    DataBlock::VariableWidth(var_block) => {
+                        Ok(var_block.into_arrow_unchecked(data_type, proof))
+                    }
+                    DataBlock::Nullable(NullableDataBlock { data, nulls, .. }) => match *data {
+                        DataBlock::VariableWidth(var_block) => {
+                            let len = var_block.num_values as usize;
+                            let validity =
+                                NullBuffer::new(BooleanBuffer::new(nulls.into_buffer(), 0, len));
+                            // SAFETY: `proof` verified that every dictionary entry is valid for
+                            // `data_type` (including UTF-8 char boundaries), `gather_variable_width`
+                            // constructed valid monotonic offsets of length `len + 1`, and
+                            // `try_fast_gather` constructed `nulls` with exact bit length `len`.
+                            Ok(unsafe {
+                                var_block
+                                    .into_arrow_builder(data_type)
+                                    .nulls(Some(validity))
+                                    .build_unchecked()
+                            })
+                        }
+                        other => NullableDataBlock {
+                            data: Box::new(other),
+                            nulls,
+                            block_info: BlockInfo::new(),
+                        }
+                        .into_arrow(data_type, validate),
+                    },
+                    other => other.into_arrow_impl(data_type, validate),
+                };
+            }
+        }
+
+        self.decode()?.into_arrow_impl(data_type, validate)
     }
 
     fn into_buffers(self) -> Vec<LanceBuffer> {
@@ -2139,6 +2985,13 @@ fn arrow_dictionary_to_data_block(arrays: &[ArrayRef], validity: Option<NullBuff
     })
 }
 
+#[derive(Clone, Copy)]
+enum DataBlockStats {
+    Eager,
+    DeferredBitWidth,
+    None,
+}
+
 enum Nullability {
     None,
     All,
@@ -2251,18 +3104,29 @@ impl DataBlock {
     }
 
     pub fn from_arrays(arrays: &[ArrayRef], num_values: u64) -> Self {
-        Self::from_arrays_impl(arrays, num_values, true)
+        Self::from_arrays_impl(arrays, num_values, DataBlockStats::Eager)
+    }
+
+    /// Build a block for a writer that may choose a layout without segment widths.
+    pub(crate) fn from_arrays_with_deferred_bit_width(
+        arrays: &[ArrayRef],
+        num_values: u64,
+    ) -> Self {
+        Self::from_arrays_impl(arrays, num_values, DataBlockStats::DeferredBitWidth)
     }
 
     /// Rewrap decoded Arrow buffers without collecting encoder statistics.
     pub(crate) fn from_decoded_array(array: ArrayRef) -> Self {
         let len = array.len() as u64;
-        Self::from_arrays_impl(&[array], len, false)
+        Self::from_arrays_impl(&[array], len, DataBlockStats::None)
     }
 
-    fn from_arrays_impl(arrays: &[ArrayRef], num_values: u64, encoding: bool) -> Self {
-        if arrays.is_empty() || num_values == 0 {
+    fn from_arrays_impl(arrays: &[ArrayRef], num_values: u64, stats: DataBlockStats) -> Self {
+        if num_values == 0 {
             return Self::AllNull(AllNullDataBlock { num_values: 0 });
+        }
+        if arrays.is_empty() {
+            return Self::AllNull(AllNullDataBlock { num_values });
         }
 
         let data_type = arrays[0].data_type();
@@ -2357,7 +3221,7 @@ impl DataBlock {
                         .iter()
                         .map(|s| s.column(child_idx).clone())
                         .collect::<Vec<_>>();
-                    children.push(Self::from_arrays_impl(&child_vec, num_values, encoding));
+                    children.push(Self::from_arrays_impl(&child_vec, num_values, stats));
                 }
 
                 // Extract validity for the struct array
@@ -2379,7 +3243,7 @@ impl DataBlock {
                     .map(|arr| arr.as_fixed_size_list().values().clone())
                     .collect::<Vec<_>>();
                 let child_block =
-                    Self::from_arrays_impl(&children, num_values * *dim as u64, encoding);
+                    Self::from_arrays_impl(&children, num_values * *dim as u64, stats);
                 Self::FixedSizeList(FixedSizeListBlock {
                     child: Box::new(child_block),
                     dimension: *dim as u64,
@@ -2399,9 +3263,12 @@ impl DataBlock {
             }
         };
 
-        // compute statistics
-        if encoding {
-            encoded.compute_stat();
+        match (stats, &mut encoded) {
+            (DataBlockStats::None, _) => {}
+            (DataBlockStats::DeferredBitWidth, Self::FixedWidth(fixed)) => {
+                fixed.compute_stat_with_deferred_bit_width();
+            }
+            _ => encoded.compute_stat(),
         }
 
         if !matches!(data_type, DataType::Dictionary(_, _)) {
@@ -2528,6 +3395,30 @@ mod tests {
     };
 
     use arrow_array::Array;
+
+    #[rstest]
+    #[case::u16(DataType::UInt16, 16)]
+    #[case::i64(DataType::Int64, 64)]
+    #[case::decimal128(DataType::Decimal128(38, 0), 128)]
+    fn test_empty_fixed_width_builder_preserves_arrow_alignment(
+        #[case] data_type: DataType,
+        #[case] bits_per_value: u64,
+    ) {
+        let block = DataBlock::FixedWidth(FixedWidthDataBlock {
+            data: LanceBuffer::reinterpret_vec(vec![0_u128]),
+            bits_per_value,
+            num_values: 1,
+            block_info: BlockInfo::new(),
+        });
+        let mut builder = DataBlockBuilder::with_capacity_estimate(0);
+        builder.append(&block, 0..0).unwrap();
+        let array = builder
+            .finish()
+            .into_arrow(data_type.clone(), true)
+            .unwrap();
+        assert_eq!(array.data_type(), &data_type);
+        assert_eq!(array.len(), 0);
+    }
 
     #[test]
     fn test_sliced_to_data_block() {
@@ -2721,6 +3612,9 @@ mod tests {
         #[case] data_type: DataType,
         #[case] offsets: Buffer,
     ) {
+        // SAFETY: the offsets are deliberately invalid. `build_unchecked` leaves validity to the
+        // caller, and the array only reaches `validate_array_data`, which must reject it before
+        // anything reads the strings.
         let array_data = unsafe {
             ArrayData::builder(data_type)
                 .len(1)
@@ -3086,8 +3980,8 @@ mod tests {
         4096 + 999 * 5,
         4096 + 999 * 5
     )]
-    // Values averaging under 1 KiB keep the estimate from the average (117 bytes x 1001 / 2)
-    #[case::utf8_small_values(DataType::Utf8, 100, 1, 100 + 999 * 5, 117 * 1001 / 2)]
+    // Two-pass variable-width dictionary gather reserves the exact selected size even for small values
+    #[case::utf8_small_values(DataType::Utf8, 100, 1, 100 + 999 * 5, 100 + 999 * 5)]
     fn test_dictionary_decode_reserves_selected_size(
         #[case] value_type: DataType,
         #[case] large_value_len: usize,
@@ -3151,6 +4045,15 @@ mod tests {
         );
         let decoded = make_array(decoded.into_arrow(DataType::Utf8, true).unwrap());
         assert_eq!(decoded.as_ref(), expected.as_ref());
+    }
+
+    #[test]
+    fn test_from_arrays_empty_arrays_preserves_row_count() {
+        let block = DataBlock::from_arrays(&[], 10);
+        match block {
+            DataBlock::AllNull(inner) => assert_eq!(inner.num_values, 10),
+            _ => panic!("expected an all-null block"),
+        }
     }
 
     #[test]
@@ -3929,5 +4832,222 @@ mod tests {
             );
             assert_eq!(&round_tripped, &array);
         }
+    }
+
+    #[test]
+    fn dictionary_utf8_single_pass_validation_preserves_partial_ref_semantics() {
+        // Dictionary entry 1 contains invalid UTF-8 (`0xff`), while entries 0 and 2 are valid UTF-8.
+        let dict = DataBlock::VariableWidth(variable_width_block(&[0, 2, 3, 6], b"ok\xffend"));
+
+        // Referencing only valid entries (0 and 2) must still succeed via fallback validation.
+        let valid_only = DataBlock::Dictionary(DictionaryDataBlock {
+            indices: FixedWidthDataBlock {
+                data: LanceBuffer::reinterpret_vec(vec![0_u32, 2, 0]),
+                bits_per_value: 32,
+                num_values: 3,
+                block_info: BlockInfo::new(),
+            },
+            dictionary: Box::new(dict.clone()),
+        });
+        let arr = make_array(valid_only.into_arrow(DataType::Utf8, true).unwrap());
+        assert_eq!(
+            arr.as_ref(),
+            &StringArray::from(vec!["ok", "end", "ok"]) as &dyn Array
+        );
+
+        // Referencing the invalid UTF-8 entry (1) must fail validation.
+        let with_invalid = DataBlock::Dictionary(DictionaryDataBlock {
+            indices: FixedWidthDataBlock {
+                data: LanceBuffer::reinterpret_vec(vec![0_u32, 1, 2]),
+                bits_per_value: 32,
+                num_values: 3,
+                block_info: BlockInfo::new(),
+            },
+            dictionary: Box::new(dict),
+        });
+        assert!(with_invalid.into_arrow(DataType::Utf8, true).is_err());
+    }
+
+    #[test]
+    fn dictionary_fast_gather_handles_fixed_widths_and_exact_small_string_capacity() {
+        // Small strings (< 1024B avg) now also reserve exact output byte capacity via 2-pass gather.
+        let small_dict = DataBlock::from_array(StringArray::from(vec!["a", "bbbb", "cc"]));
+        let decoded_var = DictionaryDataBlock {
+            indices: FixedWidthDataBlock {
+                data: LanceBuffer::reinterpret_vec(vec![1_u16, 0, 2, 1]),
+                bits_per_value: 16,
+                num_values: 4,
+                block_info: BlockInfo::new(),
+            },
+            dictionary: Box::new(small_dict),
+        }
+        .decode()
+        .unwrap();
+        let vw = decoded_var.as_variable_width_ref().unwrap();
+        assert_eq!(vw.data.as_ref(), b"bbbbaccbbbb");
+        assert_eq!(vw.data.clone().into_buffer().capacity(), 11);
+
+        // Non-power-of-two byte-aligned FixedWidth (24 bytes = 192 bits) gather.
+        let mut dict_bytes = Vec::with_capacity(48);
+        dict_bytes.extend_from_slice(&[0x11_u8; 24]);
+        dict_bytes.extend_from_slice(&[0x22_u8; 24]);
+        let fixed_24 = DictionaryDataBlock {
+            indices: FixedWidthDataBlock {
+                data: LanceBuffer::reinterpret_vec(vec![1_u8, 0, 1]),
+                bits_per_value: 8,
+                num_values: 3,
+                block_info: BlockInfo::new(),
+            },
+            dictionary: Box::new(DataBlock::FixedWidth(FixedWidthDataBlock {
+                data: LanceBuffer::from(dict_bytes),
+                bits_per_value: 192,
+                num_values: 2,
+                block_info: BlockInfo::new(),
+            })),
+        }
+        .decode()
+        .unwrap();
+        let fw = fixed_24.as_fixed_width_ref().unwrap();
+        assert_eq!(fw.num_values, 3);
+        assert_eq!(&fw.data[0..24], &[0x22_u8; 24]);
+        assert_eq!(&fw.data[24..48], &[0x11_u8; 24]);
+        assert_eq!(&fw.data[48..72], &[0x22_u8; 24]);
+    }
+
+    #[rstest]
+    #[case::unaligned_dim_7_with_nulls(7, true)]
+    #[case::unaligned_dim_3_all_valid(3, false)]
+    #[case::byte_aligned_dim_8_with_nulls(8, true)]
+    #[case::wide_unaligned_dim_65_with_nulls(65, true)]
+    fn dictionary_fast_gather_fixed_size_list(#[case] dim: i32, #[case] include_null_items: bool) {
+        let dict_entries = 24usize;
+        let child_values: Vec<Option<f32>> = (0..(dict_entries * dim as usize))
+            .map(|i| {
+                let entry = i / dim as usize;
+                if include_null_items && (entry == 0 || i % 11 == 3) {
+                    None
+                } else {
+                    Some((i as f32) * 0.25 - 3.0)
+                }
+            })
+            .collect();
+        let child_arr = Arc::new(arrow_array::Float32Array::from(child_values)) as ArrayRef;
+        let item_field = Arc::new(Field::new("item", DataType::Float32, true));
+        let dict_fsl =
+            arrow_array::FixedSizeListArray::try_new(item_field.clone(), dim, child_arr, None)
+                .unwrap();
+        let keys: Vec<u16> = (0..130)
+            .map(|i| ((i * 17 + 5) % dict_entries) as u16)
+            .collect();
+        let expected = arrow_select::take::take(
+            &dict_fsl,
+            &arrow_array::UInt16Array::from(keys.clone()),
+            None,
+        )
+        .unwrap();
+
+        let decoded = DictionaryDataBlock {
+            indices: FixedWidthDataBlock {
+                data: LanceBuffer::reinterpret_vec(keys),
+                bits_per_value: 16,
+                num_values: 130,
+                block_info: BlockInfo::new(),
+            },
+            dictionary: Box::new(DataBlock::from_array(dict_fsl.clone())),
+        }
+        .decode()
+        .unwrap();
+        let actual = make_array(
+            decoded
+                .into_arrow(DataType::FixedSizeList(item_field, dim), true)
+                .unwrap(),
+        );
+        assert_eq!(actual.as_ref(), expected.as_ref());
+
+        // Out-of-bounds index must fail with CorruptFile and descriptive context.
+        let oob = DictionaryDataBlock {
+            indices: FixedWidthDataBlock {
+                data: LanceBuffer::reinterpret_vec(vec![0_u16, dict_entries as u16]),
+                bits_per_value: 16,
+                num_values: 2,
+                block_info: BlockInfo::new(),
+            },
+            dictionary: Box::new(DataBlock::from_array(dict_fsl)),
+        }
+        .decode()
+        .unwrap_err();
+        assert!(matches!(oob, Error::CorruptFile { .. }));
+        assert!(oob.to_string().contains("cannot append selection"));
+    }
+
+    #[test]
+    fn dictionary_fast_gather_nested_fsl_and_all_null_leaf() {
+        let inner_field = Arc::new(Field::new("item", DataType::Int32, true));
+        let inner = arrow_array::FixedSizeListArray::try_new(
+            inner_field.clone(),
+            3,
+            Arc::new(arrow_array::Int32Array::from(vec![
+                Some(1),
+                None,
+                Some(3),
+                Some(4),
+                Some(5),
+                Some(6),
+                None,
+                None,
+                None,
+                Some(10),
+                Some(11),
+                None,
+            ])),
+            None,
+        )
+        .unwrap();
+        let outer_field = Arc::new(Field::new(
+            "item",
+            DataType::FixedSizeList(inner_field, 3),
+            false,
+        ));
+        let outer =
+            arrow_array::FixedSizeListArray::try_new(outer_field.clone(), 2, Arc::new(inner), None)
+                .unwrap();
+        let keys = vec![1_u8, 0, 1, 0, 1];
+        let expected =
+            arrow_select::take::take(&outer, &UInt8Array::from(keys.clone()), None).unwrap();
+        let decoded = DictionaryDataBlock {
+            indices: FixedWidthDataBlock {
+                data: LanceBuffer::reinterpret_vec(keys.clone()),
+                bits_per_value: 8,
+                num_values: keys.len() as u64,
+                block_info: BlockInfo::new(),
+            },
+            dictionary: Box::new(DataBlock::from_array(outer)),
+        }
+        .decode()
+        .unwrap();
+        let actual = make_array(
+            decoded
+                .into_arrow(DataType::FixedSizeList(outer_field, 2), true)
+                .unwrap(),
+        );
+        assert_eq!(actual.as_ref(), expected.as_ref());
+
+        // Constant-null FixedSizeList dictionary (AllNull leaf).
+        let all_null_dict = DataBlock::FixedSizeList(super::FixedSizeListBlock {
+            child: Box::new(DataBlock::AllNull(AllNullDataBlock { num_values: 14 })),
+            dimension: 7,
+        });
+        let decoded_null = DictionaryDataBlock {
+            indices: FixedWidthDataBlock {
+                data: LanceBuffer::reinterpret_vec(vec![1_u8, 0, 1]),
+                bits_per_value: 8,
+                num_values: 3,
+                block_info: BlockInfo::new(),
+            },
+            dictionary: Box::new(all_null_dict),
+        }
+        .decode()
+        .unwrap();
+        assert_eq!(decoded_null.num_values(), 3);
     }
 }
