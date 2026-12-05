@@ -944,8 +944,19 @@
     $("[data-lc-save-card]").hidden = !card.collectible;
 
     $("[data-lc-linkedin]").href = "https://www.linkedin.com/sharing/share-offsite/?url=" + encodeURIComponent(url);
-    $("[data-lc-changes-link]").hidden = !card.commits;
-    $("[data-lc-changes-link]").textContent = "See " + (card.commits === 1 ? "their change" : "all " + card.commits + " changes") + " ↓";
+    // their GitHub profile; without a known account, a jump to their changes below
+    var link = $("[data-lc-changes-link]");
+    link.hidden = !card.login && !card.commits;
+    if (card.login) {
+      link.href = "https://github.com/" + encodeURIComponent(card.login);
+      link.target = "_blank";
+      link.rel = "noopener";
+      link.textContent = "@" + card.login + " on GitHub ↗";
+    } else {
+      link.href = "#changes";
+      link.removeAttribute("target");
+      link.textContent = "See " + (card.commits === 1 ? "their change" : "all " + card.commits + " changes") + " ↓";
+    }
     $("[data-lc-changes-title]").textContent = card.commits > card.changes.length
       ? "Latest " + card.changes.length + " of " + card.commits + " changes"
       : !card.commits ? "No commits: they contribute outside the codebase"
@@ -964,12 +975,6 @@
       li.appendChild(el("span", "lc-mono lc-dim", c.g || c.r || "unreleased"));
       ol.appendChild(li);
     });
-    var profile = $("[data-lc-profile]");
-    profile.hidden = !card.login;
-    if (card.login) {
-      profile.href = "https://github.com/" + encodeURIComponent(card.login);
-      profile.textContent = "@" + card.login + " on GitHub ↗";
-    }
     var more = $("[data-lc-changes-more]");
     more.hidden = !card.login || !card.commits;
     if (card.login) {
@@ -1023,6 +1028,7 @@
       stage.style.setProperty("--ry", "0deg");
     });
     $("[data-lc-changes-link]").addEventListener("click", function (e) {
+      if (current && current.login) return;   // their GitHub profile
       e.preventDefault();
       $("#changes").scrollIntoView({ behavior: "smooth" });
     });
