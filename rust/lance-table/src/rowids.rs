@@ -433,7 +433,18 @@ impl RowIdSequence {
     }
 
     /// Delete row ids by position.
+    ///
+    /// Positions must be nondecreasing. They are validated before any segment is
+    /// modified, so an unsorted input leaves the sequence unchanged.
     pub fn mask(&mut self, positions: impl IntoIterator<Item = u32>) -> Result<()> {
+        let positions = positions.into_iter().collect::<Vec<_>>();
+        if let Some(pair) = positions.windows(2).find(|pair| pair[0] > pair[1]) {
+            return Err(Error::invalid_input(format!(
+                "row positions must be sorted in ascending order, but {} follows {}",
+                pair[1], pair[0]
+            )));
+        }
+
         let mut local_positions = Vec::new();
         let mut positions_iter = positions.into_iter();
         let mut curr_position = positions_iter.next();
@@ -447,6 +458,7 @@ impl RowIdSequence {
                 if position >= cutoff {
                     break;
                 }
+                debug_assert!(position >= offset);
                 local_positions.push(position - offset);
                 curr_position = positions_iter.next();
             }
@@ -1756,6 +1768,24 @@ mod test {
             U64Segment::Array(vec![35].into()),
         ]);
         assert_eq!(sequence, expected);
+
+        // A decrease within one segment is rejected: both positions fit the
+        // segment, but the segment would consume them out of order.
+        let original = RowIdSequence(vec![U64Segment::Range(0..5)]);
+        let mut sequence = original.clone();
+        let error = sequence.mask([3, 1]).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("sorted"), "{error}");
+        assert_eq!(sequence, original);
+
+        // A decrease that only shows up in a later segment is detected before any
+        // segment is modified.
+        let original = RowIdSequence(vec![U64Segment::Range(0..5), U64Segment::Range(20..25)]);
+        let mut sequence = original.clone();
+        let error = sequence.mask([2, 7, 1]).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("sorted"), "{error}");
+        assert_eq!(sequence, original);
     }
 
     #[test]
