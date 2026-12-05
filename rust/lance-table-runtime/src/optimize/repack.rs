@@ -444,7 +444,8 @@ pub(super) async fn commit_repacked_files(
     .transaction_properties(options.transaction_properties.clone())
     .build();
     // Like a rewrite's, a repack result can be retried after an ambiguous
-    // success, so its files are left for cleanup rather than deleted here.
+    // success, so this layer leaves its files for GC; `commit_fresh_compaction`
+    // deletes those of a call that produced them.
     let commit_stage = stages.start("commit");
     *dataset = publish_compaction(
         &base,

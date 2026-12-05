@@ -1103,11 +1103,15 @@ async fn test_distributed_compact_concurrent_delete_no_resurrection() {
     );
 }
 /// Once `commit_compaction` reaches the Rewrite commit, its input may be a
-/// replay of a result whose earlier commit landed ambiguously. A failure on
-/// this call must therefore leave data files for GC instead of deleting
-/// files that an existing version may reference.
+/// replay of a result whose earlier commit landed ambiguously, so a failure
+/// must leave data files for GC instead of deleting files that an existing
+/// version may reference. `compact_files` produced its own files, so a commit
+/// verified not to have landed reclaims them.
+#[rstest]
+#[case::in_process(true)]
+#[case::replayed(false)]
 #[tokio::test]
-async fn test_commit_compaction_leaves_data_for_gc_on_commit_failure() {
+async fn test_compaction_data_files_after_commit_failure(#[case] in_process: bool) {
     use crate::dataset::builder::DatasetBuilder;
     use crate::utils::test::FailingProxyStore;
     use lance_io::object_store::ObjectStoreParams;
@@ -1165,19 +1169,41 @@ async fn test_commit_compaction_leaves_data_for_gc_on_commit_failure() {
         target_rows_per_fragment: 1000,
         ..Default::default()
     };
-    let result = compact_files(&mut dataset, options, None).await;
+    let result = if in_process {
+        compact_files(&mut dataset, options, None).await
+    } else {
+        let results = execute_compaction_plan(&dataset, &options).await;
+        commit_compaction(
+            &mut dataset,
+            results,
+            Arc::new(DatasetIndexRemapperOptions::default()),
+            &options,
+        )
+        .await
+    };
     assert!(
         result.is_err(),
         "Compaction should fail when transaction commit fails"
     );
 
-    assert!(
-        count_data_files_in(test_uri) > baseline_files,
-        "Compaction data files should be retained for GC after the Rewrite commit fails"
-    );
+    if in_process {
+        assert_eq!(
+            count_data_files_in(test_uri),
+            baseline_files,
+            "Files written by the failed in-process compaction should be reclaimed"
+        );
+    } else {
+        assert!(
+            count_data_files_in(test_uri) > baseline_files,
+            "Replayable data files should be retained for GC after the Rewrite commit fails"
+        );
+    }
 }
+#[rstest]
+#[case::in_process(true)]
+#[case::replayed(false)]
 #[tokio::test]
-async fn test_commit_compaction_leaves_blob_v2_sidecars_for_gc_on_commit_failure() {
+async fn test_compaction_blob_v2_sidecars_after_commit_failure(#[case] in_process: bool) {
     use crate::BlobArrayBuilder;
     use crate::dataset::builder::DatasetBuilder;
     use crate::utils::test::FailingProxyStore;
@@ -1244,16 +1270,35 @@ async fn test_commit_compaction_leaves_blob_v2_sidecars_for_gc_on_commit_failure
         target_rows_per_fragment: 1000,
         ..Default::default()
     };
-    let result = compact_files(&mut dataset, options, None).await;
+    let result = if in_process {
+        compact_files(&mut dataset, options, None).await
+    } else {
+        let results = execute_compaction_plan(&dataset, &options).await;
+        commit_compaction(
+            &mut dataset,
+            results,
+            Arc::new(DatasetIndexRemapperOptions::default()),
+            &options,
+        )
+        .await
+    };
     assert!(
         result.is_err(),
         "Compaction should fail when transaction commit fails"
     );
 
-    assert!(
-        count_data_files_in(test_uri) > baseline_files,
-        "Blob v2 sidecars should be retained for GC after the Rewrite commit fails"
-    );
+    if in_process {
+        assert_eq!(
+            count_data_files_in(test_uri),
+            baseline_files,
+            "Files and blob v2 sidecars of the failed in-process compaction should be reclaimed"
+        );
+    } else {
+        assert!(
+            count_data_files_in(test_uri) > baseline_files,
+            "Blob v2 sidecars should be retained for GC after the Rewrite commit fails"
+        );
+    }
 }
 
 /// A small dataset with one BTree index and four fragments, so that an eager
@@ -1332,6 +1377,7 @@ async fn test_delete_conflict_reclaims_remapped_index_dir() {
     let mut dataset = reclaim_fixture(uri, handler.clone()).await;
     let before = index_dir_names(&dataset).await;
     assert_eq!(before.len(), 1);
+    let files_before = list_data_files(uri);
 
     handler.arm(&dataset, vec![Race::Delete]);
     let error = compact_files(&mut dataset, reclaim_options(), None)
@@ -1353,6 +1399,11 @@ async fn test_delete_conflict_reclaims_remapped_index_dir() {
         before,
         "the remapped directory of the rejected rewrite must be reclaimed, \
          and the original index directory must survive"
+    );
+    assert_eq!(
+        list_data_files(uri),
+        files_before,
+        "the data files of the rejected rewrite must be reclaimed"
     );
     assert_indexed_query_matches(uri, "i >= 20 AND i < 40").await;
 }
@@ -1969,6 +2020,7 @@ async fn test_foreign_rewrite_retry_preserves_dirs_after_absent_conflict() {
     let handler = Arc::new(RaceBeforeRewrite::default());
     let mut dataset = reclaim_fixture(uri, handler.clone()).await;
     let before = index_dir_names(&dataset).await;
+    let files_before = list_data_files(uri);
 
     handler.arm(&dataset, vec![Race::ConflictWithoutWrite, Race::Delete]);
     let error = compact_files(&mut dataset, reclaim_options(), None)
@@ -1985,5 +2037,9 @@ async fn test_foreign_rewrite_retry_preserves_dirs_after_absent_conflict() {
     assert!(
         after.is_superset(&before) && after.len() == before.len() + 1,
         "the unresolved first attempt must keep its index directory"
+    );
+    assert!(
+        list_data_files(uri).len() > files_before.len(),
+        "the unresolved first attempt must keep its data files"
     );
 }

@@ -155,13 +155,5 @@ pub async fn execute_compaction_plan_with_stages(
         .try_collect()
         .await?;
     execution_stage.complete();
-    commit::commit_compaction_inner(
-        table,
-        results,
-        options,
-        hooks,
-        stages,
-        &mut Default::default(),
-    )
-    .await
+    commit::commit_fresh_compaction(table, results, options, hooks, stages).await
 }

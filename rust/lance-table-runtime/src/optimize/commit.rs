@@ -4,8 +4,10 @@
 //! Compaction commit coordination, index remapping, and fragment publication.
 //!
 //! Committing any subset of completed tasks is valid. Once the rewrite commit
-//! is attempted, failures leave staged files for dataset GC because an
-//! ambiguous success may already reference them. Tests live in
+//! is attempted, failures of [`commit_compaction_inner`] leave staged files
+//! for dataset GC because a replayed result may already be referenced by an
+//! earlier, ambiguous commit. [`commit_fresh_compaction`] is the exception for
+//! results produced by the same call. Tests live in
 //! `optimize/tests/commit.rs` and `optimize/tests/frag_reuse.rs`.
 
 use std::borrow::Cow;
@@ -23,6 +25,7 @@ use crate::commit::{ManifestPublication, ReclaimOnLoss};
 use crate::frag_reuse::{
     build_new_frag_reuse_index, frag_reuse_entry_appending, normalize_source_fragments,
 };
+use crate::write::cleanup_data_fragments;
 use crate::{CommitBuilder, Table};
 use lance_core::memory::{ObservedOperation, OperationScope, StageReporter};
 use lance_core::utils::row_addr_remap::{GroupInput, RowAddrRemap};
@@ -263,6 +266,61 @@ pub async fn commit_compaction_with_outcome(
             repack: publication.repack,
         })
     })
+}
+
+/// Commit results that the caller produced in this same call, and delete
+/// their data files when the commit is verified not to have landed.
+///
+/// Unlike a serialized [`RewriteResult`] replayed through
+/// [`commit_compaction_with_outcome`], these files have fresh paths that no
+/// earlier commit can reference, so `NotPublished` proves they are orphans.
+/// Each phase is judged on its own: a landed rewrite keeps its files even if
+/// the repack that followed it was lost. Any other outcome leaves the files
+/// for dataset GC.
+pub(super) async fn commit_fresh_compaction(
+    dataset: &mut Table,
+    completed_tasks: Vec<RewriteResult>,
+    options: &CompactionOptions,
+    hooks: &CompactionHooks<'_>,
+    stages: &StageReporter,
+) -> Result<CompactionMetrics> {
+    // The commit consumes the results, so keep only what cleanup needs.
+    let staged = |files: &[lance_table::format::DataFile], id: u64| Fragment {
+        files: files.to_vec(),
+        ..Fragment::new(id)
+    };
+    let rewritten: Vec<Fragment> = completed_tasks
+        .iter()
+        .flat_map(|task| &task.new_fragments)
+        .map(|fragment| staged(&fragment.files, fragment.id))
+        .collect();
+    let repacked: Vec<Fragment> = completed_tasks
+        .iter()
+        .filter_map(|task| task.repacked_files.as_ref())
+        .map(|repack| staged(&repack.files, repack.fragment_id))
+        .collect();
+    let store = dataset.state.object_store.clone();
+    let base = dataset.state.base.clone();
+
+    let mut publication = CompactionPublication::default();
+    let result = commit_compaction_inner(
+        dataset,
+        completed_tasks,
+        options,
+        hooks,
+        stages,
+        &mut publication,
+    )
+    .await;
+    if result.is_err() {
+        if publication.rewrite == CompactionPhaseOutcome::NotPublished {
+            cleanup_data_fragments(&store, &base, None, &rewritten).await;
+        }
+        if publication.repack == CompactionPhaseOutcome::NotPublished {
+            cleanup_data_fragments(&store, &base, None, &repacked).await;
+        }
+    }
+    result
 }
 
 pub(super) async fn commit_compaction_inner(
@@ -782,9 +840,11 @@ async fn commit_rewrites(
         Err(e) => {
             // RewriteResult is serializable and may be retried after an earlier
             // ambiguous success. A conflict on this call therefore does not prove
-            // that the rewritten files are unreferenced. Leave them for dataset GC.
+            // that the rewritten files are unreferenced, so this layer leaves them
+            // for dataset GC. `commit_fresh_compaction` reclaims them for results
+            // produced by the same call.
             log::warn!(
-                "Compaction commit failed; leaving {} rewritten fragment(s) in place for GC: {}",
+                "Compaction commit failed for {} rewritten fragment(s): {}",
                 new_fragment_count,
                 e
             );
