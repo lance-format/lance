@@ -3329,6 +3329,82 @@ mod tests {
         assert!(err.to_string().contains("IVF_RQ num_bits"), "{err}");
     }
 
+    /// Reads of the dataset's store between the start and end of the
+    /// `train_quantizer` stage.
+    #[derive(Debug, Default)]
+    struct TrainQuantizerReads {
+        tracker: lance_io::utils::tracking_store::IOTracker,
+        read_iops: std::sync::Mutex<Option<u64>>,
+    }
+
+    #[async_trait::async_trait]
+    impl IndexBuildProgress for TrainQuantizerReads {
+        async fn stage_start(&self, stage: &str, _: Option<u64>, _: &str) -> Result<()> {
+            if stage == "train_quantizer" {
+                let _ = self.tracker.incremental_stats();
+            }
+            Ok(())
+        }
+
+        async fn stage_progress(&self, _: &str, _: u64) -> Result<()> {
+            Ok(())
+        }
+
+        async fn stage_complete(&self, stage: &str) -> Result<()> {
+            if stage == "train_quantizer" {
+                let reads = self.tracker.incremental_stats().read_iops;
+                *self.read_iops.lock().unwrap() = Some(reads);
+            }
+            Ok(())
+        }
+    }
+
+    /// With a supplied PQ codebook, training the quantizer needs no data, so
+    /// the `train_quantizer` stage must not read the dataset to sample it.
+    #[tokio::test]
+    async fn test_pq_build_with_codebook_does_not_sample_training_data() {
+        const DIM: usize = 8;
+        let dataset = lance_datagen::gen_batch()
+            .col(
+                "vector",
+                array::rand_vec::<Float32Type>((DIM as u32).into()),
+            )
+            .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(1024))
+            .await
+            .unwrap();
+
+        let centroids =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0; DIM]), DIM as i32)
+                .unwrap();
+        let ivf = IvfBuildParams::try_with_centroids(1, Arc::new(centroids)).unwrap();
+        let codebook = Arc::new(Float32Array::from(vec![0.0; 16 * DIM]));
+        let pq = PQBuildParams::with_codebook(2, 4, codebook);
+        let params = VectorIndexParams::with_ivf_pq_params(MetricType::L2, ivf, pq);
+
+        let progress = Arc::new(TrainQuantizerReads {
+            tracker: dataset
+                .table_state
+                .object_store
+                .as_ref()
+                .io_tracker()
+                .clone(),
+            ..Default::default()
+        });
+        build_vector_index(
+            &dataset,
+            "vector",
+            "vector_idx",
+            Uuid::new_v4(),
+            &params,
+            None,
+            progress.clone(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(*progress.read_iops.lock().unwrap(), Some(0));
+    }
+
     #[rstest::rstest]
     #[case::ivf_pq(false)]
     #[case::ivf_hnsw_pq(true)]
