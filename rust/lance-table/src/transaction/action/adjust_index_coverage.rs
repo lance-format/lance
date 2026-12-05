@@ -298,6 +298,8 @@ mod tests {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 }),
                 adjust(segment.uuid, "by_a", vec![Ref::Local(0)], vec![]),
@@ -438,6 +440,8 @@ mod tests {
             base: None,
             created_at: None,
             dataset_version: None,
+            clustering_id: None,
+            metadata: Default::default(),
             data_change: false,
         })
     }

@@ -87,6 +87,8 @@ mod tests {
             row_id_meta: None,
             last_updated_at_version_meta: None,
             created_at_version_meta: None,
+            clustering_id: None,
+            metadata: Default::default(),
             data_change: true,
         })
     }
@@ -165,6 +167,8 @@ mod tests {
                 row_id_meta: Some(row_id_meta(1000..1010)),
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
+                clustering_id: None,
+                metadata: Default::default(),
                 data_change: true,
             })],
         )
@@ -195,6 +199,8 @@ mod tests {
                 row_id_meta: Some(row_id_meta(1000..1010)),
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
+                clustering_id: None,
+                metadata: Default::default(),
                 data_change: true,
             })],
         )
@@ -236,6 +242,8 @@ mod tests {
             row_id_meta: Some(RowIdMeta::Inline(write_row_ids(&sequence).into())),
             last_updated_at_version_meta: None,
             created_at_version_meta: None,
+            clustering_id: None,
+            metadata: Default::default(),
             data_change: true,
         })
     }

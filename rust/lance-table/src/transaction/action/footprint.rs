@@ -1148,6 +1148,8 @@ mod tests {
             row_id_meta: None,
             last_updated_at_version_meta: None,
             created_at_version_meta: None,
+            clustering_id: None,
+            metadata: Default::default(),
             data_change: true,
         })
     }
@@ -1161,6 +1163,8 @@ mod tests {
             row_id_meta: Some(RowIdMeta::Column),
             last_updated_at_version_meta: None,
             created_at_version_meta: None,
+            clustering_id: None,
+            metadata: Default::default(),
             data_change: true,
         })
     }
@@ -1174,6 +1178,8 @@ mod tests {
             )),
             last_updated_at_version_meta: None,
             created_at_version_meta: None,
+            clustering_id: None,
+            metadata: Default::default(),
             data_change: true,
         })
     }
