@@ -584,9 +584,9 @@ impl MergeInsertJob {
                         if !versions::writes_blob_v2(write_version) {
                             return Err(error);
                         }
-                        // Match legacy Blob list items to the target's logical v2
-                        // shape while retaining its field IDs. The original byte
-                        // arrays are converted by the Blob v2 writer.
+                        // Promote Blob items for projection while retaining the
+                        // target's list tags and field IDs. The Blob v2 writer
+                        // converts the original byte arrays.
                         let source =
                             lance_core::datatypes::Schema::try_from(write_schema.as_ref())?;
                         let (source, target) =

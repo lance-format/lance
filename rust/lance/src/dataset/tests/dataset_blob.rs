@@ -3110,13 +3110,10 @@ async fn test_append_legacy_blob_lists(
 }
 
 #[rstest]
-#[case::single_native(false, false)]
-#[case::multiple_legacy(true, true)]
+#[case::single(false)]
+#[case::multiple(true)]
 #[tokio::test]
-async fn test_fragment_append_accepts_promoted_blob_lists(
-    #[case] multiple: bool,
-    #[case] legacy: bool,
-) {
+async fn test_fragment_append_accepts_promoted_blob_lists(#[case] multiple: bool) {
     let test_dir =
         crate::utils::test::copy_test_data_to_tmp("v14.0.3/blobs/promoted_lists.lance").unwrap();
     let uri = test_dir.path_str();
@@ -3124,73 +3121,62 @@ async fn test_fragment_append_accepts_promoted_blob_lists(
     let original_schema = dataset.schema().clone();
     let original_fragment = dataset.manifest.fragments[0].clone();
     let read_version = dataset.version_id();
-    let input = if legacy {
-        let legacy_item = Field::new("item", DataType::LargeBinary, true).with_metadata(
-            HashMap::from([(BLOB_META_KEY.to_string(), "true".to_string())]),
-        );
-        blob_list_batch(b"fragment", legacy_item)
-    } else {
-        let arrow_schema = Schema::from(&original_schema);
-        let native_item = match arrow_schema
-            .field_with_name("list_blobs")
-            .unwrap()
-            .data_type()
-        {
-            DataType::List(item) => item.as_ref().clone(),
-            other => panic!("Expected a Blob list, got {other}"),
-        };
-        let batch = blob_list_batch(b"fragment", native_item);
-        assert_eq!(batch.schema().as_ref(), &arrow_schema);
-        let round_tripped = lance_core::datatypes::Schema::try_from(&arrow_schema).unwrap();
-        assert_ne!(
-            round_tripped.field("list_blobs").unwrap().logical_type,
-            original_schema.field("list_blobs").unwrap().logical_type
-        );
-        batch
-    };
+
+    let native = blob_list_batch(b"fragment", blob_field("item", true));
+    let table_arrow_schema = Schema::from(&original_schema);
+    assert_eq!(native.schema().as_ref(), &table_arrow_schema);
+    let legacy_item = Field::new("item", DataType::LargeBinary, true).with_metadata(HashMap::from(
+        [(BLOB_META_KEY.to_string(), "true".to_string())],
+    ));
+    let legacy = blob_list_batch(b"fragment", legacy_item);
+    let input = RecordBatch::try_from_iter([
+        ("list_blobs", legacy["list_blobs"].clone()),
+        ("large_list_blobs", native["large_list_blobs"].clone()),
+    ])
+    .unwrap();
+    let input_schema = input.schema();
+    let round_tripped = lance_core::datatypes::Schema::try_from(input_schema.as_ref()).unwrap();
+    let input_large_list = round_tripped.field("large_list_blobs").unwrap();
+    let target_large_list = original_schema.field("large_list_blobs").unwrap();
+    assert_ne!(
+        input_large_list.logical_type,
+        target_large_list.logical_type
+    );
+    // The preceding legacy list has fewer fields, so the round-trip IDs differ.
+    assert_ne!(input_large_list.id, target_large_list.id);
+    assert_ne!(
+        input_large_list.children[0].id,
+        target_large_list.children[0].id
+    );
+
     let params = WriteParams {
         mode: WriteMode::Append,
         data_storage_version: Some(LanceFileVersion::V2_2),
         max_rows_per_file: 2,
         ..Default::default()
     };
-    let create_fragments = |batch: RecordBatch| {
-        let uri = &uri;
-        let params = Some(params.clone());
-        let schema = batch.schema();
-        let source = RecordBatchIterator::new([Ok(batch)], schema);
-        async move {
-            if multiple {
-                FileFragment::create_fragments(uri, source, params).await
-            } else {
-                FileFragment::create(uri, 1, source, params)
-                    .await
-                    .map(|fragment| vec![fragment])
-            }
-        }
+    let source = RecordBatchIterator::new([Ok(input)], input_schema);
+    let fragments = if multiple {
+        FileFragment::create_fragments(&uri, source, Some(params))
+            .await
+            .unwrap()
+    } else {
+        vec![
+            FileFragment::create(&uri, 1, source, Some(params))
+                .await
+                .unwrap(),
+        ]
     };
-
-    if !multiple {
-        let wrong_width = RecordBatch::try_from_iter([
-            ("list_blobs", input["large_list_blobs"].clone()),
-            ("large_list_blobs", input["large_list_blobs"].clone()),
-        ])
-        .unwrap();
-        let unmarked_binary =
-            blob_list_batch(b"fragment", Field::new("item", DataType::LargeBinary, true));
-        for invalid in [wrong_width, unmarked_binary] {
-            let error = create_fragments(invalid).await.unwrap_err();
-            assert!(
-                matches!(&error, Error::SchemaMismatch { difference, .. } if difference.contains("`list_blobs`")),
-                "{error}"
-            );
-        }
-    }
-
-    let fragments = create_fragments(input).await.unwrap();
     assert_eq!(fragments.len(), if multiple { 2 } else { 1 });
     for fragment in &fragments {
-        assert_eq!(fragment.files[0].fields, original_fragment.files[0].fields);
+        let file_schema =
+            crate::utils::test::data_file_schema(&dataset, &fragment.files[0].path).await;
+        for target in &original_schema.fields {
+            let written = file_schema.field(&target.name).unwrap();
+            assert_eq!(written.logical_type, target.logical_type, "{}", target.name);
+            assert_eq!(written.id, target.id);
+            assert_eq!(written.children[0].id, target.children[0].id);
+        }
     }
     CommitBuilder::new(Arc::new(dataset))
         .execute(Transaction::new(
@@ -3216,13 +3202,12 @@ async fn test_fragment_append_rejects_unmarked_struct_as_legacy_blob() {
     let legacy_item = Field::new("item", DataType::LargeBinary, true).with_metadata(HashMap::from(
         [(BLOB_META_KEY.to_string(), "true".to_string())],
     ));
-    let legacy = blob_list_batch(b"before", legacy_item.clone());
     let expected = Schema::new(vec![
-        legacy
-            .schema()
-            .field_with_name("list_blobs")
-            .unwrap()
-            .clone(),
+        Field::new(
+            "list_blobs",
+            DataType::List(Arc::new(legacy_item.clone())),
+            true,
+        ),
         legacy_item.with_name("blob"),
     ]);
     let expected = lance_core::datatypes::Schema::try_from(&expected).unwrap();

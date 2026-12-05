@@ -1453,8 +1453,8 @@ impl MergeInsertJob {
     /// Check if the merge insert operation can use the fast path (create_plan).
     ///
     /// The fast path is available when:
-    /// - `when_matched` is `UpdateAll`, `UpdateIf`, `UpdateIfExpr`, `Fail`, `Delete`, or `DoNothing`
-    /// - The planner selects a join without a scalar-index probe
+    /// - `when_matched` is `UpdateAll`, `UpdateIf`, `Fail`, `Delete`, or `DoNothing`
+    /// - Either `use_index` is false OR there's no scalar index on the join key
     /// - The source schema is either (a) the full dataset schema, or (b) a
     ///   subset of it (partial-schema upsert), or (c) just the key columns for
     ///   delete-only operations
@@ -1471,8 +1471,9 @@ impl MergeInsertJob {
         let version = self.params.write_version(&self.dataset);
         let options = SchemaCompareOptions {
             compare_metadata: false,
-            // Merge columns match by name and accept nullable source fields.
+            // Allow nullable source fields for non-nullable targets.
             compare_nullability: NullabilityComparison::Ignore,
+            // Allow columns to be in a different order; they will be matched by name.
             ignore_field_order: true,
             ..Default::default()
         };
@@ -1503,8 +1504,6 @@ impl MergeInsertJob {
             {
                 let (source, target) =
                     blob_write_comparison_schemas(&lance_schema, full_schema, version)?;
-                // Use the normalized schemas for mismatched columns whose input
-                // contains Blobs. Compare the remaining columns as supplied.
                 mismatches.into_iter().all(|field| {
                     let (source, target) = if subtree_has_blob(field) {
                         (source.field(&field.name), target.field(&field.name))
