@@ -3866,7 +3866,7 @@ impl Dataset {
             .await?;
 
         let preserves_nullability =
-            !schema_evolution::merge_introduces_required_field(self.schema(), &new_schema);
+            !lance_table::transaction::merge_introduces_required_field(self.schema(), &new_schema);
         let transaction = Transaction::new(
             self.manifest.version,
             Operation::Merge {
