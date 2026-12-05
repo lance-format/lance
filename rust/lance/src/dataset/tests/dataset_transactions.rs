@@ -1196,6 +1196,9 @@ async fn test_historical_inline_transaction_reuses_manifest_size() {
         .filter(|r| r.method == "head" && r.path == path)
         .count();
     assert_eq!(heads, 1, "{:?}", stats.requests);
+
+    let historical = ds.checkout_version(2).await.unwrap();
+    assert!(historical.manifest().transaction_section.is_some());
 }
 
 #[tokio::test]

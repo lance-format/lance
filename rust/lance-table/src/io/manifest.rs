@@ -90,18 +90,28 @@ async fn read_manifest_proto_with_length(
         start: initial_start,
         end: file_size,
     };
-    let buf = object_store.read_range(path, range).await?;
+    let buf = match object_store.read_range(path, range).await {
+        // A severely oversized hint may place the range start at or past EOF.
+        Err(object_store::Error::Generic { .. }) if known_size.is_some() => {
+            return Box::pin(read_manifest_proto_with_length(object_store, path, None)).await;
+        }
+        result => result?,
+    };
 
-    // In case of corruption, the known_size might be wrong. We can retry without
-    // the size to be more robust.
-    if (buf.len() < 16 || !buf.ends_with(MAGIC)) && known_size.is_some() {
+    // A bounded read can be clipped at EOF while still ending in a valid footer.
+    let expected_tail_len = file_size - initial_start;
+    let has_expected_tail_len = buf.len() as u64 == expected_tail_len;
+    if (!has_expected_tail_len || !buf.ends_with(MAGIC)) && known_size.is_some() {
         return Box::pin(read_manifest_proto_with_length(object_store, path, None)).await;
     }
 
-    if buf.len() < 16 {
+    if !has_expected_tail_len {
         return Err(Error::corrupt_file(
             path.clone(),
-            "Invalid format: file size is smaller than 16 bytes".to_string(),
+            format!(
+                "Invalid format: manifest tail read returned {} bytes, expected {expected_tail_len}",
+                buf.len()
+            ),
         ));
     }
     if !buf.ends_with(MAGIC) {
@@ -214,6 +224,25 @@ pub async fn read_manifest(
 }
 
 /// Read a manifest and return the object size used to decode its footer.
+///
+/// The caller can reuse the size for subsequent reads of the same object. If
+/// the tail read invalidates the size hint, this retries with a fresh size.
+///
+/// # Example
+///
+/// ```no_run
+/// # async fn example() -> lance_core::Result<()> {
+/// use lance_io::object_store::ObjectStore;
+/// use lance_table::io::manifest::read_manifest_with_size;
+/// use object_store::path::Path;
+///
+/// let store = ObjectStore::local();
+/// let path = Path::from_absolute_path("/data/table/_versions/1.manifest")?;
+/// let (manifest, size) = read_manifest_with_size(&store, &path, None).await?;
+/// let reader = store.open_with_size_u64(&path, size).await?;
+/// # Ok(())
+/// # }
+/// ```
 pub async fn read_manifest_with_size(
     object_store: &ObjectStore,
     path: &Path,
@@ -695,23 +724,25 @@ mod test {
         store.delete(&path).await.unwrap();
     }
 
+    #[rstest]
+    #[case::undersized(-1)]
+    #[case::oversized(1)]
+    #[case::tail_starts_at_eof(64 * 1024)]
     #[tokio::test]
-    async fn test_read_manifest_proto_retries_stale_known_size() {
-        let (store, path, manifest) = write_test_manifest(1000, 1000).await;
-        let expected = pb::Manifest::from(&manifest);
+    async fn test_read_manifest_retries_stale_known_size(#[case] size_delta: i64) {
+        // With a chunked manifest, an oversized range can stop at EOF and still
+        // yield a decodable manifest.
+        let (store, path, manifest) = write_test_manifest(1000, 100_000).await;
         let actual_size = store.stat(&path).await.unwrap().size;
-        let stale_known_size = actual_size - 1;
+        let stale_known_size = actual_size.checked_add_signed(size_delta).unwrap();
 
-        let roundtripped_manifest = read_manifest_proto(&store, &path, Some(stale_known_size))
-            .await
-            .unwrap();
+        let (roundtripped_manifest, observed_size) =
+            read_manifest_with_size(&store, &path, Some(stale_known_size))
+                .await
+                .unwrap();
 
-        assert_eq!(expected, roundtripped_manifest);
-        let (_, observed_size) = read_manifest_with_size(&store, &path, Some(stale_known_size))
-            .await
-            .unwrap();
+        assert_eq!(roundtripped_manifest, manifest);
         assert_eq!(observed_size, actual_size);
-        store.delete(&path).await.unwrap();
     }
 
     #[tokio::test]
