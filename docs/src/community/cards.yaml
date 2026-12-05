@@ -1,0 +1,123 @@
+# Extra details for the contributor cards on community/contributors/, keyed by
+# GitHub handle. Everything is optional; the cards fill in what's missing from
+# the git history and the rosters (pmc.yaml, maintainers.md).
+#
+#   name:        how the name is written on the card (e.g. given name first)
+#   title:       job title, shown as "Class" on PMC cards
+#   company:     employer, shown as "Guild" (falls back to the roster's affiliation)
+#   logo:        company logo for their card, a file in community/cards/ (a white or
+#                light version, since the cards are dark). People whose roster
+#                affiliation is LanceDB get cards/lancedb.svg without an entry.
+#   card:        the collectible card image from their PMC announcement (the
+#                skill's _card.png), offered as "Save collectible card"
+#   chibi:       knight illustration, a file in community/cards/ (maintainer and
+#                PMC cards show it; without one they show the GitHub photo)
+#   maintainer:  when they became a maintainer (JUN 2026); read from the roster's
+#                history when left out
+#   pmc:         when they joined the PMC (NOV 2026); likewise
+#   founding:    false to show their roster join date instead of FOUNDING
+#   roles:       ecosystem roles (falls back to the roster's Ecosystem Roles)
+#   emails:      other commit emails of theirs that GitHub can't tie to their account
+#                (e.g. a work address in Co-authored-by lines), so they get one card
+#
+# Keep this in step with the Lance Maintainer & PMC announcement graphics.
+
+# ---- PMC
+luciferyang:
+  name: Jie Yang
+  title: Senior Software Engineer
+  company: Baidu AI Cloud Group
+  logo: cards/baidu-ai-cloud.png
+  chibi: cards/luciferyang.jpg
+  card: cards/luciferyang-card.png
+luqqiu:
+  title: Database Engineer
+  chibi: cards/luqqiu.jpg
+  card: cards/luqqiu-card.png
+majin1102:
+  title: Senior Software Engineer
+  company: ByteDance Volcano Engine
+  logo: cards/volcano-engine.svg
+  chibi: cards/majin1102.jpg
+  card: cards/majin1102-card.png
+wkalt:
+  title: Senior Software Engineer
+  chibi: cards/wkalt.jpg
+  card: cards/wkalt-card.png
+zhangyue19921010:
+  name: Yue Zhang
+  title: Senior Software Engineer
+  company: ByteDance Volcano Engine
+  logo: cards/volcano-engine.svg
+  chibi: cards/zhangyue19921010.jpg
+  card: cards/zhangyue19921010-card.png
+
+# ---- Maintainers
+beinan:
+  logo: cards/microsoft-ai.svg
+  chibi: cards/beinan.jpg
+chunxutang:
+  chibi: cards/chunxutang.jpg
+hamersaw:
+  chibi: cards/hamersaw.jpg
+  emails: [dan.rammer@lancedb.com]
+jja725:
+  logo: cards/uber.svg
+  chibi: cards/jja725.jpg
+wojiaodoubao:
+  chibi: cards/wojiaodoubao.jpg
+  emails: [lijinglun@bytedance.com]
+
+# ---- Contributors: other commit emails, so each person has one card
+apoc:
+  emails: [miroslav.drbal@gendigital.com]
+bryancluo:
+  emails: [bryancluo@tencent.com]
+burlacio:
+  emails: [burlacio@adobe.com]
+clearlove10-c:
+  emails: [clearlvli@tencent.com]
+cwj0bzxg:
+  emails: [roenchen@tencent.com]
+dcfocus:
+  emails: [allen.cheng@uber.com, dacheng@allens-macbook-pro.local]
+deeps1991:
+  emails: [deepthi.srinivasan@lancedb.com]
+fangbo:
+  emails: [fangbo.0511@bytedance.com]
+farazshaikh:
+  emails: [farazshaikh@gmail.com]
+helloluyifeng:
+  emails: [yifeng.lu@bytedance.com]
+hfutatzhanghb:
+  emails: [zhanghaobo@kanzhun.com]
+jerryjch:
+  emails: [jingh@adobe.com]
+julianyg:
+  emails: [yuang@xiaopeng.com]
+kaiqijinwow:
+  emails: [jinkaiqijason@gmail.com]
+leiyuou:
+  emails: [leiyuou@126.com, leiyuou@leidemacbook-pro.local]
+lipeh1:
+  emails: [lipeihan@eazytec.com]
+ppei-wang:
+  emails: [wangpeipei05@baidu.com]
+qianzhu:
+  emails: [qian@eto.ai]
+shlok-temp:
+  emails: [shlok.nemani@hilabs.com]
+smarra:
+  emails: [smarando@adobe.com]
+upczsh:
+  emails: [zhaoshuaihua@kingsoft.com]
+vishrayk:
+  emails: [vishal@gmail.com]
+wzloic:
+  emails: [loicwu@tencent.com]
+xloya:
+  emails: [xiaojiebao@xiaomi.com]
+yuchen-pipi:
+  emails: [yu.chen@databricks.com]
+ziwenzhang:
+  emails: [zzw.data@bytedance.com]
