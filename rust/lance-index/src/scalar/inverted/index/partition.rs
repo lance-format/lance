@@ -908,15 +908,21 @@ impl InvertedPartition {
         index_cache: &LanceCache,
         token_set_format: TokenSetFormat,
     ) -> Result<Self> {
-        let token_file = store.open_index_file(token_path).await?;
-        let tokens = TokenSet::load(token_file, token_set_format).await?;
-        let invert_list_file = store.open_index_file(posting_path).await?;
-        let mut inverted_list = PostingListReader::try_new(invert_list_file, index_cache).await?;
-        let docs_path = docs_path.to_string();
-        let docs_reader = store.open_index_file(&docs_path).await?;
+        let docs_path_owned = docs_path.to_string();
+        let (tokens, mut inverted_list, docs_reader) = tokio::try_join!(
+            async {
+                let token_file = store.open_index_file(token_path).await?;
+                TokenSet::load(token_file, token_set_format).await
+            },
+            async {
+                let invert_list_file = store.open_index_file(posting_path).await?;
+                PostingListReader::try_new(invert_list_file, index_cache).await
+            },
+            store.open_index_file(&docs_path_owned),
+        )?;
         let docs = PartitionDocuments::try_new(
             store.clone(),
-            docs_path,
+            docs_path_owned,
             id,
             WeakLanceCache::from(index_cache),
             docs_reader.as_ref(),
@@ -946,12 +952,20 @@ impl InvertedPartition {
         token_set_format: TokenSetFormat,
     ) -> Result<Self> {
         lance_index_core::remapping::check_batch_remapping_entry()?;
-        let token_file = store.open_index_file(&token_file_path(id)).await?;
-        let tokens = TokenSet::load(token_file, token_set_format).await?;
-        let invert_list_file = store.open_index_file(&posting_file_path(id)).await?;
-        let mut inverted_list = PostingListReader::try_new(invert_list_file, index_cache).await?;
+        let token_path = token_file_path(id);
+        let posting_path = posting_file_path(id);
         let docs_path = doc_file_path(id);
-        let docs_reader = store.open_index_file(&docs_path).await?;
+        let (tokens, mut inverted_list, docs_reader) = tokio::try_join!(
+            async {
+                let token_file = store.open_index_file(&token_path).await?;
+                TokenSet::load(token_file, token_set_format).await
+            },
+            async {
+                let invert_list_file = store.open_index_file(&posting_path).await?;
+                PostingListReader::try_new(invert_list_file, index_cache).await
+            },
+            store.open_index_file(&docs_path),
+        )?;
         let docs = PartitionDocuments::try_new_with_remapping(
             store.clone(),
             docs_path,
