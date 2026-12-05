@@ -1,31 +1,63 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Resolve partition splits before quantization. Joins retain their existing
-//! implementation until the remaining model update is migrated.
+//! Resolve final partitions and their row selections before quantization.
 
 use super::input::{RawReplay, RawVectorSource, RecordingInput, bound_raw_input};
 use super::*;
+
+mod join;
+use join::JoinAssignment;
 
 #[derive(Clone)]
 pub(in crate::index::vector) enum IvfUpdate {
     Unchanged,
     Split {
-        reference: IvfModel,
+        reference: Arc<IvfModel>,
         reassign_ids: RoaringTreemap,
+        reassigned_partitions: RoaringBitmap,
     },
-    JoinRequired {
-        reference: IvfModel,
-        partitions: Vec<usize>,
-        sizes: Vec<usize>,
-    },
+    Join(Arc<JoinAssignment>),
 }
 
 impl IvfUpdate {
     pub(super) fn reassign_ids(&self) -> RoaringTreemap {
         match self {
             Self::Split { reassign_ids, .. } => reassign_ids.clone(),
+            Self::Join(assignment) => assignment.reassign_ids.clone(),
             _ => RoaringTreemap::new(),
+        }
+    }
+
+    pub(super) fn reference(&self) -> Option<&IvfModel> {
+        match self {
+            Self::Unchanged => None,
+            Self::Split { reference, .. } => Some(reference),
+            Self::Join(assignment) => Some(&assignment.reference),
+        }
+    }
+
+    pub(super) fn old_partition_ids(&self, count: usize) -> Vec<Option<usize>> {
+        match self {
+            Self::Unchanged => (0..count).map(Some).collect(),
+            Self::Split {
+                reference,
+                reassigned_partitions,
+                ..
+            } => (0..count)
+                .map(|id| {
+                    (id < reference.num_partitions() && !reassigned_partitions.contains(id as u32))
+                        .then_some(id)
+                })
+                .collect(),
+            Self::Join(assignment) => assignment.kept.iter().copied().map(Some).collect(),
+        }
+    }
+
+    pub(super) fn join_assignment(&self) -> Option<&Arc<JoinAssignment>> {
+        match self {
+            Self::Join(assignment) => Some(assignment),
+            _ => None,
         }
     }
 
@@ -93,7 +125,19 @@ pub(super) async fn update_ivf(
     })?;
     let (splits, joins) = plan_partition_adjustment(&sizes, target_size);
     if splits.is_empty() {
-        return Ok((ivf.clone(), unchanged_or_join(ivf, joins, sizes)));
+        return join::update(
+            dataset,
+            column,
+            distance_type,
+            transformer,
+            ivf,
+            sources,
+            input,
+            joins,
+            sizes,
+            target_size,
+        )
+        .await;
     }
 
     if !matches!(
@@ -177,7 +221,19 @@ pub(super) async fn update_ivf(
         }
     }
     if applied.is_empty() {
-        return Ok((ivf.clone(), unchanged_or_join(ivf, joins, sizes)));
+        return join::update(
+            dataset,
+            column,
+            distance_type,
+            transformer,
+            ivf,
+            sources,
+            input,
+            joins,
+            sizes,
+            target_size,
+        )
+        .await;
     }
     let final_count = applied
         .iter()
@@ -190,9 +246,9 @@ pub(super) async fn update_ivf(
         Error::invalid_input(format!("IVF partition count {final_count} exceeds u32"))
     })?;
     let centroids = apply_centroid_splits(centroids, &applied)?;
-    let mut affected = RoaringBitmap::new();
+    let mut reassigned_partitions = RoaringBitmap::new();
     for (partition, _) in &applied {
-        affected.insert(*partition as u32);
+        reassigned_partitions.insert(*partition as u32);
         let centroid = ivf.centroid(*partition).ok_or_else(|| {
             Error::invalid_input(format!("missing centroid for partition {partition}"))
         })?;
@@ -203,10 +259,10 @@ pub(super) async fn update_ivf(
             &centroid,
             &HashSet::new(),
         )?;
-        affected.extend(neighbors.values().iter().copied());
+        reassigned_partitions.extend(neighbors.values().iter().copied());
     }
     let mut reassign_ids = RoaringTreemap::new();
-    for partition in affected {
+    for partition in &reassigned_partitions {
         reassign_ids |= partition_row_ids(sources, partition as usize).await?;
     }
     let mut model = ivf.clone();
@@ -214,8 +270,9 @@ pub(super) async fn update_ivf(
     Ok((
         model,
         IvfUpdate::Split {
-            reference: ivf.clone(),
+            reference: Arc::new(ivf.clone()),
             reassign_ids,
+            reassigned_partitions,
         },
     ))
 }
@@ -274,18 +331,6 @@ pub(super) fn validate_target_size(target: usize) -> Result<()> {
         )));
     }
     Ok(())
-}
-
-fn unchanged_or_join(ivf: &IvfModel, partitions: Vec<usize>, sizes: Vec<usize>) -> IvfUpdate {
-    if partitions.is_empty() {
-        IvfUpdate::Unchanged
-    } else {
-        IvfUpdate::JoinRequired {
-            reference: ivf.clone(),
-            partitions,
-            sizes,
-        }
-    }
 }
 
 fn row_ids(batch: &RecordBatch) -> Result<&UInt64Array> {
@@ -421,9 +466,7 @@ async fn sample_vectors(
             1024,
         );
         let ids = ids.iter().collect::<Vec<_>>();
-        let old =
-            PartitionAdjuster::take_vectors_stream(dataset, column, &ids, rows_per_fetch, prefetch)
-                .await?;
+        let old = take_vectors_stream(dataset, column, &ids, rows_per_fetch, prefetch).await?;
         let mut old = bound_raw_input(old.boxed(), column);
         while let Some(batch) = old.try_next().await? {
             let batch = Flatten::new(column).transform(&batch)?;
@@ -550,6 +593,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use arrow_array::{Float32Array, Int8Array, RecordBatchIterator};
 
     #[rstest::rstest]
@@ -577,12 +621,14 @@ mod tests {
             dataset: Arc::new(dataset.clone()),
             column: "vec".into(),
             fragments: None,
+            replay: Default::default(),
         };
         let (updated, result) =
             update_ivf(&dataset, "vec", DistanceType::L2, &model, &[], &raw, 4).await?;
         if duplicates {
-            assert!(matches!(result, IvfUpdate::JoinRequired { .. }));
-            assert_eq!(updated.centroids, model.centroids);
+            assert!(matches!(result, IvfUpdate::Join(_)));
+            assert_eq!(updated.num_partitions(), 2);
+            assert_eq!(result.old_partition_ids(2), vec![Some(0), Some(2)]);
         } else {
             assert!(matches!(result, IvfUpdate::Split { .. }));
             assert_eq!(updated.num_partitions(), 7);
@@ -600,11 +646,34 @@ mod tests {
     #[case::dot_float64(DataType::Float64, DistanceType::Dot)]
     #[case::binary(DataType::UInt8, DistanceType::Hamming)]
     #[tokio::test]
-    async fn split_preserves_vector_type_and_metric(
+    async fn repartition_preserves_vector_type_and_metric(
         #[case] element_type: DataType,
         #[case] metric: DistanceType,
+        #[values(false, true)] join: bool,
     ) -> Result<()> {
-        let (dimension, values, centers) = if metric == DistanceType::Hamming {
+        let (dimension, values, centers) = if join {
+            if metric == DistanceType::Hamming {
+                (1, vec![0., 255., 255., 255., 255., 255.], vec![0., 255.])
+            } else if metric == DistanceType::Dot {
+                (
+                    2,
+                    [-1., 1., 1., 1., 1., 1.]
+                        .into_iter()
+                        .flat_map(|x| [x, 0.])
+                        .collect(),
+                    vec![0.5, 0., 100., 0.],
+                )
+            } else {
+                (
+                    2,
+                    [2., -2., -2., -2., -2., -2.]
+                        .into_iter()
+                        .flat_map(|x| [x, 0.])
+                        .collect(),
+                    vec![1., 0., -1., 0.],
+                )
+            }
+        } else if metric == DistanceType::Hamming {
             (1, vec![0., 1., 2., 4., 8., 16.], vec![0., 255.])
         } else {
             let values = (0..6)
@@ -645,8 +714,69 @@ mod tests {
             dataset: Arc::new(dataset.clone()),
             column: "vec".into(),
             fragments: None,
+            replay: Default::default(),
         };
-        let (updated, result) = update_ivf(&dataset, "vec", metric, &model, &[], &raw, 1).await?;
+        let (updated, result) = update_ivf(
+            &dataset,
+            "vec",
+            metric,
+            &model,
+            &[],
+            &raw,
+            if join { 8 } else { 1 },
+        )
+        .await?;
+        if join {
+            assert_eq!(updated.num_partitions(), 1);
+            assert_eq!(updated.centroid(0), model.centroid(1));
+            let assignment = result.join_assignment().unwrap();
+            let output = assignment
+                .assign(raw.open().await?, raw.open().await?)
+                .await?
+                .try_collect::<Vec<_>>()
+                .await?;
+            let mut ids = RoaringTreemap::new();
+            let mut loss = 0.;
+            for output in output {
+                let vectors = output["vec"].as_fixed_size_list();
+                assert_eq!(vectors.value_type(), element_type);
+                for (position, id) in row_ids(&output)?.values().iter().enumerate() {
+                    assert!(ids.insert(*id));
+                    assert_eq!(
+                        vectors.value(position).to_data(),
+                        batch["vec"]
+                            .as_fixed_size_list()
+                            .value(*id as usize)
+                            .to_data()
+                    );
+                }
+                loss += output.schema().metadata()[LOSS_METADATA_KEY]
+                    .parse::<f64>()
+                    .unwrap();
+            }
+            assert_eq!(ids.len(), 6);
+            let vectors = batch["vec"].as_fixed_size_list();
+            let normalized = if metric == DistanceType::Cosine {
+                normalize_fsl(vectors)?
+            } else {
+                vectors.clone()
+            };
+            let loss_metric = if metric == DistanceType::Cosine {
+                DistanceType::L2
+            } else {
+                metric
+            };
+            let expected: f64 = (0..normalized.len())
+                .map(|row| {
+                    loss_metric
+                        .batch(&normalized.value(row), updated.centroids_array().unwrap())
+                        .unwrap()
+                        .value(0) as f64
+                })
+                .sum();
+            assert_eq!(loss, expected);
+            return Ok(());
+        }
         assert!(matches!(result, IvfUpdate::Split { .. }));
         assert_eq!(updated.num_partitions(), 7);
         let unchanged = usize::from(metric != DistanceType::Dot);

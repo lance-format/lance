@@ -781,7 +781,7 @@ fn existing_index_sources(
             ) else {
                 return ExistingIndex::unfiltered(index.clone());
             };
-            ExistingIndex::with_coverage(index.clone(), dataset.clone(), effective, deleted)
+            ExistingIndex::from_dataset(index.clone(), dataset.clone(), effective, deleted)
         })
         .collect()
 }
@@ -916,56 +916,36 @@ async fn optimize_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static
     existing_sources: Vec<ExistingIndex>,
     unindexed: Option<impl RecordBatchStream + Unpin + 'static>,
 ) -> Result<super::builder::VectorIndexBuildSummary> {
-    if !options.retrain {
-        let input = match unindexed {
-            Some(stream) => VectorInput::Stream(stream.boxed()),
-            None => VectorInput::Empty,
-        };
-        let build_options = BuildOptions::<S, Q> {
-            progress: options.progress.clone(),
-            optimize_options: Some(options.clone()),
-            target_partition_size,
-            ..BuildOptions::new(
-                dataset.clone(),
-                column.to_owned(),
-                index_dir,
-                distance_type,
-                shuffler,
-                None,
-                None,
-                sub_index_params,
-                frag_reuse_index,
-            )
-        };
-        return build_ivf_index(
-            &build_options,
-            &mut BuildInput {
-                update: None,
-                ivf: Some(ivf),
-                quantizer: Some(quantizer),
-                vectors: input,
-            },
-            existing_sources,
+    let input = match unindexed {
+        Some(stream) => VectorInput::Stream(stream.boxed()),
+        None => VectorInput::Empty,
+    };
+    let build_options = BuildOptions::<S, Q> {
+        progress: options.progress.clone(),
+        optimize_options: Some(options.clone()),
+        target_partition_size,
+        ..BuildOptions::new(
+            dataset.clone(),
+            column.to_owned(),
+            index_dir,
+            distance_type,
+            shuffler,
+            None,
+            None,
+            sub_index_params,
+            frag_reuse_index,
         )
-        .await;
-    }
-    IvfIndexBuilder::<S, Q>::new_incremental(
-        dataset.clone(),
-        column.to_owned(),
-        index_dir,
-        distance_type,
-        shuffler.ok_or_else(|| Error::internal("retraining shuffler is missing"))?,
-        sub_index_params,
-        frag_reuse_index,
-        options.clone(),
-    )?
-    .with_ivf(ivf)
-    .with_quantizer(quantizer)
-    .with_existing_index_sources(existing_sources)
-    .with_progress(options.progress.clone())
-    .with_target_partition_size(target_partition_size)
-    .shuffle_data_input(unindexed)
-    .build()
+    };
+    build_ivf_index(
+        &build_options,
+        &mut BuildInput {
+            update: None,
+            ivf: Some(ivf),
+            quantizer: Some(quantizer),
+            vectors: input,
+        },
+        existing_sources,
+    )
     .await
 }
 
@@ -997,7 +977,7 @@ pub(crate) async fn optimize_vector_indices_v2(
 
     let format_version = dataset_format_version(dataset);
 
-    let shuffler = if options.retrain || super::builder::pipeline::uses_fixed_partitions(options) {
+    let shuffler = if super::builder::pipeline::uses_fixed_partitions(options) {
         Some(create_owned_ivf_shuffler(
             num_partitions,
             format_version,
