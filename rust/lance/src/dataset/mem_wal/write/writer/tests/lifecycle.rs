@@ -213,7 +213,6 @@ async fn test_shard_writer_auto_flush_repeatedly_memory_store() {
         max_wal_buffer_size: 1024 * 1024,
         max_wal_flush_interval: Some(Duration::from_millis(10)),
         max_memtable_size: 64,
-        manifest_scan_batch_size: 2,
         ..Default::default()
     };
 
@@ -261,7 +260,6 @@ async fn test_shard_writer_auto_flush_repeatedly_local_store() {
         max_wal_flush_interval: Some(Duration::from_millis(10)),
         // Tiny size threshold — every batch crosses it.
         max_memtable_size: 64,
-        manifest_scan_batch_size: 2,
         ..Default::default()
     };
 
@@ -326,7 +324,6 @@ async fn test_close_flushes_active_memtable() {
         max_wal_flush_interval: Some(Duration::from_millis(10)),
         max_memtable_size: usize::MAX,
         max_unflushed_memtable_bytes: usize::MAX,
-        manifest_scan_batch_size: 2,
         ..Default::default()
     };
 
@@ -405,7 +402,6 @@ async fn test_close_propagates_final_wal_persistence_failure(#[case] enable_memt
         max_wal_persist_retries: 0,
         max_memtable_size: usize::MAX,
         max_unflushed_memtable_bytes: usize::MAX,
-        manifest_scan_batch_size: 2,
         ..Default::default()
     };
     let writer = ShardWriter::open(store, base_path, base_uri, config, schema.clone(), vec![])
@@ -447,7 +443,6 @@ async fn test_force_freeze_active_and_wait_for_flush_drain() {
         max_wal_buffer_size: 64 * 1024 * 1024,
         max_wal_flush_interval: Some(Duration::from_millis(10)),
         max_memtable_size: 64 * 1024 * 1024,
-        manifest_scan_batch_size: 2,
         ..Default::default()
     };
 
@@ -627,7 +622,6 @@ async fn test_abort_discards_without_flushing_and_is_idempotent() {
         max_wal_buffer_size: 64 * 1024 * 1024,
         max_wal_flush_interval: Some(Duration::from_millis(10)),
         max_memtable_size: 64 * 1024 * 1024,
-        manifest_scan_batch_size: 2,
         ..Default::default()
     };
 
@@ -681,7 +675,6 @@ async fn test_frozen_retained_during_grace_then_swept() {
         max_wal_buffer_size: 64 * 1024 * 1024,
         max_wal_flush_interval: Some(Duration::from_millis(10)),
         max_memtable_size: 64 * 1024 * 1024,
-        manifest_scan_batch_size: 2,
         // Short grace so the sweep is observable without a slow test.
         frozen_memtable_grace: Duration::from_millis(50),
         ..Default::default()
@@ -740,7 +733,6 @@ async fn test_frozen_evicted_immediately_with_zero_grace() {
         max_wal_buffer_size: 64 * 1024 * 1024,
         max_wal_flush_interval: Some(Duration::from_millis(10)),
         max_memtable_size: 64 * 1024 * 1024,
-        manifest_scan_batch_size: 2,
         frozen_memtable_grace: Duration::ZERO,
         ..Default::default()
     };

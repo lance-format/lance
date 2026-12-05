@@ -99,7 +99,7 @@ mod replay {
         base_path: &Path,
         shard_id: Uuid,
     ) -> Vec<u64> {
-        ShardManifestStore::new(store.clone(), base_path, "", shard_id, 10)
+        ShardManifestStore::new_adaptive(store.clone(), base_path, "", shard_id)
             .latest()
             .await
             .unwrap()

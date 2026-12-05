@@ -92,10 +92,13 @@ pub struct ShardWriterConfig {
     /// Default: 8,000 batches
     pub max_memtable_batches: usize,
 
-    /// Batch size for parallel HEAD requests when scanning for manifest versions.
+    /// Legacy batch size for parallel manifest HEAD requests.
     ///
-    /// Higher values scan faster but use more parallel requests.
-    /// Default: 2
+    /// Manifest discovery manages concurrency internally and ignores this value.
+    #[deprecated(
+        since = "16.0.0",
+        note = "manifest scan concurrency is managed internally and this field is ignored"
+    )]
     pub manifest_scan_batch_size: usize,
 
     /// Maximum unflushed bytes before applying backpressure.
@@ -231,6 +234,7 @@ pub struct ShardWriterConfig {
 }
 
 impl Default for ShardWriterConfig {
+    #[allow(deprecated)]
     fn default() -> Self {
         Self {
             shard_id: Uuid::new_v4(),
@@ -327,7 +331,12 @@ impl ShardWriterConfig {
         self
     }
 
-    /// Set manifest scan batch size.
+    /// Retain a legacy manifest scan batch size without changing scan behavior.
+    #[allow(deprecated)]
+    #[deprecated(
+        since = "16.0.0",
+        note = "manifest scan concurrency is managed internally and ignores this setting"
+    )]
     pub fn with_manifest_scan_batch_size(mut self, size: usize) -> Self {
         self.manifest_scan_batch_size = size;
         self

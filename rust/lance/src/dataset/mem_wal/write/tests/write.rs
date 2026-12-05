@@ -73,7 +73,6 @@ async fn test_shard_writer_basic_write() {
         max_wal_buffer_size: 1024 * 1024,
         max_wal_flush_interval: Some(Duration::from_millis(10)),
         max_memtable_size: 64 * 1024 * 1024,
-        manifest_scan_batch_size: 2,
         ..Default::default()
     };
 
@@ -115,7 +114,6 @@ async fn test_put_no_wait_durable_visible_then_durable() {
         max_wal_buffer_size: 1024 * 1024,
         max_wal_flush_interval: Some(Duration::from_millis(10)),
         max_memtable_size: 64 * 1024 * 1024,
-        manifest_scan_batch_size: 2,
         ..Default::default()
     };
 
@@ -151,7 +149,6 @@ async fn test_non_durable_put_is_read_your_writes() {
         max_wal_buffer_size: 1024 * 1024,
         max_wal_flush_interval: Some(Duration::from_millis(10)),
         max_memtable_size: 64 * 1024 * 1024,
-        manifest_scan_batch_size: 2,
         ..Default::default()
     };
 
@@ -196,7 +193,6 @@ async fn test_shard_writer_multiple_writes() {
         max_wal_buffer_size: 1024 * 1024,
         max_wal_flush_interval: Some(Duration::from_millis(10)),
         max_memtable_size: 64 * 1024 * 1024,
-        manifest_scan_batch_size: 2,
         ..Default::default()
     };
 
@@ -230,7 +226,6 @@ async fn test_shard_writer_with_indexes() {
         max_wal_buffer_size: 1024 * 1024,
         max_wal_flush_interval: Some(Duration::from_millis(10)),
         max_memtable_size: 64 * 1024 * 1024,
-        manifest_scan_batch_size: 2,
         ..Default::default()
     };
 
@@ -275,7 +270,6 @@ async fn test_replace_index_configs_under_concurrent_writes() {
         max_wal_buffer_size: 1024 * 1024,
         max_wal_flush_interval: Some(Duration::from_millis(10)),
         max_memtable_size: 256 * 1024 * 1024,
-        manifest_scan_batch_size: 2,
         ..Default::default()
     };
     let id_idx = MemIndexSpec::btree("id_idx", 0, "id");
@@ -371,7 +365,6 @@ async fn test_replace_index_configs_reaches_the_next_memtable() {
         max_wal_buffer_size: 1024 * 1024,
         max_wal_flush_interval: Some(Duration::from_millis(10)),
         max_memtable_size: 64 * 1024 * 1024,
-        manifest_scan_batch_size: 2,
         ..Default::default()
     };
     let id_idx = MemIndexSpec::btree("id_idx", 0, "id");
@@ -470,7 +463,6 @@ async fn test_sstable_is_indexed() {
         max_wal_buffer_size: 1024 * 1024,
         max_wal_flush_interval: Some(Duration::from_millis(10)),
         max_memtable_size: 64 * 1024 * 1024,
-        manifest_scan_batch_size: 2,
         ..Default::default()
     };
 
@@ -550,7 +542,6 @@ async fn test_shard_writer_auto_flush_by_size() {
         max_wal_buffer_size: 1024 * 1024,
         max_wal_flush_interval: Some(Duration::from_millis(10)),
         max_memtable_size: 1024, // Very small - will trigger flush quickly
-        manifest_scan_batch_size: 2,
         ..Default::default()
     };
 
