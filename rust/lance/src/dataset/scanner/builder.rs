@@ -1328,7 +1328,8 @@ impl Scanner {
     /// IVF_RQ discovers `factor * k` candidates with
     /// one-bit RQ scores and then re-ranks them with the index's most accurate
     /// stored RQ representation. Unindexed fragments and stale overlay rows still
-    /// use flat fallback and may read original vectors. If exact refinement is also
+    /// use flat fallback and may read original vectors, as does a whole index
+    /// that is not trained yet. If exact refinement is also
     /// configured, the quantized stage emits enough candidates for that exact stage.
     /// IVF_SQ uses its native eight-bit scan directly. IVF_HNSW_SQ expands
     /// the graph candidate pool by `factor` and reuses distances computed

@@ -385,10 +385,10 @@ impl<'a> CreateIndexBuilder<'a> {
             is_builtin_vector_index(self.index_type, self.params)
                 .then(|| effective_vector_fragments(self.dataset, self.fragments.as_deref()))
                 .flatten();
-        let quantizer_minimum_rows = match self.params.as_any().downcast_ref::<VectorIndexParams>() {
+        let vector_minimum_rows = match self.params.as_any().downcast_ref::<VectorIndexParams>() {
             Some(params) => {
                 params.validate_quantizer_params()?;
-                super::vector::vector_quantizer_minimum_rows(&params.stages)
+                Some(super::vector::vector_training_minimum_rows(&params.stages))
             }
             None => None,
         };
@@ -396,7 +396,7 @@ impl<'a> CreateIndexBuilder<'a> {
             self.dataset,
             self.train,
             vector_fragments_for_validation.as_deref(),
-            quantizer_minimum_rows,
+            vector_minimum_rows,
             column,
         )
         .await?;
@@ -1212,12 +1212,13 @@ fn is_builtin_vector_index(index_type: IndexType, params: &dyn IndexParams) -> b
 /// Whether there is enough data to train, as opposed to recording the
 /// definition and training later.
 ///
-/// A quantizer needs one row per code to train at all. Below that the answer is
-/// the same as `train=false`: keep the definition, cover no rows, and leave
-/// `optimize_indices` to train it once the column fills.
+/// A quantizer needs one row per code to train at all, and IVF centroids need
+/// one vector. Below that the answer is the same as `train=false`: keep the
+/// definition, cover no rows, and leave `optimize_indices` to train it once
+/// the column fills.
 ///
-/// An index type with a quantizer is measured in non-null vectors, since a
-/// column of nulls trains nothing; every other type is satisfied by any row.
+/// A vector index is measured in non-null vectors, since a column of nulls
+/// trains nothing; every other type is satisfied by any row.
 async fn should_train_index(
     dataset: &Dataset,
     train: bool,
@@ -1241,9 +1242,9 @@ async fn should_train_index(
         return Ok(true);
     }
 
-    // Only a quantizer counts vectors; every other index type is satisfied by
-    // any row at all.
-    let Some(minimum) = minimum_rows.map(|minimum| minimum.max(1)) else {
+    // A vector index counts vectors, since rows can hold none; every other
+    // index type is satisfied by any row at all.
+    let Some(minimum) = minimum_rows else {
         return Ok(dataset.count_rows(None).await? > 0);
     };
     super::vector::has_vectors_to_train(dataset, column, minimum).await
