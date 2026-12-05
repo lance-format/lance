@@ -923,8 +923,18 @@
     var modal = $("[data-lc-modal]");
     var flip = $("[data-lc-flip]");
     flip.classList.remove("is-flipped");
-    var width = Math.min(760, window.innerWidth - 48);
+    // room for the arrows beside the card when there is a collectible card
+    var width = Math.min(760, window.innerWidth - 48 - (card.collectible ? 120 : 0));
     $("[data-lc-stage]").style.width = width + "px";
+    $("[data-lc-view]").classList.toggle("has-collectible", !!card.collectible);
+    var img = $("[data-lc-collectible]");
+    img.removeAttribute("src");
+    if (card.collectible) {
+      img.src = collectibleUrl(card);
+      img.alt = card.name + "'s Lance PMC collectible card";
+      img.style.height = Math.min(window.innerHeight * 0.75, width / 1.6 * 1.35) + "px";
+    }
+    showCollectible(false);
     render($("[data-lc-front]"), card, "front", width);
     render($("[data-lc-back]"), card, "back", width);
 
@@ -964,6 +974,18 @@
     if (!modal.open) modal.showModal();
     modal.scrollTop = 0;
     document.title = card.name + " — Lance contributors";
+  }
+  function collectibleUrl(card) {
+    return (window.LC_ASSETS && window.LC_ASSETS[card.collectible]) ||
+      new URL(card.collectible, new URL(window.LC_DATA, location.href)).href;
+  }
+  // PMC members: their contributor card, or the collectible card from their announcement
+  function showCollectible(on) {
+    $("[data-lc-stage]").hidden = on;
+    $("[data-lc-collectible]").hidden = !on;
+    $("[data-lc-prev]").hidden = !on;
+    $("[data-lc-next]").hidden = on;
+    $("[data-lc-hint]").textContent = on ? "Their PMC announcement card" : "Click the card to turn it over";
   }
   function close() {
     var modal = $("[data-lc-modal]");
@@ -1015,8 +1037,7 @@
     $("[data-lc-save-card]").addEventListener("click", function () {
       if (!current || !current.collectible) return;
       var a = document.createElement("a");
-      a.href = (window.LC_ASSETS && window.LC_ASSETS[current.collectible]) ||
-        new URL(current.collectible, new URL(window.LC_DATA, location.href)).href;
+      a.href = collectibleUrl(current);
       a.download = "lance-pmc-" + current.id + "-card.png";
       a.click();
     });
@@ -1042,11 +1063,13 @@
         }
       });
     });
-    $("[data-lc-copy]").addEventListener("click", function () {
-      if (!current) return;
-      var url = cardUrl(current);
-      (navigator.clipboard ? navigator.clipboard.writeText(url) : Promise.reject())
-        .then(function () { toast("Link copied"); }, function () { prompt("Copy this link", url); });
+    $("[data-lc-next]").addEventListener("click", function () { showCollectible(true); });
+    $("[data-lc-prev]").addEventListener("click", function () { showCollectible(false); });
+    // on the document: focus leaves the dialog when the clicked arrow hides
+    document.addEventListener("keydown", function (e) {
+      if (!modal.open || !current || !current.collectible) return;
+      if (e.key === "ArrowRight") showCollectible(true);
+      else if (e.key === "ArrowLeft") showCollectible(false);
     });
     window.addEventListener("popstate", function () {
       var id = new URLSearchParams(location.search).get("c");

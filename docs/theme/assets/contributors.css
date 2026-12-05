@@ -163,6 +163,31 @@
 }
 .lc-modal__close:hover { border-color: var(--beam-400); color: var(--fg-1); }
 
+/* PMC members: arrows switch between their card and their collectible card */
+.lc-view { display: flex; align-items: center; gap: 16px; max-width: 100%; }
+.lc-arrow {
+  flex: none;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  border: 1px solid var(--line-1);
+  background: var(--surface-card);
+  color: var(--fg-1);
+  font: 400 20px var(--font-body);
+  cursor: pointer;
+}
+.lc-arrow:hover { border-color: var(--beam-400); color: var(--beam-600); }
+.lc-arrow[hidden] { display: block; visibility: hidden; }   /* keeps the card centred */
+.lc-view:not(.has-collectible) .lc-arrow { display: none; }
+.lc-collectible {
+  display: block;
+  width: auto;
+  border-radius: 2.4%;
+  box-shadow: 0 40px 80px -28px rgba(14, 12, 20, 0.55);
+}
+.lc-collectible[hidden] { display: none; }
+.lc-stage[hidden] { display: none; }
+
 .lc-stage {
   --rx: 0deg; --ry: 0deg; --lx: 50%; --ly: 30%;
   perspective: 1600px;

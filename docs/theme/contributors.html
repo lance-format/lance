@@ -13,20 +13,24 @@
   <dialog class="lc-modal" data-lc-modal aria-label="Contributor card">
     <div class="lc-modal__inner">
       <button class="lc-modal__close" type="button" data-lc-close aria-label="Close">Esc</button>
-      <div class="lc-stage" data-lc-stage>
-        <div class="lc-flip" data-lc-flip>
-          <canvas class="lc-face lc-face--front" data-lc-front></canvas>
-          <canvas class="lc-face lc-face--back" data-lc-back></canvas>
+      <div class="lc-view" data-lc-view>
+        <button class="lc-arrow" type="button" data-lc-prev aria-label="Back to their contributor card">&larr;</button>
+        <div class="lc-stage" data-lc-stage>
+          <div class="lc-flip" data-lc-flip>
+            <canvas class="lc-face lc-face--front" data-lc-front></canvas>
+            <canvas class="lc-face lc-face--back" data-lc-back></canvas>
+          </div>
         </div>
+        <img class="lc-collectible" data-lc-collectible alt="" hidden>
+        <button class="lc-arrow" type="button" data-lc-next aria-label="Show their PMC collectible card">&rarr;</button>
       </div>
       <div class="lc-modal__hint">
-        <span>Click the card to turn it over</span>
+        <span data-lc-hint>Click the card to turn it over</span>
         <a href="#changes" data-lc-changes-link></a>
       </div>
       <div class="lc-actions">
         <button class="ld-btn ld-btn--primary ld-btn--lg" type="button" data-lc-save>Save image</button>
         <button class="ld-btn ld-btn--outline ld-btn--lg" type="button" data-lc-save-card hidden>Save collectible card</button>
-        <button class="ld-btn ld-btn--outline ld-btn--lg" type="button" data-lc-copy>Copy link</button>
         <a class="ld-btn ld-btn--outline ld-btn--lg" target="_blank" rel="noopener" data-lc-linkedin>Share on LinkedIn</a>
         <a class="ld-btn ld-btn--outline ld-btn--lg" target="_blank" rel="noopener" data-lc-share>Share on X</a>
       </div>
