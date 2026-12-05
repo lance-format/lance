@@ -107,6 +107,61 @@ mod tests {
         versions::create_writer(version, object_writer, schema, options)
     }
 
+    #[rstest]
+    #[tokio::test]
+    async fn metadata_size_opens_current_file_in_one_read(
+        #[values(
+            ConcreteFileVersion::V2_0,
+            ConcreteFileVersion::V2_1,
+            ConcreteFileVersion::V2_2,
+            ConcreteFileVersion::V2_3
+        )]
+        version: ConcreteFileVersion,
+    ) {
+        let fs = FsFixture::default();
+        let num_columns = 128;
+        let arrow_schema = Arc::new(ArrowSchema::new(
+            (0..num_columns)
+                .map(|index| ArrowField::new(format!("value_{index}"), DataType::Int32, false))
+                .collect::<Vec<_>>(),
+        ));
+        let schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
+        let batch = RecordBatch::try_new(
+            arrow_schema,
+            (0..num_columns)
+                .map(|index| {
+                    Arc::new(Int32Array::from(vec![index, index + 1, index + 2])) as ArrayRef
+                })
+                .collect(),
+        )
+        .unwrap();
+        let mut writer = create_writer(
+            fs.object_store.create(&fs.tmp_path).await.unwrap(),
+            schema,
+            version,
+            FileWriterOptions::default(),
+        )
+        .unwrap();
+        writer.write_batch(&batch).await.unwrap();
+        let result = writer.finish_with_metadata_size().await.unwrap();
+        let summary = result.summary();
+        assert!(result.metadata_size_bytes().get() >= crate::reader::FOOTER_LEN as u64);
+        assert!(result.metadata_size_bytes().get() <= summary.size_bytes);
+
+        fs.object_store.io_stats_incremental();
+        let scheduler = fs
+            .scheduler
+            .open_file(&fs.tmp_path, &CachedFileSize::new(summary.size_bytes))
+            .await
+            .unwrap()
+            .with_metadata_read_size(result.metadata_size_bytes().get() as usize)
+            .unwrap();
+        let metadata = FileReader::read_all_metadata(&scheduler).await.unwrap();
+        let stats = fs.object_store.io_stats_incremental();
+        assert_eq!(metadata.num_rows, 3);
+        assert_eq!(stats.read_iops, 1);
+    }
+
     fn create_v2_1_writer_with_compression(
         object_writer: Box<dyn Writer>,
         schema: LanceSchema,
