@@ -3,7 +3,7 @@
 
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_index_core::remapping::RowAddrTranslator;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::{
     ops::Bound,
     sync::{Arc, Mutex, OnceLock},
@@ -14,7 +14,7 @@ use arrow_array::{
     ArrayRef, BooleanArray, RecordBatch, UInt32Array, UInt64Array, cast::AsArray, types::UInt64Type,
 };
 use arrow_ord::{ord::make_comparator, sort::sort_to_indices};
-use arrow_schema::SortOptions;
+use arrow_schema::{DataType, SortOptions};
 
 use datafusion_common::DFSchema;
 use datafusion_expr::execution_props::ExecutionProps;
@@ -28,13 +28,14 @@ use lance_core::cache::{CacheCodecImpl, CacheEntryReader, CacheEntryWriter};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, Result};
-use lance_select::{NullableRowAddrSet, RowAddrTreeMap, RowSetOps};
+use lance_select::{NullableRowAddrSet, RowAddrTreeMap};
 use roaring::RoaringBitmap;
 use tracing::instrument;
 
 use datafusion_common::ScalarValue;
 
 use super::lookup::U64Lookup;
+use super::sorted_col;
 use crate::metrics::MetricsCollector;
 use crate::scalar::btree::{BTREE_VALUES_COLUMN, OrderableScalarValue};
 use crate::scalar::{AnyQuery, SargableQuery};
@@ -67,76 +68,304 @@ pub(super) fn compile_page_predicate(
     )?)
 }
 
+/// Shared per-query state reused across all `Matches::Some` pages in a BTree search.
+pub(super) struct PreparedPageQuery<'a> {
+    query: &'a SargableQuery,
+    sorted_in_indices: Option<Vec<u32>>,
+    in_list_null_count: usize,
+    fallback_expr: OnceLock<Arc<dyn PhysicalExpr>>,
+}
+
+impl<'a> PreparedPageQuery<'a> {
+    pub(super) fn new(
+        query: &'a SargableQuery,
+        column_type: &DataType,
+        multi_some_pages: bool,
+    ) -> Self {
+        let (sorted_in_indices, in_list_null_count) = match query {
+            SargableQuery::IsIn(values) => {
+                let null_count = values.logical_null_count();
+                let sorted = if multi_some_pages && values.len() > 1 {
+                    sorted_col::prepare_sorted_in_indices(values.as_ref(), column_type)
+                } else {
+                    None
+                };
+                (sorted, null_count)
+            }
+            _ => (None, 0),
+        };
+        Self {
+            query,
+            sorted_in_indices,
+            in_list_null_count,
+            fallback_expr: OnceLock::new(),
+        }
+    }
+
+    fn fallback_expr(&self, df_schema: &DFSchema) -> Result<&Arc<dyn PhysicalExpr>> {
+        if let Some(expr) = self.fallback_expr.get() {
+            return Ok(expr);
+        }
+        let compiled = compile_page_predicate(self.query, df_schema)?;
+        Ok(self.fallback_expr.get_or_init(|| compiled))
+    }
+}
+
+/// Ordering classification of a page's already-sorted `ids` column.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum IdsOrder {
+    /// `ids[i] == start + i` within a single fragment (no 32-bit offset wrap).
+    Contiguous { start: u64 },
+    /// Sorted ascending, not a single contiguous run.
+    Sorted,
+}
+
+fn classify_sorted_ids(ids: &[u64]) -> Option<IdsOrder> {
+    let Some(&first) = ids.first() else {
+        return Some(IdsOrder::Sorted);
+    };
+    let mut contiguous = true;
+    let frag = first >> 32;
+    let first_off = first as u32;
+    for (i, &id) in ids.iter().enumerate().skip(1) {
+        if id < ids[i - 1] {
+            return None;
+        }
+        if contiguous
+            && ((id >> 32) != frag
+                || u32::try_from(i)
+                    .ok()
+                    .and_then(|off| first_off.checked_add(off))
+                    != Some(id as u32))
+        {
+            contiguous = false;
+        }
+    }
+    Some(if contiguous {
+        IdsOrder::Contiguous { start: first }
+    } else {
+        IdsOrder::Sorted
+    })
+}
+
+#[derive(Debug, Clone)]
+enum RowIds {
+    Contiguous { start: u64, len: u32 },
+    Sorted(UInt64Array),
+}
+
+impl RowIds {
+    fn empty() -> Self {
+        Self::Sorted(empty_ids())
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Contiguous { len, .. } => *len == 0,
+            Self::Sorted(ids) => ids.is_empty(),
+        }
+    }
+}
+
 /// The rows of one page that matched a query, before they are assembled into
 /// a [`NullableRowAddrSet`].
 ///
-/// A btree search touches many pages, and each page's rows are scattered
-/// across many fragments (a page holds rows sorted by *value*). Building a
-/// `RowAddrTreeMap` per page and unioning them is O(pages x fragments) tiny
-/// bitmaps; instead every page hands back its matched ids as plain arrays and
-/// the caller assembles the final set once, e.g. with
-/// [`RowAddrTreeMap::from_sorted_runs`].
-///
-/// Both arrays are sorted ascending because the page itself is sorted by row
-/// id (see [`FlatIndex::try_new`]) and every array here is a filtered view of
-/// the page's id column. `nulls` is empty unless the caller asked to track
-/// nulls. A row id may appear in both (e.g. [`FlatIndex::all_matches`]), in
-/// which case it is NULL — the same "null trumps true" rule as
-/// [`NullableRowAddrSet::new`].
+/// Every entry is guaranteed ascending because [`FlatIndex`] always keeps its
+/// `ids` column sorted ascending.
 #[derive(Debug, Clone)]
 pub struct PageMatches {
-    selected: UInt64Array,
-    nulls: UInt64Array,
+    selected: RowIds,
+    nulls: RowIds,
 }
 
 impl PageMatches {
-    fn new(selected: UInt64Array, nulls: UInt64Array) -> Self {
+    fn new(selected: RowIds, nulls: RowIds) -> Self {
         Self { selected, nulls }
     }
 
     pub fn empty() -> Self {
-        Self::new(empty_ids(), empty_ids())
+        Self::new(RowIds::empty(), RowIds::empty())
     }
 
-    /// Row ids for which the predicate was TRUE, sorted ascending.
-    pub fn selected(&self) -> &[u64] {
-        self.selected.values()
+    /// Build a match containing every row id from an `ids`-only projected page.
+    pub fn from_all_ids(ids: UInt64Array) -> Self {
+        let selected = match classify_sorted_ids(ids.values()) {
+            Some(IdsOrder::Contiguous { start }) if u32::try_from(ids.len()).is_ok() => {
+                RowIds::Contiguous {
+                    start,
+                    len: ids.len() as u32,
+                }
+            }
+            Some(_) => RowIds::Sorted(ids),
+            None => {
+                let mut vals = ids.values().to_vec();
+                vals.sort_unstable();
+                RowIds::Sorted(UInt64Array::from(vals))
+            }
+        };
+        Self::new(selected, RowIds::empty())
     }
 
-    /// Row ids for which the predicate was NULL, sorted ascending.
-    pub fn nulls(&self) -> &[u64] {
-        self.nulls.values()
+    /// Assemble many pages' matches into a single [`NullableRowAddrSet`].
+    pub fn assemble_row_addr_set(results: &[Self], track_nulls: bool) -> NullableRowAddrSet {
+        let selected = assemble_row_addr_treemap(results.iter().map(|m| &m.selected));
+        let nulls = if track_nulls {
+            assemble_row_addr_treemap(results.iter().map(|m| &m.nulls))
+        } else {
+            RowAddrTreeMap::new()
+        };
+        NullableRowAddrSet::new(selected, nulls)
     }
 
-    /// Build the set for this page alone. For many pages, assemble once from
-    /// [`Self::selected`] / [`Self::nulls`] across all of them instead.
+    /// Build the set for this page alone.
     pub fn into_row_addr_set(self) -> Result<NullableRowAddrSet> {
-        Ok(NullableRowAddrSet::new(
-            RowAddrTreeMap::from_sorted_iter(self.selected().iter().copied())?,
-            RowAddrTreeMap::from_sorted_iter(self.nulls().iter().copied())?,
-        ))
+        let track_nulls = !self.nulls.is_empty();
+        Ok(Self::assemble_row_addr_set(&[self], track_nulls))
     }
+}
+
+fn assemble_row_addr_treemap<'a>(
+    items: impl Iterator<Item = &'a RowIds> + Clone,
+) -> RowAddrTreeMap {
+    let mut non_empty = 0_usize;
+    let mut single_contiguous: Option<(u64, u32)> = None;
+    let mut all_sorted_arrays = true;
+    for item in items.clone() {
+        if item.is_empty() {
+            continue;
+        }
+        non_empty += 1;
+        match *item {
+            RowIds::Contiguous { start, len } => {
+                all_sorted_arrays = false;
+                if non_empty == 1 {
+                    single_contiguous = Some((start, len));
+                }
+            }
+            RowIds::Sorted(_) => {}
+        }
+    }
+    if non_empty == 0 {
+        return RowAddrTreeMap::new();
+    }
+    if non_empty == 1
+        && let Some((start, len)) = single_contiguous
+    {
+        let frag = (start >> 32) as u32;
+        let lo = start as u32;
+        let hi = lo + (len - 1);
+        let mut bm = RoaringBitmap::new();
+        bm.insert_range(lo..=hi);
+        let mut map = RowAddrTreeMap::new();
+        map.insert_bitmap(frag, bm);
+        return map;
+    }
+    if all_sorted_arrays {
+        return RowAddrTreeMap::from_sorted_runs(items.filter_map(|item| match item {
+            RowIds::Sorted(ids) if !ids.is_empty() => Some(ids.values().as_ref()),
+            _ => None,
+        }));
+    }
+
+    let mut by_frag: BTreeMap<u32, RoaringBitmap> = BTreeMap::new();
+    for item in items {
+        match item {
+            RowIds::Contiguous { start, len } if *len > 0 => {
+                let frag = (*start >> 32) as u32;
+                let lo = *start as u32;
+                let hi = lo + (*len - 1);
+                by_frag.entry(frag).or_default().insert_range(lo..=hi);
+            }
+            RowIds::Contiguous { .. } => {}
+            RowIds::Sorted(ids) => {
+                let vals = ids.values();
+                if vals.is_empty() {
+                    continue;
+                }
+                let mut cur_frag = (vals[0] >> 32) as u32;
+                let mut bm = by_frag.entry(cur_frag).or_default();
+                for &addr in vals {
+                    let frag = (addr >> 32) as u32;
+                    if frag != cur_frag {
+                        cur_frag = frag;
+                        bm = by_frag.entry(cur_frag).or_default();
+                    }
+                    bm.insert(addr as u32);
+                }
+            }
+        }
+    }
+    let mut map = RowAddrTreeMap::new();
+    for (frag, bitmap) in by_frag {
+        map.insert_bitmap(frag, bitmap);
+    }
+    map
 }
 
 fn empty_ids() -> UInt64Array {
     UInt64Array::from(Vec::<u64>::new())
 }
 
+fn logical_array_bytes(array: &dyn Array) -> usize {
+    let len = array.len();
+    let null_bytes = if array.null_count() > 0 {
+        len.div_ceil(8)
+    } else {
+        0
+    };
+    let data_bytes = match array.data_type() {
+        DataType::Utf8 => {
+            let offsets = array.as_string::<i32>().offsets();
+            let val_bytes = (offsets[len] - offsets[0]).max(0) as usize;
+            val_bytes + (len + 1) * std::mem::size_of::<i32>()
+        }
+        DataType::LargeUtf8 => {
+            let offsets = array.as_string::<i64>().offsets();
+            let val_bytes = (offsets[len] - offsets[0]).max(0) as usize;
+            val_bytes + (len + 1) * std::mem::size_of::<i64>()
+        }
+        DataType::Binary => {
+            let offsets = array.as_binary::<i32>().offsets();
+            let val_bytes = (offsets[len] - offsets[0]).max(0) as usize;
+            val_bytes + (len + 1) * std::mem::size_of::<i32>()
+        }
+        DataType::LargeBinary => {
+            let offsets = array.as_binary::<i64>().offsets();
+            let val_bytes = (offsets[len] - offsets[0]).max(0) as usize;
+            val_bytes + (len + 1) * std::mem::size_of::<i64>()
+        }
+        DataType::Boolean => len.div_ceil(8),
+        dt => dt
+            .primitive_width()
+            .map(|w| len.saturating_mul(w))
+            .unwrap_or_else(|| array.get_array_memory_size()),
+    };
+    data_bytes.saturating_add(null_bytes)
+}
+
 /// A flat index is just a batch of value/row-id pairs
 ///
-/// The batch always has two columns.  The first column "values" contains
-/// the values.  The second column "row_ids" contains the row ids
+/// The batch always has two columns. The first column "values" contains
+/// the values. The second column "row_ids" contains the row ids.
 ///
-/// Evaluating a query requires O(N) time where N is the # of rows
+/// Rows are always stored sorted by row id so filtered id slices stay sorted
+/// for bitmap assembly. When the input page's row ids are already sorted
+/// (common for append-only/monotonic columns), `try_new` keeps the batch
+/// zero-copy and enables O(log N) binary search over `values`.
 #[derive(Debug)]
 pub struct FlatIndex {
-    /// Sorted by row id, so filtered id columns remain sorted for bitmap assembly.
+    /// Always sorted by row id.
     data: Arc<RecordBatch>,
+    /// Ordering of `ids` (`Contiguous` enables O(1) `RoaringBitmap::insert_range`).
+    ids_order: IdsOrder,
+    /// True when `values` is also sorted ascending (nulls first) for a fast-path type.
+    is_value_sorted: bool,
+    null_prefix_len: usize,
     /// Reuse the address-sort permutation until lookup needs value order.
-    /// Ordinary filters never pay for constructing a second ordering.
     lookup_order: Mutex<LookupOrder>,
     lookup_u64: OnceLock<Option<Arc<U64Lookup>>>,
-    df_schema: DFSchema,
+    /// Built lazily only when a query takes the DataFusion `PhysicalExpr` fallback.
+    df_schema: OnceLock<DFSchema>,
 }
 
 #[derive(Debug)]
@@ -151,10 +380,6 @@ enum LookupOrder {
 
 impl DeepSizeOf for FlatIndex {
     fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
-        // `df_schema` is a two-field schema derived from `data`; its footprint
-        // is a few hundred bytes and not worth a separate accounting.
-        // Charge for the eventual lookup permutation even before it exists,
-        // so lazy initialization cannot grow an already-accounted cache entry.
         let lookup_extra = if self.values().as_primitive_opt::<UInt64Type>().is_some() {
             U64Lookup::extra_size(self.data.num_rows())
         } else {
@@ -169,18 +394,84 @@ impl DeepSizeOf for FlatIndex {
 impl FlatIndex {
     #[instrument(name = "FlatIndex::try_new", level = "debug", skip_all)]
     pub fn try_new(data: RecordBatch) -> Result<Self> {
-        // Sort by row id so every filtered view of the id column is itself
-        // sorted, which is what makes bitmap construction cheap downstream.
+        let ids = data.column(IDS_COL_IDX).as_primitive::<UInt64Type>();
+        if let Some(ids_order) = classify_sorted_ids(ids.values()) {
+            // Row ids are already sorted: skip sorting/copying the batch and check
+            // whether `values` is also value-sorted for O(log N) binary search.
+            let values = data.column(VALUES_COL_IDX);
+            let null_count = values.null_count();
+            let is_value_sorted =
+                sorted_col::try_is_sorted_asc_nulls_first(values.as_ref(), null_count)
+                    .unwrap_or(false);
+            return Ok(Self {
+                data: Arc::new(data),
+                ids_order,
+                is_value_sorted,
+                null_prefix_len: if is_value_sorted { null_count } else { 0 },
+                lookup_order: Mutex::new(LookupOrder::Unsorted),
+                lookup_u64: OnceLock::new(),
+                df_schema: OnceLock::new(),
+            });
+        }
+
+        // Row ids are unsorted: sort by row id so every filtered view of `ids`
+        // remains sorted for cheap `RowAddrTreeMap::from_sorted_runs` assembly.
         let row_order = sort_to_indices(data.column(IDS_COL_IDX), None, None)?;
         let data = data.take(&row_order)?;
-        let df_schema = DFSchema::try_from(data.schema())?;
-
+        let ids_order = classify_sorted_ids(
+            data.column(IDS_COL_IDX)
+                .as_primitive::<UInt64Type>()
+                .values(),
+        )
+        .unwrap_or(IdsOrder::Sorted);
         Ok(Self {
             data: Arc::new(data),
+            ids_order,
+            is_value_sorted: false,
+            null_prefix_len: 0,
             lookup_order: Mutex::new(LookupOrder::Source(row_order)),
             lookup_u64: OnceLock::new(),
-            df_schema,
+            df_schema: OnceLock::new(),
         })
+    }
+
+    /// Compact a multi-page slice before caching so a zero-copy page never pins a
+    /// large shared decode buffer.
+    pub(crate) fn compact_batch_for_cache(batch: RecordBatch) -> Result<RecordBatch> {
+        let num_rows = batch.num_rows();
+        if num_rows == 0 {
+            return Ok(batch);
+        }
+        let needs_compact = batch.columns().iter().any(|col| {
+            let logical = logical_array_bytes(col.as_ref());
+            col.get_array_memory_size() > logical.saturating_mul(2).max(4096)
+        });
+        if !needs_compact {
+            return Ok(batch);
+        }
+        let cols: Vec<ArrayRef> = batch
+            .columns()
+            .iter()
+            .map(|col| {
+                let logical = logical_array_bytes(col.as_ref());
+                if col.get_array_memory_size() <= logical.saturating_mul(2).max(4096) {
+                    return Ok(col.clone());
+                }
+                let data = col.to_data();
+                let mut mutable = arrow::array::MutableArrayData::new(vec![&data], false, num_rows);
+                mutable.try_extend(0, 0, num_rows)?;
+                Ok(arrow_array::make_array(mutable.freeze()))
+            })
+            .collect::<Result<_>>()?;
+        Ok(RecordBatch::try_new(batch.schema(), cols)?)
+    }
+
+    fn df_schema(&self) -> Result<&DFSchema> {
+        if let Some(s) = self.df_schema.get() {
+            return Ok(s);
+        }
+        let built = DFSchema::try_from(self.data.schema())?;
+        Ok(self.df_schema.get_or_init(|| built))
     }
 
     pub(crate) fn ids(&self) -> &UInt64Array {
@@ -202,6 +493,8 @@ impl FlatIndex {
         let values = self.values();
         let value_order = if values.len() == values.logical_null_count() {
             UInt32Array::from(Vec::<u32>::new())
+        } else if self.is_value_sorted {
+            UInt32Array::from_iter_values(self.null_prefix_len as u32..self.data.num_rows() as u32)
         } else if let LookupOrder::Source(row_order) = &*order {
             let mut positions = vec![0; row_order.len()];
             for (position, &source) in row_order.values().iter().enumerate() {
@@ -244,42 +537,86 @@ impl FlatIndex {
         self.values().null_count() > 0
     }
 
+    /// Slice `[lo..hi)` from the page's sorted `ids` column.
+    ///
+    /// Returns an O(1) contiguous range when `ids_order` is `Contiguous`, and copies
+    /// sparse slices (`len * 4 < total`) so multi-page queries never pin full page buffers.
+    fn ids_slice(&self, lo: usize, hi: usize) -> RowIds {
+        let len = hi.saturating_sub(lo);
+        if len == 0 {
+            return RowIds::empty();
+        }
+        match self.ids_order {
+            IdsOrder::Contiguous { start } if u32::try_from(len).is_ok() => RowIds::Contiguous {
+                start: start + lo as u64,
+                len: len as u32,
+            },
+            IdsOrder::Contiguous { .. } | IdsOrder::Sorted => {
+                let ids = self.ids();
+                let arr = if len.saturating_mul(4) < ids.len() {
+                    UInt64Array::from(ids.values()[lo..hi].to_vec())
+                } else {
+                    ids.slice(lo, len)
+                };
+                RowIds::Sorted(arr)
+            }
+        }
+    }
+
+    fn all_ids_match(&self) -> RowIds {
+        self.ids_slice(0, self.data.num_rows())
+    }
+
+    fn collect_ranges(&self, ranges: &[(usize, usize)]) -> RowIds {
+        match ranges {
+            [] => RowIds::empty(),
+            &[(lo, hi)] => self.ids_slice(lo, hi),
+            _ => {
+                let ids = self.ids().values();
+                let total: usize = ranges.iter().map(|(lo, hi)| hi - lo).sum();
+                let mut out = Vec::with_capacity(total);
+                for &(lo, hi) in ranges {
+                    out.extend_from_slice(&ids[lo..hi]);
+                }
+                RowIds::Sorted(UInt64Array::from(out))
+            }
+        }
+    }
+
     /// The id column restricted to the rows where `mask` is true.
-    fn filter_ids(&self, mask: &BooleanArray) -> Result<UInt64Array> {
+    fn filter_ids(&self, mask: &BooleanArray) -> Result<RowIds> {
         let filtered = arrow_select::filter::filter(self.ids(), mask)?;
-        Ok(filtered
-            .as_any()
-            .downcast_ref::<UInt64Array>()
-            .expect("Result of arrow_select::filter::filter did not match input type")
-            .clone())
+        Ok(RowIds::Sorted(
+            filtered
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .expect("Result of arrow_select::filter::filter did not match input type")
+                .clone(),
+        ))
     }
 
     /// Row ids whose value is NULL.
-    fn null_ids(&self) -> Result<UInt64Array> {
+    fn null_ids(&self) -> Result<RowIds> {
         if !self.has_nulls() {
-            return Ok(empty_ids());
+            return Ok(RowIds::empty());
+        }
+        if self.is_value_sorted {
+            return Ok(self.ids_slice(0, self.null_prefix_len));
         }
         self.filter_ids(&arrow::compute::is_null(self.values())?)
     }
 
     /// Row ids whose value is not NULL.
-    fn non_null_ids(&self) -> Result<UInt64Array> {
+    fn non_null_ids(&self) -> Result<RowIds> {
         if !self.has_nulls() {
-            return Ok(self.ids().clone());
+            return Ok(self.all_ids_match());
+        }
+        if self.is_value_sorted {
+            return Ok(self.ids_slice(self.null_prefix_len, self.data.num_rows()));
         }
         self.filter_ids(&arrow::compute::is_not_null(self.values())?)
     }
 
-    /// Which of `needles` are present in this page.
-    ///
-    /// Batched existence sibling of [`Self::search`]: it runs the same `IsIn`
-    /// predicate over the page's `values` column, but returns the matched
-    /// *values* rather than row addresses — so the caller can map each result
-    /// back to the input key it asked about. The page scan stays vectorized;
-    /// only the (small) matched subset is lifted into `ScalarValue`.
-    ///
-    /// Nulls: a null `values` entry never matches a (non-null) primary-key
-    /// needle, so it is simply absent from the result.
     pub(crate) fn contains_values(
         &self,
         needles: ArrayRef,
@@ -287,7 +624,7 @@ impl FlatIndex {
         if needles.is_empty() {
             return Ok(BTreeSet::new());
         }
-        let expr = compile_page_predicate(&SargableQuery::IsIn(needles), &self.df_schema)?;
+        let expr = compile_page_predicate(&SargableQuery::IsIn(needles), self.df_schema()?)?;
         let predicate = expr.evaluate(&self.data)?;
         let predicate = predicate.into_array(self.data.num_rows())?;
         let predicate = predicate
@@ -306,18 +643,17 @@ impl FlatIndex {
 
     /// Every row as TRUE, with the NULL rows also reported as NULL.
     pub fn all_matches(&self) -> Result<PageMatches> {
-        // Some rows will be in both sets but that is ok, null trumps true
-        Ok(PageMatches::new(self.ids().clone(), self.null_ids()?))
+        Ok(PageMatches::new(self.all_ids_match(), self.null_ids()?))
     }
 
     /// Every row as TRUE, NULL rows included, without reporting any NULLs.
     pub fn all_ignore_nulls_matches(&self) -> PageMatches {
-        PageMatches::new(self.ids().clone(), empty_ids())
+        PageMatches::new(self.all_ids_match(), RowIds::empty())
     }
 
     /// Every non-null row as TRUE without preserving NULL rows.
     pub fn all_non_null_matches(&self) -> Result<PageMatches> {
-        Ok(PageMatches::new(self.non_null_ids()?, empty_ids()))
+        Ok(PageMatches::new(self.non_null_ids()?, RowIds::empty()))
     }
 
     pub fn all(&self) -> Result<NullableRowAddrSet> {
@@ -375,52 +711,55 @@ impl FlatIndex {
     }
 
     /// Evaluate `query` against this page, returning the matched row ids.
-    ///
-    /// This is the per-page primitive; [`Self::search`] wraps it into a
-    /// [`NullableRowAddrSet`] for callers that only look at one page.
     pub fn search_matches(
         &self,
         query: &dyn AnyQuery,
         track_nulls: bool,
         metrics: &dyn MetricsCollector,
     ) -> Result<PageMatches> {
-        metrics.record_comparisons(self.data.num_rows());
         let query = query.as_any().downcast_ref::<SargableQuery>().unwrap();
-        // Since we have all the values in memory we can use basic arrow-rs compute
-        // functions to satisfy scalar queries.
+        let prepared = PreparedPageQuery::new(query, self.values().data_type(), false);
+        self.search_prepared_matches(&prepared, track_nulls, metrics)
+    }
 
-        // Comparing anything with NULL yields NULL, so a NULL operand turns
-        // every row of the page into NULL (or nothing, if nulls are not tracked).
+    pub(super) fn search_prepared_matches(
+        &self,
+        prepared: &PreparedPageQuery<'_>,
+        track_nulls: bool,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<PageMatches> {
+        metrics.record_comparisons(self.data.num_rows());
+        if self.data.num_rows() == 0 {
+            return Ok(PageMatches::empty());
+        }
+
         let everything_is_null = |this: &Self| {
             if track_nulls {
-                PageMatches::new(empty_ids(), this.ids().clone())
+                PageMatches::new(RowIds::empty(), this.all_ids_match())
             } else {
                 PageMatches::empty()
             }
         };
 
-        // Shortcuts for simple cases where we can re-use computed values
+        let query = prepared.query;
         match query {
-            // x = NULL means all rows are NULL
-            SargableQuery::Equals(value) => {
-                if value.is_null() {
-                    // if we have x = NULL then the correct SQL behavior is to return all NULLs
-                    return Ok(everything_is_null(self));
-                }
+            SargableQuery::Equals(value) if value.is_null() => {
+                return Ok(everything_is_null(self));
             }
-            // x IS NULL is a filter on the values' validity, no predicate needed
             SargableQuery::IsNull() => {
-                return Ok(PageMatches::new(self.null_ids()?, empty_ids()));
+                return Ok(PageMatches::new(self.null_ids()?, RowIds::empty()));
             }
-            // x < NULL or x > NULL means all rows are NULL
+            SargableQuery::IsIn(values) if values.is_empty() => {
+                return Ok(PageMatches::empty());
+            }
             SargableQuery::Range(lower_bound, upper_bound) => match (lower_bound, upper_bound) {
                 (Bound::Unbounded, Bound::Unbounded) => {
                     return Ok(self.all_ignore_nulls_matches());
                 }
-                (Bound::Unbounded, Bound::Included(upper) | Bound::Excluded(upper)) => {
-                    if upper.is_null() {
-                        return Ok(everything_is_null(self));
-                    }
+                (Bound::Unbounded, Bound::Included(upper) | Bound::Excluded(upper))
+                    if upper.is_null() =>
+                {
+                    return Ok(everything_is_null(self));
                 }
                 (Bound::Included(lower) | Bound::Excluded(lower), Bound::Unbounded)
                     if lower.is_null() =>
@@ -430,11 +769,60 @@ impl FlatIndex {
                 _ => {}
             },
             _ => {}
+        }
+
+        if self.is_value_sorted
+            && let Some(matches) = self.try_search_sorted(prepared, track_nulls)
+        {
+            return Ok(matches);
+        }
+
+        let expr = prepared.fallback_expr(self.df_schema()?)?;
+        self.eval_expr(expr, track_nulls)
+    }
+
+    fn try_search_sorted(
+        &self,
+        prepared: &PreparedPageQuery<'_>,
+        track_nulls: bool,
+    ) -> Option<PageMatches> {
+        let values = self.values().as_ref();
+        let np = self.null_prefix_len;
+        let selected = match prepared.query {
+            SargableQuery::Equals(scalar) => {
+                let (lo, hi) = sorted_col::search_page_eq(values, np, scalar)?;
+                self.ids_slice(lo, hi)
+            }
+            SargableQuery::Range(lower, upper) => {
+                let (lo, hi) =
+                    sorted_col::search_page_range(values, np, lower.as_ref(), upper.as_ref())?;
+                self.ids_slice(lo, hi)
+            }
+            SargableQuery::LikePrefix(prefix) => {
+                let (lo, hi) = sorted_col::search_page_like_prefix(values, np, prefix)?;
+                self.ids_slice(lo, hi)
+            }
+            SargableQuery::IsIn(needles) => {
+                if track_nulls && prepared.in_list_null_count > 0 {
+                    return None;
+                }
+                let ranges = sorted_col::search_page_is_in(
+                    values,
+                    np,
+                    needles.as_ref(),
+                    prepared.sorted_in_indices.as_deref(),
+                )?;
+                self.collect_ranges(&ranges)
+            }
+            _ => return None,
         };
 
-        // No shortcut possible, need to actually evaluate the query
-        let expr = compile_page_predicate(query, &self.df_schema)?;
-        self.eval_expr(&expr, track_nulls)
+        let nulls = if track_nulls && np > 0 {
+            self.ids_slice(0, np)
+        } else {
+            RowIds::empty()
+        };
+        Some(PageMatches::new(selected, nulls))
     }
 
     pub fn search(
@@ -447,9 +835,6 @@ impl FlatIndex {
             .into_row_addr_set()
     }
 
-    /// Evaluate a predicate compiled once by the caller. Lets a large IsIn that
-    /// spans many pages build the physical expr a single time instead of
-    /// rebuilding the whole IN-list per page (the dominant cost of a big lookup).
     pub fn search_prebuilt_matches(
         &self,
         expr: &Arc<dyn PhysicalExpr>,
@@ -460,7 +845,6 @@ impl FlatIndex {
         self.eval_expr(expr, track_nulls)
     }
 
-    /// [`Self::search_prebuilt_matches`] wrapped into a [`NullableRowAddrSet`].
     pub fn search_prebuilt(
         &self,
         expr: &Arc<dyn PhysicalExpr>,
@@ -482,11 +866,11 @@ impl FlatIndex {
         let selected = self.filter_ids(predicate)?;
 
         if !track_nulls {
-            return Ok(PageMatches::new(selected, empty_ids()));
+            return Ok(PageMatches::new(selected, RowIds::empty()));
         }
 
         let nulls = if predicate.null_count() == 0 {
-            empty_ids()
+            RowIds::empty()
         } else {
             self.filter_ids(&arrow::compute::is_null(&predicate)?)?
         };
@@ -509,14 +893,9 @@ impl FlatIndex {
 
 impl CacheCodecImpl for FlatIndex {
     const TYPE_ID: &'static str = "lance.scalar.FlatIndex";
-    /// v2 is the data batch alone. Entries written with the earlier layout
-    /// (two roaring blobs ahead of the batch) fail to decode and are treated as
-    /// cache misses, so the page is simply re-read from the index file.
     const CURRENT_VERSION: u32 = 2;
 
     fn serialize(&self, w: &mut CacheEntryWriter<'_>) -> Result<()> {
-        // Format (v2):
-        // ARROW_IPC : data batch
         w.write_ipc(self.data.as_ref())?;
         Ok(())
     }
@@ -526,15 +905,7 @@ impl CacheCodecImpl for FlatIndex {
         Self: Sized,
     {
         let batch = r.read_ipc()?;
-        // Cached data is already address-sorted. Keep its IPC buffers shared
-        // and defer rebuilding the lookup permutation until it is requested.
-        let df_schema = DFSchema::try_from(batch.schema())?;
-        Ok(Self {
-            data: Arc::new(batch),
-            lookup_order: Mutex::new(LookupOrder::Unsorted),
-            lookup_u64: OnceLock::new(),
-            df_schema,
-        })
+        Self::try_new(batch)
     }
 }
 
@@ -544,6 +915,7 @@ mod tests {
         metrics::NoOpMetricsCollector,
         scalar::btree::{BTREE_IDS_COLUMN, BTREE_VALUES_COLUMN},
     };
+    use lance_select::RowSetOps;
 
     use super::*;
     use arrow_array::{NullArray, record_batch, types::Int32Type};
@@ -617,8 +989,6 @@ mod tests {
         let index = FlatIndex::try_new(batch).unwrap();
 
         let all = index.all_matches().unwrap();
-        assert_eq!(all.selected(), &[10, 20, 30, 40, 50]);
-        assert_eq!(all.nulls(), &[10, 50]);
         assert_eq!(
             all.into_row_addr_set().unwrap(),
             NullableRowAddrSet::new(
@@ -628,38 +998,62 @@ mod tests {
         );
 
         let ignore = index.all_ignore_nulls_matches();
-        assert_eq!(ignore.selected(), &[10, 20, 30, 40, 50]);
-        assert!(ignore.nulls().is_empty());
+        assert_eq!(
+            ignore.into_row_addr_set().unwrap(),
+            NullableRowAddrSet::new(
+                RowAddrTreeMap::from_iter([10, 20, 30, 40, 50]),
+                RowAddrTreeMap::new()
+            )
+        );
 
         let non_null = index.all_non_null_matches().unwrap();
-        assert_eq!(non_null.selected(), &[20, 30, 40]);
-        assert!(non_null.nulls().is_empty());
+        assert_eq!(
+            non_null.into_row_addr_set().unwrap(),
+            NullableRowAddrSet::new(
+                RowAddrTreeMap::from_iter([20, 30, 40]),
+                RowAddrTreeMap::new()
+            )
+        );
 
         // Predicate path, with and without null tracking.
         let query = SargableQuery::Range(Bound::Included(ScalarValue::from(2)), Bound::Unbounded);
         let tracked = index
             .search_matches(&query, true, &NoOpMetricsCollector)
             .unwrap();
-        assert_eq!(tracked.selected(), &[20, 40]);
-        assert_eq!(tracked.nulls(), &[10, 50]);
+        assert_eq!(
+            tracked.into_row_addr_set().unwrap(),
+            NullableRowAddrSet::new(
+                RowAddrTreeMap::from_iter([20, 40]),
+                RowAddrTreeMap::from_iter([10, 50])
+            )
+        );
         let untracked = index
             .search_matches(&query, false, &NoOpMetricsCollector)
             .unwrap();
-        assert_eq!(untracked.selected(), &[20, 40]);
-        assert!(untracked.nulls().is_empty());
+        assert_eq!(
+            untracked.into_row_addr_set().unwrap(),
+            NullableRowAddrSet::new(RowAddrTreeMap::from_iter([20, 40]), RowAddrTreeMap::new())
+        );
 
         // A page without nulls answers the null shortcuts without scanning.
         let no_nulls = example_index();
-        assert!(no_nulls.all_matches().unwrap().nulls().is_empty());
+        assert!(no_nulls.all_matches().unwrap().nulls.is_empty());
         assert_eq!(
-            no_nulls.all_non_null_matches().unwrap().selected(),
-            no_nulls.all_ignore_nulls_matches().selected()
+            no_nulls
+                .all_non_null_matches()
+                .unwrap()
+                .into_row_addr_set()
+                .unwrap(),
+            no_nulls
+                .all_ignore_nulls_matches()
+                .into_row_addr_set()
+                .unwrap()
         );
         assert!(
             no_nulls
                 .search_matches(&SargableQuery::IsNull(), true, &NoOpMetricsCollector)
                 .unwrap()
-                .selected()
+                .selected
                 .is_empty()
         );
     }
@@ -1060,6 +1454,35 @@ mod tests {
         assert_eq!(
             index.calculate_included_frags().unwrap(),
             RoaringBitmap::new()
+        );
+    }
+
+    #[test]
+    fn test_page_matches_from_all_ids_sorts_unsorted_ids() {
+        let sorted = PageMatches::from_all_ids(UInt64Array::from(vec![1, 5, 9]))
+            .into_row_addr_set()
+            .unwrap();
+        assert_eq!(
+            sorted
+                .true_rows()
+                .row_addrs()
+                .unwrap()
+                .map(u64::from)
+                .collect::<Vec<_>>(),
+            vec![1, 5, 9]
+        );
+
+        let unsorted = PageMatches::from_all_ids(UInt64Array::from(vec![9, 1, 5, 3]))
+            .into_row_addr_set()
+            .unwrap();
+        assert_eq!(
+            unsorted
+                .true_rows()
+                .row_addrs()
+                .unwrap()
+                .map(u64::from)
+                .collect::<Vec<_>>(),
+            vec![1, 3, 5, 9]
         );
     }
 }
