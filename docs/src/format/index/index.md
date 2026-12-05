@@ -156,7 +156,11 @@ Zero, the default, means the segment requires nothing beyond its `index_details`
 its `index_version`. That is what every segment written before this field existed
 requires, so an absent field and a zero field are the same statement.
 
-**No bits are defined yet.** Every bit position is reserved.
+| Bit | Capability | Required by |
+| --- | --- | --- |
+| `1 << 0` | `FLAG_FLATTENED_JSON` | [Flattened JSON FTS segments](scalar/fts.md#flattened-json-documents) |
+
+All other bit positions are reserved.
 
 #### Why a word rather than a version bump
 
