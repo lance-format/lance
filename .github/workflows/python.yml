@@ -322,6 +322,40 @@ jobs:
           sudo apt update -y -qq
           sudo apt install -y libhdf5-dev
       - uses: ./.github/workflows/run_tests
+  linux-free-threaded:
+    needs: changes
+    if: needs.changes.outputs.bindings == 'true'
+    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    name: Python Linux 3.15t x86_64
+    defaults:
+      run:
+        shell: bash
+        working-directory: python
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: 3.15t
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
+        with:
+          workspaces: python
+          prefix-key: ${{ env.CACHE_PREFIX }}
+      - uses: ./.github/workflows/build_linux_wheel
+        with:
+          python-minor-version: "15"
+          manylinux: "2_28"
+          args: "--profile ci --interpreter python3.15t --no-default-features --features free-threaded"
+      # The tests extra pulls in packages without free-threaded wheels, so this
+      # job installs only what the free-threaded tests need. The other jobs
+      # still run the full suite against the abi3 wheel.
+      - name: Install wheel
+        run: pip install target/wheels/pylance-*-cp315-cp315t-*.whl pytest pytest-xdist
+      - name: Run free-threaded tests
+        run: |
+          python -c "import sys, lance; assert not sys._is_gil_enabled()"
+          pytest python/tests/test_free_threaded.py
   aws-integtest:
     needs: [changes, linux-wheel]
     if: needs.changes.outputs.bindings == 'true'
