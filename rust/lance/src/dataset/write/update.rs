@@ -8,6 +8,7 @@ use std::time::Duration;
 use super::cleanup_data_fragments;
 use super::retry::{RetryConfig, RetryExecutor, execute_with_retry};
 use super::{CommitBuilder, WriteParams, write_fragments_internal_with_file_row_counts};
+use crate::dataset::blob::logical_blob_field;
 use crate::dataset::rowids::{
     get_row_id_index, inline_row_lineage_max_bytes, place_carried_row_lineage,
 };
@@ -1006,15 +1007,6 @@ fn map_blob_fields(field: &Field, blob: &dyn Fn(&Field) -> Field) -> Field {
         _ => return field.clone(),
     };
     field.clone().with_data_type(data_type)
-}
-
-fn logical_blob_field(blob: &Field) -> Field {
-    Field::new(
-        blob.name(),
-        BLOB_V2_LOGICAL_TYPE.clone(),
-        blob.is_nullable(),
-    )
-    .with_metadata(blob.metadata().clone())
 }
 
 /// `values` of `field` with each blob v2 field beneath it laid out as logical
