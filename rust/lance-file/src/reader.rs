@@ -1607,10 +1607,12 @@ impl FileReader {
         batch_size_bytes: Option<u64>,
     ) -> Result<BoxStream<'static, ReadBatchTask>> {
         debug!(
-            "Taking {} rows spread across range {}..{} with batch_size {} from columns {:?}",
+            "Taking {} rows with span {:?}, batch_size {} and columns {:?}",
             indices.len(),
-            indices[0],
-            indices[indices.len() - 1],
+            indices
+                .first()
+                .zip(indices.last())
+                .map(|(&start, &end)| start..end),
             batch_size,
             column_infos.iter().map(|ci| ci.index).collect::<Vec<_>>()
         );
@@ -1652,11 +1654,13 @@ impl FileReader {
     ) -> Result<BoxStream<'static, ReadBatchTask>> {
         let num_rows = ranges.iter().map(|r| r.end - r.start).sum::<u64>();
         debug!(
-            "Taking {} ranges ({} rows) spread across range {}..{} with batch_size {} from columns {:?}",
+            "Taking {} ranges ({} rows) with span {:?}, batch_size {} and columns {:?}",
             ranges.len(),
             num_rows,
-            ranges[0].start,
-            ranges[ranges.len() - 1].end,
+            ranges
+                .first()
+                .zip(ranges.last())
+                .map(|(first, last)| first.start..last.end),
             batch_size,
             column_infos.iter().map(|ci| ci.index).collect::<Vec<_>>()
         );
@@ -1692,10 +1696,12 @@ impl FileReader {
     ) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
         let column_infos = self.collect_columns_from_projection(&projection)?;
         debug!(
-            "Taking {} rows spread across range {}..{} with batch_size {} from columns {:?}",
+            "Taking {} rows with span {:?}, batch_size {} and columns {:?}",
             indices.len(),
-            indices[0],
-            indices[indices.len() - 1],
+            indices
+                .first()
+                .zip(indices.last())
+                .map(|(&start, &end)| start..end),
             batch_size,
             column_infos.iter().map(|ci| ci.index).collect::<Vec<_>>()
         );
@@ -1731,11 +1737,13 @@ impl FileReader {
         let column_infos = self.collect_columns_from_projection(&projection)?;
         let num_rows = ranges.iter().map(|r| r.end - r.start).sum::<u64>();
         debug!(
-            "Taking {} ranges ({} rows) spread across range {}..{} with batch_size {} from columns {:?}",
+            "Taking {} ranges ({} rows) with span {:?}, batch_size {} and columns {:?}",
             ranges.len(),
             num_rows,
-            ranges[0].start,
-            ranges[ranges.len() - 1].end,
+            ranges
+                .first()
+                .zip(ranges.last())
+                .map(|(first, last)| first.start..last.end),
             batch_size,
             column_infos.iter().map(|ci| ci.index).collect::<Vec<_>>()
         );
@@ -2881,6 +2889,7 @@ mod tests {
     use std::{
         collections::{BTreeMap, HashMap},
         pin::Pin,
+        process::Command,
         sync::Arc,
     };
 
@@ -7027,10 +7036,51 @@ mod tests {
         )
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_read_empty_range() {
+        // Setting the log facade's maximum level affects every test in the process.
+        const CHILD_ENV: &str = "LANCE_TEST_EMPTY_FILE_READ_DEBUG_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "child test failed: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(stdout.contains("test result: ok. 1 passed;"), "{stdout}");
+            return;
+        }
+
+        const READER_TARGET: &str = "lance_file::reader";
+        struct ReaderLogger;
+        impl log::Log for ReaderLogger {
+            fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+                metadata.target() == READER_TARGET && metadata.level() == log::Level::Debug
+            }
+
+            fn log(&self, _: &log::Record<'_>) {}
+
+            fn flush(&self) {}
+        }
+        log::set_logger(&ReaderLogger).unwrap();
+        log::set_max_level(log::LevelFilter::Debug);
+        assert!(log::log_enabled!(target: READER_TARGET, log::Level::Debug));
+
         let fs = FsFixture::default();
-        create_some_file(&fs, ConcreteFileVersion::V2_0).await;
+        let version = ConcreteFileVersion::V2_0;
+        let WrittenFile { data, schema, .. } = create_some_file(&fs, version).await;
+        let row_count = data.iter().map(RecordBatch::num_rows).sum::<usize>() as u64;
+        let projection =
+            versions::reader_projection_from_column_names(version, &schema, &["score"]).unwrap();
 
         let file_scheduler = fs
             .scheduler
@@ -7038,8 +7088,8 @@ mod tests {
             .await
             .unwrap();
         let file_reader = FileReader::try_open(
-            file_scheduler.clone(),
-            None,
+            file_scheduler,
+            Some(projection),
             Arc::<DecoderPlugins>::default(),
             &test_cache(),
             FileReaderOptions::default(),
@@ -7047,36 +7097,79 @@ mod tests {
         .await
         .unwrap();
 
-        // All ranges empty, no data
-        let batches = file_reader
-            .read_stream(
-                lance_io::ReadBatchParams::Range(0..0),
-                1024,
-                16,
-                FilterExpression::no_filter(),
-            )
-            .await
-            .unwrap()
-            .try_collect::<Vec<_>>()
+        let score = data[0].project(&[0]).unwrap();
+        let expected_schema = score.schema();
+        let expected_rows =
+            concat_batches(&expected_schema, &[score.slice(0, 2), score.slice(4, 2)]).unwrap();
+        for (params, expected) in [
+            (ReadBatchParams::Range(0..0), &[][..]),
+            (ReadBatchParams::Ranges(Arc::new([])), &[]),
+            (
+                ReadBatchParams::Ranges(Arc::new([row_count..row_count])),
+                &[],
+            ),
+            (
+                ReadBatchParams::Indices(UInt32Array::from(Vec::<u32>::new())),
+                &[],
+            ),
+            (
+                ReadBatchParams::Ranges(Arc::new([0..2, 4..6])),
+                std::slice::from_ref(&expected_rows),
+            ),
+            (
+                ReadBatchParams::Ranges(Arc::new([0..2, 2..2, 4..6])),
+                std::slice::from_ref(&expected_rows),
+            ),
+        ] {
+            let stream = file_reader
+                .read_stream(params.clone(), 1024, 16, FilterExpression::no_filter())
+                .await
+                .unwrap();
+            assert_eq!(stream.schema(), expected_schema, "{params:?}");
+            assert_eq!(
+                stream.try_collect::<Vec<_>>().await.unwrap(),
+                expected,
+                "{params:?}"
+            );
+
+            let file_reader = file_reader.clone();
+            let expected_schema = expected_schema.clone();
+            let (batches, params) = tokio::task::spawn_blocking(move || {
+                let reader = file_reader
+                    .read_stream_projected_blocking(
+                        params.clone(),
+                        1024,
+                        None,
+                        FilterExpression::no_filter(),
+                    )
+                    .unwrap();
+                assert_eq!(reader.schema(), expected_schema, "{params:?}");
+                (reader.collect::<ArrowResult<Vec<_>>>().unwrap(), params)
+            })
             .await
             .unwrap();
+            assert_eq!(batches, expected, "{params:?}");
+        }
 
-        assert_eq!(batches.len(), 0);
-
-        // Some ranges empty
-        let batches = file_reader
-            .read_stream(
-                lance_io::ReadBatchParams::Ranges(Arc::new([0..1, 2..2])),
-                1024,
-                16,
-                FilterExpression::no_filter(),
-            )
+        let past_end = row_count + 1;
+        let params = ReadBatchParams::Ranges(Arc::new([past_end..past_end]));
+        let async_error = file_reader
+            .read_stream(params.clone(), 1024, 16, FilterExpression::no_filter())
             .await
-            .unwrap()
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap();
-        assert_eq!(batches.len(), 1);
+            .map(drop)
+            .unwrap_err();
+        let blocking_error = tokio::task::spawn_blocking(move || {
+            file_reader
+                .read_stream_projected_blocking(params, 1024, None, FilterExpression::no_filter())
+                .map(drop)
+                .unwrap_err()
+        })
+        .await
+        .unwrap();
+        for error in [async_error, blocking_error] {
+            assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
+            assert!(error.to_string().contains("cannot read"), "{error}");
+        }
     }
 
     #[tokio::test]
