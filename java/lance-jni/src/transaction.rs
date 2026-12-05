@@ -344,6 +344,7 @@ impl FromJObjectWithEnv<RewrittenIndex> for JObject<'_> {
                 ))
             })?,
             new_index_files,
+            new_format_generation: None,
         })
     }
 }
