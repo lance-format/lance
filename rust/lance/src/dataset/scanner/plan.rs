@@ -36,7 +36,7 @@ use futures::future::BoxFuture;
 use futures::stream::StreamExt;
 use futures::{FutureExt, TryFutureExt, TryStreamExt};
 use lance_arrow::DataTypeExt;
-use lance_core::datatypes::{Field, OnMissing, Projection};
+use lance_core::datatypes::{BlobHandling, Field, OnMissing, Projection};
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::{ROW_ADDR, ROW_ID, ROW_OFFSET};
@@ -494,14 +494,174 @@ impl Scanner {
             self.collect_late_field_ids(field, false, &mut late_ids);
         }
 
-        // Start with the desired fields
-        Ok(desired_projection
+        let filter_projection = requested_filter.union_projection(&refine);
+        let projection = desired_projection
             .clone()
-            // Subtract columns that are expensive
             .subtract_predicate(|f| late_ids.contains(&f.id))
-            // Add back columns that we need for filtering
-            .union_projection(&requested_filter)
-            .union_projection(&refine))
+            .union_projection(&filter_projection);
+        Ok(self.with_filter_blob_descriptors(projection, &filter_projection))
+    }
+
+    pub(super) fn with_filter_blob_descriptors(
+        &self,
+        projection: Projection,
+        filter_projection: &Projection,
+    ) -> Projection {
+        let descriptor_ids = filter_projection
+            .to_bare_schema()
+            .fields_pre_order()
+            .filter(|field| field.is_blob_v2())
+            .map(|field| field.id)
+            .collect();
+        // Filters use descriptors. Keep the requested representation of other fields.
+        let handling =
+            self.blob_handling_with_descriptors(&projection.blob_handling, &descriptor_ids);
+        projection.with_blob_handling(handling)
+    }
+
+    fn blob_handling_with_descriptors(
+        &self,
+        handling: &BlobHandling,
+        descriptor_ids: &HashSet<i32>,
+    ) -> BlobHandling {
+        if descriptor_ids.is_empty() {
+            return handling.clone();
+        }
+        let binary_ids = self
+            .dataset
+            .schema()
+            .fields_pre_order()
+            .filter(|field| {
+                !handling.returns_description(field) && !descriptor_ids.contains(&field.id)
+            })
+            .map(|field| field.id as u32)
+            .collect();
+        BlobHandling::SomeBinary(binary_ids)
+    }
+
+    pub(super) fn ordering_descriptor_schema(&self) -> Schema {
+        // Descriptor children such as `size` may be absent from the stored schema.
+        self.dataset
+            .full_projection()
+            .with_blob_handling(BlobHandling::AllDescriptions)
+            .into_schema()
+    }
+
+    fn sort_key_blob_id(schema: &Schema, column: &str) -> Option<i32> {
+        schema
+            .resolve(column)?
+            .into_iter()
+            .rev()
+            .skip(1)
+            .find(|field| field.is_blob_v2())
+            .map(|field| field.id)
+    }
+
+    pub(super) fn ordering_projections(
+        &self,
+        ordering: &[ColumnOrdering],
+    ) -> Result<(Projection, Projection)> {
+        let descriptor_schema = self.ordering_descriptor_schema();
+        let mut descriptor_ids = HashSet::new();
+        let mut content = self
+            .dataset
+            .empty_projection()
+            .with_blob_handling(self.blob_handling.clone());
+        for column in ordering {
+            if let Some(blob_id) = Self::sort_key_blob_id(&descriptor_schema, &column.column_name) {
+                descriptor_ids.insert(blob_id);
+            } else {
+                content = content.union_column(&column.column_name, OnMissing::Error)?;
+            }
+        }
+        let handling = self.blob_handling_with_descriptors(&self.blob_handling, &descriptor_ids);
+        let projection = self
+            .dataset
+            .empty_projection()
+            .with_blob_handling(handling)
+            .union_columns(
+                ordering.iter().map(|col| &col.column_name),
+                OnMissing::Error,
+            )?;
+        Ok((projection, content))
+    }
+
+    fn sort_plan(
+        &self,
+        input: Arc<dyn ExecutionPlan>,
+        ordering: &[ColumnOrdering],
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let (ordering_projection, content_projection) = self.ordering_projections(ordering)?;
+        let ordering_schema = ordering_projection.to_bare_schema();
+        let needs_both_representations = self.dataset.schema().fields_pre_order().any(|field| {
+            field.is_blob_v2()
+                && content_projection.contains_field_id(field.id)
+                && !content_projection.blob_handling.returns_description(field)
+                && ordering_projection.blob_handling.returns_description(field)
+        });
+        let mut plan = self.take(input, ordering_projection)?;
+        let mut metadata_aliases = vec![None; ordering.len()];
+        if needs_both_representations {
+            // Keep the descriptor keys as separate columns before fetching the same blob as bytes.
+            let input_schema = plan.schema();
+            let mut projection_exprs = input_schema
+                .fields()
+                .iter()
+                .map(|field| {
+                    Ok((
+                        expressions::col(field.name(), input_schema.as_ref())?,
+                        field.name().clone(),
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            for (index, (column, metadata_alias)) in
+                ordering.iter().zip(&mut metadata_aliases).enumerate()
+            {
+                if Self::sort_key_blob_id(&ordering_schema, &column.column_name).is_none() {
+                    continue;
+                }
+                let mut alias = format!("__lance_blob_sort_{index}");
+                while projection_exprs.iter().any(|(_, name)| name == &alias) {
+                    alias.push('_');
+                }
+                projection_exprs.push((
+                    Self::create_column_expr(
+                        &column.column_name,
+                        &ordering_schema,
+                        input_schema.as_ref(),
+                    )?,
+                    alias.clone(),
+                ));
+                *metadata_alias = Some(alias);
+            }
+            plan = Arc::new(DFProjectionExec::try_new(projection_exprs, plan)?);
+            plan = self.take(plan, content_projection)?;
+        }
+
+        let input_schema = plan.schema();
+        let col_exprs = ordering
+            .iter()
+            .zip(metadata_aliases)
+            .map(|(column, metadata_alias)| {
+                Ok(PhysicalSortExpr {
+                    expr: match metadata_alias {
+                        Some(alias) => expressions::col(&alias, input_schema.as_ref())?,
+                        None => Self::create_column_expr(
+                            &column.column_name,
+                            &ordering_schema,
+                            input_schema.as_ref(),
+                        )?,
+                    },
+                    options: SortOptions {
+                        descending: !column.ascending,
+                        nulls_first: column.nulls_first,
+                    },
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let ordering = LexOrdering::new(col_exprs)
+            .ok_or(exec_datafusion_err!("Unexpected empty sort expressions"))?;
+        Ok(Arc::new(SortExec::new(ordering, plan)))
     }
 
     // Collects the ids of the fields that should be materialized late (see calc_eager_projection).
@@ -1002,7 +1162,8 @@ impl Scanner {
                     filter_plan.expr_filter_plan = remainder
                         .map(ExprFilterPlan::new_refine_only)
                         .unwrap_or(ExprFilterPlan::default());
-                    self.take_source(take_op).await?
+                    self.take_source(take_op, &filter_plan.expr_filter_plan)
+                        .await?
                 } else if let Some(ordered_read) = ordered_read {
                     is_index_ordered = true;
                     ordered_read
@@ -1098,31 +1259,14 @@ impl Scanner {
             plan = Arc::new(selection);
         }
 
-        // Load columns needed for filter and ordering
-        let mut pre_filter_projection = self.dataset.empty_projection();
-
-        // We may need to take filter columns if we are going to refine
-        // an indexed scan.
+        // Refine against the descriptor view before fetching content sort keys.
         if filter_plan.has_refine() {
-            // It's ok for some filter columns to be missing (e.g. _rowid)
-            pre_filter_projection = pre_filter_projection.union_columns(
+            let pre_filter_projection = self.dataset.empty_projection().union_columns(
                 filter_plan.refine_columns(&self.dataset).await?,
                 OnMissing::Ignore,
             )?;
+            plan = self.take(plan, pre_filter_projection)?;
         }
-
-        // TODO: Does it always make sense to take the ordering columns here?  If there is a filter then
-        // maybe we wait until after the filter to take the ordering columns?  Maybe it would be better to
-        // grab the ordering column in the initial scan (if it is eager) and if it isn't then we should
-        // take it after the filtering phase, if any (we already have a take there).
-        if let Some(ordering) = &self.ordering {
-            pre_filter_projection = pre_filter_projection.union_columns(
-                ordering.iter().map(|col| &col.column_name),
-                OnMissing::Error,
-            )?;
-        }
-
-        plan = self.take(plan, pre_filter_projection)?;
 
         // Filter
         plan = filter_plan.refine_filter(plan, self, session).await?;
@@ -1154,38 +1298,10 @@ impl Scanner {
             return Ok((plan, ordered_index_decline));
         }
 
-        // Sort
         if let Some(ordering) = &self.ordering
             && !is_index_ordered
         {
-            let ordering_columns = ordering.iter().map(|col| &col.column_name);
-            let projection_with_ordering = self
-                .dataset
-                .empty_projection()
-                .union_columns(ordering_columns, OnMissing::Error)?;
-            // We haven't loaded the sort column yet so take it now
-            plan = self.take(plan, projection_with_ordering)?;
-            let col_exprs = ordering
-                .iter()
-                .map(|col| {
-                    Ok(PhysicalSortExpr {
-                        expr: Self::create_column_expr(
-                            &col.column_name,
-                            &self.dataset,
-                            plan.schema().as_ref(),
-                        )?,
-                        options: SortOptions {
-                            descending: !col.ascending,
-                            nulls_first: col.nulls_first,
-                        },
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            plan = Arc::new(SortExec::new(
-                LexOrdering::new(col_exprs)
-                    .ok_or(exec_datafusion_err!("Unexpected empty sort expressions"))?,
-                plan,
-            ));
+            plan = self.sort_plan(plan, ordering)?;
         }
 
         // Limit / offset
