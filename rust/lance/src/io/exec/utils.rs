@@ -3015,8 +3015,9 @@ mod tests {
 
     #[test]
     fn projected_width_counts_nested_vector_beside_an_unknown_blob() {
-        let blob = Field::new("blob.with.dot", DataType::LargeBinary, false)
-            .with_metadata([(BLOB_META_KEY.to_string(), "true".to_string())].into());
+        let blob = Field::new("blob.with.dot", DataType::LargeBinary, false).with_metadata(
+            std::collections::HashMap::from([(BLOB_META_KEY.to_string(), "true".to_string())]),
+        );
         let vector = Field::new(
             "vector",
             DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, false)), 768),

@@ -1879,14 +1879,13 @@ mod tests {
         const ROWS: usize = 272;
         let wide = "x".repeat(180_000);
         let field = ArrowField::new("wide", DataType::LargeUtf8, false).with_metadata(
-            [
+            std::collections::HashMap::from([
                 (
-                    STRUCTURAL_ENCODING_META_KEY.into(),
-                    STRUCTURAL_ENCODING_FULLZIP.into(),
+                    STRUCTURAL_ENCODING_META_KEY.to_string(),
+                    STRUCTURAL_ENCODING_FULLZIP.to_string(),
                 ),
-                (COMPRESSION_META_KEY.into(), "zstd".into()),
-            ]
-            .into(),
+                (COMPRESSION_META_KEY.to_string(), "zstd".to_string()),
+            ]),
         );
         let schema = Arc::new(ArrowSchema::new(vec![
             field,

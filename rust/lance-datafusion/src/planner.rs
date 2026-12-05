@@ -2373,8 +2373,12 @@ mod tests {
         #[case] is_key_nullable: bool,
         #[case] is_ancestor_nullable: bool,
     ) {
-        let key = Field::new("id", DataType::Utf8, is_key_nullable)
-            .with_metadata([(LANCE_UNENFORCED_PRIMARY_KEY.to_string(), "true".to_string())].into());
+        let key = Field::new("id", DataType::Utf8, is_key_nullable).with_metadata(
+            std::collections::HashMap::from([(
+                LANCE_UNENFORCED_PRIMARY_KEY.to_string(),
+                "true".to_string(),
+            )]),
+        );
         let schema = Arc::new(Schema::new(vec![Field::new(
             "info",
             DataType::Struct(Fields::from(vec![key])),

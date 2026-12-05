@@ -867,12 +867,12 @@ mod tests {
                 .iter()
                 .map(|field| {
                     if field.name() == "other" {
-                        Arc::new(
-                            field
-                                .as_ref()
-                                .clone()
-                                .with_metadata([("scope".into(), "query".into())].into()),
-                        )
+                        Arc::new(field.as_ref().clone().with_metadata(
+                            std::collections::HashMap::from([(
+                                "scope".to_string(),
+                                "query".to_string(),
+                            )]),
+                        ))
                     } else {
                         field.clone()
                     }
@@ -1229,7 +1229,10 @@ mod tests {
         let fields = ["key", "wide", ROW_ID].map(|name| {
             let field = schema.field_with_name(name).unwrap().clone();
             if name == ROW_ID {
-                field.with_metadata([("k".into(), "v".into())].into())
+                field.with_metadata(std::collections::HashMap::from([(
+                    "k".to_string(),
+                    "v".to_string(),
+                )]))
             } else {
                 field
             }
