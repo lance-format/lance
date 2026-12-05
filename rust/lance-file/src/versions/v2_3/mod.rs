@@ -24,6 +24,7 @@ use lance_encoding::{
         structural::{
             PrimitiveFieldEncoding, PrimitivePageEncoding, try_create_list, try_create_map,
             try_create_struct, try_create_structural_blob, try_create_structural_fixed_size_list,
+            try_create_union,
         },
     },
 };
@@ -104,6 +105,9 @@ impl FieldEncodingStrategy for FieldStrategy {
             ));
         }
         if let Some(encoder) = try_create_map(field, column_index, context)? {
+            return Ok(encoder);
+        }
+        if let Some(encoder) = try_create_union(field, column_index, context)? {
             return Ok(encoder);
         }
         if let Some(encoder) = try_create_structural_fixed_size_list(field, column_index, context)?

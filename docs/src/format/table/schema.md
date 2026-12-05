@@ -202,6 +202,24 @@ Key-value pairs stored in a structured format.
 
 Maps have key and value types specified as child fields.
 
+#### Union Type
+
+A union holds, in each row, a value of exactly one of its variants.
+Format: `union:<mode>:<type_ids>`
+
+- **Mode**: `sparse` or `dense`, the Arrow union mode
+- **Type ids**: Comma-separated Arrow type ids, one per variant, in child field order. Type ids are
+  unique and between 0 and 127.
+
+| Logical Type | Arrow Type | Description |
+|---|---|---|
+| `union:sparse:0,1` | `Union(Sparse)` | Sparse union of two variants with type ids 0 and 1 |
+| `union:dense:5,2,7` | `Union(Dense)` | Dense union of three variants with type ids 5, 2 and 7 |
+
+The variants are child fields, and their number must match the number of type ids. A union must
+have at least one variant. Unions require data storage version 2.3 or later. A union is read as
+a whole: its variants cannot be projected on their own.
+
 ### Extension Types
 
 Lance supports custom extension types that provide semantic meaning on top of Arrow types.

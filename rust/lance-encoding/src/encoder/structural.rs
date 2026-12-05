@@ -18,6 +18,7 @@ use crate::encodings::logical::{
     map::MapStructuralEncoder,
     primitive::PrimitiveStructuralEncoder,
     r#struct::StructStructuralEncoder,
+    union::{UNION_TYPE_IDS_FIELD_NAME, UnionStructuralEncoder},
 };
 
 use super::{ColumnIndexSequence, FieldEncoder, FieldEncodingContext};
@@ -297,6 +298,40 @@ pub fn try_create_map(
     Ok(Some(Box::new(MapStructuralEncoder::new(
         context.options.keep_original_array,
         child_encoder,
+    ))))
+}
+
+/// Create an Arrow union encoder when `field` matches.
+///
+/// The type ids take the union field's own column, ahead of the columns of
+/// its variants.
+pub fn try_create_union(
+    field: &Field,
+    column_index: &mut ColumnIndexSequence,
+    context: &FieldEncodingContext<'_>,
+) -> Result<Option<Box<dyn FieldEncoder>>> {
+    let DataType::Union(union_fields, _) = field.data_type() else {
+        return Ok(None);
+    };
+    let mut type_ids_field = Field::new_arrow(UNION_TYPE_IDS_FIELD_NAME, DataType::Int8, false)?;
+    type_ids_field.id = field.id;
+    let mut children = Vec::with_capacity(field.children.len() + 1);
+    children.push(
+        context
+            .strategy
+            .create_field_encoder(&type_ids_field, column_index, context)?,
+    );
+    for child in &field.children {
+        children.push(
+            context
+                .strategy
+                .create_field_encoder(child, column_index, context)?,
+        );
+    }
+    Ok(Some(Box::new(UnionStructuralEncoder::new(
+        context.options.keep_original_array,
+        &union_fields,
+        children,
     ))))
 }
 
