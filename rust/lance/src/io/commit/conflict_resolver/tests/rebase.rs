@@ -531,3 +531,273 @@ async fn test_non_conflicting_rebase_delete_update() {
             .unwrap();
     }
 }
+
+/// The two ways an update writes rows, each staged uncommitted against `base`
+/// to set `value` to 100 and 101 for ids 4 and 5, both in fragment 1.
+#[derive(Debug, Clone, Copy)]
+enum StagedUpdate {
+    RewriteColumns,
+    RewriteRows,
+}
+
+/// Twelve rows over three fragments; `value` starts out equal to `id`.
+async fn update_merge_dataset(
+    stable_row_ids: bool,
+) -> (lance_core::utils::tempfile::TempStrDir, Arc<Dataset>) {
+    let dir = lance_core::utils::tempfile::TempStrDir::default();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("value", DataType::Int32, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..12)),
+            Arc::new(Int32Array::from_iter_values(0..12)),
+        ],
+    )
+    .unwrap();
+    let dataset = InsertBuilder::new(dir.as_str())
+        .with_params(&WriteParams {
+            max_rows_per_file: 4,
+            enable_stable_row_ids: stable_row_ids,
+            ..Default::default()
+        })
+        .execute(vec![batch])
+        .await
+        .unwrap();
+    assert_eq!(dataset.fragments().len(), 3);
+    (dir, Arc::new(dataset))
+}
+
+async fn stage_update(
+    base: &Arc<Dataset>,
+    kind: StagedUpdate,
+) -> (Transaction, Option<RowAddrTreeMap>) {
+    use crate::dataset::transaction::UpdatedFragmentOffsets;
+    use crate::dataset::{MergeInsertBuilder, WhenMatched, WhenNotMatched};
+    use arrow_array::RecordBatchIterator;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("value", DataType::Int32, true),
+    ]));
+    let source = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![4, 5])),
+            Arc::new(Int32Array::from(vec![100, 101])),
+        ],
+    )
+    .unwrap();
+    let reader = RecordBatchIterator::new(vec![Ok(source)], schema);
+    match kind {
+        StagedUpdate::RewriteColumns => {
+            let mut fragment = base.get_fragment(1).unwrap();
+            let result = fragment
+                .update_columns_with_offsets(reader, "id", "id")
+                .await
+                .unwrap();
+            let operation = Operation::Update {
+                updated_fragments: vec![result.fragment],
+                removed_fragment_ids: vec![],
+                new_fragments: vec![],
+                fields_modified: result.fields_modified,
+                mem_wal_dir_id: None,
+                compacted_sstables: Vec::new(),
+                fields_for_preserving_frag_bitmap: vec![],
+                update_mode: Some(lance_table::transaction::UpdateMode::RewriteColumns),
+                inserted_rows_filter: None,
+                updated_fragment_offsets: Some(UpdatedFragmentOffsets(HashMap::from([(
+                    1,
+                    result.matched_offsets,
+                )]))),
+            };
+            (
+                Transaction::new_from_version(base.manifest.version, operation),
+                None,
+            )
+        }
+        StagedUpdate::RewriteRows => {
+            let staged = MergeInsertBuilder::try_new(base.clone(), vec!["id".into()])
+                .unwrap()
+                .when_matched(WhenMatched::UpdateAll)
+                .when_not_matched(WhenNotMatched::DoNothing)
+                .try_build()
+                .unwrap()
+                .execute_uncommitted(reader)
+                .await
+                .unwrap();
+            (staged.transaction, staged.affected_rows)
+        }
+    }
+}
+
+async fn commit_staged(
+    base: &Arc<Dataset>,
+    transaction: Transaction,
+    affected_rows: Option<RowAddrTreeMap>,
+) -> Result<Dataset> {
+    let mut builder = CommitBuilder::new(base.clone());
+    if let Some(rows) = affected_rows {
+        builder = builder.with_affected_rows(rows);
+    }
+    builder.execute(transaction).await
+}
+
+/// An update staged before a metadata-only `add_columns` commits over it
+/// without a retry: the rows it wrote keep their values, and every row reads
+/// the added column as null.
+#[rstest::rstest]
+#[tokio::test]
+async fn test_update_rebases_over_null_column_merge(
+    #[values(StagedUpdate::RewriteColumns, StagedUpdate::RewriteRows)] kind: StagedUpdate,
+    #[values(false, true)] stable_row_ids: bool,
+) {
+    use crate::dataset::NewColumnTransform;
+    use arrow_array::{Array, UInt64Array};
+    use lance_core::ROW_LAST_UPDATED_AT_VERSION;
+
+    let (_dir, base) = update_merge_dataset(stable_row_ids).await;
+    let (update, affected_rows) = stage_update(&base, kind).await;
+
+    let mut concurrent = base.as_ref().clone();
+    concurrent
+        .add_columns(
+            NewColumnTransform::AllNulls(Arc::new(Schema::new(vec![Field::new(
+                "extra",
+                DataType::Utf8,
+                true,
+            )]))),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let merge_version = concurrent.manifest.version;
+
+    let committed = commit_staged(&base, update, affected_rows).await.unwrap();
+    assert_eq!(committed.manifest.version, merge_version + 1);
+    assert!(committed.schema().field("extra").is_some());
+
+    let mut columns = vec!["id", "value", "extra"];
+    if stable_row_ids {
+        columns.push(ROW_LAST_UPDATED_AT_VERSION);
+    }
+    let batch = committed
+        .scan()
+        .project(&columns)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(batch.num_rows(), 12);
+    assert_eq!(batch.column_by_name("extra").unwrap().null_count(), 12);
+    let ids = batch["id"].as_any().downcast_ref::<Int32Array>().unwrap();
+    let values = batch["value"]
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    let mut rows = (0..batch.num_rows())
+        .map(|row| (ids.value(row), values.value(row), row))
+        .collect::<Vec<_>>();
+    rows.sort_unstable();
+    let expected_values = (0..12)
+        .map(|id| match id {
+            4 => 100,
+            5 => 101,
+            id => id,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows.iter().map(|(_, value, _)| *value).collect::<Vec<_>>(),
+        expected_values
+    );
+
+    if stable_row_ids {
+        let updated_at = batch[ROW_LAST_UPDATED_AT_VERSION]
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        for (id, _, row) in rows {
+            let expected = if id == 4 || id == 5 {
+                committed.manifest.version
+            } else {
+                base.manifest.version
+            };
+            assert_eq!(updated_at.value(row), expected, "row with id {id}");
+        }
+    }
+}
+
+/// What a concurrent writer commits underneath a staged update that the update
+/// still cannot commit over.
+#[derive(Debug, Clone, Copy)]
+enum ConflictingMerge {
+    /// Writes values for a nullable new column into every fragment.
+    AddComputed,
+    /// Replaces `value` with a new field id.
+    Cast,
+    /// A Delete in the updated fragment, then a metadata-only add: the merge
+    /// carries a deletion file the update did not read.
+    DeleteThenAddNulls,
+}
+
+#[rstest::rstest]
+#[case::add_computed_column(StagedUpdate::RewriteColumns, ConflictingMerge::AddComputed)]
+#[case::cast_column(StagedUpdate::RewriteColumns, ConflictingMerge::Cast)]
+#[case::delete_then_add_null_column(
+    StagedUpdate::RewriteRows,
+    ConflictingMerge::DeleteThenAddNulls
+)]
+#[tokio::test]
+async fn test_update_conflicts_with_merge_that_touches_its_fragments(
+    #[case] kind: StagedUpdate,
+    #[case] merge: ConflictingMerge,
+) {
+    use crate::dataset::{ColumnAlteration, NewColumnTransform};
+
+    let (_dir, base) = update_merge_dataset(false).await;
+    let (update, affected_rows) = stage_update(&base, kind).await;
+
+    let mut concurrent = base.as_ref().clone();
+    match merge {
+        ConflictingMerge::AddComputed => {
+            concurrent
+                .add_columns(
+                    NewColumnTransform::SqlExpressions(vec![("extra".into(), "value * 2".into())]),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        ConflictingMerge::Cast => {
+            concurrent
+                .alter_columns(&[ColumnAlteration::new("value".into()).cast_to(DataType::Int64)])
+                .await
+                .unwrap();
+        }
+        ConflictingMerge::DeleteThenAddNulls => {
+            concurrent.delete("id = 7").await.unwrap();
+            concurrent
+                .add_columns(
+                    NewColumnTransform::AllNulls(Arc::new(Schema::new(vec![Field::new(
+                        "extra",
+                        DataType::Utf8,
+                        true,
+                    )]))),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    let result = commit_staged(&base, update, affected_rows).await;
+    assert!(
+        matches!(result, Err(Error::RetryableCommitConflict { .. })),
+        "{result:?}"
+    );
+}

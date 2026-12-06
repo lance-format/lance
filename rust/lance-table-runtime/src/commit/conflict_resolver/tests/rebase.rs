@@ -239,3 +239,242 @@ async fn test_conflicting_rebase(
     assert_io_eq!(io_stats, read_iops, 0, "deletion file should be cached");
     assert_io_eq!(io_stats, write_iops, 0, "failed before writing");
 }
+
+/// How a concurrent Merge differs from the state an Update read.
+#[derive(Debug, Clone, Copy)]
+enum MergeChange {
+    AddNullableColumn,
+    AddNullableChild,
+    /// A nullable new struct masks its subtree, so a required child is fine.
+    AddNullableStructWithRequiredChild,
+    AppendNewFragment,
+    /// The merge carries a different cached file size and metadata size hint
+    /// for the same data file, as after a scan fills in a missing size.
+    RefreshFileSizes,
+    AddRequiredColumn,
+    RetypeColumn,
+    TightenColumn,
+    DropColumn,
+    RewriteDataFiles,
+    /// Same number of data files, but one points at a different file.
+    ReplaceDataFile,
+    /// The merge delivers a new column only through an overlay, leaving the
+    /// base data files alone.
+    AddOverlay,
+    ChangeDeletionFile,
+    ChangeVersionMeta,
+    OmitUpdatedFragment,
+    /// The update carries a key filter, which a merge cannot be checked against.
+    UpdateHasKeyFilter,
+    /// The rebase was built without the read-version snapshot.
+    NoReadSchema,
+    /// A whole-fragment update keeps no read state for its fragments.
+    NoReadFragment,
+}
+
+#[rstest::rstest]
+#[case::add_nullable_column(MergeChange::AddNullableColumn, true)]
+#[case::add_nullable_child(MergeChange::AddNullableChild, true)]
+#[case::add_nullable_struct_with_required_child(
+    MergeChange::AddNullableStructWithRequiredChild,
+    true
+)]
+#[case::append_new_fragment(MergeChange::AppendNewFragment, true)]
+#[case::refresh_file_sizes(MergeChange::RefreshFileSizes, true)]
+#[case::add_required_column(MergeChange::AddRequiredColumn, false)]
+#[case::retype_column(MergeChange::RetypeColumn, false)]
+#[case::tighten_column(MergeChange::TightenColumn, false)]
+#[case::drop_column(MergeChange::DropColumn, false)]
+#[case::rewrite_data_files(MergeChange::RewriteDataFiles, false)]
+#[case::replace_data_file(MergeChange::ReplaceDataFile, false)]
+#[case::add_overlay(MergeChange::AddOverlay, false)]
+#[case::change_deletion_file(MergeChange::ChangeDeletionFile, false)]
+#[case::change_version_meta(MergeChange::ChangeVersionMeta, false)]
+#[case::omit_updated_fragment(MergeChange::OmitUpdatedFragment, false)]
+#[case::update_has_key_filter(MergeChange::UpdateHasKeyFilter, false)]
+#[case::no_read_schema(MergeChange::NoReadSchema, false)]
+#[case::no_read_fragment(MergeChange::NoReadFragment, false)]
+fn update_over_additive_merge(#[case] change: MergeChange, #[case] lands: bool) {
+    use lance_table::format::DeletionFile;
+    use lance_table::format::key_existence::KeyExistenceFilterBuilder;
+    use lance_table::rowids::version::RowDatasetVersionMeta;
+
+    let info = |children: Vec<Field>| Field::new("info", DataType::Struct(children.into()), true);
+    let zip = Field::new("zip", DataType::Int32, true);
+    let read_fields = vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, true),
+        info(vec![zip.clone()]),
+    ];
+    let read_schema =
+        lance_core::datatypes::Schema::try_from(&Schema::new(read_fields.clone())).unwrap();
+    let field_b = read_schema.field("b").unwrap().id;
+    let with_added = |added: Vec<Field>| {
+        let mut merged = read_schema.merge(&Schema::new(added)).unwrap();
+        merged.set_field_id(read_schema.max_field_id());
+        merged
+    };
+    let replaced = |index: usize, field: Field| {
+        let mut fields = read_fields.clone();
+        fields[index] = field;
+        lance_core::datatypes::Schema::try_from(&Schema::new(fields)).unwrap()
+    };
+
+    let read_fragment = Fragment::new(0).with_file(
+        "data.lance",
+        vec![0, 1, 2, 3],
+        vec![0, 1, 2, 3],
+        LanceFileVersion::Stable.resolve(),
+        NonZero::new(10),
+    );
+    let mut merge_fragments = vec![read_fragment.clone(), Fragment::new(1)];
+    let merge_schema = match change {
+        MergeChange::AddNullableColumn
+        | MergeChange::UpdateHasKeyFilter
+        | MergeChange::NoReadSchema
+        | MergeChange::NoReadFragment => with_added(vec![Field::new("c", DataType::Utf8, true)]),
+        MergeChange::AddNullableChild => {
+            let mut fields = read_fields.clone();
+            fields[2] = info(vec![zip, Field::new("note", DataType::Utf8, true)]);
+            let mut merged = read_schema.merge(&Schema::new(fields)).unwrap();
+            merged.set_field_id(read_schema.max_field_id());
+            merged
+        }
+        MergeChange::AddNullableStructWithRequiredChild => with_added(vec![Field::new(
+            "extra",
+            DataType::Struct(vec![Field::new("x", DataType::Int32, false)].into()),
+            true,
+        )]),
+        MergeChange::AppendNewFragment => {
+            // Staged with the placeholder id 0, after the merged fragment 0.
+            merge_fragments.push(Fragment::new(0).with_physical_rows(3));
+            with_added(vec![Field::new("c", DataType::Utf8, true)])
+        }
+        MergeChange::AddRequiredColumn => with_added(vec![Field::new("c", DataType::Utf8, false)]),
+        MergeChange::RetypeColumn => replaced(1, Field::new("b", DataType::Int64, true)),
+        MergeChange::TightenColumn => replaced(1, Field::new("b", DataType::Int32, false)),
+        MergeChange::DropColumn => lance_core::datatypes::Schema::try_from(&Schema::new(vec![
+            read_fields[0].clone(),
+            read_fields[2].clone(),
+        ]))
+        .unwrap(),
+        MergeChange::RefreshFileSizes
+        | MergeChange::RewriteDataFiles
+        | MergeChange::ReplaceDataFile
+        | MergeChange::AddOverlay
+        | MergeChange::ChangeDeletionFile
+        | MergeChange::ChangeVersionMeta
+        | MergeChange::OmitUpdatedFragment => {
+            with_added(vec![Field::new("c", DataType::Utf8, true)])
+        }
+    };
+    match change {
+        MergeChange::RefreshFileSizes => {
+            let file = &mut merge_fragments[0].files[0];
+            file.file_size_bytes = NonZero::new(20).into();
+            file.file_metadata_size_bytes = NonZero::new(5);
+        }
+        MergeChange::ReplaceDataFile => {
+            merge_fragments[0].files[0].path = "rewritten.lance".into();
+        }
+        MergeChange::RewriteDataFiles => {
+            merge_fragments[0]
+                .files
+                .push(DataFile::new_legacy_from_fields(
+                    "c.lance",
+                    vec![merge_schema.field("c").unwrap().id],
+                    None,
+                ));
+        }
+        MergeChange::AddOverlay => {
+            use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
+            merge_fragments[0].overlays.push(DataOverlayFile {
+                data_file: DataFile::new_legacy_from_fields(
+                    "c-overlay.lance",
+                    vec![merge_schema.field("c").unwrap().id],
+                    None,
+                ),
+                coverage: OverlayCoverage::dense(roaring::RoaringBitmap::from_iter([0u32])),
+                committed_version: 2,
+            });
+        }
+        MergeChange::ChangeDeletionFile => {
+            merge_fragments[0].deletion_file = Some(DeletionFile {
+                read_version: 2,
+                id: 1,
+                file_type: lance_table::format::DeletionFileType::Array,
+                num_deleted_rows: Some(1),
+                base_id: None,
+                inline: None,
+                path: None,
+            });
+        }
+        MergeChange::ChangeVersionMeta => {
+            merge_fragments[0].last_updated_at_version_meta =
+                Some(RowDatasetVersionMeta::Inline(Arc::from([2u8].as_slice())));
+        }
+        MergeChange::OmitUpdatedFragment => {
+            merge_fragments.remove(0);
+        }
+        _ => {}
+    }
+
+    let inserted_rows_filter = matches!(change, MergeChange::UpdateHasKeyFilter)
+        .then(|| KeyExistenceFilterBuilder::new(vec![0]).build());
+    let update = Transaction::new_from_version(
+        1,
+        Operation::Update {
+            updated_fragments: vec![read_fragment.clone()],
+            removed_fragment_ids: vec![],
+            new_fragments: vec![],
+            fields_modified: vec![field_b as u32],
+            mem_wal_dir_id: None,
+            compacted_sstables: Vec::new(),
+            fields_for_preserving_frag_bitmap: vec![],
+            update_mode: Some(RewriteColumns),
+            inserted_rows_filter,
+            updated_fragment_offsets: None,
+        },
+    );
+    let mut rebase = TransactionRebase {
+        row_history: None,
+        transaction: update,
+        initial_fragments: if matches!(change, MergeChange::NoReadFragment) {
+            HashMap::new()
+        } else {
+            HashMap::from([(0, (read_fragment, false))])
+        },
+        modified_fragment_ids: HashSet::from([0]),
+        affected_rows: None,
+        frag_reuse_base: None,
+        conflicting_mem_wal_compacted_sstables: Vec::new(),
+        current_lineage: None,
+        untagged_reuse: None,
+        current_live: None,
+        current_schema: None,
+        read_fragments: None,
+        read_schema: (!matches!(change, MergeChange::NoReadSchema)).then_some(read_schema),
+        reuse: Default::default(),
+        staged_replay: false,
+    };
+    let merge = Transaction::new_from_version(
+        1,
+        Operation::Merge {
+            fragments: merge_fragments,
+            schema: merge_schema,
+            // Asserted even where it would not hold, so this check is what
+            // decides rather than the nullability rule in `check_txn`.
+            preserves_nullability: true,
+        },
+    );
+
+    let result = rebase.check_txn(&merge, 2);
+    if lands {
+        assert!(result.is_ok(), "{result:?}");
+    } else {
+        assert!(
+            matches!(result, Err(Error::RetryableCommitConflict { .. })),
+            "{result:?}"
+        );
+    }
+}

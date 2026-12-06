@@ -5,7 +5,9 @@ mod create_index;
 mod rewrite;
 
 use super::*;
+use lance_core::datatypes::Schema;
 use lance_table::transaction::action::Footprint;
+use lance_table::transaction::merge_introduces_required_field;
 
 impl<'a> TransactionRebase<'a> {
     pub fn check_txn(&mut self, other_transaction: &Transaction, other_version: u64) -> Result<()> {
@@ -464,8 +466,14 @@ impl<'a> TransactionRebase<'a> {
                     other_transaction,
                     other_version,
                 ),
-                Operation::Merge { .. } => {
-                    Err(self.retryable_conflict_err(other_transaction, other_version))
+                Operation::Merge {
+                    fragments, schema, ..
+                } => {
+                    if self.update_survives_merge(fragments, schema) {
+                        Ok(())
+                    } else {
+                        Err(self.retryable_conflict_err(other_transaction, other_version))
+                    }
                 }
                 Operation::Overwrite { .. } | Operation::Restore { .. } => {
                     Err(self.incompatible_conflict_err(other_transaction, other_version))
@@ -487,6 +495,92 @@ impl<'a> TransactionRebase<'a> {
         } else {
             Err(wrong_operation_err(&self.transaction.operation))
         }
+    }
+
+    /// Whether this Update can commit over a `Merge` that only added nullable
+    /// columns, as a metadata-only `add_columns` does.
+    ///
+    /// A Merge states its complete fragment list and schema, and the update's
+    /// post-image replaces each fragment it touches wholesale, so this holds
+    /// only if the merge left every one of those fragments as the update read
+    /// it. The update carries no schema, so it lands on the merged one; its
+    /// data files omit the added columns, which read back as null, the same as
+    /// the fragments the merge itself left without data for them.
+    ///
+    /// Overlays count as part of what the update read: a merge can add a column
+    /// by writing only an overlay, leaving the base files untouched, and a
+    /// row-moving update's post-image would then drop the values it covers.
+    ///
+    /// The fragments are compared against the read version, not the version
+    /// before the merge, so a fragment an earlier concurrent Delete changed
+    /// still conflicts: the merge carried that change and the update cannot
+    /// tell it apart from one the merge made.
+    fn update_survives_merge(&self, fragments: &[Fragment], schema: &Schema) -> bool {
+        let Operation::Update {
+            inserted_rows_filter,
+            ..
+        } = &self.transaction.operation
+        else {
+            return false;
+        };
+        // Keys inserted by a merge's new fragments cannot be checked, the same
+        // as against an Append.
+        if inserted_rows_filter.is_some() {
+            return false;
+        }
+        let Some(read_schema) = &self.read_schema else {
+            return false;
+        };
+        // A whole-fragment update keeps no read state for its fragments, so
+        // there is nothing to compare the merge against.
+        if !self
+            .modified_fragment_ids
+            .iter()
+            .all(|id| self.initial_fragments.contains_key(id))
+        {
+            return false;
+        }
+
+        // Retyped, moved or dropped fields would orphan the update's data
+        // files; a tightened one would reject the nulls it may write.
+        if !keeps_every_field_identity(read_schema, schema)
+            || read_schema.fields_pre_order().any(|field| {
+                field.nullable
+                    && schema
+                        .field_by_id(field.id)
+                        .is_some_and(|merged| !merged.nullable)
+            })
+            || merge_introduces_required_field(read_schema, schema)
+        {
+            return false;
+        }
+
+        // The first fragment with an id is the merged existing fragment; later
+        // ones are new fragments staged with a placeholder id.
+        let mut merged_by_id: HashMap<u64, &Fragment> = HashMap::with_capacity(fragments.len());
+        for fragment in fragments {
+            merged_by_id.entry(fragment.id).or_insert(fragment);
+        }
+        // Every field the post-image does not rebuild is what the update read.
+        // Data files are compared by identity, since a cached size can differ
+        // between two copies of one manifest, and overlays by value, since the
+        // update's post-image replaces the ones it read wholesale.
+        self.initial_fragments.values().all(|(read, _)| {
+            merged_by_id.get(&read.id).is_some_and(|merged| {
+                merged.files.len() == read.files.len()
+                    && merged
+                        .files
+                        .iter()
+                        .zip(&read.files)
+                        .all(|(merged, read)| merged.is_same_file(read))
+                    && merged.overlays == read.overlays
+                    && merged.deletion_file == read.deletion_file
+                    && merged.physical_rows == read.physical_rows
+                    && merged.row_id_meta == read.row_id_meta
+                    && merged.last_updated_at_version_meta == read.last_updated_at_version_meta
+                    && merged.created_at_version_meta == read.created_at_version_meta
+            })
+        })
     }
 
     fn check_overwrite_txn(
