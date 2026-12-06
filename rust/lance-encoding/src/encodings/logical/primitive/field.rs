@@ -4,6 +4,7 @@
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Debug;
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 use std::ops::{Deref, Range};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock, Weak};
@@ -224,14 +225,15 @@ impl DeepSizeOf for CachedPageScheduler {
     }
 }
 
+/// A retention slot in the file's cache namespace. Each pool schedules through
+/// its own weak page handles, so cache entries only manage ownership and weight.
 #[derive(Debug, Clone)]
 struct PooledPageSchedulerCacheKey {
-    pool_id: u64,
     column_index: u32,
     page_index: u32,
     cache_repetition_index: bool,
     list_read_mode: Option<ListReadMode>,
-    target_data_type_tag: Arc<str>,
+    target_data_type_hash: u64,
 }
 
 impl PooledPageSchedulerCacheKey {
@@ -249,13 +251,12 @@ impl CacheKey for PooledPageSchedulerCacheKey {
 
     fn key(&self) -> std::borrow::Cow<'_, str> {
         format!(
-            "pooled_page_sched/{}/{}/{}/{}/{}/{}",
-            self.pool_id,
+            "pooled_page_sched/{}/{}/{}/{}/{:016x}",
             self.column_index,
             self.page_index,
             u8::from(self.cache_repetition_index),
             self.list_read_mode_tag(),
-            self.target_data_type_tag
+            self.target_data_type_hash
         )
         .into()
     }
@@ -265,16 +266,15 @@ impl CacheKey for PooledPageSchedulerCacheKey {
     }
 
     fn schema() -> CacheKeySchema {
-        CacheKeySchema::new("lance.encoding.logical.primitive.pooled-page-scheduler", 2)
+        CacheKeySchema::new("lance.encoding.logical.primitive.pooled-page-scheduler", 3)
     }
 
     fn write_key(&self, builder: &mut KeyBuilder) {
-        builder.write_u64(self.pool_id);
         builder.write_u32(self.column_index);
         builder.write_u32(self.page_index);
         builder.write_u8(u8::from(self.cache_repetition_index));
         builder.write_u8(self.list_read_mode_tag());
-        builder.write_str(&self.target_data_type_tag);
+        builder.write_u64(self.target_data_type_hash);
     }
 }
 
@@ -300,16 +300,15 @@ struct SharedColumnPages {
     pages: Box<[RwLock<Weak<PageInfoAndScheduler>>]>,
     init_lock: tokio::sync::Mutex<()>,
     cache: Arc<LanceCache>,
-    pool_id: u64,
     page_source: PageSchedulerSource,
     column_index: u32,
     target_data_type_tag: Arc<str>,
+    target_data_type_hash: u64,
     #[cfg(test)]
     page_inits: Arc<AtomicU64>,
 }
 
 impl SharedColumnPages {
-    #[allow(clippy::too_many_arguments)]
     fn try_new(
         column_info: Arc<ColumnInfo>,
         decompressors: Arc<dyn DecompressionStrategy>,
@@ -317,14 +316,17 @@ impl SharedColumnPages {
         target_field: &Field,
         list_read_mode: Option<ListReadMode>,
         cache: Arc<LanceCache>,
-        pool_id: u64,
         #[cfg(test)] page_inits: Arc<AtomicU64>,
     ) -> Result<Self> {
         let page_row_ends = StructuralPrimitiveFieldScheduler::page_row_ends(&column_info)?;
         let num_pages = page_row_ends.len();
         let mut pages = Vec::with_capacity(num_pages);
         pages.resize_with(num_pages, || RwLock::new(Weak::new()));
-        let mut target_data_type_tag = format!("{:?}", target_field.data_type());
+        let target_data_type = target_field.data_type();
+        // Arrow's hash orders child field metadata consistently across reopens.
+        let target_data_type_hash =
+            BuildHasherDefault::<DefaultHasher>::default().hash_one(&target_data_type);
+        let mut target_data_type_tag = format!("{target_data_type:?}");
         if list_read_mode.is_some() {
             target_data_type_tag.push_str(":structure");
         }
@@ -334,7 +336,6 @@ impl SharedColumnPages {
             pages: pages.into_boxed_slice(),
             init_lock: tokio::sync::Mutex::new(()),
             cache,
-            pool_id,
             page_source: PageSchedulerSource {
                 column_info,
                 decompressors,
@@ -344,6 +345,7 @@ impl SharedColumnPages {
             },
             column_index,
             target_data_type_tag: target_data_type_tag.into(),
+            target_data_type_hash,
             #[cfg(test)]
             page_inits,
         })
@@ -515,12 +517,11 @@ impl SharedColumnPages {
             let arc = Arc::new(page);
             if cache_enabled && let Ok(page_index_u32) = u32::try_from(page_index) {
                 let cache_key = PooledPageSchedulerCacheKey {
-                    pool_id: self.pool_id,
                     column_index: self.column_index,
                     page_index: page_index_u32,
                     cache_repetition_index: self.page_source.cache_repetition_index,
                     list_read_mode: self.page_source.list_read_mode,
-                    target_data_type_tag: self.target_data_type_tag.clone(),
+                    target_data_type_hash: self.target_data_type_hash,
                 };
                 self.cache
                     .insert_with_key(
@@ -560,7 +561,6 @@ impl SharedColumnPages {
 #[derive(Debug)]
 pub struct PageSchedulerPool {
     cache: Arc<LanceCache>,
-    pool_id: u64,
     columns: RwLock<HashMap<PageSchedulerPoolKey, Weak<SharedColumnPages>>>,
     next_prune_at: AtomicUsize,
     #[cfg(test)]
@@ -577,26 +577,19 @@ impl PageSchedulerPool {
     pub fn new(cache: Arc<LanceCache>) -> Self {
         static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
         let pool_id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
-        let pool_cache = Arc::new(cache.with_key_prefix(&format!("page_pool/{pool_id}")));
-        Self::from_parts(pool_cache, pool_id)
+        let pool_cache = cache
+            .with_key_prefix("page_pool")
+            .with_key_prefix(&pool_id.to_string());
+        Self::new_with_file_scoped_cache(Arc::new(pool_cache))
     }
 
-    /// Create a pool backed by an already file-scoped `LanceCache` (for example
-    /// one prefixed with the file's path by `FileReader`).
-    ///
-    /// Pooled page scheduler entries remain isolated per `pool_id`, while
-    /// per-page metadata (`PageDataCacheKey`) stays in the caller's file-scoped
-    /// namespace so reopening the same file reuses cached page metadata.
+    /// Create a pool backed by a `LanceCache` namespace for one file identity.
+    /// Reopens in the same namespace reuse portable page metadata. Each pool
+    /// initializes its own page schedulers and replaces the previous retention
+    /// slot for that page. Active reads keep their own pins across replacements.
     pub fn new_with_file_scoped_cache(file_scoped_cache: Arc<LanceCache>) -> Self {
-        static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
-        let pool_id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
-        Self::from_parts(file_scoped_cache, pool_id)
-    }
-
-    fn from_parts(cache: Arc<LanceCache>, pool_id: u64) -> Self {
         Self {
-            cache,
-            pool_id,
+            cache: file_scoped_cache,
             columns: RwLock::new(HashMap::new()),
             next_prune_at: AtomicUsize::new(Self::INITIAL_PRUNE_THRESHOLD),
             #[cfg(test)]
@@ -664,7 +657,6 @@ impl PageSchedulerPool {
             target_field,
             list_read_mode,
             self.cache.clone(),
-            self.pool_id,
             #[cfg(test)]
             self.page_inits.clone(),
         )?);
