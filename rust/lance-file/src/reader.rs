@@ -7512,8 +7512,15 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::small_budget(1024 * 1024, false)]
+    #[case::medium_budget(4 * 1024 * 1024, true)]
+    #[case::large_budget(16 * 1024 * 1024, true)]
     #[tokio::test]
-    async fn test_byte_sized_read_keeps_small_first_batch_for_sparse_utf8_ranges() {
+    async fn test_byte_sized_read_plans_sparse_utf8_ranges(
+        #[case] target: u64,
+        #[case] grows_first_batch: bool,
+    ) {
         let fs = FsFixture::default();
         let strings =
             StringArray::from_iter_values((0..8192).map(|row| format!("{row:04x}-row-{row:04x}")));
@@ -7531,7 +7538,6 @@ mod tests {
         )
         .await;
 
-        let target = 16 * 1024 * 1024;
         let reader = FileReader::try_open(
             fs.scheduler
                 .open_file(&fs.tmp_path, &CachedFileSize::unknown())
@@ -7565,11 +7571,21 @@ mod tests {
             .unwrap();
         let first = &batches[0];
         let capacity = first.column(0).get_buffer_memory_size();
-        assert_eq!(
-            first.num_rows(),
-            128,
-            "first batch capacity was {capacity} B"
-        );
+        // Repeated chunk selections can now be sized before decoding, allowing
+        // the first batch to grow beyond the 128-row probe when its buffers fit.
+        if grows_first_batch {
+            assert!(
+                first.num_rows() > 128,
+                "first batch had {} rows and retained {capacity} B",
+                first.num_rows()
+            );
+        } else {
+            assert_eq!(
+                first.num_rows(),
+                128,
+                "first batch capacity was {capacity} B"
+            );
+        }
         assert!(capacity <= target as usize);
         let output = concat_batches(&batches[0].schema(), &batches).unwrap();
         let expected = StringArray::from_iter_values(

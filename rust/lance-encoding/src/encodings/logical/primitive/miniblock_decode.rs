@@ -1673,6 +1673,8 @@ impl StructuralPageDecoder for MiniBlockDecoder {
         let mut skip_in_chunk = self.offset_in_current_chunk;
         let mut instruction_idx = 0usize;
         let mut previous_chunk_idx = None;
+        let mut has_repeated_chunk = false;
+        let mut disjoint_allocation_bytes = Some(0_u64);
         let mut total_bytes = 0u64;
 
         while rows_desired > 0 || need_preamble {
@@ -1691,14 +1693,7 @@ impl StructuralPageDecoder for MiniBlockDecoder {
             }
 
             let chunk_idx = drain_inst.chunk_instructions.chunk_idx;
-            if previous_chunk_idx.replace(chunk_idx) == Some(chunk_idx) {
-                // Non-adjacent selections within a chunk have separate drain
-                // instructions. The decode builder can reserve the whole chunk
-                // again for each instruction, so keep the ordinary batch size.
-                return Err(Error::not_supported(
-                    "Byte planning is unavailable for repeated miniblock chunks",
-                ));
-            }
+            has_repeated_chunk |= previous_chunk_idx.replace(chunk_idx) == Some(chunk_idx);
             let chunk = self
                 .loaded_chunks
                 .iter()
@@ -1793,6 +1788,14 @@ impl StructuralPageDecoder for MiniBlockDecoder {
                         "decoded_bytes is not implemented for this value decompressor".to_string(),
                     )
                 })?;
+            // Repeated selections reserve the stored chunk once per instruction,
+            // while output buffers such as offsets grow separately. Keep both
+            // bounds; counting each unique chunk only once would underestimate.
+            disjoint_allocation_bytes = disjoint_allocation_bytes.and_then(|bytes| {
+                bytes
+                    .checked_add(chunk.data.len() as u64)?
+                    .checked_add(chunk_bytes)
+            });
             // The builder may reserve twice the stored chunk size even for a partial
             // selection. Generic offsets grow separately from the value buffer, so
             // include their allowance before the batch planner doubles this bound.
@@ -1814,6 +1817,16 @@ impl StructuralPageDecoder for MiniBlockDecoder {
                 })?;
         }
 
+        if has_repeated_chunk {
+            // Contiguous reads keep their existing bound, even if the additional
+            // reservation needed for disjoint selections is not representable.
+            let disjoint_allocation_bytes = disjoint_allocation_bytes.ok_or_else(|| {
+                Error::not_supported(
+                    "decoded_bytes: disjoint miniblock allocation bound overflowed u64",
+                )
+            })?;
+            total_bytes = total_bytes.max(disjoint_allocation_bytes);
+        }
         Ok(total_bytes)
     }
 
@@ -3399,11 +3412,12 @@ mod tests {
     #[case::large_utf8(DataType::LargeUtf8)]
     #[case::binary(DataType::Binary)]
     #[case::large_binary(DataType::LargeBinary)]
-    fn test_miniblock_planned_generic_variable_field_bytes(
+    fn test_miniblock_planned_variable_field_bytes(
         #[case] data_type: DataType,
         #[values(false, true)] nullable: bool,
-        #[values(false, true)] offset_payload: bool,
-        #[values(&[16][..], &[1, 10, 5][..])] batch_sizes: &[u64],
+        #[values("flat", "range", "delta")] offset_codec: &str,
+        #[values(false, true)] disjoint: bool,
+        #[values(1, 4, 16)] batch_size: u64,
     ) {
         let bits_per_offset = if matches!(data_type, DataType::Utf8 | DataType::Binary) {
             32
@@ -3424,15 +3438,21 @@ mod tests {
                 let mut defs = Vec::new();
                 for i in 0..4 {
                     let row = page_idx * 8 + chunk_idx * 4 + i;
-                    let length = if offset_payload { [0, 3, 257, 1][i] } else { 3 };
+                    let length = if offset_codec == "range" {
+                        3
+                    } else {
+                        [0, 3, 257, 1][i]
+                    };
                     let value = char::from(b'a' + row as u8).to_string().repeat(length);
                     let is_null = nullable && row % 3 == 0;
-                    expected.push((!is_null).then_some(value.clone()));
+                    if !disjoint || i != 1 {
+                        expected.push((!is_null).then_some(value.clone()));
+                    }
                     values.extend_from_slice(value.as_bytes());
                     offsets.push(values.len() as u64);
                     defs.extend_from_slice(&u16::from(is_null).to_le_bytes());
                 }
-                let (payload, encoding) = if offset_payload {
+                let (payload, encoding) = if offset_codec == "delta" {
                     let data = if bits_per_offset == 32 {
                         LanceBuffer::reinterpret_vec(
                             offsets.iter().map(|&v| v as u32).collect::<Vec<_>>(),
@@ -3448,6 +3468,13 @@ mod tests {
                             block_info: BlockInfo::default(),
                         }))
                         .unwrap()
+                } else if offset_codec == "flat" {
+                    let slices = offsets
+                        .windows(2)
+                        .map(|pair| &values[pair[0] as usize..pair[1] as usize])
+                        .collect::<Vec<_>>();
+                    values = binary_value_buffer(&slices, bits_per_offset as u8);
+                    (None, EncodingUtils::flat(bits_per_offset, None))
                 } else {
                     (None, EncodingUtils::range(bits_per_offset, 0, 3))
                 };
@@ -3496,18 +3523,27 @@ mod tests {
                 }]),
                 instructions: chunks
                     .iter()
-                    .map(|chunk| ChunkInstructions {
-                        chunk_idx: chunk.chunk_idx,
-                        preamble: PreambleAction::Absent,
-                        rows_to_skip: 0,
-                        rows_to_take: 4,
-                        take_trailer: false,
+                    .flat_map(|chunk| {
+                        let ranges = if disjoint {
+                            &[(0, 1), (2, 2)][..]
+                        } else {
+                            &[(0, 4)][..]
+                        };
+                        ranges
+                            .iter()
+                            .map(move |&(rows_to_skip, rows_to_take)| ChunkInstructions {
+                                chunk_idx: chunk.chunk_idx,
+                                preamble: PreambleAction::Absent,
+                                rows_to_skip,
+                                rows_to_take,
+                                take_trailer: false,
+                            })
                     })
                     .collect(),
                 loaded_chunks: chunks,
                 offset_in_current_chunk: 0,
-                num_rows: 8,
-                num_buffers: 1 + u64::from(offset_payload),
+                num_rows: if disjoint { 6 } else { 8 },
+                num_buffers: 1 + u64::from(offset_codec == "delta"),
                 dictionary: None,
                 dictionary_max_value_size: Default::default(),
                 has_large_chunk: false,
@@ -3520,11 +3556,13 @@ mod tests {
                 .unwrap();
         }
 
+        let num_rows = expected.len() as u64;
         let mut start = 0;
-        for &count in batch_sizes {
+        while start < num_rows {
+            let count = batch_size.min(num_rows - start);
             assert_eq!(field.plan_decoded_bytes(0).unwrap(), [0; 8]);
-            let planned = field.plan_decoded_bytes(16 - start).unwrap();
-            assert_eq!(field.plan_decoded_bytes(16 - start).unwrap(), planned);
+            let planned = field.plan_decoded_bytes(num_rows - start).unwrap();
+            assert_eq!(field.plan_decoded_bytes(num_rows - start).unwrap(), planned);
             let decoded = field.drain(count).unwrap().decode().unwrap();
             let end = start + count;
             let expected_array = arrow_cast::cast(
@@ -3549,32 +3587,47 @@ mod tests {
             assert!(planned[candidate] >= actual_bytes);
             start = end;
         }
-        assert_eq!(start, 16);
+        assert_eq!(start, num_rows);
         assert_eq!(field.plan_decoded_bytes(0).unwrap(), [0; 8]);
     }
 
     #[rstest]
-    fn test_miniblock_planned_generic_variable_retained_capacity(
+    #[case::generic_contiguous(true, false)]
+    #[case::generic_disjoint(true, true)]
+    #[case::flat_disjoint(false, true)]
+    fn test_miniblock_planned_variable_retained_capacity(
+        #[case] generic: bool,
+        #[case] disjoint: bool,
         #[values(4, 64, 256)] rows_per_chunk: u64,
         #[values(32, 64)] bits_per_offset: u64,
+        #[values(false, true)] cross_chunk: bool,
+        #[values(0, 256)] value_length: usize,
     ) {
         let data_type = if bits_per_offset == 32 {
             DataType::Utf8
         } else {
             DataType::LargeUtf8
         };
-        let value_length = 256;
-        let has_large_chunk = rows_per_chunk * value_length as u64 > u64::from(u16::MAX);
+        let chunk_items = rows_per_chunk + u64::from(disjoint);
+        let has_large_chunk = chunk_items * value_length as u64
+            + (chunk_items + 1) * (bits_per_offset / 8)
+            > u64::from(u16::MAX);
         let chunks: VecDeque<_> = (0..2)
             .map(|chunk_idx| {
-                let data = miniblock_chunk(
-                    &vec![b'a' + chunk_idx as u8; rows_per_chunk as usize * value_length],
-                    has_large_chunk,
-                );
+                let value = vec![b'a' + chunk_idx as u8; value_length];
+                let buffer = if generic {
+                    value.repeat(chunk_items as usize)
+                } else {
+                    binary_value_buffer(
+                        &vec![value.as_slice(); chunk_items as usize],
+                        bits_per_offset as u8,
+                    )
+                };
+                let data = miniblock_chunk(&buffer, has_large_chunk);
                 LoadedChunk {
                     byte_range: 0..data.len() as u64,
                     data,
-                    items_in_chunk: rows_per_chunk,
+                    items_in_chunk: chunk_items,
                     chunk_idx,
                 }
             })
@@ -3585,11 +3638,17 @@ mod tests {
             def_decompressor: None,
             value_decompressor: Arc::new(
                 BinaryMiniBlockDecompressor::from_variable(&metadata::Variable {
-                    offsets: Some(Box::new(EncodingUtils::range(
-                        bits_per_offset,
-                        0,
-                        value_length as u64,
-                    ))),
+                    offsets: Some(Box::new(if generic && value_length == 0 {
+                        EncodingUtils::constant(Some(Bytes::from(vec![
+                            0;
+                            (bits_per_offset / 8)
+                                as usize
+                        ])))
+                    } else if generic {
+                        EncodingUtils::range(bits_per_offset, 0, value_length as u64)
+                    } else {
+                        EncodingUtils::flat(bits_per_offset, None)
+                    })),
                     values: None,
                 })
                 .unwrap(),
@@ -3597,12 +3656,21 @@ mod tests {
             def_meaning: Arc::from([DefinitionInterpretation::AllValidItem]),
             instructions: chunks
                 .iter()
-                .map(|chunk| ChunkInstructions {
-                    chunk_idx: chunk.chunk_idx,
-                    preamble: PreambleAction::Absent,
-                    rows_to_skip: 0,
-                    rows_to_take: rows_per_chunk,
-                    take_trailer: false,
+                .flat_map(|chunk| {
+                    let ranges = if disjoint {
+                        vec![(0, rows_per_chunk - 1), (rows_per_chunk, 1)]
+                    } else {
+                        vec![(0, rows_per_chunk)]
+                    };
+                    ranges
+                        .into_iter()
+                        .map(move |(rows_to_skip, rows_to_take)| ChunkInstructions {
+                            chunk_idx: chunk.chunk_idx,
+                            preamble: PreambleAction::Absent,
+                            rows_to_skip,
+                            rows_to_take,
+                            take_trailer: false,
+                        })
                 })
                 .collect(),
             loaded_chunks: chunks,
@@ -3624,20 +3692,98 @@ mod tests {
             })
             .unwrap();
         field.drain(1).unwrap().decode().unwrap();
-        let estimates = field.plan_decoded_bytes(rows_per_chunk).unwrap();
-        let decoded = field.drain(rows_per_chunk).unwrap().decode().unwrap();
+        let count = rows_per_chunk - u64::from(!cross_chunk);
+        let estimates = field.plan_decoded_bytes(count).unwrap();
+        assert_eq!(field.plan_decoded_bytes(count).unwrap(), estimates);
+        let decoded = field.drain(count).unwrap().decode().unwrap();
         let candidate = CANDIDATE_BATCH_SIZES
             .iter()
-            .position(|&n| u64::from(n) == rows_per_chunk)
+            .position(|&n| u64::from(n) >= count)
             .unwrap();
         // Bound both buffer capacities before the batch planner adds its offsets
         // and validity margin.
         let budget = 2 * estimates[candidate];
         let retained = decoded.array.get_buffer_memory_size() as u64;
+        assert_eq!(decoded.array.len() as u64, count);
         assert!(
             retained <= budget,
             "retained {retained} bytes, budget {budget}"
         );
+    }
+
+    #[rstest]
+    #[case::contiguous_large(false, u64::MAX - 8, Some(u64::MAX - 8))]
+    #[case::disjoint_small(true, 4, Some(40))]
+    #[case::disjoint_overflow(true, u64::MAX / 2 - 8, None)]
+    fn test_miniblock_disjoint_allocation_overflow(
+        #[case] disjoint: bool,
+        #[case] decoded_bytes: u64,
+        #[case] expected: Option<u64>,
+    ) {
+        #[derive(Debug)]
+        struct EstimateOnly(u64);
+
+        impl MiniBlockDecompressor for EstimateOnly {
+            fn decompress(&self, _: Vec<LanceBuffer>, _: u64) -> crate::Result<DataBlock> {
+                panic!("planning must not decompress values");
+            }
+
+            fn decoded_bytes_from_chunk(&self, _: &[LanceBuffer], _: u64, _: u64) -> Option<u64> {
+                Some(self.0)
+            }
+        }
+
+        let data = miniblock_chunk(&[0; 8], false);
+        assert_eq!(data.len(), 16);
+        let ranges = if disjoint {
+            &[(0, 1), (2, 1)][..]
+        } else {
+            &[(0, 2)][..]
+        };
+        let decoder = MiniBlockDecoder {
+            structural_projection: None,
+            rep_decompressor: None,
+            def_decompressor: None,
+            value_decompressor: Arc::new(EstimateOnly(decoded_bytes)),
+            def_meaning: Arc::from([DefinitionInterpretation::AllValidItem]),
+            instructions: ranges
+                .iter()
+                .map(|&(rows_to_skip, rows_to_take)| ChunkInstructions {
+                    chunk_idx: 0,
+                    preamble: PreambleAction::Absent,
+                    rows_to_skip,
+                    rows_to_take,
+                    take_trailer: false,
+                })
+                .collect(),
+            loaded_chunks: VecDeque::from([LoadedChunk {
+                byte_range: 0..data.len() as u64,
+                data,
+                items_in_chunk: 3,
+                chunk_idx: 0,
+            }]),
+            offset_in_current_chunk: 0,
+            num_rows: 2,
+            num_buffers: 1,
+            dictionary: None,
+            dictionary_max_value_size: Default::default(),
+            has_large_chunk: false,
+        };
+        for _ in 0..2 {
+            let estimate = decoder.decoded_bytes(2);
+            if let Some(expected) = expected {
+                assert_eq!(estimate.unwrap(), expected);
+            } else {
+                let error = estimate.unwrap_err();
+                assert!(matches!(error, lance_core::Error::NotSupported { .. }));
+                assert!(
+                    error
+                        .to_string()
+                        .contains("disjoint miniblock allocation bound overflowed"),
+                    "{error}"
+                );
+            }
+        }
     }
 
     #[cfg(feature = "zstd")]
