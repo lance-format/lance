@@ -57,6 +57,12 @@ def _check_take_indices(indices, name: str = "indices") -> None:
                     f"{name} must be non-negative integers, got {smallest}"
                 )
         return
+    if isinstance(indices, range):
+        # A range is monotonic, so its smallest value is its first or last.
+        if len(indices) and min(indices[0], indices[-1]) < 0:
+            smallest = min(indices[0], indices[-1])
+            raise ValueError(f"{name} must be non-negative integers, got {smallest}")
+        return
     if isinstance(indices, (list, tuple)):
         for i in indices:
             if i is None:

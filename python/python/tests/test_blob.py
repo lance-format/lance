@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import lance
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pytest
@@ -629,11 +630,33 @@ def test_blob_by_indices(tmp_path, dataset_with_blobs):
 
 
 @pytest.mark.parametrize("selection_kind", ["ids", "addresses", "indices"])
-def test_take_blobs_rejects_negative_selection(dataset_with_blobs, selection_kind):
+@pytest.mark.parametrize(
+    "values",
+    [
+        pytest.param([0, -1], id="list"),
+        pytest.param((0, -1), id="tuple"),
+        pytest.param(range(0, -2, -1), id="range"),
+        pytest.param([np.int64(0), np.int64(-1)], id="numpy-scalars"),
+        pytest.param(np.array([0, -1]), id="numpy-array"),
+        pytest.param(pa.array([0, -1], pa.int64()), id="arrow-array"),
+        pytest.param(pa.chunked_array([[0], [-1]]), id="chunked-array"),
+    ],
+)
+def test_take_blobs_rejects_negative_selection(
+    dataset_with_blobs, selection_kind, values
+):
     match = f"{selection_kind} must be non-negative integers, got -1"
-    for values in ([0, -1], pa.array([0, -1], pa.int64())):
-        with pytest.raises(ValueError, match=match):
-            dataset_with_blobs.take_blobs("blobs", **{selection_kind: values})
+    with pytest.raises(ValueError, match=match):
+        dataset_with_blobs.take_blobs("blobs", **{selection_kind: values})
+
+
+def test_take_blobs_accepts_range(dataset_with_blobs):
+    from_range = dataset_with_blobs.take_blobs("blobs", indices=range(2))
+    from_list = dataset_with_blobs.take_blobs("blobs", indices=[0, 1])
+    assert len(from_range) == len(from_list) == 2
+    for b1, b2 in zip(from_range, from_list):
+        with b1 as f1, b2 as f2:
+            assert f1.read() == f2.read()
 
 
 @pytest.mark.parametrize(
