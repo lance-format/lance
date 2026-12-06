@@ -817,6 +817,7 @@ impl TableBuilder {
         store_params: Option<ObjectStoreParams>,
         base_store_params: Option<Arc<HashMap<String, ObjectStoreParams>>>,
     ) -> Result<Table> {
+        let pre_open_index_cache_epoch = session.index_cache().clear_epoch();
         let (manifest, location, prefetched_indices) = if let Some(mut manifest) = manifest {
             ensure_can_read_manifest(&manifest)?;
             check_manifest_storage_version(&mut manifest)?;
@@ -903,7 +904,9 @@ impl TableBuilder {
         )
         .await?;
         if let Some(indices) = prefetched_indices {
-            table.state.store_loaded_index_metadata(indices);
+            table
+                .state
+                .store_loaded_index_metadata(indices, pre_open_index_cache_epoch);
         }
         Ok(table)
     }

@@ -157,12 +157,22 @@ impl TableState {
         self.loaded_index_metadata = Default::default();
     }
 
-    pub(crate) fn store_loaded_index_metadata(&self, indices: Arc<Vec<IndexMetadata>>) {
-        let Some(backend_epoch) = self.index_cache.backend_clear_epoch() else {
+    pub(crate) fn store_loaded_index_metadata(
+        &self,
+        indices: Arc<Vec<IndexMetadata>>,
+        captured_epoch: (u64, Option<u64>),
+    ) {
+        let (wrapper_epoch, Some(backend_epoch)) = captured_epoch else {
             return;
         };
+        // Never publish pre-clear results under a post-clear epoch. Even if a
+        // concurrent `clear()` runs between this check and the lock write, the
+        // stored snapshot keeps `captured_epoch` so subsequent reads reject it.
+        if self.index_cache.clear_epoch() != (wrapper_epoch, Some(backend_epoch)) {
+            return;
+        }
         let snapshot = SnapshotIndexMetadata {
-            wrapper_epoch: self.index_cache.wrapper_clear_epoch(),
+            wrapper_epoch,
             backend_epoch,
             store_ptr: Arc::as_ptr(&self.object_store) as usize,
             indices,

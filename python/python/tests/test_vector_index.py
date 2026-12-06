@@ -5268,10 +5268,35 @@ def test_distributed_ivf_rq_shared_rotation(tmp_path):
     )
 
     merged = ds.merge_existing_index_segments([first, second])
+    merged_files = {f.path: f for f in (merged.files or [])}
+    for name in ("index.idx", "auxiliary.idx"):
+        assert name in merged_files
+        assert merged_files[name].file_metadata_size_bytes is not None
+        assert (
+            0
+            < merged_files[name].file_metadata_size_bytes
+            <= merged_files[name].size_bytes
+        )
+
     ds = ds.commit_existing_index_segments("vector_idx", "vector", [merged])
 
+    reopened = lance.dataset(ds.uri)
+    committed_txn = reopened.get_transactions(1)[0]
+    assert committed_txn is not None and committed_txn.operation is not None
+    committed_indices = [
+        idx for idx in committed_txn.operation.new_indices if idx.name == "vector_idx"
+    ]
+    assert len(committed_indices) == 1
+    committed_files = {f.path: f for f in (committed_indices[0].files or [])}
+    for name in ("index.idx", "auxiliary.idx"):
+        assert name in committed_files
+        assert (
+            committed_files[name].file_metadata_size_bytes
+            == merged_files[name].file_metadata_size_bytes
+        )
+
     q = np.random.rand(dim).astype(np.float32)
-    results = ds.to_table(nearest={"column": "vector", "q": q, "k": 5})
+    results = reopened.to_table(nearest={"column": "vector", "q": q, "k": 5})
     assert 0 < len(results) <= 5
 
 

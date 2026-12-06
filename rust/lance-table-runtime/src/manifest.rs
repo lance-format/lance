@@ -734,8 +734,79 @@ impl Table {
             ))
             .await
         };
+        let load_ordinary_dictionary_snapshot = async |loc: &mut ManifestLocation| {
+            let (meta, snapshot) = tagged_reader::dictionary_snapshot_with_meta(
+                object_store,
+                loc,
+                session.spill_store(),
+            )
+            .await?;
+            check_expected_manifest_size(&loc.path, expected_size, meta.size)?;
+            loc.size = Some(meta.size);
+            loc.e_tag = meta.e_tag;
+            Box::pin(Self::load_manifest_sections(
+                object_store,
+                loc,
+                uri,
+                session,
+                false,
+                Some(snapshot.as_ref()),
+                None,
+            ))
+            .await
+        };
         if tokenless && last_block.len() != manifest_size && has_dictionary(&manifest) {
             return load_dictionary_snapshot(manifest_location).await;
+        }
+        let mut dictionaries_populated = false;
+        if from_prefetched_tail
+            && has_dictionary(&manifest)
+            && let Some(reloaded) = Box::pin(async {
+                if last_block.len() == manifest_size {
+                    let complete_reader = tagged_reader::TaggedReader::from_tail(
+                        manifest_location,
+                        last_block.clone(),
+                    );
+                    populate_manifest_schema_dictionaries(&mut manifest, &complete_reader).await?;
+                    dictionaries_populated = true;
+                    Ok(None)
+                } else if let Some(etag) = manifest_location.e_tag.clone() {
+                    let conditional_reader = tagged_reader::TaggedReader::conditional_with_tail(
+                        object_store,
+                        manifest_location,
+                        manifest_size,
+                        &etag,
+                        last_block.clone(),
+                    );
+                    match populate_manifest_schema_dictionaries(&mut manifest, &conditional_reader)
+                        .await
+                    {
+                        Ok(()) => {
+                            dictionaries_populated = true;
+                            Ok(None)
+                        }
+                        Err(ref err) if is_precondition_error(err) => Err(Error::RefConflict {
+                            message: format!(
+                                "manifest {} changed while reading dictionary",
+                                manifest_location.path
+                            ),
+                        }),
+                        Err(ref err) if is_not_supported_error(err) => {
+                            load_ordinary_dictionary_snapshot(manifest_location)
+                                .await
+                                .map(Some)
+                        }
+                        Err(err) => Err(err),
+                    }
+                } else {
+                    load_ordinary_dictionary_snapshot(manifest_location)
+                        .await
+                        .map(Some)
+                }
+            })
+            .await?
+        {
+            return Ok(reloaded);
         }
         let tagged_manifest = if tagged {
             Some(
@@ -831,7 +902,7 @@ impl Table {
             }
         }
 
-        if has_dictionary(&manifest) {
+        if has_dictionary(&manifest) && !dictionaries_populated {
             if tokenless {
                 if last_block.len() != manifest_size {
                     return load_dictionary_snapshot(manifest_location).await;

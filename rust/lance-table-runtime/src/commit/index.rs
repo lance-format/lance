@@ -170,7 +170,10 @@ impl Table {
                     .observe_index_metadata(&self.manifest, &indices);
                 let indices = Arc::new(indices);
                 if verified {
-                    self.state.store_loaded_index_metadata(indices.clone());
+                    self.state.store_loaded_index_metadata(
+                        indices.clone(),
+                        (current_wrapper_epoch, current_backend_epoch),
+                    );
                 }
                 return Ok(indices);
             }

@@ -175,12 +175,12 @@ impl Reader for TaggedReader {
 
 /// V1 can put dictionary values before the inline transaction. Without a
 /// validator a single response must cover the values and their descriptors.
-pub(super) async fn dictionary_snapshot(
+pub(super) async fn dictionary_snapshot_with_meta(
     store: &ObjectStore,
     location: &ManifestLocation,
     spills: &dyn SpillStore,
-) -> Result<Box<dyn Reader>> {
-    let (_, _, mut body) = store
+) -> Result<(object_store::ObjectMeta, Box<dyn Reader>)> {
+    let (meta, _, mut body) = store
         .read_object_stream(&location.path, Default::default())
         .await?;
     let (mut writer, spill) = spills.new_spill().await?;
@@ -188,5 +188,14 @@ pub(super) async fn dictionary_snapshot(
         writer.write_all(&chunk).await?;
     }
     writer.shutdown().await?;
-    spill.reader().await
+    Ok((meta, spill.reader().await?))
+}
+
+pub(super) async fn dictionary_snapshot(
+    store: &ObjectStore,
+    location: &ManifestLocation,
+    spills: &dyn SpillStore,
+) -> Result<Box<dyn Reader>> {
+    let (_, reader) = dictionary_snapshot_with_meta(store, location, spills).await?;
+    Ok(reader)
 }

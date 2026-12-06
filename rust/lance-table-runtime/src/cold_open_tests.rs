@@ -48,6 +48,8 @@ struct RequestCounters {
     reject_if_match: AtomicBool,
     strip_etag: AtomicBool,
     replace_on_first_if_match: Mutex<Option<(Path, Vec<u8>)>>,
+    clear_after_manifest_get: Mutex<Option<LanceCache>>,
+    replace_after_manifest_get: Mutex<Option<(Path, Vec<u8>)>>,
 }
 
 impl RequestCounters {
@@ -178,6 +180,26 @@ impl OSObjectStore for CountingStore {
             self.counters
                 .manifest_get_bytes
                 .fetch_add(len, Ordering::SeqCst);
+            let replacement = self
+                .counters
+                .replace_after_manifest_get
+                .lock()
+                .unwrap()
+                .take();
+            if let Some((replace_path, payload)) = replacement {
+                self.inner
+                    .put_opts(&replace_path, payload.into(), PutOptions::default())
+                    .await?;
+            }
+            let cache_to_clear = self
+                .counters
+                .clear_after_manifest_get
+                .lock()
+                .unwrap()
+                .take();
+            if let Some(cache) = cache_to_clear {
+                cache.clear().await;
+            }
         }
         if self.counters.strip_etag.load(Ordering::SeqCst) {
             res.meta.e_tag = None;
@@ -1059,4 +1081,66 @@ async fn test_a1_commit_create_and_append_then_reopen_uses_head_zero_body_bytes(
     assert_eq!(counters.heads(), 1);
     assert_eq!(counters.manifest_gets(), 0);
     assert_eq!(counters.manifest_bytes(), 0);
+}
+
+#[tokio::test]
+async fn test_opt_b_concurrent_clear_during_inflight_read_does_not_tag_new_epoch() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (_, _, expected_index) = write_table_with_index(uri, 0).await;
+    let manifest_rel_path = ManifestNamingScheme::V2.manifest_path(&Path::from(""), 1);
+
+    // 1. Builder tail prefetch path: clear() completes while manifest GET is in flight.
+    // The prefetched listing must NOT be tagged with the post-clear epoch, so the first
+    // load_index_metadata() re-reads from storage instead of returning pre-clear bytes.
+    let session = private_session(0, 0);
+    let counters = Arc::new(RequestCounters::default());
+    *counters.clear_after_manifest_get.lock().unwrap() = Some(session.index_cache().clone());
+    let t = builder_with_counter(uri, &counters, session.clone(), None)
+        .with_version(1)
+        .load()
+        .await
+        .unwrap();
+    counters.reset();
+    let loaded = t.load_index_metadata().await.unwrap();
+    assert_eq!(loaded.as_ref(), std::slice::from_ref(&expected_index));
+    assert!(
+        counters.gets() >= 1 && counters.if_matches() >= 1,
+        "post-clear load must re-read with if_match instead of using pre-clear retained listing"
+    );
+
+    // 2. Out-of-tail cache=0 path: manifest is replaced and clear() completes after the
+    // conditional read returns generation A's bytes. Current call returns A, must NOT
+    // retain A under the new epoch, and the next call must issue if_match and fail with
+    // RefConflict upon seeing the replaced manifest.
+    let dir2 = tempfile::tempdir().unwrap();
+    let uri2 = dir2.path().to_str().unwrap();
+    let (_, _, expected_index2) = write_table_with_index(uri2, 2048).await;
+    let manifest_disk_path2 = dir2.path().join(manifest_rel_path.as_ref());
+    let mut replaced_bytes2 = std::fs::read(&manifest_disk_path2).unwrap();
+    replaced_bytes2.push(0);
+
+    let session2 = private_session(0, 0);
+    let counters2 = Arc::new(RequestCounters::default());
+    let t2 = builder_with_counter(uri2, &counters2, session2.clone(), Some(256))
+        .with_version(1)
+        .load()
+        .await
+        .unwrap();
+    let manifest_store_path = t2.manifest_location().path.clone();
+    counters2.reset();
+    *counters2.replace_after_manifest_get.lock().unwrap() =
+        Some((manifest_store_path, replaced_bytes2));
+    *counters2.clear_after_manifest_get.lock().unwrap() = Some(session2.index_cache().clone());
+
+    let first = t2.load_index_metadata().await.unwrap();
+    assert_eq!(first.as_ref(), std::slice::from_ref(&expected_index2));
+
+    counters2.reset();
+    let err = t2.load_index_metadata().await.unwrap_err();
+    assert!(
+        matches!(err, Error::RefConflict { .. }),
+        "second load after concurrent replace+clear must re-read via if_match and detect replacement, got {err:?}"
+    );
+    assert!(counters2.if_matches() >= 1);
 }
