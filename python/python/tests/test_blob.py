@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import lance
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pytest
@@ -626,6 +627,50 @@ def test_blob_by_indices(tmp_path, dataset_with_blobs):
     for b1, b2 in zip(blobs, blobs2):
         with b1 as f1, b2 as f2:
             assert f1.read() == f2.read()
+
+
+@pytest.mark.parametrize("selection_kind", ["ids", "addresses", "indices"])
+@pytest.mark.parametrize(
+    "selection_values",
+    [
+        pytest.param([0, -1], id="list"),
+        pytest.param((0, -1), id="tuple"),
+        pytest.param(range(0, -2, -1), id="range"),
+        pytest.param([np.int64(0), np.int64(-1)], id="numpy-scalars"),
+        pytest.param(np.array([0, -1]), id="numpy-array"),
+        pytest.param(pa.array([0, -1], pa.int64()), id="arrow-array"),
+        pytest.param(pa.chunked_array([[0], [-1]]), id="chunked-array"),
+    ],
+)
+def test_take_blobs_negative_selectors(
+    dataset_with_mixed_blob_v2, selection_kind, selection_values
+):
+    dataset, _ = dataset_with_mixed_blob_v2
+    with pytest.raises(
+        ValueError, match=f"{selection_kind} must be non-negative integers, got -1"
+    ):
+        dataset.take_blobs("blobs", **{selection_kind: selection_values})
+
+
+@pytest.mark.parametrize("selection_kind", ["ids", "addresses", "indices"])
+@pytest.mark.parametrize(
+    "selection_values",
+    [
+        pytest.param([], id="empty-list"),
+        pytest.param(pa.array([], pa.int64()), id="empty-arrow-array"),
+        pytest.param([0], id="list"),
+        pytest.param(range(1), id="range"),
+        pytest.param(np.array([0]), id="numpy-array"),
+        pytest.param(pa.array([0], pa.int64()), id="signed-arrow-array"),
+        pytest.param(pa.array([0], pa.uint64()), id="unsigned-arrow-array"),
+    ],
+)
+def test_take_blobs_non_negative_selectors(
+    dataset_with_mixed_blob_v2, selection_kind, selection_values
+):
+    dataset, payloads = dataset_with_mixed_blob_v2
+    blobs = dataset.take_blobs("blobs", **{selection_kind: selection_values})
+    assert [blob.readall() for blob in blobs] == payloads[: len(selection_values)]
 
 
 @pytest.mark.parametrize(

@@ -1882,6 +1882,7 @@ def test_take_index_out_of_bounds(tmp_path: Path, indices: List[int]):
     "indices",
     [
         [0, -1],
+        range(0, -2, -1),
         [np.int64(0), np.int64(-1)],
         np.array([2, -3]),
         pa.array([1, -2], pa.int64()),
@@ -2511,6 +2512,25 @@ def test_analyze_vector_search(tmp_path: Path):
     assert "KNNVectorDistance:" in plan
     assert "metric=l2" in plan
     assert "output_rows=10" in plan
+
+
+@pytest.mark.parametrize("fragment_id", [-1, np.int64(-1), -(1 << 63)])
+def test_get_fragment_negative_id(tmp_path: Path, fragment_id):
+    dataset = lance.write_dataset(
+        pa.table({"x": range(4)}), tmp_path, max_rows_per_file=2
+    )
+    with pytest.raises(
+        ValueError, match=f"fragment_id must be non-negative, got {fragment_id}"
+    ):
+        dataset.get_fragment(fragment_id)
+
+
+def test_get_fragment(tmp_path: Path):
+    table = pa.table({"x": range(4)})
+    dataset = lance.write_dataset(table, tmp_path, max_rows_per_file=2)
+    assert dataset.get_fragment(0).to_table() == table.slice(0, 2)
+    assert dataset.get_fragment(1).to_table() == table.slice(2, 2)
+    assert dataset.get_fragment(2) is None
 
 
 def test_get_fragments(tmp_path: Path):

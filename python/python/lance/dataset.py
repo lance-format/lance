@@ -1847,7 +1847,9 @@ class LanceDataset(pa.dataset.Dataset):
         return filter
 
     def get_fragment(self, fragment_id: int) -> Optional[LanceFragment]:
-        """Get the fragment with fragment id."""
+        """Get the fragment with the given non-negative fragment ID."""
+        if fragment_id < 0:
+            raise ValueError(f"fragment_id must be non-negative, got {fragment_id}")
         snapshot = copy.copy(self)
         raw_fragment = snapshot._ds.get_fragment(fragment_id)
         if raw_fragment is None:
@@ -2207,11 +2209,11 @@ class LanceDataset(pa.dataset.Dataset):
         blob_column : str
             The name of the blob column to select.
         ids : Integer Array or array-like
-            row IDs to select in the dataset.
+            Non-negative row IDs to select in the dataset.
         addresses: Integer Array or array-like
-            The (unstable) row addresses to select in the dataset.
+            Non-negative (unstable) row addresses to select in the dataset.
         indices : Integer Array or array-like
-            The offset / indices of the row in the dataset.
+            Non-negative offsets / indices of the rows in the dataset.
         buffer_size : int, default 512 KiB
             Sequential read-ahead size in bytes. ``0`` disables read-ahead.
 
@@ -2225,6 +2227,7 @@ class LanceDataset(pa.dataset.Dataset):
         selection_kind, selection_values = _resolve_blob_selection(
             ids, addresses, indices
         )
+        _check_take_indices(selection_values, name=selection_kind)
 
         if selection_kind == "ids":
             lance_blob_files = self._ds.take_blobs(selection_values, blob_column)
