@@ -1881,6 +1881,7 @@ struct SegmentPreFilter {
     ownership_mask: Arc<RowAddrMask>,
     final_mask: Mutex<Option<Arc<RowAddrMask>>>,
     lookup_mask: OnceLock<PreparedRowAddrMask>,
+    probed_rows: AtomicUsize,
 }
 
 impl SegmentPreFilter {
@@ -1890,16 +1891,21 @@ impl SegmentPreFilter {
             ownership_mask,
             final_mask: Mutex::new(None),
             lookup_mask: OnceLock::new(),
+            probed_rows: AtomicUsize::new(0),
         }
     }
 
     fn prepared_lookup(&self, num_rows_lower_bound: usize) -> Option<&PreparedRowAddrMask> {
-        self.lookup_mask.get().or_else(|| {
-            (num_rows_lower_bound >= 65536).then(|| {
-                self.lookup_mask.get_or_init(|| {
-                    PreparedRowAddrMask::for_probe_rows(self.mask(), num_rows_lower_bound)
-                })
-            })
+        if let Some(lookup) = self.lookup_mask.get() {
+            return Some(lookup);
+        }
+        let total = self
+            .probed_rows
+            .fetch_add(num_rows_lower_bound, Ordering::Relaxed)
+            .saturating_add(num_rows_lower_bound);
+        (total >= 65536).then(|| {
+            self.lookup_mask
+                .get_or_init(|| PreparedRowAddrMask::for_probe_rows(self.mask(), total))
         })
     }
 }
@@ -1921,7 +1927,7 @@ impl PreFilter for SegmentPreFilter {
                 return self.ownership_mask.clone();
             }
             let base_mask = self.base.mask();
-            if mask_selects_nothing(&base_mask) {
+            if mask_selects_nothing(&base_mask) || self.ownership_mask.is_select_all() {
                 return base_mask;
             }
             Arc::new(base_mask.intersect_ref(&self.ownership_mask))
