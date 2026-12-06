@@ -26,6 +26,10 @@ pub use crate::encodings::physical::axis_delta::try_tensor_per_value;
 use crate::encodings::physical::bitpacking::{
     ELEMS_PER_CHUNK, InlineBitpacking, OutOfLineBitpacking,
 };
+#[cfg(feature = "bitpacking")]
+use crate::encodings::physical::integer_bitpacking::{
+    IntegerMiniBlockCompressor, IntegerMiniBlockDecompressor, physical_width,
+};
 #[cfg(feature = "pcodec")]
 use crate::encodings::physical::pcodec::{PcodecMiniBlockDecompressor, PcodecMiniBlockEncoder};
 use crate::{
@@ -41,7 +45,10 @@ use crate::{
     encodings::{
         logical::primitive::{
             fullzip::PerValueCompressor,
-            miniblock::{MAX_MINIBLOCK_VALUES, MiniBlockCompressionContext, MiniBlockCompressor},
+            miniblock::{
+                MAX_MINIBLOCK_VALUES, MiniBlockCompressed, MiniBlockCompressionContext,
+                MiniBlockCompressor,
+            },
         },
         physical::{
             alp::{AlpMiniBlockDecompressor, AlpMiniBlockEncoder, should_use_alp},
@@ -102,6 +109,7 @@ const DEFAULT_RLE_COMPRESSION_THRESHOLD: f64 = 0.5;
 
 // Minimum block size (32kb) to trigger general block compression
 const MIN_BLOCK_SIZE_FOR_GENERAL_COMPRESSION: u64 = 32 * 1024;
+pub(crate) const PER_VALUE_COMPRESSION_MIN_VALUE_BYTES: u64 = 32 * 1024;
 const RLE_BLOCK_HEADER_BYTES: u128 = std::mem::size_of::<u64>() as u128;
 
 /// Trait for compression algorithms that compress an entire block of data into one opaque
@@ -175,6 +183,18 @@ pub trait CompressionStrategy: Send + Sync + std::fmt::Debug {
         self.create_miniblock_compressor(field, data)
     }
 
+    /// Whether planar pages may consider integer bitpacking for fixed-size lists.
+    /// The default is disabled. An overriding strategy should defer to explicit codecs.
+    fn default_integer_fsl_bitpacking(&self, _field: &Field) -> bool {
+        false
+    }
+
+    /// Parameters for selecting additional fixed-size-list mini-block leaf codecs.
+    /// `None` leaves the page to its existing layout and codec selection.
+    fn fixed_size_list_miniblock_params(&self, _field: &Field) -> Option<CompressionFieldParams> {
+        None
+    }
+
     /// Whether a full-zip page may store the boolean items of a fixed-size list
     /// as one byte each.
     ///
@@ -219,6 +239,52 @@ fn try_bss_for_mini_block(
     None
 }
 
+#[derive(Debug)]
+struct AlpWithFallbackCompressor {
+    alp: AlpMiniBlockEncoder,
+    fallback: Box<dyn MiniBlockCompressor>,
+    compare_fallback: bool,
+}
+
+impl AlpWithFallbackCompressor {
+    fn total_cost(compressed: &MiniBlockCompressed) -> usize {
+        let payload: usize = compressed.data.iter().map(|b| b.len()).sum();
+        payload.saturating_add(compressed.chunks.len().saturating_mul(8))
+    }
+}
+
+impl MiniBlockCompressor for AlpWithFallbackCompressor {
+    fn compress(
+        &self,
+        context: MiniBlockCompressionContext,
+        page: DataBlock,
+    ) -> Result<(MiniBlockCompressed, CompressiveEncoding)> {
+        let DataBlock::FixedWidth(data) = page else {
+            return Err(Error::invalid_input(
+                "ALP encoding only supports FixedWidth data blocks",
+            ));
+        };
+        if data.num_values == 0 {
+            return self.alp.compress(context, DataBlock::FixedWidth(data));
+        }
+        let Some(alp_encoded) =
+            self.alp
+                .try_compress_rows(&data, AlpMiniBlockEncoder::VALUES_PER_CHUNK as usize, 1)?
+        else {
+            return self.fallback.compress(context, DataBlock::FixedWidth(data));
+        };
+        if self.compare_fallback {
+            let fallback_encoded = self
+                .fallback
+                .compress(context, DataBlock::FixedWidth(data))?;
+            if Self::total_cost(&fallback_encoded.0) < Self::total_cost(&alp_encoded.0) {
+                return Ok(fallback_encoded);
+            }
+        }
+        Ok(alp_encoded)
+    }
+}
+
 fn try_alp_for_mini_block(
     field: &Field,
     data: &FixedWidthDataBlock,
@@ -242,14 +308,53 @@ fn try_alp_for_mini_block(
     if !should_use_alp(data, mode) {
         return None;
     }
-    match (field.data_type(), data.bits_per_value) {
-        (DataType::Float32, 32) => Some(Box::new(AlpMiniBlockEncoder::new(32))),
-        (DataType::Float64, 64) => Some(Box::new(AlpMiniBlockEncoder::new(64))),
-        _ => None,
+    let alp = match (field.data_type(), data.bits_per_value) {
+        (DataType::Float32, 32) => AlpMiniBlockEncoder::new(32),
+        (DataType::Float64, 64) => AlpMiniBlockEncoder::new(64),
+        _ => return None,
+    };
+
+    if mode == AlpMode::Auto
+        && params.bss != Some(BssMode::On)
+        && let Some((rle_compressor, rle_bytes)) =
+            try_child_rle_for_mini_block_with_estimate(data, params)
+    {
+        // Non-constant 1024-value ALP chunks require >= 1 bit/value plus packet headers,
+        // and constant 1024-value chunks use U16 RLE (6-10B) < ALP packet header (12-20B).
+        // When RLE is already < 1 bit/value on a full chunk+, skip the ALP scan outright.
+        if data.num_values >= AlpMiniBlockEncoder::VALUES_PER_CHUNK
+            && rle_bytes < (data.num_values as u128) / 8
+        {
+            return Some(rle_compressor);
+        }
+        return Some(Box::new(AlpWithFallbackCompressor {
+            alp,
+            fallback: rle_compressor,
+            compare_fallback: true,
+        }));
     }
+
+    let fallback = try_bss_for_mini_block(data, params)
+        .or_else(|| try_child_rle_for_mini_block(data, params))
+        .or_else(|| {
+            try_bitpack_for_mini_block_with_target(
+                &DataBlock::FixedWidth(data.clone()),
+                params,
+                BitpackWidths::WithU128,
+            )
+        })
+        .unwrap_or_else(|| Box::new(ValueEncoder::default()));
+    Some(Box::new(AlpWithFallbackCompressor {
+        alp,
+        fallback,
+        compare_fallback: false,
+    }))
 }
 
-fn rle_is_applicable(data: &FixedWidthDataBlock, params: &CompressionFieldParams) -> Option<u128> {
+pub(crate) fn rle_is_applicable(
+    data: &FixedWidthDataBlock,
+    params: &CompressionFieldParams,
+) -> Option<u128> {
     let bits = data.bits_per_value;
     if !matches!(bits, 8 | 16 | 32 | 64) {
         return None;
@@ -275,9 +380,9 @@ fn rle_is_applicable(data: &FixedWidthDataBlock, params: &CompressionFieldParams
     Some((data.num_values as u128) * (type_size as u128))
 }
 
-/// Every run yields at least one RLE entry, and every entry stores one value and
-/// at least one length byte, so `RunCount` bounds the RLE payload from below.
-fn rle_payload_lower_bound(data: &FixedWidthDataBlock) -> u128 {
+/// Lower bound for RLE with flat children. Each run stores at least one
+/// full-width value and one length byte.
+pub(crate) fn rle_payload_lower_bound(data: &FixedWidthDataBlock) -> u128 {
     let run_count = data.expect_single_stat::<UInt64Type>(Stat::RunCount);
     rle_encoded_size_from_entries(run_count, data.bits_per_value, RunLengthWidth::U8)
 }
@@ -366,7 +471,24 @@ fn try_child_rle_for_mini_block(
     data: &FixedWidthDataBlock,
     params: &CompressionFieldParams,
 ) -> Option<Box<dyn MiniBlockCompressor>> {
+    try_child_rle_for_mini_block_with_estimate(data, params).map(|(compressor, _)| compressor)
+}
+
+fn try_child_rle_for_mini_block_with_estimate(
+    data: &FixedWidthDataBlock,
+    params: &CompressionFieldParams,
+) -> Option<(Box<dyn MiniBlockCompressor>, u128)> {
     let raw_bytes = rle_is_applicable(data, params)?;
+    let child_compression = rle_child_compression_config(params);
+    if child_compression.is_none() {
+        #[cfg(feature = "bitpacking")]
+        let lower_bound = RleEncoder::bitpacked_payload_lower_bound(data);
+        #[cfg(not(feature = "bitpacking"))]
+        let lower_bound = rle_payload_lower_bound(data);
+        if !rle_beats_raw_and_bitpacking(data, lower_bound, raw_bytes) {
+            return None;
+        }
+    }
     // Plain u8 runs retain full blocks. Composite RLE uses smaller blocks to
     // bound child materialization during random reads; estimate both in one pass.
     let (run_length_width, estimated_bytes, max_values) = select_miniblock_run_length_width(
@@ -375,7 +497,6 @@ fn try_child_rle_for_mini_block(
         (*MAX_MINIBLOCK_VALUES).min(2048),
     )
     .ok()?;
-    let child_compression = rle_child_compression_config(params);
     let encoder = RleEncoder::with_child_encoding(
         run_length_width,
         child_compression,
@@ -409,7 +530,12 @@ fn try_child_rle_for_mini_block(
         estimated_bytes
     };
 
-    rle_beats_raw_and_bitpacking(data, selected_bytes, raw_bytes).then(|| Box::new(encoder) as _)
+    rle_beats_raw_and_bitpacking(data, selected_bytes, raw_bytes).then(|| {
+        (
+            Box::new(encoder) as Box<dyn MiniBlockCompressor>,
+            selected_bytes,
+        )
+    })
 }
 
 fn rle_child_compression_config(params: &CompressionFieldParams) -> Option<CompressionConfig> {
@@ -950,6 +1076,28 @@ pub fn try_wide_bitpacking_miniblock(data: &DataBlock) -> Option<Box<dyn MiniBlo
     try_bitpack_for_mini_block(data, BitpackWidths::WithU128)
 }
 
+/// Consider unstable Lance 2.3 integer bitpacking in place of the default
+/// Flat or InlineBitpacking mini-block compressor. Explicit compression and
+/// mini-block size settings keep the selected compressor and its sizing policy.
+pub fn with_integer_bitpacking_miniblock(
+    _field: &Field,
+    _data: &DataBlock,
+    _params: &CompressionFieldParams,
+    fallback: Box<dyn MiniBlockCompressor>,
+) -> Box<dyn MiniBlockCompressor> {
+    #[cfg(feature = "bitpacking")]
+    if _params.compression.is_none()
+        && _params.compression_level.is_none()
+        && _params.rle_threshold.is_none()
+        && _params.minichunk_size.is_none()
+        && let DataBlock::FixedWidth(data) = _data
+        && physical_width(&_field.data_type()).map(u64::from) == Some(data.bits_per_value)
+    {
+        return Box::new(IntegerMiniBlockCompressor { fallback });
+    }
+    fallback
+}
+
 /// Select inline bitpacking unless its fixed group size conflicts with an
 /// explicit General compression byte target.
 pub fn try_bitpacking_miniblock_with_target(
@@ -1285,7 +1433,9 @@ pub fn try_variable_width_per_value(
     let max_len = data.expect_single_stat::<UInt64Type>(Stat::MaxLength);
     let data_size = data.expect_single_stat::<UInt64Type>(Stat::DataSize);
     let per_value_requested = compression.is_some_and(|compression| compression != "fsst");
-    if (max_len > 32 * 1024 || per_value_requested) && data_size >= FSST_LEAST_INPUT_SIZE as u64 {
+    if (max_len > PER_VALUE_COMPRESSION_MIN_VALUE_BYTES || per_value_requested)
+        && data_size >= FSST_LEAST_INPUT_SIZE as u64
+    {
         // FSST uses a dedicated encoder and cannot be a general buffer compressor.
         // Keep the existing default fallback when large values request FSST.
         let requested_scheme = match (general_compression, compression) {
@@ -1496,15 +1646,6 @@ pub trait MiniBlockDecompressor: std::fmt::Debug + Send + Sync {
     /// available without decompression. Implementations for variable-width types
     /// (e.g. binary) should override this to read the offset table from
     /// `chunk_buffers` directly.
-    ///
-    /// # Known gaps (byte-budget planning accuracy)
-    ///
-    /// The following mini-block decoders currently return `None`, causing the byte budget
-    /// to fall back to schema-based estimates:
-    ///
-    /// - **`PackedStructFixedWidthMiniBlockDecompressor`**: all child fields are
-    ///   fixed-width so the total decoded size is the sum of `bits_per_values` × rows,
-    ///   but this is not yet wired through `decoded_bytes_from_chunk`.
     fn decoded_bytes_from_chunk(
         &self,
         _chunk_buffers: &[crate::buffer::LanceBuffer],
@@ -1742,6 +1883,14 @@ impl DecompressionStrategy for DefaultDecompressionStrategy {
             Compression::InlineBitpacking(_) => Err(Error::not_supported_source(
                 "this runtime was not built with bitpacking support".into(),
             )),
+            #[cfg(feature = "bitpacking")]
+            Compression::IntegerBitpacking(description) => Ok(Box::new(
+                IntegerMiniBlockDecompressor::new(description.bits_per_value)?,
+            )),
+            #[cfg(not(feature = "bitpacking"))]
+            Compression::IntegerBitpacking(_) => Err(Error::not_supported_source(
+                "this runtime was not built with bitpacking support".into(),
+            )),
             Compression::Variable(variable) => Ok(Box::new(
                 BinaryMiniBlockDecompressor::from_variable(variable)?,
             )),
@@ -1782,26 +1931,14 @@ impl DecompressionStrategy for DefaultDecompressionStrategy {
                 decompression_strategy,
             )?)),
             Compression::ByteStreamSplit(bss) => {
-                let values = bss.values.as_ref().ok_or_else(|| {
-                    Error::invalid_input("ByteStreamSplit encoding is missing its values codec")
-                })?;
-                let Compression::Flat(values) = values.compression.as_ref().ok_or_else(|| {
-                    Error::invalid_input(
-                        "ByteStreamSplit values codec is missing its compression variant",
-                    )
-                })?
-                else {
-                    return Err(Error::invalid_input(
-                        "ByteStreamSplit compression only supports Flat values",
-                    ));
-                };
-                if !matches!(values.bits_per_value, 32 | 64) || values.data.is_some() {
-                    return Err(Error::invalid_input(
-                        "ByteStreamSplit requires plain 32 or 64-bit Flat values",
-                    ));
+                if !matches!(bss.bits_per_value, 32 | 64) {
+                    return Err(Error::invalid_input(format!(
+                        "ByteStreamSplit requires 32 or 64 bits per value, got {}",
+                        bss.bits_per_value
+                    )));
                 }
                 Ok(Box::new(ByteStreamSplitDecompressor::new(
-                    values.bits_per_value as usize,
+                    bss.bits_per_value as usize,
                 )))
             }
             Compression::Alp(description) => Ok(Box::new(
@@ -1818,13 +1955,16 @@ impl DecompressionStrategy for DefaultDecompressionStrategy {
                     .into(),
             )),
             Compression::General(general) => {
-                // Create inner decompressor
-                let inner_decompressor = self.create_miniblock_decompressor(
-                    general.values.as_ref().ok_or_else(|| {
-                        Error::invalid_input("GeneralMiniBlock missing inner encoding")
-                    })?,
-                    decompression_strategy,
-                )?;
+                let values = general.values.as_ref().ok_or_else(|| {
+                    Error::invalid_input("GeneralMiniBlock missing inner encoding")
+                })?;
+                if matches!(values.compression, Some(Compression::IntegerBitpacking(_))) {
+                    return Err(Error::invalid_input(
+                        "Integer bitpacking requires direct chunked values",
+                    ));
+                }
+                let inner_decompressor =
+                    self.create_miniblock_decompressor(values, decompression_strategy)?;
 
                 // Parse compression config
                 let compression = general.compression.as_ref().ok_or_else(|| {
@@ -2016,27 +2156,9 @@ impl DecompressionStrategy for DefaultDecompressionStrategy {
             Compression::FixedSizeList(fsl) => {
                 Ok(Box::new(ValueDecompressor::from_fsl(fsl.as_ref())?))
             }
-            Compression::OutOfLineBitpacking(out_of_line) => {
-                let values = out_of_line.values.as_ref().ok_or_else(|| {
-                    Error::invalid_input("OutOfLineBitpacking is missing its values encoding")
-                })?;
-                let compressed_bit_width = match values.compression.as_ref().ok_or_else(|| {
-                    Error::invalid_input(
-                        "OutOfLineBitpacking values are missing a compression variant",
-                    )
-                })? {
-                    Compression::Flat(flat) if flat.data.is_none() => flat.bits_per_value,
-                    _ => {
-                        return Err(Error::invalid_input_source(
-                            "OutOfLineBitpacking values must use Flat encoding with no buffer compression".into(),
-                        ));
-                    }
-                };
-                Ok(Box::new(OutOfLineBitpacking::new(
-                    compressed_bit_width,
-                    out_of_line.uncompressed_bits_per_value,
-                )))
-            }
+            Compression::OutOfLineBitpacking(out_of_line) => Ok(Box::new(
+                OutOfLineBitpacking::from_description(out_of_line)?,
+            )),
             Compression::General(general) => {
                 let inner_desc = general
                     .values
@@ -2264,17 +2386,7 @@ fn create_fixed_width_block_decompressor_inner(
                     bitpacking.uncompressed_bits_per_value
                 )));
             }
-            let values = bitpacking.values.as_deref().ok_or_else(|| {
-                Error::invalid_input("Out-of-line bitpacking is missing its values encoding")
-            })?;
-            let compressed_bits = match values.compression.as_ref() {
-                Some(Compression::Flat(flat)) if flat.data.is_none() => flat.bits_per_value,
-                _ => {
-                    return Err(Error::invalid_input(
-                        "Out-of-line bitpacking values must use plain Flat encoding",
-                    ));
-                }
-            };
+            let compressed_bits = bitpacking.packed_width()?;
             if compressed_bits == 0 || compressed_bits >= expected_bits_per_value {
                 return Err(Error::invalid_input(format!(
                     "Out-of-line bitpacking width {compressed_bits} is invalid for {expected_bits_per_value}-bit values"
@@ -2578,21 +2690,6 @@ fn validate_rle_child_compression(
             Ok((bits_per_value, requires_num_values, true))
         }
         Compression::OutOfLineBitpacking(out_of_line) => {
-            let values = out_of_line.values.as_ref().ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "RLE {role} bitpacking child missing values encoding"
-                ))
-            })?;
-            let Compression::Flat(_) = values.compression.as_ref().ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "RLE {role} bitpacking child missing values compression"
-                ))
-            })?
-            else {
-                return Err(Error::invalid_input(format!(
-                    "RLE {role} bitpacking child only supports flat values"
-                )));
-            };
             Ok((out_of_line.uncompressed_bits_per_value, true, true))
         }
         other => Err(Error::invalid_input(format!(
@@ -2606,21 +2703,6 @@ fn validate_rle_block_child_inner(compression: &Compression, role: &str) -> Resu
     match compression {
         Compression::Flat(flat) => Ok((flat.bits_per_value, false)),
         Compression::OutOfLineBitpacking(out_of_line) => {
-            let values = out_of_line.values.as_ref().ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "RLE {role} bitpacking child missing values encoding"
-                ))
-            })?;
-            let Compression::Flat(_) = values.compression.as_ref().ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "RLE {role} bitpacking child missing values compression"
-                ))
-            })?
-            else {
-                return Err(Error::invalid_input(format!(
-                    "RLE {role} bitpacking child only supports flat values"
-                )));
-            };
             Ok((out_of_line.uncompressed_bits_per_value, true))
         }
         other => Err(Error::invalid_input(format!(
@@ -3871,6 +3953,39 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "bitpacking")]
+    fn test_rle_miniblock_keeps_bitpacked_run_lengths_for_full_width_floats() {
+        // Repeat one value every eight rows. With flat children the length bytes
+        // would outweigh the savings from the short runs.
+        let values = arrow_array::Float32Array::from_iter_values((0..1024_usize).map(|index| {
+            let value_index = index - usize::from(index % 8 == 1);
+            -1.0 - value_index as f32
+        }));
+        let data = DataBlock::from_array(values);
+        let raw_bytes = data.data_size();
+
+        let compressor = try_child_rle_miniblock(&data, &CompressionFieldParams::default())
+            .expect("RLE with bitpacked lengths should beat raw float values");
+        let (compressed, encoding) = compressor.compress(miniblock_context(), data).unwrap();
+        let rle = expect_rle_encoding(&encoding);
+        assert!(matches!(
+            rle.values.as_ref().unwrap().compression.as_ref().unwrap(),
+            Compression::Flat(_)
+        ));
+        assert!(matches!(
+            rle.run_lengths
+                .as_ref()
+                .unwrap()
+                .compression
+                .as_ref()
+                .unwrap(),
+            Compression::OutOfLineBitpacking(_)
+        ));
+        let compressed_bytes: u64 = compressed.data.iter().map(|buf| buf.len() as u64).sum();
+        assert!(compressed_bytes < raw_bytes);
+    }
+
+    #[test]
     fn test_field_metadata_override_params() {
         // Set up params with one configuration
         let mut params = CompressionParams::new();
@@ -4361,18 +4476,13 @@ mod tests {
         EncodingUtils::inline_bitpacking(128, Some(Default::default())),
         "leaf compression"
     )]
-    #[case::out_of_line_values(
-        EncodingUtils::out_of_line_bitpacking(
-            128,
-            EncodingUtils::flat(24, Some(Default::default()))
-        ),
-        "no buffer compression"
-    )]
+    #[case::out_of_line_width(EncodingUtils::out_of_line_bitpacking(128, 129), "width 129")]
     fn decompressors_reject_invalid_bitpacking_descriptors(
         #[case] encoding: CompressiveEncoding,
         #[case] message: &str,
     ) {
-        let strategy = DefaultDecompressionStrategy::default();
+        let base = DefaultDecompressionStrategy::default();
+        let strategy = PlanarDecompressionStrategy::new(&base);
         let mut errors = vec![strategy.create_block_decompressor(&encoding).unwrap_err()];
         if matches!(encoding.compression, Some(Compression::InlineBitpacking(_))) {
             errors.push(
@@ -4385,6 +4495,36 @@ mod tests {
             assert!(matches!(error, Error::InvalidInput { .. }));
             assert!(error.to_string().contains(message), "{error}");
         }
+    }
+
+    #[cfg(feature = "bitpacking")]
+    #[test]
+    fn out_of_line_packed_width_presence() {
+        use crate::format::pb23::OutOfLineBitpacking;
+        use prost::Message;
+
+        let base = DefaultDecompressionStrategy::default();
+        let strategy = PlanarDecompressionStrategy::new(&base);
+        let encoding = |wire: &[u8]| CompressiveEncoding {
+            compression: Some(Compression::OutOfLineBitpacking(
+                OutOfLineBitpacking::decode(wire).unwrap(),
+            )),
+        };
+        let missing = encoding(&[8, 32]);
+        let error = strategy.create_block_decompressor(&missing).unwrap_err();
+        assert!(error.to_string().contains("missing its packed width"));
+
+        let zero = encoding(&[8, 32, 24, 0]);
+        assert_eq!(zero, EncodingUtils::out_of_line_bitpacking(32, 0));
+        let block = strategy
+            .create_block_decompressor(&zero)
+            .unwrap()
+            .decompress(Some(LanceBuffer::empty()), 3)
+            .unwrap()
+            .as_fixed_width()
+            .unwrap();
+        assert_eq!(block.num_values, 3);
+        assert_eq!(block.data.as_ref(), &[0; 12]);
     }
 
     /// A 128-bit block of low-magnitude values, the shape a `Decimal128` column produces.

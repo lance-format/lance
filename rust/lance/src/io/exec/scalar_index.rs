@@ -8,7 +8,7 @@ use super::utils::{IndexMetrics, InstrumentedRecordBatchStreamAdapter};
 use crate::{
     Dataset,
     dataset::rowids::{
-        load_row_id_sequences, row_id_index_for_translation, translate_addr_treemap_to_row_ids,
+        load_row_id_sequences, translate_addr_treemap_to_row_ids,
         translate_row_id_mask_to_row_addrs, translate_row_id_plain_mask_to_row_addrs,
     },
     index::{
@@ -82,17 +82,12 @@ impl ScalarIndexLoader for Dataset {
     ) -> Result<NullableIndexExprResult> {
         // Addresses and row ids only diverge under stable row ids; otherwise the
         // id is the address and there is nothing to translate.
-        let Some(row_id_index) = row_id_index_for_translation(self).await? else {
+        if !self.manifest.uses_stable_row_ids() {
             return Ok(result.with_domain(MaskDomain::RowAddress));
-        };
+        }
 
         result
-            .try_map(|mask| {
-                std::future::ready(translate_row_id_mask_to_row_addrs(
-                    row_id_index.as_ref(),
-                    mask,
-                ))
-            })
+            .try_map(|mask| translate_row_id_mask_to_row_addrs(self, mask))
             .await
             .map(|r| r.with_domain(MaskDomain::RowAddress))
     }
@@ -307,7 +302,7 @@ impl ScalarIndexLoader for ScopedScalarIndexLoader<'_> {
 }
 
 /// Finalize an [`IndexExprResult`] to row-address domain, converting via the
-/// dataset's row-id index if it is currently row-id domain (e.g. a lone
+/// dataset's fragment lookups if it is currently row-id domain (e.g. a lone
 /// Inverted/NGram/MinHashLSH predicate, or a legacy pre-migration BTree/Bitmap
 /// segment, with no address-domain sibling to force conversion during `And`/
 /// `Or` combination — see `ScalarIndexExpr::evaluate_with_options`). A no-op
@@ -319,16 +314,8 @@ pub(crate) async fn finalize_to_row_addrs(
     if result.domain == MaskDomain::RowAddress {
         return Ok(result);
     }
-    let Some(row_id_index) = row_id_index_for_translation(dataset).await? else {
-        return Ok(result.with_domain(MaskDomain::RowAddress));
-    };
     result
-        .try_map(|mask| {
-            std::future::ready(translate_row_id_plain_mask_to_row_addrs(
-                row_id_index.as_ref(),
-                mask,
-            ))
-        })
+        .try_map(|mask| translate_row_id_plain_mask_to_row_addrs(dataset, mask))
         .await
         .map(|r| r.with_domain(MaskDomain::RowAddress))
 }
@@ -338,8 +325,7 @@ pub(crate) async fn finalize_to_row_addrs(
 /// domain. A no-op when already row-id domain (including every
 /// non-stable-row-id dataset, where address and id coincide).
 ///
-/// Unlike [`finalize_to_row_addrs`], this is the slow direction (a
-/// `RowIdSequence` scan per fragment) — it exists for [`MaterializeIndexExec`],
+/// This loads the touched fragments' row-id sequences for [`MaterializeIndexExec`],
 /// whose take-by-id contract genuinely needs row ids, and for
 /// [`super::prefilter_union::PrefilterUnionExec`], whose `missing` branch is
 /// pinned to row-id domain (see that module); the fast path to
@@ -570,10 +556,7 @@ impl ScalarIndexExec {
             // Match ScalarIndexExec's wire contract even if the leaf index uses
             // stable row IDs: the coverage bitmap is in physical fragments.
             let mask = if domain == MaskDomain::RowId {
-                match row_id_index_for_translation(dataset.as_ref()).await? {
-                    Some(index) => translate_row_id_plain_mask_to_row_addrs(index.as_ref(), mask)?,
-                    None => mask,
-                }
+                translate_row_id_plain_mask_to_row_addrs(dataset.as_ref(), mask).await?
             } else {
                 mask
             };
@@ -1090,30 +1073,53 @@ impl MapIndexExec {
     /// A float zero is looked up under both encodings. The index compares keys
     /// by encoding, but the hash join downstream matches `-0.0` and `+0.0` per
     /// IEEE 754, so probing one encoding would miss rows the join would match.
-    fn key_values(column: &ArrayRef, dedupe: bool) -> datafusion::error::Result<Vec<ScalarValue>> {
+    fn key_values(column: &ArrayRef, dedupe: bool) -> datafusion::error::Result<ArrayRef> {
+        if column.is_empty() {
+            return Ok(Arc::clone(column));
+        }
+        if !column.data_type().is_floating() {
+            if !dedupe {
+                return Ok(Arc::clone(column));
+            }
+            let mut seen = HashSet::with_capacity(column.len());
+            let mut rows = Vec::with_capacity(column.len());
+            for row in 0..column.len() {
+                if seen.insert(ScalarValue::try_from_array(column, row)?) {
+                    rows.push(row as u64);
+                }
+            }
+            if rows.len() == column.len() {
+                return Ok(Arc::clone(column));
+            }
+            // Taking rows preserves dictionary keys even when the row count exceeds
+            // the dictionary key type's range.
+            return Ok(arrow::compute::take(
+                column,
+                &UInt64Array::from(rows),
+                None,
+            )?);
+        }
         let mut values = Vec::with_capacity(column.len());
         let mut seen = HashSet::with_capacity(if dedupe { column.len() } else { 0 });
-        for row in 0..column.len() {
-            let value = ScalarValue::try_from_array(column, row)?;
-            let encodings = match zero_encodings(&value) {
-                Some((negative, positive)) => vec![negative, positive],
-                None => vec![value],
-            };
-            for value in encodings {
-                if dedupe {
-                    if seen.contains(&value) {
-                        continue;
-                    }
-                    seen.insert(value.clone());
-                }
+        let mut push = |value: ScalarValue| {
+            if !dedupe || seen.insert(value.clone()) {
                 values.push(value);
             }
+        };
+        for row in 0..column.len() {
+            let value = ScalarValue::try_from_array(column, row)?;
+            if let Some((negative, positive)) = zero_encodings(&value) {
+                push(negative);
+                push(positive);
+            } else {
+                push(value);
+            }
         }
-        Ok(values)
+        ScalarValue::iter_to_array(values)
     }
 
     /// Build the `IsIn` query for one join key against its matching index.
-    fn build_key_query(lookup: &IndexLookup, values: Vec<ScalarValue>) -> ScalarIndexExpr {
+    fn build_key_query(lookup: &IndexLookup, values: ArrayRef) -> ScalarIndexExpr {
         ScalarIndexExpr::Query(ScalarIndexSearch {
             column: lookup.column.clone(),
             index_name: lookup.index_name.clone(),
@@ -1154,9 +1160,9 @@ impl MapIndexExec {
         // With one key there is nothing to order and nothing a second probe
         // could intersect away, so that path stays exactly as it was.
         let several_keys = lookups.len() > 1;
-        let mut values_per_key = Vec::with_capacity(lookups.len());
-        for column in batch.columns() {
-            values_per_key.push(Self::key_values(column, several_keys)?);
+        let mut probes = Vec::with_capacity(lookups.len());
+        for (lookup, column) in lookups.iter().zip(batch.columns()) {
+            probes.push((lookup, Self::key_values(column, several_keys)?));
         }
 
         // Probe the most selective key first. The key with the most distinct
@@ -1172,10 +1178,9 @@ impl MapIndexExec {
         // can therefore be ordered worse than the caller wrote it. The floor is
         // the old behaviour's probe set — run sequentially, see below — because
         // the break only ever removes probes.
-        let mut probe_order: Vec<usize> = (0..lookups.len()).collect();
         if several_keys {
             // Stable, so keys with equally distinct values keep `on` order.
-            probe_order.sort_by_key(|&idx| std::cmp::Reverse(values_per_key[idx].len()));
+            probes.sort_by_key(|(_, values)| std::cmp::Reverse(values.len()));
         }
 
         // Stop once the candidate set is no larger than the source batch. A
@@ -1200,15 +1205,14 @@ impl MapIndexExec {
         // `all_rows()` is the identity for `intersect`, so the first probe
         // needs no special case.
         let mut row_addr_mask = RowAddrMask::all_rows();
-        for idx in probe_order {
+        for (lookup, values) in probes {
             if row_addr_mask
                 .max_len()
                 .is_some_and(|len| len <= source_rows)
             {
                 break;
             }
-            let values = std::mem::take(&mut values_per_key[idx]);
-            let query = Self::build_key_query(&lookups[idx], values);
+            let query = Self::build_key_query(lookup, values);
             let query_result = query.evaluate(dataset.as_ref(), metrics.as_ref()).await?;
             // This node's contract is a list of row ids (`INDEX_LOOKUP_SCHEMA`
             // is `ROW_ID_FIELD`, matching `deletion_mask`'s domain below), and
@@ -1685,7 +1689,7 @@ mod tests {
     use std::{collections::HashSet, ops::Bound, sync::Arc};
 
     use crate::index::DatasetIndexExt;
-    use arrow::datatypes::UInt64Type;
+    use arrow::datatypes::{Float64Type, Int32Type, UInt64Type};
     use arrow::record_batch::RecordBatchIterator;
     use arrow_array::{
         ArrayRef, Int32Array, RecordBatch, UInt64Array, cast::AsArray, record_batch,
@@ -1787,15 +1791,6 @@ mod tests {
 
     #[test]
     fn key_values_probes_both_zero_encodings() {
-        fn float_bits(values: &[ScalarValue]) -> Vec<u64> {
-            values
-                .iter()
-                .map(|value| match value {
-                    ScalarValue::Float64(Some(v)) => v.to_bits(),
-                    other => panic!("unexpected key value {other:?}"),
-                })
-                .collect()
-        }
         fn bits(values: &[f64]) -> Vec<u64> {
             values.iter().map(|v| v.to_bits()).collect()
         }
@@ -1811,17 +1806,48 @@ mod tests {
         // values than rows. The values only build an `IsIn` set, so nothing
         // depends on them lining up with input rows.
         let values = MapIndexExec::key_values(&floats, false).unwrap();
-        assert_eq!(float_bits(&values), bits(&[1.0, -0.0, 0.0, 1.0, f64::NAN]));
+        assert_eq!(
+            bits(values.as_primitive::<Float64Type>().values()),
+            bits(&[1.0, -0.0, 0.0, 1.0, f64::NAN])
+        );
 
         let deduped = MapIndexExec::key_values(&floats, true).unwrap();
-        assert_eq!(float_bits(&deduped), bits(&[1.0, -0.0, 0.0, f64::NAN]));
+        assert_eq!(
+            bits(deduped.as_primitive::<Float64Type>().values()),
+            bits(&[1.0, -0.0, 0.0, f64::NAN])
+        );
 
         // Integer zero has a single encoding and is not expanded.
-        let ints: ArrayRef = Arc::new(Int32Array::from(vec![0, 1]));
+        let ints: ArrayRef = Arc::new(Int32Array::from(vec![Some(0), None, Some(0), None]));
+        let unchanged = MapIndexExec::key_values(&ints, false).unwrap();
+        assert!(Arc::ptr_eq(&unchanged, &ints));
+        let deduped = MapIndexExec::key_values(&ints, true).unwrap();
         assert_eq!(
-            MapIndexExec::key_values(&ints, false).unwrap(),
-            vec![ScalarValue::Int32(Some(0)), ScalarValue::Int32(Some(1))]
+            deduped.as_primitive::<Int32Type>(),
+            &Int32Array::from(vec![Some(0), None])
         );
+
+        let empty = floats.slice(1, 0);
+        assert!(Arc::ptr_eq(
+            &MapIndexExec::key_values(&empty, true).unwrap(),
+            &empty
+        ));
+    }
+
+    #[test]
+    fn key_values_preserves_full_dictionary_with_null() {
+        use arrow_array::{DictionaryArray, Int8Array, StringArray, types::Int8Type};
+
+        let keys = Int8Array::from_iter(
+            std::iter::once(None)
+                .chain((0..=i8::MAX).map(Some))
+                .chain([Some(0)]),
+        );
+        let dictionary = StringArray::from_iter_values((0..=i8::MAX).map(|key| key.to_string()));
+        let column: ArrayRef =
+            Arc::new(DictionaryArray::<Int8Type>::new(keys, Arc::new(dictionary)));
+        let distinct = MapIndexExec::key_values(&column, true).unwrap();
+        assert_eq!(distinct.as_ref(), column.slice(0, 129).as_ref());
     }
 
     #[test]
@@ -1967,8 +1993,8 @@ mod tests {
         assert_eq!(row_ids, vec![6, 8]);
 
         // The opposite direction: row-id -> row-address, via
-        // `Dataset::row_id_result_to_row_addrs` (a `RowIdIndex` lookup, not a
-        // `RowIdSequence` scan). Round-trips the ids just obtained above
+        // `Dataset::row_id_result_to_row_addrs` using fragment lookups.
+        // Round-trips the ids just obtained above
         // ([6, 8], at offsets 1 and 3 of `fragment_id`) back to their
         // addresses.
         let addr_1 = u64::from(RowAddress::new_from_parts(fragment_id, 1));
@@ -2023,7 +2049,7 @@ mod tests {
 
         // `ScopedScalarIndexLoader` just delegates for this direction — no
         // fragment pre-scoping, since a row id has no reliable fragment
-        // component and the row-id index lookup is already dataset-wide.
+        // component and resolution must find its current fragment.
         let scope = [0].into_iter().collect();
         let loader = ScopedScalarIndexLoader {
             dataset: &dataset,
@@ -2135,6 +2161,61 @@ mod tests {
             actual.sort_unstable();
             assert_eq!(actual, expected, "{filter}, compact={compact}");
         }
+    }
+
+    #[rstest]
+    #[case::point("value = 9", vec![Some(9)])]
+    #[case::deleted("value = 10", vec![])]
+    #[case::nulls("value IS NULL", vec![None, None])]
+    #[case::exclusion("value != 9", (1..8).chain(11..16).map(Some).collect())]
+    #[tokio::test]
+    async fn legacy_btree_translation_uses_fragment_lookups(
+        #[case] filter: &str,
+        #[case] expected: Vec<Option<i32>>,
+        #[values(true, false)] has_etag: bool,
+    ) {
+        let dir = copy_test_data_to_tmp("v14.0.0-beta.15/stable_row_id_btree.lance").unwrap();
+        let mut dataset = Dataset::open(&dir.path_str()).await.unwrap();
+        dataset.delete("value = 10").await.unwrap();
+        // A fresh session keeps maintenance above from warming the translation cache.
+        let mut dataset = Dataset::open(&dir.path_str()).await.unwrap();
+        assert!(dataset.table_state.manifest_location.e_tag.is_some());
+        if !has_etag {
+            dataset.table_state.manifest_location.e_tag = None;
+        }
+        assert_eq!(dataset.fragments().len(), 2);
+        let index =
+            ScalarIndexLoader::load_index(&dataset, "value", "value_idx", &NoOpMetricsCollector)
+                .await
+                .unwrap();
+        assert!(!index.results_are_row_addresses());
+
+        let mut scanner = dataset.scan();
+        scanner.project(&["value"]).unwrap().filter(filter).unwrap();
+        let plan = scanner.explain_plan(false).await.unwrap();
+        assert!(plan.contains("ScalarIndexQuery"), "{filter}: {plan}");
+        let batch = scanner.try_into_batch().await.unwrap();
+        let mut actual = batch["value"]
+            .as_primitive::<Int32Type>()
+            .iter()
+            .collect::<Vec<_>>();
+        actual.sort_unstable();
+        assert_eq!(actual, expected, "{filter}");
+
+        let (cache, e_tag) = dataset
+            .table_state
+            .row_visibility_cache(&dataset.manifest, &dataset.index_cache);
+        assert!(
+            cache
+                .get_with_key(&crate::session::index_caches::RowIdIndexKey {
+                    version: dataset.manifest.version,
+                    with_deletions: true,
+                    e_tag,
+                })
+                .await
+                .is_none(),
+            "{filter}: translating legacy index matches must not build the whole-table row id index"
+        );
     }
 
     #[tokio::test]

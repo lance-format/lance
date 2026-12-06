@@ -41,6 +41,8 @@ use lance_select::{NullableRowAddrSet, RowAddrTreeMap, RowSetOps};
 use roaring::RoaringBitmap;
 use tracing::instrument;
 
+use super::btree::OrderableScalarValue;
+use super::scan_postings::{StoredPostingStatistics, dictionary, read_posting_statistics};
 use super::{
     AnyQuery, IndexFile, IndexStore, LabelListQuery, OldIndexDataFilter, ScalarIndex,
     SearchOptions, bitmap::BitmapIndex,
@@ -631,6 +633,91 @@ fn unnest_labels(
         output_schema,
         batches,
     )))
+}
+
+/// Dictionary structure of a stored LabelList index.
+pub struct LabelListScanSummary {
+    pub num_labels: u64,
+    pub has_null_element_bitmap: bool,
+    pub has_null_list_bitmap: bool,
+}
+
+/// Inspect the native LabelList dictionary without reading bitmap values.
+pub async fn read_label_list_scan_summary(
+    store: &dyn IndexStore,
+    label_type: &DataType,
+) -> Result<LabelListScanSummary> {
+    let reader = store.open_index_file(BITMAP_LOOKUP_NAME).await?;
+    let keys = dictionary(
+        reader.as_ref(),
+        BITMAP_LOOKUP_NAME,
+        "keys",
+        label_type,
+        "bitmaps",
+        |_| true,
+    )
+    .await?;
+    let reference = reader.schema().metadata.get(LABEL_LIST_NULLS_METADATA_KEY);
+    if let Some(reference) = reference
+        && !reference.parse::<u32>().is_ok_and(|index| index > 0)
+    {
+        return Err(Error::corrupt_file_named(
+            BITMAP_LOOKUP_NAME,
+            format!("invalid {LABEL_LIST_NULLS_METADATA_KEY} buffer reference {reference:?}"),
+        ));
+    }
+    Ok(LabelListScanSummary {
+        num_labels: keys.keys.len() as u64,
+        has_null_element_bitmap: keys.has_null,
+        has_null_list_bitmap: reference.is_some(),
+    })
+}
+
+/// Measure raw postings for distinct non-null native LabelList keys.
+pub async fn read_label_list_postings(
+    store: &dyn IndexStore,
+    label_type: &DataType,
+    labels: &[ScalarValue],
+) -> Result<Vec<StoredPostingStatistics>> {
+    if labels
+        .iter()
+        .any(|label| label.is_null() || label.data_type() != *label_type)
+    {
+        return Err(Error::invalid_input(format!(
+            "expected non-null LabelList keys of type {label_type}"
+        )));
+    }
+    let reader = store.open_index_file(BITMAP_LOOKUP_NAME).await?;
+    let keys = dictionary(
+        reader.as_ref(),
+        BITMAP_LOOKUP_NAME,
+        "keys",
+        label_type,
+        "bitmaps",
+        |_| true,
+    )
+    .await?;
+    read_posting_statistics(
+        reader.as_ref(),
+        BITMAP_LOOKUP_NAME,
+        "bitmaps",
+        labels
+            .iter()
+            .map(|label| keys.keys.get(&OrderableScalarValue(label.clone())).copied())
+            .collect(),
+        store.io_parallelism(),
+        |value| {
+            super::bitmap::deserialize_bitmap(value, BITMAP_LOOKUP_NAME)?
+                .len()
+                .ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        BITMAP_LOOKUP_NAME,
+                        "bitmap has non-enumerable memberships",
+                    )
+                })
+        },
+    )
+    .await
 }
 
 async fn read_list_nulls(

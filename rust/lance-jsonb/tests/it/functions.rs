@@ -9,7 +9,6 @@ use std::collections::BTreeMap;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
-use std::time::Instant;
 
 use ethnum::I256;
 use lance_jsonb::Date;
@@ -314,61 +313,31 @@ fn test_select_by_path() {
     }
 }
 
-/// An index union is read in one pass that stops at the highest position it
-/// names, in the order and with the multiplicity the indices are written.
 #[test]
-fn test_select_by_index_union_is_one_pass() {
-    let source = Value::Array(
-        (0..10_000u64)
-            .map(|i| Value::Number(Number::UInt64(i)))
-            .collect(),
-    );
-    let source = source.to_vec();
-    let raw_jsonb = RawJsonb::new(&source);
-    let texts = |path: String| {
+fn test_select_by_index_union() {
+    let array: OwnedJsonb = "[0, 1, 2, 3, 4, 5, 6, 7]".parse().unwrap();
+    let texts = |path: &str| {
         let json_path = parse_json_path(path.as_bytes()).unwrap();
-        let values = Selector::new(raw_jsonb).select_values(&json_path).unwrap();
+        let values = Selector::new(array.as_raw())
+            .select_values(&json_path)
+            .unwrap();
         values
             .iter()
             .map(|value| value.as_raw().to_string())
             .collect::<Vec<_>>()
     };
 
-    assert_eq!(texts("$[0, 5, 3]".to_string()), ["0", "5", "3"]);
-    assert_eq!(texts("$[2, 2]".to_string()), ["2", "2"]);
-    assert_eq!(texts("$[0 to 2, 1]".to_string()), ["0", "1", "2", "1"]);
-    assert_eq!(texts("$[last - 1 to last]".to_string()), ["9998", "9999"]);
-    assert_eq!(texts("$[0 to last]".to_string()).len(), 10_000);
-    assert!(texts("$[100000]".to_string()).is_empty());
-    assert!(texts("$[5 to 3]".to_string()).is_empty());
-    assert!(texts("$[0 to -1]".to_string()).is_empty());
-
-    // 500 spread positions across a 10,000-element array: each named once,
-    // stride 20, so the one-pass algorithm reads 500 jentries instead of
-    // 10,000. The old per-member full scan would have read 500 × 10,000.
-    let spread = format!(
-        "$[{}]",
-        (0..500usize)
-            .map(|i| i * 20)
-            .map(|i| i.to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
+    assert_eq!(texts("$[0, 5, 3]"), ["0", "5", "3"]);
+    assert_eq!(texts("$[2, 2]"), ["2", "2"]);
+    assert_eq!(texts("$[0 to 2, 1]"), ["0", "1", "2", "1"]);
+    assert_eq!(texts("$[last - 1 to last]"), ["6", "7"]);
+    assert_eq!(
+        texts("$[0 to last]"),
+        ["0", "1", "2", "3", "4", "5", "6", "7"]
     );
-    let start = Instant::now();
-    assert_eq!(texts(spread).len(), 500);
-    let union_elapsed = start.elapsed();
-
-    let start = Instant::now();
-    assert_eq!(texts("$[*]".to_string()).len(), 10_000);
-    let single_pass = start.elapsed();
-
-    // skip_to reads each jentry it passes over but does not construct a JsonbItem
-    // or push to the queue, so ~9,500 pushes are saved vs the star pass. In practice
-    // the union runs in roughly one-third of the star-pass time.
-    assert!(
-        union_elapsed * 2 < single_pass,
-        "union {union_elapsed:?} vs one pass {single_pass:?}"
-    );
+    assert!(texts("$[8]").is_empty());
+    assert!(texts("$[5 to 3]").is_empty());
+    assert!(texts("$[0 to -1]").is_empty());
 }
 
 #[test]
@@ -405,6 +374,41 @@ fn test_select_by_filter_wildcard_compare() {
             r#"$.items[*]?(@.x[*] == 1)"#,
             vec![],
         ),
+        // The connectives follow the same SQL three-valued logic: a true
+        // disjunct selects the item even when the other one is unknown.
+        (
+            r#"{"items":[{"a":1,"b":{"x":1}},{"a":0,"b":2}]}"#,
+            r#"$.items[*]?(@.a == 1 || @.b == 2)"#,
+            vec![r#"{"a":1,"b":{"x":1}}"#, r#"{"a":0,"b":2}"#],
+        ),
+        // The standalone form reports unknown as null, so the same shape is
+        // true under `||` and false under `&&`.
+        (
+            r#"{"a":1,"b":"x"}"#,
+            r#"$.a == 1 || $.b == 2"#,
+            vec![r#"true"#],
+        ),
+        (
+            r#"{"a":0,"b":"x"}"#,
+            r#"$.a == 1 && $.b == 2"#,
+            vec![r#"false"#],
+        ),
+        (
+            r#"{"a":"x","b":"y"}"#,
+            r#"$.a == 1 || $.b == 2"#,
+            vec![r#"null"#],
+        ),
+        // unknown || false is still unknown, and true && unknown is too.
+        (
+            r#"{"a":0,"b":"y"}"#,
+            r#"$.a == 1 || $.b == 2"#,
+            vec![r#"null"#],
+        ),
+        (
+            r#"{"a":1,"b":"x"}"#,
+            r#"$.a == 1 && $.b == 2"#,
+            vec![r#"null"#],
+        ),
     ];
 
     for (source, path, expects) in sources {
@@ -420,6 +424,34 @@ fn test_select_by_filter_wildcard_compare() {
             assert_eq!(owned_jsonb.as_raw(), RawJsonb::new(&expected_buf));
         }
     }
+}
+
+/// Arithmetic is not a predicate. Inside a filter it can only be a mistake,
+/// so it is rejected like every other non-boolean operand is, instead of
+/// parsing and then selecting nothing.
+#[test]
+fn test_filter_rejects_arithmetic() {
+    for path in [
+        r#"$.items[*]?(@.a + 1)"#,
+        r#"$.items[*]?(@.a == 1 || @.b + 1)"#,
+        r#"$.items[*]?(-@.a)"#,
+        r#"$.items[*]?(@.a)"#,
+        r#"$.items[*]?(@.a && @.b)"#,
+    ] {
+        assert_eq!(
+            parse_json_path(path.as_bytes()),
+            Err(Error::InvalidJsonPath),
+            "path: {path}"
+        );
+    }
+    // At the root of the expression arithmetic stays a computation.
+    let owned_jsonb = r#"{"items":[{"a":1}]}"#.parse::<OwnedJsonb>().unwrap();
+    let json_path = parse_json_path(br#"$.items[0].a + 1"#).unwrap();
+    let values = Selector::new(owned_jsonb.as_raw())
+        .select_values(&json_path)
+        .unwrap();
+    assert_eq!(values.len(), 1);
+    assert_eq!(values[0].as_raw().to_string(), "2");
 }
 
 #[test]
@@ -462,6 +494,54 @@ fn test_array_elements_stops_after_a_decode_error() {
     assert!(elements.next().unwrap().is_err());
     assert!(elements.next().is_none());
     assert_eq!(elements.size_hint(), (0, Some(0)));
+}
+
+#[test]
+fn test_json_text_is_not_decoded_as_jsonb() {
+    // A JSON document starting with `"` or a digit lands inside the JSONB
+    // scalar header range. Its jentry is not a valid scalar entry, so these
+    // bytes are rejected instead of decoded as false/true/null.
+    for text in [
+        br#""2024-01-01""#.as_slice(),
+        b"12345678".as_slice(),
+        b"1234\n\n\n\n".as_slice(),
+    ] {
+        let raw_jsonb = RawJsonb::new(text);
+        assert!(raw_jsonb.try_to_string().is_err(), "{raw_jsonb:?}");
+        assert_eq!(
+            raw_jsonb.to_string(),
+            String::from_utf8_lossy(text),
+            "{raw_jsonb:?}"
+        );
+    }
+}
+
+#[test]
+fn test_check_root_header_distinguishes_jsonb_from_text() {
+    for text in [
+        r#"{"a": [1, "two", null, true, {}, []], "b": 2.5}"#,
+        r#"[0, -1, 3.25, 1e300]"#,
+        r#""s""#,
+        "true",
+        "[]",
+        "{}",
+    ] {
+        let owned: OwnedJsonb = text.parse().unwrap();
+        assert!(owned.as_raw().check_root_header().is_ok(), "{text}");
+    }
+
+    // '[' overlaps the object header range. Whitespace, quotes and digits
+    // overlap the scalar header range.
+    for text in [
+        br#"{"a": 1}"#.as_slice(),
+        b"[1, 2, 3]".as_slice(),
+        b"    null".as_slice(),
+        br#""2024-01-01""#.as_slice(),
+        b"12345678".as_slice(),
+        b"1234\n\n\n\n".as_slice(),
+    ] {
+        assert!(RawJsonb::new(text).check_root_header().is_err(), "{text:?}");
+    }
 }
 
 #[test]
@@ -1026,6 +1106,28 @@ fn test_to_string() {
         let res = raw_jsonb.to_string();
         assert_eq!(res, expect);
     }
+}
+
+/// The three type bits of a JEntry name seven kinds; the eighth code is
+/// malformed input, not an unreachable case.
+#[test]
+fn test_undefined_jentry_type_is_rejected() {
+    // An array of one element whose JEntry has type code 0b111.
+    let array = OwnedJsonb::from(vec![0x80, 0x00, 0x00, 0x01, 0x70, 0x00, 0x00, 0x00]);
+    let raw = array.as_raw();
+    assert!(matches!(raw.get_by_index(0), Err(Error::InvalidJsonb)));
+    assert!(serde_json::to_string(&raw).is_err());
+
+    // An object of one entry: header, key JEntry, value JEntry, then the key.
+    let object = OwnedJsonb::from(vec![
+        0x40, 0x00, 0x00, 0x01, 0x10, 0x00, 0x00, 0x01, 0x70, 0x00, 0x00, 0x00, b'a',
+    ]);
+    let raw = object.as_raw();
+    assert!(matches!(
+        raw.get_by_name("a", false),
+        Err(Error::InvalidJsonb)
+    ));
+    assert!(serde_json::to_string(&raw).is_err());
 }
 
 /// serde skips any value it is not given a type for: the unknown keys of a

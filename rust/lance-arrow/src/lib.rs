@@ -125,6 +125,8 @@ impl DataTypeExt for DataType {
                 | Float16
                 | Float32
                 | Float64
+                | Decimal32(_, _)
+                | Decimal64(_, _)
                 | Decimal128(_, _)
                 | Decimal256(_, _)
                 | FixedSizeList(_, _)
@@ -161,6 +163,8 @@ impl DataTypeExt for DataType {
             Self::Time64(_) => Some(8),
             Self::Timestamp(_, _) => Some(8),
             Self::Duration(_) => Some(8),
+            Self::Decimal32(_, _) => Some(4),
+            Self::Decimal64(_, _) => Some(8),
             Self::Decimal128(_, _) => Some(16),
             Self::Decimal256(_, _) => Some(32),
             Self::Interval(unit) => match unit {
@@ -168,11 +172,11 @@ impl DataTypeExt for DataType {
                 IntervalUnit::DayTime => Some(8),
                 IntervalUnit::MonthDayNano => Some(16),
             },
-            Self::FixedSizeBinary(s) => Some(*s as usize),
-            Self::FixedSizeList(dt, s) => dt
-                .data_type()
-                .byte_width_opt()
-                .map(|width| width * *s as usize),
+            Self::FixedSizeBinary(s) => usize::try_from(*s).ok(),
+            Self::FixedSizeList(dt, s) => {
+                let size = usize::try_from(*s).ok()?;
+                dt.data_type().byte_width_opt()?.checked_mul(size)
+            }
             _ => None,
         }
     }
@@ -220,8 +224,13 @@ where
             true,
         )))
     };
+    let len = offsets.len().checked_sub(1).ok_or_else(|| {
+        ArrowError::InvalidArgumentError(
+            "ListArray offsets must contain at least one offset".to_string(),
+        )
+    })?;
     let data = ArrayDataBuilder::new(data_type)
-        .len(offsets.len() - 1)
+        .len(len)
         .add_buffer(offsets.into_data().buffers()[0].clone())
         .add_child_data(values.into_data())
         .build()?;
@@ -451,9 +460,21 @@ pub trait FixedSizeBinaryArrayExt {
 
 impl FixedSizeBinaryArrayExt for FixedSizeBinaryArray {
     fn try_new_from_values(values: &UInt8Array, stride: i32) -> Result<Self> {
-        let data_type = DataType::FixedSizeBinary(stride);
+        if stride <= 0 {
+            return Err(ArrowError::InvalidArgumentError(format!(
+                "FixedSizeBinary stride must be positive, got {stride}"
+            )));
+        }
+        let stride = stride as usize;
+        if !values.len().is_multiple_of(stride) {
+            return Err(ArrowError::InvalidArgumentError(format!(
+                "FixedSizeBinary values length {} must be a multiple of stride {stride}",
+                values.len()
+            )));
+        }
+        let data_type = DataType::FixedSizeBinary(stride as i32);
         let data = ArrayDataBuilder::new(data_type)
-            .len(values.len() / stride as usize)
+            .len(values.len() / stride)
             .add_buffer(values.into_data().buffers()[0].clone())
             .build()?;
         Ok(Self::from(data))
@@ -1687,6 +1708,22 @@ mod tests {
     use arrow_ipc::{reader::StreamReader, writer::StreamWriter};
     use std::io::Cursor;
 
+    #[test]
+    fn test_try_new_generic_list_array_rejects_empty_offsets() {
+        let values = Int32Array::from(Vec::<i32>::new());
+        let offsets = Int32Array::from(Vec::<i32>::new());
+        assert!(try_new_generic_list_array(values, &offsets).is_err());
+    }
+
+    #[test]
+    fn test_try_new_from_values_rejects_invalid_stride() {
+        let values = arrow_array::UInt8Array::from_iter(0..10);
+        assert!(FixedSizeBinaryArray::try_new_from_values(&values, 0).is_err());
+        assert!(FixedSizeBinaryArray::try_new_from_values(&values, -1).is_err());
+        assert!(FixedSizeBinaryArray::try_new_from_values(&values, 3).is_err());
+        assert!(FixedSizeBinaryArray::try_new_from_values(&values, 2).is_ok());
+    }
+
     #[rstest::rstest]
     #[case::same_byte(1, 0, 4)]
     #[case::different_offsets(9, 1, 16)]
@@ -2814,6 +2851,24 @@ mod tests {
                 .byte_width_opt(),
             None
         );
+        // A negative size is not a fixed stride; it must not be cast to a huge
+        // usize width.
+        assert_eq!(DataType::FixedSizeBinary(-1).byte_width_opt(), None);
+        assert_eq!(
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Int8, true)), -1)
+                .byte_width_opt(),
+            None
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::decimal32(DataType::Decimal32(9, 2), 4)]
+    #[case::decimal64(DataType::Decimal64(18, 2), 8)]
+    #[case::decimal128(DataType::Decimal128(38, 2), 16)]
+    #[case::decimal256(DataType::Decimal256(76, 2), 32)]
+    fn test_decimal_is_fixed_stride(#[case] data_type: DataType, #[case] byte_width: usize) {
+        assert!(data_type.is_fixed_stride(), "{data_type}");
+        assert_eq!(data_type.byte_width_opt(), Some(byte_width), "{data_type}");
     }
 
     #[test]
@@ -2848,13 +2903,13 @@ mod tests {
 
     #[test]
     fn test_schema_project_by_schema() {
-        let metadata = [("key".to_string(), "value".to_string())];
+        let metadata = HashMap::from([("key".to_string(), "value".to_string())]);
         let schema = Arc::new(
             Schema::new(vec![
                 Field::new("a", DataType::Int32, true),
                 Field::new("b", DataType::Utf8, true),
             ])
-            .with_metadata(metadata.clone().into()),
+            .with_metadata(metadata.clone()),
         );
         let batch = RecordBatch::try_new(
             schema,
@@ -2870,7 +2925,7 @@ mod tests {
         // Empty schema
         let empty_schema = Schema::empty();
         let empty_projected = batch.project_by_schema(&empty_schema).unwrap();
-        let expected_schema = empty_schema.with_metadata(metadata.clone().into());
+        let expected_schema = empty_schema.with_metadata(metadata.clone());
         assert_eq!(
             empty_projected,
             RecordBatch::from(StructArray::new_empty_fields(batch.num_rows(), None))
@@ -2884,7 +2939,7 @@ mod tests {
             Field::new("a", DataType::Int32, true),
         ]);
         let reordered_projected = batch.project_by_schema(&reordered_schema).unwrap();
-        let expected_schema = Arc::new(reordered_schema.with_metadata(metadata.clone().into()));
+        let expected_schema = Arc::new(reordered_schema.with_metadata(metadata.clone()));
         assert_eq!(
             reordered_projected,
             RecordBatch::try_new(
@@ -2902,7 +2957,7 @@ mod tests {
         // Sub schema
         let sub_schema = Schema::new(vec![Field::new("a", DataType::Int32, true)]);
         let sub_projected = batch.project_by_schema(&sub_schema).unwrap();
-        let expected_schema = Arc::new(sub_schema.with_metadata(metadata.into()));
+        let expected_schema = Arc::new(sub_schema.with_metadata(metadata));
         assert_eq!(
             sub_projected,
             RecordBatch::try_new(

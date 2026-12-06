@@ -31,7 +31,7 @@ use super::detached::commit_detached_transaction;
 use super::retry::default_commit_retry_timeout;
 use super::{
     CommitHooks, CommitIndexHook, CommitLifecycleHook, CommitTransactionOptions,
-    commit_new_dataset, commit_transaction,
+    ManifestPublication, commit_new_dataset_with_publication, commit_transaction,
 };
 
 /// The table snapshot or URI to commit to.
@@ -555,6 +555,16 @@ impl<'a> CommitBuilder<'a> {
         transaction: Transaction,
         lifecycle: Option<&dyn CommitLifecycleHook>,
     ) -> Result<Table> {
+        self.execute_with_publication(transaction, lifecycle, None)
+            .await
+    }
+
+    pub(crate) async fn execute_with_publication(
+        self,
+        transaction: Transaction,
+        lifecycle: Option<&dyn CommitLifecycleHook>,
+        mut publication: Option<&mut ManifestPublication>,
+    ) -> Result<Table> {
         if matches!(transaction.operation, Operation::CompositeOperation(_))
             && !self.allow_composite_operations
         {
@@ -576,15 +586,23 @@ impl<'a> CommitBuilder<'a> {
         // Box the inner future so wrapping it in `tokio::time::Timeout` does
         // not deepen the future type — downstream `async fn`s that await
         // `execute` otherwise hit the compiler's layout-query depth limit.
-        let fut = Box::pin(self.execute_inner(transaction, lifecycle));
+        let fut = Box::pin(self.execute_inner(transaction, lifecycle, publication.as_deref_mut()));
         match timeout {
             Some(t) => match tokio::time::timeout(t, fut).await {
                 Ok(res) => res,
-                Err(_) => Err(Error::timeout(format!(
-                    "Commit timed out after {:?}. Increase the timeout via \
-                     CommitBuilder::with_timeout or pass `None` to disable.",
-                    t
-                ))),
+                Err(_) => {
+                    // The timeout drops the commit wherever it was, including
+                    // after the manifest landed. Report that as unknown rather
+                    // than leaving the caller's previous verdict standing.
+                    if let Some(publication) = publication {
+                        *publication = ManifestPublication::Unknown;
+                    }
+                    Err(Error::timeout(format!(
+                        "Commit timed out after {:?}. Increase the timeout via \
+                         CommitBuilder::with_timeout or pass `None` to disable.",
+                        t
+                    )))
+                }
             },
             None => fut.await,
         }
@@ -594,6 +612,7 @@ impl<'a> CommitBuilder<'a> {
         self,
         transaction: Transaction,
         lifecycle: Option<&dyn CommitLifecycleHook>,
+        publication: Option<&mut ManifestPublication>,
     ) -> Result<Table> {
         let hooks = CommitHooks {
             index: self.index_hook.as_deref(),
@@ -829,21 +848,23 @@ impl<'a> CommitBuilder<'a> {
                 )
                 .await?
             } else {
+                let mut options = CommitTransactionOptions::new(
+                    &manifest_config,
+                    &self.commit_config,
+                    manifest_naming_scheme,
+                )
+                .with_retry_timeout(self.retry_timeout)
+                .with_reclaim_on_loss(self.reclaim_on_loss)
+                .with_affected_rows(self.affected_rows.as_ref())
+                .with_inserted_row_count(self.inserted_row_count)
+                .with_append_idempotency_key(append_idempotency_key);
+                options.publication = publication;
                 commit_transaction(
                     dataset,
                     object_store.as_ref(),
                     commit_handler.as_ref(),
                     &transaction,
-                    CommitTransactionOptions::new(
-                        &manifest_config,
-                        &self.commit_config,
-                        manifest_naming_scheme,
-                    )
-                    .with_retry_timeout(self.retry_timeout)
-                    .with_reclaim_on_loss(self.reclaim_on_loss)
-                    .with_affected_rows(self.affected_rows.as_ref())
-                    .with_inserted_row_count(self.inserted_row_count)
-                    .with_append_idempotency_key(append_idempotency_key),
+                    options,
                     hooks,
                 )
                 .await?
@@ -854,7 +875,7 @@ impl<'a> CommitBuilder<'a> {
                 "detached commits cannot currently be used to create new datasets".into(),
             ));
         } else {
-            commit_new_dataset(
+            commit_new_dataset_with_publication(
                 object_store.as_ref(),
                 source_store.as_deref(),
                 &commit_handler,
@@ -867,6 +888,7 @@ impl<'a> CommitBuilder<'a> {
                 session.clone(),
                 self.inherited_field_ids,
                 hooks,
+                publication,
             )
             .await?
         };

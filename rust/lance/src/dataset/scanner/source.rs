@@ -27,7 +27,8 @@ use datafusion::physical_plan::union::UnionExec;
 use datafusion::scalar::ScalarValue;
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use lance_core::datatypes::{OnMissing, Projection};
+use lance_arrow::FieldExt;
+use lance_core::datatypes::{BLOB_V2_DESC_TYPE, OnMissing, Projection};
 use lance_core::error::LanceOptionExt;
 use lance_core::utils::address::RowAddress;
 use lance_core::{ROW_ADDR, ROW_ID, ROW_OFFSET};
@@ -40,8 +41,7 @@ use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 
 use crate::dataset::rowids::{
-    row_id_index_for_translation, translate_row_id_plain_mask_to_row_addrs,
-    translate_row_id_treemap_to_row_addrs,
+    translate_row_id_plain_mask_to_row_addrs, translate_row_id_treemap_to_row_addrs,
 };
 use crate::dataset::{row_offsets_to_row_addresses, versions};
 use crate::datatypes::Schema;
@@ -61,6 +61,35 @@ use super::{
     LEGACY_DEFAULT_FRAGMENT_READAHEAD, PlannedFilteredScan, Scanner, default_io_buffer_size,
     validate_batch_size,
 };
+
+// Carried descriptors and payloads share field identities but cannot satisfy each other's layout.
+fn blob_layout_differs(expected: &arrow_schema::Field, current: &arrow_schema::Field) -> bool {
+    let is_blob_v2 = |field: &arrow_schema::Field| {
+        field.is_blob_v2() || (field.is_blob() && field.data_type() == &*BLOB_V2_DESC_TYPE)
+    };
+    if is_blob_v2(expected) || is_blob_v2(current) {
+        return matches!(expected.data_type(), DataType::LargeBinary)
+            != matches!(current.data_type(), DataType::LargeBinary);
+    }
+    match (expected.data_type(), current.data_type()) {
+        (DataType::Struct(expected), DataType::Struct(current)) => expected.iter().any(|field| {
+            current
+                .find(field.name())
+                .is_some_and(|(_, current)| blob_layout_differs(field, current))
+        }),
+        (
+            DataType::List(expected)
+            | DataType::LargeList(expected)
+            | DataType::FixedSizeList(expected, _)
+            | DataType::Map(expected, _),
+            DataType::List(current)
+            | DataType::LargeList(current)
+            | DataType::FixedSizeList(current, _)
+            | DataType::Map(current, _),
+        ) => blob_layout_differs(expected, current),
+        _ => false,
+    }
+}
 
 /// Represents a user-requested take operation
 #[derive(Debug, Clone)]
@@ -649,21 +678,14 @@ impl Scanner {
         .boxed()
     }
 
-    // Convert genuine stable row ids into a take input, via the dataset's
-    // row-id index (a batched, amortized id -> address lookup) — the ids
-    // themselves are not a valid `FilteredReadExec` index input, since that
+    // Convert genuine stable row ids into a take input using fragment lookups.
+    // The ids themselves are not a valid `FilteredReadExec` index input, since that
     // node consumes row-address domain exclusively (see `mask_as_take_input`).
     async fn row_ids_as_take_input(
         &self,
         row_ids: RowAddrTreeMap,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        // No stable row ids: the id is the address, nothing to convert.
-        let addrs = match row_id_index_for_translation(&self.dataset).await? {
-            Some(row_id_index) => {
-                translate_row_id_treemap_to_row_addrs(row_id_index.as_ref(), &row_ids)?
-            }
-            None => row_ids,
-        };
+        let addrs = translate_row_id_treemap_to_row_addrs(&self.dataset, &row_ids).await?;
         self.mask_as_take_input(RowAddrMask::from_allowed(addrs))
             .await
     }
@@ -680,13 +702,7 @@ impl Scanner {
             return Ok(None);
         };
         Ok(Some(
-            match row_id_index_for_translation(&self.dataset).await? {
-                Some(row_id_index) => translate_row_id_plain_mask_to_row_addrs(
-                    row_id_index.as_ref(),
-                    external.clone(),
-                )?,
-                None => external.clone(),
-            },
+            translate_row_id_plain_mask_to_row_addrs(&self.dataset, external.clone()).await?,
         ))
     }
 
@@ -727,7 +743,22 @@ impl Scanner {
     // columns referenced by the aggregate, not all the columns from the projection plan.
     fn source_projection(&self) -> Result<Projection> {
         let Some(agg) = &self.aggregate else {
-            return Ok(self.projection_plan.physical_projection.clone());
+            let mut projection = self.projection_plan.physical_projection.clone();
+            if let Some(ordering) = &self.ordering {
+                let (sorting, content) = self.ordering_projections(ordering)?;
+                // Keep row identity until descriptors have been replaced by bytes,
+                // including hidden content sort keys on an unfiltered scan.
+                let requires_payload_take = self.dataset.schema().fields_pre_order().any(|field| {
+                    field.is_blob_v2()
+                        && (projection.field_ids.contains(&field.id)
+                            || content.field_ids.contains(&field.id))
+                        && !projection.blob_handling.returns_description(field)
+                        && sorting.blob_handling.returns_description(field)
+                });
+                projection.with_row_addr |= requires_payload_take;
+                projection.blob_handling = sorting.blob_handling;
+            }
+            return Ok(projection);
         };
         let required_columns = agg.required_columns();
         if required_columns.is_empty() {
@@ -744,10 +775,16 @@ impl Scanner {
     pub(super) async fn take_source(
         &self,
         take_op: TakeOperation,
+        filter_plan: &ExprFilterPlan,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        // We generally assume that late materialization does not make sense for take operations
-        // so we can just use the source projection
-        let mut projection = self.source_projection()?;
+        // Read projected blobs as descriptors when the residual predicate needs them.
+        // The final take loads their bytes for rows that passed the predicate.
+        let filter_projection = self
+            .dataset
+            .empty_projection()
+            .union_columns(filter_plan.refine_columns(), OnMissing::Ignore)?;
+        let mut projection =
+            self.with_filter_blob_descriptors(self.source_projection()?, &filter_projection);
         // Later stages take filter, aggregate and ordering columns by row address, and
         // an empty projection still needs an output column. The address is synthesized.
         projection.with_row_addr = true;
@@ -1243,6 +1280,31 @@ impl Scanner {
         input: Arc<dyn ExecutionPlan>,
         output_projection: Projection,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        if output_projection.is_empty() {
+            return Ok(input);
+        }
+        let output_schema = output_projection.to_arrow_schema();
+        let input_schema = input.schema();
+        let carried_fields = input_schema
+            .fields()
+            .iter()
+            .filter(|field| {
+                !output_schema
+                    .field_with_name(field.name())
+                    .is_ok_and(|expected| blob_layout_differs(expected, field))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let input = if carried_fields.len() != input_schema.fields().len() {
+            // Remove the old representation so the row-stream read fetches the requested one.
+            let carried_schema = arrow_schema::Schema::new_with_metadata(
+                carried_fields,
+                input_schema.metadata().clone(),
+            );
+            Arc::new(project(input, &carried_schema)?) as Arc<dyn ExecutionPlan>
+        } else {
+            input
+        };
         let fields_to_take = output_projection
             .clone()
             .subtract_arrow_schema(input.schema().as_ref(), OnMissing::Ignore)?;

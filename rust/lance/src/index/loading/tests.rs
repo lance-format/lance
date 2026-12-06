@@ -1659,3 +1659,206 @@ async fn portable_state_schema_change_does_not_promote_unqualified_state() {
         0
     );
 }
+
+#[tokio::test]
+async fn live_query_index_handle_drops_on_cache_eviction_and_manifest_refresh() {
+    let mut dataset = gen_batch()
+        .col("vector", array::rand_vec::<Float32Type>(4.into()))
+        .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(8))
+        .await
+        .unwrap();
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vector_idx".into()),
+            &VectorIndexParams::ivf_flat(1, DistanceType::L2),
+            true,
+        )
+        .await
+        .unwrap();
+    let meta1 = dataset
+        .load_indices_by_name("vector_idx")
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+
+    // Repeated query opens reuse the same live handle.
+    let h1 = dataset
+        .open_vector_index_for_query("vector", &meta1.uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let h1_again = dataset
+        .open_vector_index_for_query("vector", &meta1.uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&h1, &h1_again));
+    let weak_h1 = Arc::downgrade(&h1);
+    drop(h1_again);
+    drop(h1);
+    // Still alive while IvfStateEntryBox remains cached.
+    assert!(weak_h1.upgrade().is_some());
+
+    // Evicting the index cache drops the live handle immediately even without
+    // another lookup of `meta1.uuid`.
+    dataset.index_cache.clear().await;
+    assert!(
+        weak_h1.upgrade().is_none(),
+        "live handle must not outlive index cache eviction"
+    );
+
+    // Reopen, then rebuild the index with a new UUID and checkout_latest() on a
+    // second reader handle; the reader's per-snapshot cache resets cleanly.
+    let mut reader = dataset.clone();
+    let r1 = reader
+        .open_vector_index_for_query("vector", &meta1.uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let weak_r1 = Arc::downgrade(&r1);
+    drop(r1);
+    assert!(weak_r1.upgrade().is_some());
+
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vector_idx".into()),
+            &VectorIndexParams::ivf_flat(1, DistanceType::L2),
+            true,
+        )
+        .await
+        .unwrap();
+    reader.checkout_latest().await.unwrap();
+    assert!(
+        reader
+            .opened_vector_indices
+            .read()
+            .unwrap()
+            .by_key
+            .is_empty(),
+        "checkout_latest must reset per-snapshot opened_vector_indices"
+    );
+    reader.index_cache.clear().await;
+    assert!(
+        weak_r1.upgrade().is_none(),
+        "old index handle must drop after manifest refresh and cache eviction"
+    );
+}
+
+#[tokio::test]
+async fn ivf_rq_live_handle_drops_when_only_resident_entry_is_evicted() {
+    use lance_index::vector::bq::RQBuildParams;
+    use lance_index::vector::ivf::IvfBuildParams;
+    use lance_index::vector::storage::{ResidentColumnsKey, resident_store_is_live};
+
+    let mut dataset = gen_batch()
+        .col("vector", array::rand_vec::<Float32Type>(32.into()))
+        .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(64))
+        .await
+        .unwrap();
+    let params = VectorIndexParams::with_ivf_rq_params(
+        DistanceType::L2,
+        IvfBuildParams::new(4),
+        RQBuildParams::new(5),
+    );
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("rq_idx".into()),
+            &params,
+            true,
+        )
+        .await
+        .unwrap();
+    let meta = dataset
+        .load_indices_by_name("rq_idx")
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+
+    // Give `dataset.index_cache` its own cache instance so clearing
+    // `dataset.session.index_cache` evicts ONLY `ResidentColumnsEntry` while
+    // leaving `IvfStateEntryBox` intact and strongly cached.
+    dataset.index_cache = Arc::new(
+        crate::session::Session::new(1024 * 1024, 1024 * 1024, Arc::default())
+            .index_cache
+            .for_dataset(dataset.uri()),
+    );
+
+    let h1 = dataset
+        .open_vector_index_for_query("vector", &meta.uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let h2 = dataset
+        .open_vector_index_for_query("vector", &meta.uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&h1, &h2));
+
+    let object_store = dataset.object_store_for_index(&meta).await.unwrap();
+    let index_dir = dataset.indice_files_dir(&meta).unwrap();
+    let aux_key = aux_file_key(&object_store, &index_dir, &meta.uuid);
+    let file_cache = dataset.session.index_cache.with_key_prefix("ivf-file");
+    let res_key = ResidentColumnsKey::new(&aux_key);
+    assert!(
+        file_cache.get_with_key(&res_key).await.is_some(),
+        "expected IVF_RQ resident columns entry in file cache"
+    );
+
+    let index_file = index_dir.join(meta.uuid.to_string()).join(INDEX_FILE_NAME);
+    let state_key =
+        IvfIndexStateCacheKey::new(&meta.uuid, &object_store.store_prefix, index_file.as_ref());
+    assert!(
+        dataset.index_cache.get_with_key(&state_key).await.is_some(),
+        "expected IvfStateEntryBox in dataset.index_cache"
+    );
+
+    let weak_h1 = Arc::downgrade(&h1);
+    drop(h2);
+    drop(h1);
+    assert!(weak_h1.upgrade().is_some());
+    assert!(resident_store_is_live(&aux_key));
+
+    // Evict ONLY `ResidentColumnsEntry` (by clearing `session.index_cache`)
+    // while `IvfStateEntryBox` remains strongly cached in `dataset.index_cache`.
+    dataset.session.index_cache.clear().await;
+    assert!(
+        dataset.index_cache.get_with_key(&state_key).await.is_some(),
+        "IvfStateEntryBox must still be cached"
+    );
+    assert!(
+        weak_h1.upgrade().is_none(),
+        "IVF_RQ live handle must drop immediately when ResidentColumnsEntry is evicted"
+    );
+    assert!(
+        !resident_store_is_live(&aux_key),
+        "IVF_RQ resident column store must be freed when ResidentColumnsEntry is evicted"
+    );
+
+    // Reverse eviction order: reopen so BOTH entries are cached again, then
+    // evict ONLY `IvfStateEntryBox` (leaving `ResidentColumnsEntry` cached).
+    // The drop hook on `IvfStateEntryBox` must unpin and drop the live handle
+    // immediately so IVF centroids / `rq_search_cache` do not outlive eviction.
+    let h3 = dataset
+        .open_vector_index_for_query("vector", &meta.uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert!(file_cache.get_with_key(&res_key).await.is_some());
+    assert!(dataset.index_cache.get_with_key(&state_key).await.is_some());
+    let weak_h3 = Arc::downgrade(&h3);
+    drop(h3);
+    assert!(weak_h3.upgrade().is_some());
+
+    dataset.index_cache.clear().await;
+    assert!(
+        file_cache.get_with_key(&res_key).await.is_some(),
+        "ResidentColumnsEntry must still be cached"
+    );
+    assert!(
+        weak_h3.upgrade().is_none(),
+        "IVF_RQ live handle must drop immediately when IvfStateEntryBox is evicted first"
+    );
+}

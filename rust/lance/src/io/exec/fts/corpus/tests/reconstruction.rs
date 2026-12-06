@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::index::DatasetIndexExt;
-use crate::io::exec::fts::FtsCorpusBinding;
 use crate::io::exec::fts::tests::{assert_execution_error, execute_results};
+use crate::io::exec::fts::{FlatStatsScope, FtsCorpusBinding};
 use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 use arrow_array::RecordBatchIterator;
 use datafusion::common::tree_node::{Transformed, TreeNode};
@@ -133,6 +133,108 @@ async fn shared_corpus_binding_rejects_different_corpora(#[case] is_manifest_vie
         SharedFtsScorerExec::try_new(branches(vec![indexed, flat]), binding()),
         message,
     );
+}
+
+#[rstest]
+#[case::match_query(FtsQuery::Match(query()))]
+#[case::phrase_query(PhraseQuery::new("alpha beta".into())
+    .with_column(Some("text".into()))
+    .with_document_granularity(DocumentGranularity::Row).into())]
+#[case::combined_fields(CombinedFieldsQuery::try_new(
+    "alpha beta".into(), vec!["text".into()]).unwrap().into())]
+#[tokio::test]
+async fn shared_corpus_binding_validates_explicit_index_names(
+    #[case] fts_query: FtsQuery,
+    #[values(
+        (None, None),
+        (None, Some("consumer_idx")),
+        (Some("producer_idx"), None),
+        (Some("same_idx"), Some("same_idx")),
+        (Some("producer_idx"), Some("consumer_idx")),
+    )]
+    names: (Option<&str>, Option<&str>),
+) {
+    let dataset = indexed_match_dataset().await;
+    let (producer_name, consumer_name) = names;
+    let input = memory_input(residual_batch());
+    let (indexed, flat): (Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>) = match fts_query {
+        FtsQuery::Match(query) => {
+            let mut indexed = MatchQueryExec::new(
+                dataset.clone(),
+                query.clone(),
+                FtsSearchParams::default(),
+                PreFilterSource::None,
+            )
+            .unwrap();
+            let mut flat =
+                FlatMatchQueryExec::new(dataset, query, FtsSearchParams::default(), input).unwrap();
+            if let Some(name) = consumer_name {
+                indexed = indexed.with_index_name(name).unwrap();
+            }
+            if let Some(name) = producer_name {
+                flat = flat.with_index_name(name).unwrap();
+            }
+            (Arc::new(indexed), Arc::new(flat))
+        }
+        FtsQuery::Phrase(query) => {
+            let params = FtsSearchParams::default().with_phrase_slop(Some(query.slop));
+            let flat_query = MatchQuery::new(query.terms.clone())
+                .with_column(query.column.clone())
+                .with_operator(Operator::And)
+                .with_fuzziness(Some(0))
+                .with_document_granularity(DocumentGranularity::Row);
+            let mut indexed = PhraseQueryExec::new(
+                dataset.clone(),
+                query,
+                params.clone(),
+                PreFilterSource::None,
+            )
+            .unwrap();
+            let mut flat = FlatMatchQueryExec::new(dataset, flat_query, params, input).unwrap();
+            if let Some(name) = consumer_name {
+                indexed = indexed.with_index_name(name).unwrap();
+            }
+            if let Some(name) = producer_name {
+                flat = flat.with_index_name(name).unwrap();
+            }
+            (Arc::new(indexed), Arc::new(flat))
+        }
+        FtsQuery::CombinedFields(query) => {
+            let mut indexed = CombinedFieldsQueryExec::new(
+                dataset.clone(),
+                query.clone(),
+                FtsSearchParams::default(),
+                PreFilterSource::None,
+            );
+            let mut flat = FlatCombinedFieldsExec::try_new(
+                dataset,
+                query,
+                FtsSearchParams::default(),
+                input,
+                Default::default(),
+                FlatStatsScope::WholeCorpus,
+                PreFilterSource::None,
+            )
+            .unwrap();
+            if let Some(name) = consumer_name {
+                indexed = indexed.with_index_name(name).unwrap();
+            }
+            if let Some(name) = producer_name {
+                flat = flat.with_index_name(name).unwrap();
+            }
+            (Arc::new(indexed), Arc::new(flat))
+        }
+        _ => unreachable!("fixture covers the three supported corpus pair kinds"),
+    };
+    let owner = SharedFtsScorerExec::try_new(branches(vec![indexed, flat]), binding());
+    if producer_name.is_some() && consumer_name.is_some() && producer_name != consumer_name {
+        assert_binding_error(
+            owner,
+            "producer index_name 'producer_idx' differs from consumer index_name 'consumer_idx'",
+        );
+    } else {
+        assert_eq!(owner.unwrap().binding().unwrap(), binding());
+    }
 }
 
 #[tokio::test]

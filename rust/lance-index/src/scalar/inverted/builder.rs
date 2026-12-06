@@ -11,9 +11,9 @@ use crate::scalar::inverted::tokenizer::LEGACY_BLOCK_SIZE;
 use crate::scalar::inverted::tokenizer::document_tokenizer::LanceTokenizer;
 #[cfg(test)]
 use crate::scalar::lance_format::LanceIndexStore;
-use crate::scalar::{IndexFile, IndexStore, OldIndexDataFilter};
+use crate::scalar::{CreatedIndex, IndexFile, IndexStore, OldIndexDataFilter};
 use crate::vector::graph::OrderedFloat;
-use crate::{progress::IndexBuildProgress, progress::noop_progress};
+use crate::{pbold, progress::IndexBuildProgress, progress::noop_progress};
 use arrow::array::AsArray;
 use arrow::datatypes;
 use arrow_array::{Array, BinaryArray, RecordBatch};
@@ -29,10 +29,10 @@ use lance_core::error::LanceOptionExt;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::utils::tokio::{
-    IO_CORE_RESERVATION, capture_compute_concurrency, get_global_num_compute_intensive_cpus,
+    capture_compute_concurrency, get_global_num_compute_intensive_cpus,
     get_num_compute_intensive_cpus, limit_compute_concurrency, spawn_cpu,
 };
-use lance_core::{Error, ROW_ID, Result};
+use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_index_core::remapping::RowAddrTranslator;
 use lance_io::object_store::ObjectStore;
 use lance_select::RowSetOps;
@@ -71,13 +71,13 @@ pub static LANCE_FTS_PARTITION_SIZE: LazyLock<u64> = LazyLock::new(|| {
 });
 static LANCE_FTS_WRITE_QUEUE_SIZE: LazyLock<usize> = LazyLock::new(|| {
     std::env::var("LANCE_FTS_WRITE_QUEUE_SIZE")
-        .unwrap_or_else(|_| "1".to_string())
+        .unwrap_or_else(|_| "4".to_string())
         .parse()
         .expect("failed to parse LANCE_FTS_WRITE_QUEUE_SIZE")
 });
 static LANCE_FTS_POSTING_BATCH_ROWS: LazyLock<usize> = LazyLock::new(|| {
     std::env::var("LANCE_FTS_POSTING_BATCH_ROWS")
-        .unwrap_or_else(|_| "256".to_string())
+        .unwrap_or_else(|_| "4096".to_string())
         .parse()
         .expect("failed to parse LANCE_FTS_POSTING_BATCH_ROWS")
 });
@@ -87,8 +87,7 @@ const MAX_RETAINED_TOKEN_IDS: usize = 8 * 1024;
 const POSTING_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
 fn default_num_workers() -> usize {
-    let total_cpus = get_global_num_compute_intensive_cpus() + *IO_CORE_RESERVATION;
-    std::cmp::max(1, total_cpus / 2)
+    std::cmp::max(1, get_global_num_compute_intensive_cpus())
 }
 
 /// Resolve the indexing worker count, including environment defaults and the
@@ -225,6 +224,12 @@ pub struct InvertedIndexBuilder {
     src_store: Option<Arc<dyn IndexStore>>,
     progress: Arc<dyn IndexBuildProgress>,
     deleted_fragments: RoaringBitmap,
+    /// The column documents' identities are written under, derived from the
+    /// `index_version` the build will be committed at (see
+    /// [`Self::at_index_version`]). Defaults to the row-address domain every
+    /// fresh build is committed in, so only a build that will be labelled a
+    /// pre-migration version has to say so.
+    identity_column: &'static str,
 }
 
 impl InvertedIndexBuilder {
@@ -270,7 +275,26 @@ impl InvertedIndexBuilder {
             posting_tail_codec: format_version.posting_tail_codec(),
             progress: noop_progress(),
             deleted_fragments,
+            identity_column: ROW_ADDR,
         }
+    }
+
+    /// Build a segment that will be committed at `index_version`, which decides
+    /// the column documents' identities are written under.
+    ///
+    /// Taking the version rather than the column is what keeps the two from
+    /// being chosen in different places and disagreeing -- see
+    /// [`InvertedIndexPlugin::identity_column_for_version`](crate::scalar::inverted::InvertedIndexPlugin::identity_column_for_version).
+    pub fn at_index_version(mut self, index_version: u32) -> Self {
+        self.identity_column =
+            crate::scalar::inverted::InvertedIndexPlugin::identity_column_for_version(
+                index_version,
+            );
+        self
+    }
+
+    pub(crate) fn identity_column(&self) -> &'static str {
+        self.identity_column
     }
 
     pub fn with_posting_tail_codec(mut self, posting_tail_codec: PostingTailCodec) -> Self {
@@ -297,6 +321,22 @@ impl InvertedIndexBuilder {
     pub fn with_progress(mut self, progress: Arc<dyn IndexBuildProgress>) -> Self {
         self.progress = progress;
         self
+    }
+
+    pub(super) fn into_created_index(
+        self,
+        files: Vec<IndexFile>,
+        index_version: u32,
+    ) -> Result<CreatedIndex> {
+        // The stored tokenizer parameters omit the posting format. Report the version
+        // this builder wrote, including when it preserved a non-default source format.
+        let params = self.params.format_version(self.format_version);
+        let details = pbold::InvertedIndexDetails::try_from(&params)?;
+        Ok(CreatedIndex {
+            index_details: prost_types::Any::from_msg(&details)?,
+            index_version,
+            files,
+        })
     }
 
     pub async fn update(
@@ -406,7 +446,11 @@ impl InvertedIndexBuilder {
                     .extend(index.deleted_fragments().iter());
             }
             for partition in &index.partitions {
-                let mut partition_builder = partition.as_ref().clone().into_builder().await?;
+                let mut partition_builder = partition
+                    .as_ref()
+                    .clone()
+                    .into_builder_for_format(self.format_version)
+                    .await?;
                 if let Some(filter) = old_data_filter {
                     partition_builder.filter_old_data(filter).await?;
                 }
@@ -553,12 +597,14 @@ impl InvertedIndexBuilder {
             worker_memory_limit_bytes,
             block_size: self.params.block_size,
             coordinate_rank: document_coordinate_rank(&stream.schema()),
+            identity_column: self.identity_column,
         };
         let id_alloc = self.partition_id_allocator();
         let tokenized_count = Arc::new(AtomicU64::new(0));
         let (sender, receiver) = async_channel::bounded(num_workers);
         let dest_store = dest_store.clone_arc();
         let mut index_tasks = JoinSet::new();
+        let stop = pipeline::Stop::default();
         for _ in 0..num_workers {
             let tokenizer = tokenizer.clone();
             let receiver: async_channel::Receiver<RecordBatch> = receiver.clone();
@@ -566,22 +612,40 @@ impl InvertedIndexBuilder {
             let id_alloc = id_alloc.clone();
             let progress = self.progress.clone();
             let tokenized_count = tokenized_count.clone();
+            let stop = stop.clone();
             index_tasks.spawn(capture_compute_concurrency(async move {
-                let mut worker =
-                    IndexWorker::new(tokenizer, dest_store, id_alloc, worker_config).await?;
-                while let Ok(batch) = receiver.recv().await {
-                    let num_rows = batch.num_rows();
-                    worker.process_batch(batch).await?;
-                    let tokenized_count = tokenized_count
-                        .fetch_add(num_rows as u64, std::sync::atomic::Ordering::Relaxed)
-                        + num_rows as u64;
-                    progress
-                        .stage_progress("tokenize_docs", tokenized_count)
-                        .await?;
-                    // A ready async-channel receiver does not consume Tokio's cooperative budget.
-                    tokio::task::yield_now().await;
+                let result = async {
+                    let mut worker =
+                        IndexWorker::new(tokenizer, dest_store, id_alloc, worker_config).await?;
+                    loop {
+                        let batch = tokio::select! {
+                            biased;
+                            _ = stop.cancelled() => return Ok(WorkerOutput::default()),
+                            batch = receiver.recv() => match batch {
+                                Ok(batch) => batch,
+                                Err(_) => break,
+                            },
+                        };
+                        let num_rows = batch.num_rows();
+                        worker.process_batch(batch).await?;
+                        let tokenized_count = tokenized_count
+                            .fetch_add(num_rows as u64, std::sync::atomic::Ordering::Relaxed)
+                            + num_rows as u64;
+                        tokio::select! {
+                            biased;
+                            _ = stop.cancelled() => return Ok(WorkerOutput::default()),
+                            result = progress.stage_progress("tokenize_docs", tokenized_count) => result?,
+                        }
+                        // A ready async-channel receiver does not consume Tokio's cooperative budget.
+                        tokio::task::yield_now().await;
+                    }
+                    worker.finish().await
                 }
-                worker.finish().await
+                .await;
+                if result.is_err() {
+                    stop.cancel();
+                }
+                result
             }));
         }
 
@@ -597,19 +661,46 @@ impl InvertedIndexBuilder {
             let mut total_num_rows = 0;
             let start = std::time::Instant::now();
             loop {
-                let batch = match stream.try_next().await {
+                let next_batch = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => break,
+                    batch = stream.try_next() => batch,
+                };
+                let batch = match next_batch {
                     Ok(Some(batch)) => batch,
                     Ok(None) => break,
                     Err(err) => {
                         drop(stream);
                         drop(sender);
-                        index_tasks.shutdown().await;
+                        stop.cancel();
+                        // A failed build can reclaim its output once we return. Let
+                        // pending writes finish instead of detaching their publication.
+                        while index_tasks.join_next().await.is_some() {}
                         return Err(err.into());
                     }
                 };
                 let num_rows = batch.num_rows();
 
-                if sender.send(batch).await.is_err() {
+                // Split oversized input batches with zero-copy Arrow slicing so
+                // single-batch streams fan out across all indexing workers
+                // instead of starving `num_workers - 1` cores.
+                const MAX_WORKER_BATCH_ROWS: usize = 4096;
+                let mut channel_closed = false;
+                if num_workers > 1 && num_rows > MAX_WORKER_BATCH_ROWS {
+                    let mut offset = 0usize;
+                    while offset < num_rows {
+                        let len = (num_rows - offset).min(MAX_WORKER_BATCH_ROWS);
+                        let slice = batch.slice(offset, len);
+                        if sender.send(slice).await.is_err() {
+                            channel_closed = true;
+                            break;
+                        }
+                        offset += len;
+                    }
+                } else if sender.send(batch).await.is_err() {
+                    channel_closed = true;
+                }
+                if channel_closed {
                     // this only happens if all workers have exited,
                     // so we don't return the send error here,
                     // avoiding hiding the real error from workers.
@@ -636,16 +727,19 @@ impl InvertedIndexBuilder {
             let start = std::time::Instant::now();
             let mut tail_partitions = Vec::new();
             let mut files = Vec::new();
+            let mut first_error = None;
             while let Some(index_task) = index_tasks.join_next().await {
                 let output = match index_task {
                     Ok(Ok(output)) => output,
                     Ok(Err(err)) => {
-                        index_tasks.shutdown().await;
-                        return Err(err);
+                        stop.cancel();
+                        first_error.get_or_insert(err);
+                        continue;
                     }
                     Err(err) => {
-                        index_tasks.shutdown().await;
-                        return Err(err.into());
+                        stop.cancel();
+                        first_error.get_or_insert(err.into());
+                        continue;
                     }
                 };
                 self.new_partitions.extend(output.partitions);
@@ -653,6 +747,9 @@ impl InvertedIndexBuilder {
                 if let Some(tail_partition) = output.tail_partition {
                     tail_partitions.push(tail_partition);
                 }
+            }
+            if let Some(error) = first_error {
+                return Err(error);
             }
             let merged_tail_partitions =
                 merge_tail_partitions(tail_partitions, worker_memory_limit_bytes).await?;
@@ -671,9 +768,19 @@ impl InvertedIndexBuilder {
                     }
                 }))
                 .buffer_unordered(get_num_compute_intensive_cpus().clamp(1, 16));
-            while let Some((partition_id, partition_files)) = tail_writes.try_next().await? {
-                self.new_partitions.push(partition_id);
-                files.extend(partition_files);
+            while let Some(result) = tail_writes.next().await {
+                match result {
+                    Ok((partition_id, partition_files)) => {
+                        self.new_partitions.push(partition_id);
+                        files.extend(partition_files);
+                    }
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
+                }
+            }
+            if let Some(error) = first_error {
+                return Err(error);
             }
             log::info!("wait workers indexing elapsed: {:?}", start.elapsed());
             Result::Ok(files)
@@ -710,23 +817,65 @@ impl InvertedIndexBuilder {
         src_store: Arc<dyn IndexStore>,
         dest_store: &dyn IndexStore,
     ) -> Result<Vec<IndexFile>> {
+        validate_format_version_block_size(self.format_version, self.params.block_size)?;
+        let target = self.partition_write_target();
+        let posting_schema = inverted_list_schema_for_version_with_block_size(
+            self.params.with_position,
+            self.format_version,
+            self.params.block_size,
+        );
+        let can_copy = target == PartitionWriteTarget::Staged
+            || !src_store.is_same_storage_binding(dest_store);
         let mut files = Vec::new();
-        for part in self.partitions.iter() {
+        // A deletion requires a full posting builder. Finish writing each
+        // partition before loading the next so only one builder stays resident.
+        for &part_id in &self.partitions {
+            let reader = src_store.open_index_file(&doc_file_path(part_id)).await?;
+            let mut docs = DocSet::load(reader, false, None).await?;
+            let resolved = mapping.resolve(docs.row_ids().iter().copied()).await?;
+            if can_copy && docs.remap(&resolved).is_empty() {
+                let posting_src = posting_file_path(part_id);
+                let source_schema =
+                    Schema::from(src_store.open_index_file(&posting_src).await?.schema());
+                // Keep the copy path for partitions already in the segment's
+                // write format. Older distributed partitions can need a rewrite
+                // even when every document keeps its slot.
+                if source_schema == *posting_schema {
+                    drop(resolved);
+                    let token_src = token_file_path(part_id);
+                    let posting_dst = target.posting_path(part_id);
+                    let token_dst = target.token_path(part_id);
+                    let doc_dst = target.doc_path(part_id);
+                    let (posting_file, token_file, doc_file) = tokio::try_join!(
+                        src_store.copy_index_file_to(&posting_src, &posting_dst, dest_store),
+                        src_store.copy_index_file_to(&token_src, &token_dst, dest_store),
+                        InnerBuilder::write_docs_inner(
+                            part_id,
+                            docs.identity_column(),
+                            dest_store,
+                            &docs,
+                            &doc_dst,
+                        ),
+                    )?;
+                    files.extend([posting_file, token_file, doc_file]);
+                    continue;
+                }
+            }
+            drop(docs);
+
             let part = InvertedPartition::load(
                 src_store.clone(),
-                *part,
+                part_id,
                 None,
                 &LanceCache::no_cache(),
                 self.token_set_format,
             )
             .await?;
-            let mut builder = part.into_builder().await?;
-            builder.remap_with(mapping).await?;
-            files.extend(
-                builder
-                    .write_to(dest_store, self.partition_write_target())
-                    .await?,
-            );
+            let format_version = part.remap_format(self.format_version, self.params.block_size)?;
+            let mut builder = part.into_builder_for_format(format_version).await?;
+            builder.remap(&resolved).await?;
+            drop(resolved);
+            files.extend(builder.write_to(dest_store, target).await?);
         }
         if self.fragment_mask.is_none() {
             files.push(self.write_metadata(dest_store, &self.partitions).await?);
@@ -1127,6 +1276,7 @@ impl InvertedIndexBuilder {
                 &budget,
                 memory_limit_bytes,
                 self.token_set_format,
+                self.format_version,
                 &progress,
                 match &self.src_store {
                     Some(store) => ConsolidationSource::Incremental {
@@ -1169,6 +1319,12 @@ pub struct InnerBuilder {
     pub(super) tokens: TokenDictionary,
     pub(crate) posting_lists: Vec<PostingListBuilder>,
     pub(crate) docs: DocSet,
+    /// The column the documents' identities are written under, which follows
+    /// the `index_version` the build will be committed at. Defaults to
+    /// [`ROW_ADDR`] like [`InvertedIndexBuilder`]; the build sets it through
+    /// [`Self::with_identity_column`], and a partition reloaded for a rewrite
+    /// keeps the name its own file carries.
+    identity_column: &'static str,
 }
 
 impl InnerBuilder {
@@ -1232,7 +1388,16 @@ impl InnerBuilder {
             tokens: TokenDictionary::default(),
             posting_lists: Vec::new(),
             docs: DocSet::default(),
+            identity_column: ROW_ADDR,
         }
+    }
+
+    /// Write the documents' identities under `identity_column` (see
+    /// [`DocSet::to_batch`]). Must agree with the `index_version` the finished
+    /// segment is committed with.
+    pub fn with_identity_column(mut self, identity_column: &'static str) -> Self {
+        self.identity_column = identity_column;
+        self
     }
 
     pub fn new_with_posting_tail_codec(
@@ -1383,7 +1548,20 @@ impl InnerBuilder {
             tokens,
             posting_lists,
             docs,
+            identity_column,
         } = other;
+
+        // A merged partition writes one schema, and every partition in one
+        // operation is built at a single `index_version`, so the two names
+        // always agree. Checking rather than adopting one side is what stops a
+        // mismatch from being silently resolved into a segment whose column
+        // contradicts its version.
+        if self.identity_column != identity_column {
+            return Err(Error::index(format!(
+                "cannot merge partitions with mismatched document identity columns: {} vs {}",
+                self.identity_column, identity_column
+            )));
+        }
 
         if self.with_position != with_position {
             return Err(Error::index(format!(
@@ -1490,19 +1668,37 @@ impl InnerBuilder {
         target: PartitionWriteTarget,
         schema: SchemaRef,
     ) -> Result<Vec<IndexFile>> {
+        let id = self.id;
+        let with_position = self.with_position;
+        let format_version = self.format_version;
+        let token_set_format = self.token_set_format;
+        let identity_column = self.identity_column;
         let docs = Arc::new(std::mem::take(&mut self.docs));
-        let files = vec![
-            self.write_posting_lists(store, docs.clone(), &target.posting_path(self.id), schema)
-                .await?,
-            self.write_tokens(store, &target.token_path(self.id))
-                .await?,
-            self.write_docs(store, docs, &target.doc_path(self.id))
-                .await?,
-        ];
-        Ok(files)
+        let posting_lists = std::mem::take(&mut self.posting_lists);
+        let tokens = std::mem::take(&mut self.tokens);
+        let posting_path = target.posting_path(id);
+        let token_path = target.token_path(id);
+        let doc_path = target.doc_path(id);
+        // Keep sibling writes alive through a failure so the caller can safely
+        // reclaim the directory after the build returns.
+        let (posting_file, token_file, doc_file) = tokio::join!(
+            Self::write_posting_lists_inner(
+                id,
+                with_position,
+                format_version,
+                posting_lists,
+                store,
+                docs.clone(),
+                &posting_path,
+                schema,
+            ),
+            Self::write_tokens_inner(id, token_set_format, tokens, store, &token_path),
+            Self::write_docs_inner(id, identity_column, store, &docs, &doc_path),
+        );
+        Ok(vec![posting_file?, token_file?, doc_file?])
     }
 
-    #[instrument(level = "debug", skip_all)]
+    #[cfg(test)]
     async fn write_posting_lists(
         &mut self,
         store: &dyn IndexStore,
@@ -1510,18 +1706,40 @@ impl InnerBuilder {
         path: &str,
         schema: SchemaRef,
     ) -> Result<IndexFile> {
-        let id = self.id;
-        let mut writer = store.new_index_file(path, schema.clone()).await?;
         let posting_lists = std::mem::take(&mut self.posting_lists);
+        Self::write_posting_lists_inner(
+            self.id,
+            self.with_position,
+            self.format_version,
+            posting_lists,
+            store,
+            docs,
+            path,
+            schema,
+        )
+        .await
+    }
+
+    #[instrument(level = "debug", skip_all)]
+    #[allow(clippy::too_many_arguments)]
+    async fn write_posting_lists_inner(
+        id: u64,
+        with_position: bool,
+        format_version: InvertedListFormatVersion,
+        posting_lists: Vec<PostingListBuilder>,
+        store: &dyn IndexStore,
+        docs: Arc<DocSet>,
+        path: &str,
+        schema: SchemaRef,
+    ) -> Result<IndexFile> {
+        let mut writer = store.new_index_file(path, schema.clone()).await?;
 
         log::info!(
             "writing {} posting lists of partition {}, with position {}",
             posting_lists.len(),
             id,
-            self.with_position
+            with_position
         );
-        let with_position = self.with_position;
-        let format_version = self.format_version;
         let docs_for_batches = docs.clone();
         let schema_for_batches = schema.clone();
         let batch_rows = *LANCE_FTS_POSTING_BATCH_ROWS;
@@ -1623,10 +1841,14 @@ impl InnerBuilder {
     }
 
     #[instrument(level = "debug", skip_all)]
-    async fn write_tokens(&mut self, store: &dyn IndexStore, path: &str) -> Result<IndexFile> {
-        log::info!("writing tokens of partition {}", self.id);
-        let tokens = std::mem::take(&mut self.tokens);
-        let token_set_format = self.token_set_format;
+    async fn write_tokens_inner(
+        id: u64,
+        token_set_format: TokenSetFormat,
+        tokens: TokenDictionary,
+        store: &dyn IndexStore,
+        path: &str,
+    ) -> Result<IndexFile> {
+        log::info!("writing tokens of partition {}", id);
         // Sorting the tokens and building the FST takes seconds for a partition
         // with millions of tokens. Tail partitions are written concurrently from
         // one task, so doing it inline would serialize all of them.
@@ -1637,14 +1859,15 @@ impl InnerBuilder {
     }
 
     #[instrument(level = "debug", skip_all)]
-    async fn write_docs(
-        &mut self,
+    async fn write_docs_inner(
+        id: u64,
+        identity_column: &'static str,
         store: &dyn IndexStore,
-        docs: Arc<DocSet>,
+        docs: &DocSet,
         path: &str,
     ) -> Result<IndexFile> {
-        log::info!("writing docs of partition {}", self.id);
-        let batch = docs.to_batch()?;
+        log::info!("writing docs of partition {}", id);
+        let batch = docs.to_batch(identity_column)?;
         let mut writer = store.new_index_file(path, batch.schema()).await?;
         writer.write_record_batch(batch).await?;
         writer
@@ -1684,6 +1907,7 @@ impl PartitionWriteTarget {
 }
 
 struct IndexWorker {
+    identity_column: &'static str,
     tokenizer: Box<dyn LanceTokenizer>,
     dest_store: Arc<dyn IndexStore>,
     id_alloc: Arc<AtomicU64>,
@@ -1727,6 +1951,7 @@ struct IndexWorkerConfig {
     worker_memory_limit_bytes: u64,
     block_size: usize,
     coordinate_rank: usize,
+    identity_column: &'static str,
 }
 
 impl IndexWorker {
@@ -1783,10 +2008,12 @@ impl IndexWorker {
             config.token_set_format,
             config.format_version,
             config.block_size,
-        );
+        )
+        .with_identity_column(config.identity_column);
         builder.docs = DocSet::with_coordinate_rank(config.coordinate_rank);
 
         Ok(Self {
+            identity_column: config.identity_column,
             tokenizer,
             dest_store,
             builder,
@@ -1815,7 +2042,7 @@ impl IndexWorker {
 
     async fn process_batch(&mut self, batch: RecordBatch) -> Result<()> {
         let doc_col = batch.column(0);
-        let row_id_col = batch[ROW_ID].as_primitive::<datatypes::UInt64Type>();
+        let row_id_col = batch[ROW_ADDR].as_primitive::<datatypes::UInt64Type>();
         let doc_index_columns = (0..self.coordinate_rank)
             .map(|rank| {
                 let column_name = doc_index_storage_column(rank);
@@ -1955,11 +2182,16 @@ impl IndexWorker {
                 let block_size = builder.block_size;
                 let mut process_text = |text: &str| -> Result<()> {
                     doc_length_bytes += text.len();
-                    let mut token_stream = tokenizer.token_stream_for_doc(text);
                     let mut last_position = None;
-                    while token_stream.advance() {
-                        let token = token_stream.token();
-                        let position = Self::checked_token_position(row_id, token.position)?;
+                    let mut loop_error: Option<Error> = None;
+                    tokenizer.for_each_doc_token(text, &mut |token| {
+                        let position = match Self::checked_token_position(row_id, token.position) {
+                            Ok(position) => position,
+                            Err(err) => {
+                                loop_error = Some(err);
+                                return false;
+                            }
+                        };
                         let token_id = builder.tokens.get_or_add(&token.text);
                         if token_id as usize == builder.posting_lists.len() {
                             let old_posting_lists_overhead_size = (builder.posting_lists.capacity()
@@ -1982,21 +2214,34 @@ impl IndexWorker {
                             );
                         }
                         let posting_list = &mut builder.posting_lists[token_id as usize];
-                        let old_posting_memory_size = posting_list.size();
-                        if posting_list.add_occurrence(doc_id, position)? {
-                            token_ids.push(token_id);
+                        match posting_list.add_occurrence_with_size_delta(doc_id, position) {
+                            Ok((is_new_doc, delta)) => {
+                                if is_new_doc {
+                                    token_ids.push(token_id);
+                                }
+                                posting_memory_delta += delta;
+                            }
+                            Err(err) => {
+                                loop_error = Some(err);
+                                return false;
+                            }
                         }
-                        let new_posting_memory_size = posting_list.size();
-                        posting_memory_delta +=
-                            new_posting_memory_size as i64 - old_posting_memory_size as i64;
                         if !discount_overlaps || last_position != Some(token.position) {
-                            token_num = token_num.checked_add(1).ok_or_else(|| {
-                                Error::invalid_input(format!(
-                                    "document length overflow for row_id={row_id}"
-                                ))
-                            })?;
+                            match token_num.checked_add(1) {
+                                Some(next) => token_num = next,
+                                None => {
+                                    loop_error = Some(Error::invalid_input(format!(
+                                        "document length overflow for row_id={row_id}"
+                                    )));
+                                    return false;
+                                }
+                            }
                         }
                         last_position = Some(token.position);
+                        true
+                    });
+                    if let Some(err) = loop_error {
+                        return Err(err);
                     }
                     Ok(())
                 };
@@ -2024,20 +2269,27 @@ impl IndexWorker {
                 let token_ids = &mut self.token_ids;
                 let mut process_text = |text: &str| -> Result<()> {
                     doc_length_bytes += text.len();
-                    let mut token_stream = tokenizer.token_stream_for_doc(text);
                     let mut last_position = None;
-                    while token_stream.advance() {
-                        let token = token_stream.token();
+                    let mut loop_error: Option<Error> = None;
+                    tokenizer.for_each_doc_token(text, &mut |token| {
                         let token_id = builder.tokens.get_or_add(&token.text);
                         token_ids.push(token_id);
                         if !discount_overlaps || last_position != Some(token.position) {
-                            token_num = token_num.checked_add(1).ok_or_else(|| {
-                                Error::invalid_input(format!(
-                                    "document length overflow for row_id={row_id}"
-                                ))
-                            })?;
+                            match token_num.checked_add(1) {
+                                Some(next) => token_num = next,
+                                None => {
+                                    loop_error = Some(Error::invalid_input(format!(
+                                        "document length overflow for row_id={row_id}"
+                                    )));
+                                    return false;
+                                }
+                            }
                         }
                         last_position = Some(token.position);
+                        true
+                    });
+                    if let Some(err) = loop_error {
+                        return Err(err);
                     }
                     Ok(())
                 };
@@ -2192,7 +2444,8 @@ impl IndexWorker {
             self.token_set_format,
             format_version,
             block_size,
-        );
+        )
+        .with_identity_column(self.identity_column);
         replacement.docs = DocSet::with_coordinate_rank(self.coordinate_rank);
         let builder = std::mem::replace(&mut self.builder, replacement);
         if let Some(sender) = &self.run_sender {
@@ -2535,7 +2788,7 @@ pub(crate) fn posting_file_path(partition_id: u64) -> String {
     format!("part_{}_{}", partition_id, INVERT_LIST_FILE)
 }
 
-pub(crate) fn doc_file_path(partition_id: u64) -> String {
+pub fn doc_file_path(partition_id: u64) -> String {
     format!("part_{}_{}", partition_id, DOCS_FILE)
 }
 
@@ -3009,7 +3262,7 @@ async fn read_staged_metadata(
     let mut partition_ids = Vec::new();
     let mut params = None;
     let mut token_set_format = None;
-    let mut format_version = None;
+    let mut posting_format = None;
     let mut deleted_fragments = RoaringBitmap::new();
     progress
         .stage_start(
@@ -3055,8 +3308,14 @@ async fn read_staged_metadata(
         {
             token_set_format = Some(TokenSetFormat::from_str(name)?);
         }
-        if format_version.is_none() {
-            format_version = Some(parse_format_version_from_metadata(metadata)?);
+        let version = parse_format_version_from_metadata(metadata)?;
+        let block_size = parse_posting_block_size(metadata)?;
+        let (expected_version, expected_block_size) =
+            *posting_format.get_or_insert((version, block_size));
+        if version != expected_version || block_size != expected_block_size {
+            return Err(Error::index(format!(
+                "inconsistent staged FTS posting format in {file_name}: found {version:?} with block size {block_size}, expected {expected_version:?} with block size {expected_block_size}"
+            )));
         }
 
         if reader.num_rows() > 0 {
@@ -3082,7 +3341,8 @@ async fn read_staged_metadata(
         partition_ids,
         params: params.unwrap_or_default(),
         token_set_format: token_set_format.unwrap_or(TokenSetFormat::Arrow),
-        format_version: format_version.unwrap_or(InvertedListFormatVersion::V1),
+        format_version: posting_format
+            .map_or(InvertedListFormatVersion::V1, |(version, _)| version),
         deleted_fragments,
     })
 }
@@ -3234,7 +3494,6 @@ async fn finalize_staged_partitions(
         let dest = dest.clone();
         let budget = budget.clone();
         let file_progress = file_progress.clone();
-        let token_set_format = staged.token_set_format;
         let merge_slots = merge_slots.clone();
         tasks.spawn(capture_compute_concurrency(async move {
             let _slot = merge_slots.acquire().await.map_err(|error| {
@@ -3245,7 +3504,8 @@ async fn finalize_staged_partitions(
                 group,
                 &budget,
                 memory_limit_bytes,
-                token_set_format,
+                staged.token_set_format,
+                staged.format_version,
                 &file_progress,
                 ConsolidationSource::Stored(&source, PartitionWriteTarget::Staged),
             )
@@ -3308,12 +3568,14 @@ enum ConsolidationSource<'a> {
 /// the final layout under the group's reserved ids. The decoded memory guard
 /// is the build's own: a merge that would reach the worker limit is written
 /// out first, so a group may produce more than one partition.
+#[allow(clippy::too_many_arguments)]
 async fn consolidate_group(
     store: Arc<dyn IndexStore>,
     group: ConsolidationGroup,
     budget: &FinalizeBudget,
     memory_limit_bytes: u64,
     token_set_format: TokenSetFormat,
+    format_version: InvertedListFormatVersion,
     file_progress: &FileProgress,
     source: ConsolidationSource<'_>,
 ) -> Result<(Vec<u64>, Vec<IndexFile>)> {
@@ -3354,7 +3616,7 @@ async fn consolidate_group(
             token_set_format,
         )
         .await?;
-        let builder = partition.into_builder().await?;
+        let builder = partition.into_builder_for_format(format_version).await?;
         tracing::info!(
             partition = member.old_id,
             stored_bytes = member.stored_bytes,
@@ -3486,7 +3748,6 @@ mod tests {
     use bytes::Bytes;
     use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
     use futures::stream::{self, BoxStream};
-    use lance_core::ROW_ID;
     use lance_core::cache::LanceCache;
     use lance_core::utils::tempfile::TempDir;
     use lance_core::utils::tokio::with_compute_concurrency;
@@ -3507,7 +3768,7 @@ mod tests {
     fn make_doc_batch(doc: &str, row_id: u64) -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![
             Field::new("doc", DataType::Utf8, true),
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
         ]));
         let docs = Arc::new(StringArray::from(vec![Some(doc)]));
         let row_ids = Arc::new(UInt64Array::from(vec![row_id]));
@@ -3517,7 +3778,7 @@ mod tests {
     fn make_doc_batch_from_docs(docs: Vec<Option<&str>>) -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![
             Field::new("doc", DataType::Utf8, true),
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
         ]));
         let num_rows = docs.len();
         let docs = Arc::new(StringArray::from(docs));
@@ -3998,6 +4259,7 @@ mod tests {
         Batch,
         Finish,
         Pause,
+        PauseAndFailSibling,
     }
 
     #[derive(Debug)]
@@ -4005,6 +4267,7 @@ mod tests {
         suffix: &'static str,
         failure: PipelineWriteFailure,
         started: Notify,
+        sibling_failed: Notify,
         release: Notify,
         writers: AtomicUsize,
         metadata_opens: AtomicUsize,
@@ -4018,6 +4281,7 @@ mod tests {
                 suffix,
                 failure,
                 started: Notify::new(),
+                sibling_failed: Notify::new(),
                 release: Notify::new(),
                 writers: AtomicUsize::new(0),
                 metadata_opens: AtomicUsize::new(0),
@@ -4046,7 +4310,7 @@ mod tests {
                     PipelineWriteFailure::Batch => {
                         return Err(Error::io("injected pipeline batch failure"));
                     }
-                    PipelineWriteFailure::Pause
+                    PipelineWriteFailure::Pause | PipelineWriteFailure::PauseAndFailSibling
                         if !fault.is_paused.swap(true, Ordering::SeqCst) =>
                     {
                         *fault.paused_path.lock().unwrap() = Some(self.path.clone());
@@ -4113,6 +4377,13 @@ mod tests {
             _schema: Arc<Schema>,
         ) -> Result<Box<dyn IndexWriter>> {
             if let Some(fault) = &self.fault {
+                if name.ends_with(TOKENS_FILE)
+                    && fault.failure == PipelineWriteFailure::PauseAndFailSibling
+                {
+                    fault.started.notified().await;
+                    fault.sibling_failed.notify_one();
+                    return Err(Error::io("injected sibling write failure"));
+                }
                 if name == METADATA_FILE {
                     fault.metadata_opens.fetch_add(1, Ordering::SeqCst);
                 }
@@ -4841,6 +5112,7 @@ mod tests {
                 worker_memory_limit_bytes: u64::MAX,
                 block_size: params.block_size,
                 coordinate_rank: 0,
+                identity_column: ROW_ID,
             },
         )
         .await?;
@@ -4866,6 +5138,7 @@ mod tests {
                 worker_memory_limit_bytes: u64::MAX,
                 block_size: params.block_size,
                 coordinate_rank: 0,
+                identity_column: ROW_ID,
             },
         )
         .await?;
@@ -4970,7 +5243,7 @@ mod tests {
 
         let schema = Arc::new(Schema::new(vec![
             Field::new("doc", DataType::Utf8, true),
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
         ]));
         let docs = Arc::new(StringArray::from(vec![Some("hello again")]));
         let row_ids = Arc::new(UInt64Array::from(vec![101u64]));
@@ -5063,7 +5336,7 @@ mod tests {
 
         let schema = Arc::new(Schema::new(vec![
             Field::new("doc", DataType::Utf8, true),
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
         ]));
         let docs = Arc::new(StringArray::from(vec![Some("hello hello world")]));
         let row_ids = Arc::new(UInt64Array::from(vec![0u64]));
@@ -5212,7 +5485,7 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![
             Field::new("doc", DataType::Utf8, true),
             Field::new(doc_index_storage_column(0), DataType::UInt32, false),
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
         ]));
         let batch = RecordBatch::try_new(
             schema,
@@ -5267,6 +5540,7 @@ mod tests {
                 worker_memory_limit_bytes: u64::MAX,
                 block_size: InvertedIndexParams::default().block_size,
                 coordinate_rank: 0,
+                identity_column: ROW_ID,
             },
         )
         .await?;
@@ -5362,6 +5636,35 @@ mod tests {
         release_first_callback: Arc<Notify>,
         update_returned: Arc<AtomicBool>,
         callback_after_return: Arc<Notify>,
+    }
+
+    #[derive(Debug)]
+    struct PanickingProgress {
+        calls: AtomicUsize,
+        wait_for_sibling: bool,
+        sibling_started: Notify,
+    }
+
+    #[async_trait]
+    impl IndexBuildProgress for PanickingProgress {
+        async fn stage_start(&self, _: &str, _: Option<u64>, _: &str) -> Result<()> {
+            Ok(())
+        }
+
+        async fn stage_progress(&self, _: &str, _: u64) -> Result<()> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                if self.wait_for_sibling {
+                    self.sibling_started.notified().await;
+                }
+                panic!("injected worker panic");
+            }
+            self.sibling_started.notify_one();
+            futures::future::pending().await
+        }
+
+        async fn stage_complete(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
     }
 
     #[async_trait]
@@ -5664,6 +5967,7 @@ mod tests {
                 worker_memory_limit_bytes: u64::MAX,
                 block_size: InvertedIndexParams::default().block_size,
                 coordinate_rank: 0,
+                identity_column: ROW_ID,
             },
         )
         .await?;
@@ -5697,6 +6001,7 @@ mod tests {
                 worker_memory_limit_bytes: u64::MAX,
                 block_size: InvertedIndexParams::default().block_size,
                 coordinate_rank: 0,
+                identity_column: ROW_ID,
             },
         )
         .await?;
@@ -5737,6 +6042,7 @@ mod tests {
                 worker_memory_limit_bytes: u64::MAX,
                 block_size: InvertedIndexParams::default().block_size,
                 coordinate_rank: 0,
+                identity_column: ROW_ID,
             },
         )
         .await?;
@@ -5959,6 +6265,48 @@ mod tests {
         })
         .await
         .expect("cancelled supervisor must release all worker/progress owners");
+        assert_eq!(fault.writers.load(Ordering::SeqCst), 0);
+        assert_eq!(fault.metadata_opens.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_failed_build_drains_sibling_write() -> Result<()> {
+        let fault = Arc::new(PipelineWriteFault::new(
+            INVERT_LIST_FILE,
+            PipelineWriteFailure::PauseAndFailSibling,
+        ));
+        let store = CountingStore {
+            fault: Some(fault.clone()),
+            ..Default::default()
+        };
+        let batch = make_doc_batch_from_docs(vec![Some("alpha beta"), None]);
+        let input = RecordBatchStreamAdapter::new(batch.schema(), stream::iter([Ok(batch)]));
+        let mut builder = InvertedIndexBuilder::new(consolidation_params().num_workers(1))
+            .with_format_version(InvertedListFormatVersion::V3);
+        let mut build = Box::pin(builder.update_index_with_pipeline(
+            document_input(Box::pin(input), "doc")?,
+            &store,
+            None,
+        ));
+        tokio::time::timeout(Duration::from_millis(500), async {
+            tokio::select! {
+                result = &mut build => panic!("build returned before the sibling write drained: {result:?}"),
+                _ = fault.sibling_failed.notified() => {}
+            }
+        }).await.expect("a sibling write should fail while the posting write is paused");
+        assert!(fault.is_paused.load(Ordering::SeqCst));
+        assert!(futures::poll!(&mut build).is_pending());
+        fault.release.notify_one();
+        let error = tokio::time::timeout(Duration::from_millis(500), build)
+            .await
+            .expect("build should finish after its last write")
+            .unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(
+            error.to_string().contains("injected sibling write failure"),
+            "{error}"
+        );
         assert_eq!(fault.writers.load(Ordering::SeqCst), 0);
         assert_eq!(fault.metadata_opens.load(Ordering::SeqCst), 0);
         Ok(())
@@ -6253,7 +6601,7 @@ mod tests {
             }));
             batches.push(arrow_array::record_batch!(
                 ("doc", Utf8, docs),
-                (ROW_ID, UInt64, rows)
+                (ROW_ADDR, UInt64, rows)
             )?);
         }
         let reference_dir = TempDir::default();
@@ -6528,7 +6876,7 @@ mod tests {
 
         let schema = Arc::new(Schema::new(vec![
             Field::new("doc", DataType::Utf8, true),
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
         ]));
         let batches = (0..NUM_DOCS / DOCS_PER_BATCH)
             .map(|batch_idx| {
@@ -6870,6 +7218,41 @@ mod tests {
         );
     }
 
+    // Backtrace formatting during the injected panic must not consume the deadlock timeout.
+    #[tokio::test(start_paused = true)]
+    async fn test_failed_build_stops_callbacks_after_worker_panic() -> Result<()> {
+        let store = CountingStore::new();
+        let batch = make_doc_batch("hello world", 0);
+        let input = RecordBatchStreamAdapter::new(
+            batch.schema(),
+            stream::iter([Ok(batch.clone()), Ok(batch)]),
+        );
+        let params = consolidation_params().num_workers(2);
+        let progress = Arc::new(PanickingProgress {
+            calls: AtomicUsize::new(0),
+            wait_for_sibling: resolve_num_workers(&params) > 1,
+            sibling_started: Notify::new(),
+        });
+        let mut builder = InvertedIndexBuilder::new(params).with_progress(progress);
+        let error = tokio::time::timeout(
+            Duration::from_millis(500),
+            builder.update_index_with_pipeline(
+                document_input(Box::pin(input), "doc")?,
+                &store,
+                None,
+            ),
+        )
+        .await
+        .expect("a worker panic must stop pending progress callbacks")
+        .unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(
+            error.to_string().contains("injected worker panic"),
+            "{error}"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_new_index_has_empty_deleted_fragments() {
         let index_dir = TempDir::default();
@@ -6953,6 +7336,88 @@ mod tests {
             &initial_deleted,
             "remap should preserve deleted fragments"
         );
+    }
+
+    #[tokio::test]
+    async fn test_remap_copies_only_partitions_without_deletions() -> Result<()> {
+        let objects = Arc::new(ObjectStore::memory());
+        let source = Arc::new(NoRenameStore::new(Arc::new(LanceIndexStore::new(
+            objects.clone(),
+            Path::from("source"),
+            Arc::new(LanceCache::no_cache()),
+        ))));
+        let destination = Arc::new(LanceIndexStore::new(
+            objects,
+            Path::from("destination"),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let params = InvertedIndexParams::default().block_size(256)?;
+        let format = params.resolved_format_version();
+        let block_size = params.posting_block_size();
+        let partitions: &[(u64, &[(u64, &str)])] = &[
+            (0, &[(10, "first"), (11, "second"), (12, "unchanged")]),
+            (1, &[(20, "deleted"), (21, "survivor")]),
+            (2, &[(30, "emptied")]),
+        ];
+        for &(id, rows) in partitions {
+            let mut partition = InnerBuilder::new_with_format_version_and_block_size(
+                id,
+                false,
+                TokenSetFormat::Fst,
+                format,
+                block_size,
+            );
+            for &(row, token) in rows {
+                let doc_id = partition.docs.append(row, 1);
+                partition.tokens.get_or_add(token);
+                let mut posting = PostingListBuilder::new_with_block_size(false, block_size);
+                posting.add(doc_id, PositionRecorder::Count(1));
+                partition.posting_lists.push(posting);
+            }
+            partition.write(source.as_ref()).await?;
+        }
+        InvertedIndexBuilder::new(params)
+            .write_metadata(source.as_ref(), &[0, 1, 2])
+            .await?;
+        let index = InvertedIndex::load(source.clone(), None, &LanceCache::no_cache()).await?;
+        let mapping = RowAddrRemap::direct(
+            [
+                (10, Some(50)),
+                (11, Some(40)),
+                (20, None),
+                (21, Some(41)),
+                (30, None),
+            ]
+            .into(),
+        );
+        index.remap(&mapping, destination.as_ref()).await?;
+
+        assert_eq!(
+            source.copy_count.load(Ordering::SeqCst),
+            2,
+            "only the unchanged postings and tokens should be copied"
+        );
+        let remapped = InvertedIndex::load(destination, None, &LanceCache::no_cache()).await?;
+        for (token, expected_row) in [
+            ("first", Some(50)),
+            ("second", Some(40)),
+            ("unchanged", Some(12)),
+            ("deleted", None),
+            ("survivor", Some(41)),
+            ("emptied", None),
+        ] {
+            let rows = consolidation_search(&remapped, &[token], Operator::Or, false)
+                .await
+                .into_iter()
+                .map(|(row, _)| row)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                rows,
+                expected_row.into_iter().collect::<Vec<_>>(),
+                "{token}"
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -7442,7 +7907,7 @@ mod tests {
     fn consolidation_corpus(fragments: u32, docs_per_fragment: usize) -> Vec<(u64, RecordBatch)> {
         let schema = Arc::new(Schema::new(vec![
             Field::new("doc", DataType::Utf8, true),
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
         ]));
         (0..fragments)
             .map(|fragment| {
@@ -7557,7 +8022,7 @@ mod tests {
             let batch = arrow_array::record_batch!(
                 ("doc", Utf8, [text]),
                 (
-                    "_rowid",
+                    "_rowaddr",
                     UInt64,
                     [u64::from(RowAddress::new_from_parts(step, 0))]
                 )
@@ -7627,6 +8092,14 @@ mod tests {
                 );
             }
             assert_eq!(index.partition_count(), 1, "after append {step}");
+            let posting = store
+                .open_index_file(&posting_file_path(index.partitions[0].id()))
+                .await?;
+            assert_eq!(
+                posting.schema().metadata.get(FTS_FORMAT_VERSION_KEY),
+                Some(&format_version.index_version().to_string())
+            );
+
             let expected_ids = (0..=step)
                 .filter(|row| ![2, 4].contains(row))
                 .map(|row| u64::from(RowAddress::new_from_parts(row, 0)))
@@ -7967,6 +8440,65 @@ mod tests {
         Ok(())
     }
 
+    #[rstest::rstest]
+    #[case::different_codecs(FinalizeOptions::default(), InvertedListFormatVersion::V1, 128)]
+    #[case::copy_only(FinalizeOptions::copy_only(), InvertedListFormatVersion::V1, 128)]
+    #[case::different_markers(FinalizeOptions::copy_only(), InvertedListFormatVersion::V2, 128)]
+    #[case::different_blocks(FinalizeOptions::copy_only(), InvertedListFormatVersion::V3, 256)]
+    #[tokio::test]
+    async fn test_staged_finalize_rejects_mixed_posting_formats(
+        #[case] options: FinalizeOptions,
+        #[case] worker_version: InvertedListFormatVersion,
+        #[case] worker_block_size: usize,
+    ) -> Result<()> {
+        let root = TempDir::default();
+        let object_store = Arc::new(ObjectStore::local());
+        let store = Arc::new(LanceIndexStore::new(
+            object_store.clone(),
+            root.obj_path(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        for (fragment, version, block_size) in [
+            (0, InvertedListFormatVersion::V3, 128),
+            (1, worker_version, worker_block_size),
+        ] {
+            let fragment_mask = u64::from(RowAddress::new_from_parts(fragment, 0));
+            let batch = make_doc_batch("hello", fragment_mask);
+            let input = RecordBatchStreamAdapter::new(batch.schema(), stream::iter([Ok(batch)]));
+            InvertedIndexBuilder::new_with_fragment_mask(
+                consolidation_params()
+                    .with_position(false)
+                    .num_workers(1)
+                    .block_size(block_size)?
+                    .format_version(version),
+                Some(fragment_mask),
+            )
+            .update(Box::pin(input), store.as_ref(), None)
+            .await?;
+        }
+        let err = merge_index_files_with_options(
+            object_store.as_ref(),
+            &root.obj_path(),
+            store,
+            options,
+            noop_progress(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::Index { .. }), "{err}");
+        assert!(
+            err.to_string()
+                .contains("inconsistent staged FTS posting format"),
+            "{err}"
+        );
+        assert!(
+            !object_store
+                .exists(&root.obj_path().join(METADATA_FILE))
+                .await?
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_consolidate_group_splits_on_decoded_memory_guard() -> Result<()> {
         let corpus = consolidation_corpus(3, 5);
@@ -8007,6 +8539,7 @@ mod tests {
             &budget,
             1,
             staged.token_set_format,
+            staged.format_version,
             &file_progress,
             ConsolidationSource::Stored(&store_dyn, PartitionWriteTarget::Staged),
         )

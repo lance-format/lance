@@ -36,10 +36,10 @@ mod phrase;
 mod posting;
 
 pub(super) use bounds::{
-    CompetitiveFloorMode, outward_f32_upper_bound, score_sum_cannot_compete,
+    CompetitiveFloorMode, outward_f32_upper_bound, score_sum_upper_bound,
     score_sum_upper_bound_factor,
 };
-pub(super) use cursor::WandCursor;
+pub(super) use cursor::{SingleTermCursor, WandCursor};
 pub use doc_source::DocCandidate;
 // The pre-split `wand::` paths for these two stay valid (issue #10060) even
 // though only `doc_source` itself and the tests name them, so a plain lib build
@@ -158,10 +158,7 @@ struct HeadPosting {
 
 impl HeadPosting {
     fn new(posting: Box<PostingIterator>) -> Self {
-        let doc_id = posting
-            .doc()
-            .map(|doc| doc.doc_id())
-            .unwrap_or(TERMINATED_DOC_ID);
+        let doc_id = posting.current_doc_id().unwrap_or(TERMINATED_DOC_ID);
         Self { doc_id, posting }
     }
 

@@ -1095,6 +1095,147 @@ async fn test_optimize_reports_segment_open_errors(
     }
 }
 
+#[tokio::test]
+async fn fm_optimize_under_tagged_history_preserves_usable_coverage() {
+    let mut dataset = gen_batch()
+        .col("i", array::step::<Int32Type>())
+        .col(
+            "text",
+            array::cycle_utf8_literals(&["hello world", "lance"]),
+        )
+        .into_ram_dataset(FragmentCount(4), FragmentRowCount(2))
+        .await
+        .unwrap();
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::Fm,
+            Some("text_idx".into()),
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::Fm),
+            false,
+        )
+        .await
+        .unwrap();
+    dataset
+        .apply_commit(
+            Transaction::new(
+                dataset.manifest.version,
+                Operation::ReserveFragments { num_fragments: 2 },
+                None,
+            ),
+            &Default::default(),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+    let old_fragments = dataset.fragments()[..2].to_vec();
+    let (transition, new_fragments) = prepare_partition(&dataset, &[0, 1], 4).await;
+    let frag_reuse_index = Some(
+        frag_reuse_entry_appending(&dataset, vec![transition])
+            .await
+            .unwrap(),
+    );
+    dataset
+        .apply_commit(
+            Transaction::new(
+                dataset.manifest.version,
+                Operation::Rewrite {
+                    groups: vec![RewriteGroup {
+                        old_fragments,
+                        new_fragments,
+                    }],
+                    rewritten_indices: vec![],
+                    frag_reuse_index,
+                },
+                None,
+            ),
+            &Default::default(),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+
+    let before = dataset.load_indices_by_name("text_idx").await.unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(
+        before[0].fragment_bitmap,
+        Some(RoaringBitmap::from_iter([2, 3]))
+    );
+    assert_eq!(
+        segment_coverage_reason(&dataset, &before[0]).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        dataset.unindexed_fragments("text_idx").await.unwrap().len(),
+        2
+    );
+
+    // Repeated maintenance must keep the directly readable segment rather than
+    // replace it with one the reader excludes for covering destinations 4 and 5.
+    for _ in 0..2 {
+        dataset
+            .optimize_indices(&OptimizeOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            dataset.load_indices_by_name("text_idx").await.unwrap(),
+            before
+        );
+        assert_eq!(
+            dataset.unindexed_fragments("text_idx").await.unwrap().len(),
+            2
+        );
+        dataset.index_statistics("text_idx").await.unwrap();
+    }
+
+    let plan = crate::index::optimize::plan_optimize_indices(&dataset, &OptimizeOptions::default())
+        .await
+        .unwrap();
+    assert!(plan.tasks.is_empty());
+    assert!(plan.merges.is_empty());
+
+    let error = dataset
+        .optimize_indices(&OptimizeOptions::default().index_names(vec!["text_idx".into()]))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+    assert!(
+        error.to_string().contains("cannot be translated"),
+        "{error}"
+    );
+
+    // Retaining history must not block a rebuild once its destinations are gone.
+    dataset.delete("i < 4").await.unwrap();
+    assert!(
+        dataset
+            .load_indices()
+            .await
+            .unwrap()
+            .iter()
+            .any(lance_table::system_index::frag_reuse::metadata::is_tagged)
+    );
+    let appended = gen_batch()
+        .col("i", array::step::<Int32Type>())
+        .col(
+            "text",
+            array::cycle_utf8_literals(&["hello world", "lance"]),
+        )
+        .into_reader_rows(RowCount::from(2), BatchCount::from(1));
+    dataset.append(appended, None).await.unwrap();
+    dataset
+        .optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap();
+    assert!(
+        dataset
+            .unindexed_fragments("text_idx")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    dataset.index_statistics("text_idx").await.unwrap();
+}
+
 #[rstest]
 #[case::unsupported(false, MissingCoverageReason::Unsupported)]
 #[case::withdrawn(false, MissingCoverageReason::Withdrawn)]
@@ -1497,7 +1638,13 @@ async fn test_optimize_skips_an_index_with_an_unavailable_tokenizer(
     let details = if has_manifest_tokenizer {
         InvertedIndexDetails::try_from(&params).unwrap()
     } else {
-        InvertedIndexDetails::default()
+        // Model details that carry no tokenizer configuration -- the case
+        // under test -- while still recording the posting format, which every
+        // writer of this segment's index_version does.
+        InvertedIndexDetails {
+            posting_format_version: Some(params.resolved_format_version().index_version()),
+            ..Default::default()
+        }
     };
     segment.index_details = Some(Arc::new(prost_types::Any::from_msg(&details).unwrap()));
     dataset

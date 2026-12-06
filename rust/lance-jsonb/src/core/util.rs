@@ -5,6 +5,8 @@
 
 use core::ops::Range;
 use std::borrow::Cow;
+#[cfg(test)]
+use std::cell::Cell;
 use std::io::Write;
 
 use byteorder::BigEndian;
@@ -29,6 +31,11 @@ use crate::extension::TimestampTz;
 use crate::number::Decimal64;
 use crate::number::Decimal128;
 use crate::number::Decimal256;
+
+#[cfg(test)]
+thread_local! {
+    static JENTRY_READ_COUNT: Cell<usize> = const { Cell::new(0) };
+}
 
 impl<'a> JsonbItem<'a> {
     pub(crate) fn from_raw_jsonb(raw_jsonb: RawJsonb<'a>) -> Result<Self> {
@@ -59,6 +66,38 @@ impl<'a> JsonbItem<'a> {
 }
 
 impl<'a> RawJsonb<'a> {
+    /// Check the root framing of a JSONB value.
+    ///
+    /// This distinguishes encoded JSONB from JSON text without walking the
+    /// entries. Decoders still check the payloads they read.
+    ///
+    /// ```
+    /// use lance_jsonb::{OwnedJsonb, RawJsonb};
+    ///
+    /// let value: OwnedJsonb = r#"{"n":1}"#.parse().unwrap();
+    /// assert!(value.as_raw().check_root_header().is_ok());
+    /// assert!(RawJsonb::new(b"12345678").check_root_header().is_err());
+    /// ```
+    pub fn check_root_header(&self) -> Result<()> {
+        let (header_type, count) = self.read_header(0)?;
+        match header_type {
+            SCALAR_CONTAINER_TAG => self.read_scalar_payload(count).map(|_| ()),
+            ARRAY_CONTAINER_TAG if self.entry_count_fits(0, count) => Ok(()),
+            OBJECT_CONTAINER_TAG if self.entry_count_fits(0, 2 * count) => {
+                // '[' can look like the start of an object header. The first
+                // key entry of a nonempty object starts with a control byte
+                // that cannot appear in JSON text.
+                if self.data.starts_with(b"[")
+                    && self.read_u32(4)? & (JENTRY_IS_OFF_FLAG | JENTRY_TYPE_MASK) != STRING_TAG
+                {
+                    return Err(Error::InvalidJsonb);
+                }
+                Ok(())
+            }
+            _ => Err(Error::InvalidJsonb),
+        }
+    }
+
     /// Returns the type information of a JSONB data item
     ///
     /// # Returns
@@ -173,8 +212,21 @@ impl<'a> RawJsonb<'a> {
         Ok((header_type, header_len as usize))
     }
 
+    /// Whether `count` entries fit in the bytes after the 4-byte header at
+    /// `index`: every entry needs at least one 4-byte jentry.
+    pub(super) fn entry_count_fits(&self, index: usize, count: usize) -> bool {
+        count <= self.data.len().saturating_sub(index + 4) / 4
+    }
+
+    #[cfg(test)]
+    pub(crate) fn jentry_read_count() -> usize {
+        JENTRY_READ_COUNT.get()
+    }
+
     pub(super) fn read_jentry(&self, index: usize) -> Result<JEntry> {
         let jentry_encoded = self.read_u32(index)?;
+        #[cfg(test)]
+        JENTRY_READ_COUNT.with(|count| count.set(count.get() + 1));
         let jentry = JEntry::decode_jentry(jentry_encoded);
         Ok(jentry)
     }
@@ -191,6 +243,26 @@ impl<'a> RawJsonb<'a> {
         };
         let data = self.slice(range)?;
         Ok((jentry, data))
+    }
+
+    pub(super) fn read_scalar_payload(&self, header_len: usize) -> Result<(JEntry, &'a [u8])> {
+        // Scalar headers carry no count. In particular, a text document
+        // starting with a space, double quote or digit is not such a header.
+        if header_len != 0 {
+            return Err(Error::InvalidJsonb);
+        }
+        let jentry = self.read_jentry(4)?;
+        let payload = self.data.get(8..).ok_or(Error::InvalidJsonb)?;
+        let valid_length = match jentry.type_code {
+            NULL_TAG | TRUE_TAG | FALSE_TAG => payload.is_empty(),
+            NUMBER_TAG | EXTENSION_TAG => !payload.is_empty(),
+            STRING_TAG => true,
+            _ => false,
+        };
+        if payload.len() != jentry.length as usize || !valid_length {
+            return Err(Error::InvalidJsonb);
+        }
+        Ok((jentry, payload))
     }
 
     pub(super) fn read_u32(&self, idx: usize) -> Result<u32> {
@@ -371,16 +443,13 @@ impl Number {
 
     #[inline]
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
-        let mut len = bytes.len();
-        assert!(len > 0);
-        len -= 1;
-
-        let ty = bytes[0];
+        let (&ty, payload) = bytes.split_first().ok_or(Error::InvalidJsonbNumber)?;
+        let len = payload.len();
         let num = match ty {
-            NUMBER_ZERO => Self::UInt64(0),
-            NUMBER_NAN => Self::Float64(f64::NAN),
-            NUMBER_INF => Self::Float64(f64::INFINITY),
-            NUMBER_NEG_INF => Self::Float64(f64::NEG_INFINITY),
+            NUMBER_ZERO if len == 0 => Self::UInt64(0),
+            NUMBER_NAN if len == 0 => Self::Float64(f64::NAN),
+            NUMBER_INF if len == 0 => Self::Float64(f64::INFINITY),
+            NUMBER_NEG_INF if len == 0 => Self::Float64(f64::NEG_INFINITY),
             NUMBER_INT => match len {
                 1 => Self::Int64(i8::from_be_bytes(bytes[1..].try_into().unwrap()) as i64),
                 2 => Self::Int64(i16::from_be_bytes(bytes[1..].try_into().unwrap()) as i64),
@@ -399,7 +468,9 @@ impl Number {
                     return Err(Error::InvalidJsonbNumber);
                 }
             },
-            NUMBER_FLOAT => Self::Float64(f64::from_be_bytes(bytes[1..].try_into().unwrap())),
+            NUMBER_FLOAT => Self::Float64(f64::from_be_bytes(
+                payload.try_into().map_err(|_| Error::InvalidJsonbNumber)?,
+            )),
             NUMBER_DECIMAL => match len {
                 9 => {
                     let value = i64::from_be_bytes(bytes[1..9].try_into().unwrap());
@@ -483,16 +554,10 @@ impl ExtensionValue<'_> {
 
     #[inline]
     pub(crate) fn decode(bytes: &[u8]) -> Result<ExtensionValue<'_>> {
-        let mut len = bytes.len();
-        assert!(len > 0);
-        len -= 1;
-
-        let ty = bytes[0];
+        let (&ty, payload) = bytes.split_first().ok_or(Error::InvalidJsonbExtension)?;
+        let len = payload.len();
         let val = match ty {
-            EXTENSION_BINARY => {
-                let v = &bytes[1..len + 1];
-                ExtensionValue::Binary(v)
-            }
+            EXTENSION_BINARY => ExtensionValue::Binary(payload),
             EXTENSION_DATE => {
                 if len != 4 {
                     return Err(Error::InvalidJsonbNumber);
@@ -553,7 +618,9 @@ pub(super) fn jentry_to_jsonb_item(jentry: JEntry, data: &[u8]) -> Result<JsonbI
         STRING_TAG => JsonbItem::String(Cow::Borrowed(std::str::from_utf8(data)?)),
         EXTENSION_TAG => JsonbItem::Extension(ExtensionItem::Raw(data)),
         CONTAINER_TAG => JsonbItem::Raw(RawJsonb::new(data)),
-        _ => unreachable!(),
+        // The three type bits name seven kinds; the eighth code is malformed
+        // input, reported like the sibling decoders do.
+        _ => return Err(Error::InvalidJsonb),
     };
     Ok(item)
 }

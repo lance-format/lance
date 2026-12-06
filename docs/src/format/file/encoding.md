@@ -365,6 +365,9 @@ u32 mini-block and full-zip physical grammars. Their dense level metadata lives 
 or `DenseZipLevels`; these messages must be absent with sparse structure. Compression descriptors,
 including generic variable-width offsets, follow the 2.3 compression grammar.
 
+When chunks share a page dictionary, `ChunkedValues.dictionary` contains its item `compression`
+and positive item count `num_items`. Otherwise the field is absent.
+
 A materialized leaf position is valid in every ancestor layer and in the terminal validity layer.
 Null structs and fixed-size lists exclude all their child positions. Readers derive this set from
 structure, without an additional stored leaf-position map. Sparse zipped values follow these
@@ -412,6 +415,10 @@ packed structs can compose with sparse structure. Codec selection is a writer po
 
 ```protobuf
 %%% proto.message.ChunkedValues %%%
+```
+
+```protobuf
+%%% proto.message.ChunkedDictionary %%%
 ```
 
 ```protobuf
@@ -499,8 +506,8 @@ The innermost descriptor uses one of these leaf codecs:
 - `Constant` with absent `value` represents all-null children of the last described layer and uses
   zero leaf buffers. An all-null child can itself be a fixed-size list.
 - `OutOfLineBitpacking` uses one buffer of 1024-item FastLanes blocks over the flattened chunk.
-  Blocks run across fixed-size list rows within the chunk. Its `values` is a `Flat` width descriptor
-  with absent `data` and a width no greater than the original 8-, 16-, 32-, or 64-bit width. The final
+  Blocks run across fixed-size list rows within the chunk. Its `compressed_bits_per_value` is
+  at most the original 8-, 16-, 32-, or 64-bit width. The final
   partial block can be raw or padded to 1024 items and packed. Its byte length selects the
   representation, with equal lengths interpreted as raw.
 - `InlineBitpacking` with absent `values` uses one buffer. It consists of `ceil(N * D / 1024)`
@@ -512,7 +519,7 @@ The innermost descriptor uses one of these leaf codecs:
   segment.
 - `Rle` uses the mini-block run values and run lengths buffers, in that order, with the existing
   fixed-width child grammar.
-- `ByteStreamSplit` uses one buffer and wraps plain `Flat` of 32 or 64 bits.
+- `ByteStreamSplit` uses one buffer. Its `bits_per_value` is 32 or 64.
 - `Alp` uses four buffers for 32- or 64-bit floating-point items. All chunks share the page's ALP
   descriptor and buffer count. The codec decodes the flattened chunk count, and exception positions
   are 16-bit indices into that flattened chunk.
@@ -975,8 +982,10 @@ header, and readers return no values without reading it. `InlineBitpacking.value
 header above the uncompressed width and a packed block of any other length. Lance writers set `w` to the uncompressed
 width minus the leading zero bits of the bitwise OR of the chunk's values.
 
-An `OutOfLineBitpacking` payload of `n` values packs every block at one width: `w` is the `bits_per_value` of its
-`values` encoding, which must be `Flat` with no buffer compression. `w` is from 0 to the uncompressed width, which is
+An `OutOfLineBitpacking` payload of `n` values packs every block at one width `w`. Lance 2.3 stores `w` in
+`compressed_bits_per_value`. Writers must set this field even when `w = 0`, and readers reject a missing width.
+Lance 2.1 and 2.2 store it in `values.flat.bits_per_value` with no buffer compression.
+`w` is from 0 to the uncompressed width, which is
 0 to 128 for 128-bit values. Inside a [generic unsigned block](#generic-unsigned-blocks), which only holds `u32` or
 `u64` values, `w` is from 1 to the uncompressed width minus 1. The payload is `n / 1024` (rounded down) packed blocks
 back to back with no headers, followed by the remaining `t` values, if any. The tail is either zero-padded to 1024
@@ -1057,6 +1066,9 @@ should apply run-length encoding we look at the number of runs divided by the nu
 below a threshold (by default 0.5) then we apply run-length encoding.
 
 ### Byte Stream Split (BSS)
+
+Lance 2.3 stores the 32- or 64-bit input width in `ByteStreamSplit.bits_per_value`.
+Lance 2.1 and 2.2 store it in `values.flat.bits_per_value` with no buffer compression.
 
 Byte stream split is a compression technique that splits multi-byte values by byte position, creating separate streams
 for each byte position across all values. This is a rudimentary and simple form of translating floating point values

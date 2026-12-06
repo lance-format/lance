@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use crate::arrow_compat::{widen_stream_for_java, widened_schema};
 use crate::blocking_dataset::{BlockingDataset, NATIVE_DATASET};
 use crate::blocking_scanner::{ScannerOptions, build_scanner_with_options};
 use crate::dispatcher::{DISPATCHER, DispatcherMessage};
@@ -11,7 +12,7 @@ use crate::task_tracker::{TASK_TRACKER, TaskInfo};
 use crate::{RT, block_on};
 use arrow::ffi::FFI_ArrowSchema;
 use jni::JNIEnv;
-use jni::objects::JObject;
+use jni::objects::{JObject, JString};
 use jni::sys::{jboolean, jlong};
 use lance::dataset::scanner::Scanner;
 use lance_io::ffi::to_ffi_arrow_array_stream;
@@ -102,7 +103,10 @@ impl AsyncScanner {
             let result = match scanner.try_into_stream().await {
                 Ok(stream) => {
                     // Convert to FFI pointer
-                    match to_ffi_arrow_array_stream(stream, RT.handle().clone()) {
+                    match to_ffi_arrow_array_stream(
+                        widen_stream_for_java(stream),
+                        RT.handle().clone(),
+                    ) {
                         Ok(ffi_stream) => {
                             let ptr = Box::into_raw(Box::new(ffi_stream)) as i64;
                             Ok(ptr)
@@ -189,6 +193,7 @@ pub extern "system" fn Java_org_lance_ipc_AsyncScanner_createAsyncScanner<'local
     offset_obj: JObject<'local>,
     query_obj: JObject<'local>,
     fts_query_obj: JObject<'local>,
+    fts_index_name_obj: JObject<'local>,
     prefilter: jboolean,
     with_row_id: jboolean,
     with_row_address: jboolean,
@@ -199,6 +204,7 @@ pub extern "system" fn Java_org_lance_ipc_AsyncScanner_createAsyncScanner<'local
     column_orderings: JObject<'local>,
     use_scalar_index: jboolean,
     ignored_scalar_indices_obj: JObject<'local>,
+    ordered_index: JString<'local>,
     fast_search: jboolean,
     substrait_aggregate_obj: JObject<'local>,
     include_deleted_rows: jboolean,
@@ -223,6 +229,7 @@ pub extern "system" fn Java_org_lance_ipc_AsyncScanner_createAsyncScanner<'local
             offset_obj,
             query_obj,
             fts_query_obj,
+            fts_index_name_obj,
             prefilter,
             with_row_id,
             with_row_address,
@@ -233,6 +240,7 @@ pub extern "system" fn Java_org_lance_ipc_AsyncScanner_createAsyncScanner<'local
             column_orderings,
             use_scalar_index,
             ignored_scalar_indices_obj,
+            ordered_index,
             fast_search,
             substrait_aggregate_obj,
             include_deleted_rows,
@@ -259,6 +267,7 @@ fn inner_create_async_scanner<'local>(
     offset_obj: JObject<'local>,
     query_obj: JObject<'local>,
     fts_query_obj: JObject<'local>,
+    fts_index_name_obj: JObject<'local>,
     prefilter: jboolean,
     with_row_id: jboolean,
     with_row_address: jboolean,
@@ -269,6 +278,7 @@ fn inner_create_async_scanner<'local>(
     column_orderings: JObject<'local>,
     use_scalar_index: jboolean,
     ignored_scalar_indices_obj: JObject<'local>,
+    ordered_index: JString<'local>,
     fast_search: jboolean,
     substrait_aggregate_obj: JObject<'local>,
     include_deleted_rows: jboolean,
@@ -294,6 +304,7 @@ fn inner_create_async_scanner<'local>(
         offset_obj,
         query_obj,
         fts_query_obj,
+        fts_index_name_obj,
         prefilter,
         with_row_id,
         with_row_address,
@@ -304,6 +315,7 @@ fn inner_create_async_scanner<'local>(
         column_orderings,
         use_scalar_index,
         ignored_scalar_indices_obj,
+        ordered_index,
         fast_search,
         substrait_aggregate_obj,
         include_deleted_rows,
@@ -394,6 +406,8 @@ fn inner_import_async_ffi_schema(
         unsafe { env.get_rust_field::<_, _, AsyncScanner>(j_scanner, NATIVE_ASYNC_SCANNER)? };
 
     let schema = block_on(scanner_guard.inner.schema())?;
+    // Describes the scan stream, so it carries the same widening.
+    let schema = widened_schema(&schema).unwrap_or(schema);
     let ffi_schema = FFI_ArrowSchema::try_from(&*schema)?;
     unsafe { std::ptr::write_unaligned(schema_addr as *mut FFI_ArrowSchema, ffi_schema) }
     Ok(())

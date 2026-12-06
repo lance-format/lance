@@ -3,10 +3,14 @@
 
 //! Sparse structure composed with independently scheduled value storage.
 
+use super::super::structural_encoder::{FixedSizeListLayouts, FixedSizeListPage};
 use super::*;
-use crate::compression::PlanarDecompressionStrategy;
-use crate::format::pb23;
+use crate::compression::{PlanarDecompressionStrategy, VariableWidthOffsets};
+use crate::data::VariableWidthBlock;
+use crate::decoder::VariablePageDecodePlan;
+use crate::format::{pb23, planar::sparse_values_from_execution};
 use arrow_array::new_null_array;
+use arrow_buffer::ArrowNativeType;
 use arrow_data::transform::MutableArrayData;
 
 fn gather_materialized_values(
@@ -91,6 +95,112 @@ fn compact_variable_offsets(
     let mut data = DataBlock::VariableWidth(data);
     data.compute_stat();
     Ok(Some(data))
+}
+
+fn scatter_variable_offsets<T: ArrowNativeType>(
+    compact_offsets: &[T],
+    num_non_null: usize,
+    positions: &SparsePositionPlan,
+    slots: usize,
+    out_offsets: &mut Vec<T>,
+) -> Result<()> {
+    if compact_offsets.len() < num_non_null + 1 {
+        return Err(Error::invalid_input(
+            "Variable-width offset buffer is shorter than decoded value count",
+        ));
+    }
+    let mut output_offset = 0usize;
+    let mut value_offset = 0usize;
+    let mut current_offset = compact_offsets[0];
+    for range in positions_as_ranges(positions)? {
+        let start = usize_from_u64(range.start, "restored slot start")?;
+        let end = usize_from_u64(range.end, "restored slot end")?;
+        if end > slots || start < output_offset {
+            return Err(Error::invalid_input(
+                "Materialized ranges exceed or overlap leaf slots",
+            ));
+        }
+        let count = end - start;
+        if count > num_non_null - value_offset {
+            return Err(Error::invalid_input(
+                "Materialized range exceeds decoded values",
+            ));
+        }
+        out_offsets.resize(out_offsets.len() + (start - output_offset), current_offset);
+        let run_offsets = &compact_offsets[value_offset + 1..value_offset + 1 + count];
+        out_offsets.extend_from_slice(run_offsets);
+        if let Some(&last) = run_offsets.last() {
+            current_offset = last;
+        }
+        output_offset = end;
+        value_offset += count;
+    }
+    if value_offset != num_non_null {
+        return Err(Error::invalid_input(
+            "Decoded values exceed materialized ranges",
+        ));
+    }
+    out_offsets.resize(out_offsets.len() + (slots - output_offset), current_offset);
+    Ok(())
+}
+
+/// Expand compact non-null variable-width offsets across sparse `slots` without copying payload bytes.
+fn restore_variable_width_slots(
+    var_block: VariableWidthBlock,
+    positions: &SparsePositionPlan,
+    slots: usize,
+) -> Result<DataBlock> {
+    let num_non_null = usize_from_u64(var_block.num_values, "decoded variable value count")?;
+    let offsets = match var_block.bits_per_offset {
+        32 => {
+            let required_bytes = (num_non_null + 1)
+                .checked_mul(std::mem::size_of::<i32>())
+                .ok_or_else(|| Error::invalid_input("Variable offset byte count overflows"))?;
+            if var_block.offsets.len() < required_bytes {
+                return Err(Error::invalid_input(
+                    "Variable-width offsets buffer is shorter than expected",
+                ));
+            }
+            let src = var_block
+                .offsets
+                .slice_with_length(0, required_bytes)
+                .borrow_to_typed_slice::<i32>();
+            let mut out = Vec::with_capacity(slots + 1);
+            out.push(src[0]);
+            scatter_variable_offsets(src.as_ref(), num_non_null, positions, slots, &mut out)?;
+            LanceBuffer::reinterpret_vec(out)
+        }
+        64 => {
+            let required_bytes = (num_non_null + 1)
+                .checked_mul(std::mem::size_of::<i64>())
+                .ok_or_else(|| Error::invalid_input("Variable offset byte count overflows"))?;
+            if var_block.offsets.len() < required_bytes {
+                return Err(Error::invalid_input(
+                    "Variable-width offsets buffer is shorter than expected",
+                ));
+            }
+            let src = var_block
+                .offsets
+                .slice_with_length(0, required_bytes)
+                .borrow_to_typed_slice::<i64>();
+            let mut out = Vec::with_capacity(slots + 1);
+            out.push(src[0]);
+            scatter_variable_offsets(src.as_ref(), num_non_null, positions, slots, &mut out)?;
+            LanceBuffer::reinterpret_vec(out)
+        }
+        other => {
+            return Err(Error::invalid_input(format!(
+                "Unsupported variable-width offset bit width: {other}"
+            )));
+        }
+    };
+    Ok(DataBlock::VariableWidth(VariableWidthBlock {
+        data: var_block.data,
+        offsets,
+        bits_per_offset: var_block.bits_per_offset,
+        num_values: slots as u64,
+        block_info: BlockInfo::new(),
+    }))
 }
 
 fn restore_leaf_slots(
@@ -273,15 +383,24 @@ pub(in crate::encodings::logical::primitive) fn encode(
         PrimitiveStructuralEncoder::find_constant_scalar(&arrays, Some(&validity))?
             .and_then(|scalar| lance_arrow::scalar::try_inline_value(&scalar))
     };
-    let wide_fixed = super::super::planar::fixed_width_bytes(&ctx.field.data_type())
-        .is_some_and(|width| width >= 256);
+    let data_type = ctx.field.data_type();
+    let wide_fixed =
+        super::super::planar::fixed_width_bytes(&data_type).is_some_and(|width| width >= 256);
+    let is_fsl = matches!(data_type, DataType::FixedSizeList(_, _));
+    let build_block = |arrays: &[ArrayRef], num_values| {
+        if is_fsl {
+            DataBlock::from_arrays_with_deferred_bit_width(arrays, num_values)
+        } else {
+            DataBlock::from_arrays(arrays, num_values)
+        }
+    };
     // Avoid materializing wide tensor pages for a probe with too few valid rows.
-    let probe_vectors = matches!(ctx.field.data_type(), DataType::FixedSizeList(_, _))
-        && positions.len() >= PrimitiveStructuralEncoder::dictionary_min_values();
+    let probe_vectors =
+        is_fsl && positions.len() >= PrimitiveStructuralEncoder::dictionary_min_values();
     let data = if (wide_fixed && !probe_vectors) || scalar.is_some() || positions.is_empty() {
         None
     } else {
-        let data = DataBlock::from_arrays(&arrays, plan.num_visible_items);
+        let data = build_block(&arrays, plan.num_visible_items);
         Some(match data {
             DataBlock::AllNull(_) => data,
             other => other.remove_outer_validity(),
@@ -326,87 +445,121 @@ pub(in crate::encodings::logical::primitive) fn encode(
         let (indices, items) =
             dictionary.ok_or_else(|| Error::internal("Missing indexed dictionary"))?;
         super::dictionary::encode(ctx, indices, items, compression.as_ref(), row_number)?
-    } else if dictionary.is_some()
-        || data.as_ref().is_some_and(|data| {
+    } else {
+        let flat_is_chunked = data.as_ref().is_some_and(|data| {
             (PrimitiveStructuralEncoder::is_narrow(data)
                 && !matches!(data, DataBlock::Struct(s) if s.has_variable_width_child()))
                 || matches!(data, DataBlock::Dictionary(_))
-        })
-    {
-        let data = data.ok_or_else(|| Error::internal("Chunked planar values are missing"))?;
-        let (data, dictionary) = if let Some((indices, dictionary)) = dictionary {
-            (indices, Some(dictionary))
-        } else if let DataBlock::Dictionary(dictionary) = data {
-            let (mut indices, values) = dictionary.into_parts();
-            indices.compute_stat();
-            (indices, Some(values))
-        } else {
-            (data, None)
-        };
-        let encoded = PrimitiveStructuralEncoder::encode_miniblock(
-            ctx.column_idx,
-            &ctx.field,
-            compression.as_ref(),
-            data,
-            SerializedRepDefs::new(None, None, vec![DefinitionInterpretation::AllValidItem]),
+        });
+        let repdef = SerializedRepDefs::empty(vec![DefinitionInterpretation::AllValidItem]);
+        let bitpack =
+            cfg!(feature = "bitpacking") && compression.default_integer_fsl_bitpacking(&ctx.field);
+        let list_page = FixedSizeListPage {
+            column_idx: ctx.column_idx,
+            field: &ctx.field,
+            strategy: compression.as_ref(),
+            repdef: &repdef,
             row_number,
-            dictionary,
-            plan.num_visible_items,
-            MiniblockChunkSize::U32,
-        )?;
+            num_rows,
+            buffer_alignment: ctx.buffer_alignment,
+            layouts: FixedSizeListLayouts::Auto { flat_is_chunked },
+            is_sparse: true,
+        };
+        let has_omitted_slots = positions.len() != plan.num_visible_items;
+        // The wide Auto layout uses compact values whenever it omits slots.
+        let allows_chunked = list_page.allows_chunked_candidates(has_omitted_slots);
+        let try_leaf_codecs = allows_chunked
+            && matches!(&data, Some(DataBlock::FixedSizeList(_)))
+            && compression
+                .fixed_size_list_miniblock_params(&ctx.field)
+                .is_some();
+        let (list_page, compact) = if dictionary.is_none() && (bitpack || try_leaf_codecs) {
+            let all_slots;
+            let slots = if !allows_chunked {
+                None
+            } else if let Some(data) = data.as_ref() {
+                Some(data)
+            } else {
+                all_slots = build_block(&arrays, plan.num_visible_items).remove_outer_validity();
+                Some(&all_slots)
+            };
+            let validity = if bitpack && allows_chunked && has_omitted_slots {
+                let mut validity = BooleanBufferBuilder::new(usize_from_u64(
+                    plan.num_visible_items,
+                    "FSL terminal slots",
+                )?);
+                SparseValiditySet {
+                    meaning: SparseValidityMeaning::ValidPositions,
+                    positions: positions.clone(),
+                }
+                .append_to(&mut validity, plan.num_visible_items)?;
+                Some(validity.finish())
+            } else {
+                None
+            };
+            let compact = if has_omitted_slots && bitpack {
+                let materialized = gather_materialized_values(&arrays, &positions)?;
+                Some(build_block(&[materialized], positions.len()).remove_outer_validity())
+            } else {
+                None
+            };
+            let list_page = list_page.try_encode(slots, compact.as_ref(), validity.as_ref())?;
+            (list_page, compact)
+        } else {
+            (None, None)
+        };
+
+        let encoded = if let Some(list_page) = list_page {
+            list_page
+        } else if dictionary.is_some() || flat_is_chunked {
+            let data = data.ok_or_else(|| Error::internal("Chunked planar values are missing"))?;
+            let (data, dictionary) = if let Some((indices, dictionary)) = dictionary {
+                (indices, Some(dictionary))
+            } else if let DataBlock::Dictionary(dictionary) = data {
+                let (mut indices, values) = dictionary.into_parts();
+                indices.compute_stat();
+                (indices, Some(values))
+            } else {
+                (data, None)
+            };
+            PrimitiveStructuralEncoder::encode_miniblock(
+                ctx.column_idx,
+                &ctx.field,
+                compression.as_ref(),
+                data,
+                repdef,
+                row_number,
+                dictionary,
+                plan.num_visible_items,
+                MiniblockChunkSize::U32,
+            )?
+        } else {
+            let compact = match data {
+                Some(DataBlock::VariableWidth(data)) => compact_variable_offsets(data, &positions)?,
+                _ => compact,
+            };
+            let data = if let Some(data) = compact {
+                data
+            } else {
+                let array = gather_materialized_values(&arrays, &positions)?;
+                build_block(&[array], positions.len()).remove_outer_validity()
+            };
+            PrimitiveStructuralEncoder::encode_full_zip(
+                ctx.column_idx,
+                &ctx.field,
+                compression.as_ref(),
+                data,
+                repdef,
+                row_number,
+                positions.len(),
+            )?
+        };
         let PageEncoding::Structural(layout) = encoded.description else {
             return Err(Error::internal(
-                "Chunked value encoder returned unexpected metadata",
+                "Sparse value encoder returned unexpected metadata",
             ));
         };
-        let planar = crate::format::planar::from_dense_execution(*layout)?;
-        let Some(pb23::ValuePlane {
-            codec: Some(pb23::value_plane::Codec::Chunked(mut values)),
-        }) = planar.values
-        else {
-            return Err(Error::internal(
-                "Chunked value encoder returned a different value plane",
-            ));
-        };
-        values.levels = None;
-        values.num_items = 0;
-        (pb23::value_plane::Codec::Chunked(values), encoded.data)
-    } else {
-        let compact = match data {
-            Some(DataBlock::VariableWidth(data)) => compact_variable_offsets(data, &positions)?,
-            _ => None,
-        };
-        let data = if let Some(data) = compact {
-            data
-        } else {
-            let array = gather_materialized_values(&arrays, &positions)?;
-            DataBlock::from(array).remove_outer_validity()
-        };
-        let encoded = PrimitiveStructuralEncoder::encode_full_zip(
-            ctx.column_idx,
-            &ctx.field,
-            compression.as_ref(),
-            data,
-            SerializedRepDefs::new(None, None, vec![DefinitionInterpretation::AllValidItem]),
-            row_number,
-            positions.len(),
-        )?;
-        let PageEncoding::Structural(layout) = encoded.description else {
-            return Err(Error::internal(
-                "Zipped encoder returned unexpected metadata",
-            ));
-        };
-        let planar = crate::format::planar::from_dense_execution(*layout)?;
-        let Some(pb23::ValuePlane {
-            codec: Some(pb23::value_plane::Codec::Zipped(mut values)),
-        }) = planar.values
-        else {
-            return Err(Error::internal(
-                "Zipped encoder returned a different value plane",
-            ));
-        };
-        values.levels = None;
-        (pb23::value_plane::Codec::Zipped(values), encoded.data)
+        (sparse_values_from_execution(*layout)?, encoded.data)
     };
     let structural = writer::encode_structural_plan(&plan)?;
     buffers.extend(structural.buffers);
@@ -574,26 +727,16 @@ impl PlanarSparseScheduler {
                         "Sparse chunked values contain dense level metadata",
                     ));
                 }
-                if v.compression.is_none() || v.dictionary.is_some() != (v.num_dictionary_items > 0)
-                {
-                    return Err(Error::invalid_input(
-                        "Sparse chunked value compression or dictionary is invalid",
-                    ));
-                }
+                // Sparse values carry no dense chunk levels, so no repetition index
+                // reads a Planar row count here.
                 ValueStorage::Chunked(MiniBlockScheduler::try_new(
                     buffers,
                     page.priority,
-                    leaf_slots,
-                    &metadata::MiniBlockLayout {
-                        value_compression: v.compression.clone(),
-                        dictionary: v.dictionary.clone(),
-                        num_dictionary_items: v.num_dictionary_items,
-                        num_buffers: v.num_buffers,
-                        num_items: leaf_slots,
-                        layers: vec![metadata::RepDefLayer::RepdefAllValidItem as i32],
-                        has_large_chunk: true,
-                        ..Default::default()
-                    },
+                    None,
+                    &v.miniblock_layout(
+                        vec![metadata::RepDefLayer::RepdefAllValidItem as i32],
+                        leaf_slots,
+                    )?,
                     decompressors,
                 )?)
             }
@@ -1147,6 +1290,14 @@ impl PlanarSparseTask {
                     repdef: RepDefUnraveler::new_sparse(self.plan),
                 });
             }
+            let data = match data {
+                DataBlock::Dictionary(dict)
+                    if !matches!(self.data_type, DataType::Dictionary(_, _)) =>
+                {
+                    dict.decode()?
+                }
+                other => other,
+            };
             if !data.is_nullable()
                 && super::super::planar::fixed_width_bytes(&self.data_type).is_some()
             {
@@ -1201,6 +1352,17 @@ impl PlanarSparseTask {
                     repdef: RepDefUnraveler::new_sparse(self.plan),
                 });
             }
+            if matches!(
+                self.data_type,
+                DataType::Binary | DataType::LargeBinary | DataType::Utf8 | DataType::LargeUtf8
+            ) && let DataBlock::VariableWidth(var_block) = data
+            {
+                let data = restore_variable_width_slots(var_block, &self.positions, slots)?;
+                return Ok(DecodedPage {
+                    data,
+                    repdef: RepDefUnraveler::new_sparse(self.plan),
+                });
+            }
             let array = make_array(data.into_arrow(self.data_type.clone(), true)?);
             restore_leaf_slots(array.as_ref(), &self.positions, slots)?
         };
@@ -1214,12 +1376,126 @@ impl PlanarSparseTask {
             repdef: RepDefUnraveler::new_sparse(self.plan),
         })
     }
+
+    fn decode_variable_into_checked(
+        self,
+        out_data: &mut Vec<u8>,
+        out_offsets: &mut VariableWidthOffsets,
+    ) -> Result<RepDefUnraveler> {
+        let slots = usize_from_u64(self.plan.num_visible_items, "decoded leaf slots")?;
+        if self.tasks.is_empty() {
+            match out_offsets {
+                VariableWidthOffsets::U32(offsets) => {
+                    let cur = u32::try_from(out_data.len()).map_err(|_| {
+                        Error::invalid_input("Variable-width output exceeds 32-bit offset capacity")
+                    })?;
+                    offsets.resize(offsets.len() + slots, cur);
+                }
+                VariableWidthOffsets::U64(offsets) => {
+                    offsets.resize(offsets.len() + slots, out_data.len() as u64);
+                }
+            }
+            return Ok(RepDefUnraveler::new_sparse(self.plan));
+        }
+
+        if self.positions.len() == self.plan.num_visible_items {
+            for task in self.tasks {
+                task.decode_variable_into(out_data, out_offsets)?;
+            }
+            return Ok(RepDefUnraveler::new_sparse(self.plan));
+        }
+
+        let num_non_null = usize_from_u64(self.positions.len(), "decoded variable value count")?;
+        match out_offsets {
+            VariableWidthOffsets::U32(offsets) => {
+                let start_offset = u32::try_from(out_data.len()).map_err(|_| {
+                    Error::invalid_input("Variable-width output exceeds 32-bit offset capacity")
+                })?;
+                let mut compact = Vec::with_capacity(num_non_null + 1);
+                compact.push(start_offset);
+                let mut child_offsets = VariableWidthOffsets::U32(compact);
+                for task in self.tasks {
+                    task.decode_variable_into(out_data, &mut child_offsets)?;
+                }
+                let VariableWidthOffsets::U32(compact) = child_offsets else {
+                    return Err(Error::internal("Unexpected variable offset width change"));
+                };
+                if compact.len() != num_non_null + 1 {
+                    return Err(Error::invalid_input("Decoded planar value count mismatch"));
+                }
+                scatter_variable_offsets(&compact, num_non_null, &self.positions, slots, offsets)?;
+            }
+            VariableWidthOffsets::U64(offsets) => {
+                let mut compact = Vec::with_capacity(num_non_null + 1);
+                compact.push(out_data.len() as u64);
+                let mut child_offsets = VariableWidthOffsets::U64(compact);
+                for task in self.tasks {
+                    task.decode_variable_into(out_data, &mut child_offsets)?;
+                }
+                let VariableWidthOffsets::U64(compact) = child_offsets else {
+                    return Err(Error::internal("Unexpected variable offset width change"));
+                };
+                if compact.len() != num_non_null + 1 {
+                    return Err(Error::invalid_input("Decoded planar value count mismatch"));
+                }
+                scatter_variable_offsets(&compact, num_non_null, &self.positions, slots, offsets)?;
+            }
+        }
+        Ok(RepDefUnraveler::new_sparse(self.plan))
+    }
 }
 
 impl DecodePageTask for PlanarSparseTask {
     fn decode(self: Box<Self>) -> Result<DecodedPage> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (*self).decode_checked()))
             .map_err(|_| Error::invalid_input("Malformed planar sparse value payload"))?
+    }
+
+    fn variable_decode_plan(&self) -> Option<VariablePageDecodePlan> {
+        if self.structural_projection.is_some() || self.scalar.is_some() {
+            return None;
+        }
+        let bits_per_offset = match self.data_type {
+            DataType::Binary | DataType::Utf8 => 32,
+            DataType::LargeBinary | DataType::LargeUtf8 => 64,
+            _ => return None,
+        };
+        if self.tasks.is_empty() {
+            if !self.positions.is_empty() {
+                return None;
+            }
+            return Some(VariablePageDecodePlan {
+                num_values: self.plan.num_visible_items,
+                decompressed_bytes: 0,
+                bits_per_offset,
+            });
+        }
+        let mut child_values = 0u64;
+        let mut decompressed_bytes = 0u64;
+        for task in &self.tasks {
+            let plan = task.variable_decode_plan()?;
+            if plan.bits_per_offset != bits_per_offset {
+                return None;
+            }
+            child_values = child_values.checked_add(plan.num_values)?;
+            decompressed_bytes = decompressed_bytes.checked_add(plan.decompressed_bytes)?;
+        }
+        if child_values != self.positions.len() {
+            return None;
+        }
+        Some(VariablePageDecodePlan {
+            num_values: self.plan.num_visible_items,
+            decompressed_bytes,
+            bits_per_offset,
+        })
+    }
+
+    fn decode_variable_into(
+        self: Box<Self>,
+        out_data: &mut Vec<u8>,
+        out_offsets: &mut VariableWidthOffsets,
+    ) -> Result<RepDefUnraveler> {
+        (*self).decode_variable_into_checked(out_data, out_offsets)
     }
 }
 
@@ -1284,6 +1560,8 @@ mod tests {
             encoding_metadata: Arc::new(HashMap::new()),
             is_simple_validity: true,
             has_repdef_info: true,
+            #[cfg(feature = "bitpacking")]
+            buffer_alignment: crate::encoder::MIN_PAGE_BUFFER_ALIGNMENT,
         };
         // Primitive leaf extraction already moved outer validity into the plan.
         let array = make_array(array.to_data().into_builder().nulls(None).build().unwrap());
@@ -1692,5 +1970,146 @@ mod tests {
         let error = initialize(&mut s, &io).await.err().unwrap();
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert!(error.to_string().contains("byte sum"));
+    }
+
+    #[rstest::rstest]
+    #[case::binary_32bit(false)]
+    #[case::large_binary_64bit(true)]
+    #[tokio::test]
+    async fn variable_decode_into_bridges_sparse_zipped_null_and_indexed_pages(
+        #[case] large: bool,
+    ) {
+        let to_array = |items: Vec<Option<Vec<u8>>>| -> ArrayRef {
+            if large {
+                Arc::new(arrow_array::LargeBinaryArray::from_opt_vec(
+                    items
+                        .iter()
+                        .map(|v| v.as_deref())
+                        .collect::<Vec<Option<&[u8]>>>(),
+                ))
+            } else {
+                Arc::new(arrow_array::BinaryArray::from_opt_vec(
+                    items
+                        .iter()
+                        .map(|v| v.as_deref())
+                        .collect::<Vec<Option<&[u8]>>>(),
+                ))
+            }
+        };
+
+        // Page 1: Sparse/Zipped (distinct >1 KiB payloads + an empty payload + nulls).
+        let p1_items: Vec<Option<Vec<u8>>> = (0..12)
+            .map(|i| match i % 4 {
+                0 => Some(vec![b'a' + i as u8; 2048]),
+                1 if i == 1 => Some(Vec::new()),
+                1 => Some(vec![b'k' + i as u8; 2048]),
+                _ => None,
+            })
+            .collect();
+        // Page 2: All-null sparse page (Codec::None).
+        let p2_items: Vec<Option<Vec<u8>>> = vec![None; 6];
+        // Page 3: Sparse/Indexed (~100 KiB dictionary of repeated >1 KiB payloads).
+        let p3_items: Vec<Option<Vec<u8>>> = (0..512)
+            .map(|i| {
+                (i % 7 != 0).then(|| format!("{:03}{}", i % 100, "x".repeat(1024)).into_bytes())
+            })
+            .collect();
+
+        let expected_pages = [to_array(p1_items), to_array(p2_items), to_array(p3_items)];
+        let mut page_tasks = Vec::new();
+        for (idx, expected) in expected_pages.iter().enumerate() {
+            let len = expected.len() as u64;
+            let (p_info, field, recorder) = page(expected.clone(), flat_plan(expected), len);
+            let PageEncoding::Planar(layout) = &p_info.encoding else {
+                unreachable!()
+            };
+            match (idx, layout.values.as_ref().unwrap().codec.as_ref().unwrap()) {
+                (0, pb23::value_plane::Codec::Zipped(_))
+                | (1, pb23::value_plane::Codec::None(_))
+                | (2, pb23::value_plane::Codec::Indexed(_)) => {}
+                (idx, other) => panic!("unexpected codec on page {idx}: {other:?}"),
+            }
+            let io: Arc<dyn EncodingsIo> = recorder;
+            let mut s = scheduler(&p_info, &field).unwrap();
+            initialize(&mut s, &io).await.unwrap();
+
+            // Verify single-page decode (`restore_variable_width_slots`) matches.
+            let single = read(&s, &io, 0..len).await.unwrap();
+            let mut single_repdef =
+                crate::repdef::CompositeRepDefUnraveler::new(vec![single.repdef]);
+            let validity = single_repdef.unravel_validity(len as usize).unwrap();
+            let single_arr = make_array(
+                single
+                    .data
+                    .into_arrow(expected.data_type().clone(), true)
+                    .unwrap()
+                    .into_builder()
+                    .nulls(validity)
+                    .build()
+                    .unwrap(),
+            );
+            assert_eq!(&single_arr, expected);
+
+            // Schedule again for multi-page `decode_variable_into` bridging.
+            let mut scheduled = s.schedule_ranges(&[0..len], &io).unwrap();
+            let mut dec = scheduled.remove(0).decoder_fut.await.unwrap();
+            let task = dec.drain(len).unwrap();
+            assert!(task.variable_decode_plan().is_some());
+            page_tasks.push(task);
+        }
+
+        let total_rows: u64 = page_tasks
+            .iter()
+            .map(|t| t.variable_decode_plan().unwrap().num_values)
+            .sum();
+        let total_bytes: u64 = page_tasks
+            .iter()
+            .map(|t| t.variable_decode_plan().unwrap().decompressed_bytes)
+            .sum();
+        let mut out_data = Vec::with_capacity(total_bytes as usize);
+        let mut out_offsets = if large {
+            VariableWidthOffsets::U64(vec![0])
+        } else {
+            VariableWidthOffsets::U32(vec![0])
+        };
+        let mut unravelers = Vec::new();
+        for task in page_tasks {
+            unravelers.push(
+                task.decode_variable_into(&mut out_data, &mut out_offsets)
+                    .unwrap(),
+            );
+        }
+        assert_eq!(out_data.len() as u64, total_bytes);
+        let offsets_buf = match out_offsets {
+            VariableWidthOffsets::U32(v) => {
+                assert_eq!(v.len() as u64, total_rows + 1);
+                LanceBuffer::reinterpret_vec(v)
+            }
+            VariableWidthOffsets::U64(v) => {
+                assert_eq!(v.len() as u64, total_rows + 1);
+                LanceBuffer::reinterpret_vec(v)
+            }
+        };
+        let bridged_block = DataBlock::VariableWidth(VariableWidthBlock {
+            data: LanceBuffer::from(out_data),
+            offsets: offsets_buf,
+            bits_per_offset: if large { 64 } else { 32 },
+            num_values: total_rows,
+            block_info: BlockInfo::new(),
+        });
+        let mut repdef = crate::repdef::CompositeRepDefUnraveler::new(unravelers);
+        let validity = repdef.unravel_validity(total_rows as usize).unwrap();
+        let actual = make_array(
+            bridged_block
+                .into_arrow(expected_pages[0].data_type().clone(), true)
+                .unwrap()
+                .into_builder()
+                .nulls(validity)
+                .build()
+                .unwrap(),
+        );
+        let refs: Vec<&dyn Array> = expected_pages.iter().map(|a| a.as_ref()).collect();
+        let expected_concat = arrow_select::concat::concat(&refs).unwrap();
+        assert_eq!(&actual, &expected_concat);
     }
 }

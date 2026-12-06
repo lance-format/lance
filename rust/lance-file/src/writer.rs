@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::sync::Arc;
+use std::{num::NonZero, sync::Arc};
 
 use arrow_array::{ArrayRef, RecordBatch};
 use bytes::Bytes;
@@ -21,7 +21,8 @@ pub(crate) use field_types::ExpectedTypes;
 pub use field_types::FieldTypeMismatch;
 
 /// Page buffers in current Lance files are aligned to 64 bytes.
-pub(crate) const PAGE_BUFFER_ALIGNMENT: usize = 64;
+pub(crate) const PAGE_BUFFER_ALIGNMENT: usize =
+    lance_encoding::encoder::DEFAULT_PAGE_BUFFER_ALIGNMENT as usize;
 pub(crate) const ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES: &str = "LANCE_FILE_WRITER_MAX_PAGE_BYTES";
 
 /// Summary of a completed Lance file write.
@@ -31,6 +32,42 @@ pub struct FileWriteSummary {
     pub num_rows: u64,
     /// The final size of the file in bytes.
     pub size_bytes: u64,
+}
+
+/// Result of a completed current-format Lance file write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileWriteResult {
+    summary: FileWriteSummary,
+    metadata_size_bytes: NonZero<u64>,
+}
+
+impl FileWriteResult {
+    /// Return the row count and total file size.
+    pub fn summary(&self) -> FileWriteSummary {
+        self.summary
+    }
+
+    /// Return the exact number of bytes from the file descriptor through EOF.
+    pub fn metadata_size_bytes(&self) -> NonZero<u64> {
+        self.metadata_size_bytes
+    }
+
+    pub(crate) fn try_new(summary: FileWriteSummary, metadata_start: u64) -> Result<Self> {
+        let metadata_size_bytes = summary
+            .size_bytes
+            .checked_sub(metadata_start)
+            .and_then(NonZero::new)
+            .ok_or_else(|| {
+                Error::internal(format!(
+                    "invalid metadata suffix: metadata_start={metadata_start}, file_size={}",
+                    summary.size_bytes
+                ))
+            })?;
+        Ok(Self {
+            summary,
+            metadata_size_bytes,
+        })
+    }
 }
 
 /// Runtime options shared by all current-format writers.
@@ -45,7 +82,10 @@ pub struct FileWriterOptions {
     /// encoders, including encoders nested inside structs, lists, and maps.
     /// The default is 8 MiB per cache owner.
     pub data_cache_bytes: Option<u64>,
-    /// A best-effort maximum encoded page size.
+    /// Best-effort target page size in bytes. The 2.0 writer estimates page count
+    /// from the in-memory Arrow buffer size when flushing a single array. In 2.1 and
+    /// later, this option plans splits by uncompressed value bytes for eligible wide
+    /// variable-width values only.
     pub max_page_bytes: Option<u64>,
     /// Keep input arrays instead of copying buffered slices.
     ///
@@ -190,6 +230,55 @@ impl FileWriter {
         }
     }
 
+    /// Schedule a batch of data and defer writing its pages.
+    ///
+    /// Page encoding of up to `max_pending` batches overlaps with the in-order
+    /// writes of earlier ones, which helps when a caller writes many batches in
+    /// sequence and encoding and writing are both significant. The file written
+    /// is identical to one produced by [`Self::write_batch`]. Pending batches are
+    /// written by [`Self::write_pending`] or by any other operation on the writer
+    /// (including [`Self::write_batch`] and [`Self::finish`]).
+    ///
+    /// A batch whose encoding needs out-of-line buffers (for example blob columns)
+    /// cannot be deferred while earlier batches are unwritten and returns an error;
+    /// the writer should be abandoned in that case. Use [`Self::write_batch`] for
+    /// such schemas.
+    ///
+    /// ```
+    /// # use arrow_array::RecordBatch;
+    /// # use lance_core::Result;
+    /// # use lance_file::writer::FileWriter;
+    /// # async fn example(writer: &mut FileWriter, batches: &[RecordBatch]) -> Result<()> {
+    /// for batch in batches {
+    ///     writer.write_batch_deferred(batch, 4).await?;
+    /// }
+    /// writer.write_pending().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn write_batch_deferred(
+        &mut self,
+        batch: &RecordBatch,
+        max_pending: usize,
+    ) -> Result<()> {
+        match self {
+            Self::V2_0(writer) => writer.write_batch_deferred(batch, max_pending).await,
+            Self::V2_1(writer) => writer.write_batch_deferred(batch, max_pending).await,
+            Self::V2_2(writer) => writer.write_batch_deferred(batch, max_pending).await,
+            Self::V2_3(writer) => writer.write_batch_deferred(batch, max_pending).await,
+        }
+    }
+
+    /// Write every batch deferred by [`Self::write_batch_deferred`].
+    pub async fn write_pending(&mut self) -> Result<()> {
+        match self {
+            Self::V2_0(writer) => writer.write_pending().await,
+            Self::V2_1(writer) => writer.write_pending().await,
+            Self::V2_2(writer) => writer.write_pending().await,
+            Self::V2_3(writer) => writer.write_pending().await,
+        }
+    }
+
     /// Mark the next batch as ending the current file page.
     pub fn prepare_for_flush(&mut self) {
         match self {
@@ -272,11 +361,16 @@ impl FileWriter {
 
     /// Finish the file and close its object writer.
     pub async fn finish(&mut self) -> Result<FileWriteSummary> {
+        Ok(self.finish_with_metadata_size().await?.summary())
+    }
+
+    /// Finish the file and return the exact metadata suffix size.
+    pub async fn finish_with_metadata_size(&mut self) -> Result<FileWriteResult> {
         match self {
-            Self::V2_0(writer) => writer.finish().await,
-            Self::V2_1(writer) => writer.finish().await,
-            Self::V2_2(writer) => writer.finish().await,
-            Self::V2_3(writer) => writer.finish().await,
+            Self::V2_0(writer) => writer.finish_with_metadata_size().await,
+            Self::V2_1(writer) => writer.finish_with_metadata_size().await,
+            Self::V2_2(writer) => writer.finish_with_metadata_size().await,
+            Self::V2_3(writer) => writer.finish_with_metadata_size().await,
         }
     }
 
@@ -297,6 +391,17 @@ impl FileWriter {
             Self::V2_1(writer) => writer.tell().await,
             Self::V2_2(writer) => writer.tell().await,
             Self::V2_3(writer) => writer.tell().await,
+        }
+    }
+
+    /// Return the encoded bytes still pending at a position returned by [`Self::tell`].
+    ///
+    /// Fragment size limits include deferred page buffers and their alignment.
+    #[doc(hidden)]
+    pub fn pending_encoded_bytes(&self, position: u64) -> u64 {
+        match self {
+            Self::V2_3(writer) => writer.pending_encoded_bytes(position),
+            _ => 0,
         }
     }
 

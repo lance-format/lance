@@ -23,6 +23,7 @@
 //! alternative to [CommitHandler].
 
 use std::io;
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -40,8 +41,8 @@ use futures::{
 use lance_file::format::{MAGIC, MAJOR_VERSION, MINOR_VERSION};
 use lance_io::object_writer::{ObjectWriter, WriteResult, get_etag};
 use object_store::ObjectStoreExt as OSObjectStoreExt;
-use object_store::PutOptions;
 use object_store::{Error as ObjectStoreError, ObjectStore as OSObjectStore, path::Path};
+use object_store::{ObjectMeta, PutOptions};
 use tracing::{debug, info};
 use url::Url;
 
@@ -72,6 +73,9 @@ use {
 pub const VERSIONS_DIR: &str = "_versions";
 const MANIFEST_EXTENSION: &str = "manifest";
 const DETACHED_VERSION_PREFIX: &str = "d";
+/// Two keys cover the usual ordered V2 lookup and a commit probe with one
+/// intervening write. Older writers may need the normal-sized continuation.
+const MANIFEST_FIRST_PAGE_LIMIT: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 /// File name for the JSON version hint file, stored under `_versions/`.
 ///
 /// The file contains `{"version":N}` where `N` is the latest committed version
@@ -641,87 +645,34 @@ async fn resolve_version_from_listing(
     object_store: &ObjectStore,
     base: &Path,
 ) -> Result<ManifestLocation> {
-    let manifest_files = object_store.list(Some(base.clone().join(VERSIONS_DIR)));
+    let versions_dir = base.clone().join(VERSIONS_DIR);
+    let probe = object_store
+        .try_list_with_first_page_limit(versions_dir.clone(), MANIFEST_FIRST_PAGE_LIMIT);
+    let mut manifests =
+        list_manifests_with_v2_probe(probe, || object_store.list(Some(versions_dir.clone())));
+    let mut latest = manifests
+        .try_next()
+        .await?
+        .ok_or_else(|| Error::not_found(versions_dir.to_string()))?;
 
-    let mut valid_manifests = manifest_files.try_filter_map(|res| {
-        let filename = res.location.filename().unwrap();
-        if let Some(scheme) = ManifestNamingScheme::detect_scheme(filename) {
-            // Only include if we can parse a version (skip detached versions)
-            if scheme.parse_version(filename).is_some() {
-                future::ready(Ok(Some((scheme, res))))
-            } else {
-                future::ready(Ok(None))
+    // The first attached V2 key on a lexically ordered store is the newest.
+    // V1 names and unordered listings require comparing numeric versions.
+    if latest.naming_scheme != ManifestNamingScheme::V2 || !object_store.list_is_lexically_ordered {
+        while let Some(location) = manifests.try_next().await? {
+            if location.naming_scheme != latest.naming_scheme {
+                return Err(Error::internal(format!(
+                    "Found multiple manifest naming schemes in the same directory: {:?} and {:?}. \
+                     Use `migrate_manifest_paths_v2` to migrate the directory.",
+                    latest.naming_scheme, location.naming_scheme
+                )));
             }
-        } else {
-            future::ready(Ok(None))
-        }
-    });
-
-    let first = valid_manifests.next().await.transpose()?;
-    match (first, object_store.list_is_lexically_ordered) {
-        // If the first valid manifest we see is V2, we can assume that we are using
-        // V2 naming scheme for all manifests.
-        //
-        // V2 filenames are `u64::MAX - version` zero-padded to 20 digits, so on a
-        // lexically ordered store the first entry is the newest version and nothing
-        // after it can change the answer. We stop there rather than validating the
-        // entries behind it: that check was bounded in *valid manifests*, not keys,
-        // so a directory holding anything the filter drops made it spill into
-        // further listing pages on every open.
-        (Some((scheme @ ManifestNamingScheme::V2, meta)), true) => {
-            let version = scheme
-                .parse_version(meta.location.filename().unwrap())
-                .unwrap();
-
-            Ok(ManifestLocation {
-                version,
-                path: meta.location,
-                size: Some(meta.size),
-                naming_scheme: scheme,
-                e_tag: meta.e_tag,
-                identity: None,
-                last_modified: None,
-            })
-        }
-        // If the list is not lexically ordered, we need to iterate all manifests
-        // to find the latest version. This works for both V1 and V2 schemes.
-        (Some((first_scheme, meta)), _) => {
-            let mut current_version = first_scheme
-                .parse_version(meta.location.filename().unwrap())
-                .unwrap();
-            let mut current_meta = meta;
-            let scheme = first_scheme;
-
-            while let Some((entry_scheme, meta)) = valid_manifests.next().await.transpose()? {
-                if entry_scheme != scheme {
-                    return Err(Error::internal(format!(
-                        "Found multiple manifest naming schemes in the same directory: {:?} and {:?}. \
-                         Use `migrate_manifest_paths_v2` to migrate the directory.",
-                        scheme, entry_scheme
-                    )));
-                }
-                let version = entry_scheme
-                    .parse_version(meta.location.filename().unwrap())
-                    .unwrap();
-                if version > current_version {
-                    current_version = version;
-                    current_meta = meta;
-                }
+            if location.version > latest.version {
+                latest = location;
             }
-            Ok(ManifestLocation {
-                version: current_version,
-                path: current_meta.location,
-                size: Some(current_meta.size),
-                naming_scheme: scheme,
-                e_tag: current_meta.e_tag,
-                identity: None,
-                last_modified: None,
-            })
         }
-        (None, _) => Err(Error::not_found(
-            base.clone().join(VERSIONS_DIR).to_string(),
-        )),
     }
+    latest.last_modified = None;
+    Ok(latest)
 }
 
 // This is an optimized function that searches for the latest manifest. In
@@ -792,17 +743,43 @@ fn current_manifest_local(base: &Path) -> std::io::Result<Option<ManifestLocatio
 fn list_manifests<'a>(
     base_path: &Path,
     object_store: &'a dyn OSObjectStore,
-) -> impl Stream<Item = Result<ManifestLocation>> + 'a {
-    object_store
-        .read_dir_all(&base_path.clone().join(VERSIONS_DIR), None)
-        .filter_map(|obj_meta| {
-            futures::future::ready(
-                obj_meta
-                    .map(|m| ManifestLocation::try_from(m).ok())
-                    .transpose(),
-            )
-        })
+) -> BoxStream<'a, Result<ManifestLocation>> {
+    attached_manifest_locations(
+        object_store.read_dir_all(&base_path.clone().join(VERSIONS_DIR), None),
+    )
+}
+
+fn attached_manifest_locations(
+    objects: BoxStream<'_, Result<ObjectMeta>>,
+) -> BoxStream<'_, Result<ManifestLocation>> {
+    objects
+        .try_filter_map(|meta| future::ready(Ok(ManifestLocation::try_from(meta).ok())))
         .boxed()
+}
+
+fn list_manifests_with_v2_probe<'a>(
+    probe: Option<BoxStream<'a, Result<ObjectMeta>>>,
+    list: impl FnOnce() -> BoxStream<'a, Result<ObjectMeta>> + Send + 'a,
+) -> BoxStream<'a, Result<ManifestLocation>> {
+    let Some(probe) = probe else {
+        return attached_manifest_locations(list());
+    };
+    let mut manifests = attached_manifest_locations(probe).peekable();
+    futures::stream::once(async move {
+        // A V1 continuation can skip a concurrent commit that sorts before its
+        // cursor while returning a newer version that sorts after it. Restart
+        // with the ordinary page size before interpreting any V1 history.
+        if matches!(
+            Pin::new(&mut manifests).peek().await,
+            Some(Ok(location)) if location.naming_scheme == ManifestNamingScheme::V1
+        ) {
+            Either::Left(attached_manifest_locations(list()))
+        } else {
+            Either::Right(manifests)
+        }
+    })
+    .flatten()
+    .boxed()
 }
 
 /// Convert object metadata to ManifestLocation for detached manifests.
@@ -858,12 +835,18 @@ pub(crate) fn default_list_manifest_locations<'a>(
     object_store: &'a ObjectStore,
     sorted_descending: bool,
 ) -> BoxStream<'a, Result<ManifestLocation>> {
-    let underlying_stream = list_manifests(base_path, &object_store.inner);
-
-    if !sorted_descending {
-        return underlying_stream.boxed();
+    let locations = list_manifests(base_path, &object_store.inner);
+    if sorted_descending {
+        latest_first(locations, object_store.list_is_lexically_ordered)
+    } else {
+        locations
     }
+}
 
+fn latest_first(
+    locations: BoxStream<'_, Result<ManifestLocation>>,
+    list_is_lexically_ordered: bool,
+) -> BoxStream<'_, Result<ManifestLocation>> {
     async fn sort_stream(
         input_stream: impl futures::Stream<Item = Result<ManifestLocation>> + Unpin,
     ) -> Result<impl Stream<Item = Result<ManifestLocation>> + Unpin> {
@@ -874,9 +857,9 @@ pub(crate) fn default_list_manifest_locations<'a>(
 
     // If the object store supports lexicographically ordered lists and
     // the naming scheme is V2, we can use an optimized list operation.
-    if object_store.list_is_lexically_ordered {
+    if list_is_lexically_ordered {
         // We don't know the naming scheme until we see the first manifest.
-        let mut peekable = underlying_stream.peekable();
+        let mut peekable = locations.peekable();
 
         futures::stream::once(async move {
             let naming_scheme = match Pin::new(&mut peekable).peek().await {
@@ -901,7 +884,7 @@ pub(crate) fn default_list_manifest_locations<'a>(
         // we need to sort the manifests in memory. Systems where this isn't
         // supported (local fs, S3 express) are typically fast enough
         // that this is not a problem.
-        futures::stream::once(sort_stream(underlying_stream))
+        futures::stream::once(sort_stream(locations))
             .try_flatten()
             .boxed()
     }
@@ -913,7 +896,15 @@ pub(crate) fn default_list_manifest_locations_since<'a>(
     since_version: u64,
 ) -> BoxStream<'a, Result<ManifestLocation>> {
     if !uses_version_hint(object_store) {
-        return default_list_manifest_locations(base_path, object_store, true)
+        let versions_dir = base_path.clone().join(VERSIONS_DIR);
+        let probe = object_store.try_read_dir_all_with_first_page_limit(
+            versions_dir.clone(),
+            MANIFEST_FIRST_PAGE_LIMIT,
+        );
+        let manifests = list_manifests_with_v2_probe(probe, move || {
+            object_store.read_dir_all(&versions_dir, None)
+        });
+        return latest_first(manifests, object_store.list_is_lexically_ordered)
             .try_take_while(move |loc| future::ready(Ok(loc.version > since_version)))
             .boxed();
     }
@@ -951,6 +942,30 @@ pub(crate) fn default_list_manifest_locations_since<'a>(
 #[async_trait::async_trait]
 #[allow(clippy::too_many_arguments)]
 pub trait CommitHandler: Debug + Send + Sync {
+    /// Reject a write before the commit stages transaction or manifest files.
+    /// A read-only handler can return its usual write error here.
+    ///
+    /// ```
+    /// use lance_table::io::commit::{CommitHandler, ConditionalPutCommitHandler};
+    /// assert!(ConditionalPutCommitHandler.check_can_commit().is_ok());
+    /// ```
+    fn check_can_commit(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Whether a pending write to a manifest key can never replace an existing manifest.
+    /// This lets a writer reclaim its files after reading another writer's manifest.
+    /// A lock around an unconditional PUT is insufficient: a timed-out PUT can finish
+    /// after the lock is released.
+    ///
+    /// ```
+    /// use lance_table::io::commit::{CommitHandler, ConditionalPutCommitHandler};
+    /// assert!(ConditionalPutCommitHandler.is_manifest_write_once());
+    /// ```
+    fn is_manifest_write_once(&self) -> bool {
+        false
+    }
+
     /// Whether a not-found result from [`Self::resolve_version_location`] is
     /// definitive immediately after a commit attempt.
     ///
@@ -1078,6 +1093,10 @@ pub trait CommitHandler: Debug + Send + Sync {
     ///
     /// This function should return an [CommitError::CommitConflict] if another
     /// transaction has already been committed to the path.
+    ///
+    /// Lance's own commit paths call [`Self::commit_with_transaction_id`]
+    /// instead, which defaults to this method. Override that method to learn
+    /// which transaction is being published.
     async fn commit(
         &self,
         manifest: &mut Manifest,
@@ -1088,6 +1107,49 @@ pub trait CommitHandler: Debug + Send + Sync {
         naming_scheme: ManifestNamingScheme,
         transaction: Option<Transaction>,
     ) -> std::result::Result<ManifestLocation, CommitError>;
+
+    /// Like [`Self::commit`], and additionally told which transaction this
+    /// attempt publishes.
+    ///
+    /// At each publication attempt, Lance passes the uuid and read version of
+    /// the transaction being attempted (after any rebase for that attempt),
+    /// whether or not that transaction is inlined into the manifest.
+    ///
+    /// `transaction` keeps the meaning it has in [`Self::commit`]: `Some`
+    /// embeds the transaction in the manifest, `None` leaves the transaction
+    /// section empty because the transaction was written to its own file. An
+    /// override must pass it on unchanged and must never substitute `Some` for
+    /// `None`.
+    ///
+    /// The default forwards to [`Self::commit`]. A handler that overrides this
+    /// method must still implement [`Self::commit`], which remains required and
+    /// is still called by callers that publish without a transaction identity.
+    /// A handler that wraps another handler must forward this method as well;
+    /// otherwise the inner handler only sees [`Self::commit`]. There is no
+    /// counterpart for [`Self::commit_after`].
+    async fn commit_with_transaction_id(
+        &self,
+        manifest: &mut Manifest,
+        indices: Option<Vec<IndexMetadata>>,
+        base_path: &Path,
+        object_store: &ObjectStore,
+        manifest_writer: ManifestWriter,
+        naming_scheme: ManifestNamingScheme,
+        transaction: Option<Transaction>,
+        _transaction_uuid: &str,
+        _read_version: u64,
+    ) -> std::result::Result<ManifestLocation, CommitError> {
+        self.commit(
+            manifest,
+            indices,
+            base_path,
+            object_store,
+            manifest_writer,
+            naming_scheme,
+            transaction,
+        )
+        .await
+    }
 
     /// Whether [`Self::commit_after`] is available.
     fn supports_predecessor_condition(&self) -> bool {
@@ -1694,6 +1756,10 @@ pub struct RenameCommitHandler;
 
 #[async_trait::async_trait]
 impl CommitHandler for RenameCommitHandler {
+    fn is_manifest_write_once(&self) -> bool {
+        true
+    }
+
     fn is_version_not_found_definitive(&self) -> bool {
         true
     }
@@ -1766,6 +1832,10 @@ pub struct ConditionalPutCommitHandler;
 
 #[async_trait::async_trait]
 impl CommitHandler for ConditionalPutCommitHandler {
+    fn is_manifest_write_once(&self) -> bool {
+        true
+    }
+
     fn is_version_not_found_definitive(&self) -> bool {
         true
     }
@@ -1844,8 +1914,22 @@ impl Debug for ConditionalPutCommitHandler {
 /// conflict.
 struct TencentCosCommitHandler;
 
+impl TencentCosCommitHandler {
+    fn write_error() -> Error {
+        Error::not_supported(
+            "Default writes to Tencent COS are disabled because COS does not reliably enforce \
+             put-if-not-exists after bucket versioning has ever been enabled. Provide a \
+             distributed commit_lock in Python or a custom CommitHandler in Rust.",
+        )
+    }
+}
+
 #[async_trait::async_trait]
 impl CommitHandler for TencentCosCommitHandler {
+    fn check_can_commit(&self) -> Result<()> {
+        Err(Self::write_error())
+    }
+
     fn is_version_not_found_definitive(&self) -> bool {
         true
     }
@@ -1860,11 +1944,7 @@ impl CommitHandler for TencentCosCommitHandler {
         _naming_scheme: ManifestNamingScheme,
         _transaction: Option<Transaction>,
     ) -> std::result::Result<ManifestLocation, CommitError> {
-        Err(CommitError::OtherError(Error::not_supported(
-            "Default writes to Tencent COS are disabled because COS does not reliably enforce \
-             put-if-not-exists after bucket versioning has ever been enabled. Provide a \
-             distributed commit_lock in Python or a custom CommitHandler in Rust.",
-        )))
+        Err(CommitError::OtherError(Self::write_error()))
     }
 }
 
@@ -1914,8 +1994,8 @@ mod tests {
         CountingObjectStore, ProxyObjectStore, ProxyObjectStorePolicy,
     };
     use object_store::{
-        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-        PutMultipartOptions, PutOptions, PutPayload, PutResult,
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, PutMultipartOptions,
+        PutOptions, PutPayload, PutResult,
     };
     use tracing::instrument::WithSubscriber;
     use tracing_mock::{expect, subscriber};

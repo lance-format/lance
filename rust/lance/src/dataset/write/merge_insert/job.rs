@@ -36,17 +36,21 @@ use crate::{
     },
     index::loading::DatasetIndexInternalExt,
     io::exec::{
-        RowAddrMaskFilterExec, project,
+        RowAddrMaskFilterExec, column_width, project,
         scalar_index::{IndexLookup, MapIndexExec},
+        utils::{estimated_projected_bytes_per_row, schema_fixes_width},
     },
 };
 use arrow_array::{RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field, Schema, SortOptions};
-use datafusion::common::NullEquality;
+use datafusion::common::{
+    NullEquality,
+    tree_node::{Transformed, TreeNode, TreeNodeRecursion},
+};
 use datafusion::error::DataFusionError;
 use datafusion::{
     catalog::{TableProvider, streaming::StreamingTable},
-    datasource::MemTable,
+    datasource::{MemTable, provider_as_source, source_as_provider},
     execution::context::{SessionConfig, SessionContext},
     logical_expr::{self, Expr, Extension, JoinType, LogicalPlan},
     physical_plan::{
@@ -86,6 +90,7 @@ use lance_select::{RowAddrMask, RowAddrTreeMap};
 use lance_table::format::{Fragment, IndexMetadata, RowIdMeta};
 use lance_table::io::deletion::deletion_file_path;
 use lance_table_runtime::write::representation::TableRepresentation;
+use lance_table_runtime::write::{blob_write_comparison_schemas, writes_blob_v2};
 use log::info;
 use roaring::RoaringTreemap;
 use std::{
@@ -102,6 +107,10 @@ use uuid::Uuid;
 mod source_stats;
 
 const MIN_TARGET_ROWS_FOR_SOURCE_STATS: usize = 1_000_000;
+
+/// A decoded projection this large can make even a sub-million-row target an
+/// expensive hash build. Use the same bounded source probe as for large row counts.
+const MIN_TARGET_BYTES_FOR_SOURCE_STATS: f64 = (512 * 1024 * 1024) as f64;
 
 // Set only when an eligible attempt has probed its replay stream. A miss keeps
 // subsequent attempts on the original replay provider.
@@ -179,17 +188,17 @@ impl MergeInsertJob {
         options.ignore_field_order = true;
 
         // Try full schema match first.
-        if check_source_schema(&lance_schema, target_schema, &options).is_ok() {
+        if check_source_schema(&lance_schema, target_schema, &options, version).is_ok() {
             return Ok(SchemaComparison::FullCompatible);
         }
 
         // If full match fails, try subschema match.
         options.allow_subschema = true;
 
-        check_source_schema(&lance_schema, target_schema, &options)?;
+        check_source_schema(&lance_schema, target_schema, &options, version)?;
         options.allow_subschema = false;
-        let lance_schema = super::super::promote_legacy_blob_schema(&lance_schema)?;
-        let target_schema = super::super::promote_legacy_blob_schema(target_schema)?;
+        let (lance_schema, target_schema) =
+            blob_write_comparison_schemas(&lance_schema, target_schema, version)?;
         for source_field in &lance_schema.fields {
             if let Some(target_field) = target_schema.field(&source_field.name) {
                 check_complete_list_fields(
@@ -1172,14 +1181,12 @@ impl MergeInsertJob {
         {
             target_provider = target_provider.with_row_created_at_version()?;
         }
-        let scan = session_ctx.read_table(Arc::new(target_provider))?;
+        let target_provider: Arc<dyn TableProvider> = Arc::new(target_provider);
+        let scan = session_ctx.read_table(target_provider.clone())?;
         let dataset_schema: Schema = self.dataset.schema().into();
         // Parse conditions before probing a reader that can only be consumed once.
         let update_condition = parse_update_condition(&self.params, &dataset_schema)?;
         let delete_condition = parse_delete_condition(&self.params)?;
-        let provider = self
-            .prepare_streaming_source(provider, source_mode, prepared_source)
-            .await?;
         // Wrap column names in double quotes to preserve case (DataFusion lowercases unquoted identifiers)
         let on_cols = self
             .params
@@ -1208,7 +1215,7 @@ impl MergeInsertJob {
             )?);
             session_ctx.read_table(deduplicated_provider)?
         } else {
-            session_ctx.read_table(provider)?
+            session_ctx.read_table(provider.clone())?
         };
         // Capture the source field names *before* aliasing / joining so we
         // can tell which dataset columns are missing from the source and
@@ -1328,6 +1335,15 @@ impl MergeInsertJob {
         });
 
         let logical_plan = session_state.optimize(&logical_plan)?;
+        let logical_plan = self
+            .prepare_streaming_source(
+                logical_plan,
+                provider,
+                &target_provider,
+                source_mode,
+                prepared_source,
+            )
+            .await?;
 
         let planner =
             DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(MergeInsertPlanner {
@@ -1452,34 +1468,56 @@ impl MergeInsertJob {
         // Convert to lance schema for comparison
         let lance_schema = lance_core::datatypes::Schema::try_from(source_schema)?;
         let full_schema = self.dataset.schema();
-        let is_full_schema = check_source_schema(
-            &lance_schema,
-            full_schema,
-            &SchemaCompareOptions {
-                compare_metadata: false,
-                // Allow nullable source fields for non-nullable targets.
-                compare_nullability: NullabilityComparison::Ignore,
-                // Allow columns to be in a different order; they will be matched by name.
-                ignore_field_order: true,
-                ..Default::default()
-            },
-        )
-        .is_ok();
+        let version = self.params.write_version(&self.dataset);
+        let options = SchemaCompareOptions {
+            compare_metadata: false,
+            // Allow nullable source fields for non-nullable targets.
+            compare_nullability: NullabilityComparison::Ignore,
+            // Allow columns to be in a different order; they will be matched by name.
+            ignore_field_order: true,
+            ..Default::default()
+        };
+        let is_full_schema =
+            check_source_schema(&lance_schema, full_schema, &options, version).is_ok();
 
         // Partial-schema upsert: every source field must exist in the target
         // and have a compatible data type (legacy blob input matches Blob v2,
         // as in `check_source_schema`). Missing target columns will be
         // filled from the target side of the join in `create_plan`.
-        let is_subset_schema = !is_full_schema
-            && lance_schema.fields.iter().all(|sf| {
-                full_schema
-                    .field(&sf.name)
-                    .map(|tf| {
-                        tf.data_type() == sf.data_type()
-                            || (tf.is_blob_v2() && sf.is_blob() && !sf.is_blob_v2())
+        let is_subset_schema = if is_full_schema {
+            false
+        } else {
+            let mismatches: Vec<_> = lance_schema
+                .fields
+                .iter()
+                .filter(|source| {
+                    full_schema.field(&source.name).is_none_or(|target| {
+                        target.data_type() != source.data_type()
+                            && !(target.is_blob_v2() && source.is_blob() && !source.is_blob_v2())
                     })
-                    .unwrap_or(false)
-            });
+                })
+                .collect();
+            if mismatches.is_empty() {
+                true
+            } else if writes_blob_v2(version)
+                && mismatches.iter().any(|field| subtree_has_blob(field))
+            {
+                let (source, target) =
+                    blob_write_comparison_schemas(&lance_schema, full_schema, version)?;
+                mismatches.into_iter().all(|field| {
+                    let (source, target) = if subtree_has_blob(field) {
+                        (source.field(&field.name), target.field(&field.name))
+                    } else {
+                        (Some(field), full_schema.field(&field.name))
+                    };
+                    source.zip(target).is_some_and(|(source, target)| {
+                        source.compare_with_options(target, &options)
+                    })
+                })
+            } else {
+                false
+            }
+        };
 
         // If the user is inserting unmatched rows with a partial source, any
         // target column missing from the source would receive NULL for those
@@ -1601,10 +1639,12 @@ impl MergeInsertJob {
     /// optimizer compare actual source statistics with those of the target.
     async fn prepare_streaming_source(
         &self,
+        plan: LogicalPlan,
         provider: Arc<dyn TableProvider>,
+        target_provider: &Arc<dyn TableProvider>,
         source_mode: SourceProviderMode,
         prepared_source: Option<&PreparedSource>,
-    ) -> Result<Arc<dyn TableProvider>> {
+    ) -> Result<LogicalPlan> {
         if !matches!(
             source_mode,
             SourceProviderMode::OneShot | SourceProviderMode::RetryReplay
@@ -1615,39 +1655,89 @@ impl MergeInsertJob {
                 .on
                 .iter()
                 .all(|key| provider.schema().column_with_name(key).is_some())
-            || self
-                .dataset
-                .fragments()
-                .iter()
-                .filter_map(Fragment::num_rows)
-                .sum::<usize>()
-                < MIN_TARGET_ROWS_FOR_SOURCE_STATS
         {
-            return Ok(provider);
+            return Ok(plan);
         }
 
-        if let Some(prepared) = prepared_source.and_then(PreparedSource::get) {
-            return match prepared {
-                Some(table) => Ok(table.clone()),
-                None => Ok(provider),
+        let target_rows: usize = self
+            .dataset
+            .fragments()
+            .iter()
+            .filter_map(Fragment::num_rows)
+            .sum();
+        let mut source_scan = None;
+        let mut target_projection = None;
+        plan.apply(|node| {
+            if let LogicalPlan::TableScan(scan) = node
+                && let Ok(scan_provider) = source_as_provider(&scan.source)
+            {
+                if Arc::ptr_eq(&scan_provider, &provider) {
+                    source_scan = Some(scan.source.clone());
+                } else if Arc::ptr_eq(&scan_provider, target_provider) {
+                    target_projection = Some(scan.projected_schema.clone());
+                }
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        let Some(source_scan) = source_scan else {
+            return Ok(plan);
+        };
+        if target_rows < MIN_TARGET_ROWS_FOR_SOURCE_STATS {
+            let Some(projection) = target_projection else {
+                return Ok(plan);
             };
+            // Use the projection DataFusion chose for this merge, including the
+            // target provider's blob representation and any system columns.
+            let schema = projection.as_arrow();
+            let measured = column_width::resolve(
+                &self.dataset.table_state.metadata_cache,
+                self.dataset.manifest().version,
+                self.dataset.table_state.manifest_location.e_tag.as_deref(),
+                schema
+                    .fields()
+                    .iter()
+                    .map(AsRef::as_ref)
+                    .filter(|field| !schema_fixes_width(field.data_type())),
+            )
+            .await;
+            let width = estimated_projected_bytes_per_row(schema, self.dataset.schema(), &measured);
+            if width * (target_rows as f64) < MIN_TARGET_BYTES_FOR_SOURCE_STATS {
+                return Ok(plan);
+            }
         }
 
-        match source_stats::probe(provider_to_stream(provider).await?).await? {
-            source_stats::ProbedSource::Complete(table) => {
-                let table = Arc::new(table);
-                if let Some(prepared_source) = prepared_source {
-                    let _ = prepared_source.set(Some(table.clone()));
+        let replacement: Arc<dyn TableProvider> =
+            match prepared_source.and_then(PreparedSource::get) {
+                Some(Some(table)) => table.clone(),
+                Some(None) => return Ok(plan),
+                None => match source_stats::probe(provider_to_stream(provider).await?).await? {
+                    source_stats::ProbedSource::Complete(table) => {
+                        let table = Arc::new(table);
+                        if let Some(prepared_source) = prepared_source {
+                            let _ = prepared_source.set(Some(table.clone()));
+                        }
+                        table
+                    }
+                    source_stats::ProbedSource::Streaming(stream) => {
+                        if let Some(prepared_source) = prepared_source {
+                            let _ = prepared_source.set(None);
+                        }
+                        one_shot_provider(stream)?
+                    }
+                },
+            };
+        // The replacement preserves the original schema and supplies statistics
+        // (on EOF) before physical join selection. Keep the optimized projection.
+        let replacement = provider_as_source(replacement);
+        Ok(plan
+            .transform_up(|node| match node {
+                LogicalPlan::TableScan(mut scan) if Arc::ptr_eq(&scan.source, &source_scan) => {
+                    scan.source = replacement.clone();
+                    Ok(Transformed::yes(LogicalPlan::TableScan(scan)))
                 }
-                Ok(table)
-            }
-            source_stats::ProbedSource::Streaming(stream) => {
-                if let Some(prepared_source) = prepared_source {
-                    let _ = prepared_source.set(None);
-                }
-                one_shot_provider(stream)
-            }
-        }
+                node => Ok(Transformed::no(node)),
+            })?
+            .data)
     }
 
     /// Build the uncommitted merge-insert transaction, using the v2 plan when
@@ -1697,6 +1787,7 @@ impl MergeInsertJob {
                 ignore_field_order: true,
                 ..Default::default()
             },
+            self.params.write_version(&self.dataset),
         )
         .is_ok();
         let source_projection = if is_full_schema {
@@ -2090,7 +2181,9 @@ impl MergeInsertJob {
             Some(s) => s.clone(),
             None => arrow_schema::Schema::from(self.dataset.schema()),
         };
-        let schema = TableRepresentation::try_new(
+        // The source is converted the way `execute` converts it, so the plan
+        // is explained against the schema the join sees.
+        let schema = TableRepresentation::try_new_with_json(
             &schema,
             self.dataset.schema(),
             self.dataset
