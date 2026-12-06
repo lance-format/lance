@@ -47,7 +47,7 @@ use super::{
     global_heap_to_batch, rotated_partition_centroid_slice,
 };
 
-pub(super) type RabitIndex = IVFIndex<FlatIndex, RabitQuantizer>;
+pub(crate) type RabitIndex = IVFIndex<FlatIndex, RabitQuantizer>;
 
 /// Creates runtime execution state for an opened RaBitQ index with current plane storage.
 ///
