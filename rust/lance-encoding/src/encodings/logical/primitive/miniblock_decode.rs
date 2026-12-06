@@ -20,7 +20,7 @@ use itertools::Itertools;
 #[cfg(feature = "bitpacking")]
 use lance_bitpacking::BitPackingUninit;
 use lance_core::Result;
-use lance_core::cache::{Context, DeepSizeOf, LanceCache};
+use lance_core::cache::{Context, DeepSizeOf, LanceCache, WeakLanceCache};
 use lance_core::error::Error;
 use lance_core::utils::bit::pad_bytes;
 use lance_core::utils::tokio::spawn_cpu;
@@ -1534,7 +1534,7 @@ impl CachedPageData for MiniBlockCacheableState {
 #[derive(Debug)]
 pub struct MiniBlockScheduler {
     pub(super) structural_projection: Option<StructuralProjection>,
-    structural_cache: Option<Arc<LanceCache>>,
+    structural_cache: Option<WeakLanceCache>,
     // These come from the protobuf
     pub(super) buffer_offsets_and_sizes: Vec<(u64, u64)>,
     priority: u64,
@@ -2257,8 +2257,25 @@ fn build_chunk_index(
 }
 
 impl StructuralPageScheduler for MiniBlockScheduler {
-    fn set_cache(&mut self, cache: Arc<LanceCache>) {
-        self.structural_cache = self.structural_projection.is_some().then_some(cache);
+    fn set_cache(&mut self, cache: &Arc<LanceCache>) {
+        self.structural_cache = (self.structural_projection.is_some()
+            && cache.capacity_bytes() != Some(0))
+        .then(|| WeakLanceCache::from(cache.as_ref()));
+    }
+
+    fn estimated_size_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.buffer_offsets_and_sizes.capacity() * std::mem::size_of::<(u64, u64)>()
+            + self.def_meaning.len() * std::mem::size_of::<DefinitionInterpretation>()
+            + self.value_decompressor.estimated_size_bytes()
+            + self
+                .rep_decompressor
+                .as_deref()
+                .map_or(0, std::mem::size_of_val)
+            + self
+                .def_decompressor
+                .as_deref()
+                .map_or(0, std::mem::size_of_val)
     }
     fn init_layout(&self) -> Result<PageInitialization> {
         // We always need to fetch chunk metadata.  We may also need to fetch a dictionary and

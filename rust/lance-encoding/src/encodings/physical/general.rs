@@ -176,6 +176,10 @@ impl VariablePerValueDecompressor for FixedWidthGeneralPerValueDecompressor {
             ))),
         }
     }
+
+    fn estimated_size_bytes(&self) -> usize {
+        std::mem::size_of::<Self>().saturating_add(self.child.estimated_size_bytes())
+    }
 }
 
 /// General-purpose compressor that wraps one payload-bearing block codec.
@@ -408,6 +412,10 @@ impl MiniBlockDecompressor for GeneralMiniBlockDecompressor {
 
     fn decoded_size_bytes(&self, num_values: u64) -> Option<u64> {
         self.inner.decoded_size_bytes(num_values)
+    }
+
+    fn estimated_size_bytes(&self) -> usize {
+        std::mem::size_of::<Self>().saturating_add(self.inner.estimated_size_bytes())
     }
 }
 

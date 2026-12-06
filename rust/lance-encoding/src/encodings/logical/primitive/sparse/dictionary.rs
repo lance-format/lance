@@ -12,6 +12,7 @@ use crate::data::DictionaryDataBlock;
 use crate::decoder::VariablePageDecodePlan;
 use crate::encodings::physical::checked_fixed_values;
 use crate::encodings::physical::sequence::{BlockCost, select_block_codec};
+use lance_core::cache::WeakLanceCache;
 use lance_core::utils::tokio::spawn_cpu;
 
 pub(in crate::encodings::logical::primitive) fn validate(
@@ -136,7 +137,7 @@ pub(super) struct IndexedScheduler {
     num_items: u64,
     items: FullZipScheduler,
     state: Option<Arc<CachedDictionary>>,
-    cache: Option<Arc<LanceCache>>,
+    cache: Option<(WeakLanceCache, Option<usize>)>,
 }
 impl std::fmt::Debug for IndexedScheduler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -201,8 +202,15 @@ impl IndexedScheduler {
     }
 }
 impl StructuralPageScheduler for IndexedScheduler {
-    fn set_cache(&mut self, cache: Arc<LanceCache>) {
-        self.cache = (cache.capacity_bytes() != Some(0)).then_some(cache);
+    fn set_cache(&mut self, cache: &Arc<LanceCache>) {
+        let cap = cache.capacity_bytes();
+        self.cache = (cap != Some(0)).then(|| (WeakLanceCache::from(cache.as_ref()), cap));
+    }
+
+    fn estimated_size_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + std::mem::size_of_val(self.indices.as_ref())
+            + self.items.estimated_size_bytes()
     }
 
     fn init_layout(&self) -> Result<PageInitialization> {
@@ -339,10 +347,11 @@ impl StructuralPageScheduler for IndexedScheduler {
         // Reuse zipped range coalescing; duplicate requested items are loaded once.
         let cached_io;
         let item_io = if ranges != [0..self.slots] {
-            if let Some(cache) = &self.cache {
+            if let Some((cache, capacity_bytes)) = &self.cache {
                 cached_io = Arc::new(DictionaryItemsIo {
                     inner: io.clone(),
                     cache: cache.clone(),
+                    capacity_bytes: *capacity_bytes,
                 }) as Arc<dyn EncodingsIo>;
                 &cached_io
             } else {
@@ -491,7 +500,8 @@ impl DecodePageTask for IndexedTask {
 #[derive(Debug)]
 struct DictionaryItemsIo {
     inner: Arc<dyn EncodingsIo>,
-    cache: Arc<LanceCache>,
+    cache: WeakLanceCache,
+    capacity_bytes: Option<usize>,
 }
 
 struct DictionaryItemBytes(Bytes);
@@ -532,6 +542,7 @@ impl EncodingsIo for DictionaryItemsIo {
         priority: u64,
     ) -> BoxFuture<'static, Result<Vec<Bytes>>> {
         let cache = self.cache.clone();
+        let capacity_bytes = self.capacity_bytes;
         let io = self.inner.clone();
         // Cache lookup is asynchronous, but reads must start during scheduling.
         // Waiting for a decoder to poll this future serializes sibling pages.
@@ -555,10 +566,7 @@ impl EncodingsIo for DictionaryItemsIo {
                 for ((position, key), bytes) in misses.into_iter().zip(loaded) {
                     // Coalesced reads may share a much larger allocation. Cache
                     // an owned item so its accounted size matches retained memory.
-                    if cache
-                        .capacity_bytes()
-                        .is_none_or(|capacity| bytes.len() < capacity)
-                    {
+                    if capacity_bytes.is_none_or(|capacity| bytes.len() < capacity) {
                         let value = Arc::new(DictionaryItemBytes(Bytes::copy_from_slice(&bytes)));
                         cache.insert_with_key(&key, value).await;
                     }
