@@ -406,13 +406,23 @@ impl StructuralFieldDecoder for StructuralStructDecoder {
         for child in &self.children {
             let child_bytes = child.plan_decoded_bytes(rows_remaining)?;
             for (o, c) in out.iter_mut().zip(child_bytes) {
-                *o += c;
+                *o = o.checked_add(c).ok_or_else(|| {
+                    Error::not_supported(format!(
+                        "plan_decoded_bytes: {o} struct bytes plus {c} child bytes overflowed u64"
+                    ))
+                })?;
             }
         }
         if self.nullable {
             for (i, &candidate) in CANDIDATE_BATCH_SIZES.iter().enumerate() {
                 let rows = (candidate as u64).min(rows_remaining);
-                out[i] += rows.div_ceil(8);
+                let validity_bytes = rows.div_ceil(8);
+                out[i] = out[i].checked_add(validity_bytes).ok_or_else(|| {
+                    Error::not_supported(format!(
+                        "plan_decoded_bytes: {} struct bytes plus {validity_bytes} validity bytes overflowed u64",
+                        out[i]
+                    ))
+                })?;
             }
         }
         Ok(out)

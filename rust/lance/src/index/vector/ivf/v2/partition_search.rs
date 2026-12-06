@@ -115,6 +115,14 @@ pub(super) trait PartitionSearchSource: Send + Sync + 'static {
         metrics: Arc<dyn MetricsCollector>,
     ) -> BoxFuture<'static, Result<Box<dyn BatchPartition>>>;
 
+    fn validate_partition_ids(
+        &self,
+        _partitions: &UInt32Array,
+        _range: Range<usize>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     fn raw_query_context(&self, query: &ArrayRef) -> Result<Option<Arc<RabitRawQueryContext>>>;
 
     fn scratch_pool(&self) -> Arc<QueryScratchPool>;
@@ -136,6 +144,7 @@ pub(super) struct PartitionSearchRequest {
     pub(super) pre_filter: Arc<dyn PreFilter>,
     pub(super) control: Option<Arc<dyn PartitionSearchControl>>,
     pub(super) metrics: Arc<dyn MetricsCollector>,
+    pub(super) preloaded_probes: usize,
 }
 
 /// Pull prepared partitions off `prepared` until their pinned storage reaches
@@ -252,6 +261,7 @@ pub(super) async fn search_partitions(
         pre_filter,
         control,
         metrics,
+        preloaded_probes,
     } = request;
     if partitions.len() != q_c_dists.len() {
         return Err(Error::invalid_input(format!(
@@ -271,6 +281,42 @@ pub(super) async fn search_partitions(
     #[cfg(test)]
     let observation = test_observation::current();
     let raw_query_context = source.raw_query_context(&query.key)?;
+
+    let shared_heap = control.is_none() && supports_global_topk_heap;
+    if shared_heap {
+        if native_rabit_scan.is_some() {
+            let factor = query.refine_factor.unwrap_or(1);
+            if factor == 0 {
+                return Err(Error::invalid_input(
+                    "refine_factor must be positive, got refine_factor=0",
+                ));
+            }
+            query.k.checked_mul(factor as usize).ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "RaBitQ candidate count overflow: k={}, refine_factor={factor}",
+                    query.k
+                ))
+            })?;
+        }
+        {
+            let _wait_timer = IndexTimer::new(metrics.as_ref(), IndexTiming::PrefilterWait);
+            pre_filter.wait_for_ready().await?;
+        }
+        if pre_filter.selects_nothing() {
+            source.validate_partition_ids(&partitions, start_idx..end_idx)?;
+            if preloaded_probes > 0 {
+                let empty = RecordBatch::new_empty(VECTOR_RESULT_SCHEMA.clone());
+                return Ok(Box::pin(RecordBatchStreamAdapter::new(
+                    VECTOR_RESULT_SCHEMA.clone(),
+                    stream::once(async move { Ok(empty) }),
+                )));
+            }
+            return Ok(Box::pin(RecordBatchStreamAdapter::new(
+                VECTOR_RESULT_SCHEMA.clone(),
+                stream::empty(),
+            )));
+        }
+    }
 
     let mut declined_fast = None;
     if supports_global_topk_heap
@@ -329,11 +375,6 @@ pub(super) async fn search_partitions(
         declined_fast = None;
     }
 
-    let shared_heap = control.is_none() && supports_global_topk_heap;
-    if shared_heap {
-        let _wait_timer = IndexTimer::new(metrics.as_ref(), IndexTiming::PrefilterWait);
-        pre_filter.wait_for_ready().await?;
-    }
     let prepare_source = source.clone();
     let prepare_metrics = metrics.clone();
     let shared_query = Arc::new(query.clone());
@@ -719,6 +760,13 @@ pub(super) async fn search_partitions_batch(
     {
         let _wait_timer = IndexTimer::new(metrics.as_ref(), IndexTiming::PrefilterWait);
         pre_filter.wait_for_ready().await?;
+    }
+    if pre_filter.selects_nothing() {
+        for parts in &partitions_per_query {
+            source.validate_partition_ids(parts, 0..parts.len())?;
+        }
+        let empty = RecordBatch::new_empty(VECTOR_RESULT_SCHEMA.clone());
+        return Ok(vec![empty; query_count]);
     }
 
     // Score partitions in a deterministic order. `assignments` is a HashMap,

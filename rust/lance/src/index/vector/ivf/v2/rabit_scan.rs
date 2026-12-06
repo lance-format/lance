@@ -239,6 +239,7 @@ pub struct RabitScanContext {
 pub struct RabitPreparedPartition(PreparedRabitPartition);
 
 enum PreparedRabitPartition {
+    Empty,
     Ordinary(PreparedPartitionSearch<FlatIndex, RabitQuantizer>),
     Planes {
         sign: Box<RabitSignPartition>,
@@ -450,6 +451,10 @@ impl RabitScanContext {
         partition_id: usize,
         dist_q_c: f32,
     ) -> Result<RabitPreparedPartition> {
+        self.index.validate_query_partition_id(partition_id)?;
+        if self.pre_filter.selects_nothing() {
+            return Ok(RabitPreparedPartition(PreparedRabitPartition::Empty));
+        }
         if let Some(signs) = self.prepare_fast_signs(partition_id, dist_q_c).await? {
             return Ok(RabitPreparedPartition(PreparedRabitPartition::Ordinary(
                 signs,
@@ -687,6 +692,7 @@ impl RabitScanContext {
         heap: &mut BinaryHeap<OrderedNode<u64>>,
     ) -> Result<()> {
         match prepared.0 {
+            PreparedRabitPartition::Empty => Ok(()),
             PreparedRabitPartition::Ordinary(prepared) => {
                 self.index.scratch_pool.with_scratch(|scratch| {
                     prepared.accumulate_into(heap, scratch, self.metrics.as_ref())
