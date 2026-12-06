@@ -807,6 +807,9 @@ async fn test_state_entry_accounts_for_retained_query_scratch() {
             "state admitted for {charged} bytes retains {retained} scratch bytes"
         );
         cache.clear().await;
+        assert!(cache.get_with_key(&key).await.is_none());
+        // Dropping Moka also flushes deferred reclamation of invalidated entries.
+        drop(cache);
         assert!(pool.upgrade().is_none());
     }
 }
