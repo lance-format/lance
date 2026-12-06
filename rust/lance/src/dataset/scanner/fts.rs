@@ -2430,6 +2430,11 @@ impl Scanner {
     /// ascending row-id order, so its top-k is reproducible, but it does not order
     /// ties itself (`ScoredDoc` compares on score alone), so this sort is what
     /// decides which of two equal-scoring rows comes first.
+    ///
+    /// This is cut 4 of the four a bounded FTS query passes through, and the
+    /// one whose key the other three have to agree with; see "Ordering and
+    /// cutoffs in a bounded search" in the `lance_index::scalar::inverted`
+    /// module docs for what each of them currently ranks on.
     fn fts_score_sort_exprs(schema: &ArrowSchema) -> Result<[PhysicalSortExpr; 2]> {
         Ok([
             PhysicalSortExpr {
