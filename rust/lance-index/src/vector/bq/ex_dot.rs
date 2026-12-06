@@ -1587,12 +1587,11 @@ mod neon {
     #[inline]
     #[target_feature(enable = "neon")]
     unsafe fn unpack_u4(ptr: *const u8) -> [uint8x16_t; 1] {
-        let word = unsafe { (ptr as *const u64).read_unaligned() };
-        let mask = 0x0f0f_0f0f_0f0f_0f0fu64;
-        [vreinterpretq_u8_u64(vcombine_u64(
-            vcreate_u64(word & mask),
-            vcreate_u64((word >> 4) & mask),
-        ))]
+        // Pure NEON 8-byte unpack: low nibbles -> dims 0..7, high nibbles -> dims 8..15.
+        let raw = unsafe { vld1_u8(ptr) };
+        let lo = vand_u8(raw, vdup_n_u8(0x0f));
+        let hi = vshr_n_u8::<4>(raw);
+        [vcombine_u8(lo, hi)]
     }
 
     #[inline]
@@ -1727,11 +1726,73 @@ mod neon {
     neon_dot_kernel!(dot_u1_neon, EX_DOT_U1_NEON, unpack_u1, 1, 1);
     neon_dot_kernel!(dot_u2_neon, EX_DOT_U2_NEON, unpack_u2, 2, 4);
     neon_dot_kernel!(dot_u3_neon, EX_DOT_U3_NEON, unpack_u3, 3, 4);
-    neon_dot_kernel!(dot_u4_neon, EX_DOT_U4_NEON, unpack_u4, 4, 1);
     neon_dot_kernel!(dot_u5_neon, EX_DOT_U5_NEON, unpack_u5, 5, 4);
     neon_dot_kernel!(dot_u6_neon, EX_DOT_U6_NEON, unpack_u6, 6, 4);
     neon_dot_kernel!(dot_u7_neon, EX_DOT_U7_NEON, unpack_u7, 7, 4);
     neon_dot_kernel!(dot_u8_neon, EX_DOT_U8_NEON, unpack_u8x16, 8, 1);
+
+    lance_core::target_kernel! {
+        #[target_features("neon")]
+        #[candidate(pub(super) EX_DOT_U4_NEON: ExDotKernelFn)]
+        fn dot_u4_neon(ex_query: &[f32], codes: &[u8]) -> f32 {
+            const GROUP_DIMS: usize = 16;
+            const GROUP_BYTES: usize = 8;
+            debug_assert_eq!(ex_query.len() % super::EX_DOT_BLOCK_DIMS, 0);
+            debug_assert!(codes.len() * 8 <= ex_query.len() * 4);
+
+            let groups = ex_query.len() / GROUP_DIMS;
+            let full_groups = (codes.len() / GROUP_BYTES).min(groups);
+            let mut acc = [vdupq_n_f32(0.0); 4];
+            let mask_0f = vdupq_n_u8(0x0f);
+
+            // Process two 8-byte (16-dim) groups per 16-byte NEON load,
+            // preserving exact low/high nibble ordering and exact 4-accumulator
+            // FMA sequence.
+            let mut group = 0usize;
+            let pair_groups = full_groups & !1;
+            while group < pair_groups {
+                // SAFETY: `group + 1 < full_groups` guarantees 16 readable code
+                // bytes and 32 readable query floats.
+                unsafe {
+                    let raw = vld1q_u8(codes.as_ptr().add(group * GROUP_BYTES));
+                    let lo = vandq_u8(raw, mask_0f);
+                    let hi = vshrq_n_u8::<4>(raw);
+                    let codes_g0 = vcombine_u8(vget_low_u8(lo), vget_low_u8(hi));
+                    let codes_g1 = vcombine_u8(vget_high_u8(lo), vget_high_u8(hi));
+                    let q_ptr = ex_query.as_ptr().add(group * GROUP_DIMS);
+                    fma16_neon(codes_g0, q_ptr, &mut acc);
+                    fma16_neon(codes_g1, q_ptr.add(GROUP_DIMS), &mut acc);
+                }
+                group += 2;
+            }
+            if group < full_groups {
+                // SAFETY: `group < full_groups` guarantees 8 readable code bytes
+                // and 16 readable query floats.
+                unsafe {
+                    let [codes16] = unpack_u4(codes.as_ptr().add(group * GROUP_BYTES));
+                    fma16_neon(codes16, ex_query.as_ptr().add(group * GROUP_DIMS), &mut acc);
+                }
+            }
+            let consumed = full_groups * GROUP_BYTES;
+            if consumed < codes.len() && full_groups < groups {
+                // Zero-pad the final partial 8-byte code group on the stack.
+                let mut padded = [0u8; GROUP_BYTES];
+                padded[..codes.len() - consumed].copy_from_slice(&codes[consumed..]);
+                unsafe {
+                    let [codes16] = unpack_u4(padded.as_ptr());
+                    fma16_neon(
+                        codes16,
+                        ex_query.as_ptr().add(full_groups * GROUP_DIMS),
+                        &mut acc,
+                    );
+                }
+            }
+            vaddvq_f32(vaddq_f32(
+                vaddq_f32(acc[0], acc[1]),
+                vaddq_f32(acc[2], acc[3]),
+            ))
+        }
+    }
 
     #[inline]
     #[target_feature(enable = "neon")]
@@ -2088,5 +2149,56 @@ mod tests {
         assert_eq!(padded.len(), 128);
         assert_eq!(&padded[..100], &query[..]);
         assert!(padded[100..].iter().all(|&value| value == 0.0));
+    }
+
+    #[test]
+    fn test_ex_dot_u4_odd_groups_short_tails_and_ties() {
+        let mut rng = SmallRng::seed_from_u64(0x4b17_c0de);
+        // Covers even/odd 8-byte groups, short partial trailing byte counts
+        // (1..7 bytes), and realistic 1024/1536 dims.
+        for &(padded_dims, code_bytes) in &[
+            (64usize, 0usize),
+            (64, 1),
+            (64, 7),
+            (64, 8),
+            (64, 9),
+            (64, 15),
+            (64, 16),
+            (64, 17),
+            (64, 24),
+            (64, 25),
+            (64, 31),
+            (64, 32),
+            (128, 40),
+            (128, 43),
+            (1024, 512),
+            (1536, 768),
+        ] {
+            let ex_query: Vec<f32> = (0..padded_dims)
+                .map(|_| rng.random_range(-1.5f32..1.5f32))
+                .collect();
+            let codes: Vec<u8> = (0..code_bytes).map(|_| rng.random::<u8>()).collect();
+            let reference = ex_dot_scalar::<4>(&ex_query, &codes);
+            for candidate in ex_dot_dispatch(4).candidates() {
+                let Some(kernel) = candidate.kernel() else {
+                    continue;
+                };
+                let actual = kernel.call(&ex_query, &codes);
+                let tol = 1e-4 * reference.abs().max(1.0);
+                assert!(
+                    (actual - reference).abs() <= tol,
+                    "padded_dims={padded_dims} code_bytes={code_bytes} kernel={}: {actual} != {reference}",
+                    candidate.name()
+                );
+            }
+        }
+
+        // Tie symmetry: identical code vectors must produce bit-identical dots.
+        let query: Vec<f32> = (0..1024).map(|i| (i as f32 * 0.13).sin()).collect();
+        let codes: Vec<u8> = (0..512).map(|i| ((i * 29) ^ 0xA5) as u8).collect();
+        let kernel = ex_dot_dispatch(4).get();
+        let a = kernel.call(&query, &codes);
+        let b = kernel.call(&query, &codes);
+        assert_eq!(a.to_bits(), b.to_bits());
     }
 }

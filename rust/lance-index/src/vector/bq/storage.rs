@@ -4475,11 +4475,7 @@ fn compute_single_rq_distance(
     dist_table: &[f32],
 ) -> f32 {
     let remainder = num_vectors % BATCH_SIZE;
-    let mut dist_table_iter = dist_table
-        .as_chunks::<SEGMENT_NUM_CODES>()
-        .0
-        .iter()
-        .tuples();
+    let dist_table_pairs = dist_table.as_chunks::<{ SEGMENT_NUM_CODES * 2 }>().0;
 
     if id < num_vectors - remainder {
         let batch_codes = &codes[id / BATCH_SIZE * BATCH_SIZE * num_code_bytes
@@ -4487,19 +4483,22 @@ fn compute_single_rq_distance(
 
         let id_in_batch = id % BATCH_SIZE;
         let idx = PERM0_INVERSE[id_in_batch % 16];
-        let is_lower = id_in_batch < 16;
+        let blocks = batch_codes.as_chunks::<BATCH_SIZE>().0;
 
+        // Hoist `is_lower` and decode both nibbles directly without packing
+        // and unpacking a byte, preserving exact left-to-right f32 addition order.
         let mut dist = 0.0f32;
-        for block in batch_codes.as_chunks::<BATCH_SIZE>().0 {
-            let code_byte = if is_lower {
-                (block[idx] & 0xF) | (block[idx + 16] << 4)
-            } else {
-                (block[idx] >> 4) | (block[idx + 16] & 0xF0)
-            };
-            if let Some((current_dt, next_dt)) = dist_table_iter.next() {
-                let current_code = (code_byte & 0x0F) as usize;
-                let next_code = (code_byte >> 4) as usize;
-                dist += current_dt[current_code] + next_dt[next_code];
+        if id_in_batch < 16 {
+            for (block, dt_pair) in blocks.iter().zip(dist_table_pairs.iter()) {
+                let current_code = (block[idx] & 0x0F) as usize;
+                let next_code = (block[idx + 16] & 0x0F) as usize;
+                dist += dt_pair[current_code] + dt_pair[SEGMENT_NUM_CODES + next_code];
+            }
+        } else {
+            for (block, dt_pair) in blocks.iter().zip(dist_table_pairs.iter()) {
+                let current_code = (block[idx] >> 4) as usize;
+                let next_code = (block[idx + 16] >> 4) as usize;
+                dist += dt_pair[current_code] + dt_pair[SEGMENT_NUM_CODES + next_code];
             }
         }
         dist
@@ -4508,12 +4507,15 @@ fn compute_single_rq_distance(
         let remainder_codes = &codes[(num_vectors - remainder) * num_code_bytes..];
 
         let mut dist = 0.0f32;
-        for &code_byte in remainder_codes.iter().skip(offset_id).step_by(remainder) {
-            if let Some((current_dt, next_dt)) = dist_table_iter.next() {
-                let current_code = (code_byte & 0x0F) as usize;
-                let next_code = (code_byte >> 4) as usize;
-                dist += current_dt[current_code] + next_dt[next_code];
-            }
+        for (&code_byte, dt_pair) in remainder_codes
+            .iter()
+            .skip(offset_id)
+            .step_by(remainder)
+            .zip(dist_table_pairs.iter())
+        {
+            let current_code = (code_byte & 0x0F) as usize;
+            let next_code = (code_byte >> 4) as usize;
+            dist += dt_pair[current_code] + dt_pair[SEGMENT_NUM_CODES + next_code];
         }
         dist
     }
@@ -7683,6 +7685,93 @@ mod tests {
                 assert!(enc > p, "ordering failed for {v}");
             }
             prev = Some(enc);
+        }
+    }
+
+    #[test]
+    fn test_compute_single_rq_distance_matches_reference_bit_for_bit() {
+        use rand::{Rng, SeedableRng, rngs::SmallRng};
+
+        fn reference_compute_single_rq_distance(
+            codes: &[u8],
+            id: usize,
+            num_vectors: usize,
+            num_code_bytes: usize,
+            dist_table: &[f32],
+        ) -> f32 {
+            let remainder = num_vectors % BATCH_SIZE;
+            let mut dist_table_iter = dist_table
+                .as_chunks::<SEGMENT_NUM_CODES>()
+                .0
+                .iter()
+                .tuples();
+
+            if id < num_vectors - remainder {
+                let batch_codes = &codes[id / BATCH_SIZE * BATCH_SIZE * num_code_bytes
+                    ..(id / BATCH_SIZE + 1) * BATCH_SIZE * num_code_bytes];
+                let id_in_batch = id % BATCH_SIZE;
+                let idx = PERM0_INVERSE[id_in_batch % 16];
+                let is_lower = id_in_batch < 16;
+
+                let mut dist = 0.0f32;
+                for block in batch_codes.as_chunks::<BATCH_SIZE>().0 {
+                    let code_byte = if is_lower {
+                        (block[idx] & 0xF) | (block[idx + 16] << 4)
+                    } else {
+                        (block[idx] >> 4) | (block[idx + 16] & 0xF0)
+                    };
+                    if let Some((current_dt, next_dt)) = dist_table_iter.next() {
+                        let current_code = (code_byte & 0x0F) as usize;
+                        let next_code = (code_byte >> 4) as usize;
+                        dist += current_dt[current_code] + next_dt[next_code];
+                    }
+                }
+                dist
+            } else {
+                let offset_id = id - (num_vectors - remainder);
+                let remainder_codes = &codes[(num_vectors - remainder) * num_code_bytes..];
+
+                let mut dist = 0.0f32;
+                for &code_byte in remainder_codes.iter().skip(offset_id).step_by(remainder) {
+                    if let Some((current_dt, next_dt)) = dist_table_iter.next() {
+                        let current_code = (code_byte & 0x0F) as usize;
+                        let next_code = (code_byte >> 4) as usize;
+                        dist += current_dt[current_code] + next_dt[next_code];
+                    }
+                }
+                dist
+            }
+        }
+
+        let mut rng = SmallRng::seed_from_u64(0x5eed_1234);
+        for &(num_vectors, num_code_bytes) in &[(64, 16), (77, 32), (33, 128), (19, 8)] {
+            let codes: Vec<u8> = (0..num_vectors * num_code_bytes)
+                .map(|_| rng.random::<u8>())
+                .collect();
+            let dist_table: Vec<f32> = (0..num_code_bytes * 2 * SEGMENT_NUM_CODES)
+                .map(|_| rng.random_range(-3.0f32..3.0f32))
+                .collect();
+            for id in 0..num_vectors {
+                let expected = reference_compute_single_rq_distance(
+                    &codes,
+                    id,
+                    num_vectors,
+                    num_code_bytes,
+                    &dist_table,
+                );
+                let actual = compute_single_rq_distance(
+                    &codes,
+                    id,
+                    num_vectors,
+                    num_code_bytes,
+                    &dist_table,
+                );
+                assert_eq!(
+                    actual.to_bits(),
+                    expected.to_bits(),
+                    "mismatch for num_vectors={num_vectors} num_code_bytes={num_code_bytes} id={id}"
+                );
+            }
         }
     }
 }

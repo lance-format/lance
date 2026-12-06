@@ -2538,6 +2538,131 @@ async fn test_tag_checkout_branch_replacement_dictionary(
 }
 
 #[rstest]
+#[case::etag_full_tail(true, 65536)]
+#[case::etag_partial_tail(true, 128)]
+#[case::tokenless_partial_tail(false, 128)]
+#[tokio::test]
+async fn test_explicit_version_open_replacement_dictionary(
+    #[case] etag: bool,
+    #[case] block_size: usize,
+) {
+    let dir = TempDir::default();
+    let prefix = if cfg!(windows) { "/" } else { "" };
+    let uri = format!("file-object-store://{prefix}{}", dir.path_str());
+    let column: Int8DictionaryArray = std::iter::once(Some("before")).collect();
+    let batch =
+        RecordBatch::try_from_iter([("word", Arc::new(column) as arrow_array::ArrayRef)]).unwrap();
+    let schema = batch.schema();
+    let root = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        &uri,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::Legacy),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let path = root.manifest_location().path.clone();
+    let replacement = root.table_state.base.clone().join("replacement.manifest");
+    let mut manifest = root.manifest().clone();
+    manifest
+        .schema
+        .metadata
+        .insert("publication".into(), "after!".into());
+    manifest.schema.fields[0]
+        .dictionary
+        .as_mut()
+        .unwrap()
+        .values = Some(Arc::new(StringArray::from(vec!["after!"])));
+    lance_table::io::commit::write_manifest_file_to_path(
+        &root.table_state.object_store,
+        &mut manifest,
+        None,
+        &replacement,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut policy = ProxyObjectStorePolicy::new();
+    let target_path = path.clone();
+    policy.set_obj_meta_policy(
+        "manifest_meta",
+        Arc::new(move |method, mut meta| {
+            if (method == "head" || method == "get_opts") && meta.location == target_path && !etag {
+                meta.e_tag = None;
+            }
+            Ok(meta)
+        }),
+    );
+    policy.set_before_policy(
+        "replace_after_suffix_get",
+        Arc::new(move |method, target| {
+            if method == "get_opts"
+                && target == &path
+                && reads.fetch_add(1, AtomicOrdering::SeqCst) == 1
+                && std::path::Path::new(&to_local_path(&replacement)).exists()
+            {
+                std::fs::rename(to_local_path(&replacement), to_local_path(&path))?;
+            }
+            Ok(())
+        }),
+    );
+
+    let session = Arc::new(crate::session::Session::default());
+    let opened = DatasetBuilder::from_uri(&uri)
+        .with_session(session)
+        .with_version(1)
+        .with_store_params(ObjectStoreParams {
+            block_size: Some(block_size),
+            object_store_wrapper: Some(Arc::new(BranchTagReadPolicy(Arc::new(Mutex::new(policy))))),
+            ..Default::default()
+        })
+        .load()
+        .await;
+
+    match opened {
+        Ok(snapshot) => {
+            let schema = snapshot.schema();
+            let expected = schema
+                .metadata
+                .get("publication")
+                .map_or("before", String::as_str);
+            let values = schema.fields[0]
+                .dictionary
+                .as_ref()
+                .unwrap()
+                .values
+                .as_ref()
+                .unwrap();
+            assert_eq!(
+                values.as_string::<i32>().value(0),
+                expected,
+                "dictionary values must match schema generation (never mix A and B)"
+            );
+            if etag && block_size == 65536 {
+                assert_eq!(
+                    expected, "before",
+                    "full-tail suffix GET must decode dictionary from in-memory tail without reopening"
+                );
+            }
+        }
+        Err(err) => {
+            assert!(
+                etag && block_size == 128,
+                "unexpected error for etag={etag}, block_size={block_size}: {err}"
+            );
+            assert!(
+                matches!(err, Error::RefConflict { .. }),
+                "expected RefConflict on dictionary generation mismatch, got {err:?}"
+            );
+        }
+    }
+}
+
+#[rstest]
 #[case::tokenless_tail(false, 32, false)]
 #[case::tokenless_stream(false, 8192, false)]
 #[case::conditional(true, 8192, false)]

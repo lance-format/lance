@@ -4762,6 +4762,23 @@ pub trait StructuralPageDecoder: std::fmt::Debug + Send {
             "decoded_bytes is not implemented for this page decoder".to_string(),
         ))
     }
+
+    /// Returns a decoded payload bound when a physical dictionary is expanded
+    /// into plain values, without consuming rows. Includes variable-width offsets;
+    /// field decoders account for validity separately. Non-dictionary pages use
+    /// their ordinary decoded-byte estimate.
+    ///
+    /// For example, a dictionary containing `"a"` and `"abcd"` can bound three
+    /// expanded UTF-8 values by `3 * 4` value bytes plus `4 * 4` offset bytes,
+    /// regardless of which keys the next three rows contain.
+    fn decoded_expanded_bytes(&self, num_rows: u64) -> Result<u64> {
+        if self.dictionary_len().is_some() {
+            return Err(Error::not_supported(
+                "Expanded dictionary byte size is unavailable for this page decoder",
+            ));
+        }
+        self.decoded_bytes(num_rows)
+    }
 }
 
 #[derive(Debug)]
@@ -6347,7 +6364,7 @@ mod tests {
         let values = arrow_cast::cast(&values, &data_type).unwrap();
         let values = if nested {
             Arc::new(arrow_array::StructArray::from(vec![(
-                Arc::new(ArrowField::new("text", data_type, true)),
+                Arc::new(ArrowField::new("text", data_type.clone(), true)),
                 values,
             )])) as ArrayRef
         } else {
@@ -6368,10 +6385,16 @@ mod tests {
         let concatenated = arrow_select::concat::concat_batches(&input.schema(), &batches).unwrap();
         assert_eq!(concatenated, input);
 
-        // A smaller initial batch must not become a permanent row limit.
         if value_bytes == 32 && readahead == 1 {
-            assert!(batches.len() >= 2);
-            assert!(batches[1].num_rows() > batches[0].num_rows());
+            if data_type == DataType::Utf8 && !nested {
+                // The loaded dictionary bound fits all short values immediately.
+                assert_eq!(batches.len(), 1);
+                assert_eq!(batches[0].num_rows(), input.num_rows());
+            } else {
+                // A smaller initial batch must not become a permanent row limit.
+                assert!(batches.len() >= 2);
+                assert!(batches[1].num_rows() > batches[0].num_rows());
+            }
         }
     }
 

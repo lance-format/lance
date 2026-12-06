@@ -686,6 +686,36 @@ pub struct VariableWidthBlock {
 struct ValidVariableWidthLayout;
 
 impl VariableWidthBlock {
+    /// Maximum value length from normalized offsets, or `None` for an invalid layout.
+    pub(crate) fn max_value_length(&self) -> Option<u64> {
+        match self.bits_per_offset {
+            32 => self.max_value_length_typed::<u32>(),
+            64 => self.max_value_length_typed::<u64>(),
+            _ => None,
+        }
+    }
+
+    fn max_value_length_typed<T: ArrowNativeType + bytemuck::Pod + Into<u64>>(
+        &self,
+    ) -> Option<u64> {
+        if !self.offsets.len().is_multiple_of(size_of::<T>()) {
+            return None;
+        }
+        let count = usize::try_from(self.num_values).ok()?.checked_add(1)?;
+        let offsets = self.offsets.borrow_to_typed_view::<T>();
+        let offsets = offsets.get(..count)?;
+        if offsets.first().copied().map(Into::into) != Some(0) {
+            return None;
+        }
+        offsets.windows(2).try_fold(0, |max_length, pair| {
+            let end = pair[1].into();
+            if end > self.data.len() as u64 {
+                return None;
+            }
+            Some(max_length.max(end.checked_sub(pair[0].into())?))
+        })
+    }
+
     fn append_error(&self, selection: &Range<u64>, detail: impl std::fmt::Display) -> Error {
         Error::corrupt_file_named(
             "variable width data block",

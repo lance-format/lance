@@ -2199,6 +2199,7 @@ impl Dataset {
         let commit_handler_replaced = config.commit_handler.is_some();
         if let Some(commit_handler) = config.commit_handler {
             ds.table_state.commit_handler = commit_handler;
+            ds.table_state.clear_loaded_index_metadata();
         }
         if accessor_replaced || config.block_size.is_some() || commit_handler_replaced {
             // Refs binds the primary store and commit handler when it is built.

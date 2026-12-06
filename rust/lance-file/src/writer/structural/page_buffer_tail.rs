@@ -5,7 +5,7 @@ use lance_core::{Error, Result, utils::bit::pad_bytes_u64};
 use lance_io::traits::Writer as ObjectWriter;
 use tokio::io::AsyncWriteExt;
 
-use super::{PAD_BUFFER, PAGE_BUFFER_ALIGNMENT, StructuralFileSink, pbfile};
+use super::{PAD_BUFFER, PAGE_BUFFER_ALIGNMENT, pbfile};
 
 // Sidecar and resident page metadata mark deferred offsets until the tail is
 // written. The marker cannot collide with a 64-byte-aligned physical offset.
@@ -71,25 +71,49 @@ impl PageBufferTail {
             + pad_bytes_u64::<{ PAGE_BUFFER_ALIGNMENT as u64 }>(position)
     }
 
-    pub(super) async fn flush(&mut self, writer: &mut Box<dyn ObjectWriter>) -> Result<()> {
+    pub(super) async fn flush(
+        &mut self,
+        writer: &mut Box<dyn ObjectWriter>,
+        position: &mut u64,
+    ) -> Result<()> {
         if self.pending_aligned_bytes == 0 {
             return Ok(());
         }
         self.buffers
             .sort_unstable_by_key(|buffer| (buffer.column_index, buffer.write_order));
-        let padding =
-            pad_bytes_u64::<{ PAGE_BUFFER_ALIGNMENT as u64 }>(writer.tell().await? as u64);
-        writer.write_all(&PAD_BUFFER[..padding as usize]).await?;
-        for buffer in &mut self.buffers {
+        let start_pos = *position;
+        let leading_padding = pad_bytes_u64::<{ PAGE_BUFFER_ALIGNMENT as u64 }>(start_pos) as usize;
+        let total_bytes = leading_padding + self.pending_aligned_bytes;
+        let mut packed = Vec::with_capacity(total_bytes);
+        if leading_padding > 0 {
+            packed.extend_from_slice(&PAD_BUFFER[..leading_padding]);
+        }
+        let mut cur_pos = start_pos + leading_padding as u64;
+        let mut assigned_positions = Vec::with_capacity(self.buffers.len());
+        for (idx, buffer) in self.buffers.iter().enumerate() {
             if buffer.position.is_none() {
-                let position = writer.tell().await? as u64;
-                StructuralFileSink::write_aligned_buffer_to(writer, &buffer.bytes).await?;
-                self.pending_aligned_bytes -=
-                    buffer.bytes.len().next_multiple_of(PAGE_BUFFER_ALIGNMENT);
-                buffer.position = Some(position);
-                buffer.bytes = Box::default();
+                let len = buffer.bytes.len();
+                let aligned_len = len.next_multiple_of(PAGE_BUFFER_ALIGNMENT);
+                let pad = aligned_len - len;
+                packed.extend_from_slice(&buffer.bytes);
+                if pad > 0 {
+                    packed.extend_from_slice(&PAD_BUFFER[..pad]);
+                }
+                assigned_positions.push((idx, cur_pos));
+                cur_pos += aligned_len as u64;
             }
         }
+        // Only commit tail offsets and clear staged payloads after the full
+        // tail write completes, so a failed or cancelled write cannot leave
+        // the tail appearing flushed on retry.
+        writer.write_all(&packed).await?;
+        for (idx, pos) in assigned_positions {
+            let buffer = &mut self.buffers[idx];
+            buffer.position = Some(pos);
+            buffer.bytes = Box::default();
+        }
+        self.pending_aligned_bytes = 0;
+        *position = cur_pos;
         Ok(())
     }
 

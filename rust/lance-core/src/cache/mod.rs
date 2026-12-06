@@ -313,6 +313,7 @@ struct CacheState {
     misses: AtomicU64,
     hits_at_clear: AtomicU64,
     misses_at_clear: AtomicU64,
+    clear_epoch: AtomicU64,
     native_hits: std::sync::atomic::AtomicU64,
     native_misses: std::sync::atomic::AtomicU64,
     activity: diagnostics::ActivityCounters,
@@ -334,6 +335,7 @@ impl CacheState {
             misses: AtomicU64::new(0),
             hits_at_clear: AtomicU64::new(0),
             misses_at_clear: AtomicU64::new(0),
+            clear_epoch: AtomicU64::new(0),
             native_hits: std::sync::atomic::AtomicU64::new(0),
             native_misses: std::sync::atomic::AtomicU64::new(0),
             activity: Default::default(),
@@ -880,12 +882,30 @@ impl LanceCache {
 
     pub async fn clear(&self) {
         self.state.backend.clear().await;
+        self.state.clear_epoch.fetch_add(1, Ordering::AcqRel);
         // Reset the legacy view using watermarks so hot lookups still need
         // only one atomic increment for both lifetime and resettable stats.
         self.state.record_clear(
             self.state.hits.load(Ordering::Relaxed),
             self.state.misses.load(Ordering::Relaxed),
         );
+    }
+
+    /// Monotonic epoch incremented each time [`clear`](Self::clear) is called
+    /// on this wrapper (or any of its clones / child namespaces).
+    pub fn wrapper_clear_epoch(&self) -> u64 {
+        self.state.clear_epoch.load(Ordering::Acquire)
+    }
+
+    /// Underlying backend clear epoch, if the backend tracks clears across
+    /// distinct wrappers sharing the same backend.
+    pub fn backend_clear_epoch(&self) -> Option<u64> {
+        self.state.backend.clear_epoch()
+    }
+
+    /// Combined `(wrapper_clear_epoch, backend_clear_epoch)` snapshot.
+    pub fn clear_epoch(&self) -> (u64, Option<u64>) {
+        (self.wrapper_clear_epoch(), self.backend_clear_epoch())
     }
 
     /// Cheap lifetime diagnostics, shared with clones and child namespaces.
@@ -3480,5 +3500,36 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(value.as_slice(), &[7]);
+    }
+
+    #[tokio::test]
+    async fn clear_epoch_tracks_builtin_shared_and_custom_backends() {
+        for backend in [
+            Arc::new(MokaCacheBackend::with_capacity(4096)) as Arc<dyn CacheBackend>,
+            Arc::new(MokaCacheBackend::no_cache()) as Arc<dyn CacheBackend>,
+            Arc::new(QuickCacheBackend::with_capacity(4096)) as Arc<dyn CacheBackend>,
+            Arc::new(QuickCacheBackend::with_capacity(0)) as Arc<dyn CacheBackend>,
+        ] {
+            let wrapper_a = LanceCache::with_backend(backend.clone());
+            let wrapper_b = LanceCache::with_backend(backend.clone());
+            assert_eq!(wrapper_a.wrapper_clear_epoch(), 0);
+            assert_eq!(wrapper_a.backend_clear_epoch(), Some(0));
+            assert_eq!(wrapper_b.backend_clear_epoch(), Some(0));
+
+            wrapper_b.clear().await;
+            assert_eq!(wrapper_b.wrapper_clear_epoch(), 1);
+            assert_eq!(wrapper_a.wrapper_clear_epoch(), 0);
+            assert_eq!(wrapper_b.backend_clear_epoch(), Some(1));
+            assert_eq!(wrapper_a.backend_clear_epoch(), Some(1));
+        }
+
+        let custom: Arc<dyn CacheBackend> = Arc::new(HashMapBackend::default());
+        let wrapper_a = LanceCache::with_backend(custom.clone());
+        let wrapper_b = LanceCache::with_backend(custom);
+        assert_eq!(wrapper_a.backend_clear_epoch(), None);
+        wrapper_b.clear().await;
+        assert_eq!(wrapper_b.wrapper_clear_epoch(), 1);
+        assert_eq!(wrapper_a.wrapper_clear_epoch(), 0);
+        assert_eq!(wrapper_a.backend_clear_epoch(), None);
     }
 }
