@@ -2480,16 +2480,23 @@ mod tests {
     use crate::encodings::logical::primitive::chunk_index::{
         MiniBlockChunkIndex, PrefixSums, RowMapping,
     };
+    use crate::encodings::logical::primitive::miniblock::{
+        MiniBlockCompressionContext, MiniBlockCompressor,
+    };
     use crate::encodings::logical::primitive::tests::encoded_u16_frame;
     use crate::encodings::logical::primitive::{LoadedChunk, MINIBLOCK_ALIGNMENT};
     #[cfg(feature = "zstd")]
     use crate::encodings::logical::r#struct::StructuralStructDecoder;
-    use crate::encodings::physical::binary::{BinaryMiniBlockDecompressor, VariableEncoder};
+    use crate::encodings::physical::binary::{
+        BinaryMiniBlockDecompressor, BinaryMiniBlockEncoder, VariableEncoder,
+    };
     #[cfg(feature = "bitpacking")]
     use crate::encodings::physical::bitpacking::InlineBitpacking;
     use crate::encodings::physical::block::{
         CompressionConfig, CompressionScheme, GeneralBufferCompressor,
     };
+    use crate::encodings::physical::fsst::FsstMiniBlockEncoder;
+    use crate::encodings::physical::general::GeneralMiniBlockCompressor;
     use crate::encodings::physical::rle::{RleDecompressor, RunLengthWidth};
     use crate::encodings::physical::value::ValueDecompressor;
     use crate::format::{EncodingUtils, metadata};
@@ -3037,43 +3044,86 @@ mod tests {
     }
 
     #[rstest]
-    #[case::full(&[8])]
-    #[case::partial(&[1, 4, 3])]
+    #[case::full(&[64])]
+    #[case::partial(&[1, 32, 31])]
     fn test_miniblock_planned_general_bytes(
         #[case] batch_sizes: &[u64],
         #[values(CompressionScheme::Lz4, CompressionScheme::Zstd)] scheme: CompressionScheme,
         #[values(32, 64)] bits_per_offset: u8,
         #[values(false, true)] large_header: bool,
+        #[values(false, true)] is_fsst_encoded: bool,
     ) {
         let compression = CompressionConfig::new(scheme, None);
-        let compressor = GeneralBufferCompressor::get_compressor(compression).unwrap();
-        let values = (0..8)
-            .map(|row| vec![b'a' + row as u8; row * 257])
+        let values = (0..64)
+            .map(|row| {
+                if row == 0 {
+                    String::new()
+                } else {
+                    format!("{row}: {}", "abcdefgh".repeat(128))
+                }
+            })
             .collect::<Vec<_>>();
+        let expected: ArrayRef = if bits_per_offset == 32 {
+            Arc::new(StringArray::from(values.clone()))
+        } else {
+            Arc::new(LargeStringArray::from(values.clone()))
+        };
+        let inner: Box<dyn MiniBlockCompressor> = if is_fsst_encoded {
+            Box::new(FsstMiniBlockEncoder::new(Some(4096)))
+        } else {
+            Box::new(BinaryMiniBlockEncoder::new(Some(4096)))
+        };
+        let (encoded, encoding) = GeneralMiniBlockCompressor::new(inner, compression)
+            .compress(
+                MiniBlockCompressionContext::new(0, true, true),
+                DataBlock::from_arrays(std::slice::from_ref(&expected), expected.len() as u64),
+            )
+            .unwrap();
+        assert!(matches!(
+            encoding.compression,
+            Some(metadata::compressive_encoding::Compression::General(_))
+        ));
+        assert!(encoded.chunks.len() > 1);
+        let frame = GeneralBufferCompressor::get_compressor(compression).unwrap();
         let mut chunk_bounds = Vec::new();
-        let chunks = values
-            .chunks(4)
+        let mut byte_offset = 0;
+        let mut row_offset = 0;
+        let mut general_bytes = 0;
+        let chunks = encoded
+            .chunks
+            .iter()
             .enumerate()
-            .map(|(chunk_idx, values)| {
-                let slices = values.iter().map(Vec::as_slice).collect::<Vec<_>>();
-                let raw = binary_value_buffer(&slices, bits_per_offset);
-                let mut compressed = Vec::new();
-                compressor.compress(&raw, &mut compressed).unwrap();
+            .map(|(chunk_idx, chunk)| {
+                let num_rows = if chunk.log_num_values == 0 {
+                    encoded.num_values - row_offset
+                } else {
+                    1_u64 << chunk.log_num_values
+                };
+                let size = chunk.buffer_sizes[0] as usize;
+                let compressed = encoded.data[0].slice_with_length(byte_offset, size);
+                let raw_size = frame.exact_decompressed_size_of_value(&compressed).unwrap();
+                general_bytes += raw_size;
                 let data = miniblock_chunk(&compressed, large_header);
-                chunk_bounds.push((raw.len() as u64).max(data.len() as u64));
+                let bound = raw_size * if is_fsst_encoded { 8 } else { 1 };
+                chunk_bounds.push((
+                    row_offset..row_offset + num_rows,
+                    bound.max(data.len() as u64),
+                ));
+                row_offset += num_rows;
+                byte_offset += size;
                 LoadedChunk {
                     byte_range: 0..data.len() as u64,
                     data,
-                    items_in_chunk: 4,
+                    items_in_chunk: num_rows,
                     chunk_idx,
                 }
             })
             .collect();
-        let encoding = EncodingUtils::wrapped(
-            compression,
-            EncodingUtils::variable(EncodingUtils::flat(u64::from(bits_per_offset), None), None),
-        )
-        .unwrap();
+        assert_eq!(row_offset, values.len() as u64);
+        if is_fsst_encoded {
+            // Ensure the fixture needs an FSST expansion bound, not just General's prefix.
+            assert!(general_bytes < values.iter().map(|value| value.len() as u64).sum::<u64>());
+        }
         let strategy = DefaultDecompressionStrategy::default();
         let mut decoder = MiniBlockDecoder {
             structural_projection: None,
@@ -3085,17 +3135,19 @@ mod tests {
                 .into(),
             def_meaning: Arc::from([]),
             loaded_chunks: chunks,
-            instructions: (0..2)
-                .map(|chunk_idx| ChunkInstructions {
+            instructions: chunk_bounds
+                .iter()
+                .enumerate()
+                .map(|(chunk_idx, (rows, _))| ChunkInstructions {
                     chunk_idx,
                     preamble: PreambleAction::Absent,
                     rows_to_skip: 0,
-                    rows_to_take: 4,
+                    rows_to_take: rows.end - rows.start,
                     take_trailer: false,
                 })
                 .collect(),
             offset_in_current_chunk: 0,
-            num_rows: 8,
+            num_rows: values.len() as u64,
             num_buffers: 1,
             dictionary: None,
             has_large_chunk: large_header,
@@ -3109,8 +3161,10 @@ mod tests {
             assert_eq!(decoder.decoded_bytes(num_rows).unwrap(), planned);
             assert_eq!(
                 planned,
-                chunk_bounds[(start / 4) as usize..=((end - 1) / 4) as usize]
+                chunk_bounds
                     .iter()
+                    .filter(|(rows, _)| rows.start < end && rows.end > start)
+                    .map(|(_, bound)| bound)
                     .sum::<u64>()
             );
             let decoded = decoder.drain(num_rows).unwrap().decode().unwrap().data;
@@ -3129,12 +3183,12 @@ mod tests {
             for (row, expected) in values[start as usize..end as usize].iter().enumerate() {
                 assert_eq!(
                     &data.data[offsets[row] as usize..offsets[row + 1] as usize],
-                    expected.as_slice()
+                    expected.as_bytes()
                 );
             }
             start = end;
         }
-        assert_eq!(start, 8);
+        assert_eq!(start, values.len() as u64);
         assert_eq!(decoder.decoded_bytes(0).unwrap(), 0);
     }
 
