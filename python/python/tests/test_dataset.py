@@ -11525,6 +11525,75 @@ def test_create_table_from_pydict(tmp_path):
     assert ds.to_table() == pa.Table.from_pydict(dat)
 
 
+@pytest.mark.filterwarnings("ignore:The 'index_cache_size' parameter is deprecated")
+@pytest.mark.parametrize(
+    "param, requirement",
+    [
+        ("block_size", "positive"),
+        ("index_cache_size", "non-negative"),
+        ("metadata_cache_size", "non-negative"),
+        ("index_cache_size_bytes", "non-negative"),
+        ("metadata_cache_size_bytes", "non-negative"),
+    ],
+)
+@pytest.mark.parametrize("value", [-1, 1 << 100])
+def test_dataset_rejects_invalid_read_sizes(tmp_path, param, value, requirement):
+    lance.write_dataset(pa.table({"id": range(4)}), tmp_path, max_rows_per_file=2)
+    match = rf"{param} must be a {requirement} integer.*got {value}"
+
+    with pytest.raises(ValueError, match=match):
+        lance.LanceDataset(tmp_path, **{param: value})
+    if param != "metadata_cache_size":
+        with pytest.raises(ValueError, match=match):
+            lance.dataset(tmp_path, **{param: value})
+
+
+@pytest.mark.parametrize("value", [1.5, "1"])
+def test_dataset_read_size_type_error(tmp_path, value):
+    with pytest.raises(TypeError, match="block_size"):
+        lance.dataset(tmp_path, block_size=value)
+
+
+def test_dataset_rejects_zero_block_size(tmp_path):
+    lance.write_dataset(pa.table({"id": range(4)}), tmp_path, max_rows_per_file=2)
+    with pytest.raises(
+        ValueError, match="block_size must be a positive integer.*got 0"
+    ):
+        lance.LanceDataset(tmp_path, block_size=0)
+    with pytest.raises(
+        ValueError, match="block_size must be a positive integer.*got 0"
+    ):
+        lance.dataset(tmp_path, block_size=0)
+
+
+@pytest.mark.filterwarnings("ignore:The 'index_cache_size' parameter is deprecated")
+@pytest.mark.parametrize(
+    "param",
+    [
+        "index_cache_size",
+        "metadata_cache_size",
+        "index_cache_size_bytes",
+        "metadata_cache_size_bytes",
+    ],
+)
+@pytest.mark.parametrize("value", [None, 0, 1])
+def test_dataset_valid_cache_sizes(tmp_path, param, value):
+    table = pa.table({"id": range(4)})
+    lance.write_dataset(table, tmp_path, max_rows_per_file=2)
+
+    assert lance.LanceDataset(tmp_path, **{param: value}).to_table() == table
+    if param != "metadata_cache_size":
+        assert lance.dataset(tmp_path, **{param: value}).to_table() == table
+
+
+@pytest.mark.parametrize("block_size", [1, 4, 8, 15, 16, 4096])
+def test_dataset_valid_block_size(tmp_path, block_size):
+    table = pa.table({"id": range(4)})
+    lance.write_dataset(table, tmp_path, max_rows_per_file=2)
+
+    assert lance.dataset(tmp_path, block_size=block_size).to_table() == table
+
+
 def test_metadata_cache_size(tmp_path):
     lance.write_dataset(pa.table({"id": [1, 2, 3]}), tmp_path / "test")
 

@@ -209,13 +209,14 @@ def dataset(
         ``YYYY-MM-DD HH:MM:SS``. Use ``version`` for version numbers or tags.
     block_size : optional, int
         Block size in bytes. Provide a hint for the size of the minimal I/O request.
+        Must be positive.
     commit_lock : optional, lance.commit.CommitLock
         A custom commit lock.  Only needed if your object store does not support
         atomic commits.  See the user guide for more details.
     index_cache_size : optional, int
         Index cache size. Index cache is a LRU cache with TTL. This number specifies the
         number of index pages, for example, IVF partitions, to be cached in
-        the host memory. Default value is ``256``.
+        the host memory. Must be non-negative. Default value is ``256``.
 
         Roughly, for an ``IVF_PQ`` partition with ``n`` rows, the size of each index
         page equals the combination of the pq code (``nd.array([n,pq], dtype=uint8))``
@@ -250,7 +251,10 @@ def dataset(
     metadata_cache_size_bytes : optional, int
         Size of the metadata cache in bytes. This cache is used to store metadata
         information about the dataset, such as schema and statistics. If not specified,
-        a default size will be used.
+        a default size will be used. Must be non-negative; zero disables this cache.
+    index_cache_size_bytes : optional, int
+        Size of the index cache in bytes. If not specified, a default size will be used.
+        Must be non-negative; zero disables this cache.
     read_params : optional, dict
         Dictionary of read parameters. Currently supports:
         - cache_repetition_index (bool): Whether to cache repetition indices for

@@ -556,6 +556,48 @@ fn extract_version_number(value: &Bound<'_, PyAny>) -> PyResult<u64> {
     })
 }
 
+/// Validate read sizes before unsigned extraction can hide the argument name.
+fn extract_read_size(
+    value: Option<Bound<'_, PyAny>>,
+    name: &str,
+    minimum: usize,
+) -> PyResult<Option<usize>> {
+    value
+        .map(|value| {
+            let requirement = if minimum == 0 {
+                "non-negative"
+            } else {
+                "positive"
+            };
+            let invalid_size = || {
+                PyValueError::new_err(format!(
+                    "{name} must be a {requirement} integer no greater than {}, got {value}",
+                    usize::MAX
+                ))
+            };
+            let size = value.extract::<usize>().map_err(|err| {
+                if err.is_instance_of::<PyOverflowError>(value.py()) {
+                    invalid_size()
+                } else if err
+                    .get_type(value.py())
+                    .is(value.py().get_type::<PyTypeError>())
+                {
+                    let named_err =
+                        PyTypeError::new_err(format!("{name}: {}", err.value(value.py())));
+                    named_err.set_cause(value.py(), Some(err));
+                    named_err
+                } else {
+                    err
+                }
+            })?;
+            if size < minimum {
+                return Err(invalid_size());
+            }
+            Ok(size)
+        })
+        .transpose()
+}
+
 fn version_to_py(py: Python<'_>, version: &Version) -> PyResult<Py<PyAny>> {
     let dict = PyDict::new(py);
     dict.set_item("version", version.version)?;
@@ -694,14 +736,14 @@ impl Dataset {
         py: Python,
         uri: String,
         version: Option<Bound<PyAny>>,
-        block_size: Option<usize>,
-        index_cache_size: Option<usize>,
-        metadata_cache_size: Option<usize>,
+        block_size: Option<Bound<PyAny>>,
+        index_cache_size: Option<Bound<PyAny>>,
+        metadata_cache_size: Option<Bound<PyAny>>,
         commit_handler: Option<Py<PyAny>>,
         storage_options: Option<HashMap<String, String>>,
         manifest: Option<&[u8]>,
-        metadata_cache_size_bytes: Option<usize>,
-        index_cache_size_bytes: Option<usize>,
+        metadata_cache_size_bytes: Option<Bound<PyAny>>,
+        index_cache_size_bytes: Option<Bound<PyAny>>,
         read_params: Option<&Bound<PyDict>>,
         session: Option<Session>,
         namespace_client: Option<&Bound<'_, PyAny>>,
@@ -709,6 +751,13 @@ impl Dataset {
         namespace_client_managed_versioning: bool,
         base_store_params: Option<HashMap<String, HashMap<String, String>>>,
     ) -> PyResult<Self> {
+        let block_size = extract_read_size(block_size, "block_size", 1)?;
+        let index_cache_size = extract_read_size(index_cache_size, "index_cache_size", 0)?;
+        let metadata_cache_size = extract_read_size(metadata_cache_size, "metadata_cache_size", 0)?;
+        let metadata_cache_size_bytes =
+            extract_read_size(metadata_cache_size_bytes, "metadata_cache_size_bytes", 0)?;
+        let index_cache_size_bytes =
+            extract_read_size(index_cache_size_bytes, "index_cache_size_bytes", 0)?;
         let mut params = ReadParams::default();
         if let Some(metadata_cache_size_bytes) = metadata_cache_size_bytes {
             params.metadata_cache_size_bytes(metadata_cache_size_bytes);
