@@ -2702,6 +2702,62 @@ def test_cleanup_old_versions(tmp_path):
     assert stats.old_versions == 1
 
 
+@pytest.mark.parametrize("value", [-1, -(2**100), 2**100])
+@pytest.mark.parametrize(
+    "method,keyword",
+    [
+        ("cleanup_old_versions", "retain_versions"),
+        ("cleanup_old_versions", "delete_rate_limit"),
+        ("cleanup_old_versions", "delete_concurrency"),
+        ("cleanup_old_versions", "versions"),
+        ("explain_cleanup_old_versions", "retain_versions"),
+        ("explain_cleanup_old_versions", "delete_rate_limit"),
+        ("explain_cleanup_old_versions", "versions"),
+        ("expire_versions", "before_version"),
+        ("expire_versions", "delete_rate_limit"),
+        ("explain_expire_versions", "before_version"),
+        ("explain_expire_versions", "delete_rate_limit"),
+    ],
+)
+def test_cleanup_rejects_out_of_range_integers(tmp_path, method, keyword, value):
+    data = pa.table({"a": [1, 2]})
+    lance.write_dataset(data, tmp_path, max_rows_per_file=1, max_rows_per_group=1)
+    ds = lance.write_dataset(data, tmp_path, mode="append")
+    argument = [1, value] if keyword == "versions" else value
+
+    with pytest.raises(ValueError, match=rf"{keyword}.*{value}"):
+        getattr(ds, method)(**{keyword: argument})
+
+    reopened = lance.dataset(tmp_path)
+    assert len(reopened.versions()) == 2
+    assert reopened.to_table() == pa.concat_tables([data, data])
+
+
+@pytest.mark.parametrize(
+    "method,options",
+    [
+        (
+            "cleanup_old_versions",
+            {"retain_versions": sys.maxsize + 1, "versions": [2**64 - 1]},
+        ),
+        (
+            "explain_cleanup_old_versions",
+            {"retain_versions": sys.maxsize + 1, "versions": [2**64 - 1]},
+        ),
+        ("expire_versions", {"before_version": 2**64 - 1}),
+        ("explain_expire_versions", {"before_version": 2**64 - 1}),
+    ],
+)
+def test_cleanup_accepts_unsigned_integer_range(tmp_path, method, options):
+    data = pa.table({"a": [1]})
+    ds = lance.write_dataset(data, tmp_path)
+
+    getattr(ds, method)(delete_rate_limit=2**64 - 1, **options)
+
+    assert len(lance.dataset(tmp_path).versions()) == 1
+    assert ds.to_table() == data
+
+
 def test_explain_cleanup_old_versions(tmp_path):
     table = pa.Table.from_pydict({"a": range(100), "b": range(100)})
     base_dir = tmp_path / "test"

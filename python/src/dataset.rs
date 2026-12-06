@@ -542,6 +542,26 @@ fn cleanup_explanation(
     }
 }
 
+/// Name cleanup arguments whose unsigned integer conversion fails before the
+/// Rust cleanup policy can validate them, including elements of `versions`.
+fn extract_cleanup_argument<'py, T: FromPyObjectOwned<'py>>(
+    value: Option<Bound<'py, PyAny>>,
+    name: &str,
+) -> PyResult<Option<T>> {
+    value
+        .map(|value| {
+            value.extract::<T>().map_err(|err| {
+                let err: PyErr = err.into();
+                if err.is_instance_of::<PyOverflowError>(value.py()) {
+                    PyValueError::new_err(format!("{name} is out of range: {value}"))
+                } else {
+                    err
+                }
+            })
+        })
+        .transpose()
+}
+
 /// Extract a version number, raising `ValueError` instead of `OverflowError`
 /// for negative (or too large) integers.
 fn extract_version_number(value: &Bound<'_, PyAny>) -> PyResult<u64> {
@@ -2476,15 +2496,20 @@ impl Dataset {
     fn cleanup_old_versions(
         &self,
         older_than_micros: Option<i64>,
-        retain_versions: Option<usize>,
+        retain_versions: Option<Bound<'_, PyAny>>,
         delete_unverified: Option<bool>,
         error_if_tagged_old_versions: Option<bool>,
-        delete_rate_limit: Option<u64>,
-        versions: Option<Vec<u64>>,
-        delete_concurrency: Option<usize>,
+        delete_rate_limit: Option<Bound<'_, PyAny>>,
+        versions: Option<Bound<'_, PyAny>>,
+        delete_concurrency: Option<Bound<'_, PyAny>>,
         keep_one_micros: Option<(i64, i64)>,
         policy_json: Option<String>,
     ) -> PyResult<CleanupStats> {
+        let retain_versions = extract_cleanup_argument(retain_versions, "retain_versions")?;
+        let delete_rate_limit = extract_cleanup_argument(delete_rate_limit, "delete_rate_limit")?;
+        let versions = extract_cleanup_argument(versions, "versions")?;
+        let delete_concurrency =
+            extract_cleanup_argument(delete_concurrency, "delete_concurrency")?;
         // A negative age is rejected inside the cleanup operation.
         let before_timestamp = older_than_micros
             .filter(|micros| *micros >= 0)
@@ -2525,11 +2550,13 @@ impl Dataset {
     fn expire_versions(
         &self,
         before_micros: Option<i64>,
-        before_version: Option<u64>,
+        before_version: Option<Bound<'_, PyAny>>,
         keep_one_per_micros: Option<u64>,
         error_if_tagged_old_versions: Option<bool>,
-        delete_rate_limit: Option<u64>,
+        delete_rate_limit: Option<Bound<'_, PyAny>>,
     ) -> PyResult<ExpireVersionsStats> {
+        let before_version = extract_cleanup_argument(before_version, "before_version")?;
+        let delete_rate_limit = extract_cleanup_argument(delete_rate_limit, "delete_rate_limit")?;
         let policy = expire_versions_policy(
             before_micros,
             before_version,
@@ -2550,11 +2577,13 @@ impl Dataset {
     fn explain_expire_versions(
         &self,
         before_micros: Option<i64>,
-        before_version: Option<u64>,
+        before_version: Option<Bound<'_, PyAny>>,
         keep_one_per_micros: Option<u64>,
         error_if_tagged_old_versions: Option<bool>,
-        delete_rate_limit: Option<u64>,
+        delete_rate_limit: Option<Bound<'_, PyAny>>,
     ) -> PyResult<ExpireVersionsPlan> {
+        let before_version = extract_cleanup_argument(before_version, "before_version")?;
+        let delete_rate_limit = extract_cleanup_argument(delete_rate_limit, "delete_rate_limit")?;
         let policy = expire_versions_policy(
             before_micros,
             before_version,
@@ -2576,17 +2605,20 @@ impl Dataset {
     fn explain_cleanup_old_versions(
         &self,
         older_than_micros: Option<i64>,
-        retain_versions: Option<usize>,
+        retain_versions: Option<Bound<'_, PyAny>>,
         delete_unverified: Option<bool>,
         error_if_tagged_old_versions: Option<bool>,
-        delete_rate_limit: Option<u64>,
-        versions: Option<Vec<u64>>,
+        delete_rate_limit: Option<Bound<'_, PyAny>>,
+        versions: Option<Bound<'_, PyAny>>,
         include_files: bool,
         max_files: usize,
         keep_one_micros: Option<(i64, i64)>,
         policy_json: Option<String>,
     ) -> PyResult<CleanupExplanation> {
-        let _ = delete_rate_limit; // Retained in the signature for existing callers.
+        let retain_versions = extract_cleanup_argument(retain_versions, "retain_versions")?;
+        // Retained in the signature for existing callers, but still validate its type.
+        let _: Option<u64> = extract_cleanup_argument(delete_rate_limit, "delete_rate_limit")?;
+        let versions = extract_cleanup_argument(versions, "versions")?;
         // A negative age is rejected inside the cleanup operation.
         let before_timestamp = older_than_micros
             .filter(|micros| *micros >= 0)
