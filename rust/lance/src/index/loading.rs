@@ -1853,7 +1853,7 @@ impl Dataset {
         if !state_admitted {
             return;
         }
-        let resident_weak = if resident_probe.loaded_store().is_some() {
+        let resident_weak = if resident_probe.loaded_bytes().is_some() {
             let res_key = lance_index::vector::storage::ResidentColumnsKey::new(aux_key);
             let Some(res_entry) = file_cache.get_with_key(&res_key).await else {
                 // Resident columns were not admitted to the cache; never pin

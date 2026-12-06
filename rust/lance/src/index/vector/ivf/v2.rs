@@ -41,7 +41,9 @@ use lance_core::cache::{
 };
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::request_planner::{RequestPlanner, RequestPlannerConfig};
-use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
+use lance_core::utils::tokio::{
+    get_global_num_compute_intensive_cpus, get_num_compute_intensive_cpus, spawn_cpu,
+};
 use lance_core::utils::tracing::{IO_TYPE_LOAD_VECTOR_PART, TRACE_IO_EVENTS};
 use lance_core::{Error, ROW_ID, Result};
 use lance_encoding::decoder::{DecoderPlugins, FilterExpression};
@@ -116,7 +118,6 @@ use partition_search::{
 use rabit_scan::{RabitCacheLayout, RabitIndex, RabitScan, RabitScanFactory};
 
 pub(crate) type RabitSearchCacheCell = Arc<Mutex<Option<Option<Arc<RabitSearchCache>>>>>;
-pub(crate) type QueryScratchPoolCell = Arc<OnceLock<Arc<QueryScratchPool>>>;
 
 /// Serializable state of an IVF index, sufficient to reconstruct the index
 /// without re-reading global buffers from object storage.
@@ -149,9 +150,9 @@ pub(crate) struct IvfIndexState<Q: Quantization> {
     pub(crate) aux_file_size: u64,
     /// Runtime-only cache, intentionally excluded from the CacheCodec wire format.
     pub(crate) rq_search_cache: RabitSearchCacheCell,
-    /// Runtime-only scratch pool shared across reconstructions of this cached state.
-    /// Excluded from the CacheCodec wire format.
-    pub(crate) scratch_pool: QueryScratchPoolCell,
+    /// Runtime-only scratch shared by reconstructed handles. Its retention
+    /// budget is fixed before cache admission and excluded from the CacheCodec.
+    pub(crate) scratch_pool: Arc<QueryScratchPool>,
     /// Runtime-only: the quantizer with its prepared targets, shared by every
     /// reconstruction of this entry, for the storages that retain one (PQ).
     /// It is a plain value, set when the state is built, so the cache charges
@@ -1039,6 +1040,46 @@ fn rabit_query_scratch_capacity(
     )
 }
 
+pub(super) fn query_scratch_pool<Q: Quantization>(
+    ivf: &IvfModel,
+    aux_ivf: &IvfModel,
+    is_flat: bool,
+    metadata: &Q::Metadata,
+    distance_type: DistanceType,
+) -> Arc<QueryScratchPool> {
+    let is_rabit_flat = is_flat && Q::quantization_type() == QuantizationType::Rabit;
+    let initial_capacity = if is_rabit_flat {
+        let max_partition_len = ivf.lengths.iter().copied().max().unwrap_or_default() as usize;
+        let num_bits = match Q::from_metadata(metadata, distance_type) {
+            Ok(Quantizer::Rabit(rq)) => rq.metadata_ref().num_bits,
+            _ => 9,
+        };
+        rabit_query_scratch_capacity(ivf.dimension(), max_partition_len, num_bits)
+    } else {
+        QueryScratchCapacity::default()
+    };
+    // The flat sub-index itself can have zero rows. The auxiliary file
+    // determines how many distances, RaBitQ sums, and offsets a scan can keep.
+    let max_rows = if is_flat {
+        aux_ivf.lengths.iter().copied().max().unwrap_or_default() as usize
+    } else {
+        0
+    };
+    let retained_capacity = QueryScratchCapacity {
+        distances: initial_capacity.distances.max(max_rows),
+        u16: initial_capacity
+            .u16
+            .max(if is_rabit_flat { max_rows } else { 0 }),
+        u32: max_rows,
+        ..initial_capacity
+    };
+    Arc::new(QueryScratchPool::with_retained_capacity(
+        get_global_num_compute_intensive_cpus(),
+        initial_capacity,
+        retained_capacity,
+    ))
+}
+
 impl<Q: Quantization> DeepSizeOf for IvfIndexState<Q> {
     fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
         self.index_file_path.deep_size_of_children(context)
@@ -1055,6 +1096,7 @@ impl<Q: Quantization> DeepSizeOf for IvfIndexState<Q> {
                 .map(|cache| cache.rotated_centroids.len() * std::mem::size_of::<f32>())
                 .unwrap_or_default()
             + self.quantizer.deep_size_of_children(context)
+            + self.scratch_pool.deep_size_of_children(context)
     }
 }
 
@@ -1246,6 +1288,13 @@ impl CacheCodecImpl for IvfStateEntryBox {
                 metadata.parse_buffer(extra_bytes)?;
             }
             let quantizer = build_retained_quantizer::<Q>(&metadata, distance_type);
+            let scratch_pool = query_scratch_pool::<Q>(
+                &ivf,
+                &aux_ivf,
+                matches!(sub_index_type, SubIndexType::Flat),
+                &metadata,
+                distance_type,
+            );
             Ok(IvfStateEntryBox::new(Arc::new(IvfIndexState::<Q> {
                 index_file_path: header.index_file_path,
                 uuid: header.uuid,
@@ -1259,7 +1308,7 @@ impl CacheCodecImpl for IvfStateEntryBox {
                 index_file_size: header.index_file_size,
                 aux_file_size: header.aux_file_size,
                 rq_search_cache: empty_rabit_search_cache_cell(),
-                scratch_pool: Arc::new(OnceLock::new()),
+                scratch_pool,
                 quantizer,
             })))
         }
@@ -2091,27 +2140,6 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         Ok(distances.value(0))
     }
 
-    fn query_scratch_capacity(
-        ivf: &IvfModel,
-        storage: &IvfQuantizationStorage<Q>,
-    ) -> QueryScratchCapacity {
-        // Only the flat RaBitQ scan reads the per-row scratch; HNSW walks without it.
-        if Q::quantization_type() != QuantizationType::Rabit
-            || S::name() != <FlatIndex as IvfSubIndex>::name()
-        {
-            return QueryScratchCapacity::default();
-        }
-
-        let dim = ivf.dimension();
-        let max_partition_len = ivf.lengths.iter().copied().max().unwrap_or_default() as usize;
-        let num_bits = match storage.quantizer() {
-            Ok(Quantizer::Rabit(rq)) => rq.metadata_ref().num_bits,
-            _ => 9,
-        };
-
-        rabit_query_scratch_capacity(dim, max_partition_len, num_bits)
-    }
-
     fn use_residual_scratch(ivf: &IvfModel, use_query_residual: bool) -> bool {
         Q::quantization_type() == QuantizationType::Rabit
             && use_query_residual
@@ -2119,13 +2147,6 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
                 .centroids_array()
                 .map(|centroids| centroids.value_type() == DataType::Float32)
                 .unwrap_or(false)
-    }
-
-    fn query_scratch_pool(ivf: &IvfModel, storage: &IvfQuantizationStorage<Q>) -> QueryScratchPool {
-        QueryScratchPool::with_capacity(
-            get_num_compute_intensive_cpus(),
-            Self::query_scratch_capacity(ivf, storage),
-        )
     }
 
     /// Create a new IVF index.
@@ -2305,7 +2326,13 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             .insert_with_key(&FileMetadataCacheKey, storage.reader().metadata().clone())
             .await;
 
-        let scratch_pool = Arc::new(Self::query_scratch_pool(&ivf, &storage));
+        let scratch_pool = query_scratch_pool::<Q>(
+            &ivf,
+            storage.ivf(),
+            S::name() == FlatIndex::name(),
+            storage.metadata(),
+            distance_type,
+        );
         let use_query_residual = Self::use_query_residual(&storage, distance_type);
         let use_residual_scratch = Self::use_residual_scratch(&ivf, use_query_residual);
         let rq_search_cache = Self::build_rq_search_cache(&ivf, &storage)?;
@@ -2371,12 +2398,10 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         raw_cache: WeakLanceCache,
         io_parallelism: usize,
         rq_search_cache: Option<Arc<RabitSearchCache>>,
-        scratch_pool: Option<Arc<QueryScratchPool>>,
+        scratch_pool: Arc<QueryScratchPool>,
         origin_latency: OriginLatencyClass,
     ) -> Result<Self> {
         let storage = storage.with_origin_latency(origin_latency);
-        let scratch_pool =
-            scratch_pool.unwrap_or_else(|| Arc::new(Self::query_scratch_pool(&ivf, &storage)));
         let use_query_residual = Self::use_query_residual(&storage, distance_type);
         let use_residual_scratch = Self::use_residual_scratch(&ivf, use_query_residual);
         let read_projection = Self::read_projection(&reader)?;
@@ -3140,11 +3165,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             index_file_size: self.reader.metadata().file_size(),
             aux_file_size: self.storage.reader().metadata().file_size(),
             rq_search_cache: rabit_search_cache_cell(self.rq_search_cache.clone()),
-            scratch_pool: {
-                let cell = Arc::new(OnceLock::new());
-                let _ = cell.set(self.scratch_pool.clone());
-                cell
-            },
+            scratch_pool: self.scratch_pool.clone(),
             // The storage's own copy, when it retains one: building another
             // would widen the codebook and prepare its targets a second time.
             quantizer: self.storage.retained_quantizer().cloned(),
@@ -4476,10 +4497,6 @@ async fn reconstruct_typed<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
     // to the opening query's stats.
     storage.load_resident_store(io_stats.as_ref()).await?;
     let rq_search_cache = IVFIndex::<S, Q>::rq_search_cache_from_state(state, &storage)?;
-    let scratch_pool = state
-        .scratch_pool
-        .get_or_init(|| Arc::new(IVFIndex::<S, Q>::query_scratch_pool(&state.ivf, &storage)))
-        .clone();
 
     let parsed_uuid = Uuid::parse_str(&state.uuid)
         .map_err(|e| Error::index(format!("Invalid UUID in IvfIndexState: {e}")))?;
@@ -4496,7 +4513,7 @@ async fn reconstruct_typed<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
         raw_cache,
         io_parallelism,
         rq_search_cache,
-        Some(scratch_pool),
+        state.scratch_pool.clone(),
         origin_latency,
     )?;
     index.rabit_scan = rabit_scan;
