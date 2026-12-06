@@ -732,7 +732,7 @@ fn inspect_segment_oneof(mut bytes: &[u8]) -> Result<Option<u32>> {
 /// segment would be [`U64Segment::Range`] (i.e. no non-`Range` segment and no
 /// `Range` run that folds into [`U64Segment::Ranges`]).
 ///
-/// Mirrors [`read_row_ids`], [`push_range`], and [`U64Segment::from_sorted_ranges`]
+/// Mirrors [`read_row_ids`], `push_range`, and [`U64Segment::from_sorted_ranges`]
 /// in O(1) memory without heap allocation, exiting immediately on the first
 /// non-`Range` segment, wire error, or folded `Ranges` flush.
 pub fn is_range_only_inline(mut buf: &[u8]) -> bool {
