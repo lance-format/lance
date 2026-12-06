@@ -404,19 +404,19 @@ impl RabitScanContext {
             extra_bytes = None;
             self.index.load_query_partition(partition_id, metrics).await
         };
-        let mut prepared = self
-            .index
-            .prepare_partition(
-                partition_id,
-                query,
-                dist_q_c,
-                self.pre_filter.clone(),
-                metrics,
-                self.raw_query.clone(),
-                !shared_heap,
-                load,
-            )
-            .await?;
+        // Keep the partition read and prefilter join on the heap so the
+        // preparation stream can hold small futures for in-flight partitions.
+        let mut prepared = Box::pin(self.index.prepare_partition(
+            partition_id,
+            query,
+            dist_q_c,
+            self.pre_filter.clone(),
+            metrics,
+            self.raw_query.clone(),
+            !shared_heap,
+            load,
+        ))
+        .await?;
         // Match the eager charge after the partition filter is prepared.
         if let Some(extra) = extra_bytes {
             let Some(bytes) = prepared.part_entry.size_bytes().checked_add(extra) else {
