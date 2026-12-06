@@ -313,6 +313,10 @@ async fn initial_deep_clone_keeps_winner_files(#[case] winner_first: bool, #[cas
             "dataset::tests::dataset_versioning::initial_deep_clone_limited_worker",
             "--nocapture",
         ])
+        // The child lowers RLIMIT_FSIZE. Keep its output on pipes even when
+        // the outer test runner sends its output to a regular log file.
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .env("LANCE_INITIAL_CLONE_TEST_SOURCE", source_uri)
         .env("LANCE_INITIAL_CLONE_TEST_TARGET", target_alias.as_str());
     if winner_first {
@@ -323,13 +327,14 @@ async fn initial_deep_clone_keeps_winner_files(#[case] winner_first: bool, #[cas
     if managed {
         command.env("LANCE_INITIAL_CLONE_TEST_MANAGED", "1");
     }
-    let mut child = command.spawn().unwrap();
+    let child = command.spawn().unwrap();
     if winner_first {
         wait_for_clone_file(&root.join("ready")).await;
         dataset.deep_clone(target_uri, 2, None).await.unwrap();
         std::fs::write(root.join("release"), []).unwrap();
     }
-    assert!(child.wait().unwrap().success());
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
     if !winner_first {
         assert!(matches!(
             Dataset::open(target_uri).await,
