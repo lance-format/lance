@@ -1604,6 +1604,26 @@ pub trait MiniBlockDecompressor: std::fmt::Debug + Send + Sync {
         Ok(builder.finish())
     }
 
+    /// Decode a single fixed-width element at `row_idx` directly into `out`
+    /// (whose length must match the element byte width), avoiding `Vec` and
+    /// `DataBlock` allocation on point lookups.
+    ///
+    /// Returns `None` when this codec does not support direct single-element extraction.
+    fn decompress_single_fixed(
+        &self,
+        _buffers: &[&[u8]],
+        _num_values: u64,
+        _row_idx: u64,
+        _out: &mut [u8],
+    ) -> Option<Result<()>> {
+        None
+    }
+
+    /// Physical width in bits when this decompressor is an `IntegerMiniBlockDecompressor`.
+    fn integer_bitpacking_width(&self) -> Option<u32> {
+        None
+    }
+
     /// Number of payload buffers consumed by each independently decoded chunk.
     /// Decoders with multiple buffers must override the single-buffer default.
     fn num_buffers(&self) -> usize {
@@ -1797,6 +1817,32 @@ pub trait BlockDecompressor: std::fmt::Debug + Send + Sync {
         _declared_count: u16,
     ) -> Result<Option<u64>> {
         Ok(None)
+    }
+    /// Decode a single `u16` value at `index` from a block of `num_values` elements
+    /// without materializing the rest of the block.
+    ///
+    /// Returns `None` when this codec does not support single-element random access.
+    fn decompress_single_u16(
+        &self,
+        _data: &[u8],
+        _num_values: u64,
+        _index: usize,
+    ) -> Option<Result<u16>> {
+        None
+    }
+
+    /// Decode a single fixed-width element at `index` directly into `out`
+    /// without materializing the rest of the block.
+    ///
+    /// Returns `None` when this codec does not support direct single-element access.
+    fn decompress_single_fixed(
+        &self,
+        _data: &[u8],
+        _num_values: u64,
+        _index: usize,
+        _out: &mut [u8],
+    ) -> Option<Result<()>> {
+        None
     }
 }
 
