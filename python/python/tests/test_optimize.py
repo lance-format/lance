@@ -1000,10 +1000,14 @@ def test_defer_index_remap_with_stable_row_ids_allows_only_address_indices(
     dataset = lance.write_dataset(
         data, base_dir, max_rows_per_file=1_000, enable_stable_row_ids=True
     )
-    # NGram still stores row IDs; new Bitmap indexes now store row addresses.
-    dataset.create_scalar_index("category", "NGRAM")
+    # Inverted is the scalar index type that still stores row IDs.
+    dataset.create_scalar_index("category", "INVERTED")
     options = dict(target_rows_per_fragment=3_000, defer_index_remap=True)
-    refusal = "category_idx" if srid_recording_enabled else SRID_RECORDING_REFUSED
+    refusal = (
+        r"category_idx.*stores stable row IDs"
+        if srid_recording_enabled
+        else SRID_RECORDING_REFUSED
+    )
     with pytest.raises(OSError, match=refusal):
         dataset.optimize.compact_files(**options)
 
@@ -1016,8 +1020,8 @@ def test_defer_index_remap_with_stable_row_ids_allows_only_address_indices(
         return
     dataset.optimize.compact_files(**options)
     assert any(idx.name == "__lance_frag_reuse" for idx in dataset.describe_indices())
-    with pytest.raises(ValueError, match="fragment reuse index"):
-        dataset.create_scalar_index("category", "NGRAM")
+    with pytest.raises(ValueError, match=r"stores? stable row IDs"):
+        dataset.create_scalar_index("category", "INVERTED")
     # A BTree stores row addresses, which the history translates.
     dataset.create_scalar_index("i", "BTREE")
     assert "i_idx" in dataset.scanner(filter="i = 7").explain_plan()
