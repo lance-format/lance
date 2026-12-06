@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use std::convert::TryFrom;
 
 pub mod metrics;
+pub mod optimize;
+pub mod progress;
 pub mod remapping;
 pub mod scalar;
 
