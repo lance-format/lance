@@ -5183,6 +5183,13 @@ mod tests {
             .unwrap();
 
         write(&replacement, b"different").unwrap();
+        // Some filesystems cannot distinguish two writes made in quick succession.
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
         std::fs::rename(replacement, file).unwrap();
         assert_eq!(reader.get_all().await.unwrap().as_ref(), data);
         assert_eq!(legacy_reader.get_all().await.unwrap().as_ref(), data);
