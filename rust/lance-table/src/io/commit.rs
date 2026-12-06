@@ -52,6 +52,7 @@ use url::Url;
 #[cfg(feature = "dynamodb")]
 pub mod dynamodb;
 pub mod external_manifest;
+mod local_initial;
 
 use lance_core::{Error, Result};
 use lance_io::object_store::{CommitHandlerType, ObjectStore, ObjectStoreExt, ObjectStoreParams};
@@ -934,6 +935,16 @@ pub(crate) fn default_list_manifest_locations_since<'a>(
     .boxed()
 }
 
+/// What a handler has established about its entire initial publication call.
+#[doc(hidden)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum InitialManifestPublication {
+    #[default]
+    Unverified,
+    NotPublished,
+    Published,
+}
+
 /// Handle commits that prevent conflicting writes.
 ///
 /// Commit implementations ensure that if there are multiple concurrent writers
@@ -1189,6 +1200,65 @@ pub trait CommitHandler: Debug + Send + Sync {
             manifest_writer,
             naming_scheme,
             transaction,
+        )
+        .await
+    }
+
+    /// Whether this handler uses the built-in native filesystem publication path
+    /// when the resolved store supports it. A wrapper must own its whole
+    /// initial publication before reporting a conclusive outcome.
+    #[doc(hidden)]
+    fn uses_native_initial_publication(&self) -> bool {
+        false
+    }
+
+    /// Publish the first attached manifest of a new history, including a clone
+    /// whose first version is greater than one.
+    ///
+    /// The default preserves the handler's normal commit and makes no claim
+    /// about the outcome of an error. A custom handler must not report a
+    /// conclusive loss based on just the last of several publication attempts.
+    #[doc(hidden)]
+    async fn commit_new_history(
+        &self,
+        manifest: &mut Manifest,
+        indices: Option<Vec<IndexMetadata>>,
+        base_path: &Path,
+        object_store: &ObjectStore,
+        manifest_writer: ManifestWriter,
+        naming_scheme: ManifestNamingScheme,
+        transaction: Option<Transaction>,
+        transaction_uuid: &str,
+        read_version: u64,
+        publication: &mut InitialManifestPublication,
+    ) -> std::result::Result<ManifestLocation, CommitError> {
+        if self.uses_native_initial_publication()
+            && let Some(fsync) = object_store.native_initial_manifest_fsync()
+        {
+            return local_initial::commit(
+                manifest,
+                indices,
+                base_path,
+                object_store,
+                manifest_writer,
+                naming_scheme,
+                transaction,
+                fsync,
+                publication,
+            )
+            .await;
+        }
+
+        self.commit_with_transaction_id(
+            manifest,
+            indices,
+            base_path,
+            object_store,
+            manifest_writer,
+            naming_scheme,
+            transaction,
+            transaction_uuid,
+            read_version,
         )
         .await
     }
@@ -1941,6 +2011,10 @@ pub struct RenameCommitHandler;
 
 #[async_trait::async_trait]
 impl CommitHandler for RenameCommitHandler {
+    fn uses_native_initial_publication(&self) -> bool {
+        true
+    }
+
     fn is_manifest_write_once(&self) -> bool {
         true
     }
@@ -2027,6 +2101,10 @@ pub struct ConditionalPutCommitHandler;
 
 #[async_trait::async_trait]
 impl CommitHandler for ConditionalPutCommitHandler {
+    fn uses_native_initial_publication(&self) -> bool {
+        true
+    }
+
     fn is_manifest_write_once(&self) -> bool {
         true
     }

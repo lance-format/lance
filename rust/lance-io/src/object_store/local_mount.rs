@@ -5,12 +5,23 @@ use std::fs::File;
 use std::io;
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 use std::os::fd::AsRawFd;
+#[cfg(windows)]
+use std::{os::windows::io::AsRawHandle, ptr};
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use nix::sys::statfs::{
     BTRFS_SUPER_MAGIC, EXT4_SUPER_MAGIC, F2FS_SUPER_MAGIC, FsType, OVERLAYFS_SUPER_MAGIC,
     TMPFS_MAGIC,
 };
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_NAME_OPENED, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, VOLUME_NAME_GUID,
+};
+
+/// Whether the file is on a mount known to coordinate native manifest writers.
+pub fn supports_local_manifest_lock(file: &File) -> bool {
+    supports_inode_lock(file).unwrap_or(false)
+}
 
 // Linux reports the registered driver name in mountinfo and the superblock
 // magic in statfs. ext2/3/4 share a magic. nix omits XFS on musl and OHOS.
@@ -148,7 +159,49 @@ fn supports_volume_tag(tag: u32) -> bool {
     matches!(tag, VT_HFS | VT_APFS)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+#[cfg(windows)]
+pub(super) fn supports_inode_lock(file: &File) -> io::Result<bool> {
+    let handle = file.as_raw_handle();
+    let mut path = [0_u16; 260];
+    // SMB does not support resolving a volume GUID. Query the opened file
+    // so mapped drives and directory junctions do not obscure the mount.
+    // SAFETY: the file remains open and the buffer has the declared length.
+    if unsafe {
+        GetFinalPathNameByHandleW(
+            handle,
+            path.as_mut_ptr(),
+            path.len() as u32,
+            FILE_NAME_OPENED | VOLUME_NAME_GUID,
+        )
+    } == 0
+    {
+        return Ok(false);
+    }
+    let mut name = [0_u16; 16];
+    // SAFETY: the file remains open. Only the filesystem-name output is
+    // requested and its buffer has the declared length.
+    let result = unsafe {
+        GetVolumeInformationByHandleW(
+            handle,
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    };
+    const NTFS: [u16; 5] = [b'N' as u16, b'T' as u16, b'F' as u16, b'S' as u16, 0];
+    Ok(result != 0 && name.starts_with(&NTFS))
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    windows
+)))]
 pub(super) fn supports_inode_lock(_file: &File) -> io::Result<bool> {
     Ok(false)
 }

@@ -1089,6 +1089,7 @@ async fn commit_transaction_inner(
             inline_transaction.then(|| pb_transaction.into()),
             &attempt_transaction,
             &mut submitted,
+            None,
             may_change_schema,
             hooks,
         )
@@ -1129,7 +1130,7 @@ async fn commit_transaction_inner(
             commit_handler,
             &dataset.state.base,
             target_version,
-            manifest_naming_scheme,
+            Some(manifest_naming_scheme),
             &attempt_transaction,
             append_idempotency_key.map(|key| (key, transaction_file)),
         )
