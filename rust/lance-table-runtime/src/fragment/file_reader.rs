@@ -862,21 +862,31 @@ fn data_file_schema_for_projection(
 
 /// `projection` intersected with a data file's schema. A nested field none of
 /// whose projected children are in the file keeps one file leaf, which still
-/// carries its validity and offsets; the final projection drops it.
+/// carries its validity and offsets. Packed structs keep all stored children
+/// in physical order for decoding; the final projection drops unrequested fields.
 fn data_file_projection(projection: &Schema, file_schema: &Schema) -> Result<Schema> {
-    fn keep_a_leaf(field: &mut lance_core::datatypes::Field, file_schema: &Schema) -> Result<()> {
-        if field.is_blob() || field.is_packed_struct() {
+    fn restore_physical_fields(
+        field: &mut lance_core::datatypes::Field,
+        file_schema: &Schema,
+    ) -> Result<()> {
+        if field.is_blob() {
             return Ok(());
         }
-        if !field.children.is_empty() {
+        if !field.is_packed_struct() && !field.children.is_empty() {
             return field
                 .children
                 .iter_mut()
-                .try_for_each(|child| keep_a_leaf(child, file_schema));
+                .try_for_each(|child| restore_physical_fields(child, file_schema));
         }
         let Some(file_field) = file_schema.field_by_id(field.id) else {
             return Ok(());
         };
+        if field.is_packed_struct() {
+            // Packed decoders consume children by position within one physical
+            // column. Pruning or reordering them here would read the wrong values.
+            field.children.clone_from(&file_field.children);
+            return Ok(());
+        }
         if file_field.children.is_empty() {
             return Ok(());
         }
@@ -899,7 +909,7 @@ fn data_file_projection(projection: &Schema, file_schema: &Schema) -> Result<Sch
     }
     let mut schema = projection.intersection_ignore_types(file_schema)?;
     for field in &mut schema.fields {
-        keep_a_leaf(field, file_schema)?;
+        restore_physical_fields(field, file_schema)?;
     }
     Ok(schema)
 }
