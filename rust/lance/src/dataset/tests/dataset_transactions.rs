@@ -6735,3 +6735,96 @@ mod composite {
         }
     }
 }
+
+/// A commit refused while its manifest is built must take its transaction file
+/// with it.
+///
+/// The file is written before the attempt is judged, so a refusal leaves it
+/// referenced by nothing. The two validations that run just after the manifest
+/// build already clean up; this covers the build itself, which runs the last
+/// of the structural checks on what the attempt would publish -- here, an
+/// index whose segments disagree on the identity domain they store.
+#[tokio::test]
+async fn test_refused_manifest_build_removes_its_transaction_file() {
+    let test_dir = TempStrDir::default();
+    let test_uri = test_dir.as_str();
+
+    let batch = record_batch!(("id", Int32, [0, 1, 2, 3])).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        test_uri,
+        Some(WriteParams {
+            // The committed segment is then in the row-address domain, so a
+            // row-id-domain sibling genuinely cannot join it.
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["id"],
+            lance_index::IndexType::BTree,
+            Some("id_idx".to_string()),
+            &lance_index::scalar::ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+
+    let committed = dataset.load_indices_by_name("id_idx").await.unwrap();
+    assert_eq!(committed.len(), 1);
+    assert!(
+        committed[0].results_are_row_addrs(),
+        "a BTree built under stable row ids stores row addresses"
+    );
+
+    // Same index name, but labelled as predating the row-address migration.
+    let sibling = IndexMetadata {
+        uuid: Uuid::new_v4(),
+        index_version: 0,
+        ..committed[0].clone()
+    };
+    assert!(!sibling.results_are_row_addrs());
+
+    let count_entries = |dir: &str| -> usize {
+        std::fs::read_dir(std::path::Path::new(test_uri).join(dir))
+            .map_or(0, |entries| entries.count())
+    };
+    let transaction_files = count_entries(TRANSACTIONS_DIR);
+    let manifests = count_entries("_versions");
+    let version_before = dataset.manifest.version;
+
+    let error = CommitBuilder::new(Arc::new(dataset))
+        .execute(Transaction::new(
+            version_before,
+            Operation::CreateIndex {
+                new_indices: vec![sibling],
+                removed_indices: vec![],
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, crate::Error::InvalidInput { .. })
+            && error
+                .to_string()
+                .contains("mixes row-ID and row-address segments"),
+        "expected the manifest build to refuse the mixed set, got {error:?}"
+    );
+
+    assert_eq!(
+        count_entries(TRANSACTIONS_DIR),
+        transaction_files,
+        "a refused commit must remove its transaction file"
+    );
+    assert_eq!(
+        count_entries("_versions"),
+        manifests,
+        "a refused commit must not write a manifest"
+    );
+    let reopened = Dataset::open(test_uri).await.unwrap();
+    assert_eq!(reopened.manifest.version, version_before);
+}
