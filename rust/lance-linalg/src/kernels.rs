@@ -260,7 +260,9 @@ where
     let values = fsl.values().as_primitive::<T>().values();
     let mut normalized = vec![T::Native::default(); values.len()];
     normalize_rows_into(values, &mut normalized, dim);
-    let norm_arr = PrimitiveArray::<T>::new(normalized.into(), None);
+    // Keep null components null so callers that drop incomplete vectors after
+    // normalizing still see them.
+    let norm_arr = PrimitiveArray::<T>::new(normalized.into(), fsl.values().nulls().cloned());
 
     // Extract the field from the data type
     let field = match fsl.data_type() {
@@ -1060,5 +1062,12 @@ mod tests {
         let fsl =
             FixedSizeListArray::try_new(field, 2, Arc::new(values), Some(nulls.clone())).unwrap();
         assert_eq!(normalize_fsl_owned(fsl).unwrap().nulls(), Some(&nulls));
+
+        let values = Float32Array::from(vec![Some(3.0), None, Some(5.0), Some(12.0)]);
+        let field = Arc::new(Field::new("item", DataType::Float32, true));
+        let fsl = FixedSizeListArray::try_new(field, 2, Arc::new(values), None).unwrap();
+        let normalized = normalize_fsl_owned(fsl).unwrap();
+        assert_eq!(normalized.values().null_count(), 1);
+        assert!(normalized.values().is_null(1));
     }
 }
