@@ -687,6 +687,26 @@ pub(super) async fn train_quantizer<S: IvfSubIndex + 'static, Q: Quantization + 
             "dataset not set before loading or building quantizer",
         ));
     };
+
+    // A precomputed artifact (e.g. a PQ codebook) makes `Q::build` ignore its data, so skip
+    // the sample scan, normalization, finite filter and residuals. Same idea as `train_ivf`
+    // with supplied centroids. `Q::build` still validates the artifact against the column's
+    // dimension and value type, so give it the empty `FixedSizeList` that a zero-row sample
+    // returns, which is also the shape a multivector column's sample has.
+    if let Some(quantizer_params) = options.quantizer_params.as_ref()
+        && quantizer_params.is_precomputed()
+    {
+        info!("Precomputed quantizer provided, skipping training data sampling");
+        let empty_sample = utils::maybe_sample_training_data(
+            dataset,
+            &options.column,
+            0,
+            options.fragment_filter.as_deref(),
+        )
+        .await?;
+        return Q::build(&empty_sample, DistanceType::L2, quantizer_params);
+    }
+
     let sample_size_hint = match &options.quantizer_params {
         Some(params) => params.try_sample_size()?,
         None => 256 * 256, // here it must be retrain, let's just set sample size to the default value
