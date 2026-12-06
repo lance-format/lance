@@ -1108,6 +1108,23 @@ fn test_to_string() {
     }
 }
 
+/// A JEntry describes up to 2^28 - 1 payload bytes. A longer value cannot be
+/// stored; it has to be reported, not written with a length that spills into
+/// the type code and reads back as another kind of value.
+#[test]
+fn test_value_too_large_for_the_format_is_an_error() {
+    let text = "a".repeat(0x1000_0000);
+    let error = Value::String(Cow::Borrowed(&text))
+        .try_to_vec()
+        .unwrap_err();
+    assert!(error.to_string().contains("does not fit"), "{error}");
+
+    let error = Value::Array(vec![Value::String(Cow::Borrowed(&text))])
+        .try_to_vec()
+        .unwrap_err();
+    assert!(error.to_string().contains("does not fit"), "{error}");
+}
+
 /// The three type bits of a JEntry name seven kinds; the eighth code is
 /// malformed input, not an unreachable case.
 #[test]
