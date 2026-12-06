@@ -103,7 +103,7 @@ class MatchQuery(FullTextQuery):
         column: str,
         *,
         boost: float = 1.0,
-        fuzziness: int = 0,
+        fuzziness: Optional[int] = 0,
         max_expansions: int = 50,
         operator: FullTextOperator = FullTextOperator.OR,
         prefix_length: int = 0,
@@ -121,13 +121,17 @@ class MatchQuery(FullTextQuery):
         boost : float, default 1.0
             The boost factor for the query.
             The score of each matching document is multiplied by this value.
-        fuzziness : int, optional
+        fuzziness : int or None, optional
             The maximum edit distance for each term in the match query.
             Defaults to 0 (exact match).
-            If None, fuzziness is applied automatically by the rules:
+            If None, the lower-level index applies fuzziness automatically:
                 - 0 for terms with length <= 2
                 - 1 for terms with length <= 5
                 - 2 for terms with length > 5
+            The dataset planner currently rewrites None to 0 before planning,
+            so Dataset searches use exact matching. Set 1 or 2 explicitly to
+            request fuzzy matching. This temporary limitation is tracked in
+            issue #11996.
         max_expansions : int, optional
             The maximum number of terms to consider for fuzzy matching.
             Defaults to 50.
