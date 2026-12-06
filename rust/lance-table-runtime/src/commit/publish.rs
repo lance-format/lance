@@ -543,6 +543,7 @@ async fn publish_manifest(
                     &attempted.uuid,
                     attempted.read_version,
                     initial_publication,
+                    hooks.lifecycle.and_then(|hook| hook.initial_history_lock()),
                 )
                 .await
         }

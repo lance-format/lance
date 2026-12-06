@@ -365,6 +365,7 @@ impl CommitHandler for LandedWithDurabilityError {
         _transaction_uuid: &str,
         _read_version: u64,
         publication: &mut InitialManifestPublication,
+        _initial_lock: Option<&lance_table::io::commit::InitialHistoryLock>,
     ) -> Result<ManifestLocation, CommitError> {
         self.commit(
             manifest,

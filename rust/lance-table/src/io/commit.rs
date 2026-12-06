@@ -53,6 +53,8 @@ use url::Url;
 pub mod dynamodb;
 pub mod external_manifest;
 mod local_initial;
+#[doc(hidden)]
+pub use local_initial::InitialHistoryLock;
 
 use lance_core::{Error, Result};
 use lance_io::object_store::{CommitHandlerType, ObjectStore, ObjectStoreExt, ObjectStoreParams};
@@ -1231,6 +1233,7 @@ pub trait CommitHandler: Debug + Send + Sync {
         transaction_uuid: &str,
         read_version: u64,
         publication: &mut InitialManifestPublication,
+        initial_lock: Option<&InitialHistoryLock>,
     ) -> std::result::Result<ManifestLocation, CommitError> {
         if self.uses_native_initial_publication()
             && let Some(fsync) = object_store.native_initial_manifest_fsync()
@@ -1245,6 +1248,7 @@ pub trait CommitHandler: Debug + Send + Sync {
                 transaction,
                 fsync,
                 publication,
+                initial_lock,
             )
             .await;
         }

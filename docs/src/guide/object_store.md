@@ -127,6 +127,10 @@ new dataset across both manifest naming schemes. The first writer to publish
 wins. If two callers submit the same staged transaction, the second caller can
 recover the committed version by reading it back.
 
+Deep clones on these filesystems also hold the publication lock while copying
+data and managed blobs whose destination names are reused. A competing writer
+can proceed after the clone publishes or releases the lock.
+
 This guarantee requires each writer to use the native initial-commit protocol
 through a supported local mount. Older writers, custom commit handlers, and
 remote or unverified mounts may use per-manifest-path publication. For those

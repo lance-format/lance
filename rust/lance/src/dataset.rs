@@ -38,8 +38,9 @@ use lance_table::format::{
     DataFile, Fragment, IndexMetadata, Manifest, ManifestBuildConfig, RowIdMeta,
 };
 use lance_table::io::commit::{
-    CommitConfig, CommitHandler, CommitLock, ManifestLocation, ManifestNamingScheme, VERSIONS_DIR,
-    external_manifest::ExternalManifestCommitHandler, migrate_scheme_to_v2,
+    CommitConfig, CommitHandler, CommitLock, InitialHistoryLock, ManifestLocation,
+    ManifestNamingScheme, VERSIONS_DIR, external_manifest::ExternalManifestCommitHandler,
+    migrate_scheme_to_v2,
 };
 
 use crate::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
@@ -3541,6 +3542,18 @@ impl Dataset {
         )
         .await?;
 
+        // Copies preserve the source's relative names. Take the same lock as
+        // initial publication before touching files under those names.
+        #[cfg(all(test, target_os = "linux"))]
+        tests::pause_initial_deep_clone().await;
+        let initial_history_lock = InitialHistoryLock::for_deep_clone(
+            self.table_state.commit_handler.as_ref(),
+            &target_store,
+            &target_base,
+            target_path,
+        )
+        .await?;
+
         let build_absolute_path = |relative_path: &str, base: &Path| -> Path {
             let mut path = base.clone();
             for seg in relative_path.split('/') {
@@ -3580,11 +3593,16 @@ impl Dataset {
                 let target_store = Arc::clone(&target_store);
                 let src_path = build_absolute_path(relative_path, base);
                 let target_path = build_absolute_path(relative_path, &target_base);
+                let lock = initial_history_lock.as_ref();
                 async move {
-                    source_store
-                        .copy_bulk(&src_path, &target_store, &target_path)
-                        .await?;
-                    Result::Ok(())
+                    InitialHistoryLock::copy_file(
+                        lock,
+                        &source_store,
+                        &src_path,
+                        &target_store,
+                        &target_path,
+                    )
+                    .await
                 }
             })
             .collect::<Vec<_>>();
@@ -3614,7 +3632,9 @@ impl Dataset {
             .with_commit_handler(self.table_state.commit_handler.clone())
             .with_exact_storage_format(self.manifest.data_storage_format.lance_file_format())
             .with_deep_clone_files_copied();
-        let new_ds = builder.execute(txn).await?;
+        let new_ds = builder
+            .execute_with_initial_history_lock(txn, initial_history_lock)
+            .await?;
         Ok(new_ds)
     }
 
@@ -3661,7 +3681,9 @@ impl Dataset {
                 if blob_dirs.insert(blob_dir.clone()) {
                     let mut stream = self.table_state.object_store.read_dir_all(&blob_dir, None);
                     while let Some(meta) = stream.next().await.transpose()? {
-                        if let Some(filename) = meta.location.filename() {
+                        if let Some(filename) = meta.location.filename()
+                            && !InitialHistoryLock::is_copy_stage(filename)
+                        {
                             file_paths.push((
                                 format!("{}/{}", relative_blob_dir, filename),
                                 base_root.clone(),
@@ -3723,7 +3745,9 @@ impl Dataset {
                 .object_store
                 .read_dir_all(&index_root, None);
             while let Some(meta) = stream.next().await.transpose()? {
-                if let Some(filename) = meta.location.filename() {
+                if let Some(filename) = meta.location.filename()
+                    && !InitialHistoryLock::is_copy_stage(filename)
+                {
                     file_paths.push((
                         format!("{}/{}/{}", INDICES_DIR, index.uuid, filename),
                         base_root.clone(),

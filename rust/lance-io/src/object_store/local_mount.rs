@@ -14,13 +14,27 @@ use nix::sys::statfs::{
     TMPFS_MAGIC,
 };
 #[cfg(windows)]
+use windows_sys::Win32::Foundation::ERROR_PATH_NOT_FOUND;
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_NAME_OPENED, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, VOLUME_NAME_GUID,
 };
 
 /// Whether the file is on a mount known to coordinate native manifest writers.
-pub fn supports_local_manifest_lock(file: &File) -> bool {
-    supports_inode_lock(file).unwrap_or(false)
+#[doc(hidden)]
+pub fn supports_local_manifest_lock(file: &File) -> io::Result<bool> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        Ok(linux_inode_lock_support(file)?.unwrap_or(false))
+    }
+    #[cfg(windows)]
+    {
+        windows_supports_inode_lock(file)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
+    {
+        supports_inode_lock(file)
+    }
 }
 
 // Linux reports the registered driver name in mountinfo and the superblock
@@ -39,6 +53,21 @@ const LOCAL_TYPES: &[(&[u8], FsType)] = &[
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(super) fn supports_inode_lock(file: &File) -> io::Result<bool> {
+    require_identified_tag_mount(linux_inode_lock_support(file)?)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn require_identified_tag_mount(support: Option<bool>) -> io::Result<bool> {
+    support.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cannot identify the tag filesystem for inode locking: expose procfs and the dataset mount inside the process root (e.g. bind-mount the dataset), or coordinate tag writers externally and set local_tag_external_coordination=true",
+        )
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn linux_inode_lock_support(file: &File) -> io::Result<Option<bool>> {
     // statfs can ask a FUSE daemon to calculate the whole volume's usage.
     // procfs identifies the opened mount without asking it for space statistics.
     let read_mount = || {
@@ -56,11 +85,11 @@ pub(super) fn supports_inode_lock(file: &File) -> io::Result<bool> {
 fn linux_supports_inode_lock(
     mount: io::Result<Vec<u8>>,
     magic: impl FnOnce() -> io::Result<FsType>,
-) -> io::Result<bool> {
+) -> io::Result<Option<bool>> {
     match mount {
         // rootfs can be backed by either ramfs or tmpfs.
-        Ok(name) if name == b"rootfs" => return Ok(magic()? == TMPFS_MAGIC),
-        Ok(name) => return Ok(LOCAL_TYPES.iter().any(|(local, _)| *local == name)),
+        Ok(name) if name == b"rootfs" => return Ok(Some(magic()? == TMPFS_MAGIC)),
+        Ok(name) => return Ok(Some(LOCAL_TYPES.iter().any(|(local, _)| *local == name))),
         // A chroot may lack procfs, or its root may hide the tag's mountinfo row.
         Err(e)
             if matches!(
@@ -74,13 +103,7 @@ fn linux_supports_inode_lock(
     // 9p can report the server's native filesystem magic. Without a driver
     // name, magic alone can only rule out native locking.
     let magic = magic()?;
-    if LOCAL_TYPES.iter().any(|(_, local)| *local == magic) {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "cannot identify the tag filesystem for inode locking: expose procfs and the dataset mount inside the process root (e.g. bind-mount the dataset), or coordinate tag writers externally and set local_tag_external_coordination=true",
-        ));
-    }
-    Ok(false)
+    Ok((!LOCAL_TYPES.iter().any(|(_, local)| *local == magic)).then_some(false))
 }
 
 #[cfg(any(test, target_os = "linux", target_os = "android"))]
@@ -160,7 +183,7 @@ fn supports_volume_tag(tag: u32) -> bool {
 }
 
 #[cfg(windows)]
-pub(super) fn supports_inode_lock(file: &File) -> io::Result<bool> {
+fn windows_supports_inode_lock(file: &File) -> io::Result<bool> {
     let handle = file.as_raw_handle();
     let mut path = [0_u16; 260];
     // SMB does not support resolving a volume GUID. Query the opened file
@@ -175,7 +198,12 @@ pub(super) fn supports_inode_lock(file: &File) -> io::Result<bool> {
         )
     } == 0
     {
-        return Ok(false);
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(ERROR_PATH_NOT_FOUND as i32) {
+            Ok(false)
+        } else {
+            Err(error)
+        };
     }
     let mut name = [0_u16; 16];
     // SAFETY: the file remains open. Only the filesystem-name output is
@@ -192,16 +220,14 @@ pub(super) fn supports_inode_lock(file: &File) -> io::Result<bool> {
             name.len() as u32,
         )
     };
+    if result == 0 {
+        return Err(io::Error::last_os_error());
+    }
     const NTFS: [u16; 5] = [b'N' as u16, b'T' as u16, b'F' as u16, b'S' as u16, 0];
-    Ok(result != 0 && name.starts_with(&NTFS))
+    Ok(name.starts_with(&NTFS))
 }
 
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
-    target_vendor = "apple",
-    windows
-)))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
 pub(super) fn supports_inode_lock(_file: &File) -> io::Result<bool> {
     Ok(false)
 }
@@ -220,7 +246,10 @@ mod tests {
 
     use super::linux_mount_type;
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    use super::{EXT4_SUPER_MAGIC, FsType, TMPFS_MAGIC, linux_supports_inode_lock};
+    use super::{
+        EXT4_SUPER_MAGIC, FsType, TMPFS_MAGIC, linux_supports_inode_lock,
+        require_identified_tag_mount,
+    };
     #[cfg(any(target_os = "linux", target_os = "android"))]
     use nix::sys::statfs::NFS_SUPER_MAGIC;
     use rstest::rstest;
@@ -244,9 +273,9 @@ mod tests {
             .path_to_filesystem(&plain_versions.clone().join("1.manifest-stage"))
             .unwrap();
         fs::write(&staging, b"complete manifest").unwrap();
-        assert!(super::supports_local_manifest_lock(
-            &File::open(&staging).unwrap()
-        ));
+        assert!(super::supports_local_manifest_lock(&File::open(&staging).unwrap()).unwrap());
+        #[cfg(windows)]
+        assert!(!super::supports_inode_lock(&File::open(&staging).unwrap()).unwrap());
 
         let lock_name = ".lancedb_v1.lock";
         let lock = native
@@ -300,7 +329,7 @@ mod tests {
         let actual = linux_supports_inode_lock(Ok(name.to_vec()), || {
             panic!("the mount driver name is sufficient")
         });
-        assert_eq!(actual.unwrap(), supported);
+        assert_eq!(actual.unwrap(), Some(supported));
     }
 
     #[cfg(target_vendor = "apple")]
@@ -342,13 +371,30 @@ mod tests {
     #[case::hidden_mount(ErrorKind::Unsupported)]
     fn test_local_mutation_unknown_driver(#[case] kind: ErrorKind) {
         // ext4 and 9p exporting an ext4 directory can return the same magic.
-        let err = linux_supports_inode_lock(Err(kind.into()), || Ok(EXT4_SUPER_MAGIC)).unwrap_err();
+        let unidentified =
+            linux_supports_inode_lock(Err(kind.into()), || Ok(EXT4_SUPER_MAGIC)).unwrap();
+        assert_eq!(unidentified, None);
+        let err = require_identified_tag_mount(unidentified).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Unsupported);
         assert!(
             err.to_string()
                 .contains("local_tag_external_coordination=true")
         );
-        assert!(!linux_supports_inode_lock(Err(kind.into()), || Ok(NFS_SUPER_MAGIC)).unwrap());
+        assert_eq!(
+            linux_supports_inode_lock(Err(kind.into()), || Ok(NFS_SUPER_MAGIC)).unwrap(),
+            Some(false)
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn transient_mount_probe_failure_is_not_a_fallback() {
+        let error = linux_supports_inode_lock(
+            Err(std::io::Error::from_raw_os_error(nix::libc::EMFILE)),
+            || panic!("probe I/O errors must not use filesystem magic"),
+        )
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(nix::libc::EMFILE));
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -357,6 +403,6 @@ mod tests {
     #[case::ramfs(FsType(0x8584_58f6_u32 as _), false)]
     fn test_local_mutation_rootfs(#[case] magic: FsType, #[case] supported: bool) {
         let result = linux_supports_inode_lock(Ok(b"rootfs".to_vec()), || Ok(magic));
-        assert_eq!(result.unwrap(), supported);
+        assert_eq!(result.unwrap(), Some(supported));
     }
 }
