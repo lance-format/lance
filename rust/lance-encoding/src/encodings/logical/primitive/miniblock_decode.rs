@@ -8,8 +8,10 @@ use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 use std::{iter, vec};
 
+#[cfg(feature = "bitpacking")]
 use arrow_buffer::ArrowNativeType;
 use arrow_buffer::ScalarBuffer;
+#[cfg(feature = "bitpacking")]
 use bytemuck::Pod;
 use bytes::Bytes;
 use futures::FutureExt;
@@ -1229,31 +1231,6 @@ struct MiniBlockDecoder {
     has_large_chunk: bool,
 }
 
-impl MiniBlockDecoder {
-    fn max_dictionary_value_size<T: ArrowNativeType + Pod + Into<u64>>(
-        dictionary: &VariableWidthBlock,
-    ) -> Option<u64> {
-        if !dictionary.offsets.len().is_multiple_of(size_of::<T>()) {
-            return None;
-        }
-        let count = usize::try_from(dictionary.num_values)
-            .ok()?
-            .checked_add(1)?;
-        let offsets = dictionary.offsets.borrow_to_typed_view::<T>();
-        let offsets = offsets.get(..count)?;
-        if offsets.first().copied().map(Into::into) != Some(0) {
-            return None;
-        }
-        offsets.windows(2).try_fold(0, |max_length, pair| {
-            let end = pair[1].into();
-            if end > dictionary.data.len() as u64 {
-                return None;
-            }
-            Some(max_length.max(end.checked_sub(pair[0].into())?))
-        })
-    }
-}
-
 /// See [`MiniBlockScheduler`] for more details on the scheduling and decoding
 /// process for miniblock encoded data.
 impl StructuralPageDecoder for MiniBlockDecoder {
@@ -1290,11 +1267,7 @@ impl StructuralPageDecoder for MiniBlockDecoder {
             DataBlock::VariableWidth(values) => {
                 let max_value_size = self
                     .dictionary_max_value_size
-                    .get_or_init(|| match values.bits_per_offset {
-                        32 => Self::max_dictionary_value_size::<u32>(values),
-                        64 => Self::max_dictionary_value_size::<u64>(values),
-                        _ => None,
-                    })
+                    .get_or_init(|| values.max_value_length())
                     .ok_or_else(|| {
                         Error::not_supported(
                             "Cannot bound expanded dictionary bytes from its offsets",
