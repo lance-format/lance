@@ -685,7 +685,7 @@ async fn a_failing_flush_is_retried_before_any_later_generation() {
         .unwrap();
     let second = writer.force_freeze_active().await.unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let manifest = ShardManifestStore::new(store.clone(), &base_path, "", shard_id, 2)
+    let manifest = ShardManifestStore::new_adaptive(store.clone(), &base_path, "", shard_id)
         .latest()
         .await
         .unwrap()
@@ -701,7 +701,7 @@ async fn a_failing_flush_is_retried_before_any_later_generation() {
     // Crash: drop without close.
     drop(writer);
 
-    let manifest = ShardManifestStore::new(store.clone(), &base_path, "", shard_id, 2)
+    let manifest = ShardManifestStore::new_adaptive(store.clone(), &base_path, "", shard_id)
         .latest()
         .await
         .unwrap()
@@ -801,7 +801,7 @@ async fn close_gives_up_on_a_failing_flush_and_replay_recovers_it() {
     assert!(writer.close().await.is_err());
 
     controls.clear_write_failures();
-    let manifest = ShardManifestStore::new(store.clone(), &base_path, "", shard_id, 2)
+    let manifest = ShardManifestStore::new_adaptive(store.clone(), &base_path, "", shard_id)
         .latest()
         .await
         .unwrap()
@@ -1171,7 +1171,7 @@ async fn test_memtable_replay_skips_entries_after_external_compaction() {
     // Simulate an external compactor compacting the SSTable.
     // into the base table: drain `sstables` to empty via a
     // direct manifest commit. The cursor stays where the flush put it.
-    let manifest_store = ShardManifestStore::new(store.clone(), &base_path, "", shard_id, 2);
+    let manifest_store = ShardManifestStore::new_adaptive(store.clone(), &base_path, "", shard_id);
     let pre = manifest_store.latest().await.unwrap().unwrap();
     assert!(
         !pre.sstables.is_empty(),
@@ -1341,12 +1341,11 @@ async fn test_replay_rejects_backwards_generation() {
     writer_a.abort().await.unwrap();
     drop(writer_a);
 
-    let manifest_store = Arc::new(ShardManifestStore::new(
+    let manifest_store = Arc::new(ShardManifestStore::new_adaptive(
         store.clone(),
         &base_path,
         "",
         shard_id,
-        2,
     ));
     let appender = WalAppender::with_claimed_epoch(
         store.clone(),
@@ -1415,12 +1414,11 @@ async fn test_memtable_replay_fenced_aborts_open() {
     // Inject a WAL entry written with epoch 100 — far above whatever
     // claim_epoch will hand the next opener. The manifest is not
     // updated since we use `with_claimed_epoch` directly.
-    let manifest_store = Arc::new(ShardManifestStore::new(
+    let manifest_store = Arc::new(ShardManifestStore::new_adaptive(
         store.clone(),
         &base_path,
         "",
         shard_id,
-        2,
     ));
     let high_epoch_appender = WalAppender::with_claimed_epoch(
         store.clone(),

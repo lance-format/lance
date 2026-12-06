@@ -1176,12 +1176,11 @@ impl WalAppender {
         shard_id: Uuid,
         shard_spec_id: u32,
     ) -> Result<Self> {
-        let manifest_store = Arc::new(ShardManifestStore::new(
+        let manifest_store = Arc::new(ShardManifestStore::new_adaptive(
             object_store.clone(),
             &base_path,
             dir_id,
             shard_id,
-            2,
         ));
         let (writer_epoch, manifest) = manifest_store.claim_epoch(shard_spec_id).await?;
         let position_hint = manifest
@@ -1467,12 +1466,11 @@ pub async fn fence_shard(
     shard_id: Uuid,
     writer_epoch: u64,
 ) -> Result<u64> {
-    let manifest_store = Arc::new(ShardManifestStore::new(
+    let manifest_store = Arc::new(ShardManifestStore::new_adaptive(
         object_store.clone(),
         base_path,
         dir_id,
         shard_id,
-        2,
     ));
     WalAppender::with_claimed_epoch(
         object_store,
@@ -1516,12 +1514,11 @@ impl WalTailer {
         dir_id: &str,
         shard_id: Uuid,
     ) -> Self {
-        let manifest_store = Arc::new(ShardManifestStore::new(
+        let manifest_store = Arc::new(ShardManifestStore::new_adaptive(
             object_store.clone(),
             &base_path,
             dir_id,
             shard_id,
-            2,
         ));
         Self {
             object_store,
@@ -1937,6 +1934,7 @@ async fn scan_first_position(
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
     use crate::dataset::mem_wal::index::MemTableVisibility;

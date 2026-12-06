@@ -559,6 +559,7 @@ def test_shard_writer_lsm_scanner_includes_own_sstables(tmp_path):
         max_wal_buffer_size=1,
         max_wal_flush_interval_ms=10,
         max_memtable_batches=1,
+        manifest_scan_batch_size=0,
     ) as writer:
         writer.put(_lookup_table([1, 2], "writer"))
 
@@ -1239,6 +1240,7 @@ def test_initialize_mem_wal_writer_config_defaults(tmp_path):
         durable_write=False,
         max_memtable_size=8 * 1024 * 1024,
         max_wal_flush_interval_ms=250,
+        manifest_scan_batch_size=0,
     )
 
     defaults = ds.mem_wal_index_details()["writer_config_defaults"]
@@ -1246,13 +1248,18 @@ def test_initialize_mem_wal_writer_config_defaults(tmp_path):
     assert defaults["max_memtable_size"] == str(8 * 1024 * 1024)
     # Duration knobs are recorded in milliseconds with a `_ms` suffix.
     assert defaults["max_wal_flush_interval_ms"] == "250"
-    # Every ShardWriterConfig tunable is recorded once any default is set.
     assert "enable_memtable" in defaults
+    assert "manifest_scan_batch_size" not in defaults
 
 
-def test_initialize_mem_wal_no_writer_config_defaults_when_unset(tmp_path):
+@pytest.mark.parametrize("legacy_batch_size", [None, 0])
+def test_initialize_mem_wal_no_writer_config_defaults_when_unset(
+    tmp_path, legacy_batch_size
+):
     ds = _mem_wal_dataset(tmp_path)
-    ds.initialize_mem_wal(bucket_column="id", num_buckets=4)
+    ds.initialize_mem_wal(
+        bucket_column="id", num_buckets=4, manifest_scan_batch_size=legacy_batch_size
+    )
     assert ds.mem_wal_index_details()["writer_config_defaults"] == {}
 
 

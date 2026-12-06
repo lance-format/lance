@@ -355,19 +355,26 @@ public class MemWalTest {
   }
 
   @Test
+  @SuppressWarnings("deprecation")
   void testShardWriterPutAndLsmScanner(@TempDir Path tempDir) throws Exception {
     String path = tempDir.resolve("base").toString();
     String shardId = UUID.randomUUID().toString();
     try (BufferAllocator allocator = new RootAllocator();
         Dataset dataset = writeLookupDataset(allocator, path, new long[] {0}, "base")) {
-      dataset.initializeMemWal(new InitializeMemWalParams());
-
       ShardWriterConfig config =
           new ShardWriterConfig()
               .withDurableWrite(true)
               .withMaxWalBufferSize(1)
               .withMaxWalFlushIntervalMs(10)
-              .withMaxMemtableBatches(1);
+              .withMaxMemtableBatches(1)
+              .withManifestScanBatchSize(0);
+      assertEquals(Optional.of(0L), config.manifestScanBatchSize());
+
+      dataset.initializeMemWal(new InitializeMemWalParams().withWriterConfigDefaults(config));
+      Map<String, String> defaults =
+          dataset.memWalIndexDetails().orElseThrow().writerConfigDefaults();
+      assertEquals("10", defaults.get("max_wal_flush_interval_ms"));
+      assertFalse(defaults.containsKey("manifest_scan_batch_size"));
 
       try (ShardWriter writer = dataset.memWalWriter(shardId, config)) {
         assertEquals(shardId, writer.shardId());

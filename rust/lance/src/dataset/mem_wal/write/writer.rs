@@ -1083,12 +1083,11 @@ impl ShardWriter {
         }
 
         let shard_id = config.shard_id;
-        let manifest_store = Arc::new(ShardManifestStore::new(
+        let manifest_store = Arc::new(ShardManifestStore::new_adaptive(
             object_store.clone(),
             &base_path,
             &config.dir_id,
             shard_id,
-            config.manifest_scan_batch_size,
         ));
 
         // Derive PK metadata and run every side-effect-free validation *before*

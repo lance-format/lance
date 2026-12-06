@@ -96,6 +96,7 @@ pub(super) fn create_test_batch(
     .unwrap()
 }
 
+#[allow(deprecated)]
 #[tokio::test]
 async fn test_initialize_mem_wal_records_writer_config_defaults() {
     let vector_dim = 128;
@@ -110,7 +111,8 @@ async fn test_initialize_mem_wal_records_writer_config_defaults() {
 
     let writer_config = ShardWriterConfig::default()
         .with_durable_write(false)
-        .with_max_memtable_size(8 * 1024 * 1024);
+        .with_max_memtable_size(8 * 1024 * 1024)
+        .with_manifest_scan_batch_size(0);
 
     dataset
         .initialize_mem_wal()
@@ -144,8 +146,8 @@ async fn test_initialize_mem_wal_records_writer_config_defaults() {
             .map(String::as_str),
         Some("100")
     );
-    // Every tunable field is present.
     assert!(defaults.contains_key("enable_memtable"));
+    assert!(!defaults.contains_key("manifest_scan_batch_size"));
     // add_writer_config_default records arbitrary keys.
     assert_eq!(
         defaults.get("custom_knob").map(String::as_str),
@@ -376,8 +378,8 @@ async fn test_mem_wal_maintained_fts_v1_flush_preserves_format() {
         .unwrap()
         .unwrap()
         .dir_id;
-    let manifest_store = crate::dataset::mem_wal::manifest::ShardManifestStore::new(
-        store, &base_path, &dir_id, shard_id, 2,
+    let manifest_store = crate::dataset::mem_wal::manifest::ShardManifestStore::new_adaptive(
+        store, &base_path, &dir_id, shard_id,
     );
     let manifest = manifest_store
         .latest()
@@ -1054,8 +1056,8 @@ async fn test_shard_writer_e2e_correctness() {
         .unwrap()
         .unwrap()
         .dir_id;
-    let manifest_store = crate::dataset::mem_wal::manifest::ShardManifestStore::new(
-        store, &base_path, &dir_id, shard_id, 2,
+    let manifest_store = crate::dataset::mem_wal::manifest::ShardManifestStore::new_adaptive(
+        store, &base_path, &dir_id, shard_id,
     );
     let manifest = manifest_store
         .latest()
