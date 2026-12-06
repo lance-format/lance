@@ -20,7 +20,7 @@ use crate::dataset::mem_wal::DatasetMemWalExt;
 use crate::dataset::schema_evolution::ColumnAlteration;
 use crate::dataset::transaction::Operation;
 use crate::dataset::{
-    DatasetRuntimeConfig, ReadParams, deep_clone_copy_parallelism,
+    DatasetRuntimeConfig, NewColumnTransform, ReadParams, deep_clone_copy_parallelism,
     parse_deep_clone_stream_concurrency, sample_row_offsets, validate_dataset_root_for_drop,
     write_manifest_file,
 };
@@ -6105,7 +6105,6 @@ async fn an_exempt_operation_stays_exempt_when_its_transaction_spills() {
 /// or the only remaining fix is a full overwrite.
 #[tokio::test]
 async fn a_legacy_nullable_primary_key_can_be_repaired_in_place() {
-    use crate::dataset::NewColumnTransform;
     use crate::dataset::optimize::{CompactionOptions, compact_files};
     use lance_core::utils::tempfile::TempStrDir;
 
@@ -7000,25 +6999,63 @@ async fn test_union_write_and_read(
 }
 
 /// Unions are only written by the 2.3 file format, and the earlier formats
-/// reject them with an error instead of writing a file they cannot read.
+/// reject them with an error instead of writing a file they cannot read. An
+/// all-null column is added without writing data, so the commit checks it.
 #[rstest]
+#[case::write_v2_0(LanceFileVersion::V2_0, false)]
+#[case::write_v2_1(LanceFileVersion::V2_1, false)]
+#[case::write_v2_2(LanceFileVersion::V2_2, false)]
+#[case::all_nulls_v2_2(LanceFileVersion::V2_2, true)]
+#[case::all_nulls_v2_3(LanceFileVersion::V2_3, true)]
 #[tokio::test]
-async fn test_union_rejected_before_v2_3(
-    #[values(LanceFileVersion::V2_0, LanceFileVersion::V2_1, LanceFileVersion::V2_2)]
-    version: LanceFileVersion,
-) {
+async fn test_union_requires_v2_3(#[case] version: LanceFileVersion, #[case] is_all_nulls: bool) {
     let test_uri = TempStrDir::default();
     let batch = union_batch(arrow_schema::UnionMode::Sparse, 0..10);
-    let schema = batch.schema();
-    let error = Dataset::write(
-        RecordBatchIterator::new(vec![Ok(batch)], schema),
+    let write_params = Some(WriteParams {
+        data_storage_version: Some(version),
+        ..Default::default()
+    });
+    if !is_all_nulls {
+        let schema = batch.schema();
+        let error = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            &test_uri,
+            write_params,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("Union"), "{version}: {error}");
+        return;
+    }
+
+    let ids = batch.project(&[0]).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(ids.clone())], ids.schema()),
         &test_uri,
-        Some(WriteParams {
-            data_storage_version: Some(version),
-            ..Default::default()
-        }),
+        write_params,
     )
     .await
-    .unwrap_err();
-    assert!(error.to_string().contains("Union"), "{version}: {error}");
+    .unwrap();
+    let union_schema = Arc::new(batch.schema().project(&[1]).unwrap());
+    let result = dataset
+        .add_columns(NewColumnTransform::AllNulls(union_schema), None, None)
+        .await;
+
+    if version != LanceFileVersion::V2_3 {
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        let message = error.to_string();
+        assert!(
+            message.contains("'value'")
+                && message.contains("Union columns require data storage version 2.3"),
+            "{message}"
+        );
+        assert_eq!(dataset.schema().fields.len(), 1);
+        return;
+    }
+    result.unwrap();
+    let scanned = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(scanned.schema(), batch.schema());
+    assert_eq!(scanned["id"].as_ref(), batch["id"].as_ref());
+    assert_eq!(scanned["value"].logical_null_count(), batch.num_rows());
 }

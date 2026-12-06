@@ -310,6 +310,33 @@ pub fn validate_decimal32_and_decimal64(
     }
 }
 
+/// Reject union fields below data storage version 2.3, whose readers cannot
+/// parse the `union` logical type.
+pub fn validate_union_fields(schema: &Schema, version: ConcreteFileVersion) -> Result<()> {
+    match version {
+        ConcreteFileVersion::V2_3 => Ok(()),
+        ConcreteFileVersion::V1
+        | ConcreteFileVersion::V2_0
+        | ConcreteFileVersion::V2_1
+        | ConcreteFileVersion::V2_2 => {
+            let Some(field) = schema
+                .fields_pre_order()
+                .find(|field| field.logical_type.is_union())
+            else {
+                return Ok(());
+            };
+            let path = schema
+                .field_path_minimal(field.id)
+                .unwrap_or_else(|_| field.name.clone());
+            Err(Error::invalid_input(format!(
+                "Column '{path}' has data type {}; Union columns require data storage \
+                 version 2.3 or later, got {version}",
+                field.data_type()
+            )))
+        }
+    }
+}
+
 pub fn schema_compare_options(version: ConcreteFileVersion) -> SchemaCompareOptions {
     match version {
         ConcreteFileVersion::V1 => SchemaCompareOptions {

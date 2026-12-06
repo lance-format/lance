@@ -856,6 +856,14 @@ impl Field {
         if path_components.is_empty() {
             // Project stops here, copy all the remaining children.
             f.children.clone_from(&self.children)
+        } else if self.logical_type.is_union() {
+            // The union's type ids refer to every variant by position, so a
+            // single variant cannot be selected on its own.
+            return Err(Error::invalid_input(format!(
+                "Cannot project '{}' inside union field '{}': a union can only be projected as a whole",
+                path_components.join("."),
+                self.name
+            )));
         } else {
             let first = path_components[0];
             for c in self.children.as_slice() {
@@ -876,6 +884,15 @@ impl Field {
     ///
     /// Returns None if the field itself does not match the filter.
     pub fn project_by_filter<F: Fn(&Self) -> bool>(&self, filter: &F) -> Option<Self> {
+        if self.logical_type.is_union() {
+            // A union's variants cannot be trimmed, so keep it whole if any part matches.
+            let matches = filter(self)
+                || self
+                    .children
+                    .iter()
+                    .any(|child| child.project_by_filter(filter).is_some());
+            return matches.then(|| self.clone());
+        }
         let children = self
             .children
             .iter()
@@ -911,6 +928,15 @@ impl Field {
     /// If the ids are `[2]`, then this will include the parent `0` and the
     /// child `3`.
     pub(crate) fn project_by_ids(&self, ids: &[i32], include_all_children: bool) -> Option<Self> {
+        if self.logical_type.is_union() {
+            // A union's variants cannot be trimmed, so keep it whole if any part is selected.
+            let selected = ids.contains(&self.id)
+                || self
+                    .children
+                    .iter()
+                    .any(|child| child.project_by_ids(ids, true).is_some());
+            return selected.then(|| self.clone());
+        }
         let children = self
             .children
             .iter()
@@ -2539,6 +2565,55 @@ mod tests {
 
         let projected = Projection::full(Arc::new(descriptor_schema)).to_bare_schema();
         assert_eq!(projected.fields[0].children.len(), 5);
+    }
+
+    fn union_field() -> Field {
+        let union_type = DataType::Union(
+            arrow_schema::UnionFields::try_new(
+                [0, 1],
+                [
+                    ArrowField::new("int", DataType::Int32, true),
+                    ArrowField::new("str", DataType::Utf8, true),
+                ],
+            )
+            .unwrap(),
+            arrow_schema::UnionMode::Sparse,
+        );
+        let mut field = Field::try_from(&ArrowField::new("u", union_type, true)).unwrap();
+        let mut next_id = 0;
+        field.set_id(-1, &mut next_id);
+        field
+    }
+
+    // Trimming a union's variants would leave type ids without a child, which
+    // `data_type` cannot convert, so projections keep or reject a union whole.
+    #[test]
+    fn test_union_projects_as_a_whole() {
+        let union = union_field();
+        let variant_id = union.children[0].id;
+
+        let error = union.project(&["int"]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Cannot project 'int' inside union field 'u'"),
+            "{error}"
+        );
+
+        for include_all_children in [false, true] {
+            let projected = union
+                .project_by_ids(&[variant_id], include_all_children)
+                .unwrap();
+            assert_eq!(projected, union);
+        }
+        assert!(union.project_by_ids(&[100], false).is_none());
+
+        let projected = union
+            .project_by_filter(&|field: &Field| field.id == variant_id)
+            .unwrap();
+        assert_eq!(projected, union);
+        assert!(union.project_by_filter(&|_: &Field| false).is_none());
+        assert_eq!(projected.data_type(), union.data_type());
     }
 
     #[test]
