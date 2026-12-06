@@ -1735,14 +1735,17 @@ mod tests {
     use lance_index::IndexType;
     use lance_index::metrics::NoOpMetricsCollector;
     use lance_index::prefilter::NoFilter;
+    use lance_index::vector::DIST_COL;
     use lance_index::vector::VectorIndex;
     use lance_index::vector::bq::RQBuildParams;
     use lance_index::vector::ivf::IvfBuildParams;
+    use lance_io::assert_io_eq;
     use lance_linalg::distance::DistanceType;
 
     use crate::dataset::Dataset;
     use crate::index::vector::VectorIndexParams;
     use crate::index::{DatasetIndexExt, DatasetIndexInternalExt};
+    use crate::session::Session;
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 
     struct EvenOnlyCustomFilter;
@@ -1999,59 +2002,46 @@ mod tests {
         let (parts, dists) = index.find_partitions(&query).unwrap();
         let parts = Arc::new(parts);
         let dists = Arc::new(dists);
-        let filter: Arc<dyn PreFilter> = Arc::new(NoFilter);
-        let metrics: Arc<dyn MetricsCollector> = Arc::new(NoOpMetricsCollector);
+        let search = |index: Arc<dyn VectorIndex>, probes: Range<usize>| {
+            let query = query.clone();
+            let parts = parts.clone();
+            let dists = dists.clone();
+            async move {
+                let mut batches = index
+                    .search_partitions(
+                        query,
+                        parts,
+                        dists,
+                        probes.start,
+                        probes.end,
+                        Arc::new(NoFilter),
+                        None,
+                        Arc::new(NoOpMetricsCollector),
+                    )
+                    .await
+                    .unwrap();
+                let mut pairs = Vec::new();
+                while let Some(batch) = batches.try_next().await.unwrap() {
+                    let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>().values();
+                    let distances = batch[DIST_COL].as_primitive::<Float32Type>().values();
+                    pairs.extend(
+                        row_ids
+                            .iter()
+                            .zip(distances.iter())
+                            .map(|(&id, d)| (id, d.to_bits())),
+                    );
+                }
+                pairs.sort_unstable();
+                pairs
+            }
+        };
 
-        // Reference exact Normal results from full direct scoring.
-        let ref_batches: Vec<RecordBatch> = index
-            .clone()
-            .search_partitions(
-                query.clone(),
-                parts.clone(),
-                dists.clone(),
-                0,
-                parts.len(),
-                filter.clone(),
-                None,
-                metrics.clone(),
-            )
-            .await
-            .unwrap()
-            .try_collect()
-            .await
-            .unwrap();
-        let mut ref_pairs: Vec<(u64, u32)> = ref_batches
-            .iter()
-            .flat_map(|b| {
-                let rids = b
-                    .column_by_name(ROW_ID)
-                    .unwrap()
-                    .as_primitive::<UInt64Type>()
-                    .values();
-                let dists = b
-                    .column_by_name(lance_index::vector::DIST_COL)
-                    .unwrap()
-                    .as_primitive::<Float32Type>()
-                    .values();
-                rids.iter()
-                    .copied()
-                    .zip(dists.iter().map(|d| d.to_bits()))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        ref_pairs.sort_unstable();
-
-        // Build a dataset whose `session.index_cache` (which backs `raw_cache`)
-        // has capacity smaller than the auxiliary file bytes, actually triggering
-        // `cache_constrained == true` and `search_rabit_constrained_two_stage`.
-        let small_session = Arc::new(crate::session::Session::new(
-            512,
-            1024 * 1024,
-            Arc::default(),
-        ));
+        // Leave room for the resident store and a full partition of codes.
+        let cache_bytes = 32 * 1024;
         let mut constrained_ds = ds.clone();
-        constrained_ds.session = small_session.clone();
-        constrained_ds.index_cache = Arc::new(small_session.index_cache.for_dataset(ds.uri()));
+        let session = Arc::new(Session::new(cache_bytes, 1024 * 1024, Arc::default()));
+        constrained_ds.index_cache = Arc::new(session.index_cache.for_dataset(ds.uri()));
+        constrained_ds.session = session;
         let constrained_idx = constrained_ds
             .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
             .await
@@ -2061,39 +2051,96 @@ mod tests {
             .downcast_ref::<RabitIndex>()
             .expect("expected native RabitIndex");
         let aux_bytes = constrained_rq.storage.reader().metadata().num_data_bytes as usize;
-        assert_eq!(constrained_rq.raw_cache.capacity_bytes(), Some(512));
+        let cache = &constrained_rq.raw_cache;
+        assert_eq!(cache.capacity_bytes(), Some(cache_bytes));
         assert!(
-            aux_bytes > 512,
-            "test fixture aux bytes ({aux_bytes}) must exceed 512B cache capacity"
+            aux_bytes > cache_bytes,
+            "auxiliary data ({aux_bytes} bytes) must exceed the {cache_bytes}-byte cache"
         );
-        let two_stage_batches: Vec<RecordBatch> = constrained_idx
-            .search_partitions(query, parts, dists, 0, 4, filter, None, metrics)
-            .await
-            .unwrap()
-            .try_collect()
+        assert!(
+            constrained_rq
+                .storage
+                .resident_columns()
+                .loaded_store()
+                .is_some(),
+            "the direct path requires loaded resident columns"
+        );
+        assert!(constrained_rq.caches_partition_codes());
+
+        let full_probes = 0..parts.len();
+        let expected = search(index.clone(), full_probes.clone()).await;
+        assert_eq!(expected.len(), query.k);
+        let has_cached_sign_plane = || {
+            parts.values().iter().any(|&partition| {
+                let sign_key = constrained_rq.storage.plane_key(partition as usize, 0);
+                cache.try_get_immediate_with_key(&sign_key).is_some()
+            })
+        };
+        assert!(!has_cached_sign_plane());
+        let store = constrained_ds.object_store(None).await.unwrap();
+        store.io_stats_incremental();
+        let cold = search(constrained_idx.clone(), full_probes).await;
+        assert!(store.io_stats_incremental().read_iops > 0);
+        assert!(
+            has_cached_sign_plane(),
+            "the cold Normal search must populate the sign-plane cache"
+        );
+        assert_eq!(cold, expected);
+
+        // Warm a single nonempty partition after removing the cold search's planes.
+        let (probe, partition, rows) = parts
+            .values()
+            .iter()
+            .enumerate()
+            .map(|(probe, &partition)| {
+                let partition = partition as usize;
+                (
+                    probe,
+                    partition,
+                    constrained_rq.storage.partition_size(partition),
+                )
+            })
+            .filter(|&(_, _, rows)| rows > 0)
+            .min_by_key(|&(_, _, rows)| rows)
+            .expect("expected a nonempty partition to prewarm");
+        let warm_probe = probe..probe + 1;
+        let expected = search(index, warm_probe.clone()).await;
+        assert_eq!(expected.len(), query.k.min(rows));
+        constrained_ds.session.index_cache.clear().await;
+        constrained_idx
+            .prewarm_partitions(&[partition])
             .await
             .unwrap();
-        let mut two_stage_pairs: Vec<(u64, u32)> = two_stage_batches
-            .iter()
-            .flat_map(|b| {
-                let rids = b
-                    .column_by_name(ROW_ID)
-                    .unwrap()
-                    .as_primitive::<UInt64Type>()
-                    .values();
-                let dists = b
-                    .column_by_name(lance_index::vector::DIST_COL)
-                    .unwrap()
-                    .as_primitive::<Float32Type>()
-                    .values();
-                rids.iter()
-                    .copied()
-                    .zip(dists.iter().map(|d| d.to_bits()))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        two_stage_pairs.sort_unstable();
+        let codes = cache
+            .try_get_immediate_with_key(&PartitionCodesKey { partition })
+            .expect("prewarm must cache the full partition codes");
+        assert!(
+            codes
+                .0
+                .column_by_name(RABIT_BLOCKED_EX_CODE_COLUMN)
+                .is_some()
+        );
+        assert!(
+            !cache
+                .peek_resident_with_key(&constrained_rq.storage.plane_key(partition, 1))
+                .await
+        );
 
-        assert_eq!(two_stage_pairs, ref_pairs);
+        store.io_stats_incremental();
+        let warm = search(constrained_idx, warm_probe).await;
+        let stats = store.io_stats_incremental();
+        assert_io_eq!(
+            stats,
+            read_iops,
+            0,
+            "warm search must reuse cached ex codes"
+        );
+        assert_io_eq!(
+            stats,
+            read_bytes,
+            0,
+            "warm search must reuse cached ex codes"
+        );
+        assert_eq!(warm, expected);
     }
 }
