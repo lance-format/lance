@@ -4745,16 +4745,28 @@ impl PyIndexBuildProgress {
         }
     }
 
-    /// Send a lifecycle event (start/complete) with blocking semantics.
+    /// Send a lifecycle event (start/complete), waiting while the queue is full.
     ///
-    /// These events are rare relative to the channel capacity
-    /// (`INDEX_PROGRESS_QUEUE_SIZE`), so blocking here will not stall
-    /// the tokio runtime in practice.  Progress events use the
-    /// non-blocking `try_send_progress_event` instead.
-    fn send_event(&self, event: IndexProgressEvent) -> lance::Result<()> {
-        self.sender.send(event).map_err(|_| {
-            Error::invalid_input("Index progress callback receiver disconnected".to_string())
-        })
+    /// The queue is drained by the thread that also polls the build future,
+    /// so a blocking send made from that future would wait on itself forever
+    /// once progress events fill the queue. Yielding instead lets the
+    /// dispatcher run and make room.
+    async fn send_event(&self, mut event: IndexProgressEvent) -> lance::Result<()> {
+        loop {
+            match self.sender.try_send(event) {
+                Ok(()) => return Ok(()),
+                Err(TrySendError::Full(returned)) => {
+                    event = returned;
+                    self.wake.notify_one();
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    return Err(Error::invalid_input(
+                        "Index progress callback receiver disconnected".to_string(),
+                    ));
+                }
+            }
+        }
     }
 
     fn try_send_progress_event(&self, event: IndexProgressEvent) -> lance::Result<()> {
@@ -4815,7 +4827,8 @@ impl IndexBuildProgress for PyIndexBuildProgress {
             unit: unit.to_string(),
             memory,
             ack: Some(ack),
-        })?;
+        })
+        .await?;
         self.wake.notify_one();
         acked.await.map_err(|_| {
             Error::invalid_input(format!(
@@ -4872,7 +4885,7 @@ impl IndexBuildProgress for PyIndexBuildProgress {
             }
         };
 
-        self.send_event(event)
+        self.send_event(event).await
     }
 }
 
@@ -5425,7 +5438,7 @@ fn prepare_vector_index_params(
 mod tests {
     use super::*;
     use std::ffi::CStr;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use pyo3::types::{PyCFunction, PyDictMethods};
 
@@ -5477,6 +5490,41 @@ mod tests {
             )
         });
         (handler, tags)
+    }
+
+    /// A build future that overfills the progress queue and then completes a
+    /// stage must not block: the thread polling it is the one that drains the
+    /// queue, so a blocking send there would wait on itself forever.
+    #[test]
+    fn test_index_progress_complete_after_queue_overflow() {
+        let (finished_tx, finished_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut handler, tags) = recording_progress_handler(None);
+            let progress = handler.progress.clone();
+            let result = Dataset::run_index_future(
+                async {
+                    progress
+                        .stage_start("merge_partitions", None, "partitions")
+                        .await?;
+                    for completed in 0..2 * INDEX_PROGRESS_QUEUE_SIZE as u64 {
+                        progress
+                            .stage_progress("merge_partitions", completed)
+                            .await?;
+                    }
+                    progress.stage_complete("merge_partitions").await
+                },
+                Some(&mut handler),
+            );
+            finished_tx.send((result.map(|r| r.is_ok()), tags)).unwrap();
+        });
+        let (result, tags) = finished_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("index build deadlocked after the progress queue overflowed");
+        assert!(matches!(result, Ok(true)));
+        assert_eq!(
+            tags.lock().unwrap().last().map(String::as_str),
+            Some("complete:merge_partitions")
+        );
     }
 
     #[test]

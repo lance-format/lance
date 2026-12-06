@@ -5295,6 +5295,7 @@ dependencies = [
  "argminmax",
  "arrow-array",
  "arrow-buffer",
+ "arrow-data",
  "arrow-schema",
  "cc",
  "criterion",

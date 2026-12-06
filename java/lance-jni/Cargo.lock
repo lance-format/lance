@@ -4517,6 +4517,7 @@ version = "16.0.0-beta.10"
 dependencies = [
  "argminmax",
  "arrow-array",
+ "arrow-buffer",
  "arrow-schema",
  "cc",
  "half",
