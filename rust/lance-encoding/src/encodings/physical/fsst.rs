@@ -214,6 +214,15 @@ impl VariablePerValueDecompressor for FsstPerValueDecompressor {
         true
     }
 
+    fn estimated_size_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self
+                .decompressor
+                .as_ref()
+                .map_or(0, |_| std::mem::size_of::<FsstDecompressor>())
+            + self.inner_decompressor.estimated_size_bytes()
+    }
+
     fn decompress(&self, data: VariableWidthBlock) -> Result<DataBlock> {
         let decompressor = get_fsst_decompressor(&self.decompressor)?;
 
@@ -310,6 +319,15 @@ impl FsstMiniBlockDecompressor {
 impl MiniBlockDecompressor for FsstMiniBlockDecompressor {
     fn num_buffers(&self) -> usize {
         self.inner_decompressor.num_buffers()
+    }
+
+    fn estimated_size_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self
+                .decompressor
+                .as_ref()
+                .map_or(0, |_| std::mem::size_of::<FsstDecompressor>())
+            + self.inner_decompressor.estimated_size_bytes()
     }
 
     fn decoded_bytes_from_chunk(

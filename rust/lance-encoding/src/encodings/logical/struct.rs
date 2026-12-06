@@ -38,7 +38,6 @@ use log::trace;
 #[derive(Debug)]
 struct StructuralSchedulingJobWithStatus<'a> {
     col_idx: u32,
-    col_name: &'a str,
     job: Box<dyn StructuralSchedulingJob + 'a>,
     rows_scheduled: u64,
     rows_remaining: u64,
@@ -74,44 +73,45 @@ impl Ord for StructuralSchedulingJobWithStatus<'_> {
 /// This allows us to decode entire rows as quickly as possible
 #[derive(Debug)]
 struct RepDefStructSchedulingJob<'a> {
-    /// A min-heap whose key is the # of rows currently scheduled
+    /// Unscheduled children for the initial linear pass (all start at 0 rows).
+    initial_children: Option<Vec<StructuralSchedulingJobWithStatus<'a>>>,
+    /// A min-heap whose key is the # of rows currently scheduled (used only
+    /// when scheduling spans more than one step).
     children: BinaryHeap<StructuralSchedulingJobWithStatus<'a>>,
     rows_scheduled: u64,
     num_rows: u64,
+    is_empty_struct: bool,
 }
 
 impl<'a> RepDefStructSchedulingJob<'a> {
-    fn new(
-        scheduler: &'a StructuralStructScheduler,
-        children: Vec<Box<dyn StructuralSchedulingJob + 'a>>,
-        num_rows: u64,
-    ) -> Self {
-        let children = children
-            .into_iter()
-            .enumerate()
-            .map(|(idx, job)| StructuralSchedulingJobWithStatus {
-                col_idx: idx as u32,
-                col_name: scheduler.child_fields[idx].name(),
-                job,
-                rows_scheduled: 0,
-                rows_remaining: num_rows,
-                ready_scan_lines: VecDeque::new(),
-            })
-            .collect::<BinaryHeap<_>>();
+    fn new(children: Vec<Box<dyn StructuralSchedulingJob + 'a>>, num_rows: u64) -> Self {
+        let is_empty_struct = children.is_empty();
+        let initial_children = (!is_empty_struct).then(|| {
+            children
+                .into_iter()
+                .enumerate()
+                .map(|(idx, job)| StructuralSchedulingJobWithStatus {
+                    col_idx: idx as u32,
+                    job,
+                    rows_scheduled: 0,
+                    rows_remaining: num_rows,
+                    ready_scan_lines: VecDeque::new(),
+                })
+                .collect()
+        });
         Self {
-            children,
+            initial_children,
+            children: BinaryHeap::new(),
             rows_scheduled: 0,
             num_rows,
+            is_empty_struct,
         }
     }
 }
 
 impl StructuralSchedulingJob for RepDefStructSchedulingJob<'_> {
-    fn schedule_next(
-        &mut self,
-        mut context: &mut SchedulerContext,
-    ) -> Result<Vec<ScheduledScanLine>> {
-        if self.children.is_empty() {
+    fn schedule_next(&mut self, context: &mut SchedulerContext) -> Result<Vec<ScheduledScanLine>> {
+        if self.is_empty_struct {
             // Special path for empty structs
             if self.rows_scheduled == self.num_rows {
                 return Ok(Vec::new());
@@ -120,6 +120,53 @@ impl StructuralSchedulingJob for RepDefStructSchedulingJob<'_> {
             return Ok(vec![ScheduledScanLine {
                 decoders: Vec::new(),
                 rows_scheduled: self.num_rows,
+            }]);
+        }
+
+        // First step: every child starts at 0 rows scheduled, so every child must
+        // be scheduled once. A linear pass avoids O(N log N) heap churn and skips
+        // building the BinaryHeap entirely for single-step reads (all takes and
+        // single-page scans).
+        if let Some(initial) = self.initial_children.take() {
+            let num_children = initial.len();
+            let mut decoders = Vec::with_capacity(num_children);
+            let mut remaining = Vec::with_capacity(num_children);
+            let mut min_rows = u64::MAX;
+
+            for mut child in initial {
+                context.push_index(child.col_idx);
+                let child_scans = child.job.schedule_next(context);
+                context.pop_index();
+                let child_scans = child_scans?;
+                if child_scans.is_empty() {
+                    continue;
+                }
+                let mut scan_iter = child_scans.into_iter();
+                let child_scan = scan_iter.next().unwrap();
+                trace!(
+                    "Scheduled {} rows for child {}",
+                    child_scan.rows_scheduled, child.col_idx
+                );
+                child.rows_scheduled += child_scan.rows_scheduled;
+                child.rows_remaining -= child_scan.rows_scheduled;
+                decoders.extend(child_scan.decoders);
+                if scan_iter.len() > 0 {
+                    child.ready_scan_lines.extend(scan_iter);
+                }
+                min_rows = min_rows.min(child.rows_scheduled);
+                remaining.push(child);
+            }
+
+            if remaining.is_empty() {
+                return Ok(Vec::new());
+            }
+            self.rows_scheduled = min_rows;
+            if self.rows_scheduled < self.num_rows {
+                self.children = BinaryHeap::from(remaining);
+            }
+            return Ok(vec![ScheduledScanLine {
+                decoders,
+                rows_scheduled: self.rows_scheduled,
             }]);
         }
 
@@ -134,9 +181,10 @@ impl StructuralSchedulingJob for RepDefStructSchedulingJob<'_> {
             }
             let mut next_child = self.children.pop().unwrap();
             if next_child.ready_scan_lines.is_empty() {
-                let scoped = context.push(next_child.col_name, next_child.col_idx);
-                let child_scans = next_child.job.schedule_next(scoped.context)?;
-                context = scoped.pop();
+                context.push_index(next_child.col_idx);
+                let child_scans = next_child.job.schedule_next(context);
+                context.pop_index();
+                let child_scans = child_scans?;
                 if child_scans.is_empty() {
                     // Continue without pushing next_child back onto the heap (it is done)
                     continue;
@@ -175,14 +223,14 @@ impl StructuralSchedulingJob for RepDefStructSchedulingJob<'_> {
 #[derive(Debug)]
 pub struct StructuralStructScheduler {
     children: Vec<Box<dyn StructuralFieldScheduler>>,
-    child_fields: Fields,
+    _child_fields: Fields,
 }
 
 impl StructuralStructScheduler {
     pub fn new(children: Vec<Box<dyn StructuralFieldScheduler>>, child_fields: Fields) -> Self {
         Self {
             children,
-            child_fields,
+            _child_fields: child_fields,
         }
     }
 }
@@ -202,7 +250,6 @@ impl StructuralFieldScheduler for StructuralStructScheduler {
             .collect::<Result<Vec<_>>>()?;
 
         Ok(Box::new(RepDefStructSchedulingJob::new(
-            self,
             child_schedulers,
             num_rows,
         )))
@@ -227,6 +274,107 @@ impl StructuralFieldScheduler for StructuralStructScheduler {
                 .try_collect::<Vec<_>>()
                 .await?;
             Ok(())
+        }
+        .boxed()
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ReusableStructScheduler {
+    children: Vec<Box<dyn crate::decoder::ReusableFieldScheduler>>,
+    _child_fields: Fields,
+}
+
+impl ReusableStructScheduler {
+    pub(crate) fn new(
+        children: Vec<Box<dyn crate::decoder::ReusableFieldScheduler>>,
+        child_fields: Fields,
+    ) -> Self {
+        Self {
+            children,
+            _child_fields: child_fields,
+        }
+    }
+}
+
+impl StructuralFieldScheduler for ReusableStructScheduler {
+    fn schedule_ranges<'a>(
+        &'a self,
+        ranges: &[Range<u64>],
+        filter: &FilterExpression,
+    ) -> Result<Box<dyn StructuralSchedulingJob + 'a>> {
+        let num_rows = ranges.iter().map(|r| r.end - r.start).sum();
+
+        let child_schedulers = self
+            .children
+            .iter()
+            .map(|child| child.schedule_ranges(ranges, filter))
+            .collect::<Result<Vec<_>>>()?;
+
+        Ok(Box::new(RepDefStructSchedulingJob::new(
+            child_schedulers,
+            num_rows,
+        )))
+    }
+
+    fn initialize<'a>(
+        &'a mut self,
+        requested_ranges: Option<&'a [Range<u64>]>,
+        filter: &'a FilterExpression,
+        context: &'a SchedulerContext,
+    ) -> BoxFuture<'a, Result<()>> {
+        let children_initialization = self
+            .children
+            .iter_mut()
+            .map(|child| child.initialize(requested_ranges, filter, context))
+            .collect::<FuturesUnordered<_>>();
+        async move {
+            children_initialization
+                .map(|res| res.map(|_| ()))
+                .try_collect::<Vec<_>>()
+                .await?;
+            Ok(())
+        }
+        .boxed()
+    }
+}
+
+impl crate::decoder::ReusableFieldScheduler for ReusableStructScheduler {
+    fn try_pin_initialized(
+        &self,
+        requested_ranges: Option<&[Range<u64>]>,
+        pinned: &mut crate::decoder::PinnedPages,
+    ) -> bool {
+        for child in &self.children {
+            if !child.try_pin_initialized(requested_ranges, pinned) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn initialize_and_pin<'a>(
+        &'a self,
+        requested_ranges: Option<&'a [Range<u64>]>,
+        filter: &'a FilterExpression,
+        context: &'a SchedulerContext,
+    ) -> BoxFuture<'a, Result<crate::decoder::PinnedPages>> {
+        let mut pinned = crate::decoder::PinnedPages::new();
+        let pending = FuturesUnordered::new();
+        for child in &self.children {
+            if !child.try_pin_initialized(requested_ranges, &mut pinned) {
+                pending.push(child.initialize_and_pin(requested_ranges, filter, context));
+            }
+        }
+        if pending.is_empty() {
+            return futures::future::ready(Ok(pinned)).boxed();
+        }
+        async move {
+            let mut stream = pending;
+            while let Some(child_pinned) = stream.try_next().await? {
+                pinned.extend(child_pinned);
+            }
+            Ok(pinned)
         }
         .boxed()
     }
@@ -269,6 +417,12 @@ impl StructuralStructDecoder {
     /// Attach top-level column context so decode errors name the failing column.
     pub(crate) fn with_column_contexts(mut self, contexts: Vec<ColumnContext>) -> Self {
         self.column_contexts = Some(contexts.into());
+        self
+    }
+
+    /// Attach pre-built shared top-level column context.
+    pub(crate) fn with_shared_column_contexts(mut self, contexts: Arc<[ColumnContext]>) -> Self {
+        self.column_contexts = Some(contexts);
         self
     }
 

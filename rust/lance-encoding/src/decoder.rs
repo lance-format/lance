@@ -212,6 +212,7 @@
 //!  * The "batch overhead" is very small in Lance compared to other formats because it has no
 //!    relation to the way the data is stored.
 
+use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, Once, OnceLock};
@@ -222,7 +223,7 @@ use arrow_array::{ArrayRef, RecordBatch, RecordBatchIterator, RecordBatchReader}
 use arrow_schema::{ArrowError, DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
 use bytes::Bytes;
 use futures::channel::oneshot;
-use futures::future::{BoxFuture, MaybeDone, Shared, maybe_done};
+use futures::future::{BoxFuture, Shared};
 use futures::stream::{self, BoxStream};
 use futures::{FutureExt, StreamExt};
 use lance_arrow::DataTypeExt;
@@ -252,15 +253,20 @@ use crate::compression::{
 };
 use crate::data::DataBlock;
 use crate::encoder::EncodedBatch;
-use crate::encodings::logical::fixed_size_list::StructuralFixedSizeListScheduler;
-use crate::encodings::logical::list::StructuralListScheduler;
-use crate::encodings::logical::map::StructuralMapScheduler;
-use crate::encodings::logical::primitive::StructuralPrimitiveFieldScheduler;
-use crate::encodings::logical::r#struct::{StructuralStructDecoder, StructuralStructScheduler};
+use crate::encodings::logical::fixed_size_list::{
+    ReusableFixedSizeListScheduler, StructuralFixedSizeListScheduler,
+};
+use crate::encodings::logical::list::{ReusableListScheduler, StructuralListScheduler};
+use crate::encodings::logical::map::{ReusableMapScheduler, StructuralMapScheduler};
+pub use crate::encodings::logical::primitive::PageSchedulerPool as StructuralPageSchedulerPool;
+use crate::encodings::logical::primitive::{PageSchedulerPool, StructuralPrimitiveFieldScheduler};
+use crate::encodings::logical::r#struct::{
+    ReusableStructScheduler, StructuralStructDecoder, StructuralStructScheduler,
+};
 use crate::format::metadata;
 use crate::format::pb::{self, column_encoding};
 use crate::repdef::{CompositeRepDefUnraveler, RepDefUnraveler};
-use crate::{BufferScheduler, EncodingsIo};
+use crate::{BufferScheduler, EncodingsIo, SubmittedIoRequest};
 
 mod late_reads;
 
@@ -427,6 +433,20 @@ fn default_cache_repetition_index() -> bool {
     static DEFAULT_CACHE_REPETITION_INDEX: OnceLock<bool> = OnceLock::new();
     *DEFAULT_CACHE_REPETITION_INDEX
         .get_or_init(|| parse_env_as_bool(ENV_LANCE_READ_CACHE_REPETITION_INDEX, true))
+}
+
+fn structural_batch_decode_spawn_mode() -> Option<bool> {
+    static MODE: OnceLock<Option<bool>> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        match std::env::var(ENV_LANCE_STRUCTURAL_BATCH_DECODE_SPAWN_MODE)
+            .ok()
+            .as_deref()
+        {
+            Some("always") => Some(true),
+            Some("never") => Some(false),
+            _ => None,
+        }
+    })
 }
 
 fn inline_scheduling_threshold() -> u64 {
@@ -943,6 +963,168 @@ impl CoreFieldDecoderStrategy {
         self.create_structural_field_scheduler_with_mode(field, column_infos, None)
     }
 
+    fn create_structural_field_scheduler_pooled(
+        &self,
+        field: &Field,
+        column_infos: &mut ColumnInfoIter,
+        page_pool: &PageSchedulerPool,
+    ) -> Result<Box<dyn ReusableFieldScheduler>> {
+        self.create_reusable_field_scheduler_with_mode(field, column_infos, None, page_pool)
+    }
+
+    fn create_reusable_field_scheduler_with_mode(
+        &self,
+        field: &Field,
+        column_infos: &mut ColumnInfoIter,
+        inherited_mode: Option<ListReadMode>,
+        page_pool: &PageSchedulerPool,
+    ) -> Result<Box<dyn ReusableFieldScheduler>> {
+        let mode = self
+            .list_structure
+            .get(&field.id)
+            .copied()
+            .or(inherited_mode);
+        let data_type = field.data_type();
+        validate_fixed_size_list_dimensions(&field.name, &data_type)?;
+        if Self::is_structural_primitive(&data_type) {
+            let column_info = column_infos.expect_next()?.clone();
+            let scheduler = Box::new(StructuralPrimitiveFieldScheduler::try_new_pooled(
+                column_info,
+                self.decompressor_strategy.clone(),
+                self.cache_repetition_index,
+                field,
+                mode,
+                page_pool,
+            )?) as Box<dyn ReusableFieldScheduler>;
+            column_infos.next_top_level();
+            return Ok(scheduler);
+        }
+        match &data_type {
+            DataType::Struct(fields) => {
+                if field.is_packed_struct()
+                    || (fields.is_empty() && !field.metadata.contains_key("__lance_decoder_root"))
+                {
+                    let column_info = column_infos.expect_next()?.clone();
+                    let scheduler = Box::new(StructuralPrimitiveFieldScheduler::try_new_pooled(
+                        column_info,
+                        self.decompressor_strategy.clone(),
+                        self.cache_repetition_index,
+                        field,
+                        mode,
+                        page_pool,
+                    )?) as Box<dyn ReusableFieldScheduler>;
+                    column_infos.next_top_level();
+                    return Ok(scheduler);
+                }
+                if field.is_blob() {
+                    let column_info = column_infos.peek();
+                    if column_info.page_infos.iter().any(|page| {
+                        matches!(
+                            &page.encoding,
+                            PageEncoding::Structural(layout)
+                                if matches!(
+                                    layout.layout,
+                                    Some(metadata::page_layout::Layout::BlobLayout(_))
+                                )
+                        )
+                    }) {
+                        let column_info = column_infos.expect_next()?.clone();
+                        let scheduler = Box::new(StructuralPrimitiveFieldScheduler::try_new_pooled(
+                            column_info,
+                            self.decompressor_strategy.clone(),
+                            self.cache_repetition_index,
+                            field,
+                            mode,
+                            page_pool,
+                        )?)
+                            as Box<dyn ReusableFieldScheduler>;
+                        column_infos.next_top_level();
+                        return Ok(scheduler);
+                    }
+                }
+
+                let mut child_schedulers = Vec::with_capacity(field.children.len());
+                for child_field in field.children.iter() {
+                    let field_scheduler = self
+                        .create_reusable_field_scheduler_with_mode(
+                            child_field,
+                            column_infos,
+                            mode.map(|_| ListReadMode::Length),
+                            page_pool,
+                        )
+                        .map_err(|source| wrap_scheduler_error(child_field, source))?;
+                    child_schedulers.push(field_scheduler);
+                }
+
+                let fields = fields.clone();
+                Ok(
+                    Box::new(ReusableStructScheduler::new(child_schedulers, fields))
+                        as Box<dyn ReusableFieldScheduler>,
+                )
+            }
+            DataType::List(_) | DataType::LargeList(_) => {
+                let child = field.children.first().expect_ok()?;
+                let child_mode = mode.map(|mode| {
+                    if inherited_mode.is_none() {
+                        mode
+                    } else {
+                        ListReadMode::Length
+                    }
+                });
+                let child_scheduler = self
+                    .create_reusable_field_scheduler_with_mode(
+                        child,
+                        column_infos,
+                        child_mode,
+                        page_pool,
+                    )
+                    .map_err(|source| wrap_scheduler_error(child, source))?;
+                Ok(Box::new(ReusableListScheduler::new(child_scheduler))
+                    as Box<dyn ReusableFieldScheduler>)
+            }
+            DataType::FixedSizeList(inner, dimension)
+                if matches!(inner.data_type(), DataType::Struct(_)) =>
+            {
+                let child = field.children.first().expect_ok()?;
+                let child_scheduler = self
+                    .create_reusable_field_scheduler_with_mode(
+                        child,
+                        column_infos,
+                        mode.map(|_| ListReadMode::Length),
+                        page_pool,
+                    )
+                    .map_err(|source| wrap_scheduler_error(child, source))?;
+                Ok(Box::new(ReusableFixedSizeListScheduler::new(
+                    child_scheduler,
+                    *dimension,
+                )) as Box<dyn ReusableFieldScheduler>)
+            }
+            DataType::Map(_, keys_sorted) => {
+                if *keys_sorted {
+                    return Err(Error::not_supported_source(
+                        format!(
+                            "Map data type is not supported with keys_sorted=true now, current value is {}",
+                            *keys_sorted
+                        )
+                        .into(),
+                    ));
+                }
+                let entries_child = field.children.first().expect_ok()?;
+                let child_scheduler = self
+                    .create_reusable_field_scheduler_with_mode(
+                        entries_child,
+                        column_infos,
+                        mode.map(|_| ListReadMode::Length),
+                        page_pool,
+                    )
+                    .map_err(|source| wrap_scheduler_error(entries_child, source))?;
+                Ok(Box::new(ReusableMapScheduler::new(child_scheduler))
+                    as Box<dyn ReusableFieldScheduler>)
+            }
+            _ => todo!("create_reusable_field_scheduler for {}", data_type),
+        }
+    }
+
     fn create_structural_field_scheduler_with_mode(
         &self,
         field: &Field,
@@ -957,16 +1139,16 @@ impl CoreFieldDecoderStrategy {
         let data_type = field.data_type();
         validate_fixed_size_list_dimensions(&field.name, &data_type)?;
         if Self::is_structural_primitive(&data_type) {
-            let column_info = column_infos.expect_next()?;
+            let column_info = column_infos.expect_next()?.clone();
             let scheduler = Box::new(
                 StructuralPrimitiveFieldScheduler::try_new_lazy(
-                    column_info.clone(),
+                    column_info,
                     self.decompressor_strategy.clone(),
                     self.cache_repetition_index,
                     field,
                 )?
                 .with_optional_list_read_mode(mode),
-            );
+            ) as Box<dyn StructuralFieldScheduler>;
 
             // advance to the next top level column
             column_infos.next_top_level();
@@ -979,16 +1161,16 @@ impl CoreFieldDecoderStrategy {
                     || (fields.is_empty() && !field.metadata.contains_key("__lance_decoder_root"))
                 {
                     // Packed struct
-                    let column_info = column_infos.expect_next()?;
+                    let column_info = column_infos.expect_next()?.clone();
                     let scheduler = Box::new(
                         StructuralPrimitiveFieldScheduler::try_new_lazy(
-                            column_info.clone(),
+                            column_info,
                             self.decompressor_strategy.clone(),
                             self.cache_repetition_index,
                             field,
                         )?
                         .with_optional_list_read_mode(mode),
-                    );
+                    ) as Box<dyn StructuralFieldScheduler>;
 
                     // advance to the next top level column
                     column_infos.next_top_level();
@@ -1008,16 +1190,17 @@ impl CoreFieldDecoderStrategy {
                                 )
                         )
                     }) {
-                        let column_info = column_infos.expect_next()?;
+                        let column_info = column_infos.expect_next()?.clone();
                         let scheduler = Box::new(
                             StructuralPrimitiveFieldScheduler::try_new_lazy(
-                                column_info.clone(),
+                                column_info,
                                 self.decompressor_strategy.clone(),
                                 self.cache_repetition_index,
                                 field,
                             )?
                             .with_optional_list_read_mode(mode),
-                        );
+                        )
+                            as Box<dyn StructuralFieldScheduler>;
                         column_infos.next_top_level();
                         return Ok(scheduler);
                     }
@@ -1341,15 +1524,21 @@ impl DecodeBatchScheduler {
         };
         let arrow_schema = ArrowSchema::from(schema);
         let root_fields = arrow_schema.fields().clone();
-        let root_type = DataType::Struct(root_fields.clone());
-        let mut root_field = Field::try_from(&ArrowField::new("root", root_type, false))?;
-        // root_field.children and schema.fields should be identical at this point but the latter
-        // has field ids and the former does not.  This line restores that.
-        // TODO:  Is there another way to create the root field without forcing a trip through arrow?
-        root_field.children.clone_from(&schema.fields);
-        root_field
-            .metadata
-            .insert("__lance_decoder_root".to_string(), "true".to_string());
+        let mut root_metadata = std::collections::HashMap::with_capacity(1);
+        root_metadata.insert("__lance_decoder_root".to_string(), "true".to_string());
+        let root_field = Field {
+            name: "root".to_string(),
+            id: -1,
+            parent_id: -1,
+            logical_type: lance_core::datatypes::LogicalType::from("struct"),
+            metadata: root_metadata,
+            encoding: None,
+            nullable: false,
+            children: schema.fields.clone(),
+            dictionary: None,
+            unenforced_primary_key_position: None,
+            unenforced_clustering_key_position: None,
+        };
 
         if column_infos.is_empty() || column_infos[0].is_structural() {
             let mut column_iter = ColumnInfoIter::new(column_infos.to_vec(), column_indices);
@@ -1873,7 +2062,7 @@ impl BatchDecodeStream {
             return Ok(self.rows_scheduled);
         }
         while self.rows_scheduled < scheduled_need {
-            let next_message = self.context.source.recv().await;
+            let next_message = self.context.recv().await;
             match next_message {
                 Some(scan_line) => {
                     let scan_line = scan_line?;
@@ -2003,7 +2192,7 @@ enum RootDecoderMessage {
 trait RootDecoderType {
     fn accept_message(&mut self, message: RootDecoderMessage) -> Result<()>;
     fn drain_batch(&mut self, num_rows: u64) -> Result<NextDecodeTask>;
-    fn wait(&mut self, loaded_need: u64, runtime: &tokio::runtime::Runtime) -> Result<()>;
+    fn wait(&mut self, loaded_need: u64) -> Result<()>;
     /// See [`LogicalPageDecoder::max_rows_to_drain`].
     fn max_rows_to_drain(&self, num_rows: u64, byte_budget: u64) -> Result<DrainLimit>;
 }
@@ -2017,7 +2206,7 @@ impl RootDecoderType for StructuralStructDecoder {
     fn drain_batch(&mut self, num_rows: u64) -> Result<NextDecodeTask> {
         self.drain_batch_task(num_rows)
     }
-    fn wait(&mut self, _: u64, _: &tokio::runtime::Runtime) -> Result<()> {
+    fn wait(&mut self, _: u64) -> Result<()> {
         // Waiting happens elsewhere (not as part of the decoder)
         Ok(())
     }
@@ -2035,8 +2224,11 @@ impl RootDecoderType for SimpleStructDecoder {
     fn drain_batch(&mut self, num_rows: u64) -> Result<NextDecodeTask> {
         self.drain(num_rows)
     }
-    fn wait(&mut self, loaded_need: u64, runtime: &tokio::runtime::Runtime) -> Result<()> {
-        runtime.block_on(self.wait_for_loaded(loaded_need))
+    fn wait(&mut self, loaded_need: u64) -> Result<()> {
+        // Drive the same `WAITER_RT` used during scheduling so any background
+        // tasks spawned by 2.0 indirect schedulers (e.g. ListScheduler) make
+        // progress while waiting.
+        WAITER_RT.block_on(self.wait_for_loaded(loaded_need))
     }
     fn max_rows_to_drain(&self, num_rows: u64, byte_budget: u64) -> Result<DrainLimit> {
         LogicalPageDecoder::max_rows_to_drain(self, num_rows, byte_budget)
@@ -2052,11 +2244,8 @@ struct BatchDecodeIterator<T: RootDecoderType> {
     rows_scheduled: u64,
     rows_drained: u64,
     emitted_batch_size_warning: Arc<Once>,
-    // Note: this is not the runtime on which I/O happens.
-    // That's always in the scheduler.  This is just a runtime we use to
-    // sleep the current thread if I/O is unready
-    wait_for_io_runtime: tokio::runtime::Runtime,
     schema: Arc<ArrowSchema>,
+    _io_keepalive: Option<Arc<dyn EncodingsIo>>,
 }
 
 impl<T: RootDecoderType> BatchDecodeIterator<T> {
@@ -2068,6 +2257,24 @@ impl<T: RootDecoderType> BatchDecodeIterator<T> {
         root_decoder: T,
         schema: Arc<ArrowSchema>,
     ) -> Self {
+        Self::new_with_io(
+            messages,
+            rows_per_batch,
+            num_rows,
+            root_decoder,
+            schema,
+            None,
+        )
+    }
+
+    fn new_with_io(
+        messages: VecDeque<Result<DecoderMessage>>,
+        rows_per_batch: u32,
+        num_rows: u64,
+        root_decoder: T,
+        schema: Arc<ArrowSchema>,
+        io_keepalive: Option<Arc<dyn EncodingsIo>>,
+    ) -> Self {
         Self {
             messages,
             root_decoder,
@@ -2075,25 +2282,29 @@ impl<T: RootDecoderType> BatchDecodeIterator<T> {
             rows_per_batch,
             rows_scheduled: 0,
             rows_drained: 0,
-            wait_for_io_runtime: tokio::runtime::Builder::new_current_thread()
-                .build()
-                .unwrap(),
             emitted_batch_size_warning: Arc::new(Once::new()),
             schema,
+            _io_keepalive: io_keepalive,
         }
     }
 
     /// Wait for a single page of data to finish loading
     ///
     /// If the data is not available this will perform a *blocking* wait (put
-    /// the current thread to sleep)
-    fn wait_for_page(&self, unloaded_page: UnloadedPageShard) -> Result<LoadedPageShard> {
-        match maybe_done(unloaded_page.0) {
-            // Fast path, avoid all runtime shenanigans if the data is ready
-            MaybeDone::Done(loaded_page) => loaded_page,
-            // Slow path, we need to wait on I/O, enter the runtime
-            MaybeDone::Future(fut) => self.wait_for_io_runtime.block_on(fut),
-            MaybeDone::Gone => unreachable!(),
+    /// the current thread to sleep). Enters `WAITER_RT` before polling so page
+    /// futures that spawn onto Tokio on first poll use the same drivable
+    /// runtime as the blocking fallback.
+    fn wait_for_page(&mut self, mut unloaded_page: UnloadedPageShard) -> Result<LoadedPageShard> {
+        let ready = {
+            let _enter = WAITER_RT.enter();
+            unloaded_page.0.as_mut().now_or_never()
+        };
+        match ready {
+            // Fast path when the page is already ready without parking on the runtime.
+            Some(loaded_page) => loaded_page,
+            // Slow path: drive the same runtime so tasks spawned during scheduling or
+            // first poll make progress.
+            None => WAITER_RT.block_on(unloaded_page.0),
         }
     }
 
@@ -2126,8 +2337,7 @@ impl<T: RootDecoderType> BatchDecodeIterator<T> {
 
         let loaded_need = self.rows_drained + to_take.min(self.rows_per_batch as u64) - 1;
 
-        self.root_decoder
-            .wait(loaded_need, &self.wait_for_io_runtime)?;
+        self.root_decoder.wait(loaded_need)?;
         Ok(self.rows_scheduled)
     }
 
@@ -2288,6 +2498,8 @@ pub struct StructuralBatchDecodeStream {
     bytes_per_row_feedback: Arc<AtomicU64>,
     /// Driven by either the consumer or the next pull from a task-first reader.
     pending_probe: Option<Shared<BoxFuture<'static, ()>>>,
+    /// Optional I/O handle kept alive until this decode stream finishes or drops.
+    _io_keepalive: Option<Arc<dyn EncodingsIo>>,
 }
 
 impl StructuralBatchDecodeStream {
@@ -2308,6 +2520,26 @@ impl StructuralBatchDecodeStream {
         spawn_batch_decode_tasks: bool,
         batch_size_bytes: Option<u64>,
     ) -> Self {
+        Self::with_context(
+            DecoderContext::new(scheduled),
+            rows_per_batch,
+            num_rows,
+            root_decoder,
+            spawn_batch_decode_tasks,
+            batch_size_bytes,
+            None,
+        )
+    }
+
+    fn with_context(
+        context: DecoderContext,
+        rows_per_batch: u32,
+        num_rows: u64,
+        root_decoder: StructuralStructDecoder,
+        spawn_batch_decode_tasks: bool,
+        batch_size_bytes: Option<u64>,
+        io_keepalive: Option<Arc<dyn EncodingsIo>>,
+    ) -> Self {
         let schema_bytes_per_row = if batch_size_bytes.is_some() {
             estimate_bytes_per_row(root_decoder.data_type()).max(1.0)
         } else {
@@ -2316,7 +2548,7 @@ impl StructuralBatchDecodeStream {
         let has_variable_width =
             batch_size_bytes.is_some() && has_variable_width(root_decoder.data_type());
         Self {
-            context: DecoderContext::new(scheduled),
+            context,
             root_decoder,
             rows_remaining: num_rows,
             rows_per_batch,
@@ -2330,6 +2562,7 @@ impl StructuralBatchDecodeStream {
             has_variable_width,
             bytes_per_row_feedback: Arc::new(AtomicU64::new(0)),
             pending_probe: None,
+            _io_keepalive: io_keepalive,
         }
     }
 
@@ -2341,7 +2574,7 @@ impl StructuralBatchDecodeStream {
         let mut pages = Vec::new();
         let mut scheduling_error = None;
         while self.rows_scheduled < scheduled_need {
-            let next_message = self.context.source.recv().await;
+            let next_message = self.context.recv().await;
             match next_message {
                 Some(Ok(scan_line)) => {
                     self.rows_scheduled = scan_line.scheduled_so_far;
@@ -2365,11 +2598,27 @@ impl StructuralBatchDecodeStream {
                 }
             }
         }
-        let mut loaded = stream::iter(pages)
-            .map(|page| page.0)
-            .buffered(PAGE_LOAD_CONCURRENCY);
-        while let Some(page) = loaded.next().await {
-            self.root_decoder.accept_page(page?)?;
+        if pages.len() == 1 {
+            let page = pages.pop().unwrap().0.await?;
+            self.root_decoder.accept_page(page)?;
+        } else {
+            // Drain immediately ready page futures synchronously in strict order
+            // before falling back to `buffered` for any pending async I/O.
+            let mut iter = pages.into_iter();
+            while let Some(mut page) = iter.next() {
+                match page.0.as_mut().now_or_never() {
+                    Some(loaded) => self.root_decoder.accept_page(loaded?)?,
+                    None => {
+                        let mut loaded = stream::iter(std::iter::once(page).chain(iter))
+                            .map(|page| page.0)
+                            .buffered(PAGE_LOAD_CONCURRENCY);
+                        while let Some(page) = loaded.next().await {
+                            self.root_decoder.accept_page(page?)?;
+                        }
+                        break;
+                    }
+                }
+            }
         }
         // Preserve the earlier page-load error if scheduling also failed later.
         if let Some(error) = scheduling_error {
@@ -2582,6 +2831,50 @@ impl StructuralBatchDecodeStream {
         });
         stream.boxed()
     }
+
+    fn into_direct_batch_stream(self) -> BoxStream<'static, Result<RecordBatch>> {
+        stream::unfold(self, move |mut slf| async move {
+            let next_task = match slf.next_batch_task().await {
+                Ok(Some(next_task)) => next_task,
+                Ok(None) => return None,
+                Err(err) => {
+                    slf.rows_remaining = 0;
+                    return Some((Err(err), slf));
+                }
+            };
+            let emitted_batch_size_warning = slf.emitted_batch_size_warning.clone();
+            let result =
+                next_task
+                    .into_batch(emitted_batch_size_warning)
+                    .map(|(batch, data_size)| {
+                        if slf.batch_size_bytes.is_some() {
+                            let data_size = if slf.has_variable_width {
+                                batch
+                                    .columns()
+                                    .iter()
+                                    .map(|column| column.get_buffer_memory_size() as u64)
+                                    .sum()
+                            } else {
+                                data_size
+                            };
+                            let num_rows = batch.num_rows() as u64;
+                            if let Some(bpr) = data_size.checked_div(num_rows) {
+                                let prev = slf.bytes_per_row_feedback.load(Ordering::Relaxed);
+                                let next = if prev == 0 || bpr >= prev {
+                                    bpr
+                                } else {
+                                    (prev + bpr) / 2
+                                };
+                                slf.bytes_per_row_feedback
+                                    .store(next.max(1), Ordering::Relaxed);
+                            }
+                        }
+                        batch
+                    });
+            Some((result, slf))
+        })
+        .boxed()
+    }
 }
 
 #[derive(Debug)]
@@ -2651,7 +2944,7 @@ impl RequestedRows {
 ///
 /// Structural reads return empty placeholder values. They may only feed expressions
 /// that use the requested list property; they must never be exposed as stored values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ListReadMode {
     /// Preserve the exact outer list length and validity.
     Length,
@@ -2884,6 +3177,383 @@ pub fn create_decode_iterator(
     }
 }
 
+fn schedule_structural_ranges(
+    root_scheduler: &dyn StructuralFieldScheduler,
+    ranges: &[Range<u64>],
+    filter: &FilterExpression,
+    io: Arc<dyn EncodingsIo>,
+    cache: Arc<LanceCache>,
+    mut schedule_action: impl FnMut(Result<DecoderMessage>) -> bool,
+) {
+    let mut context = SchedulerContext::new(io, cache);
+    let maybe_root_job = root_scheduler.schedule_ranges(ranges, filter);
+    if let Err(schedule_ranges_err) = maybe_root_job {
+        schedule_action(Err(schedule_ranges_err));
+        return;
+    }
+    let mut root_job = maybe_root_job.unwrap();
+    let mut num_rows_scheduled = 0;
+    loop {
+        let maybe_next_scan_lines = root_job.schedule_next(&mut context);
+        if let Err(err) = maybe_next_scan_lines {
+            schedule_action(Err(err));
+            return;
+        }
+        let next_scan_lines = maybe_next_scan_lines.unwrap();
+        context.flush_io();
+        if next_scan_lines.is_empty() {
+            return;
+        }
+        for next_scan_line in next_scan_lines {
+            trace!(
+                "Scheduled scan line of {} rows and {} decoders",
+                next_scan_line.rows_scheduled,
+                next_scan_line.decoders.len()
+            );
+            num_rows_scheduled += next_scan_line.rows_scheduled;
+            if !schedule_action(Ok(DecoderMessage {
+                scheduled_so_far: num_rows_scheduled,
+                decoders: next_scan_line.decoders,
+            })) {
+                // Decoder has disconnected
+                return;
+            }
+        }
+    }
+}
+
+fn should_spawn_structural_batch_decode_tasks(
+    is_range_request: bool,
+    num_rows: u64,
+    batch_size: u32,
+    batch_size_bytes: Option<u64>,
+) -> bool {
+    structural_batch_decode_spawn_mode().unwrap_or(
+        is_range_request && (num_rows > u64::from(batch_size) || batch_size_bytes.is_some()),
+    )
+}
+
+/// Pre-built structural field scheduler tree and pre-converted Arrow schema
+/// metadata that can be reused across reads of the same projection.
+///
+/// Per-page metadata (chunk indices, dictionaries, repetition indices) is
+/// lazily initialized once per touched page and shared safely across
+/// concurrent reads via [`StructuralPageSchedulerPool`], backed by the pool's
+/// [`LanceCache`] so idle page memory stays bounded.
+#[derive(Debug)]
+pub struct ReusableStructuralScheduler {
+    root_scheduler: Arc<dyn ReusableFieldScheduler>,
+    cache: Arc<LanceCache>,
+    arrow_schema: Arc<ArrowSchema>,
+    column_contexts: Arc<[ColumnContext]>,
+    validate_on_decode: bool,
+    inline_scheduling: Option<bool>,
+}
+
+impl ReusableStructuralScheduler {
+    /// Builds a reusable structural scheduler for the given projection schema,
+    /// bound to the provided file-scoped [`PageSchedulerPool`] and its cache.
+    pub fn try_new(
+        schema: &Schema,
+        column_indices: &[u32],
+        column_infos: &[Arc<ColumnInfo>],
+        decoder_config: &DecoderConfig,
+        page_pool: &PageSchedulerPool,
+    ) -> Result<Self> {
+        let arrow_schema = Arc::new(ArrowSchema::from(schema));
+        let column_contexts: Arc<[ColumnContext]> = root_column_contexts(schema).into();
+        let mut root_metadata = std::collections::HashMap::with_capacity(1);
+        root_metadata.insert("__lance_decoder_root".to_string(), "true".to_string());
+        let root_field = Field {
+            name: "root".to_string(),
+            id: -1,
+            parent_id: -1,
+            logical_type: lance_core::datatypes::LogicalType::from("struct"),
+            metadata: root_metadata,
+            encoding: None,
+            nullable: false,
+            children: schema.fields.clone(),
+            dictionary: None,
+            unenforced_primary_key_position: None,
+            unenforced_clustering_key_position: None,
+        };
+        let mut column_iter = ColumnInfoIter::new(column_infos.to_vec(), column_indices);
+        let strategy = CoreFieldDecoderStrategy::from_decoder_config(decoder_config);
+        let root_scheduler = strategy.create_structural_field_scheduler_pooled(
+            &root_field,
+            &mut column_iter,
+            page_pool,
+        )?;
+        Ok(Self {
+            root_scheduler: Arc::from(root_scheduler),
+            cache: page_pool.cache().clone(),
+            arrow_schema,
+            column_contexts,
+            validate_on_decode: decoder_config.validate_on_decode,
+            inline_scheduling: decoder_config.inline_scheduling,
+        })
+    }
+
+    pub fn arrow_schema(&self) -> &Arc<ArrowSchema> {
+        &self.arrow_schema
+    }
+
+    fn build_root_decoder(&self) -> Result<StructuralStructDecoder> {
+        Ok(StructuralStructDecoder::new(
+            self.arrow_schema.fields().clone(),
+            self.validate_on_decode,
+            /*is_root=*/ true,
+            /*nullable=*/ false,
+        )?
+        .with_shared_column_contexts(self.column_contexts.clone()))
+    }
+
+    async fn ensure_initialized(
+        &self,
+        requested_ranges: &[Range<u64>],
+        filter: &FilterExpression,
+        io: &Arc<dyn EncodingsIo>,
+    ) -> Result<PinnedPages> {
+        let mut pinned = PinnedPages::new();
+        if self
+            .root_scheduler
+            .try_pin_initialized(Some(requested_ranges), &mut pinned)
+        {
+            return Ok(pinned);
+        }
+        let context = SchedulerContext::new(io.clone(), self.cache.clone());
+        self.root_scheduler
+            .initialize_and_pin(Some(requested_ranges), filter, &context)
+            .await
+    }
+
+    /// Schedules and returns a stream of [`ReadBatchTask`]s using the reusable
+    /// structural scheduler tree.
+    pub async fn schedule_and_decode(
+        &self,
+        requested_rows: RequestedRows,
+        filter: FilterExpression,
+        batch_size: u32,
+        batch_size_bytes: Option<u64>,
+        io: Arc<dyn EncodingsIo>,
+    ) -> Result<BoxStream<'static, ReadBatchTask>> {
+        if requested_rows.num_rows() == 0 {
+            return Ok(stream::empty().boxed());
+        }
+        let requested_rows = requested_rows.trim_empty_ranges();
+        let num_rows = requested_rows.num_rows();
+        let is_range_request = matches!(&requested_rows, RequestedRows::Ranges(_));
+        let probe_width = is_range_request && filter.is_noop();
+        let spawn_batch_decode_tasks = should_spawn_structural_batch_decode_tasks(
+            is_range_request,
+            num_rows,
+            batch_size,
+            batch_size_bytes,
+        );
+
+        let requested_ranges = requested_rows.into_ranges()?;
+        let pinned = self
+            .ensure_initialized(&requested_ranges, &filter, &io)
+            .await?;
+
+        let inline_scheduling = self
+            .inline_scheduling
+            .unwrap_or_else(|| num_rows <= inline_scheduling_threshold());
+        let structural_decoder = self.build_root_decoder()?;
+
+        if inline_scheduling {
+            let mut messages = VecDeque::new();
+            schedule_structural_ranges(
+                self.root_scheduler.as_ref(),
+                &requested_ranges,
+                &filter,
+                io.clone(),
+                self.cache.clone(),
+                |msg| {
+                    messages.push_back(msg);
+                    true
+                },
+            );
+            drop(pinned);
+            Ok(StructuralBatchDecodeStream::with_context(
+                DecoderContext::from_inline(messages),
+                batch_size,
+                num_rows,
+                structural_decoder,
+                spawn_batch_decode_tasks,
+                batch_size_bytes,
+                Some(io),
+            )
+            .into_stream_with_probe(probe_width))
+        } else {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let decode_stream = StructuralBatchDecodeStream::with_context(
+                DecoderContext::new(rx),
+                batch_size,
+                num_rows,
+                structural_decoder,
+                spawn_batch_decode_tasks,
+                batch_size_bytes,
+                Some(io.clone()),
+            )
+            .into_stream_with_probe(probe_width);
+            let root_scheduler = self.root_scheduler.clone();
+            let cache = self.cache.clone();
+            let scheduling = async move {
+                let _pinned = pinned;
+                schedule_structural_ranges(
+                    root_scheduler.as_ref(),
+                    &requested_ranges,
+                    &filter,
+                    io,
+                    cache,
+                    |msg| tx.send(msg).is_ok(),
+                );
+            };
+            let scheduler_handle = lance_core::utils::tokio::spawn(scheduling);
+            Ok(check_scheduler_on_drop(decode_stream, scheduler_handle))
+        }
+    }
+
+    /// Returns whether `requested_rows` with `batch_size` and `batch_size_bytes`
+    /// can use [`Self::schedule_and_decode_direct`] without losing multi-batch
+    /// decode parallelism.
+    pub fn can_decode_direct(
+        &self,
+        requested_rows: &RequestedRows,
+        batch_size: u32,
+        batch_size_bytes: Option<u64>,
+    ) -> bool {
+        let num_rows = requested_rows.num_rows();
+        if num_rows == 0 {
+            return true;
+        }
+        let is_range_request = matches!(requested_rows, RequestedRows::Ranges(_));
+        let spawn_batch_decode_tasks = should_spawn_structural_batch_decode_tasks(
+            is_range_request,
+            num_rows,
+            batch_size,
+            batch_size_bytes,
+        );
+        let inline_scheduling = self
+            .inline_scheduling
+            .unwrap_or_else(|| num_rows <= inline_scheduling_threshold());
+        !spawn_batch_decode_tasks
+            && inline_scheduling
+            && num_rows <= u64::from(batch_size)
+            && batch_size_bytes.is_none()
+    }
+
+    /// Schedules and returns a direct [`RecordBatch`] stream without the
+    /// intermediate `ReadBatchTask` + `buffered` combinator layers. Callers
+    /// should check [`Self::can_decode_direct`] first.
+    pub async fn schedule_and_decode_direct(
+        &self,
+        requested_rows: RequestedRows,
+        filter: FilterExpression,
+        batch_size: u32,
+        batch_size_bytes: Option<u64>,
+        io: Arc<dyn EncodingsIo>,
+    ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+        if requested_rows.num_rows() == 0 {
+            return Ok(stream::empty().boxed());
+        }
+        let requested_rows = requested_rows.trim_empty_ranges();
+        let num_rows = requested_rows.num_rows();
+
+        let requested_ranges = requested_rows.into_ranges()?;
+        let pinned = self
+            .ensure_initialized(&requested_ranges, &filter, &io)
+            .await?;
+
+        let structural_decoder = self.build_root_decoder()?;
+        let mut messages = VecDeque::new();
+        schedule_structural_ranges(
+            self.root_scheduler.as_ref(),
+            &requested_ranges,
+            &filter,
+            io.clone(),
+            self.cache.clone(),
+            |msg| {
+                messages.push_back(msg);
+                true
+            },
+        );
+        drop(pinned);
+        Ok(StructuralBatchDecodeStream::with_context(
+            DecoderContext::from_inline(messages),
+            batch_size,
+            num_rows,
+            structural_decoder,
+            false,
+            batch_size_bytes,
+            Some(io),
+        )
+        .into_direct_batch_stream())
+    }
+
+    /// Blocking counterpart of [`Self::schedule_and_decode`], avoiding Tokio
+    /// runtime parking when pages are already initialized and I/O completes
+    /// synchronously.
+    pub fn schedule_and_decode_blocking(
+        &self,
+        requested_rows: RequestedRows,
+        filter: FilterExpression,
+        batch_size: u32,
+        io: Arc<dyn EncodingsIo>,
+    ) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
+        if requested_rows.num_rows() == 0 {
+            return Ok(Box::new(RecordBatchIterator::new(
+                vec![],
+                self.arrow_schema.clone(),
+            )));
+        }
+        let requested_rows = requested_rows.trim_empty_ranges();
+        let num_rows = requested_rows.num_rows();
+        let requested_ranges = requested_rows.into_ranges()?;
+
+        let mut pinned = PinnedPages::new();
+        if !self
+            .root_scheduler
+            .try_pin_initialized(Some(&requested_ranges), &mut pinned)
+        {
+            let context = SchedulerContext::new(io.clone(), self.cache.clone());
+            pinned = WAITER_RT.block_on(self.root_scheduler.initialize_and_pin(
+                Some(&requested_ranges),
+                &filter,
+                &context,
+            ))?;
+        }
+
+        let mut messages = VecDeque::new();
+        {
+            let _enter = WAITER_RT.enter();
+            schedule_structural_ranges(
+                self.root_scheduler.as_ref(),
+                &requested_ranges,
+                &filter,
+                io.clone(),
+                self.cache.clone(),
+                |msg| {
+                    messages.push_back(msg);
+                    true
+                },
+            );
+        }
+        drop(pinned);
+
+        let structural_decoder = self.build_root_decoder()?;
+        Ok(Box::new(BatchDecodeIterator::new_with_io(
+            messages,
+            batch_size,
+            num_rows,
+            structural_decoder,
+            self.arrow_schema.clone(),
+            Some(io),
+        )))
+    }
+}
+
 async fn create_scheduler_decoder(
     column_infos: Vec<Arc<ColumnInfo>>,
     requested_rows: RequestedRows,
@@ -2896,27 +3566,12 @@ async fn create_scheduler_decoder(
     let is_range_request = matches!(&requested_rows, RequestedRows::Ranges(_));
 
     let is_structural = column_infos[0].is_structural();
-    let mode = std::env::var(ENV_LANCE_STRUCTURAL_BATCH_DECODE_SPAWN_MODE);
-    let spawn_structural_batch_decode_tasks = match mode.ok().as_deref() {
-        Some("always") => true,
-        Some("never") => false,
-        _ => is_range_request,
-    };
-
-    let (tx, rx) = mpsc::unbounded_channel();
-
-    let decode_stream = create_decode_stream_with_options(
-        &target_schema,
+    let spawn_structural_batch_decode_tasks = should_spawn_structural_batch_decode_tasks(
+        is_range_request,
         num_rows,
         config.batch_size,
-        is_structural,
-        config.decoder_config.validate_on_decode,
-        spawn_structural_batch_decode_tasks,
-        rx,
         config.batch_size_bytes,
-        true,
-        is_range_request && filter.is_noop(),
-    )?;
+    );
 
     // The scheduler's `initialize` may perform I/O to load column metadata
     // unless that metadata is already in the cache.  This metadata loading
@@ -2948,6 +3603,53 @@ async fn create_scheduler_decoder(
         .decoder_config
         .inline_scheduling
         .unwrap_or_else(|| num_rows <= inline_scheduling_threshold());
+
+    if inline_scheduling && is_structural {
+        let mut messages = VecDeque::new();
+        decode_scheduler.do_schedule_ranges(
+            &requested_ranges,
+            &filter,
+            config.io,
+            |msg| {
+                messages.push_back(msg);
+                true
+            },
+            None,
+        );
+        let arrow_schema = ArrowSchema::from(target_schema.as_ref());
+        let structural_decoder = StructuralStructDecoder::new(
+            arrow_schema.fields,
+            config.decoder_config.validate_on_decode,
+            /*is_root=*/ true,
+            /*nullable=*/ false,
+        )?
+        .with_column_contexts(root_column_contexts(&target_schema));
+        return Ok(StructuralBatchDecodeStream::with_context(
+            DecoderContext::from_inline(messages),
+            config.batch_size,
+            num_rows,
+            structural_decoder,
+            spawn_structural_batch_decode_tasks,
+            config.batch_size_bytes,
+            None,
+        )
+        .into_stream_with_probe(is_range_request && filter.is_noop()));
+    }
+
+    let (tx, rx) = mpsc::unbounded_channel();
+
+    let decode_stream = create_decode_stream_with_options(
+        &target_schema,
+        num_rows,
+        config.batch_size,
+        is_structural,
+        config.decoder_config.validate_on_decode,
+        spawn_structural_batch_decode_tasks,
+        rx,
+        config.batch_size_bytes,
+        true,
+        is_range_request && filter.is_noop(),
+    )?;
 
     if inline_scheduling {
         decode_scheduler.schedule_ranges(&requested_ranges, &filter, tx, config.io);
@@ -3013,6 +3715,7 @@ pub async fn schedule_and_decode(
 
 pub static WAITER_RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
     tokio::runtime::Builder::new_current_thread()
+        .enable_all()
         .build()
         .unwrap()
 });
@@ -3048,8 +3751,6 @@ pub fn schedule_and_decode_blocking(
     let num_rows = requested_rows.num_rows();
     let is_structural = column_infos[0].is_structural();
 
-    let (tx, mut rx) = mpsc::unbounded_channel();
-
     // Initialize the scheduler.  This is still "asynchronous" but we run it with a current-thread
     // runtime.  Pass the rows we are about to schedule so the structural path
     // only initializes the pages those rows touch.
@@ -3068,17 +3769,23 @@ pub fn schedule_and_decode_blocking(
         &config.decoder_config,
     ))?;
 
-    // Schedule the requested rows
-    decode_scheduler.schedule_ranges(&requested_ranges, &filter, tx, config.io);
-
-    // Drain the scheduler queue into a vec of decode messages
-    let mut messages = Vec::new();
-    while rx
-        .recv_many(&mut messages, usize::MAX)
-        .now_or_never()
-        .unwrap()
-        != 0
-    {}
+    // Schedule the requested rows directly into a VecDeque without a channel.
+    // Enter `WAITER_RT` so custom `EncodingsIo` implementations that spawn onto
+    // the current Tokio runtime do not panic when invoked from a plain thread.
+    let mut messages = VecDeque::new();
+    {
+        let _rt_guard = WAITER_RT.enter();
+        decode_scheduler.do_schedule_ranges(
+            &requested_ranges,
+            &filter,
+            config.io,
+            |msg| {
+                messages.push_back(msg);
+                true
+            },
+            None,
+        );
+    }
 
     // Create a decoder to decode the messages
     let decode_iterator = create_decode_iterator(
@@ -3087,7 +3794,7 @@ pub fn schedule_and_decode_blocking(
         config.batch_size,
         config.decoder_config.validate_on_decode,
         is_structural,
-        messages.into(),
+        messages,
     )?;
 
     Ok(decode_iterator)
@@ -3302,6 +4009,14 @@ type SharedRead = Shared<BoxFuture<'static, std::result::Result<Arc<Vec<Bytes>>,
 /// What a pending read receives once its batch is submitted, with its charge
 /// if the window sent the read ahead of the decoder.
 enum SubmittedRead {
+    /// The read completed synchronously via `EncodingsIo::submit_request_or_sync`.
+    /// The optional backpressure guard stays alive until the consumer polls or
+    /// drops the read.
+    Ready(
+        Result<Vec<Bytes>>,
+        Option<Charge>,
+        Option<Arc<dyn Send + Sync>>,
+    ),
     /// The read was alone in its batch and owns the request.
     Alone(BoxFuture<'static, Result<Vec<Bytes>>>, Option<Charge>),
     /// The batched request and the position of each of the read's ranges in it.
@@ -3370,6 +4085,9 @@ struct BatchShared {
 #[derive(Default)]
 struct BatchState {
     reads: Vec<PendingRead>,
+    /// Running sum of bytes across `reads` so `queue()` checks the batch budget
+    /// in O(1) instead of rescanning every previously queued read.
+    queued_bytes: u64,
     /// The group that a guard taken now joins.
     next_group: u64,
     is_scheduling_finished: bool,
@@ -3377,6 +4095,18 @@ struct BatchState {
     is_late_flush_queued: bool,
     /// How many guards of each group are still held.
     open_producers: Vec<(u64, usize)>,
+}
+
+impl BatchState {
+    fn take_reads(&mut self) -> Vec<PendingRead> {
+        self.queued_bytes = 0;
+        std::mem::take(&mut self.reads)
+    }
+
+    fn replace_reads(&mut self, reads: Vec<PendingRead>) {
+        self.queued_bytes = RequestBatch::queued_bytes(&reads);
+        self.reads = reads;
+    }
 }
 
 impl std::fmt::Debug for RequestBatch {
@@ -3419,7 +4149,7 @@ impl RequestBatch {
 
     /// Bytes requested by the reads collected so far.
     pub(crate) fn pending_bytes(&self) -> u64 {
-        Self::queued_bytes(&self.shared.state.lock().unwrap().reads)
+        self.shared.state.lock().unwrap().queued_bytes
     }
 
     /// Ends a scheduling step and submits the collected reads as one request.
@@ -3427,7 +4157,7 @@ impl RequestBatch {
         let reads = {
             let mut state = self.shared.state.lock().unwrap();
             state.next_group += 1;
-            std::mem::take(&mut state.reads)
+            state.take_reads()
         };
         Self::submit_batch(&self.shared.step_io(), reads);
     }
@@ -3438,7 +4168,7 @@ impl RequestBatch {
             let mut state = self.shared.state.lock().unwrap();
             state.is_scheduling_finished = true;
             state.next_group += 1;
-            std::mem::take(&mut state.reads)
+            state.take_reads()
         };
         Self::submit_batch(&self.shared.step_io(), reads);
     }
@@ -3459,10 +4189,16 @@ impl RequestBatch {
                 .is_sorted_by_key(|range| (range.start, range.end))
         {
             let read = pending.into_iter().next().unwrap();
-            let _ = read.tx.send(SubmittedRead::Alone(
-                inner.submit_request(read.ranges, read.priority),
-                read.charge,
-            ));
+            match inner.submit_request_or_sync(read.ranges, read.priority) {
+                SubmittedIoRequest::Ready(sync_result, guard) => {
+                    let _ = read
+                        .tx
+                        .send(SubmittedRead::Ready(sync_result, read.charge, guard));
+                }
+                SubmittedIoRequest::Pending(fut) => {
+                    let _ = read.tx.send(SubmittedRead::Alone(fut, read.charge));
+                }
+            }
             return;
         }
         // The lowest row number any of the batched reads delivers data for.
@@ -3490,18 +4226,42 @@ impl RequestBatch {
         for (position, (_, read_idx, range_idx)) in ordered.iter().enumerate() {
             positions[*read_idx][*range_idx] = position;
         }
-        let batched: SharedRead = inner
-            .submit_request(ranges, priority)
-            .map(|result| result.map(Arc::new).map_err(CloneableError::new))
-            .boxed()
-            .shared();
-        for (read, read_positions) in pending.into_iter().zip(positions) {
-            // The receiver is gone only when the read's future was dropped.
-            let _ = read.tx.send(SubmittedRead::Shared(
-                batched.clone(),
-                read_positions,
-                read.charge,
-            ));
+        match inner.submit_request_or_sync(ranges, priority) {
+            SubmittedIoRequest::Ready(Ok(bytes), guard) => {
+                for (read, read_positions) in pending.into_iter().zip(positions) {
+                    let slice = read_positions
+                        .into_iter()
+                        .map(|position| bytes[position].clone())
+                        .collect();
+                    let _ =
+                        read.tx
+                            .send(SubmittedRead::Ready(Ok(slice), read.charge, guard.clone()));
+                }
+            }
+            SubmittedIoRequest::Ready(Err(err), _guard) => {
+                let err = CloneableError::new(err);
+                for read in pending {
+                    let _ = read.tx.send(SubmittedRead::Ready(
+                        Err(err.clone().into_inner()),
+                        read.charge,
+                        None,
+                    ));
+                }
+            }
+            SubmittedIoRequest::Pending(fut) => {
+                let batched: SharedRead = fut
+                    .map(|result| result.map(Arc::new).map_err(CloneableError::new))
+                    .boxed()
+                    .shared();
+                for (read, read_positions) in pending.into_iter().zip(positions) {
+                    // The receiver is gone only when the read's future was dropped.
+                    let _ = read.tx.send(SubmittedRead::Shared(
+                        batched.clone(),
+                        read_positions,
+                        read.charge,
+                    ));
+                }
+            }
         }
     }
 
@@ -3520,14 +4280,13 @@ impl RequestBatch {
         }
         let mut state = self.shared.state.lock().unwrap();
         let is_scheduling_finished = state.is_scheduling_finished;
-        let pending = &mut state.reads;
         // Keep every batch within the budget: a page that shards its reads
         // must not have all its shards collapse into one unbounded read.
         let bytes = ranges.iter().fold(0u64, |total, range| {
             total.saturating_add(range.end.saturating_sub(range.start))
         });
-        if !pending.is_empty()
-            && Self::queued_bytes(pending).saturating_add(bytes) > IO_REQUEST_BATCH_BYTES
+        if !state.reads.is_empty()
+            && state.queued_bytes.saturating_add(bytes) > IO_REQUEST_BATCH_BYTES
         {
             // Until the run finishes, the queued reads belong to its current
             // step, so they go where the step's flush sends them.
@@ -3536,10 +4295,12 @@ impl RequestBatch {
             } else {
                 self.shared.step_io()
             };
-            Self::submit_batch(&io, std::mem::take(pending));
+            let flushed = state.take_reads();
+            Self::submit_batch(&io, flushed);
         }
         let (tx, mut rx) = oneshot::channel();
-        pending.push(PendingRead {
+        state.queued_bytes = state.queued_bytes.saturating_add(bytes);
+        state.reads.push(PendingRead {
             ranges,
             priority,
             tx,
@@ -3564,6 +4325,7 @@ impl RequestBatch {
                 }
             };
             match submitted {
+                SubmittedRead::Ready(result, _charge, _guard) => result,
                 SubmittedRead::Alone(request, _charge) => request.await,
                 SubmittedRead::Shared(batched, positions, _charge) => {
                     let bytes = batched.await.map_err(|err| err.into_inner())?;
@@ -3679,6 +4441,16 @@ impl SchedulerContext {
         self.path_names.pop();
     }
 
+    /// Lightweight path index push/pop for internal schedulers that do not need
+    /// stringified debug path names.
+    pub(crate) fn push_index(&mut self, index: u32) {
+        self.path.push(index);
+    }
+
+    pub(crate) fn pop_index(&mut self) {
+        self.path.pop();
+    }
+
     pub fn path_name(&self) -> String {
         let path = self.path_names.join("/");
         if self.recv.is_some() {
@@ -3766,11 +4538,39 @@ pub trait StructuralFieldScheduler: Send + std::fmt::Debug {
         filter: &'a FilterExpression,
         context: &'a SchedulerContext,
     ) -> BoxFuture<'a, Result<()>>;
+
     fn schedule_ranges<'a>(
         &'a self,
         ranges: &[Range<u64>],
         filter: &FilterExpression,
     ) -> Result<Box<dyn StructuralSchedulingJob + 'a>>;
+}
+
+/// Active strong references keeping pooled page schedulers alive during a
+/// single scheduling pass even when the backing [`LanceCache`] has zero
+/// capacity or evicts entries concurrently.
+pub(crate) type PinnedPages = Vec<Arc<dyn Any + Send + Sync>>;
+
+/// Crate-internal extension for structural field schedulers that can be shared
+/// across concurrent reads inside [`ReusableStructuralScheduler`].
+pub(crate) trait ReusableFieldScheduler: StructuralFieldScheduler + Sync {
+    /// Attempts to pin every already-initialized page overlapping
+    /// `requested_ranges` without awaiting. Returns `true` when all touched
+    /// pages were already live.
+    fn try_pin_initialized(
+        &self,
+        requested_ranges: Option<&[Range<u64>]>,
+        pinned: &mut PinnedPages,
+    ) -> bool;
+
+    /// Initializes any pages overlapping `requested_ranges` that are not live
+    /// and returns strong pins for all touched pages.
+    fn initialize_and_pin<'a>(
+        &'a self,
+        requested_ranges: Option<&'a [Range<u64>]>,
+        filter: &'a FilterExpression,
+        context: &'a SchedulerContext,
+    ) -> BoxFuture<'a, Result<PinnedPages>>;
 }
 
 /// A trait for tasks that decode data into an Arrow array
@@ -3858,13 +4658,33 @@ pub struct DecoderMessage {
     pub decoders: Vec<MessageType>,
 }
 
+enum DecoderMessageSource {
+    Channel(mpsc::UnboundedReceiver<Result<DecoderMessage>>),
+    Inline(VecDeque<Result<DecoderMessage>>),
+}
+
 pub struct DecoderContext {
-    source: mpsc::UnboundedReceiver<Result<DecoderMessage>>,
+    source: DecoderMessageSource,
 }
 
 impl DecoderContext {
     pub fn new(source: mpsc::UnboundedReceiver<Result<DecoderMessage>>) -> Self {
-        Self { source }
+        Self {
+            source: DecoderMessageSource::Channel(source),
+        }
+    }
+
+    fn from_inline(messages: VecDeque<Result<DecoderMessage>>) -> Self {
+        Self {
+            source: DecoderMessageSource::Inline(messages),
+        }
+    }
+
+    async fn recv(&mut self) -> Option<Result<DecoderMessage>> {
+        match &mut self.source {
+            DecoderMessageSource::Channel(rx) => rx.recv().await,
+            DecoderMessageSource::Inline(queue) => queue.pop_front(),
+        }
     }
 }
 
@@ -5624,5 +6444,1188 @@ mod tests {
         assert!(structural.deep_size_of() >= structural_size);
         let planar = super::PageEncoding::from(crate::format::pb23::PlanarLayout::default());
         assert!(planar.deep_size_of() >= planar_size);
+    }
+
+    #[tokio::test]
+    async fn request_batch_sync_fast_path_single_multi_and_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct SyncTestIo {
+            data: bytes::Bytes,
+            sync_calls: AtomicUsize,
+            async_calls: AtomicUsize,
+            fail: bool,
+        }
+
+        impl crate::EncodingsIo for SyncTestIo {
+            fn submit_request(
+                &self,
+                _ranges: Vec<std::ops::Range<u64>>,
+                _priority: u64,
+            ) -> BoxFuture<'static, lance_core::Result<Vec<bytes::Bytes>>> {
+                self.async_calls.fetch_add(1, Ordering::Relaxed);
+                futures::future::ready(Err(lance_core::Error::internal(
+                    "async path should not be called when sync succeeds",
+                )))
+                .boxed()
+            }
+
+            fn submit_request_or_sync(
+                &self,
+                ranges: Vec<std::ops::Range<u64>>,
+                _priority: u64,
+            ) -> crate::SubmittedIoRequest {
+                self.sync_calls.fetch_add(1, Ordering::Relaxed);
+                if self.fail {
+                    return crate::SubmittedIoRequest::Ready(
+                        Err(lance_core::Error::io("injected sync I/O error")),
+                        None,
+                    );
+                }
+                crate::SubmittedIoRequest::Ready(
+                    Ok(ranges
+                        .into_iter()
+                        .map(|r| self.data.slice(r.start as usize..r.end as usize))
+                        .collect()),
+                    None,
+                )
+            }
+        }
+
+        let payload = bytes::Bytes::from_static(b"0123456789abcdef");
+        let io = std::sync::Arc::new(SyncTestIo {
+            data: payload,
+            sync_calls: AtomicUsize::new(0),
+            async_calls: AtomicUsize::new(0),
+            fail: false,
+        });
+        let batch = super::RequestBatch::new(io.clone());
+
+        // Single sorted read completes synchronously and is immediately ready.
+        let mut f1 = batch.submit_request(vec![2..6], 0);
+        batch.flush();
+        let res1 = f1
+            .as_mut()
+            .now_or_never()
+            .expect("single sync read must complete immediately")
+            .unwrap();
+        assert_eq!(res1, vec![bytes::Bytes::from_static(b"2345")]);
+
+        // Multi-read coalesced batch sorts, reads synchronously, and scatters back.
+        let mut fa = batch.submit_request(vec![10..14, 0..2], 5);
+        let mut fb = batch.submit_request(vec![4..8], 1);
+        batch.flush();
+        let resa = fa
+            .as_mut()
+            .now_or_never()
+            .expect("coalesced sync read must complete immediately")
+            .unwrap();
+        let resb = fb
+            .as_mut()
+            .now_or_never()
+            .expect("coalesced sync read must complete immediately")
+            .unwrap();
+        assert_eq!(
+            resa,
+            vec![
+                bytes::Bytes::from_static(b"abcd"),
+                bytes::Bytes::from_static(b"01"),
+            ]
+        );
+        assert_eq!(resb, vec![bytes::Bytes::from_static(b"4567")]);
+        assert_eq!(io.sync_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(io.async_calls.load(Ordering::Relaxed), 0);
+
+        // Synchronous errors propagate to every read in a coalesced batch.
+        let failing_io = std::sync::Arc::new(SyncTestIo {
+            data: bytes::Bytes::new(),
+            sync_calls: AtomicUsize::new(0),
+            async_calls: AtomicUsize::new(0),
+            fail: true,
+        });
+        let fail_batch = super::RequestBatch::new(failing_io);
+        let mut fe1 = fail_batch.submit_request(vec![0..4], 0);
+        let mut fe2 = fail_batch.submit_request(vec![4..8], 1);
+        fail_batch.flush();
+        assert!(fe1.as_mut().now_or_never().unwrap().is_err());
+        assert!(fe2.as_mut().now_or_never().unwrap().is_err());
+    }
+
+    #[test]
+    fn test_non_sync_structural_field_scheduler_compiles() {
+        use std::cell::Cell;
+
+        #[derive(Debug)]
+        struct NonSyncScheduler {
+            _counter: Cell<u32>,
+        }
+
+        impl super::StructuralFieldScheduler for NonSyncScheduler {
+            fn initialize<'a>(
+                &'a mut self,
+                _requested_ranges: Option<&'a [std::ops::Range<u64>]>,
+                _filter: &'a super::FilterExpression,
+                _context: &'a super::SchedulerContext,
+            ) -> BoxFuture<'a, lance_core::Result<()>> {
+                futures::future::ready(Ok(())).boxed()
+            }
+
+            fn schedule_ranges<'a>(
+                &'a self,
+                _ranges: &[std::ops::Range<u64>],
+                _filter: &super::FilterExpression,
+            ) -> lance_core::Result<Box<dyn super::StructuralSchedulingJob + 'a>> {
+                Err(lance_core::Error::not_supported("test stub"))
+            }
+        }
+
+        let _boxed: Box<dyn super::StructuralFieldScheduler> = Box::new(NonSyncScheduler {
+            _counter: Cell::new(0),
+        });
+    }
+
+    #[test]
+    fn test_blocking_iterator_polls_page_future_calling_tokio_spawn_on_plain_thread() {
+        use arrow_array::Int32Array;
+        use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
+
+        use super::{
+            DecodePageTask, DecodedPage, DecoderMessage, LoadedPageShard, MessageType,
+            StructuralPageDecoder, UnloadedPageShard,
+        };
+        use crate::data::{BlockInfo, DataBlock, FixedWidthDataBlock};
+        use crate::repdef::RepDefUnraveler;
+
+        #[derive(Debug)]
+        struct SingleRowPageDecoder;
+
+        impl StructuralPageDecoder for SingleRowPageDecoder {
+            fn drain(&mut self, num_rows: u64) -> lance_core::Result<Box<dyn DecodePageTask>> {
+                assert_eq!(num_rows, 1);
+                #[derive(Debug)]
+                struct Task;
+                impl DecodePageTask for Task {
+                    fn decode(self: Box<Self>) -> lance_core::Result<DecodedPage> {
+                        let data = DataBlock::FixedWidth(FixedWidthDataBlock {
+                            data: crate::buffer::LanceBuffer::reinterpret_vec(vec![42i32]),
+                            bits_per_value: 32,
+                            num_values: 1,
+                            block_info: BlockInfo::new(),
+                        });
+                        Ok(DecodedPage {
+                            data,
+                            repdef: RepDefUnraveler::new(None, None, vec![].into(), 1),
+                        })
+                    }
+                }
+                Ok(Box::new(Task))
+            }
+
+            fn num_rows(&self) -> u64 {
+                1
+            }
+        }
+
+        // Plain #[test] thread (outside any Tokio runtime): the page future
+        // calls tokio::spawn on its very first poll.
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let unloaded = UnloadedPageShard(
+            async move {
+                let handle = tokio::spawn(async move {
+                    LoadedPageShard {
+                        decoder: Box::new(SingleRowPageDecoder),
+                        path: VecDeque::from([0]),
+                    }
+                });
+                Ok(handle.await.unwrap())
+            }
+            .boxed(),
+        );
+        let messages = VecDeque::from([Ok(DecoderMessage {
+            scheduled_so_far: 1,
+            decoders: vec![MessageType::UnloadedPage(unloaded)],
+        })]);
+        let fields = Fields::from(vec![ArrowField::new("id", DataType::Int32, false)]);
+        let arrow_schema = Arc::new(ArrowSchema::new(fields.clone()));
+        let root_decoder = super::StructuralStructDecoder::new(fields, false, true, false).unwrap();
+        let mut iter = super::BatchDecodeIterator::new(messages, 16, 1, root_decoder, arrow_schema);
+        let batch = iter.next().unwrap().unwrap();
+        assert_eq!(
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .value(0),
+            42
+        );
+    }
+
+    #[test]
+    fn test_should_spawn_and_can_decode_direct_respect_batch_size_bytes() {
+        assert!(!super::should_spawn_structural_batch_decode_tasks(
+            true, 16, 16, None
+        ));
+        assert!(super::should_spawn_structural_batch_decode_tasks(
+            true,
+            16,
+            16,
+            Some(128)
+        ));
+        assert!(super::should_spawn_structural_batch_decode_tasks(
+            true, 17, 16, None
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_page_scheduler_pool_eviction_and_cache_repetition_index_isolation() {
+        use arrow_array::Int32Array;
+        use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+        use futures::TryStreamExt;
+        use lance_core::datatypes::Schema as LanceSchema;
+
+        use crate::encoder::{ColumnIndexSequence, EncodingOptions, OutOfLineBuffers};
+        use crate::testing::{TestEncoding, create_test_field_encoder, test_encoding_strategy};
+
+        let arrow_schema = ArrowSchema::new(vec![ArrowField::new("x", DataType::Int32, false)]);
+        let lance_schema = LanceSchema::try_from(&arrow_schema).unwrap();
+
+        // Encode 12 separate pages so each page has its own MiniBlock chunk index metadata.
+        let encoding_strategy = test_encoding_strategy(TestEncoding::StructuralU32);
+        let encoding_options = EncodingOptions {
+            cache_bytes_per_column: 512,
+            max_page_bytes: 512,
+            keep_original_array: false,
+            buffer_alignment: 64,
+        };
+        let mut column_idx = ColumnIndexSequence::default();
+        let mut encoder = create_test_field_encoder(
+            encoding_strategy.as_ref(),
+            &lance_schema.fields[0],
+            &mut column_idx,
+            &encoding_options,
+        )
+        .unwrap();
+        let mut ext_bufs = OutOfLineBuffers::new(0, 64);
+        let mut file_bytes = Vec::new();
+        let mut page_infos = Vec::new();
+        let mut total_rows = 0u64;
+        for p in 0..12u32 {
+            let start_val = (p * 256) as i32;
+            let arr = Arc::new(Int32Array::from_iter_values(start_val..start_val + 256));
+            encoder.prepare_for_flush();
+            let tasks = encoder
+                .maybe_encode(
+                    arr,
+                    &mut ext_bufs,
+                    crate::repdef::RepDefBuilder::default(),
+                    total_rows,
+                    256,
+                )
+                .unwrap();
+            for task in tasks {
+                let page = task.await.unwrap();
+                let mut offsets_and_sizes = Vec::new();
+                for buf in page.data {
+                    let pos = file_bytes.len() as u64;
+                    let len = buf.len() as u64;
+                    file_bytes.extend_from_slice(&buf);
+                    offsets_and_sizes.push((pos, len));
+                }
+                page_infos.push(super::PageInfo {
+                    num_rows: page.num_rows,
+                    priority: page.row_number,
+                    encoding: page.description,
+                    buffer_offsets_and_sizes: Arc::from(offsets_and_sizes),
+                });
+                total_rows += page.num_rows;
+            }
+        }
+        assert!(page_infos.len() >= 12);
+        let column_infos = vec![Arc::new(super::ColumnInfo {
+            index: 0,
+            page_infos: Arc::from(page_infos),
+            buffer_offsets_and_sizes: Arc::from(Vec::<(u64, u64)>::new()),
+            encoding: crate::format::pb::ColumnEncoding {
+                column_encoding: Some(crate::format::pb::column_encoding::ColumnEncoding::Values(
+                    (),
+                )),
+            },
+        })];
+        let io: Arc<dyn crate::EncodingsIo> =
+            Arc::new(crate::BufferScheduler::new(bytes::Bytes::from(file_bytes)));
+
+        // 1) LanceCache::no_cache() must drop all pooled pages once each read finishes.
+        let no_cache_pool = super::PageSchedulerPool::new(Arc::new(LanceCache::no_cache()));
+        let sched = super::ReusableStructuralScheduler::try_new(
+            &lance_schema,
+            &[0],
+            &column_infos,
+            &super::DecoderConfig::default(),
+            &no_cache_pool,
+        )
+        .unwrap();
+        let stream = sched
+            .schedule_and_decode_direct(
+                super::RequestedRows::Ranges(vec![0..1]),
+                super::FilterExpression::no_filter(),
+                16,
+                None,
+                io.clone(),
+            )
+            .await
+            .unwrap();
+        let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+        assert_eq!(batches[0].num_rows(), 1);
+        assert_eq!(
+            no_cache_pool.live_page_count(),
+            0,
+            "no_cache() must not retain strong references to initialized pages"
+        );
+
+        // 2) Small bounded LanceCache evicts old pages when traversing many pages.
+        let small_cache = Arc::new(LanceCache::with_capacity(512));
+        let bounded_pool = super::PageSchedulerPool::new(small_cache.clone());
+        let bounded_sched = super::ReusableStructuralScheduler::try_new(
+            &lance_schema,
+            &[0],
+            &column_infos,
+            &super::DecoderConfig::default(),
+            &bounded_pool,
+        )
+        .unwrap();
+        for p in 0..12u64 {
+            let row = p * 256;
+            let stream = bounded_sched
+                .schedule_and_decode_direct(
+                    super::RequestedRows::Ranges(vec![row..row + 1]),
+                    super::FilterExpression::no_filter(),
+                    16,
+                    None,
+                    io.clone(),
+                )
+                .await
+                .unwrap();
+            let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+            assert_eq!(batches[0].num_rows(), 1);
+        }
+        // Trigger moka pending eviction maintenance and assert the bounded
+        // cache evicted old entries within its byte capacity.
+        let cache_bytes = small_cache.size_bytes().await;
+        let cache_entries = small_cache.size().await;
+        assert!(
+            cache_entries < 12 && cache_bytes <= 512,
+            "small bounded cache must evict old pages (cache_entries={cache_entries}, cache_bytes={cache_bytes})",
+        );
+        // Dropping the last ReusableStructuralScheduler referencing a column
+        // must release its Weak<SharedColumnPages> entry from the pool.
+        assert_eq!(bounded_pool.live_column_count(), 1);
+        drop(bounded_sched);
+        assert_eq!(bounded_pool.live_column_count(), 0);
+
+        // 3) Pool keys separate opposite `cache_repetition_index` configurations
+        // regardless of initialization order.
+        let shared_pool =
+            super::PageSchedulerPool::new(Arc::new(LanceCache::with_capacity(1024 * 1024)));
+        let cfg_false = super::DecoderConfig {
+            cache_repetition_index: false,
+            ..Default::default()
+        };
+        let cfg_true = super::DecoderConfig {
+            cache_repetition_index: true,
+            ..Default::default()
+        };
+        let s_false = super::ReusableStructuralScheduler::try_new(
+            &lance_schema,
+            &[0],
+            &column_infos,
+            &cfg_false,
+            &shared_pool,
+        )
+        .unwrap();
+        let s_true = super::ReusableStructuralScheduler::try_new(
+            &lance_schema,
+            &[0],
+            &column_infos,
+            &cfg_true,
+            &shared_pool,
+        )
+        .unwrap();
+        let _b1: Vec<RecordBatch> = s_false
+            .schedule_and_decode_direct(
+                super::RequestedRows::Ranges(vec![0..1]),
+                super::FilterExpression::no_filter(),
+                16,
+                None,
+                io.clone(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(shared_pool.live_page_count(), 1);
+        let _b2: Vec<RecordBatch> = s_true
+            .schedule_and_decode_direct(
+                super::RequestedRows::Ranges(vec![0..1]),
+                super::FilterExpression::no_filter(),
+                16,
+                None,
+                io.clone(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        // Distinct pool slots for cache_repetition_index = false vs true -> 2 live pages.
+        assert_eq!(shared_pool.live_page_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_page_scheduler_pool_isolates_shared_unprefixed_cache_across_files() {
+        use arrow_array::Int32Array;
+        use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+        use futures::TryStreamExt;
+        use lance_core::cache::LanceCache;
+        use lance_core::datatypes::Schema as LanceSchema;
+
+        use crate::encoder::{ColumnIndexSequence, EncodingOptions, OutOfLineBuffers};
+        use crate::testing::{TestEncoding, create_test_field_encoder, test_encoding_strategy};
+
+        async fn encode_constant_file(
+            val: i32,
+        ) -> (
+            LanceSchema,
+            Vec<Arc<super::ColumnInfo>>,
+            Arc<dyn crate::EncodingsIo>,
+        ) {
+            let arrow_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+                "x",
+                DataType::Int32,
+                false,
+            )]));
+            let lance_schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
+            let strategy = test_encoding_strategy(TestEncoding::StructuralU32);
+            let opts = EncodingOptions {
+                cache_bytes_per_column: 0,
+                max_page_bytes: 1024,
+                keep_original_array: false,
+                buffer_alignment: 64,
+            };
+            let mut col_idx = ColumnIndexSequence::default();
+            let mut enc = create_test_field_encoder(
+                strategy.as_ref(),
+                &lance_schema.fields[0],
+                &mut col_idx,
+                &opts,
+            )
+            .unwrap();
+            let mut ext = OutOfLineBuffers::new(0, 64);
+            let arr = Arc::new(Int32Array::from(vec![val; 64]));
+            enc.prepare_for_flush();
+            let tasks = enc
+                .maybe_encode(
+                    arr,
+                    &mut ext,
+                    crate::repdef::RepDefBuilder::default(),
+                    0,
+                    64,
+                )
+                .unwrap();
+            let mut file_bytes = Vec::new();
+            let mut page_infos = Vec::new();
+            for task in tasks {
+                let page = task.await.unwrap();
+                let mut offsets = Vec::new();
+                for buf in page.data {
+                    let pos = file_bytes.len() as u64;
+                    let len = buf.len() as u64;
+                    file_bytes.extend_from_slice(&buf);
+                    offsets.push((pos, len));
+                }
+                page_infos.push(super::PageInfo {
+                    num_rows: page.num_rows,
+                    priority: page.row_number,
+                    encoding: page.description,
+                    buffer_offsets_and_sizes: Arc::from(offsets),
+                });
+            }
+            let column_infos = vec![Arc::new(super::ColumnInfo {
+                index: 0,
+                page_infos: Arc::from(page_infos),
+                buffer_offsets_and_sizes: Arc::from(Vec::<(u64, u64)>::new()),
+                encoding: crate::format::pb::ColumnEncoding {
+                    column_encoding: Some(
+                        crate::format::pb::column_encoding::ColumnEncoding::Values(()),
+                    ),
+                },
+            })];
+            let io: Arc<dyn crate::EncodingsIo> =
+                Arc::new(crate::BufferScheduler::new(bytes::Bytes::from(file_bytes)));
+            (lance_schema, column_infos, io)
+        }
+
+        let (schema_a, cols_a, io_a) = encode_constant_file(7).await;
+        let (schema_b, cols_b, io_b) = encode_constant_file(9).await;
+
+        // Both files share one un-prefixed LanceCache via distinct PageSchedulerPools.
+        let shared_cache = Arc::new(LanceCache::with_capacity(1024 * 1024));
+        let pool_a = super::PageSchedulerPool::new(shared_cache.clone());
+        let pool_b = super::PageSchedulerPool::new(shared_cache);
+
+        let sched_a = super::ReusableStructuralScheduler::try_new(
+            &schema_a,
+            &[0],
+            &cols_a,
+            &super::DecoderConfig::default(),
+            &pool_a,
+        )
+        .unwrap();
+        let sched_b = super::ReusableStructuralScheduler::try_new(
+            &schema_b,
+            &[0],
+            &cols_b,
+            &super::DecoderConfig::default(),
+            &pool_b,
+        )
+        .unwrap();
+
+        let batches_a: Vec<RecordBatch> = sched_a
+            .schedule_and_decode_direct(
+                super::RequestedRows::Ranges(vec![0..1]),
+                super::FilterExpression::no_filter(),
+                16,
+                None,
+                io_a,
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let batches_b: Vec<RecordBatch> = sched_b
+            .schedule_and_decode_direct(
+                super::RequestedRows::Ranges(vec![0..1]),
+                super::FilterExpression::no_filter(),
+                16,
+                None,
+                io_b,
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+
+        assert_eq!(
+            batches_a[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .value(0),
+            7
+        );
+        assert_eq!(
+            batches_b[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .value(0),
+            9
+        );
+    }
+
+    #[tokio::test]
+    async fn test_page_scheduler_pool_no_cache_cycle_on_list_structure() {
+        use arrow_array::{Int32Array, ListArray};
+        use arrow_buffer::OffsetBuffer;
+        use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+        use futures::TryStreamExt;
+        use lance_core::cache::{CacheKey, DeepSizeOf, LanceCache};
+        use lance_core::datatypes::Schema as LanceSchema;
+
+        use crate::encoder::{ColumnIndexSequence, EncodingOptions, OutOfLineBuffers};
+        use crate::testing::{TestEncoding, create_test_field_encoder, test_encoding_strategy};
+
+        #[derive(Debug)]
+        struct SentinelVal;
+        impl DeepSizeOf for SentinelVal {
+            fn deep_size_of_children(&self, _ctx: &mut lance_core::cache::Context) -> usize {
+                0
+            }
+        }
+        struct SentinelKey;
+        impl CacheKey for SentinelKey {
+            type ValueType = SentinelVal;
+            fn key(&self) -> std::borrow::Cow<'_, str> {
+                "cycle_sentinel".into()
+            }
+            fn type_name() -> &'static str {
+                "CycleSentinel"
+            }
+        }
+
+        let item_field = Arc::new(ArrowField::new("item", DataType::Int32, true));
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "nums",
+            DataType::List(item_field.clone()),
+            true,
+        )]));
+        let lance_schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
+        let strategy = test_encoding_strategy(TestEncoding::StructuralU32);
+        let opts = EncodingOptions {
+            cache_bytes_per_column: 0,
+            max_page_bytes: 1024,
+            keep_original_array: false,
+            buffer_alignment: 64,
+        };
+        let mut col_idx = ColumnIndexSequence::default();
+        let mut enc = create_test_field_encoder(
+            strategy.as_ref(),
+            &lance_schema.fields[0],
+            &mut col_idx,
+            &opts,
+        )
+        .unwrap();
+        let mut ext = OutOfLineBuffers::new(0, 64);
+        let list_arr = Arc::new(
+            ListArray::try_new(
+                item_field,
+                OffsetBuffer::new(vec![0i32, 2, 5, 5, 8].into()),
+                Arc::new(Int32Array::from_iter_values(0..8)),
+                None,
+            )
+            .unwrap(),
+        );
+        enc.prepare_for_flush();
+        let tasks = enc
+            .maybe_encode(
+                list_arr,
+                &mut ext,
+                crate::repdef::RepDefBuilder::default(),
+                0,
+                4,
+            )
+            .unwrap();
+        let mut file_bytes = Vec::new();
+        let mut page_infos = Vec::new();
+        for task in tasks {
+            let page = task.await.unwrap();
+            let mut offsets = Vec::new();
+            for buf in page.data {
+                let pos = file_bytes.len() as u64;
+                let len = buf.len() as u64;
+                file_bytes.extend_from_slice(&buf);
+                offsets.push((pos, len));
+            }
+            page_infos.push(super::PageInfo {
+                num_rows: page.num_rows,
+                priority: page.row_number,
+                encoding: page.description,
+                buffer_offsets_and_sizes: Arc::from(offsets),
+            });
+        }
+        let column_infos = vec![Arc::new(super::ColumnInfo {
+            index: 0,
+            page_infos: Arc::from(page_infos),
+            buffer_offsets_and_sizes: Arc::from(Vec::<(u64, u64)>::new()),
+            encoding: crate::format::pb::ColumnEncoding {
+                column_encoding: Some(crate::format::pb::column_encoding::ColumnEncoding::Values(
+                    (),
+                )),
+            },
+        })];
+        let io: Arc<dyn crate::EncodingsIo> =
+            Arc::new(crate::BufferScheduler::new(bytes::Bytes::from(file_bytes)));
+
+        let weak_sentinel;
+        {
+            let cache = Arc::new(LanceCache::with_capacity(1024 * 1024));
+            let sentinel = Arc::new(SentinelVal);
+            weak_sentinel = Arc::downgrade(&sentinel);
+            cache.insert_with_key(&SentinelKey, sentinel).await;
+            let _ = cache.size().await;
+            let pool = super::PageSchedulerPool::new(cache);
+            let cfg_len = super::DecoderConfig {
+                list_structure: Arc::new(std::collections::BTreeMap::from([(
+                    lance_schema.fields[0].id,
+                    super::ListReadMode::Length,
+                )])),
+                ..Default::default()
+            };
+            let cfg_non_empty = super::DecoderConfig {
+                list_structure: Arc::new(std::collections::BTreeMap::from([(
+                    lance_schema.fields[0].id,
+                    super::ListReadMode::NonEmpty,
+                )])),
+                ..Default::default()
+            };
+            let sched_len = super::ReusableStructuralScheduler::try_new(
+                &lance_schema,
+                &[0],
+                &column_infos,
+                &cfg_len,
+                &pool,
+            )
+            .unwrap();
+            let sched_non_empty = super::ReusableStructuralScheduler::try_new(
+                &lance_schema,
+                &[0],
+                &column_infos,
+                &cfg_non_empty,
+                &pool,
+            )
+            .unwrap();
+            for sched in [&sched_len, &sched_non_empty, &sched_len, &sched_non_empty] {
+                let batches: Vec<RecordBatch> = sched
+                    .schedule_and_decode_direct(
+                        super::RequestedRows::Ranges(vec![0..4]),
+                        super::FilterExpression::no_filter(),
+                        16,
+                        None,
+                        io.clone(),
+                    )
+                    .await
+                    .unwrap()
+                    .try_collect()
+                    .await
+                    .unwrap();
+                assert_eq!(batches[0].num_rows(), 4);
+            }
+            assert_eq!(
+                pool.page_init_count(),
+                2,
+                "alternating Length and NonEmpty reads must not evict each other's pooled page schedulers"
+            );
+            assert!(pool.live_page_count() >= 2);
+        }
+        assert!(
+            weak_sentinel.upgrade().is_none(),
+            "caching a list_structure page scheduler must not create a strong Arc<LanceCache> cycle"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cross_projection_reuses_page_schedulers_without_rebuilding() {
+        use arrow_array::Int32Array;
+        use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+        use futures::TryStreamExt;
+        use lance_core::cache::LanceCache;
+        use lance_core::datatypes::Schema as LanceSchema;
+
+        use crate::encoder::{ColumnIndexSequence, EncodingOptions, OutOfLineBuffers};
+        use crate::testing::{TestEncoding, create_test_field_encoder, test_encoding_strategy};
+
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("a", DataType::Int32, false),
+            ArrowField::new("b", DataType::Int32, false),
+        ]));
+        let full_schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
+        let proj_a = full_schema.project(&["a"]).unwrap();
+        let strategy = test_encoding_strategy(TestEncoding::StructuralU32);
+        let opts = EncodingOptions {
+            cache_bytes_per_column: 0,
+            max_page_bytes: 1024,
+            keep_original_array: false,
+            buffer_alignment: 64,
+        };
+        let mut col_idx = ColumnIndexSequence::default();
+        let mut file_bytes = Vec::new();
+        let mut column_infos = Vec::new();
+        for col in 0..2u32 {
+            let mut enc = create_test_field_encoder(
+                strategy.as_ref(),
+                &full_schema.fields[col as usize],
+                &mut col_idx,
+                &opts,
+            )
+            .unwrap();
+            let mut ext = OutOfLineBuffers::new(0, 64);
+            let arr = Arc::new(Int32Array::from_iter_values(
+                (0..128).map(|i| i + col as i32 * 1000),
+            ));
+            enc.prepare_for_flush();
+            let tasks = enc
+                .maybe_encode(
+                    arr,
+                    &mut ext,
+                    crate::repdef::RepDefBuilder::default(),
+                    0,
+                    128,
+                )
+                .unwrap();
+            let mut page_infos = Vec::new();
+            for task in tasks {
+                let page = task.await.unwrap();
+                let mut offsets = Vec::new();
+                for buf in page.data {
+                    let pos = file_bytes.len() as u64;
+                    let len = buf.len() as u64;
+                    file_bytes.extend_from_slice(&buf);
+                    offsets.push((pos, len));
+                }
+                page_infos.push(super::PageInfo {
+                    num_rows: page.num_rows,
+                    priority: page.row_number,
+                    encoding: page.description,
+                    buffer_offsets_and_sizes: Arc::from(offsets),
+                });
+            }
+            column_infos.push(Arc::new(super::ColumnInfo {
+                index: col,
+                page_infos: Arc::from(page_infos),
+                buffer_offsets_and_sizes: Arc::from(Vec::<(u64, u64)>::new()),
+                encoding: crate::format::pb::ColumnEncoding {
+                    column_encoding: Some(
+                        crate::format::pb::column_encoding::ColumnEncoding::Values(()),
+                    ),
+                },
+            }));
+        }
+        let io: Arc<dyn crate::EncodingsIo> =
+            Arc::new(crate::BufferScheduler::new(bytes::Bytes::from(file_bytes)));
+        let pool = super::PageSchedulerPool::new(Arc::new(LanceCache::with_capacity(1024 * 1024)));
+
+        let sched_full = super::ReusableStructuralScheduler::try_new(
+            &full_schema,
+            &[0, 1],
+            &column_infos,
+            &super::DecoderConfig::default(),
+            &pool,
+        )
+        .unwrap();
+        let _full_batches: Vec<RecordBatch> = sched_full
+            .schedule_and_decode_direct(
+                super::RequestedRows::Ranges(vec![0..1]),
+                super::FilterExpression::no_filter(),
+                16,
+                None,
+                io.clone(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let inits_after_full = pool.page_init_count();
+        assert_eq!(inits_after_full, 2);
+
+        // A second projection sharing column "a" must reuse the existing
+        // initialized page scheduler without building any new page schedulers.
+        let sched_a = super::ReusableStructuralScheduler::try_new(
+            &proj_a,
+            &[0],
+            &column_infos,
+            &super::DecoderConfig::default(),
+            &pool,
+        )
+        .unwrap();
+        let batches_a: Vec<RecordBatch> = sched_a
+            .schedule_and_decode_direct(
+                super::RequestedRows::Ranges(vec![5..6]),
+                super::FilterExpression::no_filter(),
+                16,
+                None,
+                io,
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            batches_a[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .value(0),
+            5
+        );
+        assert_eq!(
+            pool.page_init_count(),
+            inits_after_full,
+            "overlapping projection should reuse initialized page schedulers without rebuilding"
+        );
+    }
+
+    #[test]
+    fn test_module_schedule_and_decode_blocking_enters_runtime_on_plain_thread() {
+        use arrow_array::Int32Array;
+        use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+        use lance_core::cache::LanceCache;
+        use lance_core::datatypes::Schema as LanceSchema;
+
+        use crate::encoder::{ColumnIndexSequence, EncodingOptions, OutOfLineBuffers};
+        use crate::testing::{TestEncoding, create_test_field_encoder, test_encoding_strategy};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (lance_schema, column_infos, file_bytes) = rt.block_on(async {
+            let arrow_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+                "x",
+                DataType::Int32,
+                false,
+            )]));
+            let lance_schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
+            let strategy = test_encoding_strategy(TestEncoding::StructuralU32);
+            let opts = EncodingOptions {
+                cache_bytes_per_column: 0,
+                max_page_bytes: 1024,
+                keep_original_array: false,
+                buffer_alignment: 64,
+            };
+            let mut col_idx = ColumnIndexSequence::default();
+            let mut enc = create_test_field_encoder(
+                strategy.as_ref(),
+                &lance_schema.fields[0],
+                &mut col_idx,
+                &opts,
+            )
+            .unwrap();
+            let mut ext = OutOfLineBuffers::new(0, 64);
+            let arr = Arc::new(Int32Array::from_iter_values(10..74));
+            enc.prepare_for_flush();
+            let tasks = enc
+                .maybe_encode(
+                    arr,
+                    &mut ext,
+                    crate::repdef::RepDefBuilder::default(),
+                    0,
+                    64,
+                )
+                .unwrap();
+            let mut file_bytes = Vec::new();
+            let mut page_infos = Vec::new();
+            for task in tasks {
+                let page = task.await.unwrap();
+                let mut offsets = Vec::new();
+                for buf in page.data {
+                    let pos = file_bytes.len() as u64;
+                    let len = buf.len() as u64;
+                    file_bytes.extend_from_slice(&buf);
+                    offsets.push((pos, len));
+                }
+                page_infos.push(super::PageInfo {
+                    num_rows: page.num_rows,
+                    priority: page.row_number,
+                    encoding: page.description,
+                    buffer_offsets_and_sizes: Arc::from(offsets),
+                });
+            }
+            let column_infos = vec![Arc::new(super::ColumnInfo {
+                index: 0,
+                page_infos: Arc::from(page_infos),
+                buffer_offsets_and_sizes: Arc::from(Vec::<(u64, u64)>::new()),
+                encoding: crate::format::pb::ColumnEncoding {
+                    column_encoding: Some(
+                        crate::format::pb::column_encoding::ColumnEncoding::Values(()),
+                    ),
+                },
+            })];
+            (lance_schema, column_infos, bytes::Bytes::from(file_bytes))
+        });
+
+        #[derive(Debug)]
+        struct SpawningSyncIo {
+            data: bytes::Bytes,
+        }
+
+        impl crate::EncodingsIo for SpawningSyncIo {
+            fn submit_request(
+                &self,
+                ranges: Vec<Range<u64>>,
+                _priority: u64,
+            ) -> BoxFuture<'static, Result<Vec<bytes::Bytes>>> {
+                let data = self.data.clone();
+                let handle = tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    Ok(ranges
+                        .into_iter()
+                        .map(|r| data.slice(r.start as usize..r.end as usize))
+                        .collect())
+                });
+                async move { handle.await.unwrap() }.boxed()
+            }
+
+            fn submit_request_or_sync(
+                &self,
+                ranges: Vec<Range<u64>>,
+                priority: u64,
+            ) -> crate::SubmittedIoRequest {
+                crate::SubmittedIoRequest::Pending(self.submit_request(ranges, priority))
+            }
+        }
+
+        // Run on a plain OS thread with no ambient Tokio runtime.
+        std::thread::spawn(move || {
+            let io: Arc<dyn crate::EncodingsIo> = Arc::new(SpawningSyncIo { data: file_bytes });
+            let config = super::SchedulerDecoderConfig {
+                batch_size: 16,
+                cache: Arc::new(LanceCache::no_cache()),
+                decoder_plugins: Arc::new(super::DecoderPlugins::default()),
+                io,
+                decoder_config: super::DecoderConfig::default(),
+                batch_size_bytes: None,
+            };
+            let batches: Vec<RecordBatch> = super::schedule_and_decode_blocking(
+                column_infos,
+                super::RequestedRows::Ranges(vec![3..5]),
+                super::FilterExpression::no_filter(),
+                vec![0],
+                Arc::new(lance_schema),
+                config,
+            )
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+            let vals = batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            assert_eq!(vals.values(), &[13, 14]);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn test_v2_0_list_schedule_and_decode_blocking_on_plain_thread() {
+        use arrow_array::{Int32Array, ListArray};
+        use arrow_buffer::OffsetBuffer;
+        use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+        use lance_core::cache::LanceCache;
+        use lance_core::datatypes::Schema as LanceSchema;
+
+        use crate::encoder::{ColumnIndexSequence, EncodingOptions, OutOfLineBuffers};
+        use crate::testing::{TestEncoding, create_test_field_encoder, test_encoding_strategy};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (lance_schema, column_infos, file_bytes) = rt.block_on(async {
+            let item_field = Arc::new(ArrowField::new("item", DataType::Int32, true));
+            let arrow_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+                "nums",
+                DataType::List(item_field.clone()),
+                true,
+            )]));
+            let lance_schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
+            let strategy = test_encoding_strategy(TestEncoding::Array);
+            let opts = EncodingOptions {
+                cache_bytes_per_column: 0,
+                max_page_bytes: 1024,
+                keep_original_array: false,
+                buffer_alignment: 64,
+            };
+            let mut col_idx = ColumnIndexSequence::default();
+            let mut enc = create_test_field_encoder(
+                strategy.as_ref(),
+                &lance_schema.fields[0],
+                &mut col_idx,
+                &opts,
+            )
+            .unwrap();
+            let mut ext = OutOfLineBuffers::new(0, 64);
+            let list_arr = Arc::new(
+                ListArray::try_new(
+                    item_field,
+                    OffsetBuffer::new(vec![0i32, 2, 5, 5, 8].into()),
+                    Arc::new(Int32Array::from_iter_values(10..18)),
+                    None,
+                )
+                .unwrap(),
+            );
+            enc.prepare_for_flush();
+            let tasks = enc
+                .maybe_encode(
+                    list_arr,
+                    &mut ext,
+                    crate::repdef::RepDefBuilder::default(),
+                    0,
+                    4,
+                )
+                .unwrap();
+            let mut file_bytes = Vec::new();
+            let mut pages_by_col: Vec<Vec<super::PageInfo>> = vec![Vec::new(), Vec::new()];
+            for task in tasks {
+                let page = task.await.unwrap();
+                let mut offsets = Vec::new();
+                for buf in page.data {
+                    let pos = file_bytes.len() as u64;
+                    let len = buf.len() as u64;
+                    file_bytes.extend_from_slice(&buf);
+                    offsets.push((pos, len));
+                }
+                pages_by_col[page.column_idx as usize].push(super::PageInfo {
+                    num_rows: page.num_rows,
+                    priority: page.row_number,
+                    encoding: page.description,
+                    buffer_offsets_and_sizes: Arc::from(offsets),
+                });
+            }
+            let column_infos: Vec<Arc<super::ColumnInfo>> = pages_by_col
+                .into_iter()
+                .enumerate()
+                .map(|(index, page_infos)| {
+                    Arc::new(super::ColumnInfo {
+                        index: index as u32,
+                        page_infos: Arc::from(page_infos),
+                        buffer_offsets_and_sizes: Arc::from(Vec::<(u64, u64)>::new()),
+                        encoding: crate::format::pb::ColumnEncoding {
+                            column_encoding: Some(
+                                crate::format::pb::column_encoding::ColumnEncoding::Values(()),
+                            ),
+                        },
+                    })
+                })
+                .collect();
+            (lance_schema, column_infos, bytes::Bytes::from(file_bytes))
+        });
+
+        // Blocking read of a 2.0 list column on a plain OS thread must drive
+        // indirect list tasks on WAITER_RT without hanging.
+        std::thread::spawn(move || {
+            let io: Arc<dyn crate::EncodingsIo> = Arc::new(crate::BufferScheduler::new(file_bytes));
+            let config = super::SchedulerDecoderConfig {
+                batch_size: 16,
+                cache: Arc::new(LanceCache::no_cache()),
+                decoder_plugins: Arc::new(super::DecoderPlugins::default()),
+                io,
+                decoder_config: super::DecoderConfig::default(),
+                batch_size_bytes: None,
+            };
+            let batches: Vec<RecordBatch> = super::schedule_and_decode_blocking(
+                column_infos,
+                super::RequestedRows::Ranges(vec![0..4]),
+                super::FilterExpression::no_filter(),
+                vec![0, 1],
+                Arc::new(lance_schema),
+                config,
+            )
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+            assert_eq!(batches[0].num_rows(), 4);
+            let list = batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<ListArray>()
+                .unwrap();
+            assert_eq!(list.value_length(0), 2);
+            assert_eq!(list.value_length(1), 3);
+            assert_eq!(list.value_length(2), 0);
+            assert_eq!(list.value_length(3), 3);
+        })
+        .join()
+        .unwrap();
     }
 }

@@ -850,10 +850,18 @@ impl PlanarSparseScheduler {
 }
 
 impl StructuralPageScheduler for PlanarSparseScheduler {
-    fn set_cache(&mut self, cache: Arc<LanceCache>) {
+    fn set_cache(&mut self, cache: &Arc<LanceCache>) {
         if let ValueStorage::Indexed(scheduler) = &mut self.values {
             scheduler.set_cache(cache);
         }
+    }
+
+    fn estimated_size_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.structural_buffers.capacity() * std::mem::size_of::<Range<u64>>()
+            + self
+                .value_scheduler()
+                .map_or(0, |s| s.estimated_size_bytes())
     }
 
     fn init_layout(&self) -> Result<PageInitialization> {
@@ -1981,7 +1989,7 @@ mod tests {
         let io: Arc<dyn EncodingsIo> = recorder.clone();
         let item_cache = Arc::new(LanceCache::with_capacity(capacity));
         let mut cold = scheduler(&page, &field).unwrap();
-        cold.set_cache(item_cache.clone());
+        cold.set_cache(&item_cache);
         let state = initialize(&mut cold, &io).await.unwrap();
         let (start, size) = page.buffer_offsets_and_sizes[1];
         assert!(
@@ -1994,7 +2002,7 @@ mod tests {
         );
 
         let mut warm = scheduler(&page, &field).unwrap();
-        warm.set_cache(item_cache);
+        warm.set_cache(&item_cache);
         warm.try_load(&state).unwrap();
         recorder.requests.lock().unwrap().clear();
         // Distinct rows share one dictionary item. The selected index domain
