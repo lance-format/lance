@@ -9031,7 +9031,13 @@ mod tests {
             None,
             Arc::<DecoderPlugins>::default(),
             &reader_cache,
-            FileReaderOptions::default(),
+            FileReaderOptions {
+                decoder_config: DecoderConfig {
+                    inline_scheduling: Some(true),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -9061,7 +9067,7 @@ mod tests {
 
         // Second async 1-row take reuses initialized page schedulers (strictly fewer bytes).
         let second_stats = IoStats::new();
-        let second_batches: Vec<RecordBatch> = reader
+        let mut second_stream = reader
             .with_io_stats(second_stats.recorder())
             .read_stream(
                 ReadBatchParams::Indices(UInt32Array::from(vec![201])),
@@ -9070,13 +9076,16 @@ mod tests {
                 FilterExpression::no_filter(),
             )
             .await
-            .unwrap()
-            .try_collect()
-            .await
             .unwrap();
+        let second_batch = second_stream.next().await.unwrap().unwrap();
         assert_eq!(
-            concat_batches(&schema, &second_batches).unwrap(),
+            concat_batches(&schema, &[second_batch]).unwrap(),
             take_rows(&[201])
+        );
+        assert!(second_stream.next().await.is_none());
+        assert!(
+            second_stream.next().await.is_none(),
+            "polling the direct stream again after EOF must return None"
         );
         assert!(
             second_stats.snapshot().bytes_read < first_stats.snapshot().bytes_read,

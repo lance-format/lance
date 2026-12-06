@@ -2873,6 +2873,7 @@ impl StructuralBatchDecodeStream {
                     });
             Some((result, slf))
         })
+        .fuse()
         .boxed()
     }
 }
@@ -3446,7 +3447,8 @@ impl ReusableStructuralScheduler {
 
     /// Schedules and returns a direct [`RecordBatch`] stream without the
     /// intermediate `ReadBatchTask` + `buffered` combinator layers. Callers
-    /// should check [`Self::can_decode_direct`] first.
+    /// should check [`Self::can_decode_direct`] first. Once the stream returns
+    /// `None`, further polls also return `None`.
     pub async fn schedule_and_decode_direct(
         &self,
         requested_rows: RequestedRows,
