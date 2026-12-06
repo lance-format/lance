@@ -61,7 +61,7 @@ use lance_index::vector::bq::rabit_ex_bits;
 use lance_index::vector::bq::scan_stats;
 use lance_index::vector::bq::storage::{RabitQueryEstimator, SEGMENT_NUM_CODES};
 use lance_index::vector::flat::index::{FlatBinQuantizer, FlatIndex, FlatQuantizer};
-use lance_index::vector::graph::OrderedNode;
+use lance_index::vector::graph::{OrderedFloat, OrderedNode};
 use lance_index::vector::hnsw::HNSW;
 use lance_index::vector::ivf::storage::IvfModel;
 use lance_index::vector::pq::ProductQuantizer;
@@ -116,7 +116,40 @@ use partition_search::{
     BatchPartition, NativeRabitScan, PartitionSearchRequest, PartitionSearchSource,
     PreparedPartition,
 };
-use rabit_scan::{RabitCacheLayout, RabitIndex, RabitScan, RabitScanFactory};
+pub(crate) use rabit_scan::RabitIndex;
+use rabit_scan::{RabitCacheLayout, RabitScan, RabitScanFactory};
+
+/// Per-segment lazy query preparation shared across all probed partitions of a
+/// single `IVF_RQ` quantized-refinement query.
+///
+/// Bound to one physical index segment and its post-`normalize_query_for_index`
+/// query vector. Initialized on the first cache miss so cache-hit queries do
+/// zero rotation or distance-table work, while cache-miss queries prepare the
+/// partition-independent `RabitRawQueryContext` once instead of `2 * nprobes`
+/// times.
+pub(crate) struct PreparedRqQuantizedQuery {
+    raw_query_context: OnceLock<Option<Arc<RabitRawQueryContext>>>,
+}
+
+impl PreparedRqQuantizedQuery {
+    pub(crate) fn new() -> Self {
+        Self {
+            raw_query_context: OnceLock::new(),
+        }
+    }
+
+    fn get_or_init(
+        &self,
+        index: &RabitIndex,
+        query: &ArrayRef,
+    ) -> Result<Option<Arc<RabitRawQueryContext>>> {
+        if let Some(cached) = self.raw_query_context.get() {
+            return Ok(cached.clone());
+        }
+        let prepared = index.prepare_rq_raw_query_context(query)?;
+        Ok(self.raw_query_context.get_or_init(|| prepared).clone())
+    }
+}
 
 pub(crate) type RabitSearchCacheCell = Arc<Mutex<Option<Option<Arc<RabitSearchCache>>>>>;
 
@@ -4229,6 +4262,388 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IVFIndex<S, Q> {
 
         local_metrics.dump_into(metrics);
         Ok(batch)
+    }
+}
+
+/// Prepared inputs for scoring one loaded `IVF_RQ` partition through the fused
+/// Fast candidate discovery + Accurate rescoring pass.
+struct LoadedQuantizedRqPartition {
+    partition_id: usize,
+    partition_id_u32: u32,
+    part_entry: Arc<PartitionEntry<FlatIndex, RabitQuantizer>>,
+    partition_centroid: Option<ArrayRef>,
+    coarse_query: Query,
+    score_query: Query,
+    candidate_pre_filter: Arc<dyn PreFilter>,
+}
+
+impl RabitIndex {
+    #[allow(clippy::too_many_arguments)]
+    fn score_loaded_quantized_partition(
+        loaded: LoadedQuantizedRqPartition,
+        query_k: usize,
+        lower_bound: f32,
+        upper_bound: f32,
+        candidate_limit: usize,
+        seg_mask: Option<&RowAddrMask>,
+        rq_search_cache: Option<&RabitSearchCache>,
+        raw_query_context: Option<&RabitRawQueryContext>,
+        use_query_residual: bool,
+        use_residual_scratch: bool,
+        scratch: &mut QueryScratch,
+        local_metrics: &LocalMetricsCollector,
+    ) -> Result<RecordBatch> {
+        let LoadedQuantizedRqPartition {
+            partition_id,
+            partition_id_u32,
+            part_entry,
+            partition_centroid,
+            coarse_query,
+            score_query,
+            candidate_pre_filter,
+        } = loaded;
+
+        let rotated_partition_centroid =
+            rotated_partition_centroid_slice(rq_search_cache, partition_id);
+        let residual = Self::query_context_for_scratch(
+            use_query_residual,
+            use_residual_scratch,
+            partition_id,
+            partition_centroid.as_ref(),
+            rotated_partition_centroid,
+            raw_query_context,
+        )?;
+        let coarse_param = part_entry.index.partition_query_params(
+            &coarse_query,
+            &coarse_query.key,
+            coarse_query.dist_q_c,
+        );
+        let candidates = part_entry.index.search_with_candidates_with_scratch(
+            coarse_query.key,
+            candidate_limit,
+            coarse_param,
+            &part_entry.storage,
+            candidate_pre_filter,
+            local_metrics,
+            partition_id_u32,
+            residual,
+            scratch,
+        )?;
+
+        if candidates.candidates.is_empty() {
+            return Ok(RecordBatch::new_empty(VECTOR_RESULT_SCHEMA.clone()));
+        }
+
+        let partition_len = part_entry.storage.len();
+        for candidate in &candidates.candidates {
+            let offset = candidate.offset_in_partition;
+            if offset as usize >= partition_len {
+                return Err(Error::index(format!(
+                    "partition offset {offset} is out of range for partition {partition_id} with {partition_len} rows"
+                )));
+            }
+        }
+
+        let dist_calc = part_entry.storage.dist_calculator_with_scratch(
+            score_query.key,
+            score_query.dist_q_c,
+            residual,
+            &mut scratch.query_f32,
+            DistanceCalculatorOptions {
+                approx_mode: ApproxMode::Accurate,
+            },
+        );
+        let mut top_results = BinaryHeap::<(OrderedFloat, u64)>::with_capacity(query_k);
+        for candidate in &candidates.candidates {
+            let offset = candidate.offset_in_partition;
+            let row_id = part_entry.storage.row_id(offset);
+            if seg_mask.is_some_and(|mask| !mask.selected(row_id)) {
+                continue;
+            }
+            let distance = dist_calc.distance(offset);
+            if distance.is_nan() || distance < lower_bound || distance >= upper_bound {
+                continue;
+            }
+            if query_k == 0 {
+                continue;
+            }
+            let node = (OrderedFloat(distance), row_id);
+            if top_results.len() < query_k {
+                top_results.push(node);
+            } else if top_results.peek().is_some_and(|farthest| farthest > &node) {
+                top_results.pop();
+                top_results.push(node);
+            }
+        }
+        local_metrics.record_comparisons(candidates.candidates.len());
+
+        let mut ordered = top_results.into_vec();
+        ordered.sort_unstable();
+        let mut distances = Vec::with_capacity(ordered.len());
+        let mut row_ids = Vec::with_capacity(ordered.len());
+        for (distance, row_id) in ordered {
+            distances.push(distance.0);
+            row_ids.push(row_id);
+        }
+        Ok(RecordBatch::try_new(
+            VECTOR_RESULT_SCHEMA.clone(),
+            vec![
+                Arc::new(Float32Array::from(distances)),
+                Arc::new(UInt64Array::from(row_ids)),
+            ],
+        )?)
+    }
+
+    async fn load_quantized_partition(
+        &self,
+        partition_id: usize,
+        query: &Query,
+        candidate_pre_filter: Arc<dyn PreFilter>,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<LoadedQuantizedRqPartition> {
+        let partition_id_u32 = u32::try_from(partition_id).map_err(|_| {
+            Error::invalid_input(format!(
+                "partition id {partition_id} exceeds the candidate identity limit"
+            ))
+        })?;
+        // Compute centroid distance locally for Accurate scoring so results are
+        // bit-exact even if upstream centroid ranking ran on a different arch/kernel.
+        let score_dist_q_c = self.query_centroid_distance(partition_id, query)?;
+        let part_entry = self.load_partition(partition_id, true, metrics).await?;
+        let partition_centroid = self.ivf.centroid(partition_id);
+
+        let mut coarse_query = query.clone();
+        coarse_query.refine_factor = None;
+        coarse_query.approx_mode = ApproxMode::Fast;
+        coarse_query.lower_bound = None;
+        coarse_query.upper_bound = None;
+        let coarse_query = Self::preprocess_partition_query(
+            self.use_query_residual,
+            self.use_residual_scratch,
+            partition_id,
+            partition_centroid.as_ref(),
+            &coarse_query,
+        )?;
+
+        let mut score_query = query.clone();
+        score_query.dist_q_c = score_dist_q_c;
+        let score_query = Self::preprocess_partition_query_owned(
+            self.use_query_residual,
+            self.use_residual_scratch,
+            partition_id,
+            partition_centroid.as_ref(),
+            score_query,
+        )?;
+
+        Ok(LoadedQuantizedRqPartition {
+            partition_id,
+            partition_id_u32,
+            part_entry,
+            partition_centroid,
+            coarse_query,
+            score_query,
+            candidate_pre_filter,
+        })
+    }
+
+    /// Fused single-load, single-`spawn_cpu` quantized refinement for one
+    /// `IVF_RQ` partition.
+    ///
+    /// Runs Fast 1-bit candidate discovery (`candidate_limit`) and Accurate
+    /// multi-bit rescoring against the exact same loaded (and FRI-remapped)
+    /// partition, reusing the segment-scoped `PreparedRqQuantizedQuery`.
+    /// Returns a compact, independently owned `VECTOR_RESULT_SCHEMA` batch of
+    /// at most `query.k` rows sorted by `(distance ASC, row_id ASC)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn search_and_refine_quantized_partition(
+        &self,
+        partition_id: usize,
+        query: &Query,
+        raw_pre_filter: Arc<dyn PreFilter>,
+        candidate_pre_filter: Arc<dyn PreFilter>,
+        seg_mask: Option<Arc<RowAddrMask>>,
+        metrics: &dyn MetricsCollector,
+        candidate_limit: usize,
+        prepared_query: &PreparedRqQuantizedQuery,
+    ) -> Result<RecordBatch> {
+        if partition_id >= self.ivf.num_partitions() {
+            return Err(Error::index(format!(
+                "partition id {partition_id} is out of range of {} partitions",
+                self.ivf.num_partitions()
+            )));
+        }
+        // Check raw segment prefilter readiness & emptiness BEFORE loading the
+        // partition (and before RestrictedPreFilter hides `selects_nothing()`).
+        raw_pre_filter.wait_for_ready().await?;
+        if raw_pre_filter.selects_nothing()
+            || seg_mask
+                .as_deref()
+                .is_some_and(|mask| mask.max_len() == Some(0))
+        {
+            return Ok(RecordBatch::new_empty(VECTOR_RESULT_SCHEMA.clone()));
+        }
+
+        let loaded = self
+            .load_quantized_partition(partition_id, query, candidate_pre_filter, metrics)
+            .await?;
+        let raw_query_context = prepared_query.get_or_init(self, &query.key)?;
+        let rq_search_cache = self.rq_search_cache.clone();
+        let scratch_pool = self.scratch_pool.clone();
+        let use_query_residual = self.use_query_residual;
+        let use_residual_scratch = self.use_residual_scratch;
+        let query_k = query.k;
+        let lower_bound = query.lower_bound.unwrap_or(f32::MIN);
+        let upper_bound = query.upper_bound.unwrap_or(f32::MAX);
+
+        let (batch, local_metrics) = spawn_cpu(move || {
+            let local_metrics = LocalMetricsCollector::default();
+            let batch = scratch_pool.with_scratch(|scratch| {
+                Self::score_loaded_quantized_partition(
+                    loaded,
+                    query_k,
+                    lower_bound,
+                    upper_bound,
+                    candidate_limit,
+                    seg_mask.as_deref(),
+                    rq_search_cache.as_deref(),
+                    raw_query_context.as_deref(),
+                    use_query_residual,
+                    use_residual_scratch,
+                    scratch,
+                    &local_metrics,
+                )
+            })?;
+            Result::Ok((batch, local_metrics))
+        })
+        .await?;
+
+        local_metrics.dump_into(metrics);
+        Ok(batch)
+    }
+
+    /// Chunked fused quantized refinement across a range of partitions when
+    /// `QuantizedRefinementCache` is disabled and `query_parallelism <= 1`.
+    ///
+    /// Bounds pinned partition memory by [`GLOBAL_TOPK_CHUNK_BYTES`] and
+    /// [`GLOBAL_TOPK_CHUNK_MAX_PARTITIONS`], amortizing `spawn_cpu` dispatches
+    /// while streaming each partition's `<= query.k` batch to `on_batch` in
+    /// partition order so the caller can update `state` and an `O(k)` heap
+    /// immediately without retaining all partition batches in memory.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn search_and_refine_quantized_partitions_chunked(
+        &self,
+        partitions: &UInt32Array,
+        q_c_dists: &Float32Array,
+        count: usize,
+        query: &Query,
+        raw_pre_filter: Arc<dyn PreFilter>,
+        candidate_pre_filter: Arc<dyn PreFilter>,
+        seg_mask: Option<Arc<RowAddrMask>>,
+        metrics: &dyn MetricsCollector,
+        candidate_limit: usize,
+        prepared_query: &PreparedRqQuantizedQuery,
+        mut on_batch: impl FnMut(RecordBatch),
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        if partitions.len() != q_c_dists.len() {
+            return Err(Error::invalid_input(format!(
+                "partition count {} does not match centroid distance count {}",
+                partitions.len(),
+                q_c_dists.len()
+            )));
+        }
+        for idx in 0..count {
+            let part_id = partitions.value(idx) as usize;
+            if part_id >= self.ivf.num_partitions() {
+                return Err(Error::index(format!(
+                    "partition id {part_id} is out of range of {} partitions",
+                    self.ivf.num_partitions()
+                )));
+            }
+        }
+        raw_pre_filter.wait_for_ready().await?;
+        if raw_pre_filter.selects_nothing()
+            || seg_mask
+                .as_deref()
+                .is_some_and(|mask| mask.max_len() == Some(0))
+        {
+            return Ok(());
+        }
+
+        let raw_query_context = prepared_query.get_or_init(self, &query.key)?;
+        let chunk_bytes_limit = *GLOBAL_TOPK_CHUNK_BYTES;
+        let query_k = query.k;
+        let lower_bound = query.lower_bound.unwrap_or(f32::MIN);
+        let upper_bound = query.upper_bound.unwrap_or(f32::MAX);
+
+        let mut idx = 0;
+        while idx < count {
+            let mut chunk = Vec::new();
+            let mut chunk_bytes = 0usize;
+            while idx < count
+                && (chunk.is_empty()
+                    || (chunk_bytes < chunk_bytes_limit
+                        && chunk.len() < GLOBAL_TOPK_CHUNK_MAX_PARTITIONS))
+            {
+                let part_id = partitions.value(idx) as usize;
+                let mut part_query = query.clone();
+                part_query.dist_q_c = q_c_dists.value(idx);
+                let loaded = self
+                    .load_quantized_partition(
+                        part_id,
+                        &part_query,
+                        candidate_pre_filter.clone(),
+                        metrics,
+                    )
+                    .await?;
+                chunk_bytes = chunk_bytes.saturating_add(loaded.part_entry.size_bytes());
+                chunk.push(loaded);
+                idx += 1;
+            }
+
+            let rq_search_cache = self.rq_search_cache.clone();
+            let raw_query_context = raw_query_context.clone();
+            let scratch_pool = self.scratch_pool.clone();
+            let seg_mask = seg_mask.clone();
+            let use_query_residual = self.use_query_residual;
+            let use_residual_scratch = self.use_residual_scratch;
+
+            let (batches, local_metrics) = spawn_cpu(move || {
+                let local_metrics = LocalMetricsCollector::default();
+                let mut out = Vec::with_capacity(chunk.len());
+                scratch_pool.with_scratch(|scratch| -> Result<()> {
+                    for loaded in chunk {
+                        let batch = Self::score_loaded_quantized_partition(
+                            loaded,
+                            query_k,
+                            lower_bound,
+                            upper_bound,
+                            candidate_limit,
+                            seg_mask.as_deref(),
+                            rq_search_cache.as_deref(),
+                            raw_query_context.as_deref(),
+                            use_query_residual,
+                            use_residual_scratch,
+                            scratch,
+                            &local_metrics,
+                        )?;
+                        out.push(batch);
+                    }
+                    Ok(())
+                })?;
+                Result::Ok((out, local_metrics))
+            })
+            .await?;
+
+            local_metrics.dump_into(metrics);
+            for batch in batches {
+                on_batch(batch);
+            }
+        }
+
+        Ok(())
     }
 }
 
