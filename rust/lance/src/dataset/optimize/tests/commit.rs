@@ -1560,6 +1560,7 @@ async fn test_custom_remapper_index_dir_survives_preemption() {
             index_details: original.index_details.as_ref().unwrap().as_ref().clone(),
             index_version: original.index_version as u32,
             files: original.files.clone(),
+            format_generation: original.format_generation(),
         }],
     });
     let before = index_dir_names(&dataset).await;

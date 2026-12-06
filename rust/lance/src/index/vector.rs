@@ -2844,7 +2844,7 @@ pub async fn initialize_vector_index(
 
     let fragment_bitmap = Some(target_dataset.table_state.fragment_bitmap.as_ref().clone());
 
-    let new_idx = IndexMetadata {
+    let mut new_idx = IndexMetadata {
         uuid: new_uuid,
         name: source_index.name.clone(),
         fields: vec![field.id],
@@ -2859,6 +2859,7 @@ pub async fn initialize_vector_index(
         clustering_id: None,
         metadata: Default::default(),
     };
+    new_idx.set_format_generation(crate::index::current_format_generation(&new_idx));
 
     let transaction = Transaction::new(
         target_dataset.manifest.version,
@@ -4067,6 +4068,7 @@ mod tests {
             .unwrap();
 
         // Initialize IVF_FLAT index on target
+        crate::index::segment::test_generation::set(1);
         initialize_vector_index(
             &mut target_dataset,
             &source_dataset,
@@ -4079,6 +4081,7 @@ mod tests {
         // Verify index was created
         let target_indices = target_dataset.load_indices().await.unwrap();
         assert_eq!(target_indices.len(), 1, "Target should have 1 index");
+        assert_eq!(target_indices[0].format_generation(), 1);
         assert_eq!(
             target_indices[0].name, "vector_ivf_flat",
             "Index name should match"

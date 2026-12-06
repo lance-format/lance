@@ -126,6 +126,15 @@ message Transaction {
        * Empty if file sizes are not available (e.g. older writers).
        */
       repeated IndexFile new_index_files = 5;
+      /* The format generation of the new index segment's layout, to record
+       * in its metadata under its new id. A writer that copies the old
+       * segment's contents states the old segment's generation, and no more
+       * than its own current generation for that index type.
+       *
+       * Absent when the writer did not state one: the new segment then
+       * records generation 0. Not used when new_id equals old_id.
+       */
+      optional uint32 new_format_generation = 6;
     }
 
     // A group of rewrite files that are all part of the same rewrite.

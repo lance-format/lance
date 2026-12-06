@@ -202,7 +202,7 @@ async fn remap_index(dataset: &mut Dataset, index_id: &Uuid) -> Result<()> {
         dataset.manifest.version
     };
 
-    let new_index_meta = match remap_result {
+    let mut new_index_meta = match remap_result {
         // Nothing to commit: either the composed remap emptied the index (every
         // row deleted), matching the prior per-version behavior, or
         // `index::remap::remap_index` withdrew a covered index it cannot carry payload
@@ -244,6 +244,9 @@ async fn remap_index(dataset: &mut Dataset, index_id: &Uuid) -> Result<()> {
             metadata: curr_index_meta.metadata.clone(),
         },
     };
+    new_index_meta.set_format_generation(crate::index::segment::merged_format_generation([
+        &curr_index_meta,
+    ]));
 
     let transaction = Transaction::new(
         dataset.manifest.version,
@@ -912,7 +915,7 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
         }
     };
 
-    let new_index_meta = match remap_result {
+    let mut new_index_meta = match remap_result {
         // The index type cannot be remapped (or the segment is otherwise
         // withdrawn by `remap_index`). On a tagged table that is not a drop:
         // the segment is kept as it is and queries keep translating through
@@ -963,6 +966,9 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
             metadata: curr_index_meta.metadata.clone(),
         },
     };
+    new_index_meta.set_format_generation(crate::index::segment::merged_format_generation([
+        &curr_index_meta,
+    ]));
 
     let transaction = Transaction::new(
         dataset.manifest.version,

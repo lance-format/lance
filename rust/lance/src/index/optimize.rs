@@ -55,6 +55,15 @@
 //! or restored source rows require replanning. Tagged fragment reuse is not
 //! supported in this mode.
 //!
+//! [`OptimizeOptions::upgrade`] rebuilds the segments of any index type that
+//! are behind the current format generation, each alone and from its source
+//! rows: a vector segment as a one-segment selection, any other as `rebuild`
+//! tasks over the fragments the segment covers. It commits as a consolidation
+//! does. A segment whose recorded coverage is not current (see
+//! [`OptimizeOptions::upgrade`]) is instead rebuilt by a task running the
+//! single-process optimize of that segment, and the pass commits as an
+//! ordinary one.
+//!
 //! Planning is not always cheap: a split vector index that has to be rebuilt
 //! (`retrain`, every segment's fragments gone, or nothing but a definition so
 //! far) is trained by the planner, which writes the model as a segment outside
@@ -92,7 +101,7 @@
 mod consolidate;
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow_schema::DataType;
@@ -119,8 +128,8 @@ use super::DatasetIndexExt;
 use super::append::{
     append_vector_segment, expects_definition_only, fragment_reuse_affects_segments,
     index_field_path, is_definition_only_segment, merge_indices_with_unindexed_frags,
-    partition_dormant_vector_segments, select_scalar_segments_to_optimize,
-    select_segments_to_merge, tagged_segment_coverage,
+    partition_dormant_vector_segments, rebuild_scalar_segment_from_rows,
+    select_scalar_segments_to_optimize, select_segments_to_merge, tagged_segment_coverage,
 };
 use super::frag_reuse::{
     MissingCoverageReason, OpenPurpose, SegmentRemappingPlan, segment_coverage_reason,
@@ -130,10 +139,11 @@ use super::loading::{DatasetIndexInternalExt, load_all_indices};
 use super::memory_progress::observing_progress;
 use super::scalar;
 use super::segment::{
-    index_is_usable, index_type_is_known, retain_committed_inverted_files,
-    segment_has_bloomfilter_details, segment_has_inverted_details, segment_has_label_list_details,
-    segment_has_merge_primitive, segment_has_minhashlsh_details, segment_has_vector_details,
-    segment_has_zonemap_details, unsupported_index_version, validate_segment_metadata,
+    index_is_usable, index_type_is_known, merged_format_generation,
+    retain_committed_inverted_files, segment_has_bloomfilter_details, segment_has_inverted_details,
+    segment_has_label_list_details, segment_has_merge_primitive, segment_has_minhashlsh_details,
+    segment_has_vector_details, segment_has_zonemap_details, segment_is_behind,
+    unsupported_index_version, validate_segment_metadata,
 };
 use super::vector::details::{vector_index_details, vector_params_from_details};
 use super::vector::ivf::{
@@ -269,10 +279,11 @@ pub(crate) fn optimizable_indices<'a>(
         }
         // Scalar indices have no rebalance concept, so skip them entirely
         // when every fragment is already covered and the caller hasn't
-        // asked for retrain or an explicit delta merge. Vector indices
-        // fall through and use a rebalance-aware no-op check inside
+        // asked for retrain, an upgrade or an explicit delta merge. Vector
+        // indices fall through and use a rebalance-aware no-op check inside
         // merge_indices_with_unindexed_frags.
         if !options.retrain
+            && options.max_rows_to_upgrade.is_none()
             && options.num_indices_to_merge.is_none_or(|n| n == 0)
             && index_group_is_scalar(dataset, &deltas)
             && !deltas
@@ -387,6 +398,11 @@ pub struct OptimizeIndexTask {
     pub enable_partition_rebalancing: bool,
     /// Rebuild the index from a freshly trained model.
     pub retrain: bool,
+    /// Build from source rows alone. Without `old_segments`: a scalar segment
+    /// over `fragments` with the parameters of `reference`, whatever covers
+    /// them now. With them: every one of them and `fragments`, as one index.
+    #[serde(default)]
+    pub rebuild: bool,
 }
 
 /// Combine the results of one merge group into the segment to commit.
@@ -919,6 +935,7 @@ async fn plan_unsplit_index(
         num_indices_to_merge: options.num_indices_to_merge,
         enable_partition_rebalancing: options.enable_partition_rebalancing,
         retrain: options.retrain,
+        rebuild: false,
     });
     plan.merges.push(OptimizeIndexMerge {
         plan_id,
@@ -1454,6 +1471,7 @@ async fn pack_split_index(
                 enable_partition_rebalancing: false,
                 old_segments: absorbed_by_task.clone(),
                 retrain: false,
+                rebuild: false,
             });
         }
         plan.merges.push(OptimizeIndexMerge {
@@ -1500,8 +1518,22 @@ impl OptimizeIndexTask {
             .into_iter()
             .map(|fragment| fragment.metadata().clone())
             .collect::<Vec<_>>();
-        let results = if self.old_segments.is_empty() && segment_has_vector_details(&self.reference)
-        {
+        // With old segments a rebuild is the single-process optimize, told
+        // to build every one of them again.
+        if self.rebuild && !self.old_segments.is_empty() {
+            options.max_rows_to_upgrade = Some(u64::MAX);
+        }
+        let results = if self.rebuild && self.old_segments.is_empty() {
+            Some(
+                rebuild_scalar_segment_from_rows(
+                    &dataset,
+                    &self.reference,
+                    self.fragments.clone(),
+                    options.progress.clone(),
+                )
+                .await?,
+            )
+        } else if self.old_segments.is_empty() && segment_has_vector_details(&self.reference) {
             let field = keyed_field(&dataset, &self.reference)?;
             let field_path = dataset.schema().field_path(field.id)?;
             let index = dataset
@@ -1684,7 +1716,7 @@ async fn merge_vector_segments(
             inputs.len()
         )));
     }
-    Ok(IndexMetadata {
+    let mut merged = IndexMetadata {
         uuid,
         name: last.name.clone(),
         fields: last.fields.clone(),
@@ -1708,7 +1740,9 @@ async fn merge_vector_segments(
         files: Some(files),
         clustering_id: None,
         metadata: Default::default(),
-    })
+    };
+    merged.set_format_generation(merged_format_generation(&inputs));
+    Ok(merged)
 }
 
 /// Commit the merged segments in one `CreateIndex` transaction.
@@ -1763,7 +1797,11 @@ pub async fn commit_optimize_indices(
     }
     let planned = dataset_at_version(dataset, read_version).await?;
     let mut results = results;
-    let read_version = if consolidate::is_consolidation(options) {
+    // An upgrade that ran the ordinary optimize for an output commits as one.
+    let consolidation = consolidate::is_consolidation(options)
+        && !(options.max_rows_to_upgrade.is_some()
+            && upgrade_ran_ordinary_optimize(&planned, &results).await?);
+    let read_version = if consolidation {
         consolidate::validate_commit(dataset, &planned, &mut results).await?;
         if results.is_empty() {
             return Ok(());
@@ -1772,7 +1810,7 @@ pub async fn commit_optimize_indices(
     } else {
         read_version
     };
-    let committed_segments = if consolidate::is_consolidation(options) {
+    let committed_segments = if consolidation {
         load_all_indices(dataset).await?
     } else {
         load_all_indices(&planned).await?
@@ -1847,6 +1885,47 @@ pub async fn commit_optimize_indices(
         .apply_commit(transaction, &Default::default(), &Default::default())
         .await?;
     Ok(())
+}
+
+/// Whether the upgrade behind `results` ran the single-process optimize for
+/// one of its outputs. Refuses results that leave out part of an index whose
+/// segments have to be replaced together.
+async fn upgrade_ran_ordinary_optimize(
+    planned: &Dataset,
+    results: &[IndexSegmentResult],
+) -> Result<bool> {
+    let indices = load_all_indices(planned).await?;
+    let tagged = indices
+        .iter()
+        .any(lance_table::system_index::frag_reuse::metadata::is_tagged);
+    let names = results
+        .iter()
+        .map(|result| result.segment.name.as_str())
+        .collect::<BTreeSet<_>>();
+    let mut ordinary = false;
+    for name in names {
+        let segments = indices
+            .iter()
+            .filter(|segment| segment.name == name)
+            .collect::<Vec<_>>();
+        if consolidate::upgrades_every_segment(planned, &segments)
+            && let Some(kept) = segments.iter().find(|segment| {
+                !results
+                    .iter()
+                    .any(|result| result.replaces.contains(&segment.uuid))
+            })
+        {
+            return Err(Error::invalid_input(format!(
+                "the upgrade of index '{name}' replaces every segment together, but its results keep segment {}",
+                kept.uuid
+            )));
+        }
+        ordinary |= consolidate::upgrade_units(planned, &segments, tagged)
+            .await?
+            .iter()
+            .any(|unit| !unit.alone);
+    }
+    Ok(ordinary)
 }
 
 #[cfg(test)]
