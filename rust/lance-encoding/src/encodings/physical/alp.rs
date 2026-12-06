@@ -413,7 +413,7 @@ impl AlpMiniBlockEncoder {
 
     /// Try a uniform row partition. Returning `None` rejects ALP for the whole page.
     #[cfg(feature = "bitpacking")]
-    pub(super) fn try_compress_rows(
+    pub(crate) fn try_compress_rows(
         &self,
         data: &FixedWidthDataBlock,
         rows_per_chunk: usize,
@@ -436,7 +436,7 @@ impl AlpMiniBlockEncoder {
     }
 
     #[cfg(not(feature = "bitpacking"))]
-    pub(super) fn try_compress_rows(
+    pub(crate) fn try_compress_rows(
         &self,
         _data: &FixedWidthDataBlock,
         _rows_per_chunk: usize,

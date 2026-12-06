@@ -91,6 +91,7 @@ lance-datafusion-exec = { workspace = true, features = ["datagen"] }
 lance-testing.workspace = true
 libc.workspace = true
 test-log.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 rstest.workspace = true
 serial_test.workspace = true
 chrono.workspace = true

@@ -79,6 +79,15 @@ fn validate_compressive_encoding(
             }
             EncodingPosition::BufferBackedBlock => {
                 match encoding.compression.as_ref() {
+                    Some(Compression::Flat(_)) => return Ok(()),
+                    Some(Compression::OutOfLineBitpacking(desc))
+                        if matches!(desc.uncompressed_bits_per_value, 8 | 16 | 32 | 64)
+                            && desc
+                                .compressed_bits_per_value
+                                .is_some_and(|b| b <= desc.uncompressed_bits_per_value) =>
+                    {
+                        return Ok(());
+                    }
                     Some(Compression::Range(_) | Compression::MonotonicDelta(_)) => {
                         return Err(Error::invalid_input(
                             "Range and MonotonicDelta compression require an optional-payload block",
@@ -101,9 +110,24 @@ fn validate_compressive_encoding(
                 }
                 Ok(())
             }
-            EncodingPosition::MiniBlock => strategy
-                .create_miniblock_decompressor(encoding, &strategy)
-                .map(|_| ()),
+            EncodingPosition::MiniBlock => {
+                match encoding.compression.as_ref() {
+                    Some(Compression::Flat(flat))
+                        if flat.bits_per_value > 0 && flat.data.is_none() =>
+                    {
+                        return Ok(());
+                    }
+                    Some(Compression::IntegerBitpacking(desc))
+                        if matches!(desc.bits_per_value, 8 | 16 | 32 | 64) =>
+                    {
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+                strategy
+                    .create_miniblock_decompressor(encoding, &strategy)
+                    .map(|_| ())
+            }
             EncodingPosition::FixedPerValue => strategy
                 .create_fixed_per_value_decompressor(encoding)
                 .map(|_| ()),
@@ -253,60 +277,130 @@ fn validate_chunked_compression(
     validate_compressive_encoding(encoding, EncodingPosition::MiniBlock)
 }
 
-fn validate_page_layout(layout: &metadata::PageLayout) -> Result<()> {
-    use metadata::page_layout::Layout;
+fn validate_dense_planar_layout(layout: &pb23::PlanarLayout) -> Result<()> {
+    use pb23::{structural_plane::Codec as Structure, value_plane::Codec as Values};
 
-    match layout.layout.as_ref() {
-        Some(Layout::MiniBlockLayout(miniblock)) => {
-            if !miniblock.has_large_chunk {
-                return Err(Error::invalid_input_source(
-                    "Lance v2.3 miniblock pages require the u32 chunk grammar".into(),
-                ));
+    let structure = layout
+        .structure
+        .as_ref()
+        .and_then(|s| s.codec.as_ref())
+        .ok_or_else(|| Error::invalid_input("Planar page is missing structure"))?;
+    let Structure::Dense(dense) = structure else {
+        return Err(Error::invalid_input("Expected dense planar structure"));
+    };
+    if dense.layers.is_empty()
+        || dense
+            .layers
+            .iter()
+            .any(|&layer| metadata::RepDefLayer::try_from(layer).is_err() || layer == 0)
+    {
+        return Err(Error::invalid_input(
+            "Planar dense layers are empty or invalid",
+        ));
+    }
+    let values = layout
+        .values
+        .as_ref()
+        .and_then(|v| v.codec.as_ref())
+        .ok_or_else(|| Error::invalid_input("Planar page is missing values"))?;
+    match values {
+        Values::Chunked(values) => {
+            let levels = values
+                .levels
+                .as_ref()
+                .ok_or_else(|| Error::invalid_input("Planar page is missing dense chunk levels"))?;
+            if levels.repetition_index.is_some() {
+                let list_depth = dense
+                    .layers
+                    .iter()
+                    .filter(|&&layer| {
+                        lance_encoding::format::EncodingUtils::try_repdef_layer_to_def_interp(layer)
+                            .is_ok_and(|layer| layer.is_list())
+                    })
+                    .count();
+                let depth = levels.repetition_index_depth;
+                if levels.repetition.is_none()
+                    || depth == 0
+                    || depth > u32::from(u16::MAX)
+                    || depth as usize > list_depth
+                {
+                    return Err(Error::corrupt_file_named(
+                        "miniblock repetition index",
+                        format!(
+                            "packed index requires a repetition stream and a valid index depth, got depth={depth} for {list_depth} list layers"
+                        ),
+                    ));
+                }
             }
-            if let Some(rep) = miniblock.rep_compression.as_ref() {
+            if let Some(rep) = levels.repetition.as_ref() {
                 validate_compressive_encoding(rep, EncodingPosition::BufferBackedBlock)?;
             }
-            if let Some(def) = miniblock.def_compression.as_ref() {
+            if let Some(def) = levels.definition.as_ref() {
                 validate_compressive_encoding(def, EncodingPosition::BufferBackedBlock)?;
             }
+            let value_compression = values.compression.as_ref().ok_or_else(|| {
+                Error::invalid_input("Planar page is missing chunked value compression")
+            })?;
+            let dictionary = values
+                .dictionary
+                .as_ref()
+                .map(|d| d.encoding())
+                .transpose()?;
             validate_chunked_compression(
-                required(miniblock.value_compression.as_ref(), "miniblock values")?,
-                miniblock.num_buffers,
-                miniblock.dictionary.is_some() || miniblock.num_dictionary_items != 0,
+                value_compression,
+                values.num_buffers,
+                dictionary.is_some(),
             )?;
-            if let Some(dictionary) = miniblock.dictionary.as_ref() {
+            if let Some(dictionary) = dictionary {
                 validate_compressive_encoding(dictionary, EncodingPosition::BufferBackedBlock)?;
             }
-            if let Some(index) = miniblock.repetition_index.as_deref() {
+            if let Some(index) = levels.repetition_index.as_ref() {
                 validate_compressive_encoding(index, EncodingPosition::OptionalPayloadBlock)?;
             }
             Ok(())
         }
-        Some(Layout::FullZipLayout(fullzip)) => {
-            let bits_per_row = match required(fullzip.details.as_ref(), "full-zip details")? {
-                metadata::full_zip_layout::Details::BitsPerValue(bits) => Some(*bits),
-                metadata::full_zip_layout::Details::BitsPerOffset(_) => None,
-            };
-            validate_zipped_encoding(
-                required(fullzip.value_compression.as_ref(), "full-zip values")?,
-                bits_per_row,
-            )
-        }
-        Some(Layout::ConstantLayout(constant)) => {
-            if let Some(rep) = constant.rep_compression.as_ref() {
-                validate_compressive_encoding(rep, EncodingPosition::BufferBackedBlock)?;
+        Values::Zipped(values) => {
+            if values.levels.is_none() {
+                return Err(Error::invalid_input(
+                    "Planar page is missing dense zip levels",
+                ));
             }
-            if let Some(def) = constant.def_compression.as_ref() {
-                validate_compressive_encoding(def, EncodingPosition::BufferBackedBlock)?;
+            if u32::try_from(values.num_items).is_err() {
+                return Err(Error::invalid_input("Zipped item count exceeds u32"));
+            }
+            if u32::try_from(values.num_visible_items).is_err() {
+                return Err(Error::invalid_input("Zipped leaf count exceeds u32"));
+            }
+            validate_zipped_values(values)
+        }
+        Values::Constant(value) => {
+            if value.scalar.is_empty() || value.scalar.len() > 32 {
+                return Err(Error::invalid_input(
+                    "Planar constant scalar must contain 1..=32 bytes",
+                ));
+            }
+            if dense
+                .layers
+                .iter()
+                .any(|&layer| layer != metadata::RepDefLayer::RepdefAllValidItem as i32)
+            {
+                return Err(Error::invalid_input(
+                    "Dense constant requires trivial all-valid structure",
+                ));
             }
             Ok(())
         }
-        Some(Layout::BlobLayout(_)) => Err(Error::invalid_input(
-            "Blob v1 pages are not part of the Lance 2.3 grammar",
+        Values::Indexed(_) => Err(Error::invalid_input(
+            "Indexed values require sparse structure",
         )),
-        None => Err(Error::invalid_input_source(
-            "Lance v2.3 page is missing its page layout".into(),
-        )),
+        Values::None(_) => {
+            if dense.layers.as_slice() != [metadata::RepDefLayer::RepdefNullableItem as i32] {
+                return Err(Error::invalid_input(
+                    "Dense no-values requires a single null leaf layer",
+                ));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -351,7 +445,7 @@ fn validate_planar_layout(layout: &pb23::PlanarLayout) -> Result<()> {
             None => Err(Error::invalid_input("Planar page is missing values")),
         }
     } else {
-        validate_page_layout(&layout.dense_execution_layout()?)
+        validate_dense_planar_layout(layout)
     }
 }
 
@@ -371,6 +465,16 @@ fn validate_zipped_encoding(
     bits_per_row: Option<u32>,
 ) -> Result<()> {
     if let Some(bits) = bits_per_row {
+        if bits > 0
+            && bits.is_multiple_of(8)
+            && matches!(
+                encoding.compression.as_ref(),
+                Some(Compression::Flat(flat))
+                    if flat.bits_per_value == u64::from(bits) && flat.data.is_none()
+            )
+        {
+            return Ok(());
+        }
         let base = DefaultDecompressionStrategy::default();
         PlanarDecompressionStrategy::new(&base)
             .validate_fixed_zip_width(encoding, bits.into())
@@ -495,10 +599,7 @@ mod grammar_tests {
         encodings::physical::block::{CompressionConfig, CompressionScheme},
         format::EncodingUtils,
     };
-    use metadata::{
-        CompressiveEncoding, FullZipLayout, MiniBlockLayout, PageLayout,
-        compressive_encoding::Compression, page_layout::Layout,
-    };
+    use metadata::{CompressiveEncoding, compressive_encoding::Compression};
 
     fn flat(bits_per_value: u64) -> CompressiveEncoding {
         EncodingUtils::flat(bits_per_value, None)
@@ -685,17 +786,26 @@ mod grammar_tests {
         #[case] encoding: CompressiveEncoding,
         #[case] supported: bool,
     ) {
-        let layout = PageLayout {
-            layout: Some(Layout::MiniBlockLayout(MiniBlockLayout {
-                value_compression: Some(encoding),
-                has_large_chunk: true,
-                ..Default::default()
-            })),
+        let layout = pb23::PlanarLayout {
+            structure: Some(pb23::StructuralPlane {
+                codec: Some(pb23::structural_plane::Codec::Dense(pb23::DenseStructure {
+                    layers: vec![metadata::RepDefLayer::RepdefAllValidItem as i32],
+                })),
+            }),
+            values: Some(pb23::ValuePlane {
+                codec: Some(pb23::value_plane::Codec::Chunked(pb23::ChunkedValues {
+                    compression: Some(encoding),
+                    levels: Some(pb23::DenseChunkLevels::default()),
+                    num_buffers: 2,
+                    num_items: 1,
+                    ..Default::default()
+                })),
+            }),
         };
         if supported {
-            validate_page_layout(&layout).unwrap();
+            validate_planar_layout(&layout).unwrap();
         } else {
-            let error = validate_page_layout(&layout).unwrap_err();
+            let error = validate_planar_layout(&layout).unwrap_err();
             assert!(matches!(error, Error::InvalidInput { .. }));
             assert!(error.to_string().contains("generic block encoding"));
         }
@@ -738,18 +848,27 @@ mod grammar_tests {
     fn rejects_fullzip_dictionary_rle(#[case] is_variable: bool) {
         let dictionary =
             EncodingUtils::dictionary(EncodingUtils::rle(flat(32), flat(16)), flat(32), 1);
-        let layout = PageLayout {
-            layout: Some(Layout::FullZipLayout(FullZipLayout {
-                value_compression: Some(dictionary),
-                details: Some(if is_variable {
-                    metadata::full_zip_layout::Details::BitsPerOffset(32)
-                } else {
-                    metadata::full_zip_layout::Details::BitsPerValue(32)
-                }),
-                ..Default::default()
-            })),
+        let layout = pb23::PlanarLayout {
+            structure: Some(pb23::StructuralPlane {
+                codec: Some(pb23::structural_plane::Codec::Dense(pb23::DenseStructure {
+                    layers: vec![metadata::RepDefLayer::RepdefAllValidItem as i32],
+                })),
+            }),
+            values: Some(pb23::ValuePlane {
+                codec: Some(pb23::value_plane::Codec::Zipped(pb23::ZippedValues {
+                    compression: Some(dictionary),
+                    levels: Some(pb23::DenseZipLevels::default()),
+                    addressing: Some(if is_variable {
+                        pb23::zipped_values::Addressing::BitsPerOffset(32)
+                    } else {
+                        pb23::zipped_values::Addressing::BitsPerValue(32)
+                    }),
+                    num_items: 1,
+                    num_visible_items: 1,
+                })),
+            }),
         };
-        let error = validate_page_layout(&layout).unwrap_err();
+        let error = validate_planar_layout(&layout).unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert!(error.to_string().contains("dictionary is not supported"));
     }

@@ -44,6 +44,7 @@ async fn do_commit_detached_transaction(
         retry_timeout,
         ..
     } = options;
+    commit_handler.check_can_commit()?;
     ensure_can_write_manifest(&dataset.manifest)?;
     // Definitions are allocated against the version chain: a detached
     // manifest's ids and field-identity activation would be invisible to it.
@@ -207,6 +208,7 @@ async fn do_commit_detached_transaction(
 
         // Try to commit the manifest
         dataset.view().ensure_branch_exists().await?;
+        let mut submitted = false;
         let result = write_manifest_file_for_transaction(
             object_store,
             commit_handler,
@@ -221,6 +223,7 @@ async fn do_commit_detached_transaction(
             ManifestNamingScheme::V2,
             inline_tx.take(),
             transaction,
+            &mut submitted,
             may_change_schema,
             hooks,
         )
@@ -229,6 +232,11 @@ async fn do_commit_detached_transaction(
         match result {
             Ok(location) => {
                 return Ok((manifest, location));
+            }
+            Err(error) if !submitted => {
+                cleanup_transaction_file(object_store, &dataset.state.base, &transaction_file)
+                    .await;
+                return Err(error.into());
             }
             Err(CommitError::CommitConflict) => {
                 // Either an (extremely unlikely) random-version collision, or
@@ -239,6 +247,7 @@ async fn do_commit_detached_transaction(
                     commit_handler,
                     &dataset.state.base,
                     manifest.version,
+                    ManifestNamingScheme::V2,
                     transaction,
                     None,
                 )
@@ -250,8 +259,9 @@ async fn do_commit_detached_transaction(
                     } => {
                         return Ok((*committed_manifest, location));
                     }
-                    CommitOutcome::Foreign { .. } | CommitOutcome::Absent => {}
-                    CommitOutcome::Unknown => {
+                    CommitOutcome::Foreign { .. } if commit_handler.is_manifest_write_once() => {}
+                    CommitOutcome::Absent => {}
+                    CommitOutcome::Foreign { .. } | CommitOutcome::Unknown => {
                         return Err(Error::commit_status_unknown_source(
                             manifest.version,
                             "detached commit reported a conflict but the manifest could \
@@ -288,6 +298,7 @@ async fn do_commit_detached_transaction(
                     commit_handler,
                     &dataset.state.base,
                     manifest.version,
+                    ManifestNamingScheme::V2,
                     transaction,
                     None,
                 )
@@ -302,8 +313,9 @@ async fn do_commit_detached_transaction(
                         }
                         return Ok((*committed_manifest, location));
                     }
-                    CommitOutcome::Foreign { .. } | CommitOutcome::Absent => {}
-                    CommitOutcome::Unknown => {
+                    CommitOutcome::Foreign { .. } if commit_handler.is_manifest_write_once() => {}
+                    CommitOutcome::Absent => {}
+                    CommitOutcome::Foreign { .. } | CommitOutcome::Unknown => {
                         return Err(Error::commit_status_unknown_source(
                             manifest.version,
                             Box::new(err),

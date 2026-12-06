@@ -29,17 +29,17 @@ use futures::{FutureExt, future::BoxFuture};
 use lance_core::datatypes::format_field_path;
 use lance_core::memory::ObservedOperation;
 use lance_index::progress::{IndexBuildProgress, NoopIndexBuildProgress};
-use lance_index::{
-    IndexParams, IndexType, registry::plugin_name_from_details_url, scalar::CreatedIndex,
-};
+use lance_index::{IndexParams, IndexType, registry::plugin_name_from_details_url};
 use lance_index::{
     metrics::NoOpMetricsCollector,
     scalar::{
         LANCE_SCALAR_INDEX, ScalarIndexParams, index_files_to_table,
-        inverted::tokenizer::InvertedIndexParams, table_files_to_index,
+        inverted::tokenizer::InvertedIndexParams,
     },
 };
+use lance_io::object_store::ObjectStore;
 use lance_table::format::{IndexMetadata, list_index_files_with_sizes};
+use object_store::path::Path;
 use std::{collections::HashMap, future::IntoFuture, sync::Arc};
 use tracing::{Instrument, instrument, warn};
 use uuid::Uuid;
@@ -75,6 +75,36 @@ fn resolved_inverted_params(params: &ScalarIndexParams) -> Result<InvertedIndexP
 
 fn scalar_params_from_inverted(params: &InvertedIndexParams) -> Result<ScalarIndexParams> {
     Ok(ScalarIndexParams::new("inverted".to_string()).with_params(&params.to_training_json()?))
+}
+
+/// Owns fresh output directories until the build returns them or attempts publication.
+/// Caller-supplied UUIDs can be shared with another build and must never enter this list.
+/// Cleanup is awaited on returned errors, not on drop: cancelling a build can
+/// leave background writers running, so its files remain for dataset cleanup.
+struct IndexBuildCleanup {
+    store: Arc<ObjectStore>,
+    directories: Vec<Path>,
+}
+
+impl IndexBuildCleanup {
+    fn new(dataset: &Dataset) -> Self {
+        Self {
+            store: dataset.table_state.object_store.clone(),
+            directories: Vec::new(),
+        }
+    }
+
+    async fn cleanup(self) {
+        for directory in self.directories {
+            if let Err(error) = self.store.remove_dir_all(directory.clone()).await
+                && !error.is_not_found()
+            {
+                warn!(
+                    "Failed to remove index directory '{directory}' after a failed build: {error}"
+                );
+            }
+        }
+    }
 }
 
 pub struct CreateIndexBuilder<'a> {
@@ -211,9 +241,18 @@ impl<'a> CreateIndexBuilder<'a> {
         self
     }
 
+    /// Build an index without committing it. A successful result transfers its
+    /// files to the caller. On a returned build error, Lance makes a best-effort
+    /// attempt to remove directories whose UUIDs it generated for this call.
+    /// Caller-supplied UUIDs and cancelled builds remain for dataset cleanup.
     #[instrument(skip_all)]
     pub async fn execute_uncommitted(&mut self) -> Result<IndexMetadata> {
-        let (index_metadata, observed) = self.execute_uncommitted_impl().await?;
+        let mut cleanup = IndexBuildCleanup::new(self.dataset);
+        let result = self.execute_uncommitted_impl(&mut cleanup).await;
+        if result.is_err() {
+            cleanup.cleanup().await;
+        }
+        let (index_metadata, observed) = result?;
         observed.finish();
         Ok(index_metadata)
     }
@@ -221,9 +260,10 @@ impl<'a> CreateIndexBuilder<'a> {
     /// Builds the index and returns it with the memory observation of the
     /// build still open, so that a caller that commits the index can finish
     /// the observation once the commit has succeeded.
-    fn execute_uncommitted_impl(
-        &mut self,
-    ) -> BoxFuture<'_, Result<(IndexMetadata, ObservedBuild)>> {
+    fn execute_uncommitted_impl<'b>(
+        &'b mut self,
+        cleanup: &'b mut IndexBuildCleanup,
+    ) -> BoxFuture<'b, Result<(IndexMetadata, ObservedBuild)>> {
         async move {
         if self.columns.len() != 1 {
             return Err(Error::index(
@@ -452,6 +492,9 @@ impl<'a> CreateIndexBuilder<'a> {
         )?;
 
         let index_id = self.index_uuid.unwrap_or_else(Uuid::new_v4);
+        if self.index_uuid.is_none() {
+            cleanup.directories.push(self.dataset.indices_dir().join(index_id.to_string()));
+        }
         let mut output_index_uuid = index_id;
         let observed = self.observe_build(train)?;
         let progress = observed.progress();
@@ -518,7 +561,14 @@ impl<'a> CreateIndexBuilder<'a> {
                         fragments,
                         progress.clone(),
                     )
-                    .await?
+                    .await
+                    .map(|created| {
+                        (
+                            created.index_details,
+                            created.index_version,
+                            index_files_to_table(created.files),
+                        )
+                    })?
                 } else {
                     build_scalar_index(
                         self.dataset,
@@ -530,7 +580,14 @@ impl<'a> CreateIndexBuilder<'a> {
                         preprocessed_data,
                         progress.clone(),
                     )
-                    .await?
+                    .await
+                    .map(|created| {
+                        (
+                            created.index_details,
+                            created.index_version,
+                            index_files_to_table(created.files),
+                        )
+                    })?
                 }
             }
             (IndexType::Scalar, LANCE_SCALAR_INDEX) => {
@@ -558,7 +615,14 @@ impl<'a> CreateIndexBuilder<'a> {
                     None,
                     progress.clone(),
                 )
-                .await?
+                .await
+                .map(|created| {
+                    (
+                        created.index_details,
+                        created.index_version,
+                        index_files_to_table(created.files),
+                    )
+                })?
             }
             (IndexType::Inverted, _) => {
                 // Inverted index params.
@@ -577,7 +641,14 @@ impl<'a> CreateIndexBuilder<'a> {
                     None,
                     progress.clone(),
                 )
-                .await?
+                .await
+                .map(|created| {
+                    (
+                        created.index_details,
+                        created.index_version,
+                        index_files_to_table(created.files),
+                    )
+                })?
             }
             (
                 IndexType::Vector
@@ -662,11 +733,11 @@ impl<'a> CreateIndexBuilder<'a> {
                     .await?;
                     (files, None)
                 };
-                CreatedIndex {
-                    index_details: vector_index_details(vec_params, built_target),
+                (
+                    vector_index_details(vec_params, built_target),
                     index_version,
-                    files: table_files_to_index(files),
-                }
+                    files,
+                )
             }
             // Can't use if let Some(...) here because it's not stable yet.
             // TODO: fix after https://github.com/rust-lang/rust/issues/51114
@@ -701,11 +772,11 @@ impl<'a> CreateIndexBuilder<'a> {
                 let index_dir = self.dataset.indices_dir().join(index_id.to_string());
                 let files =
                     list_index_files_with_sizes(&self.dataset.table_state.object_store, &index_dir).await?;
-                CreatedIndex {
-                    index_details: vector_index_details_default(),
-                    index_version: self.index_type.version() as u32,
-                    files: table_files_to_index(files),
-                }
+                (
+                    vector_index_details_default(),
+                    self.index_type.version() as u32,
+                    files,
+                )
             }
             (IndexType::FragmentReuse, _) => {
                 return Err(Error::index(
@@ -719,13 +790,14 @@ impl<'a> CreateIndexBuilder<'a> {
             }
         };
 
+        let (created_index_details, created_index_version, created_index_files) = created_index;
         let index_metadata = IndexMetadata {
             uuid: output_index_uuid,
             name: index_name,
             fields: fields_with_dependencies(
                 self.dataset.schema(),
                 &[field.id],
-                &created_index.index_details,
+                &created_index_details,
             )?,
             covering_fields: vec![],
             dataset_version: self.dataset.manifest.version,
@@ -738,11 +810,11 @@ impl<'a> CreateIndexBuilder<'a> {
                 // Empty bitmap for untrained indices
                 Some(roaring::RoaringBitmap::new())
             },
-            index_details: Some(Arc::new(created_index.index_details)),
-            index_version: created_index.index_version as i32,
+            index_details: Some(Arc::new(created_index_details)),
+            index_version: created_index_version as i32,
             created_at: Some(chrono::Utc::now()),
             base_id: None,
-            files: Some(index_files_to_table(created_index.files)),
+            files: Some(created_index_files),
             clustering_id: None,
             metadata: Default::default(),
         };
@@ -755,18 +827,29 @@ impl<'a> CreateIndexBuilder<'a> {
 
     #[instrument(skip_all)]
     async fn execute(mut self) -> Result<IndexMetadata> {
+        let mut cleanup = IndexBuildCleanup::new(self.dataset);
+        let result = self.execute_impl(&mut cleanup).await;
+        if result.is_err() {
+            cleanup.cleanup().await;
+        }
+        result
+    }
+
+    async fn execute_impl(&mut self, cleanup: &mut IndexBuildCleanup) -> Result<IndexMetadata> {
         // Multi-segment FM-Index path: split whole-table builds into fragment groups.
         // Explicit fragment selections stay on the single-segment path.
         if self.fragments.is_none()
             && let Some(num_segments) = self.fmindex_num_segments()
             && num_segments > 1
         {
-            return self.execute_multi_segment_fmindex(num_segments).await;
+            return self
+                .execute_multi_segment_fmindex(num_segments, cleanup)
+                .await;
         }
 
         let caller_named_index_dir = self.index_uuid.is_some();
         let (new_idx, observed) = self
-            .execute_uncommitted_impl()
+            .execute_uncommitted_impl(cleanup)
             .instrument(tracing::info_span!("execute_uncommitted"))
             .await?;
         let index_uuid = new_idx.uuid;
@@ -791,6 +874,8 @@ impl<'a> CreateIndexBuilder<'a> {
         .build();
 
         // A caller-named directory may hold files written outside this call.
+        // Publication can succeed despite an error. The commit layer now owns cleanup.
+        cleanup.directories.clear();
         if caller_named_index_dir {
             self.dataset
                 .apply_commit(transaction, &Default::default(), &Default::default())
@@ -837,7 +922,11 @@ impl<'a> CreateIndexBuilder<'a> {
     }
 
     /// Build FM-Index with multiple segments, each covering a subset of fragments.
-    async fn execute_multi_segment_fmindex(&mut self, num_segments: u32) -> Result<IndexMetadata> {
+    async fn execute_multi_segment_fmindex(
+        &mut self,
+        num_segments: u32,
+        cleanup: &mut IndexBuildCleanup,
+    ) -> Result<IndexMetadata> {
         // Validate column count: same check as execute_uncommitted
         if self.columns.len() != 1 {
             return Err(Error::index(
@@ -913,6 +1002,9 @@ impl<'a> CreateIndexBuilder<'a> {
             .collect();
         if !train || all_fragment_ids.is_empty() {
             let segment_uuid = Uuid::new_v4();
+            cleanup
+                .directories
+                .push(self.dataset.indices_dir().join(segment_uuid.to_string()));
             let created_index = build_scalar_index(
                 self.dataset,
                 &column,
@@ -965,6 +1057,7 @@ impl<'a> CreateIndexBuilder<'a> {
             .transaction_properties(self.transaction_properties.clone())
             .build();
 
+            cleanup.directories.clear();
             self.dataset
                 .apply_commit_reclaiming_minted_index_dirs(
                     transaction,
@@ -997,6 +1090,9 @@ impl<'a> CreateIndexBuilder<'a> {
         for chunk in all_fragment_ids.chunks(chunk_size) {
             let fragment_ids = chunk.to_vec();
             let segment_uuid = Uuid::new_v4();
+            cleanup
+                .directories
+                .push(self.dataset.indices_dir().join(segment_uuid.to_string()));
             let created_index = build_scalar_index(
                 self.dataset,
                 &column,
@@ -1056,6 +1152,7 @@ impl<'a> CreateIndexBuilder<'a> {
         .transaction_properties(self.transaction_properties.clone())
         .build();
 
+        cleanup.directories.clear();
         self.dataset
             .apply_commit_reclaiming_minted_index_dirs(
                 transaction,
@@ -1253,7 +1350,7 @@ mod tests {
     use crate::dataset::{ColumnAlteration, WriteMode, WriteParams};
     use crate::index::{DatasetIndexExt, IndexScanStatisticsOptions, IndexSegment};
     use crate::utils::test::covering;
-    use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
+    use crate::utils::test::{DatagenExt, FailingProxyStore, FragmentCount, FragmentRowCount};
     use arrow::datatypes::{Float32Type, Int32Type, Int64Type};
     use arrow_array::cast::AsArray;
     use arrow_array::{
@@ -1276,13 +1373,17 @@ mod tests {
     use lance_index::vector::hnsw::builder::HnswBuildParams;
     use lance_index::vector::ivf::IvfBuildParams;
     use lance_index::vector::kmeans::{KMeansParams, train_kmeans};
+    use lance_io::object_store::WrappingObjectStore;
     use lance_linalg::distance::{DistanceType, MetricType};
     use roaring::RoaringBitmap;
     use rstest::rstest;
     use std::{
         collections::{BTreeSet, HashSet},
         ops::Bound,
-        sync::Arc,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
     };
     use tracing_subscriber::{Layer, layer::SubscriberExt};
     use uuid::Uuid;
@@ -1300,6 +1401,364 @@ mod tests {
             .unwrap()
             .into_iter()
             .collect()
+    }
+
+    #[derive(Debug)]
+    struct FailAfterStage {
+        stage: &'static str,
+        skip: usize,
+        completed: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl IndexBuildProgress for FailAfterStage {
+        async fn stage_start(&self, _: &str, _: Option<u64>, _: &str) -> Result<()> {
+            Ok(())
+        }
+
+        async fn stage_progress(&self, _: &str, _: u64) -> Result<()> {
+            Ok(())
+        }
+
+        async fn stage_complete(&self, stage: &str) -> Result<()> {
+            if stage == self.stage && self.completed.fetch_add(1, Ordering::SeqCst) == self.skip {
+                return Err(Error::io("injected failure after index write"));
+            }
+            Ok(())
+        }
+    }
+
+    #[rstest]
+    #[case::btree(IndexType::BTree, "write_btree_index")]
+    #[case::bitmap(IndexType::Bitmap, "write_bitmap_index")]
+    #[case::inverted(IndexType::Inverted, "write_metadata")]
+    #[case::fm(IndexType::Fm, "build_fmindex_partitions")]
+    #[case::minhash(IndexType::MinHashLsh, "compute_signatures")]
+    #[tokio::test]
+    async fn test_failed_index_build_cleanup(
+        #[case] index_type: IndexType,
+        #[case] stage: &'static str,
+        #[values(false, true)] uncommitted: bool,
+        #[values(false, true)] local: bool,
+    ) {
+        let tmp = TempStrDir::default();
+        let uri = if local { tmp.as_str() } else { "memory://" };
+        let batch = arrow_array::record_batch!(
+            ("id", Int32, [0, 1, 2, 3]),
+            ("text", Utf8, [Some("alpha"), None, Some("beta"), Some("")])
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            uri,
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.get_fragments().len(), 2);
+        let params = ScalarIndexParams::for_builtin(index_type.try_into().unwrap());
+        let original = dataset
+            .create_index_builder(&["text"], index_type, &params)
+            .name("text_idx".into())
+            .await
+            .unwrap();
+        let directories = index_dir_names(&dataset).await;
+        let version = dataset.version().version;
+        let progress = Arc::new(FailAfterStage {
+            stage,
+            skip: 0,
+            completed: AtomicUsize::new(0),
+        });
+        let mut builder = dataset
+            .create_index_builder(&["text"], index_type, &params)
+            .name("text_idx".into())
+            .replace(true)
+            .progress(progress.clone());
+        let error = if uncommitted {
+            builder.execute_uncommitted().await.unwrap_err()
+        } else {
+            builder.await.unwrap_err()
+        };
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("injected failure after index write"),
+            "{error}"
+        );
+        assert_eq!(progress.completed.load(Ordering::SeqCst), 1);
+        assert_eq!(dataset.version().version, version);
+        assert_eq!(index_dir_names(&dataset).await, directories);
+        assert_eq!(
+            dataset.load_indices_by_name("text_idx").await.unwrap()[0].uuid,
+            original.uuid
+        );
+        let result = dataset
+            .scan()
+            .filter("text = 'alpha'")
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(result["id"].as_primitive::<Int32Type>().values(), &[0]);
+    }
+
+    #[rstest]
+    #[case::empty(false, 0)]
+    #[case::first_segment(true, 0)]
+    #[case::second_segment(true, 1)]
+    #[tokio::test]
+    async fn test_failed_multi_segment_index_build_cleanup(
+        #[case] train: bool,
+        #[case] skip: usize,
+    ) {
+        let batches = RecordBatchIterator::new(
+            [Ok(create_text_batch(0, 2)), Ok(create_text_batch(2, 4))],
+            create_text_batch(0, 1).schema(),
+        );
+        let mut dataset = Dataset::write(
+            batches,
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let params = ScalarIndexParams::new("fm".into())
+            .with_params(&serde_json::json!({"num_segments": 2}));
+        let progress = Arc::new(FailAfterStage {
+            stage: "build_fmindex_partitions",
+            skip,
+            completed: AtomicUsize::new(0),
+        });
+        let error = dataset
+            .create_index_builder(&["text"], IndexType::Fm, &params)
+            .train(train)
+            .progress(progress.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("injected failure after index write"),
+            "{error}"
+        );
+        assert_eq!(progress.completed.load(Ordering::SeqCst), skip + 1);
+        assert!(index_dir_names(&dataset).await.is_empty());
+        assert!(dataset.load_indices().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_failed_index_build_keeps_caller_directory_and_allows_retry() {
+        let mut dataset = Dataset::write(
+            gen_batch()
+                .col("id", lance_datagen::array::step::<Int32Type>())
+                .into_reader_rows(4.into(), 1.into()),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        let uuid = Uuid::new_v4();
+        let directory = dataset.indices_dir().join(uuid.to_string());
+        let sentinel = directory.clone().join("other-worker");
+        dataset
+            .table_state
+            .object_store
+            .put(&sentinel, b"keep")
+            .await
+            .unwrap();
+        let params = ScalarIndexParams::default();
+        let progress = Arc::new(FailAfterStage {
+            stage: "write_btree_index",
+            skip: 0,
+            completed: AtomicUsize::new(0),
+        });
+        let mut builder = dataset
+            .create_index_builder(&["id"], IndexType::BTree, &params)
+            .index_uuid(uuid)
+            .name("retry_idx".into())
+            .progress(progress);
+        let error = builder.execute_uncommitted().await.unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("injected failure after index write"),
+            "{error}"
+        );
+        let staged = builder.execute_uncommitted().await.unwrap();
+        assert_eq!(staged.uuid, uuid);
+        assert_eq!(staged.name, "retry_idx");
+        assert!(
+            dataset
+                .table_state
+                .object_store
+                .exists(&sentinel)
+                .await
+                .unwrap()
+        );
+        for file in staged.files.as_ref().unwrap() {
+            assert!(
+                dataset
+                    .table_state
+                    .object_store
+                    .exists(&directory.clone().join(file.path.as_str()))
+                    .await
+                    .unwrap()
+            );
+        }
+        dataset
+            .commit_existing_index_segments("retry_idx", "id", vec![staged])
+            .await
+            .unwrap();
+        let result = dataset
+            .scan()
+            .filter("id = 2")
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(result["id"].as_primitive::<Int32Type>().values(), &[2]);
+    }
+
+    #[rstest]
+    #[case::partial_write(false)]
+    #[case::delete_error(true)]
+    #[tokio::test]
+    async fn test_failed_index_build_storage_cleanup(#[case] delete_error: bool) {
+        let dataset = Dataset::write(
+            gen_batch()
+                .col("id", lance_datagen::array::step::<Int32Type>())
+                .into_reader_rows(4.into(), 1.into()),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        let faults = Arc::new(FailingProxyStore::new());
+        if delete_error {
+            faults.fail_when("delete", "_indices/", "injected delete failure");
+        } else {
+            faults.fail_after_n("put", "_indices/", 1, "injected index write failure");
+        }
+        let mut dataset =
+            dataset.with_object_store_wrappers(vec![faults as Arc<dyn WrappingObjectStore>]);
+        let params = ScalarIndexParams::default();
+        let mut builder = dataset.create_index_builder(&["id"], IndexType::BTree, &params);
+        if delete_error {
+            builder = builder.progress(Arc::new(FailAfterStage {
+                stage: "write_btree_index",
+                skip: 0,
+                completed: AtomicUsize::new(0),
+            }));
+        }
+        let error = builder.await.unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        let expected = if delete_error {
+            "injected failure after index write"
+        } else {
+            "injected index write failure"
+        };
+        assert!(error.to_string().contains(expected), "{error}");
+        assert!(
+            !error.to_string().contains("injected delete failure"),
+            "{error}"
+        );
+        assert_eq!(index_dir_names(&dataset).await.is_empty(), !delete_error);
+        assert!(dataset.load_indices().await.unwrap().is_empty());
+    }
+
+    #[rstest]
+    #[case::whole_table(false)]
+    #[case::fragment(true)]
+    #[tokio::test]
+    async fn test_failed_vector_index_build_cleanup_and_retry(#[case] fragment: bool) {
+        let mut dataset = Dataset::write(
+            gen_batch()
+                .col("id", lance_datagen::array::step::<Int32Type>())
+                .col(
+                    "vector",
+                    lance_datagen::array::rand_vec::<Float32Type>(4.into()),
+                )
+                .into_reader_rows(8.into(), 1.into()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 4,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let centroids = FixedSizeListArray::try_new_from_values(
+            arrow_array::Float32Array::from(vec![0.0; 4]),
+            4,
+        )
+        .unwrap();
+        let params = VectorIndexParams::with_ivf_flat_params(
+            DistanceType::L2,
+            IvfBuildParams::try_with_centroids(1, Arc::new(centroids)).unwrap(),
+        );
+        let progress = Arc::new(FailAfterStage {
+            stage: "merge_partitions",
+            skip: 0,
+            completed: AtomicUsize::new(0),
+        });
+        let mut builder = dataset
+            .create_index_builder(&["vector"], IndexType::Vector, &params)
+            .name("vector_idx".into())
+            .progress(progress.clone());
+        if fragment {
+            builder = builder.fragments(vec![0]);
+        }
+        let error = builder.execute_uncommitted().await.unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("injected failure after index write"),
+            "{error}"
+        );
+        assert_eq!(progress.completed.load(Ordering::SeqCst), 1);
+        drop(builder);
+        assert!(index_dir_names(&dataset).await.is_empty());
+        dataset
+            .create_index_builder(&["vector"], IndexType::Vector, &params)
+            .name("vector_idx".into())
+            .await
+            .unwrap();
+        let all = dataset.scan().try_into_batch().await.unwrap();
+        let query = all["vector"].as_fixed_size_list().value(0);
+        let query = query.as_primitive::<Float32Type>();
+        let expected = dataset
+            .scan()
+            .nearest("vector", query, 3)
+            .unwrap()
+            .use_index(false)
+            .try_into_batch()
+            .await
+            .unwrap();
+        let actual = dataset
+            .scan()
+            .nearest("vector", query, 3)
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let expected_ids = expected["id"].as_primitive::<Int32Type>().values();
+        let actual_ids = actual["id"].as_primitive::<Int32Type>().values();
+        let recall = actual_ids
+            .iter()
+            .filter(|id| expected_ids.contains(id))
+            .count() as f64
+            / expected_ids.len() as f64;
+        assert_eq!(recall, 1.0, "IVF_FLAT with one partition should be exact");
     }
 
     #[test]

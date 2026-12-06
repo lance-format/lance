@@ -2663,6 +2663,41 @@ pub struct ZoneMapSeedWriter {
 }
 
 impl ZoneMapSeedWriter {
+    /// Whether configured seed collection covers columns of `data_type`.
+    ///
+    /// Must stay in step with the statistics `ZoneMapProcessor` computes:
+    /// every type listed here must be one it accepts.
+    pub fn supports(data_type: &DataType) -> bool {
+        matches!(
+            data_type,
+            DataType::Boolean
+                | DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::UInt8
+                | DataType::UInt16
+                | DataType::UInt32
+                | DataType::UInt64
+                | DataType::Float16
+                | DataType::Float32
+                | DataType::Float64
+                | DataType::Date32
+                | DataType::Date64
+                | DataType::Time32(_)
+                | DataType::Time64(_)
+                | DataType::Timestamp(_, _)
+                | DataType::Duration(_)
+                | DataType::Utf8
+                | DataType::LargeUtf8
+                | DataType::Binary
+                | DataType::LargeBinary
+                | DataType::FixedSizeBinary(_)
+                | DataType::Decimal128(_, _)
+                | DataType::Decimal256(_, _)
+        )
+    }
+
     /// Create a new `ZoneMapSeedWriter` for the given column.
     ///
     /// Defaults to [`ZoneMapSeedVersion::V1`]; call [`Self::with_version`] to

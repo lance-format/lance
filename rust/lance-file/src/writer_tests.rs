@@ -107,6 +107,61 @@ mod tests {
         versions::create_writer(version, object_writer, schema, options)
     }
 
+    #[rstest]
+    #[tokio::test]
+    async fn metadata_size_opens_current_file_in_one_read(
+        #[values(
+            ConcreteFileVersion::V2_0,
+            ConcreteFileVersion::V2_1,
+            ConcreteFileVersion::V2_2,
+            ConcreteFileVersion::V2_3
+        )]
+        version: ConcreteFileVersion,
+    ) {
+        let fs = FsFixture::default();
+        let num_columns = 128;
+        let arrow_schema = Arc::new(ArrowSchema::new(
+            (0..num_columns)
+                .map(|index| ArrowField::new(format!("value_{index}"), DataType::Int32, false))
+                .collect::<Vec<_>>(),
+        ));
+        let schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
+        let batch = RecordBatch::try_new(
+            arrow_schema,
+            (0..num_columns)
+                .map(|index| {
+                    Arc::new(Int32Array::from(vec![index, index + 1, index + 2])) as ArrayRef
+                })
+                .collect(),
+        )
+        .unwrap();
+        let mut writer = create_writer(
+            fs.object_store.create(&fs.tmp_path).await.unwrap(),
+            schema,
+            version,
+            FileWriterOptions::default(),
+        )
+        .unwrap();
+        writer.write_batch(&batch).await.unwrap();
+        let result = writer.finish_with_metadata_size().await.unwrap();
+        let summary = result.summary();
+        assert!(result.metadata_size_bytes().get() >= crate::reader::FOOTER_LEN as u64);
+        assert!(result.metadata_size_bytes().get() <= summary.size_bytes);
+
+        fs.object_store.io_stats_incremental();
+        let scheduler = fs
+            .scheduler
+            .open_file(&fs.tmp_path, &CachedFileSize::new(summary.size_bytes))
+            .await
+            .unwrap()
+            .with_metadata_read_size(result.metadata_size_bytes().get() as usize)
+            .unwrap();
+        let metadata = FileReader::read_all_metadata(&scheduler).await.unwrap();
+        let stats = fs.object_store.io_stats_incremental();
+        assert_eq!(metadata.num_rows, 3);
+        assert_eq!(stats.read_iops, 1);
+    }
+
     fn create_v2_1_writer_with_compression(
         object_writer: Box<dyn Writer>,
         schema: LanceSchema,
@@ -1960,8 +2015,11 @@ mod tests {
                 encoding.to_string(),
             )
         });
-        let tags_field = ArrowField::new("tags", tags.data_type().clone(), true)
-            .with_metadata(metadata.into_iter().collect());
+        let tags_field = ArrowField::new("tags", tags.data_type().clone(), true).with_metadata(
+            metadata
+                .into_iter()
+                .collect::<std::collections::HashMap<_, _>>(),
+        );
         let schema = Arc::new(ArrowSchema::new(vec![tags_field]));
         let batch = RecordBatch::try_new(schema.clone(), vec![tags]).unwrap();
         let fs = FsFixture::default();
@@ -3599,7 +3657,8 @@ mod tests {
     #[tokio::test]
     async fn test_v2_3_default_alp_auto_gate() {
         // With no ALP metadata, the v2.3 writer defaults to AlpMode::Auto: finite
-        // decimal floats pass the entropy gate, high-entropy floats stay flat.
+        // decimal floats pass the entropy gate, high-entropy floats stay flat, and
+        // run-heavy floats pick RLE instead of inflating 4-9x under ALP.
         use futures::TryStreamExt;
         use lance_encoding::decoder::FilterExpression;
         use lance_io::ReadBatchParams;
@@ -3607,6 +3666,7 @@ mod tests {
         let arrow_schema = Arc::new(ArrowSchema::new(vec![
             ArrowField::new("prices", DataType::Float64, false),
             ArrowField::new("random", DataType::Float64, false),
+            ArrowField::new("runs", DataType::Float32, false),
         ]));
         let lance_schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
 
@@ -3624,9 +3684,15 @@ mod tests {
                 .wrapping_add(1442695040888963407);
             ((state >> 11) as f64 * (2e12 / (1u64 << 53) as f64)) - 1e12
         }));
+        let runs =
+            arrow_array::Float32Array::from_iter_values((0..n).map(|i| match (i / 128) % 3 {
+                0 => 0.0_f32,
+                1 => 1.0_f32,
+                _ => -1.0_f32,
+            }));
         let batch = RecordBatch::try_new(
             arrow_schema.clone(),
-            vec![Arc::new(prices), Arc::new(random)],
+            vec![Arc::new(prices), Arc::new(random), Arc::new(runs.clone())],
         )
         .unwrap();
 
@@ -3661,6 +3727,8 @@ mod tests {
         let column_metadatas = &file_reader.metadata().column_metadatas;
         let prices_encoding = describe_encoding(&column_metadatas[0].pages[0]);
         let random_encoding = describe_encoding(&column_metadatas[1].pages[0]);
+        let runs_encoding = describe_encoding(&column_metadatas[2].pages[0]);
+        let runs_bytes: u64 = column_metadatas[2].pages[0].buffer_sizes.iter().sum();
         assert!(
             prices_encoding.contains("Alp"),
             "prices column should use ALP via the Auto gate, got: {prices_encoding}"
@@ -3669,12 +3737,20 @@ mod tests {
             !random_encoding.contains("Alp"),
             "random column should stay flat under the Auto gate, got: {random_encoding}"
         );
+        assert!(
+            runs_encoding.contains("Rle") && !runs_encoding.contains("Alp"),
+            "run-heavy float column should pick RLE over ALP under Auto, got: {runs_encoding}"
+        );
+        assert!(
+            runs_bytes < 1024,
+            "run-heavy float column should compress under 1 KiB with RLE, got {runs_bytes} bytes"
+        );
 
-        // Both columns must round-trip bitwise; this also exercises the reader.
+        // All columns must round-trip bitwise; this also exercises the reader.
         let projection = reader_projection_from_column_names(
             ConcreteFileVersion::V2_3,
             &lance_schema,
-            &["prices", "random"],
+            &["prices", "random", "runs"],
         )
         .unwrap();
         let batches: Vec<RecordBatch> = file_reader
@@ -3706,6 +3782,25 @@ mod tests {
             got_prices,
             (0..n)
                 .map(|i| (((i * 73) % 10000) as f64 / 100.0).to_bits())
+                .collect::<Vec<_>>()
+        );
+        let got_runs: Vec<u32> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(2)
+                    .as_any()
+                    .downcast_ref::<arrow_array::Float32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .map(|v| v.to_bits())
+            })
+            .collect();
+        assert_eq!(
+            got_runs,
+            runs.values()
+                .iter()
+                .map(|v| v.to_bits())
                 .collect::<Vec<_>>()
         );
     }

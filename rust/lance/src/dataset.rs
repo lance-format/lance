@@ -256,6 +256,7 @@ pub struct Dataset {
     pub refs: Refs,
     pub(crate) session: Arc<Session>,
     pub(crate) index_cache: Arc<DSIndexCache>,
+    pub(crate) opened_vector_indices: crate::index::loading::OpenedVectorIndexCache,
 }
 
 impl std::fmt::Debug for Dataset {
@@ -535,6 +536,7 @@ impl Dataset {
             refs,
             session,
             index_cache,
+            opened_vector_indices: Arc::default(),
         }
     }
 
@@ -587,6 +589,8 @@ impl Dataset {
     fn set_manifest(&mut self, manifest: Arc<Manifest>, manifest_location: ManifestLocation) {
         self.table_state
             .set_manifest(&mut self.manifest, manifest, manifest_location);
+        // Drop any cached live index references tied to the previous snapshot.
+        self.opened_vector_indices = Arc::default();
     }
 
     /// Check out the latest version of the branch.
@@ -2195,6 +2199,7 @@ impl Dataset {
         let commit_handler_replaced = config.commit_handler.is_some();
         if let Some(commit_handler) = config.commit_handler {
             ds.table_state.commit_handler = commit_handler;
+            ds.table_state.clear_loaded_index_metadata();
         }
         if accessor_replaced || config.block_size.is_some() || commit_handler_replaced {
             // Refs binds the primary store and commit handler when it is built.

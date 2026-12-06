@@ -91,6 +91,25 @@ enum MetadataMode {
 }
 
 impl FileFragment {
+    /// Keep a speculative tail read within byte backpressure; zero means unbounded.
+    fn read_fits_io_buffer(read_size: usize, io_buffer_size: u64) -> bool {
+        io_buffer_size == 0
+            || u64::try_from(read_size).is_ok_and(|read_size| read_size <= io_buffer_size)
+    }
+
+    /// Use a plausible persisted suffix to fetch full metadata in one scheduled read.
+    /// Invalid or over-budget hints preserve footer-directed loading as the fallback.
+    fn full_metadata_read_size(data_file: &DataFile, io_buffer_size: u64) -> Option<usize> {
+        let metadata_size = data_file.file_metadata_size_bytes?;
+        let file_size = data_file.file_size_bytes.get()?;
+        if metadata_size > file_size || metadata_size.get() < lance_file::reader::FOOTER_LEN as u64
+        {
+            return None;
+        }
+        let metadata_size = usize::try_from(metadata_size.get()).ok()?;
+        Self::read_fits_io_buffer(metadata_size, io_buffer_size).then_some(metadata_size)
+    }
+
     pub(crate) async fn open_reader(
         &self,
         data_file: &DataFile,
@@ -310,7 +329,8 @@ impl FileFragment {
             .clone()
             .or_else(|| self.table.state.file_reader_options.as_deref().cloned())
             .unwrap_or_default();
-        let file_scheduler = if file_reader_options.decoder_config.list_structure.is_empty() {
+        let standard_metadata_layout = file_reader_options.decoder_config.list_structure.is_empty();
+        let file_scheduler = if standard_metadata_layout {
             store_scheduler
                 .open_file_with_priority(&path, reader_priority as u64, &data_file.file_size_bytes)
                 .await?
@@ -334,6 +354,14 @@ impl FileFragment {
         let file_scheduler = match io_stats {
             Some(stats) => file_scheduler.with_io_stats(stats),
             None => file_scheduler,
+        };
+        let full_metadata_scheduler = if standard_metadata_layout {
+            Self::full_metadata_read_size(data_file, file_scheduler.io_buffer_size())
+                .map(|read_size| file_scheduler.with_metadata_read_size(read_size))
+                .transpose()?
+                .unwrap_or_else(|| file_scheduler.clone())
+        } else {
+            file_scheduler.clone()
         };
         let path = file_scheduler.reader().path().clone();
         let metadata_cache = self.table.state.metadata_cache.file_metadata_cache(&path);
@@ -364,7 +392,7 @@ impl FileFragment {
                 // Blob projections always open the reader with the full footer. A 2.2
                 // file reads it first, to see which of its blob columns keep the legacy
                 // layout.
-                let file_metadata = self.get_file_metadata(&file_scheduler).await?;
+                let file_metadata = self.get_file_metadata(&full_metadata_scheduler).await?;
                 let legacy_blobs = v2::legacy_blob_fields(
                     &schema_per_file,
                     &field_id_to_column_idx,
@@ -378,6 +406,8 @@ impl FileFragment {
                 )
             }
         };
+        // Narrow lazy projections on V2.1+ try indexed metadata first;
+        // unsupported or insufficiently selective cases fall back to full metadata.
         let prefer_indexed = metadata_mode == MetadataMode::LazyAllowed
             && reader_projection.column_indices.len().saturating_mul(4)
                 < data_file
@@ -427,7 +457,7 @@ impl FileFragment {
             || async {
                 let file_metadata = match blob_file_metadata {
                     Some(file_metadata) => file_metadata,
-                    None => self.get_file_metadata(&file_scheduler).await?,
+                    None => self.get_file_metadata(&full_metadata_scheduler).await?,
                 };
                 // The adapter reads with an explicit projection, so a whole-file base
                 // projection would only be built and dropped.
@@ -629,6 +659,68 @@ impl FileFragment {
             })
             .await?;
         Ok(metadata_index)
+    }
+}
+
+#[cfg(test)]
+mod metadata_hint_tests {
+    use std::num::NonZero;
+
+    use lance_file::version::ConcreteFileVersion;
+    use lance_table::format::DataFile;
+
+    use super::FileFragment;
+
+    fn data_file(file_size: Option<u64>, metadata_size: Option<u64>) -> DataFile {
+        let mut data_file = DataFile::new(
+            "data.lance",
+            vec![0],
+            vec![0],
+            ConcreteFileVersion::V2_1,
+            file_size.and_then(NonZero::new),
+            None,
+        );
+        data_file.file_metadata_size_bytes = metadata_size.and_then(NonZero::new);
+        data_file
+    }
+
+    #[test]
+    fn zero_io_buffer_allows_unbounded_metadata_reads() {
+        assert!(FileFragment::read_fits_io_buffer(usize::MAX, 0));
+        assert!(FileFragment::read_fits_io_buffer(1024, 1024));
+        assert!(!FileFragment::read_fits_io_buffer(1025, 1024));
+    }
+
+    #[test]
+    fn full_metadata_hint_requires_valid_bounded_suffix() {
+        let footer_len = lance_file::reader::FOOTER_LEN as u64;
+        let valid = data_file(Some(4096), Some(2048));
+        assert_eq!(
+            FileFragment::full_metadata_read_size(&valid, 2048),
+            Some(2048)
+        );
+        assert_eq!(FileFragment::full_metadata_read_size(&valid, 2047), None);
+        assert_eq!(FileFragment::full_metadata_read_size(&valid, 0), Some(2048));
+
+        assert_eq!(
+            FileFragment::full_metadata_read_size(&data_file(Some(4096), None), 4096),
+            None
+        );
+        assert_eq!(
+            FileFragment::full_metadata_read_size(&data_file(None, Some(2048)), 4096),
+            None
+        );
+        assert_eq!(
+            FileFragment::full_metadata_read_size(&data_file(Some(1024), Some(2048)), 4096),
+            None
+        );
+        assert_eq!(
+            FileFragment::full_metadata_read_size(
+                &data_file(Some(4096), Some(footer_len - 1)),
+                4096,
+            ),
+            None
+        );
     }
 }
 

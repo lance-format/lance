@@ -104,7 +104,10 @@ pub fn promote_legacy_blob_schema(schema: &Schema) -> Result<Schema> {
     Ok(schema)
 }
 
-pub(super) fn blob_write_comparison_schemas(
+/// Promote copies of the input and target schemas for comparison. For Blob v2
+/// writes, align equivalent input list tags to the target so projections from
+/// the target retain its existing list tags and field IDs.
+pub fn blob_write_comparison_schemas(
     input: &Schema,
     existing_schema: &Schema,
     write_version: ConcreteFileVersion,

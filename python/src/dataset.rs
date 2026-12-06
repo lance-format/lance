@@ -42,7 +42,7 @@ use tokio::sync::{Notify, oneshot};
 use uuid::Uuid;
 
 use lance::dataset::cleanup::{CleanupFileKind, CleanupPolicyBuilder, parse_cleanup_policy};
-use lance::dataset::refs::{Ref, TagContents};
+use lance::dataset::refs::{BranchLocation, Ref, TagContents};
 use lance::dataset::rowids::row_ids_to_row_addrs;
 use lance::dataset::scanner::{
     AggregateExpr, ColumnOrdering, DatasetRecordBatchStream, ExecutionStatsCallback, ExprFilter,
@@ -84,7 +84,7 @@ use lance_io::object_store::{
     LanceNamespaceStorageOptionsProvider, ObjectStoreParams, StorageOptionsAccessor,
 };
 use lance_linalg::distance::MetricType;
-use lance_table::format::{Fragment, IndexMetadata};
+use lance_table::format::{Fragment, IndexMetadata, Manifest, pb};
 use lance_table::io::commit::CommitHandler;
 use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
 use lance_table::transaction::resolve_arrow_field_ids;
@@ -140,6 +140,18 @@ const INDEX_PROGRESS_QUEUE_SIZE: usize = 1024;
 type PyBlobBytes = Option<Py<PyBytes>>;
 type PyReadBlob = (u64, PyBlobBytes);
 type PyReadBlobRange = (usize, u64, PyBlobBytes);
+
+/// The table root of a dataset opened at `uri`. A branch dataset is reopened at
+/// its branch uri, so the branch recorded in the serialized manifest is stripped.
+fn table_root_uri(uri: &str, manifest: Option<&[u8]>) -> PyResult<String> {
+    let Some(bytes) = manifest else {
+        return Ok(uri.to_string());
+    };
+    let manifest = <pb::Manifest as prost::Message>::decode(bytes)
+        .map_err(|e| PyValueError::new_err(e.to_string()))
+        .and_then(|m| Manifest::try_from(m).infer_error())?;
+    BranchLocation::root_uri(uri, manifest.branch.as_deref()).infer_error()
+}
 
 fn read_blobs_to_python(py: Python<'_>, blobs: Vec<lance::dataset::ReadBlob>) -> Vec<PyReadBlob> {
     blobs
@@ -785,10 +797,13 @@ impl Dataset {
             if namespace_client_managed_versioning {
                 // The store derives the branch a request targets from the base
                 // path it is handed, resolved against the table root.
+                // A pickled branch dataset reopens at its branch uri; the store
+                // must be rooted at the table root to target the right branch.
+                let table_uri = table_root_uri(&uri, manifest)?;
                 let external_store = LanceNamespaceExternalManifestStore::for_table_uri(
                     ns_client,
                     tid.clone(),
-                    &uri,
+                    &table_uri,
                 )
                 .infer_error()?;
                 let commit_handler: Arc<dyn CommitHandler> =
@@ -2434,6 +2449,14 @@ impl Dataset {
         let mut new_self = self.ds.as_ref().clone();
         rt().block_on(None, new_self.restore())?
             .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+        self.ds = Arc::new(new_self);
+        Ok(())
+    }
+
+    fn restore_from(&mut self, expected_latest_version: u64) -> PyResult<()> {
+        let mut new_self = self.ds.as_ref().clone();
+        rt().block_on(None, new_self.restore_from(expected_latest_version))?
+            .infer_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }

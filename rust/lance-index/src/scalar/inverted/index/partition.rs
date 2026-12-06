@@ -908,15 +908,21 @@ impl InvertedPartition {
         index_cache: &LanceCache,
         token_set_format: TokenSetFormat,
     ) -> Result<Self> {
-        let token_file = store.open_index_file(token_path).await?;
-        let tokens = TokenSet::load(token_file, token_set_format).await?;
-        let invert_list_file = store.open_index_file(posting_path).await?;
-        let mut inverted_list = PostingListReader::try_new(invert_list_file, index_cache).await?;
-        let docs_path = docs_path.to_string();
-        let docs_reader = store.open_index_file(&docs_path).await?;
+        let docs_path_owned = docs_path.to_string();
+        let (tokens, mut inverted_list, docs_reader) = tokio::try_join!(
+            async {
+                let token_file = store.open_index_file(token_path).await?;
+                TokenSet::load(token_file, token_set_format).await
+            },
+            async {
+                let invert_list_file = store.open_index_file(posting_path).await?;
+                PostingListReader::try_new(invert_list_file, index_cache).await
+            },
+            store.open_index_file(&docs_path_owned),
+        )?;
         let docs = PartitionDocuments::try_new(
             store.clone(),
-            docs_path,
+            docs_path_owned,
             id,
             WeakLanceCache::from(index_cache),
             docs_reader.as_ref(),
@@ -946,12 +952,20 @@ impl InvertedPartition {
         token_set_format: TokenSetFormat,
     ) -> Result<Self> {
         lance_index_core::remapping::check_batch_remapping_entry()?;
-        let token_file = store.open_index_file(&token_file_path(id)).await?;
-        let tokens = TokenSet::load(token_file, token_set_format).await?;
-        let invert_list_file = store.open_index_file(&posting_file_path(id)).await?;
-        let mut inverted_list = PostingListReader::try_new(invert_list_file, index_cache).await?;
+        let token_path = token_file_path(id);
+        let posting_path = posting_file_path(id);
         let docs_path = doc_file_path(id);
-        let docs_reader = store.open_index_file(&docs_path).await?;
+        let (tokens, mut inverted_list, docs_reader) = tokio::try_join!(
+            async {
+                let token_file = store.open_index_file(&token_path).await?;
+                TokenSet::load(token_file, token_set_format).await
+            },
+            async {
+                let invert_list_file = store.open_index_file(&posting_path).await?;
+                PostingListReader::try_new(invert_list_file, index_cache).await
+            },
+            store.open_index_file(&docs_path),
+        )?;
         let docs = PartitionDocuments::try_new_with_remapping(
             store.clone(),
             docs_path,
@@ -1774,9 +1788,43 @@ pub(super) struct FetchedPostings {
 }
 
 impl FetchedPostings {
+    /// Fast O(1) byte-weight estimate for scoring-batch scheduling, avoiding
+    /// per-partition `deepsize::Context` `HashSet` allocations on warm queries.
+    pub(super) fn approx_retained_bytes(&self) -> usize {
+        self.postings
+            .iter()
+            .fold(0usize, |total, (_, _, _, posting)| {
+                let bytes = match posting {
+                    PostingList::Plain(posting) => posting.row_ids.len().saturating_mul(12),
+                    PostingList::Compressed(posting) => {
+                        let positions = match &posting.positions {
+                            Some(CompressedPositionStorage::LegacyPerDoc(positions)) => {
+                                positions.get_buffer_memory_size()
+                            }
+                            Some(CompressedPositionStorage::SharedStream(positions)) => {
+                                positions.size()
+                            }
+                            None => 0,
+                        };
+                        let impacts = posting
+                            .impacts
+                            .as_ref()
+                            .map_or(0, |impacts| impacts.entries().get_buffer_memory_size());
+                        posting
+                            .blocks
+                            .get_buffer_memory_size()
+                            .saturating_add(positions)
+                            .saturating_add(impacts)
+                    }
+                };
+                total.saturating_add(bytes)
+            })
+    }
+
     /// Approximate the cache-backed payload held until this partition is scored.
     /// Group slices can retain whole Arrow allocations. Shared position streams
     /// already track the capacity accepted by their ownership checks.
+    #[cfg(test)]
     pub(super) fn retained_bytes(&self) -> usize {
         let mut context = lance_core::deepsize::Context::default();
         self.postings

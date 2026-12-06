@@ -219,19 +219,29 @@ pub(super) async fn open_fts_segments(
 /// every fragment any segment of the index could answer from; this uses the
 /// dataset's whole current fragment set rather than tracking each query's
 /// narrower per-segment union.
-pub(super) async fn fts_row_addr_to_row_id(
+/// Whether FTS results in `address_domain` must be translated from physical
+/// row addresses to stable row IDs before returning.
+pub(super) fn fts_needs_row_addr_translation(dataset: &Dataset, address_domain: bool) -> bool {
+    dataset.manifest.uses_stable_row_ids() && address_domain
+}
+
+/// Build the `row_addr -> row_id` lookup table lazily for ONLY the fragments
+/// present in `row_addrs`, avoiding loading every fragment's `row_id_sequence`
+/// and `deletion_vector` on every bounded FTS query.
+pub(super) async fn fts_row_addr_to_row_id_for_addrs(
     dataset: &Dataset,
     address_domain: bool,
+    row_addrs: impl IntoIterator<Item = u64>,
 ) -> Result<Option<Arc<RowAddrToRowId>>> {
-    if !dataset.manifest.uses_stable_row_ids() || !address_domain {
+    if !fts_needs_row_addr_translation(dataset, address_domain) {
         return Ok(None);
     }
-    let fragment_ids = dataset
-        .manifest
-        .fragments
-        .iter()
-        .map(|fragment| fragment.id as u32)
-        .collect::<Vec<_>>();
+    let mut fragment_ids: Vec<u32> = row_addrs
+        .into_iter()
+        .map(|addr| lance_core::utils::address::RowAddress::from(addr).fragment_id())
+        .collect();
+    fragment_ids.sort_unstable();
+    fragment_ids.dedup();
     let lookup = live_row_addr_to_row_id_lookup(dataset, fragment_ids).await?;
     Ok(Some(Arc::new(lookup)))
 }
@@ -505,6 +515,36 @@ pub(super) async fn search_prepared_segments(
     initial_score_floor: Option<f32>,
     unordered_results: bool,
 ) -> Result<Vec<ScoredDoc>> {
+    if indices.len() == 1 {
+        let index = &indices[0];
+        let mut documents = if let Some(initial_score_floor) = initial_score_floor {
+            index
+                .bm25_search_prepared_documents_with_score_floor(
+                    prepared.query.clone(),
+                    prepared.params.clone(),
+                    prepared.operator,
+                    pre_filter,
+                    metrics,
+                    initial_score_floor,
+                )
+                .await?
+        } else {
+            index
+                .bm25_search_prepared_documents(
+                    prepared.query.clone(),
+                    prepared.params.clone(),
+                    prepared.operator,
+                    pre_filter,
+                    metrics,
+                )
+                .await?
+        };
+        if let Some(limit) = prepared.params.limit {
+            documents.truncate(limit);
+        }
+        return Ok(documents);
+    }
+
     let limit = prepared.params.limit.unwrap_or(usize::MAX);
     let mut candidates = std::collections::BinaryHeap::new();
     let searches = indices
@@ -576,6 +616,38 @@ pub(super) async fn search_segments(
     base_scorer: Arc<MemBM25Scorer>,
     initial_score_floor: Option<f32>,
 ) -> Result<Vec<ScoredDoc>> {
+    if indices.len() == 1 {
+        let index = &indices[0];
+        let mut documents = if let Some(initial_score_floor) = initial_score_floor {
+            index
+                .bm25_search_documents_with_score_floor(
+                    tokens,
+                    params.clone(),
+                    operator,
+                    pre_filter,
+                    metrics,
+                    Some(base_scorer.as_ref()),
+                    initial_score_floor,
+                )
+                .await?
+        } else {
+            index
+                .bm25_search_documents(
+                    tokens,
+                    params.clone(),
+                    operator,
+                    pre_filter,
+                    metrics,
+                    Some(base_scorer.as_ref()),
+                )
+                .await?
+        };
+        if let Some(limit) = params.limit {
+            documents.truncate(limit);
+        }
+        return Ok(documents);
+    }
+
     let limit = params.limit.unwrap_or(usize::MAX);
     let mut candidates = std::collections::BinaryHeap::new();
     let searches = indices

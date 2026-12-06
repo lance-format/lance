@@ -3,6 +3,7 @@
 
 //! JSON support for Apache Arrow.
 
+use std::borrow::Cow;
 use std::convert::TryFrom;
 use std::sync::Arc;
 
@@ -14,8 +15,8 @@ use arrow_array::{
 };
 use arrow_buffer::OffsetBuffer;
 use arrow_schema::{ArrowError, DataType, Field as ArrowField, Fields, Schema};
-use lance_jsonb::OwnedJsonb;
 use lance_jsonb::jsonpath::{JsonPath, Selector};
+use lance_jsonb::{OwnedJsonb, RawJsonb};
 
 use crate::ARROW_EXT_NAME_KEY;
 
@@ -422,22 +423,84 @@ fn decode_json_value(jsonb_bytes: &[u8]) -> std::result::Result<String, lance_js
     if jsonb_bytes.is_empty() {
         return Ok("null".to_string());
     }
-    match lance_jsonb::RawJsonb::new(jsonb_bytes).try_to_string() {
+    match RawJsonb::new(jsonb_bytes).try_to_string() {
         Ok(text) => Ok(text),
-        Err(error) => decode_json_text(jsonb_bytes).ok_or(error),
+        Err(error) => decode_json_text(jsonb_bytes)
+            .map(str::to_owned)
+            .ok_or(error),
     }
 }
 
-/// The bytes as a JSON document stored as text, if they are one.
-fn decode_json_text(bytes: &[u8]) -> Option<String> {
+/// The bytes as a single, complete JSON document stored as text, if they are one.
+fn decode_json_text(bytes: &[u8]) -> Option<&str> {
     let text = std::str::from_utf8(bytes).ok()?;
     serde_json::from_str::<serde::de::IgnoredAny>(text).ok()?;
-    Some(text.to_string())
+    Some(text)
 }
 
-/// Decode JSONB bytes to a JSON string, or an error when the bytes are neither
-/// JSONB nor a complete JSON document. Documents nested 128 levels or deeper
-/// are not accepted.
+/// Encode a complete JSON document already checked by the text reader.
+fn encode_stored_json_text(text: &str) -> Result<Vec<u8>, ArrowError> {
+    // The renderer returns the original text. Only conversion needs a limit
+    // because the JSONB parser and encoder recurse through the document.
+    const MAX_DEPTH: usize = 127;
+    let mut depth = 0;
+    let mut in_string = false;
+    let mut iter = text.bytes();
+    while let Some(byte) = iter.next() {
+        match byte {
+            b'\\' if in_string => {
+                iter.next();
+            }
+            b'"' => in_string = !in_string,
+            b'{' | b'[' if !in_string => {
+                depth += 1;
+                if depth > MAX_DEPTH {
+                    return Err(ArrowError::InvalidArgumentError(format!(
+                        "Stored JSON text exceeds the maximum JSONB conversion depth of {MAX_DEPTH}"
+                    )));
+                }
+            }
+            b'}' | b']' if !in_string => depth -= 1,
+            _ => {}
+        }
+    }
+    lance_jsonb::parse_value(text.as_bytes())
+        .map(|value| value.to_vec())
+        .map_err(|error| ArrowError::InvalidArgumentError(format!("Invalid JSON value: {error}")))
+}
+
+/// Read a stored Lance JSON value as JSONB.
+///
+/// JSONB is borrowed after checking its root framing. Callers decode the
+/// payloads they need. A complete JSON document stored as text is encoded as
+/// JSONB, and empty bytes represent JSON null.
+///
+/// Returns an error if the input has neither JSONB framing nor convertible
+/// JSON text. Text conversion supports up to 127 levels of nesting.
+///
+/// ```
+/// use lance_arrow::json::{normalize_jsonb, try_decode_json};
+///
+/// let bytes = normalize_jsonb(br#"{"n": 1}"#).unwrap();
+/// assert_eq!(try_decode_json(&bytes).unwrap(), r#"{"n":1}"#);
+/// ```
+pub fn normalize_jsonb(bytes: &[u8]) -> Result<Cow<'_, [u8]>, ArrowError> {
+    if bytes.is_empty() {
+        return Ok(Cow::Owned(lance_jsonb::Value::Null.to_vec()));
+    }
+    match RawJsonb::new(bytes).check_root_header() {
+        Ok(()) => Ok(Cow::Borrowed(bytes)),
+        Err(error) => {
+            let text = decode_json_text(bytes).ok_or_else(|| {
+                ArrowError::InvalidArgumentError(format!("Invalid JSON value: {error}"))
+            })?;
+            encode_stored_json_text(text).map(Cow::Owned)
+        }
+    }
+}
+
+/// Decode stored JSONB to a JSON string or return complete JSON text unchanged.
+/// Returns an error for bytes in neither format.
 pub fn try_decode_json(jsonb_bytes: &[u8]) -> Result<String, ArrowError> {
     decode_json_value(jsonb_bytes)
         .map_err(|e| ArrowError::InvalidArgumentError(format!("Invalid JSON value: {e}")))
@@ -449,36 +512,39 @@ pub fn parse_json_path(path: &str) -> Result<JsonPath<'_>, ArrowError> {
         .map_err(|e| ArrowError::InvalidArgumentError(format!("Invalid JSONPath '{path}': {e}")))
 }
 
-/// Select the value at `path` in a JSONB value.
+/// Select the value at `path` in a stored Lance JSON value.
 ///
 /// A path matching several values selects them together as one JSON array,
 /// so no match is silently dropped.
 pub fn select_json_path(
-    jsonb_bytes: &[u8],
+    bytes: &[u8],
     path: &JsonPath<'_>,
 ) -> Result<Option<OwnedJsonb>, ArrowError> {
-    Selector::new(lance_jsonb::RawJsonb::new(jsonb_bytes))
+    let jsonb = normalize_jsonb(bytes)?;
+    Selector::new(RawJsonb::new(&jsonb))
         .select_value(path)
         .map_err(|e| {
             ArrowError::InvalidArgumentError(format!("Failed to select JSONPath {path}: {e}"))
         })
 }
 
-/// Whether `path` matches any value in a JSONB value.
-pub fn json_path_exists(jsonb_bytes: &[u8], path: &JsonPath<'_>) -> Result<bool, ArrowError> {
-    Selector::new(lance_jsonb::RawJsonb::new(jsonb_bytes))
+/// Whether `path` matches any value in a stored Lance JSON value.
+pub fn json_path_exists(bytes: &[u8], path: &JsonPath<'_>) -> Result<bool, ArrowError> {
+    let jsonb = normalize_jsonb(bytes)?;
+    Selector::new(RawJsonb::new(&jsonb))
         .exists(path)
         .map_err(|e| {
             ArrowError::InvalidArgumentError(format!("Failed to match JSONPath {path}: {e}"))
         })
 }
 
-/// Select every value matched by `path` in a JSONB value.
+/// Select every value matched by `path` in a stored Lance JSON value.
 pub fn select_json_path_values(
-    jsonb_bytes: &[u8],
+    bytes: &[u8],
     path: &JsonPath<'_>,
 ) -> Result<Vec<OwnedJsonb>, ArrowError> {
-    Selector::new(lance_jsonb::RawJsonb::new(jsonb_bytes))
+    let jsonb = normalize_jsonb(bytes)?;
+    Selector::new(RawJsonb::new(&jsonb))
         .select_values(path)
         .map_err(|e| {
             ArrowError::InvalidArgumentError(format!("Failed to select JSONPath {path}: {e}"))
@@ -1714,13 +1780,10 @@ mod tests {
     }
 
     fn arrow_json_field(name: &str, data_type: DataType) -> ArrowField {
-        ArrowField::new(name, data_type, true).with_metadata(
-            [(
-                ARROW_EXT_NAME_KEY.to_string(),
-                ARROW_JSON_EXT_NAME.to_string(),
-            )]
-            .into(),
-        )
+        ArrowField::new(name, data_type, true).with_metadata(std::collections::HashMap::from([(
+            ARROW_EXT_NAME_KEY.to_string(),
+            ARROW_JSON_EXT_NAME.to_string(),
+        )]))
     }
 
     fn single_column_batch(field: ArrowField, column: ArrayRef) -> RecordBatch {
@@ -2015,8 +2078,8 @@ mod tests {
         // unchanged; this is what earlier writers put in a `lance.json` column.
         assert_eq!(try_decode_json(br#"{"key": 1}"#).unwrap(), r#"{"key": 1}"#);
         assert_eq!(try_decode_json(b"[1, 2]").unwrap(), "[1, 2]");
-        // A leading `"` or digit falls in the JSONB scalar tag range, so these
-        // must be recognized as text before the JSONB decoder sees them.
+        // A leading `"` or digit falls in the JSONB scalar tag range, but
+        // neither forms a valid scalar header.
         assert_eq!(
             try_decode_json(br#""2024-01-01""#).unwrap(),
             r#""2024-01-01""#
@@ -2043,12 +2106,85 @@ mod tests {
         assert_eq!(decode_json_lossy(&random), "\u{FFFD}\u{FFFD}\u{0}");
     }
 
+    #[test]
+    fn test_normalize_jsonb() {
+        // Valid JSONB is borrowed unchanged: the fast path readers rely on.
+        let jsonb = encode_json(r#"{"key": "value"}"#).unwrap();
+        match normalize_jsonb(&jsonb) {
+            Ok(Cow::Borrowed(bytes)) => assert_eq!(bytes, &jsonb[..]),
+            _ => panic!("valid JSONB must be borrowed"),
+        }
+
+        // A complete JSON document stored as text is encoded to the JSONB
+        // the same document encodes to, and round-trips through
+        // `try_decode_json` as the document itself.
+        let normalized = normalize_jsonb(br#"{"key": 1}"#).unwrap();
+        assert_eq!(
+            normalized.as_ref(),
+            &encode_json(r#"{"key": 1}"#).unwrap()[..]
+        );
+        assert_eq!(try_decode_json(&normalized).unwrap(), r#"{"key":1}"#);
+        assert_eq!(
+            normalize_jsonb(b"[1, 2]").unwrap().as_ref(),
+            &encode_json("[1, 2]").unwrap()[..]
+        );
+        // A document whose bytes land in the JSONB scalar header range
+        // (leading `"` or digit) normalizes as the document, not a boolean.
+        assert_eq!(
+            normalize_jsonb(b"12345678").unwrap().as_ref(),
+            &encode_json("12345678").unwrap()[..]
+        );
+
+        // Empty bytes are a blank row: JSON null.
+        let null = normalize_jsonb(b"").unwrap();
+        assert_eq!(try_decode_json(&null).unwrap(), "null");
+
+        // Nesting limits protect recursive conversion. Brackets and escaped
+        // quotes inside strings do not count as containers.
+        let string_value = format!(r#""\"{}""#, "[".repeat(128));
+        assert!(normalize_jsonb(string_value.as_bytes()).is_ok());
+        let nested = format!("{}0{}", "[".repeat(128), "]".repeat(128));
+        let error = normalize_jsonb(nested.as_bytes()).unwrap_err();
+        assert!(
+            matches!(&error, ArrowError::InvalidArgumentError(message) if message.contains("maximum JSONB conversion depth of 127")),
+            "{error}"
+        );
+
+        // Text that is not a complete JSON document is an error.
+        for invalid in [br#"{"key": 1"#.as_slice(), b"not json".as_slice()] {
+            let error = normalize_jsonb(invalid).unwrap_err();
+            assert!(
+                matches!(error, ArrowError::InvalidArgumentError(_)),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_select_json_path_skips_unselected_payload() {
+        let mut jsonb = encode_json(r#"{"a":1,"z":{"label":"x"}}"#).unwrap();
+        assert_eq!(jsonb.last(), Some(&b'x'));
+        *jsonb.last_mut().unwrap() = 0xff;
+
+        let path = parse_json_path("$.a").unwrap();
+        let value = select_json_path(&jsonb, &path).unwrap().unwrap();
+        assert_eq!(value.to_string(), "1");
+
+        let bad_path = parse_json_path("$.z.label").unwrap();
+        let error = select_json_path(&jsonb, &bad_path).unwrap_err();
+        assert!(
+            matches!(&error, ArrowError::InvalidArgumentError(message) if message.contains("InvalidUtf8")),
+            "{error}"
+        );
+    }
+
     /// A `lance.json` column that holds JSON text, as writers before the
     /// column was documented as JSONB produced, reads back as that text.
     /// Incomplete JSON still fails.
     #[test]
     fn test_convert_lance_json_to_arrow_reads_json_text() {
         let jsonb = encode_json(r#"{"a":1}"#).unwrap();
+        let deep_text = format!(" {}0{}\n", "[".repeat(256), "]".repeat(256));
         let batch_of = |values: Vec<Option<&[u8]>>| {
             let schema = Arc::new(Schema::new(vec![json_field("j", true)]));
             RecordBatch::try_new(
@@ -2064,6 +2200,8 @@ mod tests {
             Some(b"[1, 2]"),
             Some(br#""2024-01-01""#),
             Some(&[]),
+            Some(deep_text.as_bytes()),
+            None,
         ]))
         .unwrap();
         let texts = converted.column(0).as_string::<i32>();
@@ -2072,6 +2210,8 @@ mod tests {
         assert_eq!(texts.value(2), "[1, 2]");
         assert_eq!(texts.value(3), r#""2024-01-01""#);
         assert_eq!(texts.value(4), "null");
+        assert_eq!(texts.value(5), deep_text);
+        assert!(texts.is_null(6));
 
         // Text that is not a complete JSON document keeps failing.
         let err = convert_lance_json_to_arrow(&batch_of(vec![Some(br#"{"b": 2"#)])).unwrap_err();
