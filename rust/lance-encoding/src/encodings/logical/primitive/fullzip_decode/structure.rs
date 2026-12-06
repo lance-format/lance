@@ -604,7 +604,7 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::dense_narrow(256, 1, true)]
+    #[case::narrow_runs(256, 1, true)]
     #[case::sparse_narrow(256, 5, false)]
     #[case::dense_wide(4096, 1, false)]
     #[tokio::test]
@@ -616,13 +616,27 @@ mod tests {
         let rows = 520;
         let data_start = 32;
         let stride = payload_bytes + 1;
+        let control_offset = |row: u64| (data_start + row as usize * stride) as u64;
+        let ranges = if row_step == 1 {
+            vec![1..300, 310..rows as u64]
+        } else {
+            (1..rows as u64)
+                .step_by(row_step)
+                .map(|row| row..row + 1)
+                .collect()
+        };
+        let selected = ranges.iter().cloned().flatten();
         let mut bytes = vec![0xa5; data_start + rows * stride];
         for row in 0..rows {
-            bytes[data_start + row * stride] = u8::from(row % 3 == 1);
+            bytes[control_offset(row as u64) as usize] = u8::from(row % 3 == 1);
         }
         let io = Arc::new(GuardIo {
             bytes: Bytes::from(bytes),
-            payloads: Vec::new(),
+            payloads: if should_group {
+                std::iter::once(control_offset(300)..control_offset(310)).collect()
+            } else {
+                Vec::new()
+            },
             reads: Mutex::default(),
         });
         let io_dyn: Arc<dyn EncodingsIo> = io.clone();
@@ -659,18 +673,7 @@ mod tests {
             structural_projection: Some(projection.clone()),
             structural_cache: Some(Arc::new(LanceCache::with_capacity(1024 * 1024))),
         };
-        let ranges = if row_step == 1 {
-            std::iter::once(1..rows as u64).collect::<Vec<_>>()
-        } else {
-            (1..rows as u64)
-                .step_by(row_step)
-                .map(|row| row..row + 1)
-                .collect()
-        };
-        let expected = (1..rows)
-            .step_by(row_step)
-            .map(|row| row % 3 != 1)
-            .collect::<Vec<_>>();
+        let expected = selected.clone().map(|row| row % 3 != 1).collect::<Vec<_>>();
         for is_cached in [false, true] {
             let tasks = scheduler.schedule_ranges(&ranges, &io_dyn).unwrap();
             let [task]: [PageLoadTask; 1] = tasks.try_into().ok().unwrap();
@@ -691,15 +694,15 @@ mod tests {
                         .iter()
                         .all(|range| range.end - range.start <= 64 * 1024)
                 );
-                assert_eq!(reads[0].start, (data_start + stride) as u64);
+                assert_eq!(reads[0].start, control_offset(1));
                 assert_eq!(
                     reads.last().unwrap().end,
-                    (data_start + (rows - 1) * stride + 1) as u64
+                    control_offset(rows as u64 - 1) + 1
                 );
             } else {
-                let expected_reads = (1..rows)
-                    .step_by(row_step)
-                    .map(|row| (data_start + row * stride) as u64)
+                let expected_reads = selected
+                    .clone()
+                    .map(control_offset)
                     .map(|offset| offset..offset + 1)
                     .collect::<Vec<_>>();
                 assert_eq!(reads, expected_reads);
