@@ -208,6 +208,16 @@ pub(super) fn supports_inode_lock(_file: &File) -> io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
+    use std::fs::{self, File, TryLockError};
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
+    use crate::object_store::ObjectStore;
+    #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
+    use object_store::local::LocalFileSystem;
+    #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
+    use url::Url;
+
     use super::linux_mount_type;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     use super::{EXT4_SUPER_MAGIC, FsType, TMPFS_MAGIC, linux_supports_inode_lock};
@@ -215,6 +225,67 @@ mod tests {
     use nix::sys::statfs::NFS_SUPER_MAGIC;
     use rstest::rstest;
     use std::io::ErrorKind;
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
+    #[tokio::test]
+    async fn native_manifest_lock_is_shared_by_file_uri_aliases() {
+        let directory = tempfile::tempdir().unwrap();
+        let dataset = directory.path().join("manifest alias.lance");
+        fs::create_dir_all(dataset.join("_versions")).unwrap();
+        let uri = Url::from_directory_path(&dataset).unwrap();
+        let (_, plain_base) = ObjectStore::from_uri(dataset.to_str().unwrap())
+            .await
+            .unwrap();
+        let (_, alias_base) = ObjectStore::from_uri(uri.as_str()).await.unwrap();
+        let plain_versions = plain_base.join("_versions");
+        let alias_versions = alias_base.join("_versions");
+        let native = LocalFileSystem::new();
+        let staging = native
+            .path_to_filesystem(&plain_versions.clone().join("1.manifest-stage"))
+            .unwrap();
+        fs::write(&staging, b"complete manifest").unwrap();
+        assert!(super::supports_local_manifest_lock(
+            &File::open(&staging).unwrap()
+        ));
+
+        let lock_name = ".lancedb_v1.lock";
+        let lock = native
+            .path_to_filesystem(&plain_versions.clone().join(lock_name))
+            .unwrap();
+        let alias_lock = native
+            .path_to_filesystem(&alias_versions.clone().join(lock_name))
+            .unwrap();
+        let holder = File::create(&lock).unwrap();
+        holder.lock().unwrap();
+        let waiter = File::open(&alias_lock).unwrap();
+        assert!(matches!(waiter.try_lock(), Err(TryLockError::WouldBlock)));
+
+        let final_alias = native
+            .path_to_filesystem(&alias_versions.join("1.manifest"))
+            .unwrap();
+        let final_plain = native
+            .path_to_filesystem(&plain_versions.join("1.manifest"))
+            .unwrap();
+        fs::hard_link(staging, &final_alias).unwrap();
+
+        let wrapper_stage = dataset.join("wrapper-stage");
+        fs::create_dir(&wrapper_stage).unwrap();
+        fs::write(
+            wrapper_stage.join("18446744073709551614.manifest"),
+            b"other manifest",
+        )
+        .unwrap();
+        assert!(fs::rename(wrapper_stage, dataset.join("_versions")).is_err());
+
+        fs::remove_file(&lock).unwrap();
+        drop(holder);
+        waiter.try_lock().unwrap();
+        assert_eq!(fs::read(&final_plain).unwrap(), b"complete manifest");
+        drop(waiter);
+        let next = File::create(alias_lock).unwrap();
+        next.try_lock().unwrap();
+        assert_eq!(fs::read(final_plain).unwrap(), b"complete manifest");
+    }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[rstest]
