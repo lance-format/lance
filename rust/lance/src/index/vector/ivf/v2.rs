@@ -108,6 +108,7 @@ mod partition_bytes;
 mod partition_search;
 #[cfg(test)]
 use partition_search::balanced_query_ranges;
+mod rabit_direct;
 pub mod rabit_scan;
 mod request_planning;
 
@@ -3737,6 +3738,37 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
         control: Option<Arc<dyn PartitionSearchControl>>,
         metrics: Arc<dyn MetricsCollector>,
     ) -> Result<SendableRecordBatchStream> {
+        #[cfg(test)]
+        let has_test_observation = partition_search::test_observation::current().is_some();
+        #[cfg(not(test))]
+        let has_test_observation = false;
+        if !has_test_observation
+            && control.is_none()
+            && self.rabit_scan.is_none()
+            && !self.preloads_partitions()
+            && self.caches_partition_codes()
+            && !self.uses_rabit_plane_cache()
+            && !self.use_query_residual
+            && self.storage.supports_rabit_planes()
+            && self.storage.resident_columns().loaded_store().is_some()
+        {
+            let any_arc: Arc<dyn Any + Send + Sync> = self.clone();
+            if let Ok(rabit_index) = any_arc.downcast::<RabitIndex>()
+                && let Some(stream) = rabit_direct::search_rabit_direct(
+                    rabit_index,
+                    query.clone(),
+                    partitions.clone(),
+                    q_c_dists.clone(),
+                    start_idx,
+                    end_idx,
+                    pre_filter.clone(),
+                    metrics.clone(),
+                )
+                .await?
+            {
+                return Ok(stream);
+            }
+        }
         let native_rabit_scan = self.rabit_scan.clone().map(|strategy| NativeRabitScan {
             index: self.clone(),
             strategy,
@@ -3790,6 +3822,34 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
             return Err(Error::not_supported(
                 "batch partition search requires a global top-k heap sub-index",
             ));
+        }
+        #[cfg(test)]
+        let has_test_observation = partition_search::test_observation::current().is_some();
+        #[cfg(not(test))]
+        let has_test_observation = false;
+        if !has_test_observation
+            && self.rabit_scan.is_none()
+            && !self.preloads_partitions()
+            && self.caches_partition_codes()
+            && !self.uses_rabit_plane_cache()
+            && !self.use_query_residual
+            && self.storage.supports_rabit_planes()
+            && self.storage.resident_columns().loaded_store().is_some()
+        {
+            let any_arc: Arc<dyn Any + Send + Sync> = self.clone();
+            if let Ok(rabit_index) = any_arc.downcast::<RabitIndex>()
+                && let Some(batches) = rabit_direct::search_rabit_direct_batch(
+                    rabit_index,
+                    query.clone(),
+                    partitions_per_query.clone(),
+                    q_c_dists_per_query.clone(),
+                    pre_filter.clone(),
+                    metrics.clone(),
+                )
+                .await?
+            {
+                return Ok(batches);
+            }
         }
         partition_search::search_partitions_batch(
             self,
