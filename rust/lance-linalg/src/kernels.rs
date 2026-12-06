@@ -252,7 +252,10 @@ pub fn normalize_arrow(v: &dyn Array) -> Result<(ArrayRef, f32)> {
     }
 }
 
-fn do_normalize_fsl<T: ArrowPrimitiveType>(fsl: &FixedSizeListArray) -> Result<FixedSizeListArray>
+fn do_normalize_fsl<T: ArrowPrimitiveType>(
+    fsl: &FixedSizeListArray,
+    keep_value_nulls: bool,
+) -> Result<FixedSizeListArray>
 where
     T::Native: Normalizable,
 {
@@ -260,9 +263,13 @@ where
     let values = fsl.values().as_primitive::<T>().values();
     let mut normalized = vec![T::Native::default(); values.len()];
     normalize_rows_into(values, &mut normalized, dim);
-    // Keep null components null so callers that drop incomplete vectors after
-    // normalizing still see them.
-    let norm_arr = PrimitiveArray::<T>::new(normalized.into(), fsl.values().nulls().cloned());
+    // `normalize_fsl` has always dropped component nulls, and callers such as
+    // coverage statistics depend on that. `normalize_fsl_owned` keeps them so
+    // IVF training can still filter out vectors with a null component.
+    let value_nulls = keep_value_nulls
+        .then(|| fsl.values().nulls().cloned())
+        .flatten();
+    let norm_arr = PrimitiveArray::<T>::new(normalized.into(), value_nulls);
 
     // Extract the field from the data type
     let field = match fsl.data_type() {
@@ -282,9 +289,9 @@ where
 /// L2 normalize a [FixedSizeListArray] (of vectors).
 pub fn normalize_fsl(fsl: &FixedSizeListArray) -> Result<FixedSizeListArray> {
     match fsl.value_type() {
-        DataType::Float16 => do_normalize_fsl::<Float16Type>(fsl),
-        DataType::Float32 => do_normalize_fsl::<Float32Type>(fsl),
-        DataType::Float64 => do_normalize_fsl::<Float64Type>(fsl),
+        DataType::Float16 => do_normalize_fsl::<Float16Type>(fsl, false),
+        DataType::Float32 => do_normalize_fsl::<Float32Type>(fsl, false),
+        DataType::Float64 => do_normalize_fsl::<Float64Type>(fsl, false),
         _ => Err(ArrowError::SchemaError(format!(
             "Normalize only supports float array, got: {}",
             fsl.value_type()
@@ -389,17 +396,15 @@ where
             }
             Err(buffer) => {
                 let shared = PrimitiveArray::<T>::new(ScalarBuffer::new(buffer, 0, len), None);
-                do_normalize_fsl::<T>(&FixedSizeListArray::try_new(
-                    field,
-                    size,
-                    Arc::new(shared),
-                    nulls,
-                )?)
+                do_normalize_fsl::<T>(
+                    &FixedSizeListArray::try_new(field, size, Arc::new(shared), nulls)?,
+                    true,
+                )
             }
         };
     }
     let fsl = FixedSizeListArray::try_new(field, size, make_array(values), nulls)?;
-    do_normalize_fsl::<T>(&fsl)
+    do_normalize_fsl::<T>(&fsl, true)
 }
 
 /// L2 normalize a [FixedSizeListArray] (of vectors), attempting in-place mutation.
