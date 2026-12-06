@@ -812,6 +812,12 @@ pub(crate) fn vector_quantizer_minimum_rows(stages: &[StageParams]) -> Option<us
     })
 }
 
+/// Vectors a whole-table build needs before it can train: the quantizer's
+/// floor, or the one vector IVF centroids need.
+pub(crate) fn vector_training_minimum_rows(stages: &[StageParams]) -> usize {
+    vector_quantizer_minimum_rows(stages).unwrap_or(1).max(1)
+}
+
 /// Prepare the shared build inputs used by both direct local builds and
 /// staged shard builds.
 ///
