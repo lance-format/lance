@@ -9160,14 +9160,31 @@ mod tests {
             .await
             .unwrap();
 
-        let reopened_proj_stats = IoStats::new();
-        let _reopened_projected: Vec<RecordBatch> = reopened_reader
-            .with_io_stats(reopened_proj_stats.recorder())
+        let warm_proj_stats = IoStats::new();
+        let warm_projection_stream = reader
+            .with_io_stats(warm_proj_stats.recorder())
             .read_stream_projected(
                 ReadBatchParams::Indices(UInt32Array::from(vec![42, 99])),
                 1024,
                 1,
                 proj_overlap.clone(),
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap();
+
+        // Reopening can replace the retention slots while the first stream still
+        // owns its read state. Both streams must return their projected rows.
+        let entries_before_reopen = reader_cache.stats().await.num_entries;
+        let hits_before_reopen = reader_cache.diagnostics().activity.hits;
+        let reopened_proj_stats = IoStats::new();
+        let reopened_projected: Vec<RecordBatch> = reopened_reader
+            .with_io_stats(reopened_proj_stats.recorder())
+            .read_stream_projected(
+                ReadBatchParams::Indices(UInt32Array::from(vec![42, 99])),
+                1024,
+                1,
+                proj_overlap,
                 FilterExpression::no_filter(),
             )
             .await
@@ -9182,30 +9199,25 @@ mod tests {
             cold_proj_stats.snapshot().bytes_read
         );
 
-        let warm_proj_stats = IoStats::new();
-        let warm_projected: Vec<RecordBatch> = reader
-            .with_io_stats(warm_proj_stats.recorder())
-            .read_stream_projected(
-                ReadBatchParams::Indices(UInt32Array::from(vec![42, 99])),
-                1024,
-                1,
-                proj_overlap,
-                FilterExpression::no_filter(),
-            )
-            .await
-            .unwrap()
-            .try_collect()
-            .await
-            .unwrap();
+        assert!(reader_cache.diagnostics().activity.hits > hits_before_reopen);
+        assert_eq!(
+            reader_cache.stats().await.num_entries,
+            entries_before_reopen,
+            "reopening a file should reuse its page retention slots"
+        );
+
+        let warm_projected: Vec<RecordBatch> = warm_projection_stream.try_collect().await.unwrap();
         let overlap_col_indices: Vec<usize> = overlapping_cols
             .iter()
             .map(|name| schema.index_of(name).unwrap())
             .collect();
         let expected_overlap = take_rows(&[42, 99]).project(&overlap_col_indices).unwrap();
-        assert_eq!(
-            concat_batches(&expected_overlap.schema(), &warm_projected).unwrap(),
-            expected_overlap
-        );
+        for batches in [&warm_projected, &reopened_projected] {
+            assert_eq!(
+                concat_batches(&expected_overlap.schema(), batches).unwrap(),
+                expected_overlap
+            );
+        }
         assert!(
             warm_proj_stats.snapshot().bytes_read < cold_proj_stats.snapshot().bytes_read,
             "overlapping projection should reuse pooled page schedulers across projections ({} vs {})",
