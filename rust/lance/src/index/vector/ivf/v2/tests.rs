@@ -10391,6 +10391,7 @@ async fn test_request_planner_preloads_partitions(
     assert_eq!(planned[1].1.iops, 0, "{:?}", planned[1].1);
 }
 
+mod empty_prefilter_tests;
 mod native_fast_cache_tests;
 mod native_prewarm_tests;
 mod native_resident_tests;

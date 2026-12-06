@@ -1087,6 +1087,29 @@ impl LanceCache {
         self.lookup_result(entry, by_type, K::stable_type_id(), false)
     }
 
+    /// Synchronous fast-path lookup for an in-memory cache hit.
+    ///
+    /// Returns `Some(value)` only when the backend resolves the entry immediately
+    /// without async I/O. Returns `None` on a miss or when the backend requires an
+    /// async lookup, without recording miss metrics so callers can fall through to
+    /// the async load path.
+    pub fn try_get_immediate_with_key<K>(&self, cache_key: &K) -> Option<Arc<K::ValueType>>
+    where
+        K: CacheKey,
+        K::ValueType: DeepSizeOf + Send + Sync + 'static,
+    {
+        let key = self.sized_key(cache_key);
+        let codec = cache_key.codec_for_key();
+        let ImmediateCacheRead::Ready(Some(entry)) = self.state.backend.get_immediate(&key, codec)
+        else {
+            return None;
+        };
+        let by_type = self.state.type_activity.get(K::stable_type_id());
+        self.state.record_warm_attempt(by_type, self.origin);
+        self.record_prewarm_hit(key, true);
+        self.lookup_result(Some(entry), by_type, K::stable_type_id(), true)
+    }
+
     pub async fn get_with_key<K>(&self, cache_key: &K) -> Option<Arc<K::ValueType>>
     where
         K: CacheKey,
@@ -1581,6 +1604,14 @@ impl WeakLanceCache {
     /// reports one.
     pub fn capacity_bytes(&self) -> Option<usize> {
         self.upgrade()?.capacity_bytes()
+    }
+
+    pub fn try_get_immediate_with_key<K>(&self, cache_key: &K) -> Option<Arc<K::ValueType>>
+    where
+        K: CacheKey,
+        K::ValueType: DeepSizeOf + Send + Sync + 'static,
+    {
+        self.upgrade()?.try_get_immediate_with_key(cache_key)
     }
 
     pub async fn get_with_key<K>(&self, cache_key: &K) -> Option<Arc<K::ValueType>>

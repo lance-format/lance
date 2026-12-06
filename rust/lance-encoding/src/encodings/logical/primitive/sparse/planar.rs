@@ -1137,6 +1137,92 @@ impl StructuralPageDecoder for PlanarSparseDecoder {
     fn num_rows(&self) -> u64 {
         self.num_rows
     }
+
+    fn decoded_expanded_bytes(&self, num_rows: u64) -> Result<u64> {
+        if num_rows == 0 {
+            return Ok(0);
+        }
+        // Ancestor validity can introduce a leaf bitmap that field planning does
+        // not count. Lists also need a separate parent-to-child row mapping.
+        if self.structural_projection.is_some()
+            || self.scalar.is_some()
+            || self.row_scale != 1
+            || !matches!(
+                self.state.plan.layers.as_slice(),
+                [SparseStructuralLayerPlan::Validity { .. }]
+            )
+        {
+            return Err(Error::not_supported(
+                "Sparse byte planning requires a flat leaf with one validity layer",
+            ));
+        }
+        let offset_width = match self.data_type {
+            DataType::Utf8 | DataType::Binary => 4,
+            DataType::LargeUtf8 | DataType::LargeBinary => 8,
+            _ => {
+                return Err(Error::not_supported(
+                    "Sparse byte planning requires binary or string values",
+                ));
+            }
+        };
+        let mut remaining = num_rows;
+        let mut ranges = Vec::with_capacity(
+            self.ranges
+                .len()
+                .min(usize::try_from(num_rows).unwrap_or(usize::MAX)),
+        );
+        for (index, range) in self.ranges.iter().enumerate() {
+            if remaining == 0 {
+                break;
+            }
+            let start = range.start + if index == 0 { self.range_offset } else { 0 };
+            let take = remaining.min(range.end - start);
+            ranges.push(start..start + take);
+            remaining -= take;
+        }
+        if remaining != 0 {
+            return Err(Error::invalid_input(
+                "Sparse byte planning exceeds scheduled rows",
+            ));
+        }
+        let selection = slice_sparse_plan(&self.state.plan, &ranges, self.rows)?;
+        let selected = select_position_set(
+            &self.state.positions,
+            &selection.leaf_ranges,
+            self.state.plan.num_visible_items,
+            "planar byte planning",
+        )?;
+        let materialized = selected.positions.len();
+        let overflow = || Error::not_supported("Sparse decoded byte count overflowed u64");
+        // Even an all-null selection needs the leading offset. Nonempty children
+        // include their own leading offsets, which conservatively overcounts joins.
+        let missing_offsets = if materialized == 0 {
+            num_rows.checked_add(1).ok_or_else(overflow)?
+        } else {
+            num_rows - materialized
+        };
+        let mut bytes = missing_offsets
+            .checked_mul(offset_width)
+            .ok_or_else(overflow)?;
+        let mut remaining = materialized;
+        for (decoder, available) in &self.decoders {
+            if remaining == 0 {
+                break;
+            }
+            let take = remaining.min(*available);
+            bytes = bytes
+                .checked_add(decoder.decoded_expanded_bytes(take)?)
+                .ok_or_else(overflow)?;
+            remaining -= take;
+        }
+        if remaining != 0 {
+            return Err(Error::invalid_input(
+                "Sparse value decoders ended before the planned leaf values",
+            ));
+        }
+        Ok(bytes)
+    }
+
     fn drain(&mut self, num_rows: u64) -> Result<Box<dyn DecodePageTask>> {
         if !num_rows.is_multiple_of(self.row_scale) {
             return Err(Error::invalid_input(
@@ -1502,6 +1588,8 @@ impl DecodePageTask for PlanarSparseTask {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decoder::{CANDIDATE_BATCH_SIZES, LoadedPageShard, StructuralFieldDecoder};
+    use crate::encodings::logical::primitive::StructuralPrimitiveFieldDecoder;
     use crate::testing::{TestEncoding, test_compression_strategy};
     use arrow_array::{FixedSizeBinaryArray, Int32Array, StringArray};
     use arrow_schema::Field as ArrowField;
@@ -1683,6 +1771,66 @@ mod tests {
         let nulls = read(&warm, &io, 1..3).await.unwrap();
         assert_eq!(nulls.data.num_values(), 2);
         assert!(recorder.requests.lock().unwrap().is_empty());
+        if variable {
+            let mut tasks = warm.schedule_ranges(&[1..3, 5..6], &io).unwrap();
+            let mut decoder = tasks.remove(0).decoder_fut.await.unwrap();
+            for count in [3, 2, 1] {
+                assert_eq!(
+                    decoder.decoded_expanded_bytes(count).unwrap(),
+                    (count + 1) * 4
+                );
+                decoder.drain(1).unwrap().decode().unwrap();
+            }
+            assert_eq!(decoder.decoded_expanded_bytes(0).unwrap(), 0);
+            assert!(matches!(
+                decoder.decoded_expanded_bytes(1),
+                Err(Error::InvalidInput { .. })
+            ));
+            assert!(recorder.requests.lock().unwrap().is_empty());
+
+            let mut mixed = StructuralPrimitiveFieldDecoder::new(
+                &Arc::new(ArrowField::new("values", DataType::Utf8, true)),
+                true,
+            );
+            for task in warm.schedule_ranges(&[1..5, 7..10], &io).unwrap() {
+                mixed
+                    .accept_page(LoadedPageShard {
+                        decoder: task.decoder_fut.await.unwrap(),
+                        path: VecDeque::new(),
+                    })
+                    .unwrap();
+            }
+            let expected = arrow_select::take::take(
+                array.as_ref(),
+                &arrow_array::UInt32Array::from(vec![1, 2, 3, 4, 7, 8, 9]),
+                None,
+            )
+            .unwrap();
+            recorder.requests.lock().unwrap().clear();
+            let mut start = 0;
+            for count in [1, 3, 2, 1] {
+                let planned = mixed.plan_decoded_bytes(7 - start).unwrap();
+                assert_eq!(mixed.plan_decoded_bytes(7 - start).unwrap(), planned);
+                let decoded = mixed.drain(count).unwrap().decode().unwrap();
+                assert_eq!(
+                    decoded.array.as_ref(),
+                    expected.slice(start as usize, count as usize).as_ref()
+                );
+                let data = decoded.array.to_data();
+                let bytes = data.buffers().iter().map(|b| b.len() as u64).sum::<u64>()
+                    + data
+                        .nulls()
+                        .map_or(0, |nulls| nulls.len().div_ceil(8) as u64);
+                let candidate = CANDIDATE_BATCH_SIZES
+                    .iter()
+                    .position(|&n| u64::from(n) >= count)
+                    .unwrap();
+                assert!(planned[candidate] >= bytes);
+                start += count;
+            }
+            assert_eq!(start, 7);
+            assert!(recorder.requests.lock().unwrap().is_empty());
+        }
         read(&warm, &io, 3..4).await.unwrap();
         let requested = recorder.requests.lock().unwrap();
         assert_eq!(requested.len(), 1);
@@ -1704,6 +1852,124 @@ mod tests {
             Some(pb23::value_plane::Codec::Indexed(_))
         ));
         result
+    }
+
+    #[rstest::rstest]
+    #[case::utf8(DataType::Utf8)]
+    #[case::large_utf8(DataType::LargeUtf8)]
+    #[case::binary(DataType::Binary)]
+    #[case::large_binary(DataType::LargeBinary)]
+    #[tokio::test]
+    async fn indexed_planned_field_bytes(
+        #[case] data_type: DataType,
+        #[values(false, true)] nullable: bool,
+        #[values(&[16][..], &[1, 10, 5][..])] batch_sizes: &[u64],
+    ) {
+        let mut decoder = StructuralPrimitiveFieldDecoder::new(
+            &Arc::new(ArrowField::new("values", data_type.clone(), nullable)),
+            true,
+        );
+        let mut expected_values = Vec::new();
+        let mut recorders = Vec::new();
+        for max_length in [2048, 4096] {
+            let values = (0..100)
+                .map(|i| match i {
+                    0 => String::new(),
+                    1 => "a".into(),
+                    _ => format!(
+                        "{i:03}{}",
+                        "x".repeat(if i % 3 == 0 { max_length - 3 } else { 1021 })
+                    ),
+                })
+                .collect::<Vec<_>>();
+            let raw = (0..1000)
+                .map(|i| (!nullable || i % 11 != 0).then(|| values[i % 100].clone()))
+                .collect::<Vec<_>>();
+            let array = arrow_cast::cast(&StringArray::from(raw.clone()), &data_type).unwrap();
+            let (page, field, recorder) = page(array.clone(), flat_plan(&array), 1000);
+            let PageEncoding::Planar(layout) = &page.encoding else {
+                panic!("expected planar page");
+            };
+            assert!(matches!(
+                layout.values.as_ref().unwrap().codec,
+                Some(pb23::value_plane::Codec::Indexed(_))
+            ));
+            let io: Arc<dyn EncodingsIo> = recorder.clone();
+            let mut scheduler = scheduler(&page, &field).unwrap();
+            initialize(&mut scheduler, &io).await.unwrap();
+            let ranges = [0..5, 21..24];
+            for task in scheduler.schedule_ranges(&ranges, &io).unwrap() {
+                decoder
+                    .accept_page(LoadedPageShard {
+                        decoder: task.decoder_fut.await.unwrap(),
+                        path: VecDeque::new(),
+                    })
+                    .unwrap();
+            }
+            expected_values.extend(
+                ranges
+                    .into_iter()
+                    .flat_map(|range| raw[range.start as usize..range.end as usize].to_vec()),
+            );
+            recorder.requests.lock().unwrap().clear();
+            recorders.push(recorder);
+        }
+
+        let offset_width = if matches!(data_type, DataType::Utf8 | DataType::Binary) {
+            4
+        } else {
+            8
+        };
+        let mut start = 0;
+        for &count in batch_sizes {
+            assert_eq!(decoder.plan_decoded_bytes(0).unwrap(), [0; 8]);
+            let planned = decoder.plan_decoded_bytes(16 - start).unwrap();
+            assert_eq!(decoder.plan_decoded_bytes(16 - start).unwrap(), planned);
+            assert_eq!(
+                planned,
+                CANDIDATE_BATCH_SIZES.map(|candidate| {
+                    let rows = u64::from(candidate).min(16 - start);
+                    let first = rows.min(8_u64.saturating_sub(start));
+                    let second = rows - first;
+                    let offsets = [first, second]
+                        .into_iter()
+                        .filter(|&n| n > 0)
+                        .map(|n| (n + 1) * offset_width)
+                        .sum::<u64>();
+                    first * 2048 + second * 4096 + offsets + u64::from(nullable) * rows.div_ceil(8)
+                })
+            );
+            let decoded = decoder.drain(count).unwrap().decode().unwrap();
+            let end = start + count;
+            let expected = arrow_cast::cast(
+                &StringArray::from(expected_values[start as usize..end as usize].to_vec()),
+                &data_type,
+            )
+            .unwrap();
+            assert_eq!(decoded.array.as_ref(), expected.as_ref());
+            let data = decoded.array.to_data();
+            let actual_bytes = data
+                .buffers()
+                .iter()
+                .map(|buffer| buffer.len() as u64)
+                .sum::<u64>()
+                + data
+                    .nulls()
+                    .map_or(0, |nulls| nulls.len().div_ceil(8) as u64);
+            let candidate = CANDIDATE_BATCH_SIZES
+                .iter()
+                .position(|&n| u64::from(n) >= count)
+                .unwrap();
+            assert!(planned[candidate] >= actual_bytes);
+            start = end;
+        }
+        assert_eq!(start, 16);
+        assert_eq!(decoder.plan_decoded_bytes(0).unwrap(), [0; 8]);
+        assert!(
+            recorders
+                .iter()
+                .all(|recorder| recorder.requests.lock().unwrap().is_empty())
+        );
     }
 
     #[rstest::rstest]
@@ -1958,6 +2224,179 @@ mod tests {
         assert_eq!(materialized_positions(&plan, 3 * len).unwrap(), positions);
     }
 
+    fn null_decoder(rows: u64, data_type: DataType) -> PlanarSparseDecoder {
+        PlanarSparseDecoder {
+            structural_projection: None,
+            ranges: VecDeque::from([0..rows]),
+            range_offset: 0,
+            rows,
+            row_scale: 1,
+            num_rows: rows,
+            state: Arc::new(CachedPlanarSparse {
+                plan: SparseStructuralPlan {
+                    layers: vec![SparseStructuralLayerPlan::Validity {
+                        num_slots: rows,
+                        validity: SparseValiditySet {
+                            meaning: SparseValidityMeaning::ValidPositions,
+                            positions: SparsePositionPlan::empty(),
+                        },
+                    }],
+                    num_visible_items: rows,
+                },
+                positions: SparsePositionPlan::empty(),
+                values: None,
+            }),
+            decoders: VecDeque::new(),
+            scalar: None,
+            data_type,
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::utf8(DataType::Utf8, 4)]
+    #[case::large_utf8(DataType::LargeUtf8, 8)]
+    fn null_byte_planning_limits(#[case] data_type: DataType, #[case] width: u64) {
+        let rows = u64::MAX / width - 1;
+        let decoder = null_decoder(u64::MAX, data_type);
+        assert_eq!(decoder.decoded_expanded_bytes(0).unwrap(), 0);
+        assert_eq!(
+            decoder.decoded_expanded_bytes(rows).unwrap(),
+            (rows + 1) * width
+        );
+        for count in [rows + 1, u64::MAX] {
+            assert!(matches!(
+                decoder.decoded_expanded_bytes(count),
+                Err(Error::NotSupported { .. })
+            ));
+        }
+        assert_eq!(decoder.range_offset, 0);
+        assert_eq!(decoder.ranges.front(), Some(&(0..u64::MAX)));
+    }
+
+    #[derive(Debug)]
+    struct EstimatedChild(Option<u64>);
+
+    impl StructuralPageDecoder for EstimatedChild {
+        fn num_rows(&self) -> u64 {
+            1
+        }
+
+        fn drain(&mut self, _num_rows: u64) -> Result<Box<dyn DecodePageTask>> {
+            panic!("byte planning must not drain a child");
+        }
+
+        fn decoded_expanded_bytes(&self, num_rows: u64) -> Result<u64> {
+            assert_eq!(num_rows, 1);
+            self.0
+                .ok_or_else(|| Error::not_supported("Unknown child byte count"))
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::known(Some(12), Some(16), Some(28))]
+    #[case::overflow(Some(u64::MAX), Some(1), None)]
+    #[case::unknown(Some(12), None, None)]
+    fn byte_planning_combines_children(
+        #[case] first: Option<u64>,
+        #[case] second: Option<u64>,
+        #[case] expected: Option<u64>,
+    ) {
+        let mut decoder = null_decoder(2, DataType::Utf8);
+        Arc::get_mut(&mut decoder.state).unwrap().positions = SparsePositionPlan::all(2);
+        decoder.decoders = [first, second]
+            .into_iter()
+            .map(|bytes| {
+                (
+                    Box::new(EstimatedChild(bytes)) as Box<dyn StructuralPageDecoder>,
+                    1,
+                )
+            })
+            .collect();
+        for _ in 0..2 {
+            let result = decoder.decoded_expanded_bytes(2);
+            if let Some(expected) = expected {
+                assert_eq!(result.unwrap(), expected);
+            } else {
+                assert!(matches!(result, Err(Error::NotSupported { .. })));
+            }
+        }
+        assert_eq!(decoder.range_offset, 0);
+        assert_eq!(decoder.decoders.len(), 2);
+        assert!(matches!(
+            decoder.decoded_expanded_bytes(3),
+            Err(Error::InvalidInput { .. })
+        ));
+        decoder.decoders.pop_back();
+        assert!(matches!(
+            decoder.decoded_expanded_bytes(2),
+            Err(Error::InvalidInput { .. })
+        ));
+    }
+
+    enum UnsupportedLayout {
+        AncestorValidity,
+        List,
+        FixedSizeList,
+        ScaledRows,
+        Type,
+        Scalar,
+    }
+
+    #[rstest::rstest]
+    #[case::ancestor_validity(UnsupportedLayout::AncestorValidity)]
+    #[case::list(UnsupportedLayout::List)]
+    #[case::fixed_size_list(UnsupportedLayout::FixedSizeList)]
+    #[case::scaled_rows(UnsupportedLayout::ScaledRows)]
+    #[case::unsupported_type(UnsupportedLayout::Type)]
+    #[case::scalar(UnsupportedLayout::Scalar)]
+    fn byte_planning_declines_unsupported_layouts(#[case] layout: UnsupportedLayout) {
+        let mut decoder = null_decoder(2, DataType::Utf8);
+        let validity = SparseValiditySet {
+            meaning: SparseValidityMeaning::NullPositions,
+            positions: SparsePositionPlan::empty(),
+        };
+        match layout {
+            UnsupportedLayout::AncestorValidity => Arc::get_mut(&mut decoder.state)
+                .unwrap()
+                .plan
+                .layers
+                .insert(
+                    0,
+                    SparseStructuralLayerPlan::Validity {
+                        num_slots: 2,
+                        validity,
+                    },
+                ),
+            UnsupportedLayout::List => {
+                Arc::get_mut(&mut decoder.state).unwrap().plan.layers[0] =
+                    SparseStructuralLayerPlan::List {
+                        num_slots: 2,
+                        num_child_slots: 2,
+                        non_empty_positions: SparsePositionPlan::all(2),
+                        counts: SparseCountPlan::Constant { value: 1, len: 2 },
+                        validity,
+                    }
+            }
+            UnsupportedLayout::FixedSizeList => {
+                Arc::get_mut(&mut decoder.state).unwrap().plan.layers[0] =
+                    SparseStructuralLayerPlan::FixedSizeList {
+                        num_slots: 2,
+                        dimension: 1,
+                        validity,
+                    }
+            }
+            UnsupportedLayout::ScaledRows => decoder.row_scale = 2,
+            UnsupportedLayout::Type => decoder.data_type = DataType::Int32,
+            UnsupportedLayout::Scalar => {
+                decoder.scalar = Some(Arc::new(StringArray::from(vec!["value"])))
+            }
+        }
+        assert!(matches!(
+            decoder.decoded_expanded_bytes(1),
+            Err(Error::NotSupported { .. })
+        ));
+    }
+
     #[tokio::test]
     async fn corrupt_chunk_metadata_is_rejected_during_initialization() {
         let array: ArrayRef = Arc::new(Int32Array::from_iter_values(0..64));
@@ -2053,6 +2492,21 @@ mod tests {
             // Schedule again for multi-page `decode_variable_into` bridging.
             let mut scheduled = s.schedule_ranges(&[0..len], &io).unwrap();
             let mut dec = scheduled.remove(0).decoder_fut.await.unwrap();
+            let bound = dec.decoded_expanded_bytes(len).unwrap();
+            assert_eq!(dec.decoded_expanded_bytes(len).unwrap(), bound);
+            let payload_bytes = expected
+                .to_data()
+                .buffers()
+                .iter()
+                .map(|buffer| buffer.len() as u64)
+                .sum::<u64>();
+            assert!(
+                bound >= payload_bytes,
+                "page {idx}: {bound} < {payload_bytes}"
+            );
+            if idx == 1 {
+                assert_eq!(bound, (len + 1) * if large { 8 } else { 4 });
+            }
             let task = dec.drain(len).unwrap();
             assert!(task.variable_decode_plan().is_some());
             page_tasks.push(task);

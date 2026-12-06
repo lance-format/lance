@@ -23,7 +23,7 @@ use arrow_array::{
 };
 use arrow_buffer::NullBuffer;
 use arrow_cast::CastOptions;
-use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema, SchemaRef};
+use arrow_schema::{DataType, Field, FieldRef, Fields, Schema as ArrowSchema, SchemaRef};
 use datafusion::common::DFSchema;
 use datafusion::common::nested_struct::cast_column;
 use datafusion::error::{DataFusionError, Result as DFResult};
@@ -229,8 +229,12 @@ impl UpdateBuilder {
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
             );
         if dest_type != src_type && !is_json_string {
+            // DataFusion rejects casting a nullable nested field to a non-nullable
+            // one at plan time, whatever the values. Cast to the column type with
+            // nested fields relaxed; `apply_updates` restores the declared type and
+            // Arrow rejects real nulls there.
             expr = expr
-                .cast_to(&dest_type, &df_schema)
+                .cast_to(&relax_nested_nullability(&dest_type), &df_schema)
                 .map_err(box_error)
                 .context(InvalidInputSnafu {})?;
         }
@@ -418,6 +422,51 @@ impl UpdatePlan {
             scan_schema,
         })
     }
+}
+
+/// `data_type` with every nested field made nullable.
+fn relax_nested_nullability(data_type: &DataType) -> DataType {
+    let relax_field = |field: &FieldRef| -> FieldRef {
+        Arc::new(
+            field
+                .as_ref()
+                .clone()
+                .with_data_type(relax_nested_nullability(field.data_type()))
+                .with_nullable(true),
+        )
+    };
+    match data_type {
+        DataType::Struct(fields) => DataType::Struct(fields.iter().map(relax_field).collect()),
+        DataType::List(field) => DataType::List(relax_field(field)),
+        DataType::LargeList(field) => DataType::LargeList(relax_field(field)),
+        DataType::FixedSizeList(field, size) => DataType::FixedSizeList(relax_field(field), *size),
+        other => other.clone(),
+    }
+}
+
+/// Cast `values` assigned to `column` back to the column's declared type when
+/// they only differ because `UpdateBuilder::set` relaxed nested nullability.
+/// Arrow validates the result, so a null in a non-nullable nested field fails.
+fn restore_nested_nullability(
+    values: ArrayRef,
+    output_schema: &SchemaRef,
+    column: &str,
+) -> DFResult<ArrayRef> {
+    let Ok(field) = output_schema.field_with_name(column) else {
+        return Ok(values);
+    };
+    let declared = field.data_type();
+    if values.data_type() == declared
+        || relax_nested_nullability(declared) != relax_nested_nullability(values.data_type())
+    {
+        return Ok(values);
+    }
+    arrow_cast::cast(values.as_ref(), declared).map_err(|error| {
+        DataFusionError::ArrowError(
+            Box::new(error),
+            Some(format!("update for column '{column}'")),
+        )
+    })
 }
 
 impl UpdateJob {
@@ -824,7 +873,7 @@ impl UpdateJob {
             } else if let Some(declared) = blob_columns.get(column) {
                 map_blob_values(&new_values, declared, None, column)?
             } else {
-                new_values
+                restore_nested_nullability(new_values, output_schema, column)?
             };
             assigned.insert(column.as_str(), new_values);
         }
@@ -3268,6 +3317,116 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn test_update_struct_null_in_non_nullable_child_errors() {
+        let fields: arrow_schema::Fields = vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Utf8, true),
+        ]
+        .into();
+        let info = StructArray::try_new(
+            fields.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![0, 1])),
+                Arc::new(arrow_array::StringArray::from(vec![Some("x"), Some("y")])),
+            ],
+            None,
+        )
+        .unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("info", DataType::Struct(fields), true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![0, 1])), Arc::new(info)],
+        )
+        .unwrap();
+        let test_dir = TempStrDir::default();
+        let dataset = Arc::new(
+            Dataset::write(
+                RecordBatchIterator::new(vec![Ok(batch)], schema),
+                &test_dir,
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+
+        let result = UpdateBuilder::new(dataset)
+            .update_where("id = 1")
+            .unwrap()
+            .set("info", "named_struct('a', CAST(NULL AS BIGINT), 'b', 'z')")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await;
+        assert!(
+            result.is_err(),
+            "null in non-nullable child must be rejected"
+        );
+    }
+
+    #[rstest]
+    #[case::struct_value("info", "named_struct('a', 7, 'b', 'z')")]
+    #[case::struct_value_with_null("info", "named_struct('a', 7, 'b', NULL)")]
+    #[tokio::test]
+    async fn test_update_struct_with_non_nullable_child(#[case] column: &str, #[case] value: &str) {
+        let fields: arrow_schema::Fields = vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Utf8, true),
+        ]
+        .into();
+        let info = StructArray::try_new(
+            fields.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![0, 1])),
+                Arc::new(arrow_array::StringArray::from(vec![Some("x"), Some("y")])),
+            ],
+            None,
+        )
+        .unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("info", DataType::Struct(fields), true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![0, 1])), Arc::new(info)],
+        )
+        .unwrap();
+        let test_dir = TempStrDir::default();
+        let dataset = Arc::new(
+            Dataset::write(
+                RecordBatchIterator::new(vec![Ok(batch)], schema),
+                &test_dir,
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+
+        let result = UpdateBuilder::new(dataset)
+            .update_where("id = 1")
+            .unwrap()
+            .set(column, value)
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+
+        let batch = result.new_dataset.scan().try_into_batch().await.unwrap();
+        let info = batch["info"].as_struct();
+        let a = info
+            .column_by_name("a")
+            .unwrap()
+            .as_primitive::<Int64Type>();
+        assert_eq!(a.values(), &[0, 7]);
     }
 
     #[rstest]

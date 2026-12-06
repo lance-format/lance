@@ -108,6 +108,7 @@ mod partition_bytes;
 mod partition_search;
 #[cfg(test)]
 use partition_search::balanced_query_ranges;
+mod rabit_direct;
 pub mod rabit_scan;
 mod request_planning;
 
@@ -2850,6 +2851,25 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             .await
     }
 
+    pub(super) fn validate_partition_id(&self, partition_id: usize) -> Result<()> {
+        if partition_id >= self.ivf.num_partitions() {
+            return Err(Error::index(format!(
+                "partition id {} is out of range of {} partitions",
+                partition_id,
+                self.ivf.num_partitions()
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_query_partition_id(&self, partition_id: usize) -> Result<()> {
+        if self.uses_rabit_plane_cache() {
+            self.check_plane_partition_id(partition_id)
+        } else {
+            self.validate_partition_id(partition_id)
+        }
+    }
+
     /// [`Self::load_partition`], with the resident rows of a code-only
     /// partition attached as `attach` says; see
     /// [`IvfQuantizationStorage::partition_from_codes`].
@@ -2861,13 +2881,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         metrics: &dyn MetricsCollector,
     ) -> Result<Arc<PartitionEntry<S, Q>>> {
         let _stage_timer = IndexTimer::new(metrics, IndexTiming::PartitionLoad);
-        if partition_id >= self.ivf.num_partitions() {
-            return Err(Error::index(format!(
-                "partition id {} is out of range of {} partitions",
-                partition_id,
-                self.ivf.num_partitions()
-            )));
-        }
+        self.validate_partition_id(partition_id)?;
 
         if self.caches_partition_codes() {
             return self
@@ -3930,24 +3944,64 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
         control: Option<Arc<dyn PartitionSearchControl>>,
         metrics: Arc<dyn MetricsCollector>,
     ) -> Result<SendableRecordBatchStream> {
+        #[cfg(test)]
+        let has_test_observation = partition_search::test_observation::current().is_some();
+        #[cfg(not(test))]
+        let has_test_observation = false;
+        if !has_test_observation
+            && control.is_none()
+            && self.rabit_scan.is_none()
+            && !self.preloads_partitions()
+            && self.caches_partition_codes()
+            && !self.uses_rabit_plane_cache()
+            && !self.use_query_residual
+            && self.storage.supports_rabit_planes()
+            && self.storage.resident_columns().loaded_store().is_some()
+        {
+            let any_arc: Arc<dyn Any + Send + Sync> = self.clone();
+            if let Ok(rabit_index) = any_arc.downcast::<RabitIndex>()
+                && let Some(stream) = rabit_direct::search_rabit_direct(
+                    rabit_index,
+                    query.clone(),
+                    partitions.clone(),
+                    q_c_dists.clone(),
+                    start_idx,
+                    end_idx,
+                    pre_filter.clone(),
+                    metrics.clone(),
+                )
+                .await?
+            {
+                return Ok(stream);
+            }
+        }
         let native_rabit_scan = self.rabit_scan.clone().map(|strategy| NativeRabitScan {
             index: self.clone(),
             strategy,
         });
         // A search without early stopping scores every partition in its range,
         // so their loads can share one planned read.
-        let source: Arc<dyn PartitionSearchSource> = if control.is_none()
+        let (source, preloaded_probes): (Arc<dyn PartitionSearchSource>, usize) = if control
+            .is_none()
+            && partitions.len() == q_c_dists.len()
             && start_idx <= end_idx
             && end_idx <= partitions.len()
             && self.preloads_partitions()
+            && !(S::supports_global_topk_heap() && pre_filter.selects_nothing())
         {
             let partition_ids = (start_idx..end_idx).map(|idx| partitions.value(idx) as usize);
             let entries = self
                 .preload_partitions(partition_ids, metrics.as_ref())
                 .await?;
-            Arc::new(request_planning::PreloadedPartitions::new(self, entries))
+            let preloaded_probes = (start_idx..end_idx)
+                .filter(|&idx| entries.contains_key(&(partitions.value(idx) as usize)))
+                .count();
+            (
+                Arc::new(request_planning::PreloadedPartitions::new(self, entries)),
+                preloaded_probes,
+            )
         } else {
-            self
+            (self, 0)
         };
         partition_search::search_partitions(
             source,
@@ -3962,6 +4016,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
                 pre_filter,
                 control,
                 metrics,
+                preloaded_probes,
             },
         )
         .await
@@ -3983,6 +4038,34 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
             return Err(Error::not_supported(
                 "batch partition search requires a global top-k heap sub-index",
             ));
+        }
+        #[cfg(test)]
+        let has_test_observation = partition_search::test_observation::current().is_some();
+        #[cfg(not(test))]
+        let has_test_observation = false;
+        if !has_test_observation
+            && self.rabit_scan.is_none()
+            && !self.preloads_partitions()
+            && self.caches_partition_codes()
+            && !self.uses_rabit_plane_cache()
+            && !self.use_query_residual
+            && self.storage.supports_rabit_planes()
+            && self.storage.resident_columns().loaded_store().is_some()
+        {
+            let any_arc: Arc<dyn Any + Send + Sync> = self.clone();
+            if let Ok(rabit_index) = any_arc.downcast::<RabitIndex>()
+                && let Some(batches) = rabit_direct::search_rabit_direct_batch(
+                    rabit_index,
+                    query.clone(),
+                    partitions_per_query.clone(),
+                    q_c_dists_per_query.clone(),
+                    pre_filter.clone(),
+                    metrics.clone(),
+                )
+                .await?
+            {
+                return Ok(batches);
+            }
         }
         partition_search::search_partitions_batch(
             self,
@@ -4218,6 +4301,12 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IVFIndex<S, Q> {
             partition_centroid.as_ref(),
             query,
         )?;
+        if S::name() != HNSW::name() && pre_filter.selects_nothing() {
+            return Ok(PartitionSearchResult {
+                batch: RecordBatch::new_empty(VECTOR_RESULT_SCHEMA.clone()),
+                candidates: Vec::new(),
+            });
+        }
         let scratch_pool = self.scratch_pool.clone();
         let use_query_residual = self.use_query_residual;
         let use_residual_scratch = self.use_residual_scratch;
@@ -4577,6 +4666,13 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> PartitionSearchSource 
             }) as Box<dyn BatchPartition>)
         }
         .boxed()
+    }
+
+    fn validate_partition_ids(&self, partitions: &UInt32Array, range: Range<usize>) -> Result<()> {
+        for idx in range {
+            self.validate_query_partition_id(partitions.value(idx) as usize)?;
+        }
+        Ok(())
     }
 
     fn raw_query_context(&self, query: &ArrayRef) -> Result<Option<Arc<RabitRawQueryContext>>> {
