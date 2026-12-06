@@ -1108,6 +1108,35 @@ fn test_to_string() {
     }
 }
 
+/// Stored decimal bytes carry their scale as one byte, which need not be one
+/// the crate's own encoders produce. Formatting such a number as text has to
+/// produce text rather than panic. (`RawJsonb::to_string` takes the serde
+/// path, which writes a decimal as a float.)
+#[test]
+fn test_decimal_bytes_with_any_scale_display() {
+    // A scalar whose payload is a Decimal64: the NUMBER_DECIMAL tag, an i64
+    // coefficient and a scale byte.
+    let mut bytes = vec![0x20, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x0A, 0x70];
+    bytes.extend_from_slice(&1i64.to_be_bytes());
+    bytes.push(200);
+    let owned = OwnedJsonb::from(bytes.clone());
+    let number = owned.as_raw().as_number().unwrap().unwrap();
+    assert_eq!(number.to_string(), format!("0.{}1", "0".repeat(199)));
+    // The serde path is not allowed to panic either.
+    let _ = owned.to_string();
+    assert!(serde_json::to_string(&owned.as_raw()).is_ok());
+
+    // The most negative coefficient.
+    let n = bytes.len();
+    bytes[n - 9..n - 1].copy_from_slice(&i64::MIN.to_be_bytes());
+    bytes[n - 1] = 1;
+    let owned = OwnedJsonb::from(bytes);
+    assert_eq!(
+        owned.as_raw().as_number().unwrap().unwrap().to_string(),
+        "-922337203685477580.8"
+    );
+}
+
 /// The three type bits of a JEntry name seven kinds; the eighth code is
 /// malformed input, not an unreachable case.
 #[test]
