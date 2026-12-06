@@ -298,8 +298,10 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         either in memory or on disk (depending on the size of the data) and will
         retry the operation if there is contention.
 
-        Default is 10.
+        Must be non-negative. Default is 10.
         """
+        if max_retries < 0:
+            raise ValueError(f"max_retries must be non-negative, got {max_retries}")
         return super(MergeInsertBuilder, self).conflict_retries(max_retries)
 
     def retry_timeout(self, timeout: timedelta) -> "MergeInsertBuilder":

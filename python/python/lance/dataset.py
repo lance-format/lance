@@ -2768,7 +2768,7 @@ class LanceDataset(pa.dataset.Dataset):
             string or a pyarrow Expression.
         conflict_retries : int, optional
             Number of times to retry the operation if there is contention.
-            Default is 10.
+            Must be non-negative. Default is 10.
         retry_timeout : timedelta, optional
             The timeout used to limit retries. This is the maximum time to spend on
             the operation before giving up. At least one attempt will be made,
@@ -2790,6 +2790,10 @@ class LanceDataset(pa.dataset.Dataset):
         >>> dataset.delete("a = 1 or b in ('a', 'b')")
         {'num_deleted_rows': 2}
         """
+        if conflict_retries is not None and conflict_retries < 0:
+            raise ValueError(
+                f"conflict_retries must be non-negative, got {conflict_retries}"
+            )
         encoded_predicate = (
             _serialize_expression(predicate, self._ds.schema)
             if isinstance(predicate, pa.compute.Expression)
@@ -2965,7 +2969,7 @@ class LanceDataset(pa.dataset.Dataset):
             be updated.
         conflict_retries : int, optional
             Number of times to retry the operation if there is contention.
-            Default is 10.
+            Must be non-negative. Default is 10.
         retry_timeout : timedelta, optional
             The timeout used to limit retries. This is the maximum time to spend on
             the operation before giving up. At least one attempt will be made,
@@ -2995,6 +2999,10 @@ class LanceDataset(pa.dataset.Dataset):
         1  4  b
         2  5  c
         """
+        if conflict_retries is not None and conflict_retries < 0:
+            raise ValueError(
+                f"conflict_retries must be non-negative, got {conflict_retries}"
+            )
         encoded_where = (
             _serialize_expression(where, self._ds.schema)
             if isinstance(where, pa.compute.Expression)

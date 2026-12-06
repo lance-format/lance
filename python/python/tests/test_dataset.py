@@ -4916,7 +4916,8 @@ def test_merge_from_dataset(tmp_path: Path):
     )
 
 
-def test_delete_data(tmp_path: Path):
+@pytest.mark.parametrize("conflict_retries", [0, 2])
+def test_delete_data(tmp_path: Path, conflict_retries):
     # We pass schema explicitly since we want b to be non-nullable.
     schema = pa.schema(
         [
@@ -4929,7 +4930,7 @@ def test_delete_data(tmp_path: Path):
 
     dataset = lance.dataset(tmp_path / "dataset")
 
-    dataset.delete("a < 10")
+    dataset.delete("a < 10", conflict_retries=conflict_retries)
     dataset.delete("b in (98, 99)")
     assert dataset.version == 3
     assert dataset.to_table() == pa.table(
@@ -7821,7 +7822,33 @@ def test_create_update_empty_dataset(tmp_path: Path, provide_pandas: bool):
     )
 
 
-def test_update_with_retry_parameters(tmp_path: Path):
+@pytest.mark.parametrize("operation", ["delete", "update", "merge_insert"])
+@pytest.mark.parametrize("conflict_retries", [-1, -(2**100)])
+def test_negative_conflict_retries(tmp_path: Path, operation, conflict_retries):
+    table = pa.table({"x": [0, 1]})
+    dataset = lance.write_dataset(table, tmp_path, max_rows_per_file=1)
+    argument = "max_retries" if operation == "merge_insert" else "conflict_retries"
+
+    with pytest.raises(
+        ValueError, match=f"{argument} must be non-negative, got {conflict_retries}"
+    ):
+        if operation == "delete":
+            dataset.delete("x = 1", conflict_retries=conflict_retries)
+        elif operation == "update":
+            dataset.update({"x": "x + 1"}, conflict_retries=conflict_retries)
+        else:
+            (
+                dataset.merge_insert("x")
+                .when_matched_update_all()
+                .conflict_retries(conflict_retries)
+            )
+
+    assert dataset.version == 1
+    assert dataset.to_table() == table
+
+
+@pytest.mark.parametrize("conflict_retries", [0, 5])
+def test_update_with_retry_parameters(tmp_path: Path, conflict_retries):
     """Test that update accepts conflict_retries and retry_timeout parameters"""
     nrows = 10
     tab = pa.table({"a": range(nrows), "b": range(nrows)})
@@ -7831,7 +7858,9 @@ def test_update_with_retry_parameters(tmp_path: Path):
 
     # Test with custom conflict_retries and retry_timeout
     update_dict = dataset.update(
-        updates=dict(b="b + 1"), conflict_retries=5, retry_timeout=timedelta(seconds=60)
+        updates=dict(b="b + 1"),
+        conflict_retries=conflict_retries,
+        retry_timeout=timedelta(seconds=60),
     )
 
     expected = pa.table({"a": range(10), "b": range(1, 11)})
