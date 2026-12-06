@@ -9,7 +9,7 @@ use std::marker::PhantomData;
 use std::{
     any::Any,
     borrow::Cow,
-    collections::{BinaryHeap, HashMap},
+    collections::BinaryHeap,
     ops::Range,
     sync::{
         Arc, LazyLock, Mutex, OnceLock,
@@ -23,7 +23,7 @@ use crate::index::{PreFilter, vector::VectorIndex};
 use arrow::compute::concat_batches;
 use arrow_arith::numeric::sub;
 use arrow_array::{
-    ArrayRef, FixedSizeListArray, Float32Array, RecordBatch, UInt32Array, UInt64Array,
+    Array, ArrayRef, FixedSizeListArray, Float32Array, RecordBatch, UInt32Array, UInt64Array,
 };
 use arrow_schema::DataType;
 use async_trait::async_trait;
@@ -894,9 +894,81 @@ impl Drop for PreparedPartitionGuard {
 }
 
 #[derive(Debug)]
+enum RabitSearchCacheSource {
+    Lazy {
+        quantizer: RabitQuantizer,
+        centroids: FixedSizeListArray,
+    },
+    #[cfg(test)]
+    Precomputed,
+}
+
+#[derive(Debug)]
 pub(crate) struct RabitSearchCache {
-    rotated_centroids: Vec<f32>,
+    source: RabitSearchCacheSource,
+    rotated_centroids: Box<[OnceLock<Box<[f32]>>]>,
     code_dim: usize,
+}
+
+impl RabitSearchCache {
+    fn new_lazy(quantizer: RabitQuantizer, centroids: FixedSizeListArray) -> Self {
+        let code_dim = quantizer.code_dim();
+        let num_partitions = centroids.len();
+        let mut slots = Vec::with_capacity(num_partitions);
+        slots.resize_with(num_partitions, OnceLock::new);
+        Self {
+            source: RabitSearchCacheSource::Lazy {
+                quantizer,
+                centroids,
+            },
+            rotated_centroids: slots.into_boxed_slice(),
+            code_dim,
+        }
+    }
+
+    #[cfg(test)]
+    fn from_precomputed(rotated: &[f32], code_dim: usize) -> Self {
+        let slots = rotated
+            .chunks_exact(code_dim)
+            .map(|chunk| {
+                let lock = OnceLock::new();
+                let _ = lock.set(chunk.to_vec().into_boxed_slice());
+                lock
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            source: RabitSearchCacheSource::Precomputed,
+            rotated_centroids: slots,
+            code_dim,
+        }
+    }
+
+    fn rotated_partition_centroid(&self, partition_id: usize) -> Option<&[f32]> {
+        let slot = self.rotated_centroids.get(partition_id)?;
+        let rotated = slot.get_or_init(|| match &self.source {
+            RabitSearchCacheSource::Lazy {
+                quantizer,
+                centroids,
+            } => quantizer.rotate_single_fsl_to_f32_validated(centroids, partition_id),
+            #[cfg(test)]
+            RabitSearchCacheSource::Precomputed => {
+                unreachable!("precomputed slots are initialized at construction")
+            }
+        });
+        Some(rotated.as_ref())
+    }
+
+    fn estimated_memory_bytes_for(num_partitions: usize, code_dim: usize) -> usize {
+        num_partitions.saturating_mul(
+            std::mem::size_of::<OnceLock<Box<[f32]>>>()
+                .saturating_add(code_dim.saturating_mul(std::mem::size_of::<f32>())),
+        )
+    }
+
+    fn estimated_memory_bytes(&self) -> usize {
+        Self::estimated_memory_bytes_for(self.rotated_centroids.len(), self.code_dim)
+    }
 }
 
 pub(crate) fn empty_rabit_search_cache_cell() -> RabitSearchCacheCell {
@@ -990,10 +1062,7 @@ fn rotated_partition_centroid_slice(
     cache: Option<&RabitSearchCache>,
     partition_id: usize,
 ) -> Option<&[f32]> {
-    let cache = cache?;
-    let start = partition_id.checked_mul(cache.code_dim)?;
-    let end = start.checked_add(cache.code_dim)?;
-    cache.rotated_centroids.get(start..end)
+    cache?.rotated_partition_centroid(partition_id)
 }
 
 /// `f32` scratch needed for the ex-bit query state: a zero-padded query copy
@@ -1082,19 +1151,23 @@ pub(super) fn query_scratch_pool<Q: Quantization>(
 
 impl<Q: Quantization> DeepSizeOf for IvfIndexState<Q> {
     fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+        let rq_search_cache_size = if Q::quantization_type() == QuantizationType::Rabit
+            && matches!(self.sub_index_type, SubIndexType::Flat)
+            && self.distance_type == DistanceType::Dot
+            && let Ok(Quantizer::Rabit(rq)) = Q::from_metadata(&self.metadata, self.distance_type)
+            && rq.metadata_ref().query_estimator == RabitQueryEstimator::RawQuery
+        {
+            RabitSearchCache::estimated_memory_bytes_for(self.ivf.num_partitions(), rq.code_dim())
+        } else {
+            0
+        };
         self.index_file_path.deep_size_of_children(context)
             + self.uuid.deep_size_of_children(context)
             + self.ivf.deep_size_of_children(context)
             + self.aux_ivf.deep_size_of_children(context)
             + self.sub_index_metadata.deep_size_of_children(context)
             + self.metadata.deep_size_of_children(context)
-            + self
-                .rq_search_cache
-                .lock()
-                .ok()
-                .and_then(|cache| cache.as_ref().and_then(|cache| cache.as_ref().cloned()))
-                .map(|cache| cache.rotated_centroids.len() * std::mem::size_of::<f32>())
-                .unwrap_or_default()
+            + rq_search_cache_size
             + self.quantizer.deep_size_of_children(context)
             + self.scratch_pool.deep_size_of_children(context)
     }
@@ -1433,7 +1506,7 @@ impl<Q: Quantization + 'static> IvfStateEntry for IvfIndexState<Q> {
     }
 }
 
-struct FileMetadataCacheKey;
+pub(crate) struct FileMetadataCacheKey;
 
 impl CacheKey for FileMetadataCacheKey {
     type ValueType = CachedFileMetadata;
@@ -1478,7 +1551,7 @@ async fn open_reader_cached(
         .await
     } else {
         let file_scheduler = scheduler.open_file(path, &cached_size).await?;
-        let reader = FileReader::try_open(
+        let mut reader = FileReader::try_open(
             file_scheduler,
             None,
             Arc::<DecoderPlugins>::default(),
@@ -1486,6 +1559,10 @@ async fn open_reader_cached(
             FileReaderOptions::default(),
         )
         .await?;
+        // Reconstructions already hold decoded IVF/quantizer models in state;
+        // drop retained raw global buffer copies before caching metadata and
+        // returning the live reader.
+        reader.clear_retained_global_buffers();
         // File metadata is store-free, so it outlives the reader opened here:
         // cache it to spare later reconstructions the footer read.
         file_cache
@@ -1821,7 +1898,7 @@ impl<S: IvfSubIndex, Q: Quantization> DeepSizeOf for IVFIndex<S, Q> {
             + self
                 .rq_search_cache
                 .as_ref()
-                .map(|cache| cache.rotated_centroids.len() * std::mem::size_of::<f32>())
+                .map(|cache| cache.estimated_memory_bytes())
                 .unwrap_or_default()
         // Skipping session since it is a weak ref
     }
@@ -1923,11 +2000,17 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         let centroids = ivf
             .centroids_array()
             .ok_or_else(|| Error::index("IVF_RQ raw-query search requires centroids"))?;
-        let rotated_centroids = rq.rotate_fsl_to_f32(centroids)?;
-        Ok(Some(Arc::new(RabitSearchCache {
-            rotated_centroids,
-            code_dim: rq.code_dim(),
-        })))
+        // Validate centroids and rotation payload at open time for all RawQuery
+        // metrics so malformed indexes fail on open and lazy Dot rotation is infallible.
+        rq.validate_centroid_rotation(centroids)?;
+        if storage.distance_type() != DistanceType::Dot {
+            // Cosine and L2 raw-query factor calculation never reads rotated centroids.
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(RabitSearchCache::new_lazy(
+            rq,
+            centroids.clone(),
+        ))))
     }
 
     fn rq_search_cache_from_state(
@@ -2150,6 +2233,110 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
     }
 
     /// Create a new IVF index.
+    #[cfg(test)]
+    pub(crate) fn index_reader_retained_global_buffers_len(&self) -> usize {
+        self.reader.metadata().retained_global_buffers.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn storage_reader_retained_global_buffers_len(&self) -> usize {
+        self.storage
+            .reader()
+            .metadata()
+            .retained_global_buffers
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_rq_search_cache(&self) -> bool {
+        self.rq_search_cache.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rq_search_cache_initialized_slots(&self) -> usize {
+        self.rq_search_cache
+            .as_ref()
+            .map(|c| {
+                c.rotated_centroids
+                    .iter()
+                    .filter(|slot| slot.get().is_some())
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Create a new IVF index.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn try_new(
+        object_store: Arc<ObjectStore>,
+        index_dir: Path,
+        uuid: Uuid,
+        frag_reuse_index: Option<ResolvedRemapping>,
+        file_metadata_cache: &LanceCache,
+        index_cache: LanceCache,
+        file_sizes: std::collections::HashMap<String, u64>,
+        context: IvfOpenContext,
+    ) -> Result<Self> {
+        let uuid_str = uuid.to_string();
+        let uri = index_dir
+            .clone()
+            .join(uuid_str.as_str())
+            .join(INDEX_FILE_NAME);
+        let aux_path = index_dir
+            .clone()
+            .join(uuid_str.as_str())
+            .join(INDEX_AUXILIARY_FILE_NAME);
+        let scheduler_config = SchedulerConfig::max_bandwidth(&object_store);
+        let scheduler = ScanScheduler::new(object_store.clone(), scheduler_config);
+
+        let cached_size = file_sizes
+            .get(INDEX_FILE_NAME)
+            .map(|&size| CachedFileSize::new(size))
+            .unwrap_or_else(CachedFileSize::unknown);
+        let aux_cached_size = file_sizes
+            .get(INDEX_AUXILIARY_FILE_NAME)
+            .map(|&size| CachedFileSize::new(size))
+            .unwrap_or_else(CachedFileSize::unknown);
+        let (index_reader, storage_reader) = tokio::try_join!(
+            async {
+                FileReader::try_open(
+                    scheduler.open_file(&uri, &cached_size).await?,
+                    None,
+                    Arc::<DecoderPlugins>::default(),
+                    file_metadata_cache,
+                    FileReaderOptions::default(),
+                )
+                .await
+            },
+            async {
+                FileReader::try_open(
+                    scheduler.open_file(&aux_path, &aux_cached_size).await?,
+                    None,
+                    Arc::<DecoderPlugins>::default(),
+                    file_metadata_cache,
+                    FileReaderOptions::default(),
+                )
+                .await
+            }
+        )?;
+        Self::try_new_with_readers(
+            object_store,
+            index_dir,
+            uuid,
+            frag_reuse_index,
+            file_metadata_cache,
+            index_cache,
+            scheduler,
+            index_reader,
+            storage_reader,
+            context,
+        )
+        .await
+    }
+
+    /// Create a new IVF index from pre-opened `index.idx` and `auxiliary.idx`
+    /// readers sharing `scheduler`.
     #[instrument(
         name = "ivf_index_initialize",
         target = TRACE_IO_EVENTS,
@@ -2159,14 +2346,16 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             resident_open_us, query_state_us, scheduler_requests, scheduler_bytes)
     )]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn try_new(
+    pub(crate) async fn try_new_with_readers(
         object_store: Arc<ObjectStore>,
         index_dir: Path,
         uuid: Uuid,
         frag_reuse_index: Option<ResolvedRemapping>,
         file_metadata_cache: &LanceCache,
         index_cache: LanceCache,
-        file_sizes: HashMap<String, u64>,
+        scheduler: Arc<ScanScheduler>,
+        mut index_reader: FileReader,
+        storage_reader: FileReader,
         mut context: IvfOpenContext,
     ) -> Result<Self> {
         // Consecutive wall intervals include time awaiting their futures. Keep counters
@@ -2208,25 +2397,11 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
                 .with_key_prefix(&object_store.store_prefix)
                 .with_key_prefix(aux_path.as_ref()),
         );
-        let scheduler_config = SchedulerConfig::max_bandwidth(&object_store);
-        let scheduler = ScanScheduler::new(object_store, scheduler_config);
-
         let uri = index_dir
             .clone()
             .join(uuid_str.as_str())
             .join(INDEX_FILE_NAME);
-        let cached_size = file_sizes
-            .get(INDEX_FILE_NAME)
-            .map(|&size| CachedFileSize::new(size))
-            .unwrap_or_else(CachedFileSize::unknown);
-        let index_reader = FileReader::try_open(
-            scheduler.open_file(&uri, &cached_size).await?,
-            None,
-            Arc::<DecoderPlugins>::default(),
-            file_metadata_cache,
-            FileReaderOptions::default(),
-        )
-        .await?;
+
         let index_metadata: IndexMetadata = serde_json::from_str(
             index_reader
                 .schema()
@@ -2244,47 +2419,43 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             .ok_or(Error::index(format!("{} not found", IVF_METADATA_KEY)))?
             .parse()
             .map_err(|e| Error::index(format!("Failed to decode IVF position: {}", e)))?;
-        finish_phase("index_reader_us");
-        let ivf_pb_bytes = index_reader.read_global_buffer(ivf_pos).await?;
-        finish_phase("model_read_us");
-        let ivf = IvfModel::try_from(pb::Ivf::decode(ivf_pb_bytes)?)?;
-
         let sub_index_metadata = index_reader
             .schema()
             .metadata
             .get(S::metadata_key())
             .ok_or(Error::index(format!("{} not found", S::metadata_key())))?;
         let sub_index_metadata: Vec<String> = serde_json::from_str(sub_index_metadata)?;
+        finish_phase("index_reader_us");
 
+        let (ivf_pb_bytes, storage) =
+            tokio::try_join!(index_reader.read_global_buffer(ivf_pos), async move {
+                match frag_reuse_index {
+                    Some(ResolvedRemapping::V0 { remapper, .. }) => {
+                        IvfQuantizationStorage::try_new_with_remapper(
+                            storage_reader,
+                            Some(remapper),
+                        )
+                        .await
+                    }
+                    Some(ResolvedRemapping::V1Translate { remapper, .. }) => Ok(
+                        IvfQuantizationStorage::try_new_with_remapper(storage_reader, None)
+                            .await?
+                            .with_row_id_remapping(remapper),
+                    ),
+                    // An untouched segment on a tagged dataset decodes the original
+                    // way, with no remapper.
+                    Some(ResolvedRemapping::V1Identity) | None => {
+                        IvfQuantizationStorage::try_new_with_remapper(storage_reader, None).await
+                    }
+                }
+            })?;
+        // Drop retained global buffer bytes from the live index reader now that
+        // the IVF protobuf has been fetched (storage_reader already cleared its
+        // retained buffers inside `IvfQuantizationStorage::try_new_with_remapper`).
+        index_reader.clear_retained_global_buffers();
+        finish_phase("model_read_us");
+        let ivf = IvfModel::try_from(pb::Ivf::decode(ivf_pb_bytes)?)?;
         finish_phase("model_decode_us");
-        let aux_cached_size = file_sizes
-            .get(INDEX_AUXILIARY_FILE_NAME)
-            .map(|&size| CachedFileSize::new(size))
-            .unwrap_or_else(CachedFileSize::unknown);
-        let storage_reader = FileReader::try_open(
-            scheduler.open_file(&aux_path, &aux_cached_size).await?,
-            None,
-            Arc::<DecoderPlugins>::default(),
-            file_metadata_cache,
-            FileReaderOptions::default(),
-        )
-        .await?;
-        let storage = match frag_reuse_index {
-            Some(ResolvedRemapping::V0 { remapper, .. }) => {
-                IvfQuantizationStorage::try_new_with_remapper(storage_reader, Some(remapper))
-                    .await?
-            }
-            Some(ResolvedRemapping::V1Translate { remapper, .. }) => {
-                IvfQuantizationStorage::try_new_with_remapper(storage_reader, None)
-                    .await?
-                    .with_row_id_remapping(remapper)
-            }
-            // An untouched segment on a tagged dataset decodes the original
-            // way, with no remapper.
-            Some(ResolvedRemapping::V1Identity) | None => {
-                IvfQuantizationStorage::try_new_with_remapper(storage_reader, None).await?
-            }
-        };
         finish_phase("quantizer_open_us");
         let resident_columns = Self::resident_columns_at_open(
             &storage,

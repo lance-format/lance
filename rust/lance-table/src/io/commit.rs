@@ -30,6 +30,7 @@ use std::sync::atomic::AtomicBool;
 use std::{fmt::Debug, fs::DirEntry};
 
 use super::manifest::write_manifest;
+use bytes::{Bytes, BytesMut};
 use chrono::{DateTime, Utc};
 use futures::Stream;
 use futures::future::Either;
@@ -41,7 +42,9 @@ use futures::{
 use lance_file::format::{MAGIC, MAJOR_VERSION, MINOR_VERSION};
 use lance_io::object_writer::{ObjectWriter, WriteResult, get_etag};
 use object_store::ObjectStoreExt as OSObjectStoreExt;
-use object_store::{Error as ObjectStoreError, ObjectStore as OSObjectStore, path::Path};
+use object_store::{
+    Error as ObjectStoreError, GetOptions, GetRange, ObjectStore as OSObjectStore, path::Path,
+};
 use object_store::{ObjectMeta, PutOptions};
 use tracing::{debug, info};
 use url::Url;
@@ -980,6 +983,45 @@ pub trait CommitHandler: Debug + Send + Sync {
         default_resolve_version(base_path, version, object_store).await
     }
 
+    /// Resolve a specific version's manifest location and optionally fuse a
+    /// suffix `GET` of the manifest tail in the same round-trip.
+    ///
+    /// Custom commit handlers keep this default, which delegates directly to
+    /// [`Self::resolve_version_location`] without fetching any body bytes.
+    #[doc(hidden)]
+    async fn resolve_version_location_with_tail(
+        &self,
+        base_path: &Path,
+        version: u64,
+        object_store: &ObjectStore,
+        fetch_tail: bool,
+    ) -> Result<(ManifestLocation, Option<Bytes>)> {
+        let _ = fetch_tail;
+        let location = self
+            .resolve_version_location(base_path, version, &object_store.inner)
+            .await?;
+        Ok((location, None))
+    }
+
+    /// Resolve the latest manifest location and optionally fuse a suffix `GET`
+    /// of the manifest tail when `should_fetch_tail(version)` returns `true`.
+    ///
+    /// Custom commit handlers keep this default, which delegates directly to
+    /// [`Self::resolve_latest_location`] without fetching any body bytes.
+    #[doc(hidden)]
+    async fn resolve_latest_location_with_tail(
+        &self,
+        base_path: &Path,
+        object_store: &ObjectStore,
+        should_fetch_tail: &(dyn Fn(u64) -> bool + Sync),
+    ) -> Result<(ManifestLocation, Option<Bytes>)> {
+        let _ = should_fetch_tail;
+        let location = self
+            .resolve_latest_location(base_path, object_store)
+            .await?;
+        Ok((location, None))
+    }
+
     /// Check whether an attached manifest version exists without loading it.
     ///
     /// The default implementation probes the deterministic manifest path for
@@ -1237,6 +1279,129 @@ async fn default_resolve_version(
             })
         }
         Err(e) => Err(e.into()),
+    }
+}
+
+pub(crate) enum ManifestSuffixRead {
+    Ok {
+        meta: ObjectMeta,
+        bytes: Bytes,
+    },
+    NotFound {
+        path: String,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    Fallback,
+}
+
+async fn collect_byte_stream(
+    mut stream: lance_io::traits::ByteStream,
+) -> object_store::Result<Bytes> {
+    let Some(first) = stream.try_next().await? else {
+        return Ok(Bytes::new());
+    };
+    let Some(second) = stream.try_next().await? else {
+        return Ok(first);
+    };
+    let mut buf = BytesMut::with_capacity(first.len() + second.len());
+    buf.extend_from_slice(&first);
+    buf.extend_from_slice(&second);
+    while let Some(chunk) = stream.try_next().await? {
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf.freeze())
+}
+
+pub(crate) async fn read_manifest_suffix(
+    object_store: &ObjectStore,
+    path: &Path,
+) -> Result<ManifestSuffixRead> {
+    let suffix_len = object_store.block_size().max(20) as u64;
+    let options = GetOptions {
+        range: Some(GetRange::Suffix(suffix_len)),
+        ..Default::default()
+    };
+    match object_store.read_object_stream(path, options).await {
+        Ok((meta, range, stream)) => {
+            let bytes = collect_byte_stream(stream).await?;
+            let expected_len = range.end.saturating_sub(range.start);
+            if range.end != meta.size || bytes.len() as u64 != expected_len {
+                return Ok(ManifestSuffixRead::Fallback);
+            }
+            Ok(ManifestSuffixRead::Ok { meta, bytes })
+        }
+        Err(ObjectStoreError::NotFound { path, source }) => {
+            Ok(ManifestSuffixRead::NotFound { path, source })
+        }
+        Err(ObjectStoreError::NotSupported { .. } | ObjectStoreError::NotImplemented { .. }) => {
+            Ok(ManifestSuffixRead::Fallback)
+        }
+        Err(ObjectStoreError::Generic { ref source, .. })
+            if {
+                let msg = source.to_string();
+                msg.contains("416") || msg.contains("InvalidRange") || msg.contains("invalid range")
+            } =>
+        {
+            Ok(ManifestSuffixRead::Fallback)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn default_resolve_version_with_tail(
+    base_path: &Path,
+    version: u64,
+    object_store: &ObjectStore,
+    fetch_tail: bool,
+) -> Result<(ManifestLocation, Option<Bytes>)> {
+    if !fetch_tail || is_detached_version(version) {
+        let location = default_resolve_version(base_path, version, &object_store.inner).await?;
+        return Ok((location, None));
+    }
+
+    let v2_path = ManifestNamingScheme::V2.manifest_path(base_path, version);
+    match read_manifest_suffix(object_store, &v2_path).await? {
+        ManifestSuffixRead::Ok { meta, bytes } => Ok((
+            ManifestLocation {
+                version,
+                path: v2_path,
+                size: Some(meta.size),
+                naming_scheme: ManifestNamingScheme::V2,
+                e_tag: meta.e_tag,
+                identity: None,
+                last_modified: None,
+            },
+            Some(bytes),
+        )),
+        ManifestSuffixRead::NotFound { .. } => {
+            let v1_path = ManifestNamingScheme::V1.manifest_path(base_path, version);
+            match read_manifest_suffix(object_store, &v1_path).await? {
+                ManifestSuffixRead::Ok { meta, bytes } => Ok((
+                    ManifestLocation {
+                        version,
+                        path: v1_path,
+                        size: Some(meta.size),
+                        naming_scheme: ManifestNamingScheme::V1,
+                        e_tag: meta.e_tag,
+                        identity: None,
+                        last_modified: None,
+                    },
+                    Some(bytes),
+                )),
+                ManifestSuffixRead::NotFound { path, source } => {
+                    Err(Error::dataset_not_found(path, source))
+                }
+                ManifestSuffixRead::Fallback => {
+                    let location =
+                        default_resolve_version(base_path, version, &object_store.inner).await?;
+                    Ok((location, None))
+                }
+            }
+        }
+        ManifestSuffixRead::Fallback => {
+            let location = default_resolve_version(base_path, version, &object_store.inner).await?;
+            Ok((location, None))
+        }
     }
 }
 /// Adapt an object_store credentials into AWS SDK creds
@@ -1499,6 +1664,16 @@ impl CommitHandler for UnsafeCommitHandler {
         false
     }
 
+    async fn resolve_version_location_with_tail(
+        &self,
+        base_path: &Path,
+        version: u64,
+        object_store: &ObjectStore,
+        fetch_tail: bool,
+    ) -> Result<(ManifestLocation, Option<Bytes>)> {
+        default_resolve_version_with_tail(base_path, version, object_store, fetch_tail).await
+    }
+
     async fn commit(
         &self,
         manifest: &mut Manifest,
@@ -1740,6 +1915,16 @@ impl CommitHandler for RenameCommitHandler {
         false
     }
 
+    async fn resolve_version_location_with_tail(
+        &self,
+        base_path: &Path,
+        version: u64,
+        object_store: &ObjectStore,
+        fetch_tail: bool,
+    ) -> Result<(ManifestLocation, Option<Bytes>)> {
+        default_resolve_version_with_tail(base_path, version, object_store, fetch_tail).await
+    }
+
     async fn commit(
         &self,
         manifest: &mut Manifest,
@@ -1810,6 +1995,16 @@ impl CommitHandler for ConditionalPutCommitHandler {
 
     fn propagate_commit_error_after_success(&self) -> bool {
         false
+    }
+
+    async fn resolve_version_location_with_tail(
+        &self,
+        base_path: &Path,
+        version: u64,
+        object_store: &ObjectStore,
+        fetch_tail: bool,
+    ) -> Result<(ManifestLocation, Option<Bytes>)> {
+        default_resolve_version_with_tail(base_path, version, object_store, fetch_tail).await
     }
 
     async fn commit(
@@ -1886,6 +2081,16 @@ struct TencentCosCommitHandler;
 impl CommitHandler for TencentCosCommitHandler {
     fn is_version_not_found_definitive(&self) -> bool {
         true
+    }
+
+    async fn resolve_version_location_with_tail(
+        &self,
+        base_path: &Path,
+        version: u64,
+        object_store: &ObjectStore,
+        fetch_tail: bool,
+    ) -> Result<(ManifestLocation, Option<Bytes>)> {
+        default_resolve_version_with_tail(base_path, version, object_store, fetch_tail).await
     }
 
     async fn commit(

@@ -817,7 +817,7 @@ impl TableBuilder {
         store_params: Option<ObjectStoreParams>,
         base_store_params: Option<Arc<HashMap<String, ObjectStoreParams>>>,
     ) -> Result<Table> {
-        let (manifest, location) = if let Some(mut manifest) = manifest {
+        let (manifest, location, prefetched_indices) = if let Some(mut manifest) = manifest {
             ensure_can_read_manifest(&manifest)?;
             check_manifest_storage_version(&mut manifest)?;
             let location = commit_handler
@@ -827,22 +827,35 @@ impl TableBuilder {
                 let reader = object_store.open(&location.path).await?;
                 populate_manifest_schema_dictionaries(&mut manifest, reader.as_ref()).await?;
             }
-            (Arc::new(manifest), location)
+            (Arc::new(manifest), location, None)
         } else {
-            let manifest_location = match version_number {
+            let should_fetch_tail = |version: u64| {
+                !session.require_manifest_etag
+                    && session.should_fuse_manifest_tail(&table_uri, version)
+            };
+            let (mut manifest_location, prefetched_tail) = match version_number {
                 Some(version) => {
                     let target_manifest_result = commit_handler
-                        .resolve_version_location(&base_path, version, &object_store.inner)
+                        .resolve_version_location_with_tail(
+                            &base_path,
+                            version,
+                            &object_store,
+                            should_fetch_tail(version),
+                        )
                         .await;
                     // This may fail due to the uri is not the right branch
                     // In this case we should try to load the latest version and checkout the right branch and version_number
                     match target_manifest_result {
-                        Ok(manifest_location) => manifest_location,
+                        Ok(resolved) => resolved,
                         Err(e) => {
                             if let Error::VersionNotFound { message: _ } = e {
                                 // If the version is not found, we need to try to load the latest version.
                                 commit_handler
-                                    .resolve_latest_location(&base_path, &object_store)
+                                    .resolve_latest_location_with_tail(
+                                        &base_path,
+                                        &object_store,
+                                        &should_fetch_tail,
+                                    )
                                     .await?
                             } else {
                                 return Err(e);
@@ -851,7 +864,11 @@ impl TableBuilder {
                     }
                 }
                 None => commit_handler
-                    .resolve_latest_location(&base_path, &object_store)
+                    .resolve_latest_location_with_tail(
+                        &base_path,
+                        &object_store,
+                        &should_fetch_tail,
+                    )
                     .await
                     .map_err(|e| match &e {
                         Error::NotFound { .. } => {
@@ -861,17 +878,18 @@ impl TableBuilder {
                     })?,
             };
 
-            let manifest = Table::get_manifest(
+            let (manifest, prefetched_indices) = Table::get_manifest_with_tail(
                 &object_store,
-                &manifest_location,
+                &mut manifest_location,
                 &table_uri,
                 session.as_ref(),
+                prefetched_tail,
             )
             .await?;
-            (manifest, manifest_location)
+            (manifest, manifest_location, prefetched_indices)
         };
 
-        Table::checkout_manifest(
+        let table = Table::checkout_manifest(
             object_store,
             base_path,
             table_uri,
@@ -883,7 +901,11 @@ impl TableBuilder {
             store_params,
             base_store_params,
         )
-        .await
+        .await?;
+        if let Some(indices) = prefetched_indices {
+            table.state.store_loaded_index_metadata(indices);
+        }
+        Ok(table)
     }
 }
 

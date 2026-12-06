@@ -26,7 +26,7 @@ use crate::vector::bq::transform::{
 };
 use crate::vector::bq::{
     RABIT_DEFAULT_NUM_BITS, RQBuildParams, RQRotationType, rabit_binary_code_bytes, rabit_ex_bits,
-    rotation::{apply_fast_rotation, random_fast_rotation_signs},
+    rotation::{apply_fast_rotation, fast_rotation_signs_len, random_fast_rotation_signs},
     validate_rq_num_bits,
 };
 use crate::vector::quantizer::{Quantization, Quantizer, QuantizerBuildParams};
@@ -707,6 +707,217 @@ impl RabitQuantizer {
                     );
 
                 ndarray::Array2::from_shape_vec((code_dim, ncols).f(), rotated_data).unwrap()
+            }
+        }
+    }
+
+    /// Validate that `centroids` and this quantizer's rotation payload satisfy
+    /// every precondition required to rotate any centroid row without error or panic.
+    pub fn validate_centroid_rotation(&self, centroids: &FixedSizeListArray) -> Result<()> {
+        let dim = self.dim();
+        let value_len = centroids.value_length();
+        if value_len < 0 || value_len as usize != dim {
+            return Err(Error::invalid_input(format!(
+                "Vector dimension mismatch: {} != {}",
+                value_len, dim
+            )));
+        }
+
+        let value_type = centroids.value_type();
+        let values_len = match value_type {
+            DataType::Float16 => centroids
+                .values()
+                .as_any()
+                .downcast_ref::<arrow_array::Float16Array>()
+                .ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "Vector values have unexpected data type: {}",
+                        value_type
+                    ))
+                })?
+                .len(),
+            DataType::Float32 => centroids
+                .values()
+                .as_any()
+                .downcast_ref::<arrow_array::Float32Array>()
+                .ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "Vector values have unexpected data type: {}",
+                        value_type
+                    ))
+                })?
+                .len(),
+            DataType::Float64 => centroids
+                .values()
+                .as_any()
+                .downcast_ref::<arrow_array::Float64Array>()
+                .ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "Vector values have unexpected data type: {}",
+                        value_type
+                    ))
+                })?
+                .len(),
+            other => {
+                return Err(Error::invalid_input(format!(
+                    "Unsupported data type: {:?}",
+                    other
+                )));
+            }
+        };
+
+        let required_values = centroids
+            .offset()
+            .checked_add(centroids.len())
+            .and_then(|end| end.checked_mul(dim))
+            .ok_or_else(|| Error::invalid_input("Centroid array dimensions overflow usize"))?;
+        if required_values > values_len {
+            return Err(Error::invalid_input(format!(
+                "Centroid values buffer too short: need {}, got {}",
+                required_values, values_len
+            )));
+        }
+
+        let code_dim = self.code_dim();
+        match self.rotation_type() {
+            RQRotationType::Fast => {
+                let signs = self.metadata.fast_rotation_signs.as_ref().ok_or_else(|| {
+                    Error::invalid_input("RabitQ fast rotation is missing fast_rotation_signs")
+                })?;
+                let expected_len = fast_rotation_signs_len(code_dim);
+                if signs.len() != expected_len {
+                    return Err(Error::invalid_input(format!(
+                        "RabitQ fast_rotation_signs length={} does not match expected length={} for dimension={}",
+                        signs.len(),
+                        expected_len,
+                        code_dim
+                    )));
+                }
+            }
+            RQRotationType::Matrix => {
+                let rotate_mat = self.metadata.rotate_mat.as_ref().ok_or_else(|| {
+                    Error::invalid_input("RabitQ matrix rotation is missing rotate_mat")
+                })?;
+                if rotate_mat.len() != code_dim || rotate_mat.value_length() != code_dim as i32 {
+                    return Err(Error::invalid_input(format!(
+                        "RabitQ matrix rotation shape=({}, {}) does not match code_dim={}",
+                        rotate_mat.len(),
+                        rotate_mat.value_length(),
+                        code_dim
+                    )));
+                }
+                if rotate_mat.value_type() != value_type {
+                    return Err(Error::invalid_input(format!(
+                        "RabitQ matrix rotation value type {} does not match centroid value type {}",
+                        rotate_mat.value_type(),
+                        value_type
+                    )));
+                }
+                let expected_elems = code_dim.checked_mul(code_dim).ok_or_else(|| {
+                    Error::invalid_input("RabitQ matrix rotation dimensions overflow usize")
+                })?;
+                let mat_values_len = match value_type {
+                    DataType::Float16 => rotate_mat
+                        .values()
+                        .as_any()
+                        .downcast_ref::<arrow_array::Float16Array>()
+                        .ok_or_else(|| {
+                            Error::invalid_input("RabitQ rotate_mat values downcast failed")
+                        })?
+                        .len(),
+                    DataType::Float32 => rotate_mat
+                        .values()
+                        .as_any()
+                        .downcast_ref::<arrow_array::Float32Array>()
+                        .ok_or_else(|| {
+                            Error::invalid_input("RabitQ rotate_mat values downcast failed")
+                        })?
+                        .len(),
+                    DataType::Float64 => rotate_mat
+                        .values()
+                        .as_any()
+                        .downcast_ref::<arrow_array::Float64Array>()
+                        .ok_or_else(|| {
+                            Error::invalid_input("RabitQ rotate_mat values downcast failed")
+                        })?
+                        .len(),
+                    _ => unreachable!("value_type validated above"),
+                };
+                if rotate_mat.offset() != 0 || mat_values_len != expected_elems {
+                    return Err(Error::invalid_input(format!(
+                        "RabitQ matrix rotation buffer length={} (offset={}) does not match expected {}",
+                        mat_values_len,
+                        rotate_mat.offset(),
+                        expected_elems
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Rotate a single centroid row from a `FixedSizeListArray` that has already
+    /// passed [`Self::validate_centroid_rotation`].
+    ///
+    /// # Panics
+    /// Panics if `row_idx >= centroids.len()` or if `validate_centroid_rotation`
+    /// was not satisfied for `centroids`.
+    pub fn rotate_single_fsl_to_f32_validated(
+        &self,
+        centroids: &FixedSizeListArray,
+        row_idx: usize,
+    ) -> Box<[f32]> {
+        debug_assert!(row_idx < centroids.len());
+        match centroids.value_type() {
+            DataType::Float16 => {
+                self.rotate_single_fsl_to_f32_typed::<Float16Type>(centroids, row_idx)
+            }
+            DataType::Float32 => {
+                self.rotate_single_fsl_to_f32_typed::<Float32Type>(centroids, row_idx)
+            }
+            DataType::Float64 => {
+                self.rotate_single_fsl_to_f32_typed::<Float64Type>(centroids, row_idx)
+            }
+            dt => unreachable!("validated centroid value type must be float, got {:?}", dt),
+        }
+    }
+
+    fn rotate_single_fsl_to_f32_typed<T: ArrowFloatType>(
+        &self,
+        centroids: &FixedSizeListArray,
+        row_idx: usize,
+    ) -> Box<[f32]>
+    where
+        T::Native: AsPrimitive<f32>,
+    {
+        let dim = self.dim();
+        let code_dim = self.code_dim();
+        let values = centroids
+            .values()
+            .as_any()
+            .downcast_ref::<T::ArrayType>()
+            .expect("validated centroid values type")
+            .as_slice();
+        let start = (centroids.offset() + row_idx) * dim;
+        let row = &values[start..start + dim];
+        match self.rotation_type() {
+            RQRotationType::Fast => {
+                let signs = self.fast_rotation_signs();
+                let mut out = vec![0.0f32; code_dim];
+                apply_fast_rotation(row, &mut out, signs);
+                out.into_boxed_slice()
+            }
+            RQRotationType::Matrix => {
+                let rotate_mat = self.rotate_mat::<T>();
+                let rotate_mat = rotate_mat.slice(s![.., 0..dim]);
+                let vec_col = ndarray::ArrayView2::from_shape((dim, 1), row)
+                    .expect("validated centroid row shape");
+                let rotated = rotate_mat.dot(&vec_col);
+                rotated
+                    .iter()
+                    .map(|v| v.as_())
+                    .collect::<Vec<f32>>()
+                    .into_boxed_slice()
             }
         }
     }
@@ -1764,5 +1975,162 @@ mod tests {
             "{}",
             err
         );
+    }
+
+    #[test]
+    fn test_validate_centroid_rotation_rejects_malformed_inputs() {
+        let dim = 32usize;
+        let vectors = Float32Array::from((0..4 * dim).map(|i| i as f32 * 0.01).collect::<Vec<_>>());
+        let centroids = FixedSizeListArray::try_new_from_values(vectors, dim as i32).unwrap();
+
+        // Fast rotation: valid succeeds.
+        let fast_q = RabitQuantizer::build(
+            &centroids,
+            DistanceType::Cosine,
+            &RQBuildParams::with_rotation_type(3, RQRotationType::Fast),
+        )
+        .unwrap();
+        fast_q.validate_centroid_rotation(&centroids).unwrap();
+
+        // Wrong centroid width fails.
+        let bad_width =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0f32; 4 * 16]), 16)
+                .unwrap();
+        assert!(fast_q.validate_centroid_rotation(&bad_width).is_err());
+
+        // Non-float centroid type fails.
+        let bad_type = FixedSizeListArray::try_new_from_values(
+            arrow_array::Int32Array::from(vec![0i32; 4 * dim]),
+            dim as i32,
+        )
+        .unwrap();
+        assert!(fast_q.validate_centroid_rotation(&bad_type).is_err());
+
+        // Missing fast_rotation_signs fails.
+        let mut missing_signs = fast_q.metadata_ref().clone();
+        missing_signs.fast_rotation_signs = None;
+        let q_missing_signs = RabitQuantizer {
+            metadata: missing_signs,
+        };
+        assert!(
+            q_missing_signs
+                .validate_centroid_rotation(&centroids)
+                .is_err()
+        );
+
+        // Wrong fast_rotation_signs length fails.
+        let mut short_signs = fast_q.metadata_ref().clone();
+        short_signs.fast_rotation_signs.as_mut().unwrap().pop();
+        let q_short_signs = RabitQuantizer {
+            metadata: short_signs,
+        };
+        assert!(
+            q_short_signs
+                .validate_centroid_rotation(&centroids)
+                .is_err()
+        );
+
+        // Matrix rotation: valid succeeds.
+        let mat_q = RabitQuantizer::build(
+            &centroids,
+            DistanceType::Dot,
+            &RQBuildParams::with_rotation_type(3, RQRotationType::Matrix),
+        )
+        .unwrap();
+        mat_q.validate_centroid_rotation(&centroids).unwrap();
+
+        // Missing rotate_mat fails.
+        let mut missing_mat = mat_q.metadata_ref().clone();
+        missing_mat.rotate_mat = None;
+        let q_missing_mat = RabitQuantizer {
+            metadata: missing_mat,
+        };
+        assert!(
+            q_missing_mat
+                .validate_centroid_rotation(&centroids)
+                .is_err()
+        );
+
+        // Wrong rotate_mat shape fails.
+        let mut bad_shape_mat = mat_q.metadata_ref().clone();
+        bad_shape_mat.rotate_mat = Some(
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0f32; 16 * 16]), 16)
+                .unwrap(),
+        );
+        let q_bad_shape = RabitQuantizer {
+            metadata: bad_shape_mat,
+        };
+        assert!(q_bad_shape.validate_centroid_rotation(&centroids).is_err());
+
+        // Mismatched rotate_mat element type vs centroids fails.
+        let f64_centroids = FixedSizeListArray::try_new_from_values(
+            arrow_array::Float64Array::from(vec![0.5f64; 4 * dim]),
+            dim as i32,
+        )
+        .unwrap();
+        assert!(mat_q.validate_centroid_rotation(&f64_centroids).is_err());
+    }
+
+    #[test]
+    fn test_rotate_single_fsl_to_f32_validated_matches_batch_rotate() {
+        let dim = 40usize; // non-power-of-two exercises Kac mixing too
+        let raw: Vec<f32> = (0..6 * dim)
+            .map(|i| ((i % 19) as f32 - 9.0) * 0.13)
+            .collect();
+        let f32_fsl =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(raw.clone()), dim as i32)
+                .unwrap();
+        let f16_fsl = FixedSizeListArray::try_new_from_values(
+            arrow_array::Float16Array::from_iter_values(
+                raw.iter().copied().map(half::f16::from_f32),
+            ),
+            dim as i32,
+        )
+        .unwrap();
+        let f64_fsl = FixedSizeListArray::try_new_from_values(
+            arrow_array::Float64Array::from_iter_values(raw.iter().copied().map(f64::from)),
+            dim as i32,
+        )
+        .unwrap();
+
+        for rotation_type in [RQRotationType::Fast, RQRotationType::Matrix] {
+            for fsl in [&f32_fsl, &f16_fsl, &f64_fsl] {
+                let q = RabitQuantizer::build(
+                    fsl,
+                    DistanceType::Dot,
+                    &RQBuildParams::with_rotation_type(5, rotation_type),
+                )
+                .unwrap();
+                q.validate_centroid_rotation(fsl).unwrap();
+                let batch = q.rotate_fsl_to_f32(fsl).unwrap();
+                let code_dim = q.code_dim();
+                for row in 0..fsl.len() {
+                    let single = q.rotate_single_fsl_to_f32_validated(fsl, row);
+                    let expected = &batch[row * code_dim..(row + 1) * code_dim];
+                    assert_eq!(single.len(), expected.len());
+                    for (a, b) in single.iter().zip(expected.iter()) {
+                        assert!(
+                            (a - b).abs() <= 1e-5,
+                            "rotation_type={rotation_type:?} dt={} row={row}: {a} != {b}",
+                            fsl.value_type()
+                        );
+                    }
+                }
+                // Sliced FixedSizeListArray with non-zero offset also matches.
+                let sliced_arr = fsl.slice(2, 3);
+                let sliced = sliced_arr
+                    .as_any()
+                    .downcast_ref::<FixedSizeListArray>()
+                    .unwrap();
+                q.validate_centroid_rotation(sliced).unwrap();
+                for row in 0..sliced.len() {
+                    let single = q.rotate_single_fsl_to_f32_validated(sliced, row);
+                    let expected = &batch[(row + 2) * code_dim..(row + 3) * code_dim];
+                    for (a, b) in single.iter().zip(expected.iter()) {
+                        assert!((a - b).abs() <= 1e-5);
+                    }
+                }
+            }
+        }
     }
 }
