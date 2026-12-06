@@ -1429,7 +1429,13 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
             let rows = (c as u64).min(rows_remaining);
             out[i] = self.decoded_bytes_for_rows(rows)?;
             if is_nullable {
-                out[i] += rows.div_ceil(8);
+                let validity_bytes = rows.div_ceil(8);
+                out[i] = out[i].checked_add(validity_bytes).ok_or_else(|| {
+                    Error::not_supported(format!(
+                        "plan_decoded_bytes: {} data bytes plus {validity_bytes} validity bytes overflowed u64 for field '{}'",
+                        out[i], self.field.name()
+                    ))
+                })?;
             }
         }
         Ok(out)
