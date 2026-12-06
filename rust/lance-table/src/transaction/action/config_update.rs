@@ -26,27 +26,101 @@ use lance_core::{Error, Result};
 ///
 /// This is reference-stable rather than a delta -- config keys and field ids are
 /// stable coordinates -- so two operations editing different keys commute.
+///
+/// Every update is safe to build: apply checks it against the table it lands
+/// on, including the reserved key rules. Start from
+/// [`ConfigUpdate::default`], which changes nothing, and add the maps to edit.
+///
+/// ```
+/// # use lance_table::transaction::UpdateMap;
+/// # use lance_table::transaction::action::{ConfigUpdate, FieldRef};
+/// let set_interval = UpdateMap {
+///     update_entries: vec![("lance.auto_cleanup.interval", "20").into()],
+///     replace: false,
+/// };
+/// let drop_comment = UpdateMap {
+///     update_entries: vec![("comment", None).into()],
+///     replace: false,
+/// };
+/// let update = ConfigUpdate::default()
+///     .with_config(set_interval)
+///     .with_field_metadata(FieldRef::Committed(0), drop_comment);
+/// assert!(update.table_metadata().is_none());
+/// ```
 #[derive(Debug, Clone, PartialEq, DeepSizeOf, Default)]
 pub struct ConfigUpdate {
-    /// Dataset config.
-    pub config: Option<UpdateMap>,
-    /// Table metadata.
-    pub table_metadata: Option<UpdateMap>,
-    /// Schema-level metadata.
-    pub schema_metadata: Option<UpdateMap>,
-    /// Per-field metadata, in application order. Keyed by [`FieldRef`] so a field
-    /// minted earlier in the same operation can be given metadata.
-    pub field_metadata: Vec<FieldMetadataUpdate>,
+    config: Option<UpdateMap>,
+    table_metadata: Option<UpdateMap>,
+    schema_metadata: Option<UpdateMap>,
+    field_metadata: Vec<FieldMetadataUpdate>,
 }
 
 /// One field's metadata within a [`ConfigUpdate`].
 #[derive(Debug, Clone, PartialEq, DeepSizeOf)]
 pub struct FieldMetadataUpdate {
-    pub field: FieldRef,
-    pub updates: UpdateMap,
+    field: FieldRef,
+    updates: UpdateMap,
+}
+
+impl FieldMetadataUpdate {
+    /// The field whose metadata is edited.
+    pub fn field(&self) -> FieldRef {
+        self.field
+    }
+
+    /// The edit to the field's metadata.
+    pub fn updates(&self) -> &UpdateMap {
+        &self.updates
+    }
 }
 
 impl ConfigUpdate {
+    /// Edit the dataset config, replacing any edit set before.
+    pub fn with_config(mut self, updates: UpdateMap) -> Self {
+        self.config = Some(updates);
+        self
+    }
+
+    /// Edit the table metadata, replacing any edit set before.
+    pub fn with_table_metadata(mut self, updates: UpdateMap) -> Self {
+        self.table_metadata = Some(updates);
+        self
+    }
+
+    /// Edit the schema-level metadata, replacing any edit set before.
+    pub fn with_schema_metadata(mut self, updates: UpdateMap) -> Self {
+        self.schema_metadata = Some(updates);
+        self
+    }
+
+    /// Edit one field's metadata, after any field edits added before. `field`
+    /// may be minted earlier in the same operation.
+    pub fn with_field_metadata(mut self, field: FieldRef, updates: UpdateMap) -> Self {
+        self.field_metadata
+            .push(FieldMetadataUpdate { field, updates });
+        self
+    }
+
+    /// The edit to the dataset config, or `None` to leave it alone.
+    pub fn config(&self) -> Option<&UpdateMap> {
+        self.config.as_ref()
+    }
+
+    /// The edit to the table metadata, or `None` to leave it alone.
+    pub fn table_metadata(&self) -> Option<&UpdateMap> {
+        self.table_metadata.as_ref()
+    }
+
+    /// The edit to the schema-level metadata, or `None` to leave it alone.
+    pub fn schema_metadata(&self) -> Option<&UpdateMap> {
+        self.schema_metadata.as_ref()
+    }
+
+    /// The per-field metadata edits, in application order.
+    pub fn field_metadata(&self) -> &[FieldMetadataUpdate] {
+        &self.field_metadata
+    }
+
     pub(super) fn apply(&self, state: &mut ApplyState) -> Result<()> {
         if let Some(updates) = &self.config {
             if updates
@@ -260,25 +334,26 @@ impl TryFrom<pb_actions::ConfigUpdate> for ConfigUpdate {
     type Error = Error;
 
     fn try_from(message: pb_actions::ConfigUpdate) -> Result<Self> {
-        Ok(Self {
-            config: message.config.as_ref().map(UpdateMap::from),
-            table_metadata: message.table_metadata.as_ref().map(UpdateMap::from),
-            schema_metadata: message.schema_metadata.as_ref().map(UpdateMap::from),
-            field_metadata: message
-                .field_metadata
-                .into_iter()
-                .map(|update| {
-                    Ok(FieldMetadataUpdate {
-                        field: required(update.field, "ConfigUpdate.field_metadata.field")?
-                            .try_into()?,
-                        updates: UpdateMap::from(&required(
-                            update.updates,
-                            "ConfigUpdate.field_metadata.updates",
-                        )?),
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?,
-        })
+        let mut update = Self::default();
+        if let Some(updates) = &message.config {
+            update = update.with_config(updates.into());
+        }
+        if let Some(updates) = &message.table_metadata {
+            update = update.with_table_metadata(updates.into());
+        }
+        if let Some(updates) = &message.schema_metadata {
+            update = update.with_schema_metadata(updates.into());
+        }
+        for field_update in message.field_metadata {
+            update = update.with_field_metadata(
+                required(field_update.field, "ConfigUpdate.field_metadata.field")?.try_into()?,
+                UpdateMap::from(&required(
+                    field_update.updates,
+                    "ConfigUpdate.field_metadata.updates",
+                )?),
+            );
+        }
+        Ok(update)
     }
 }
 
@@ -329,10 +404,9 @@ mod tests {
 
         let next = apply(
             &manifest,
-            vec![Action::ConfigUpdate(ConfigUpdate {
-                config: Some(merge(&[("drop", None), ("added", Some("1"))])),
-                ..Default::default()
-            })],
+            vec![Action::ConfigUpdate(
+                ConfigUpdate::default().with_config(merge(&[("drop", None), ("added", Some("1"))])),
+            )],
         )
         .unwrap();
 
@@ -348,10 +422,9 @@ mod tests {
 
         let next = apply(
             &manifest,
-            vec![Action::ConfigUpdate(ConfigUpdate {
-                table_metadata: Some(replace(&[("new", "1")])),
-                ..Default::default()
-            })],
+            vec![Action::ConfigUpdate(
+                ConfigUpdate::default().with_table_metadata(replace(&[("new", "1")])),
+            )],
         )
         .unwrap();
 
@@ -363,14 +436,14 @@ mod tests {
     fn test_config_update_edits_schema_and_field_metadata() {
         let next = apply(
             &backed_manifest(),
-            vec![Action::ConfigUpdate(ConfigUpdate {
-                schema_metadata: Some(merge(&[("schema", Some("yes"))])),
-                field_metadata: vec![FieldMetadataUpdate {
-                    field: FieldRef::Committed(0),
-                    updates: merge(&[("comment", Some("the id"))]),
-                }],
-                ..Default::default()
-            })],
+            vec![Action::ConfigUpdate(
+                ConfigUpdate::default()
+                    .with_schema_metadata(merge(&[("schema", Some("yes"))]))
+                    .with_field_metadata(
+                        FieldRef::Committed(0),
+                        merge(&[("comment", Some("the id"))]),
+                    ),
+            )],
         )
         .unwrap();
 
@@ -384,18 +457,11 @@ mod tests {
         let next = apply(
             &backed_manifest(),
             vec![
-                Action::AddField(AddField {
-                    local: 0,
-                    parent: None,
-                    def: added_field("fresh"),
-                }),
-                Action::ConfigUpdate(ConfigUpdate {
-                    field_metadata: vec![FieldMetadataUpdate {
-                        field: FieldRef::Local(0),
-                        updates: merge(&[("comment", Some("brand new"))]),
-                    }],
-                    ..Default::default()
-                }),
+                Action::AddField(AddField::new(0, added_field("fresh"))),
+                Action::ConfigUpdate(ConfigUpdate::default().with_field_metadata(
+                    FieldRef::Local(0),
+                    merge(&[("comment", Some("brand new"))]),
+                )),
             ],
         )
         .unwrap();
@@ -431,13 +497,10 @@ mod tests {
     }
 
     fn promote_to_blob_v2(field: i32) -> Action {
-        Action::ConfigUpdate(ConfigUpdate {
-            field_metadata: vec![FieldMetadataUpdate {
-                field: FieldRef::Committed(field),
-                updates: merge(&[(ARROW_EXT_NAME_KEY, Some(BLOB_V2_EXT_NAME))]),
-            }],
-            ..Default::default()
-        })
+        Action::ConfigUpdate(ConfigUpdate::default().with_field_metadata(
+            FieldRef::Committed(field),
+            merge(&[(ARROW_EXT_NAME_KEY, Some(BLOB_V2_EXT_NAME))]),
+        ))
     }
 
     /// Readers cannot scan a Blob v2 field nested in a Map, so the action path
@@ -468,10 +531,9 @@ mod tests {
 
         let next = apply(
             &manifest,
-            vec![Action::ConfigUpdate(ConfigUpdate {
-                schema_metadata: Some(merge(&[("note", Some("kept"))])),
-                ..Default::default()
-            })],
+            vec![Action::ConfigUpdate(
+                ConfigUpdate::default().with_schema_metadata(merge(&[("note", Some("kept"))])),
+            )],
         )
         .unwrap();
 
@@ -482,13 +544,12 @@ mod tests {
     fn test_config_update_rejects_a_missing_field() {
         let error = apply(
             &backed_manifest(),
-            vec![Action::ConfigUpdate(ConfigUpdate {
-                field_metadata: vec![FieldMetadataUpdate {
-                    field: FieldRef::Committed(7),
-                    updates: merge(&[("comment", Some("nope"))]),
-                }],
-                ..Default::default()
-            })],
+            vec![Action::ConfigUpdate(
+                ConfigUpdate::default().with_field_metadata(
+                    FieldRef::Committed(7),
+                    merge(&[("comment", Some("nope"))]),
+                ),
+            )],
         )
         .unwrap_err();
 
@@ -497,13 +558,10 @@ mod tests {
     }
 
     fn declare_primary_key(field: i32) -> Action {
-        Action::ConfigUpdate(ConfigUpdate {
-            field_metadata: vec![FieldMetadataUpdate {
-                field: FieldRef::Committed(field),
-                updates: merge(&[(LANCE_UNENFORCED_PRIMARY_KEY, Some("true"))]),
-            }],
-            ..Default::default()
-        })
+        Action::ConfigUpdate(ConfigUpdate::default().with_field_metadata(
+            FieldRef::Committed(field),
+            merge(&[(LANCE_UNENFORCED_PRIMARY_KEY, Some("true"))]),
+        ))
     }
 
     /// `backed_manifest` with its one column required, so it can be a key.
@@ -556,10 +614,9 @@ mod tests {
 
         apply(
             &manifest,
-            vec![Action::ConfigUpdate(ConfigUpdate {
-                schema_metadata: Some(merge(&[("note", Some("unrelated"))])),
-                ..Default::default()
-            })],
+            vec![Action::ConfigUpdate(
+                ConfigUpdate::default().with_schema_metadata(merge(&[("note", Some("unrelated"))])),
+            )],
         )
         .unwrap();
     }
@@ -568,16 +625,12 @@ mod tests {
     fn test_config_update_rejects_an_invalid_primary_key() {
         let error = apply(
             &backed_manifest(),
-            vec![Action::ConfigUpdate(ConfigUpdate {
-                field_metadata: vec![FieldMetadataUpdate {
-                    field: FieldRef::Committed(0),
-                    updates: merge(&[(
-                        LANCE_UNENFORCED_PRIMARY_KEY_POSITION,
-                        Some("not a number"),
-                    )]),
-                }],
-                ..Default::default()
-            })],
+            vec![Action::ConfigUpdate(
+                ConfigUpdate::default().with_field_metadata(
+                    FieldRef::Committed(0),
+                    merge(&[(LANCE_UNENFORCED_PRIMARY_KEY_POSITION, Some("not a number"))]),
+                ),
+            )],
         )
         .unwrap_err();
 
@@ -590,10 +643,7 @@ mod tests {
     }
 
     fn set_config(entries: &[(&str, Option<&str>)]) -> Action {
-        Action::ConfigUpdate(ConfigUpdate {
-            config: Some(merge(entries)),
-            ..Default::default()
-        })
+        Action::ConfigUpdate(ConfigUpdate::default().with_config(merge(entries)))
     }
 
     /// Each update alone is valid; together they name both the retention
@@ -847,10 +897,9 @@ mod tests {
     #[test]
     fn test_edits_to_different_keys_commute() {
         let update = |key: &str| {
-            vec![Action::ConfigUpdate(ConfigUpdate {
-                config: Some(merge(&[(key, Some("1"))])),
-                ..Default::default()
-            })]
+            vec![Action::ConfigUpdate(
+                ConfigUpdate::default().with_config(merge(&[(key, Some("1"))])),
+            )]
         };
 
         assert!(!footprint(update("a")).conflicts_with(&footprint(update("b"))));
@@ -859,18 +908,15 @@ mod tests {
 
     #[test]
     fn test_a_replacement_collides_with_any_edit_to_the_same_map() {
-        let replaced = footprint(vec![Action::ConfigUpdate(ConfigUpdate {
-            config: Some(replace(&[("a", "1")])),
-            ..Default::default()
-        })]);
-        let merged = footprint(vec![Action::ConfigUpdate(ConfigUpdate {
-            config: Some(merge(&[("untouched-by-name", Some("1"))])),
-            ..Default::default()
-        })]);
-        let other_map = footprint(vec![Action::ConfigUpdate(ConfigUpdate {
-            table_metadata: Some(merge(&[("a", Some("1"))])),
-            ..Default::default()
-        })]);
+        let replaced = footprint(vec![Action::ConfigUpdate(
+            ConfigUpdate::default().with_config(replace(&[("a", "1")])),
+        )]);
+        let merged = footprint(vec![Action::ConfigUpdate(
+            ConfigUpdate::default().with_config(merge(&[("untouched-by-name", Some("1"))])),
+        )]);
+        let other_map = footprint(vec![Action::ConfigUpdate(
+            ConfigUpdate::default().with_table_metadata(merge(&[("a", Some("1"))])),
+        )]);
 
         assert!(replaced.conflicts_with(&merged));
         // Two clears of the same map name no key at all, and still collide.
@@ -881,19 +927,16 @@ mod tests {
 
     #[test]
     fn test_dropping_a_field_collides_with_updating_its_metadata() {
-        let metadata = footprint(vec![Action::ConfigUpdate(ConfigUpdate {
-            field_metadata: vec![FieldMetadataUpdate {
-                field: FieldRef::Committed(1),
-                updates: merge(&[("comment", Some("x"))]),
-            }],
-            ..Default::default()
-        })]);
-        let dropped = footprint(vec![Action::DropField(DropField {
-            field: FieldRef::Committed(1),
-        })]);
-        let other = footprint(vec![Action::DropField(DropField {
-            field: FieldRef::Committed(2),
-        })]);
+        let metadata = footprint(vec![Action::ConfigUpdate(
+            ConfigUpdate::default()
+                .with_field_metadata(FieldRef::Committed(1), merge(&[("comment", Some("x"))])),
+        )]);
+        let dropped = footprint(vec![Action::DropField(DropField::new(
+            FieldRef::Committed(1),
+        ))]);
+        let other = footprint(vec![Action::DropField(DropField::new(
+            FieldRef::Committed(2),
+        ))]);
 
         // Metadata landing after the drop names a field that is gone; the
         // drop landing after the metadata takes the metadata with the field.
@@ -906,28 +949,23 @@ mod tests {
     #[test]
     fn test_declaring_the_primary_key_on_different_fields_collides() {
         let primary_key = |field: i32| {
-            footprint(vec![Action::ConfigUpdate(ConfigUpdate {
-                field_metadata: vec![FieldMetadataUpdate {
-                    field: FieldRef::Committed(field),
-                    updates: merge(&[(LANCE_UNENFORCED_PRIMARY_KEY, Some("true"))]),
-                }],
-                ..Default::default()
-            })])
+            footprint(vec![Action::ConfigUpdate(
+                ConfigUpdate::default().with_field_metadata(
+                    FieldRef::Committed(field),
+                    merge(&[(LANCE_UNENFORCED_PRIMARY_KEY, Some("true"))]),
+                ),
+            )])
         };
-        let clustering_key = footprint(vec![Action::ConfigUpdate(ConfigUpdate {
-            field_metadata: vec![FieldMetadataUpdate {
-                field: FieldRef::Committed(3),
-                updates: merge(&[(LANCE_UNENFORCED_CLUSTERING_KEY_POSITION, Some("0"))]),
-            }],
-            ..Default::default()
-        })]);
-        let comment = footprint(vec![Action::ConfigUpdate(ConfigUpdate {
-            field_metadata: vec![FieldMetadataUpdate {
-                field: FieldRef::Committed(3),
-                updates: merge(&[("comment", Some("x"))]),
-            }],
-            ..Default::default()
-        })]);
+        let clustering_key = footprint(vec![Action::ConfigUpdate(
+            ConfigUpdate::default().with_field_metadata(
+                FieldRef::Committed(3),
+                merge(&[(LANCE_UNENFORCED_CLUSTERING_KEY_POSITION, Some("0"))]),
+            ),
+        )]);
+        let comment = footprint(vec![Action::ConfigUpdate(
+            ConfigUpdate::default()
+                .with_field_metadata(FieldRef::Committed(3), merge(&[("comment", Some("x"))])),
+        )]);
 
         // The key is one per table, so the fields being different is no help.
         assert!(primary_key(1).conflicts_with(&primary_key(2)));
@@ -937,13 +975,10 @@ mod tests {
     }
 
     fn mark_blob(field: FieldRef) -> Action {
-        Action::ConfigUpdate(ConfigUpdate {
-            field_metadata: vec![FieldMetadataUpdate {
-                field,
-                updates: merge(&[(BLOB_META_KEY, Some("true"))]),
-            }],
-            ..Default::default()
-        })
+        Action::ConfigUpdate(
+            ConfigUpdate::default()
+                .with_field_metadata(field, merge(&[(BLOB_META_KEY, Some("true"))])),
+        )
     }
 
     /// Data files keep the layout they were written with, so the action path
@@ -972,18 +1007,21 @@ mod tests {
     /// Re-encode field 0 of `fragment`: tombstone it and bind it to a new file.
     fn reencode_field_zero(fragment: u64) -> [Action; 2] {
         [
-            Action::TombstoneFieldData(TombstoneFieldData {
-                fragment: Ref::Committed(fragment),
-                field_ids: vec![FieldRef::Committed(0)],
-                data_change: false,
-            }),
-            Action::AddDataFile(AddDataFile {
-                fragment: Ref::Committed(fragment),
-                file: one_column_file(&format!("data/reencoded-{fragment}.lance")),
-                field_ids: vec![FieldRef::Committed(0)],
-                data_change: false,
-                base: None,
-            }),
+            Action::TombstoneFieldData(TombstoneFieldData::new_unchecked(
+                Ref::Committed(fragment),
+                vec![FieldRef::Committed(0)],
+                false,
+            )),
+            Action::AddDataFile(
+                AddDataFile::try_new_unchecked(
+                    Ref::Committed(fragment),
+                    one_column_file(&format!("data/reencoded-{fragment}.lance")),
+                    vec![FieldRef::Committed(0)],
+                    None,
+                    false,
+                )
+                .unwrap(),
+            ),
         ]
     }
 
@@ -1012,13 +1050,12 @@ mod tests {
         let mut actions = Vec::new();
         actions.extend(reencode_field_zero(0));
         actions.extend(reencode_field_zero(1));
-        actions.push(Action::ConfigUpdate(ConfigUpdate {
-            field_metadata: vec![FieldMetadataUpdate {
-                field: FieldRef::Committed(0),
-                updates: merge(&[("description", Some("re-encoded"))]),
-            }],
-            ..Default::default()
-        }));
+        actions.push(Action::ConfigUpdate(
+            ConfigUpdate::default().with_field_metadata(
+                FieldRef::Committed(0),
+                merge(&[("description", Some("re-encoded"))]),
+            ),
+        ));
 
         let next = apply(&manifest, actions).unwrap();
 
@@ -1041,11 +1078,7 @@ mod tests {
         let next = apply(
             &backed_manifest(),
             vec![
-                Action::AddField(AddField {
-                    local: 0,
-                    parent: None,
-                    def: added_field("fresh"),
-                }),
+                Action::AddField(AddField::new(0, added_field("fresh"))),
                 mark_blob(FieldRef::Local(0)),
             ],
         )
@@ -1081,9 +1114,9 @@ mod tests {
         let child = manifest.schema.field("s.a").unwrap().id;
         let error = apply(
             &manifest,
-            vec![Action::DropField(DropField {
-                field: FieldRef::Committed(child),
-            })],
+            vec![Action::DropField(DropField::new(FieldRef::Committed(
+                child,
+            )))],
         )
         .unwrap_err();
         assert!(
@@ -1094,11 +1127,9 @@ mod tests {
         let (manifest, parent) = packed_struct_manifest(Vec::new());
         let next = apply(
             &manifest,
-            vec![Action::AddField(AddField {
-                local: 0,
-                parent: Some(FieldRef::Committed(parent)),
-                def: added_field("a"),
-            })],
+            vec![Action::AddField(
+                AddField::new(0, added_field("a")).with_parent(FieldRef::Committed(parent)),
+            )],
         )
         .unwrap();
         assert!(next.schema.field("s.a").is_some());
