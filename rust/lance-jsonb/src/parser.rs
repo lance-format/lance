@@ -17,6 +17,7 @@ use super::value::Value;
 use crate::constants::MAX_DECIMAL128_PRECISION;
 use crate::constants::MAX_DECIMAL256_PRECISION;
 use crate::constants::MAX_UNICODE_ESCAPE_DIGITS;
+use crate::constants::enter_container;
 
 use crate::constants::INT64_MAX;
 use crate::constants::INT64_MIN;
@@ -129,6 +130,8 @@ struct Parser<'a> {
     parse_array_value_fn: fn(&mut Self) -> Result<JsonAst<'a>>,
     /// Function pointer for parsing object_key based on the mode
     parse_object_key_fn: fn(&mut Self) -> Result<Cow<'a, str>>,
+    /// Number of arrays and objects enclosing the value being parsed
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -139,6 +142,7 @@ impl<'a> Parser<'a> {
             parse_value_fn: Self::parse_json_value,
             parse_array_value_fn: Self::parse_array_value,
             parse_object_key_fn: Self::parse_object_key,
+            depth: 0,
         }
     }
 
@@ -824,6 +828,9 @@ impl<'a> Parser<'a> {
     fn parse_json_array(&mut self) -> Result<JsonAst<'a>> {
         // Ensure the array starts with an opening bracket
         self.must_is(&b'[')?;
+        // An error aborts the whole parse, so the depth only needs restoring
+        // on success.
+        self.depth = self.enter_container()?;
 
         let mut first = true;
         let mut values = Vec::new();
@@ -853,7 +860,17 @@ impl<'a> Parser<'a> {
             let value = (self.parse_array_value_fn)(self)?;
             values.push(value);
         }
+        self.depth -= 1;
         Ok(JsonAst::Array(values))
+    }
+
+    /// The depth after entering one more container, or an error once the
+    /// nesting exceeds `MAX_NESTING_DEPTH`: without a bound, input nested
+    /// deeply enough overflows the stack here, and again when the tree is
+    /// converted, encoded and dropped.
+    fn enter_container(&self) -> Result<usize> {
+        enter_container(self.depth)
+            .ok_or_else(|| self.error(ParseErrorCode::RecursionLimitExceeded))
     }
 
     /// Parse an object key with extended syntax support
@@ -889,6 +906,7 @@ impl<'a> Parser<'a> {
     fn parse_json_object(&mut self) -> Result<JsonAst<'a>> {
         // Ensure the object starts with an opening brace
         self.must_is(&b'{')?;
+        self.depth = self.enter_container()?;
 
         let mut first = true;
         let mut obj = Vec::new();
@@ -944,6 +962,7 @@ impl<'a> Parser<'a> {
                 return Err(Error::Syntax(code, pos));
             }
         }
+        self.depth -= 1;
         Ok(JsonAst::Object(obj))
     }
 }
