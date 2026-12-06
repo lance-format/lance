@@ -136,14 +136,27 @@ def test_compaction_data_cache_bytes_validation(tmp_path: Path, api):
         "max_source_fragments",
     ],
 )
-def test_compaction_rejects_negative_options(tmp_path: Path, option):
+@pytest.mark.parametrize("value", [-1, 2**128])
+def test_compaction_rejects_out_of_range_options(tmp_path: Path, option, value):
     dataset = lance.write_dataset(
         pa.table({"a": range(4)}), tmp_path / "dataset", max_rows_per_file=2
     )
-    with pytest.raises(ValueError, match=f"{option} is out of range: -1"):
-        dataset.optimize.compact_files(**{option: -1})
-    with pytest.raises(ValueError, match=f"{option} is out of range: -1"):
-        Compaction.plan(dataset, {option: -1})
+    message = f"^{option} is out of range: {value}$"
+    with pytest.raises(ValueError, match=message):
+        dataset.optimize.compact_files(**{option: value})
+    with pytest.raises(ValueError, match=message):
+        Compaction.plan(dataset, {option: value})
+    # Options are checked even when there are no results to commit.
+    with pytest.raises(ValueError, match=message):
+        Compaction.commit(dataset, [], {option: value})
+
+
+def test_compaction_option_wrong_type_raises_type_error(tmp_path: Path):
+    dataset = lance.write_dataset(
+        pa.table({"a": range(4)}), tmp_path / "dataset", max_rows_per_file=2
+    )
+    with pytest.raises(TypeError):
+        Compaction.plan(dataset, {"num_threads": "invalid"})
 
 
 @pytest.mark.parametrize("mode", ["reencode", "try_binary_copy", "force_binary_copy"])
