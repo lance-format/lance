@@ -178,9 +178,45 @@ impl InvertedIndex {
         metrics: Option<&dyn MetricsCollector>,
     ) -> Result<(u64, usize, Vec<usize>)> {
         let (total_tokens, num_docs) = self.aggregate_corpus_stats().await?;
-        let token_docs =
-            futures::future::try_join_all(terms.iter().map(|term| self.df_for_term(term, metrics)))
-                .await?;
+        if terms.is_empty() {
+            return Ok((total_tokens, num_docs, Vec::new()));
+        }
+        let io_parallelism = self.store.io_parallelism();
+        let futures = self
+            .partitions
+            .iter()
+            .map(|part| {
+                let part = part.clone();
+                async move {
+                    let mut present_positions = Vec::new();
+                    let mut token_ids = Vec::new();
+                    for (term_idx, term) in terms.iter().enumerate() {
+                        if let Some(token_id) = part.tokens.get(term) {
+                            present_positions.push(term_idx);
+                            token_ids.push(token_id);
+                        }
+                    }
+                    if token_ids.is_empty() {
+                        return Result::Ok(Vec::new());
+                    }
+                    let lens = part
+                        .inverted_list
+                        .posting_lens_for_tokens(&token_ids, metrics)
+                        .await?;
+                    Result::Ok(present_positions.into_iter().zip(lens).collect::<Vec<_>>())
+                }
+            })
+            .collect::<Vec<_>>();
+        let per_partition: Vec<Vec<(usize, usize)>> = stream::iter(futures)
+            .buffer_unordered(io_parallelism)
+            .try_collect()
+            .await?;
+        let mut token_docs = vec![0usize; terms.len()];
+        for entries in per_partition {
+            for (term_idx, df) in entries {
+                token_docs[term_idx] += df;
+            }
+        }
         Ok((total_tokens, num_docs, token_docs))
     }
 
@@ -418,39 +454,6 @@ impl InvertedIndex {
             })
             .await
             .copied()
-    }
-
-    /// Sum the posting-list length for `term` across this index's partitions
-    /// via single-row reads, with partition lookups bounded by the store's
-    /// `io_parallelism()`.
-    async fn df_for_term(
-        &self,
-        term: &str,
-        metrics: Option<&dyn MetricsCollector>,
-    ) -> Result<usize> {
-        let io_parallelism = self.store.io_parallelism();
-        let futures = self
-            .partitions
-            .iter()
-            .map(|part| {
-                let part = part.clone();
-                async move {
-                    match part.tokens.get(term) {
-                        Some(token_id) => {
-                            part.inverted_list
-                                .posting_len_for_token(token_id, metrics)
-                                .await
-                        }
-                        None => Ok(0),
-                    }
-                }
-            })
-            .collect::<Vec<_>>();
-        let dfs: Vec<usize> = stream::iter(futures)
-            .buffer_unordered(io_parallelism)
-            .try_collect()
-            .await?;
-        Ok(dfs.into_iter().sum())
     }
 
     /// Expand fuzzy query tokens against all partitions in this segment.
@@ -1002,35 +1005,10 @@ impl InvertedIndex {
         if self.corpus_stats.get().is_none() {
             self.aggregate_corpus_stats().await?;
         }
-        // For new-format indexes, aggregate_corpus_stats reads corpus stats from
-        // persisted schema metadata (O(1)) without loading doc lengths as a side
-        // effect. Pre-load lengths in parallel now only for partitions whose
-        // dictionaries can satisfy the query leaf, so required-token misses avoid
-        // reading the full length column. The scoring phase then gets cache hits
-        // instead of issuing sequential per-partition IO.
-        let io_parallelism = self.store.io_parallelism();
-        let uncached_lengths = self
-            .partitions
-            .iter()
-            .filter_map(|part| {
-                let docs = part.docs.modern()?.clone();
-                if docs.cached_lengths().is_some() {
-                    return None;
-                }
-                part.may_match_tokens(
-                    request.tokens.as_ref(),
-                    request.operator,
-                    request.params.phrase_slop.is_some(),
-                )
-                .then_some(async move { docs.lengths().await.map(|_| ()) })
-            })
-            .collect::<Vec<_>>();
-        if !uncached_lengths.is_empty() {
-            stream::iter(uncached_lengths)
-                .buffer_unordered(io_parallelism)
-                .try_collect::<Vec<_>>()
-                .await?;
-        }
+        // Document lengths are fetched concurrently with postings inside
+        // `bm25_search_modern_candidates` after visibility checks, avoiding an
+        // extra sequential RTT and skipping length reads on filtered-out
+        // partitions.
         let ranked = self.bm25_search_modern_candidates(request).await?;
         self.resolve_deferred_modern_candidates(ranked).await
     }
@@ -1143,22 +1121,24 @@ impl InvertedIndex {
                             if !visibility.may_match().await? {
                                 return Result::Ok(None);
                             }
-                            let Some(postings) = part
-                                .fetch_posting_lists(
+                            let (postings, lengths) = tokio::try_join!(
+                                part.fetch_posting_lists(
                                     tokens.as_ref(),
                                     params.as_ref(),
                                     operator,
                                     metrics.as_ref(),
                                     PostingLoadOptions::cache_aware_exact(),
                                     partition_term_ids,
-                                )
-                                .await?
-                            else {
+                                ),
+                                async {
+                                    match documents.cached_lengths() {
+                                        Some(lengths) => Ok(lengths),
+                                        None => documents.lengths().await,
+                                    }
+                                }
+                            )?;
+                            let Some(postings) = postings else {
                                 return Result::Ok(None);
-                            };
-                            let lengths = match documents.cached_lengths() {
-                                Some(lengths) => lengths,
-                                None => documents.lengths().await?,
                             };
                             Result::Ok(Some((
                                 partition_ordinal,

@@ -538,6 +538,10 @@ impl RaceBeforeRewrite {
 
 #[async_trait]
 impl CommitHandler for RaceBeforeRewrite {
+    fn is_manifest_write_once(&self) -> bool {
+        ConditionalPutCommitHandler.is_manifest_write_once()
+    }
+
     // Every real write goes through the built-in conditional put handler, whose
     // "version not found" is definitive.
     fn is_version_not_found_definitive(&self) -> bool {

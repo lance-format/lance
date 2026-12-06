@@ -6,7 +6,7 @@ use std::{collections::VecDeque, sync::Arc};
 use arrow_array::{ArrayRef, RecordBatch};
 use bytes::{BufMut, Bytes};
 use futures::stream::FuturesOrdered;
-use lance_core::{Result, datatypes::Schema};
+use lance_core::{Error, Result, datatypes::Schema};
 use lance_encoding::{
     compression_config::CompressionParams,
     encoder::{BatchEncoder, EncodeTask, EncodedBatch},
@@ -18,7 +18,7 @@ use tokio::io::AsyncWriteExt;
 use crate::{
     format::{MAGIC, pbfile},
     writer::{
-        FileWriteSummary, FileWriterOptions,
+        FileWriteResult, FileWriteSummary, FileWriterOptions,
         structural::{
             EncodedBatchBody, EncodingPipeline, StructuralFileSink, drain_pending_encodes,
             encode_batch_body, unusable_writer_error,
@@ -257,6 +257,10 @@ impl Writer {
 
     /// Finish the v2.1 file and close its object writer.
     pub async fn finish(&mut self) -> Result<FileWriteSummary> {
+        Ok(self.finish_with_metadata_size().await?.summary())
+    }
+
+    pub(crate) async fn finish_with_metadata_size(&mut self) -> Result<FileWriteResult> {
         self.flush_pending().await?;
         // The order below is the v2.1 wire contract.
         self.encoding.flush(&mut self.sink).await?;
@@ -264,6 +268,10 @@ impl Writer {
 
         let descriptor = self.encoding.make_file_descriptor()?;
         let global_buffer_offsets = self.sink.write_global_buffers(descriptor).await?;
+        let metadata_start = global_buffer_offsets
+            .first()
+            .map(|(position, _)| *position)
+            .ok_or_else(|| Error::internal("schema descriptor was not written"))?;
         let num_global_buffers = global_buffer_offsets.len() as u32;
 
         let column_metadata_start = self.sink.tell().await?;
@@ -286,10 +294,11 @@ impl Writer {
         output.write_u16_le(1).await?;
         output.write_all(MAGIC).await?;
 
-        Ok(FileWriteSummary {
+        let summary = FileWriteSummary {
             num_rows: self.encoding.rows_written(),
             size_bytes: self.sink.shutdown().await?,
-        })
+        };
+        FileWriteResult::try_new(summary, metadata_start)
     }
 
     /// Abandon this write.

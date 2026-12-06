@@ -445,6 +445,10 @@ impl IvfSubIndex for FlatIndex {
         true
     }
 
+    fn try_load_empty() -> Option<Self> {
+        Some(Self::default())
+    }
+
     fn accumulate_topk(
         &self,
         query: ArrayRef,

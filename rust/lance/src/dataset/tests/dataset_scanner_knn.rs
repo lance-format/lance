@@ -20,6 +20,7 @@ use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use futures::TryStreamExt;
 use lance_arrow::{FixedSizeListArrayExt, SchemaExt};
 use lance_core::cache::{CacheActivity, CacheSnapshotMode, LanceCache};
+use lance_core::datatypes::BlobHandling;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
@@ -42,6 +43,7 @@ use roaring::RoaringBitmap;
 use rstest::rstest;
 
 use crate::Error;
+use crate::blob::{BlobArrayBuilder, blob_field};
 use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::optimize::remapping::remap_column_index;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
@@ -66,6 +68,120 @@ use crate::session::index_caches::{
 // `knn` module, so the tests below cover that surface too.
 use crate::io::exec::{ANNIvfBatchExec, QUERY_INDEX_COL};
 use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
+
+#[rstest]
+#[case::flat_postfilter(false, false)]
+#[case::flat_prefilter(false, true)]
+#[case::ivf_pq_postfilter(true, false)]
+#[case::ivf_pq_prefilter(true, true)]
+#[tokio::test]
+async fn test_all_binary_vector_search_with_blob_filter(
+    #[case] indexed: bool,
+    #[case] prefilter: bool,
+) {
+    let num_rows = 32;
+    let dim = 2;
+    let has_blob = |row: usize| row % 3 != 1;
+    let vectors = FixedSizeListArray::try_new_from_values(
+        Float32Array::from_iter_values((0..num_rows).flat_map(|row| [row as f32; 2])),
+        dim,
+    )
+    .unwrap();
+    let mut blobs = BlobArrayBuilder::new(num_rows);
+    for row in 0..num_rows {
+        if has_blob(row) {
+            blobs.push_bytes([row as u8; 16]).unwrap();
+        } else {
+            blobs.push_null().unwrap();
+        }
+    }
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("vec", vectors.data_type().clone(), false),
+        blob_field("blobs", true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(vectors), blobs.finish().unwrap()],
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::Stable),
+            max_rows_per_file: 16,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    if indexed {
+        let params = VectorIndexParams::ivf_pq(2, 4, 2, MetricType::L2, 2);
+        dataset
+            .create_index(&["vec"], IndexType::Vector, None, &params, false)
+            .await
+            .unwrap();
+    }
+
+    let mut scan = dataset.scan();
+    scan.nearest(
+        "vec",
+        &Float32Array::from(vec![0.0; dim as usize]),
+        num_rows,
+    )
+    .unwrap()
+    .minimum_nprobes(2)
+    .prefilter(prefilter)
+    .filter("blobs IS NOT NULL")
+    .unwrap()
+    .project(&["blobs", DIST_COL])
+    .unwrap()
+    .blob_handling(BlobHandling::AllBinary);
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert_eq!(plan.contains("ANNSubIndex"), indexed, "{plan}");
+
+    let result = scan.try_into_batch().await.unwrap();
+    let result_schema = result.schema();
+    assert_eq!(
+        result_schema
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>(),
+        ["blobs", DIST_COL]
+    );
+    let distances = result[DIST_COL].as_primitive::<Float32Type>();
+    assert_eq!(distances.null_count(), 0);
+    assert!(distances.values().windows(2).all(|pair| pair[0] <= pair[1]));
+
+    assert_eq!(result["blobs"].data_type(), &DataType::LargeBinary);
+    let mut payloads = result["blobs"]
+        .as_binary::<i64>()
+        .iter()
+        .collect::<Option<Vec<_>>>()
+        .unwrap();
+    let expected_rows = (0..num_rows).filter(|&row| has_blob(row));
+    let expected_payloads = expected_rows
+        .clone()
+        .map(|row| [row as u8; 16])
+        .collect::<Vec<_>>();
+    if indexed {
+        // PQ approximates distances and may change the order of close neighbors.
+        payloads.sort_unstable();
+    } else {
+        let expected_distances = expected_rows
+            .map(|row| 2.0 * (row * row) as f32)
+            .collect::<Vec<_>>();
+        assert_eq!(distances.values(), &expected_distances);
+    }
+    assert_eq!(
+        payloads,
+        expected_payloads
+            .iter()
+            .map(|payload| payload.as_slice())
+            .collect::<Vec<_>>()
+    );
+}
 
 #[rstest]
 #[case::created("_row_created_at_version")]
@@ -179,7 +295,10 @@ async fn test_knn_nodes(
             ),
             ArrowField::new(DIST_COL, DataType::Float32, true),
         ])
-        .with_metadata([("dataset".into(), "vector".into())].into())
+        .with_metadata(HashMap::from([(
+            "dataset".to_string(),
+            "vector".to_string()
+        )]))
     );
 
     let expected_i = BTreeSet::from_iter(vec![1, 81, 161, 241, 321]);
@@ -2319,7 +2438,10 @@ async fn test_knn_with_prefilter(
             ),
             ArrowField::new(DIST_COL, DataType::Float32, true),
         ])
-        .with_metadata([("dataset".into(), "vector".into())].into())
+        .with_metadata(HashMap::from([(
+            "dataset".to_string(),
+            "vector".to_string()
+        )]))
     );
 
     // These match the query exactly.  The 5 results must include these 3.
@@ -2451,7 +2573,10 @@ async fn test_knn_with_filter(
             ),
             ArrowField::new(DIST_COL, DataType::Float32, true),
         ])
-        .with_metadata([("dataset".into(), "vector".into())].into())
+        .with_metadata(HashMap::from([(
+            "dataset".to_string(),
+            "vector".to_string()
+        )]))
     );
 
     let expected_i = BTreeSet::from_iter(vec![161, 241, 321]);
@@ -2601,7 +2726,10 @@ async fn test_refine_factor(
             ),
             ArrowField::new(DIST_COL, DataType::Float32, true),
         ])
-        .with_metadata([("dataset".into(), "vector".into())].into())
+        .with_metadata(HashMap::from([(
+            "dataset".to_string(),
+            "vector".to_string()
+        )]))
     );
 
     let expected_i = BTreeSet::from_iter(vec![1, 81, 161, 241, 321]);

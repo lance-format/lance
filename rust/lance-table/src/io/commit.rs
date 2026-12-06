@@ -948,6 +948,30 @@ pub trait CommitHandler: Debug + Send + Sync {
         false
     }
 
+    /// Reject a write before the commit stages transaction or manifest files.
+    /// A read-only handler can return its usual write error here.
+    ///
+    /// ```
+    /// use lance_table::io::commit::{CommitHandler, ConditionalPutCommitHandler};
+    /// assert!(ConditionalPutCommitHandler.check_can_commit().is_ok());
+    /// ```
+    fn check_can_commit(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Whether a pending write to a manifest key can never replace an existing manifest.
+    /// This lets a writer reclaim its files after reading another writer's manifest.
+    /// A lock around an unconditional PUT is insufficient: a timed-out PUT can finish
+    /// after the lock is released.
+    ///
+    /// ```
+    /// use lance_table::io::commit::{CommitHandler, ConditionalPutCommitHandler};
+    /// assert!(ConditionalPutCommitHandler.is_manifest_write_once());
+    /// ```
+    fn is_manifest_write_once(&self) -> bool {
+        false
+    }
+
     /// Whether a not-found result from [`Self::resolve_version_location`] is
     /// definitive immediately after a commit attempt.
     ///
@@ -1738,6 +1762,10 @@ pub struct RenameCommitHandler;
 
 #[async_trait::async_trait]
 impl CommitHandler for RenameCommitHandler {
+    fn is_manifest_write_once(&self) -> bool {
+        true
+    }
+
     fn is_version_not_found_definitive(&self) -> bool {
         true
     }
@@ -1811,6 +1839,10 @@ pub struct ConditionalPutCommitHandler;
 #[async_trait::async_trait]
 impl CommitHandler for ConditionalPutCommitHandler {
     fn returns_written_manifest_etag(&self) -> bool {
+        true
+    }
+
+    fn is_manifest_write_once(&self) -> bool {
         true
     }
 
@@ -1892,8 +1924,22 @@ impl Debug for ConditionalPutCommitHandler {
 /// conflict.
 struct TencentCosCommitHandler;
 
+impl TencentCosCommitHandler {
+    fn write_error() -> Error {
+        Error::not_supported(
+            "Default writes to Tencent COS are disabled because COS does not reliably enforce \
+             put-if-not-exists after bucket versioning has ever been enabled. Provide a \
+             distributed commit_lock in Python or a custom CommitHandler in Rust.",
+        )
+    }
+}
+
 #[async_trait::async_trait]
 impl CommitHandler for TencentCosCommitHandler {
+    fn check_can_commit(&self) -> Result<()> {
+        Err(Self::write_error())
+    }
+
     fn is_version_not_found_definitive(&self) -> bool {
         true
     }
@@ -1908,11 +1954,7 @@ impl CommitHandler for TencentCosCommitHandler {
         _naming_scheme: ManifestNamingScheme,
         _transaction: Option<Transaction>,
     ) -> std::result::Result<ManifestLocation, CommitError> {
-        Err(CommitError::OtherError(Error::not_supported(
-            "Default writes to Tencent COS are disabled because COS does not reliably enforce \
-             put-if-not-exists after bucket versioning has ever been enabled. Provide a \
-             distributed commit_lock in Python or a custom CommitHandler in Rust.",
-        )))
+        Err(CommitError::OtherError(Self::write_error()))
     }
 }
 

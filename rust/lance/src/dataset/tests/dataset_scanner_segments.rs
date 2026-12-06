@@ -138,7 +138,6 @@ async fn test_segment_prefilter_execution(
         "index_open_time",
         "index_partition_load_time",
         "index_partition_prepare_time",
-        "index_cpu_queue_wait_time",
         "index_search_time",
         "index_query_prepare_time",
         "index_distance_topk_time",
@@ -150,6 +149,13 @@ async fn test_segment_prefilter_execution(
             summary.all_times
         );
     }
+    // Small chunks score inline with zero CPU-pool queue wait, so the metric
+    // is present even when its duration is 0.
+    assert!(
+        summary.all_times.contains_key("index_cpu_queue_wait_time"),
+        "missing ANN stage timing: index_cpu_queue_wait_time: {:?}",
+        summary.all_times
+    );
 }
 
 #[rstest]

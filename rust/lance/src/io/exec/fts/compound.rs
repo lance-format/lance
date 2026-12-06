@@ -35,7 +35,6 @@ use rustc_hash::FxHashSet;
 
 use crate::Dataset;
 use crate::dataset::mem_wal::index::{QueryLocalFtsIndex, QueryLocalFtsStats};
-use crate::index::scalar::inverted::load_segment_details;
 use crate::io::exec::PreFilterSource;
 use crate::io::exec::utils::{PreFilterMasks, build_prefilter_in_domain};
 use lance_index::prefilter::PreFilter;
@@ -63,7 +62,8 @@ use super::query_tokens::{
     tokenize_cross_column_compound_query, tokenizer_for_match_query,
 };
 use super::segments::{
-    cutoff_tie_unresolved, exhaustive_limit, finalize_row_ids_and_scores, fts_row_addr_to_row_id,
+    cutoff_tie_unresolved, exhaustive_limit, finalize_row_ids_and_scores,
+    fts_needs_row_addr_translation, fts_row_addr_to_row_id_for_addrs,
     fts_segments_are_address_domain, open_fts_segments, search_prepared_segments,
     segments_the_prefilter_may_match, widen_limit_for_tie_rerank,
 };
@@ -820,19 +820,18 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                 open_fts_segments(&dataset, &column, segments_to_open, &metrics.index_metrics)
                     .await?;
             let address_domain = fts_segments_are_address_domain(&dataset, segments_to_open)?;
-            let row_addr_to_row_id = fts_row_addr_to_row_id(&dataset, address_domain).await?;
+            let translating = fts_needs_row_addr_translation(&dataset, address_domain);
             // Hold a tie group at the cutoff whole so it survives to be ordered by
             // row id after translation; see `finalize_row_ids_and_scores`.
             let requested_limit = params.limit;
-            let params =
-                match widen_limit_for_tie_rerank(requested_limit, row_addr_to_row_id.is_some()) {
-                    widened if widened != requested_limit => {
-                        let mut widened_params = params.clone();
-                        widened_params.limit = widened;
-                        widened_params
-                    }
-                    _ => params.clone(),
-                };
+            let params = match widen_limit_for_tie_rerank(requested_limit, translating) {
+                widened if widened != requested_limit => {
+                    let mut widened_params = params.clone();
+                    widened_params.limit = widened;
+                    widened_params
+                }
+                _ => params.clone(),
+            };
             let first_index = indices.first().ok_or_else(|| {
                 DataFusionError::Execution(format!(
                     "FTS index for column {column} has no committed segments"
@@ -890,6 +889,7 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                 )
             })?;
 
+            let ds_for_translate = dataset.clone();
             let indexed_search = async {
                 if let Some((input, _)) = &indexed_input {
                     let stream = input.execute(0, context.clone())?;
@@ -939,6 +939,13 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                     } else {
                         (row_ids, scores)
                     };
+                let row_addr_to_row_id = fts_row_addr_to_row_id_for_addrs(
+                    &ds_for_translate,
+                    address_domain,
+                    row_ids.iter().copied(),
+                )
+                .await
+                .map_err(DataFusionError::from)?;
                 DataFusionResult::Ok(finalize_row_ids_and_scores(
                     row_ids,
                     scores,
@@ -1267,26 +1274,23 @@ impl ExecutionPlan for CompoundQueryExec {
             } else {
                 true
             };
-            let _details = load_segment_details(&dataset, column, &segments).await?;
             let dataset_for_scope = dataset.clone();
             let indices =
                 open_fts_segments(&dataset, column, &segments, &metrics.index_metrics).await?;
             let address_domain = fts_segments_are_address_domain(&dataset_for_scope, &segments)?;
-            let row_addr_to_row_id =
-                fts_row_addr_to_row_id(&dataset_for_scope, address_domain).await?;
+            let translating = fts_needs_row_addr_translation(&dataset_for_scope, address_domain);
             // Hold a tie group at the cutoff whole so it survives to be ordered
             // by row id after translation; replay exhaustively only when a tie
             // group fills the widened cap.
             let requested_limit = params.limit;
-            let params =
-                match widen_limit_for_tie_rerank(requested_limit, row_addr_to_row_id.is_some()) {
-                    widened if widened != requested_limit => {
-                        let mut widened_params = params.clone();
-                        widened_params.limit = widened;
-                        widened_params
-                    }
-                    _ => params.clone(),
-                };
+            let params = match widen_limit_for_tie_rerank(requested_limit, translating) {
+                widened if widened != requested_limit => {
+                    let mut widened_params = params.clone();
+                    widened_params.limit = widened;
+                    widened_params
+                }
+                _ => params.clone(),
+            };
             if let Some(first_index) = indices.first() {
                 let snapshot = tokenize_compound_query(&query, first_index.as_ref())?;
                 tokenized_query.get_or_init(|| snapshot);
@@ -1343,7 +1347,7 @@ impl ExecutionPlan for CompoundQueryExec {
             // requires translating those addresses first.
             let certificate_limit = match (&query, params.limit) {
                 (FtsQuery::Match(match_query), Some(limit))
-                    if row_addr_to_row_id.is_none()
+                    if !translating
                         && limit > 0
                         && params.wand_factor == 1.0
                         && match_query.boost.is_finite()
@@ -1649,6 +1653,12 @@ impl ExecutionPlan for CompoundQueryExec {
                     }
                 }
             };
+            let row_addr_to_row_id = fts_row_addr_to_row_id_for_addrs(
+                &dataset_for_scope,
+                address_domain,
+                row_ids.iter().copied(),
+            )
+            .await?;
             let (row_ids, scores) = finalize_row_ids_and_scores(
                 row_ids,
                 scores,
@@ -2013,19 +2023,18 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
                 }
             }))
             .await?;
-            let row_addr_to_row_id = fts_row_addr_to_row_id(&dataset, address_domain).await?;
+            let translating = fts_needs_row_addr_translation(&dataset, address_domain);
             // Hold a tie group at the cutoff whole so it survives to be ordered by
             // row id after translation; see `finalize_row_ids_and_scores`.
             let requested_limit = params.limit;
-            let params =
-                match widen_limit_for_tie_rerank(requested_limit, row_addr_to_row_id.is_some()) {
-                    widened if widened != requested_limit => {
-                        let mut widened_params = params.clone();
-                        widened_params.limit = widened;
-                        widened_params
-                    }
-                    _ => params.clone(),
-                };
+            let params = match widen_limit_for_tie_rerank(requested_limit, translating) {
+                widened if widened != requested_limit => {
+                    let mut widened_params = params.clone();
+                    widened_params.limit = widened;
+                    widened_params
+                }
+                _ => params.clone(),
+            };
 
             let mut tokenizer_indices = HashMap::with_capacity(opened_columns.len());
             let mut partition_counts = HashMap::with_capacity(opened_columns.len());
@@ -2105,6 +2114,9 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
             } else {
                 (row_ids, scores)
             };
+            let row_addr_to_row_id =
+                fts_row_addr_to_row_id_for_addrs(&dataset, address_domain, row_ids.iter().copied())
+                    .await?;
             let (row_ids, scores) = finalize_row_ids_and_scores(
                 row_ids,
                 scores,

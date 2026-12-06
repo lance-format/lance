@@ -3,9 +3,7 @@
 
 //! IVF - Inverted File index.
 
-use super::builder::pipeline::{
-    BuildInput, BuildOptions, VectorInput, build_ivf_index, uses_fixed_partitions,
-};
+use super::builder::pipeline::{BuildInput, BuildOptions, VectorInput, build_ivf_index};
 use super::details::target_partition_size_from_details;
 use super::{
     LogicalIvfView, derive_hnsw_params,
@@ -783,7 +781,7 @@ fn existing_index_sources(
             ) else {
                 return ExistingIndex::unfiltered(index.clone());
             };
-            ExistingIndex::with_coverage(index.clone(), dataset.clone(), effective, deleted)
+            ExistingIndex::from_dataset(index.clone(), dataset.clone(), effective, deleted)
         })
         .collect()
 }
@@ -908,7 +906,7 @@ async fn optimize_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static
     column: &str,
     index_dir: Path,
     distance_type: DistanceType,
-    shuffler: Box<dyn lance_index::vector::v3::shuffler::Shuffler>,
+    shuffler: Option<Box<dyn lance_index::vector::v3::shuffler::Shuffler>>,
     sub_index_params: S::BuildParams,
     frag_reuse_index: Option<Arc<lance_index::frag_reuse::CompactFragReuseIndex>>,
     options: &OptimizeOptions,
@@ -918,55 +916,36 @@ async fn optimize_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static
     existing_sources: Vec<ExistingIndex>,
     unindexed: Option<impl RecordBatchStream + Unpin + 'static>,
 ) -> Result<super::builder::VectorIndexBuildSummary> {
-    if uses_fixed_partitions(options) {
-        let count = options.num_indices_to_merge.unwrap_or(0);
-        let sources = existing_sources[existing_sources.len().saturating_sub(count)..].to_vec();
-        let input = match unindexed {
-            Some(stream) => VectorInput::Stream(stream.boxed()),
-            None => VectorInput::Prepared(Arc::new(lance_index::vector::v3::shuffler::EmptyReader)),
-        };
-        let build_options = BuildOptions::<S, Q> {
-            progress: options.progress.clone(),
-            ..BuildOptions::new(
-                dataset.clone(),
-                column.to_owned(),
-                index_dir,
-                distance_type,
-                shuffler,
-                None,
-                None,
-                sub_index_params,
-                frag_reuse_index,
-            )
-        };
-        return build_ivf_index(
-            &build_options,
-            &mut BuildInput {
-                ivf: Some(ivf),
-                quantizer: Some(quantizer),
-                vectors: input,
-            },
-            sources,
+    let input = match unindexed {
+        Some(stream) => VectorInput::Stream(stream.boxed()),
+        None => VectorInput::Empty,
+    };
+    let build_options = BuildOptions::<S, Q> {
+        progress: options.progress.clone(),
+        optimize_options: Some(options.clone()),
+        target_partition_size,
+        ..BuildOptions::new(
+            dataset.clone(),
+            column.to_owned(),
+            index_dir,
+            distance_type,
+            shuffler,
+            None,
+            None,
+            sub_index_params,
+            frag_reuse_index,
         )
-        .await;
-    }
-    IvfIndexBuilder::<S, Q>::new_incremental(
-        dataset.clone(),
-        column.to_owned(),
-        index_dir,
-        distance_type,
-        shuffler,
-        sub_index_params,
-        frag_reuse_index,
-        options.clone(),
-    )?
-    .with_ivf(ivf)
-    .with_quantizer(quantizer)
-    .with_existing_index_sources(existing_sources)
-    .with_progress(options.progress.clone())
-    .with_target_partition_size(target_partition_size)
-    .shuffle_data_input(unindexed)
-    .build()
+    };
+    build_ivf_index(
+        &build_options,
+        &mut BuildInput {
+            update: None,
+            ivf: Some(ivf),
+            quantizer: Some(quantizer),
+            vectors: input,
+        },
+        existing_sources,
+    )
     .await
 }
 
@@ -998,7 +977,15 @@ pub(crate) async fn optimize_vector_indices_v2(
 
     let format_version = dataset_format_version(dataset);
 
-    let shuffler = create_owned_ivf_shuffler(num_partitions, format_version, None)?;
+    let shuffler = if super::builder::pipeline::uses_fixed_partitions(options) {
+        Some(create_owned_ivf_shuffler(
+            num_partitions,
+            format_version,
+            None,
+        )?)
+    } else {
+        None
+    };
 
     let (_, element_type) = get_vector_type(dataset.schema(), vector_column)?;
     let summary = match index_type {

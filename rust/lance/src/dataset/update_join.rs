@@ -34,9 +34,7 @@ use datafusion_physical_plan::joins::SortMergeJoinExec;
 use futures::{StreamExt, stream};
 use lance_arrow::memory::MemoryAccumulator;
 use lance_arrow::{FieldExt, SchemaExt, interleave_batches};
-use lance_core::datatypes::{
-    BLOB_V2_LOGICAL_FIELDS, BlobHandling, BlobV2Layout, OnMissing, OnTypeMismatch, Schema,
-};
+use lance_core::datatypes::{BlobHandling, BlobV2Layout, OnMissing, OnTypeMismatch, Schema};
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_datafusion::exec::{
@@ -196,12 +194,7 @@ fn canonical_blob_field(field: &ArrowField) -> Result<ArrowField> {
                 field.data_type()
             )));
         }
-        return Ok(ArrowField::new(
-            field.name(),
-            DataType::Struct(BLOB_V2_LOGICAL_FIELDS.clone()),
-            field.is_nullable(),
-        )
-        .with_metadata(field.metadata().clone()));
+        return Ok(blob::logical_blob_field(field));
     }
 
     let data_type = match field.data_type() {
