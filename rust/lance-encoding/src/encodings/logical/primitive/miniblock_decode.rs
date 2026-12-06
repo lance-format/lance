@@ -16,7 +16,6 @@ use bytemuck::Pod;
 use bytes::Bytes;
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use itertools::Itertools;
 #[cfg(feature = "bitpacking")]
 use lance_bitpacking::BitPackingUninit;
 use lance_core::Result;
@@ -35,6 +34,8 @@ use crate::data::{DataBlock, DataBlockBuilder, DictionaryDataBlock, VariableWidt
 use crate::decoder::{DecodePageTask, DecodedPage, StructuralPageDecoder};
 #[cfg(feature = "bitpacking")]
 use crate::encodings::physical::bitpacking::InlineBitpacking;
+#[cfg(feature = "bitpacking")]
+use crate::encodings::physical::integer_bitpacking::IntegerMiniBlockDecompressor;
 use crate::format::metadata::compressive_encoding::Compression;
 use crate::format::{EncodingUtils, metadata};
 use crate::repdef::{DefinitionInterpretation, LevelBuffer, RepDefUnraveler, max_visible_level};
@@ -282,6 +283,29 @@ impl DecodeMiniBlockTask {
         Ok(DecodedPage { data, repdef })
     }
 
+    #[cfg(feature = "bitpacking")]
+    fn decode_single_level_value(
+        def_decompressor: &dyn BlockDecompressor,
+        def_bytes: &LanceBuffer,
+        num_levels: u64,
+        index: usize,
+        defbuf: &mut Option<LevelBuffer>,
+    ) -> Result<bool> {
+        let Some(level_res) =
+            def_decompressor.decompress_single_u16(def_bytes.as_ref(), num_levels, index)
+        else {
+            return Ok(false);
+        };
+        let level = level_res?;
+        if level != 0 {
+            let mut levels = vec![0u16; 1];
+            levels[0] = level;
+            *defbuf = Some(LevelBuffer::from(levels));
+        }
+        Ok(true)
+    }
+
+    #[cfg(feature = "bitpacking")]
     fn decode_inline_bitpacking_nullable<T: ArrowNativeType + BitPackingUninit + Pod + Default>(
         &self,
         def_decompressor: &dyn BlockDecompressor,
@@ -313,6 +337,56 @@ impl DecodeMiniBlockTask {
                 sections.def.as_ref(),
                 sections.num_levels,
             )?;
+
+            // Fast path for a single-row selection in this chunk: decode only
+            // the single definition level instead of materializing all levels.
+            if instructions.len() == 1
+                && group[0].0.rows_to_take == 1
+                && let Some(def_bytes) = sections.def.as_ref()
+            {
+                let (instruction, inst_chunk) = &group[0];
+                let start = instruction
+                    .rows_to_skip
+                    .checked_add(instruction.chunk_instructions.rows_to_skip)
+                    .ok_or_else(|| {
+                        Error::corrupt_file_named("mini-block", "selection start overflow")
+                    })?;
+                if start >= num_levels {
+                    return Err(Error::corrupt_file_named(
+                        "miniblock_levels",
+                        format!(
+                            "level selection {}..{} exceeds {} decoded definition levels",
+                            start,
+                            start + 1,
+                            num_levels
+                        ),
+                    ));
+                }
+                if Self::decode_single_level_value(
+                    def_decompressor,
+                    def_bytes,
+                    num_levels,
+                    start as usize,
+                    defbuf,
+                )? {
+                    let payload = sections.value_buffers.into_iter().next().ok_or_else(|| {
+                        Error::corrupt_file_named("mini-block", "missing inline bitpacking buffer")
+                    })?;
+                    InlineBitpacking::append_selected::<T>(
+                        &payload,
+                        inst_chunk.items_in_chunk,
+                        start..start + 1,
+                        inst_chunk.chunk_idx,
+                        false,
+                        output,
+                        scratch,
+                        cached_chunk_idx,
+                    )?;
+                    group_start = group_end;
+                    continue;
+                }
+            }
+
             let def = sections
                 .def
                 .map(|def_bytes| Self::decode_levels(def_decompressor, def_bytes, num_levels))
@@ -366,6 +440,259 @@ impl DecodeMiniBlockTask {
             group_start = group_end;
         }
         Ok(())
+    }
+
+    #[cfg(feature = "bitpacking")]
+    fn decode_integer_bitpacking<T: crate::encodings::physical::integer_bitpacking::Word>(
+        &self,
+    ) -> Result<DecodedPage> {
+        let num_values = self
+            .instructions
+            .iter()
+            .try_fold(0_u64, |total, (instruction, _)| {
+                total.checked_add(instruction.rows_to_take)
+            })
+            .ok_or_else(|| {
+                Error::corrupt_file_named("mini-block", "selected value count overflow")
+            })?;
+        let capacity = usize::try_from(num_values).map_err(|_| {
+            Error::corrupt_file_named("mini-block", "selected value count exceeds usize")
+        })?;
+        if capacity
+            .checked_mul(std::mem::size_of::<T>())
+            .is_none_or(|bytes| bytes > isize::MAX as usize)
+        {
+            return Err(Error::corrupt_file_named(
+                "mini-block",
+                "selected value buffer size exceeds allocation limit",
+            ));
+        }
+        // Defer full allocation until each chunk validates its range bounds so
+        // corrupt instruction row counts fail with an error rather than OOM/panic.
+        let mut output = Vec::<T>::new();
+        let mut defbuf: Option<LevelBuffer> = None;
+        let has_large_chunk = self.has_large_chunk;
+        let instructions = &self.instructions;
+        let mut chunk_ranges = Vec::new();
+
+        if let Some(def_decompressor) = &self.def_decompressor {
+            let mut level_offset = 0usize;
+            let mut group_start = 0usize;
+            while group_start < instructions.len() {
+                let chunk = &instructions[group_start].1;
+                let mut group_end = group_start + 1;
+                while group_end < instructions.len()
+                    && instructions[group_end].1.chunk_idx == chunk.chunk_idx
+                {
+                    group_end += 1;
+                }
+                let group = &instructions[group_start..group_end];
+
+                let sections =
+                    Self::split_miniblock_chunk(&chunk.data, false, true, 1, has_large_chunk)?;
+                let num_levels = Self::resolve_num_levels(
+                    None,
+                    None,
+                    Some(def_decompressor.as_ref()),
+                    sections.def.as_ref(),
+                    sections.num_levels,
+                )?;
+
+                if instructions.len() == 1
+                    && group[0].0.rows_to_take == 1
+                    && let Some(def_bytes) = sections.def.as_ref()
+                {
+                    let (instruction, inst_chunk) = &group[0];
+                    let start = instruction
+                        .rows_to_skip
+                        .checked_add(instruction.chunk_instructions.rows_to_skip)
+                        .ok_or_else(|| {
+                            Error::corrupt_file_named("mini-block", "selection start overflow")
+                        })?;
+                    if start >= num_levels {
+                        return Err(Error::corrupt_file_named(
+                            "miniblock_levels",
+                            format!(
+                                "level selection {}..{} exceeds {} decoded definition levels",
+                                start,
+                                start + 1,
+                                num_levels
+                            ),
+                        ));
+                    }
+                    if Self::decode_single_level_value(
+                        def_decompressor.as_ref(),
+                        def_bytes,
+                        num_levels,
+                        start as usize,
+                        &mut defbuf,
+                    )? {
+                        let payload =
+                            sections.value_buffers.into_iter().next().ok_or_else(|| {
+                                Error::corrupt_file_named(
+                                    "mini-block",
+                                    "missing integer bitpacking buffer",
+                                )
+                            })?;
+                        IntegerMiniBlockDecompressor::append_selected::<T>(
+                            &payload,
+                            inst_chunk.items_in_chunk,
+                            start..start + 1,
+                            &mut output,
+                        )?;
+                        group_start = group_end;
+                        continue;
+                    }
+                }
+
+                let def = sections
+                    .def
+                    .map(|def_bytes| {
+                        Self::decode_levels(def_decompressor.as_ref(), def_bytes, num_levels)
+                    })
+                    .transpose()?;
+                let payload = sections.value_buffers.into_iter().next().ok_or_else(|| {
+                    Error::corrupt_file_named("mini-block", "missing integer bitpacking buffer")
+                })?;
+
+                chunk_ranges.clear();
+                for (instruction, _) in group {
+                    let start = instruction
+                        .rows_to_skip
+                        .checked_add(instruction.chunk_instructions.rows_to_skip)
+                        .ok_or_else(|| {
+                            Error::corrupt_file_named("mini-block", "selection start overflow")
+                        })?;
+                    let end = start.checked_add(instruction.rows_to_take).ok_or_else(|| {
+                        Error::corrupt_file_named("mini-block", "selection end overflow")
+                    })?;
+                    if let Some(def_buf) = &def
+                        && (end as usize) > def_buf.len()
+                    {
+                        return Err(Error::corrupt_file_named(
+                            "miniblock_levels",
+                            format!(
+                                "level selection {}..{} exceeds {} decoded definition levels",
+                                start,
+                                end,
+                                def_buf.len()
+                            ),
+                        ));
+                    }
+                    Self::extend_levels(start..end, &mut defbuf, &def, level_offset);
+                    level_offset += (end - start) as usize;
+                    chunk_ranges.push(start..end);
+                }
+                IntegerMiniBlockDecompressor::append_selected_ranges::<T>(
+                    &payload,
+                    chunk.items_in_chunk,
+                    &chunk_ranges,
+                    &mut output,
+                )?;
+                group_start = group_end;
+            }
+        } else {
+            let header_size: usize = if has_large_chunk { 6 } else { 4 };
+            let payload_start = header_size
+                .checked_add(pad_bytes::<MINIBLOCK_ALIGNMENT>(header_size))
+                .ok_or_else(|| {
+                    Error::corrupt_file_named("mini-block", "payload offset overflow")
+                })?;
+            let mut group_start = 0usize;
+            while group_start < instructions.len() {
+                let chunk = &instructions[group_start].1;
+                let mut group_end = group_start + 1;
+                while group_end < instructions.len()
+                    && instructions[group_end].1.chunk_idx == chunk.chunk_idx
+                {
+                    group_end += 1;
+                }
+                let group = &instructions[group_start..group_end];
+
+                let header = chunk.data.get(..header_size).ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        "mini-block",
+                        format!(
+                            "one-buffer header needs {header_size} bytes, got {}",
+                            chunk.data.len()
+                        ),
+                    )
+                })?;
+                let payload_size = if has_large_chunk {
+                    u32::from_le_bytes(header[2..6].try_into().map_err(|_| {
+                        Error::corrupt_file_named("mini-block", "truncated large buffer size")
+                    })?) as usize
+                } else {
+                    u16::from_le_bytes(header[2..4].try_into().map_err(|_| {
+                        Error::corrupt_file_named("mini-block", "truncated buffer size")
+                    })?) as usize
+                };
+                let payload_end = payload_start.checked_add(payload_size).ok_or_else(|| {
+                    Error::corrupt_file_named("mini-block", "payload end overflow")
+                })?;
+                let payload = chunk.data.get(payload_start..payload_end).ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        "mini-block",
+                        format!(
+                            "payload ends at {payload_end}, beyond chunk size {}",
+                            chunk.data.len()
+                        ),
+                    )
+                })?;
+
+                if group.len() == 1 {
+                    let (instruction, _) = &group[0];
+                    let start = instruction
+                        .rows_to_skip
+                        .checked_add(instruction.chunk_instructions.rows_to_skip)
+                        .ok_or_else(|| {
+                            Error::corrupt_file_named("mini-block", "selection start overflow")
+                        })?;
+                    let end = start.checked_add(instruction.rows_to_take).ok_or_else(|| {
+                        Error::corrupt_file_named("mini-block", "selection end overflow")
+                    })?;
+                    IntegerMiniBlockDecompressor::append_selected::<T>(
+                        payload,
+                        chunk.items_in_chunk,
+                        start..end,
+                        &mut output,
+                    )?;
+                } else {
+                    chunk_ranges.clear();
+                    for (instruction, _) in group {
+                        let start = instruction
+                            .rows_to_skip
+                            .checked_add(instruction.chunk_instructions.rows_to_skip)
+                            .ok_or_else(|| {
+                                Error::corrupt_file_named("mini-block", "selection start overflow")
+                            })?;
+                        let end = start.checked_add(instruction.rows_to_take).ok_or_else(|| {
+                            Error::corrupt_file_named("mini-block", "selection end overflow")
+                        })?;
+                        chunk_ranges.push(start..end);
+                    }
+                    IntegerMiniBlockDecompressor::append_selected_ranges::<T>(
+                        payload,
+                        chunk.items_in_chunk,
+                        &chunk_ranges,
+                        &mut output,
+                    )?;
+                }
+                group_start = group_end;
+            }
+        }
+
+        let fixed = FixedWidthDataBlock {
+            data: LanceBuffer::reinterpret_vec(output),
+            bits_per_value: (std::mem::size_of::<T>() * 8) as u64,
+            num_values,
+            block_info: BlockInfo::new(),
+        };
+        let repdef = RepDefUnraveler::new(None, defbuf, self.def_meaning.clone(), num_values);
+        Ok(DecodedPage {
+            data: DataBlock::FixedWidth(fixed),
+            repdef,
+        })
     }
 
     fn decoded_size_bytes(&self) -> Option<u64> {
@@ -974,18 +1301,33 @@ impl DecodePageTask for DecodeMiniBlockTask {
         if self.rep_decompressor.is_none()
             && self.structural_projection.is_none()
             && self.num_buffers == 1
-            && let Some(width) = self.value_decompressor.inline_bitpacking_width()
         {
-            return match width {
-                8 => self.decode_inline_bitpacking::<u8>(),
-                16 => self.decode_inline_bitpacking::<u16>(),
-                32 => self.decode_inline_bitpacking::<u32>(),
-                64 => self.decode_inline_bitpacking::<u64>(),
-                _ => Err(Error::corrupt_file_named(
-                    "inline_bitpacking",
-                    format!("unsupported output width {width}"),
-                )),
-            };
+            if let Some(width) = self.value_decompressor.inline_bitpacking_width() {
+                return match width {
+                    8 => self.decode_inline_bitpacking::<u8>(),
+                    16 => self.decode_inline_bitpacking::<u16>(),
+                    32 => self.decode_inline_bitpacking::<u32>(),
+                    64 => self.decode_inline_bitpacking::<u64>(),
+                    _ => Err(Error::corrupt_file_named(
+                        "inline_bitpacking",
+                        format!("unsupported output width {width}"),
+                    )),
+                };
+            }
+            if self.dictionary_data.is_none()
+                && let Some(width) = self.value_decompressor.integer_bitpacking_width()
+            {
+                return match width {
+                    8 => self.decode_integer_bitpacking::<u8>(),
+                    16 => self.decode_integer_bitpacking::<u16>(),
+                    32 => self.decode_integer_bitpacking::<u32>(),
+                    64 => self.decode_integer_bitpacking::<u64>(),
+                    _ => Err(Error::corrupt_file_named(
+                        "integer_bitpacking",
+                        format!("unsupported output width {width}"),
+                    )),
+                };
+            }
         }
 
         let mut repbuf: Option<LevelBuffer> = None;
@@ -2442,11 +2784,12 @@ impl StructuralPageScheduler for MiniBlockScheduler {
 
         ensure_scheduled_rows(num_rows, &chunk_instructions)?;
 
-        let chunks_needed = chunk_instructions
-            .iter()
-            .map(|ci| ci.chunk_idx)
-            .unique()
-            .collect::<Vec<_>>();
+        let mut chunks_needed = Vec::with_capacity(chunk_instructions.len());
+        for ci in &chunk_instructions {
+            if chunks_needed.last().copied() != Some(ci.chunk_idx) {
+                chunks_needed.push(ci.chunk_idx);
+            }
+        }
 
         let mut loaded_chunks = self.lookup_chunks(&chunks_needed);
         let chunk_ranges = loaded_chunks

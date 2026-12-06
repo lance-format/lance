@@ -709,6 +709,56 @@ impl ValueDecompressor {
 }
 
 impl BlockDecompressor for ValueDecompressor {
+    fn decompress_single_fixed(
+        &self,
+        data: &[u8],
+        num_values: u64,
+        index: usize,
+        out: &mut [u8],
+    ) -> Option<Result<()>> {
+        MiniBlockDecompressor::decompress_single_fixed(self, &[data], num_values, index as u64, out)
+    }
+
+    fn decompress_single_u16(
+        &self,
+        data: &[u8],
+        num_values: u64,
+        index: usize,
+    ) -> Option<Result<u16>> {
+        if !self.shape.layers.is_empty() || self.bits_per_value != 16 {
+            return None;
+        }
+        let Some(expected_bytes) = num_values
+            .checked_mul(2)
+            .and_then(|bytes| usize::try_from(bytes).ok())
+        else {
+            return Some(Err(Error::corrupt_file_named(
+                "flat",
+                format!("flat u16 byte length overflows for {num_values} values"),
+            )));
+        };
+        if data.len() != expected_bytes {
+            return Some(Err(Error::corrupt_file_named(
+                "flat",
+                format!(
+                    "flat u16 block has {} bytes, expected {expected_bytes} bytes for {num_values} values",
+                    data.len()
+                ),
+            )));
+        }
+        if (index as u64) >= num_values {
+            return Some(Err(Error::corrupt_file_named(
+                "flat",
+                format!("index {index} out of bounds for {num_values} values"),
+            )));
+        }
+        let byte_start = index * 2;
+        Some(Ok(u16::from_le_bytes([
+            data[byte_start],
+            data[byte_start + 1],
+        ])))
+    }
+
     fn decompress(&self, data: Option<LanceBuffer>, num_values: u64) -> Result<DataBlock> {
         let data = require_block_payload(data, "Flat block")?;
         if !self.shape.layers.is_empty() {
@@ -747,6 +797,34 @@ impl MiniBlockDecompressor for ValueDecompressor {
             .iter()
             .filter(|layer| layer.has_validity)
             .count()
+    }
+
+    fn decompress_single_fixed(
+        &self,
+        buffers: &[&[u8]],
+        num_values: u64,
+        row_idx: u64,
+        out: &mut [u8],
+    ) -> Option<Result<()>> {
+        if !self.shape.layers.is_empty()
+            || buffers.len() != 1
+            || !self.bits_per_value.is_multiple_of(8)
+            || row_idx >= num_values
+        {
+            return None;
+        }
+        let width = (self.bits_per_value / 8) as usize;
+        if out.len() != width {
+            return None;
+        }
+        let bytes = buffers[0];
+        let expected_bytes = usize::try_from(num_values).ok()?.checked_mul(width)?;
+        if bytes.len() != expected_bytes {
+            return None;
+        }
+        let start = usize::try_from(row_idx).ok()?.checked_mul(width)?;
+        out.copy_from_slice(&bytes[start..start + width]);
+        Some(Ok(()))
     }
 
     fn decompress(&self, data: Vec<LanceBuffer>, num_values: u64) -> Result<DataBlock> {
@@ -1865,5 +1943,47 @@ mod tests {
             .with_encoding(TestEncoding::StructuralSparse)
             .with_page_sizes(vec![4096]);
         check_round_trip_encoding_of_data(vec![fsl], &test_cases, metadata).await;
+    }
+
+    #[test]
+    fn test_flat_decompress_single_u16_validates_full_buffer_length() {
+        use crate::compression::BlockDecompressor;
+        use lance_core::Error;
+
+        let decompressor = ValueDecompressor::from_flat(&crate::format::metadata::Flat {
+            bits_per_value: 16,
+            data: None,
+        });
+        let valid: Vec<u8> = [10u16, 20, 30, 40]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(
+            BlockDecompressor::decompress_single_u16(&decompressor, &valid, 4, 1)
+                .unwrap()
+                .unwrap(),
+            20
+        );
+
+        // Truncated buffer where index 0 is still in-bounds must be rejected.
+        let truncated = &valid[..6];
+        let err = BlockDecompressor::decompress_single_u16(&decompressor, truncated, 4, 0)
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err, Error::CorruptFile { .. }), "{err}");
+
+        // Oversized buffer where index 0 is in-bounds must also be rejected.
+        let mut oversized = valid.clone();
+        oversized.extend_from_slice(&[0u8, 0u8]);
+        let err = BlockDecompressor::decompress_single_u16(&decompressor, &oversized, 4, 0)
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err, Error::CorruptFile { .. }), "{err}");
+
+        // Overflowing num_values must error cleanly instead of overflowing index * 2.
+        let err = BlockDecompressor::decompress_single_u16(&decompressor, &valid, u64::MAX, 0)
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err, Error::CorruptFile { .. }), "{err}");
     }
 }
