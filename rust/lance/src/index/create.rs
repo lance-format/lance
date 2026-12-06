@@ -29,14 +29,12 @@ use futures::{FutureExt, future::BoxFuture};
 use lance_core::datatypes::format_field_path;
 use lance_core::memory::ObservedOperation;
 use lance_index::progress::{IndexBuildProgress, NoopIndexBuildProgress};
-use lance_index::{
-    IndexParams, IndexType, registry::plugin_name_from_details_url, scalar::CreatedIndex,
-};
+use lance_index::{IndexParams, IndexType, registry::plugin_name_from_details_url};
 use lance_index::{
     metrics::NoOpMetricsCollector,
     scalar::{
         LANCE_SCALAR_INDEX, ScalarIndexParams, index_files_to_table,
-        inverted::tokenizer::InvertedIndexParams, table_files_to_index,
+        inverted::tokenizer::InvertedIndexParams,
     },
 };
 use lance_io::object_store::ObjectStore;
@@ -563,7 +561,14 @@ impl<'a> CreateIndexBuilder<'a> {
                         fragments,
                         progress.clone(),
                     )
-                    .await?
+                    .await
+                    .map(|created| {
+                        (
+                            created.index_details,
+                            created.index_version,
+                            index_files_to_table(created.files),
+                        )
+                    })?
                 } else {
                     build_scalar_index(
                         self.dataset,
@@ -575,7 +580,14 @@ impl<'a> CreateIndexBuilder<'a> {
                         preprocessed_data,
                         progress.clone(),
                     )
-                    .await?
+                    .await
+                    .map(|created| {
+                        (
+                            created.index_details,
+                            created.index_version,
+                            index_files_to_table(created.files),
+                        )
+                    })?
                 }
             }
             (IndexType::Scalar, LANCE_SCALAR_INDEX) => {
@@ -603,7 +615,14 @@ impl<'a> CreateIndexBuilder<'a> {
                     None,
                     progress.clone(),
                 )
-                .await?
+                .await
+                .map(|created| {
+                    (
+                        created.index_details,
+                        created.index_version,
+                        index_files_to_table(created.files),
+                    )
+                })?
             }
             (IndexType::Inverted, _) => {
                 // Inverted index params.
@@ -622,7 +641,14 @@ impl<'a> CreateIndexBuilder<'a> {
                     None,
                     progress.clone(),
                 )
-                .await?
+                .await
+                .map(|created| {
+                    (
+                        created.index_details,
+                        created.index_version,
+                        index_files_to_table(created.files),
+                    )
+                })?
             }
             (
                 IndexType::Vector
@@ -707,11 +733,11 @@ impl<'a> CreateIndexBuilder<'a> {
                     .await?;
                     (files, None)
                 };
-                CreatedIndex {
-                    index_details: vector_index_details(vec_params, built_target),
+                (
+                    vector_index_details(vec_params, built_target),
                     index_version,
-                    files: table_files_to_index(files),
-                }
+                    files,
+                )
             }
             // Can't use if let Some(...) here because it's not stable yet.
             // TODO: fix after https://github.com/rust-lang/rust/issues/51114
@@ -746,11 +772,11 @@ impl<'a> CreateIndexBuilder<'a> {
                 let index_dir = self.dataset.indices_dir().join(index_id.to_string());
                 let files =
                     list_index_files_with_sizes(&self.dataset.table_state.object_store, &index_dir).await?;
-                CreatedIndex {
-                    index_details: vector_index_details_default(),
-                    index_version: self.index_type.version() as u32,
-                    files: table_files_to_index(files),
-                }
+                (
+                    vector_index_details_default(),
+                    self.index_type.version() as u32,
+                    files,
+                )
             }
             (IndexType::FragmentReuse, _) => {
                 return Err(Error::index(
@@ -764,13 +790,14 @@ impl<'a> CreateIndexBuilder<'a> {
             }
         };
 
+        let (created_index_details, created_index_version, created_index_files) = created_index;
         let index_metadata = IndexMetadata {
             uuid: output_index_uuid,
             name: index_name,
             fields: fields_with_dependencies(
                 self.dataset.schema(),
                 &[field.id],
-                &created_index.index_details,
+                &created_index_details,
             )?,
             covering_fields: vec![],
             dataset_version: self.dataset.manifest.version,
@@ -783,11 +810,11 @@ impl<'a> CreateIndexBuilder<'a> {
                 // Empty bitmap for untrained indices
                 Some(roaring::RoaringBitmap::new())
             },
-            index_details: Some(Arc::new(created_index.index_details)),
-            index_version: created_index.index_version as i32,
+            index_details: Some(Arc::new(created_index_details)),
+            index_version: created_index_version as i32,
             created_at: Some(chrono::Utc::now()),
             base_id: None,
-            files: Some(index_files_to_table(created_index.files)),
+            files: Some(created_index_files),
             clustering_id: None,
             metadata: Default::default(),
         };

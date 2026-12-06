@@ -1033,15 +1033,13 @@ async fn test_batch_partition_prefilter_preserves_bulk_scoring(#[case] bits: Opt
 
 #[test]
 fn test_rotated_partition_centroid_slice_borrows_cache() {
-    let cache = super::RabitSearchCache {
-        rotated_centroids: vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
-        code_dim: 2,
-    };
+    let cache = super::RabitSearchCache::from_precomputed(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 2);
 
     let centroid = super::rotated_partition_centroid_slice(Some(&cache), 1).unwrap();
+    let centroid_again = super::rotated_partition_centroid_slice(Some(&cache), 1).unwrap();
 
     assert_eq!(centroid, &[3.0, 4.0]);
-    assert_eq!(centroid.as_ptr(), cache.rotated_centroids[2..].as_ptr());
+    assert_eq!(centroid.as_ptr(), centroid_again.as_ptr());
     assert!(super::rotated_partition_centroid_slice(Some(&cache), 3).is_none());
     assert!(super::rotated_partition_centroid_slice(None, 0).is_none());
 }

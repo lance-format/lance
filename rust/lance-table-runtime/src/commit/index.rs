@@ -8,6 +8,7 @@ use std::sync::Arc;
 use arrow_schema::DataType;
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache};
 use lance_core::{Error, Result};
+use lance_table::feature_flags::CoveringContract;
 use lance_table::format::{IndexMetadata, Manifest};
 use lance_table::io::manifest::read_manifest_indexes;
 use lance_table::system_index::frag_reuse::{
@@ -34,6 +35,32 @@ impl TableState {
         } else {
             read_manifest_indexes(&self.object_store, &self.manifest_location, manifest).await
         }
+    }
+
+    pub(crate) async fn read_index_metadata_generation_verified(
+        &self,
+        manifest: &Arc<Manifest>,
+    ) -> Result<(Vec<IndexMetadata>, bool)> {
+        let Some(pos) = manifest.index_section else {
+            return Ok((vec![], true));
+        };
+        if let Some(section) = crate::manifest::read_index_section_conditional(
+            &self.object_store,
+            &self.manifest_location,
+            pos,
+        )
+        .await?
+        {
+            let contract = CoveringContract::of(manifest);
+            let indices = section
+                .indices
+                .into_iter()
+                .map(|proto| IndexMetadata::from_manifest_proto(proto, contract))
+                .collect::<Result<Vec<_>>>()?;
+            return Ok((indices, true));
+        }
+        let indices = self.read_index_metadata(manifest).await?;
+        Ok((indices, false))
     }
 
     /// Scope index listings and query plans to the selected manifest.
@@ -66,23 +93,109 @@ impl Table {
     /// This listing retains the stored coverage. A legacy fragment-reuse
     /// history can translate that coverage to different fragment IDs.
     pub async fn load_index_metadata(&self) -> Result<Arc<Vec<IndexMetadata>>> {
-        let load = || async {
+        // 1. TaggedManifest keeps its exact existing path unchanged.
+        if self.state.selected_manifest(&self.manifest).is_some() {
+            let load = || async {
+                let indices = self.state.read_index_metadata(&self.manifest).await?;
+                self.view().ensure_branch_exists().await?;
+                self.state
+                    .session
+                    .observe_index_metadata(&self.manifest, &indices);
+                Ok(indices)
+            };
+            return if let Some(cache) = self.index_listing_cache() {
+                cache
+                    .get_or_insert_with_key(self.index_metadata_key(), load)
+                    .await
+            } else {
+                Ok(Arc::new(load().await?))
+            };
+        }
+
+        // 2. Check snapshot-retained loaded_index_metadata eligibility first.
+        // We only probe `index_listing_cache()` via `get_with_key` when a live
+        // retained listing is available (so manual cache overwrites still win).
+        // When no retained listing is available (including right after `clear()`),
+        // fall straight through to `get_or_insert_with_key` so concurrent
+        // callers singleflight and record a single cache miss.
+        let listing_cache = self.index_listing_cache();
+        let key = self.index_metadata_key();
+        let is_same_manifest = self.state.is_same_manifest(&self.manifest);
+        let current_backend_epoch = self.index_cache().backend_clear_epoch();
+        let current_wrapper_epoch = self.index_cache().wrapper_clear_epoch();
+        let current_store_ptr = Arc::as_ptr(&self.state.object_store) as usize;
+        let can_retain_snapshot =
+            is_same_manifest && !self.state.is_manifest_view() && current_backend_epoch.is_some();
+        let retained = if let (true, Some(backend_epoch)) = (
+            is_same_manifest && !self.state.is_manifest_view(),
+            current_backend_epoch,
+        ) {
+            let guard = self
+                .state
+                .loaded_index_metadata
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().and_then(|stored| {
+                (stored.backend_epoch == backend_epoch
+                    && stored.wrapper_epoch == current_wrapper_epoch
+                    && stored.store_ptr == current_store_ptr)
+                    .then(|| stored.indices.clone())
+            })
+        } else {
+            None
+        };
+
+        if let Some(indices) = retained {
+            if let Some(cache) = &listing_cache
+                && let Some(cached) = cache.get_with_key(&key).await
+            {
+                return Ok(cached);
+            }
+            if self.manifest.branch.is_some() {
+                self.view().ensure_branch_exists().await?;
+            }
+            return Ok(indices);
+        }
+
+        // 3. Read from storage, run post-read branch check, observe, and cache.
+        if let Some(cache) = listing_cache {
+            if cache.capacity_bytes() == Some(0) && can_retain_snapshot {
+                let (indices, verified) = self
+                    .state
+                    .read_index_metadata_generation_verified(&self.manifest)
+                    .await?;
+                self.view().ensure_branch_exists().await?;
+                self.state
+                    .session
+                    .observe_index_metadata(&self.manifest, &indices);
+                let indices = Arc::new(indices);
+                if verified {
+                    self.state.store_loaded_index_metadata(
+                        indices.clone(),
+                        (current_wrapper_epoch, current_backend_epoch),
+                    );
+                }
+                return Ok(indices);
+            }
+            let load = || async {
+                let indices = self.state.read_index_metadata(&self.manifest).await?;
+                // The section is read from the manifest path, which a recreated
+                // branch reuses at the same version. Check after the read so a
+                // listing from another incarnation is never published or cached.
+                self.view().ensure_branch_exists().await?;
+                self.state
+                    .session
+                    .observe_index_metadata(&self.manifest, &indices);
+                Ok(indices)
+            };
+            cache.get_or_insert_with_key(key, load).await
+        } else {
             let indices = self.state.read_index_metadata(&self.manifest).await?;
-            // The section is read from the manifest path, which a recreated
-            // branch reuses at the same version. Check after the read so a
-            // listing from another incarnation is never published or cached.
             self.view().ensure_branch_exists().await?;
             self.state
                 .session
                 .observe_index_metadata(&self.manifest, &indices);
-            Ok(indices)
-        };
-        if let Some(cache) = self.index_listing_cache() {
-            cache
-                .get_or_insert_with_key(self.index_metadata_key(), load)
-                .await
-        } else {
-            Ok(Arc::new(load().await?))
+            Ok(Arc::new(indices))
         }
     }
 

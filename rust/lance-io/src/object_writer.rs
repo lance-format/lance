@@ -1130,9 +1130,9 @@ pub fn get_etag(metadata: &std::fs::Metadata) -> String {
         .unwrap_or_default()
         .as_micros();
 
-    // Use an ETag scheme based on that used by many popular HTTP servers
-    // <https://httpd.apache.org/docs/2.2/mod/core.html#fileetag>
-    format!("{inode:x}-{mtime:x}-{size:x}")
+    // Use an ETag scheme matching `object_store::local::LocalFileSystem`
+    // (RFC 9110 quoted entity-tag, based on <https://httpd.apache.org/docs/2.2/mod/core.html#fileetag>).
+    format!("\"{inode:x}-{mtime:x}-{size:x}\"")
 }
 
 #[cfg(unix)]
@@ -2151,6 +2151,33 @@ mod tests {
             clamp_initial_upload_size(exactly_5_gib),
             (MAX_UPLOAD_PART_SIZE, true)
         );
+    }
+
+    #[tokio::test]
+    async fn get_etag_matches_local_object_store_if_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("manifest.bin");
+        std::fs::write(&file_path, b"hello lance").unwrap();
+
+        let metadata = std::fs::metadata(&file_path).unwrap();
+        let computed = get_etag(&metadata);
+
+        let store = object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap();
+        let path = Path::from("manifest.bin");
+        let meta = store.head(&path).await.unwrap();
+        assert_eq!(meta.e_tag.as_deref(), Some(computed.as_str()));
+
+        let res = store
+            .get_opts(
+                &path,
+                object_store::GetOptions {
+                    if_match: Some(computed),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.bytes().await.unwrap().as_ref(), b"hello lance");
     }
 
     #[tokio::test]

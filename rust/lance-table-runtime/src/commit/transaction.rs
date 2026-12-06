@@ -208,6 +208,10 @@ async fn record_successful_commit(
         .metadata_cache
         .insert_with_key(&manifest_key, Arc::new(manifest.clone()))
         .await;
+    dataset
+        .state
+        .session
+        .record_cached_manifest_version(&dataset.state.uri, location.version);
     // Leave unreadable timestamps to the manifest reader. The decoder must be
     // able to narrow the stored u64 and reconstruct the timestamp.
     if !indices.is_empty()
