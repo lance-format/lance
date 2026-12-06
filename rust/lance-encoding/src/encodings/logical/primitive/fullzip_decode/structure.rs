@@ -294,16 +294,16 @@ async fn read_fixed_row_structure(
     let stride = payload_bytes + control_width;
     // End each read at the final control word and leave unselected rows unread.
     let rows_per_read = (MAX_CONTROL_READ_BYTES - control_width) / stride + 1;
-    let spans = row_ranges
-        .chunk_by(|left, right| left.end == right.start)
-        .flat_map(|run| run.chunks(rows_per_read));
+    let mut spans = Vec::with_capacity(row_ranges.len().div_ceil(rows_per_read));
+    for run in row_ranges.chunk_by(|left, right| left.end == right.start) {
+        spans.extend(run.chunks(rows_per_read).map(|rows| FixedControlSpan {
+            range: rows[0].start..rows[rows.len() - 1].start + control_width as u64,
+            stride,
+            control_width,
+        }));
+    }
     stream::iter(spans)
-        .map(|rows| async move {
-            let span = FixedControlSpan {
-                range: rows[0].start..rows[rows.len() - 1].start + control_width as u64,
-                stride,
-                control_width,
-            };
+        .map(|span| async move {
             let controls = match cache {
                 Some(cache) => {
                     cache
@@ -312,7 +312,7 @@ async fn read_fixed_row_structure(
                 }
                 None => Arc::new(span.read(io, priority).await?),
             };
-            let mut structures = Vec::with_capacity(rows.len());
+            let mut structures = Vec::with_capacity(controls.len() / control_width);
             for control in controls.chunks_exact(control_width) {
                 let mut row = RowStructure {
                     visible: 1,
