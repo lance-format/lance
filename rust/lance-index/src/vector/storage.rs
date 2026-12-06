@@ -58,7 +58,10 @@ use std::{
     hash::Hash,
     mem::size_of,
     ops::{Deref, DerefMut, Range},
-    sync::{Arc, LazyLock, Mutex, OnceLock, Weak},
+    sync::{
+        Arc, LazyLock, Mutex, OnceLock, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Instant,
 };
 
@@ -464,6 +467,14 @@ impl QueryScratch {
             u32: vec![0; capacity.u32],
         }
     }
+
+    fn allocated_buffer_bytes(&self) -> usize {
+        self.distances.capacity() * size_of::<f32>()
+            + self.query_f32.capacity() * size_of::<f32>()
+            + self.u16.capacity() * size_of::<u16>()
+            + self.u8.capacity() * size_of::<u8>()
+            + self.u32.capacity() * size_of::<u32>()
+    }
 }
 
 impl Default for QueryScratch {
@@ -474,11 +485,7 @@ impl Default for QueryScratch {
 
 impl DeepSizeOf for QueryScratch {
     fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
-        self.distances.capacity() * size_of::<f32>()
-            + self.query_f32.capacity() * size_of::<f32>()
-            + self.u16.capacity() * size_of::<u16>()
-            + self.u8.capacity() * size_of::<u8>()
-            + self.u32.capacity() * size_of::<u32>()
+        self.allocated_buffer_bytes()
     }
 }
 
@@ -657,6 +664,10 @@ pub enum QueryResidual<'a> {
 pub struct QueryScratchPool {
     scratches: ArrayQueue<QueryScratch>,
     scratch_capacity: QueryScratchCapacity,
+    /// Maximum bytes of vector capacity retained per idle slot, or no limit.
+    max_retained_buffer_bytes: Option<usize>,
+    /// Number of pooled scratches allocated lazily up to `scratches.capacity()`.
+    created: AtomicUsize,
 }
 
 impl QueryScratchPool {
@@ -666,21 +677,44 @@ impl QueryScratchPool {
 
     pub fn with_capacity(size: usize, capacity: QueryScratchCapacity) -> Self {
         let size = size.max(1);
-        let scratches = ArrayQueue::new(size);
-        for _ in 0..size {
-            scratches
-                .push(QueryScratch::with_capacity(capacity))
-                .expect("query scratch pool should have spare capacity during initialization");
-        }
         Self {
-            scratches,
+            scratches: ArrayQueue::new(size),
             scratch_capacity: capacity,
+            max_retained_buffer_bytes: None,
+            created: AtomicUsize::new(0),
         }
+    }
+
+    /// Reserve the combined buffer capacity specified by `retained_capacity`
+    /// for each pooled scratch. Active searches may grow beyond this limit.
+    /// Discard oversized scratches on return so the pool can be charged its
+    /// full retention budget through `DeepSizeOf` when admitted to a cache.
+    #[doc(hidden)]
+    pub fn with_retained_capacity(
+        size: usize,
+        initial_capacity: QueryScratchCapacity,
+        retained_capacity: QueryScratchCapacity,
+    ) -> Self {
+        Self {
+            max_retained_buffer_bytes: Some(retained_capacity.deep_size_bytes()),
+            ..Self::with_capacity(size, initial_capacity)
+        }
+    }
+
+    fn reserve_pooled_slot(&self) -> bool {
+        let limit = self.scratches.capacity();
+        self.created
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < limit).then_some(count + 1)
+            })
+            .is_ok()
     }
 
     pub fn scratch(&self) -> QueryScratchGuard<'_> {
         let (scratch, pooled) = if let Some(scratch) = self.scratches.pop() {
             (scratch, true)
+        } else if self.reserve_pooled_slot() {
+            (QueryScratch::with_capacity(self.scratch_capacity), true)
         } else {
             (QueryScratch::with_capacity(self.scratch_capacity), false)
         };
@@ -727,6 +761,15 @@ impl Drop for QueryScratchGuard<'_> {
             return;
         }
         if let Some(scratch) = self.scratch.take() {
+            if self
+                .pool
+                .max_retained_buffer_bytes
+                .is_some_and(|max_bytes| scratch.allocated_buffer_bytes() > max_bytes)
+            {
+                drop(scratch);
+                self.pool.created.fetch_sub(1, Ordering::AcqRel);
+                return;
+            }
             match self.pool.scratches.push(scratch) {
                 Ok(()) => {}
                 Err(_) => unreachable!("query scratch pool should not exceed its capacity"),
@@ -736,14 +779,21 @@ impl Drop for QueryScratchGuard<'_> {
 }
 
 impl DeepSizeOf for QueryScratchPool {
-    fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
-        let mut total = self.scratches.capacity() * size_of::<QueryScratch>();
+    fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
+        let slots = self.scratches.capacity();
+        // ArrayQueue allocates the scratch value and an atomic stamp per slot.
+        let queue_bytes = slots * size_of::<(QueryScratch, std::sync::atomic::AtomicU64)>();
+        if let Some(max_bytes) = self.max_retained_buffer_bytes {
+            return queue_bytes.saturating_add(slots.saturating_mul(max_bytes));
+        }
+
+        let mut total = queue_bytes;
         let mut scratches = Vec::new();
         while let Some(scratch) = self.scratches.pop() {
-            total += scratch.deep_size_of_children(context);
+            total += scratch.allocated_buffer_bytes();
             scratches.push(scratch);
         }
-        let checked_out = self.scratches.capacity().saturating_sub(scratches.len());
+        let checked_out = slots.saturating_sub(scratches.len());
         total += checked_out * self.scratch_capacity.deep_size_bytes();
         for scratch in scratches {
             let _ = self.scratches.push(scratch);
@@ -3947,6 +3997,41 @@ mod tests {
         let _checked_out = pool.scratch();
 
         assert_eq!(pool.deep_size_of(), idle_size);
+    }
+
+    #[test]
+    fn test_query_scratch_pool_bounds_idle_buffer_capacity() {
+        const ROWS: usize = 1024;
+        let pool = QueryScratchPool::with_retained_capacity(
+            2,
+            QueryScratchCapacity::default(),
+            QueryScratchCapacity::new(ROWS, 0, 0, 0),
+        );
+        let reserved = pool.deep_size_of();
+        let mut first = pool.scratch();
+        let mut second = pool.scratch();
+        first.distances = vec![1.0; ROWS];
+        second.distances = vec![2.0; ROWS];
+        assert!(reserved >= first.deep_size_of() + second.deep_size_of());
+        drop(first);
+        drop(second);
+        assert_eq!(pool.deep_size_of(), reserved);
+
+        let mut first = pool.scratch();
+        let second = pool.scratch();
+        assert_eq!(first.distances.first(), Some(&1.0));
+        assert_eq!(second.distances.first(), Some(&2.0));
+        first.distances.reserve_exact(ROWS);
+        first.distances.clear();
+        drop(first);
+
+        let replacement = pool.scratch();
+        assert!(
+            replacement.pooled,
+            "discarding scratch must free a pooled slot"
+        );
+        assert_eq!(replacement.distances.capacity(), 0);
+        assert_eq!(pool.deep_size_of(), reserved);
     }
 
     #[test]

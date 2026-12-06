@@ -256,6 +256,7 @@ pub struct Dataset {
     pub refs: Refs,
     pub(crate) session: Arc<Session>,
     pub(crate) index_cache: Arc<DSIndexCache>,
+    pub(crate) opened_vector_indices: crate::index::loading::OpenedVectorIndexCache,
 }
 
 impl std::fmt::Debug for Dataset {
@@ -535,6 +536,7 @@ impl Dataset {
             refs,
             session,
             index_cache,
+            opened_vector_indices: Arc::default(),
         }
     }
 
@@ -587,6 +589,8 @@ impl Dataset {
     fn set_manifest(&mut self, manifest: Arc<Manifest>, manifest_location: ManifestLocation) {
         self.table_state
             .set_manifest(&mut self.manifest, manifest, manifest_location);
+        // Drop any cached live index references tied to the previous snapshot.
+        self.opened_vector_indices = Arc::default();
     }
 
     /// Check out the latest version of the branch.
