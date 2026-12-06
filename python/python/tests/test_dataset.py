@@ -2555,6 +2555,27 @@ def test_open_dataset_rejects_invalid_sizes(tmp_path: Path, param, value, match)
         lance.dataset(tmp_path, **{param: value})
 
 
+@pytest.mark.parametrize(
+    "param",
+    [
+        "block_size",
+        "index_cache_size",
+        "metadata_cache_size",
+        "index_cache_size_bytes",
+        "metadata_cache_size_bytes",
+    ],
+)
+def test_lance_dataset_size_checks(tmp_path: Path, param):
+    lance.write_dataset(pa.table({"a": range(10)}), tmp_path)
+    # Negative values raise a ValueError that names the argument.
+    with pytest.raises(ValueError, match=f"^{param} must be"):
+        lance.LanceDataset(tmp_path, **{param: -1})
+    # Other types still raise TypeError, as before the checks were added.
+    for value in ("bad", 0.5):
+        with pytest.raises(TypeError):
+            lance.LanceDataset(tmp_path, **{param: value})
+
+
 def test_fragment_ids(tmp_path: Path):
     lance.write_dataset(pa.table({"a": range(10)}), tmp_path, max_rows_per_file=2)
     dataset = lance.dataset(tmp_path)
