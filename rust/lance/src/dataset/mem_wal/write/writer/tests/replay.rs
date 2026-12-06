@@ -6,6 +6,7 @@
 use super::super::*;
 use super::support::*;
 use crate::Dataset;
+use crate::dataset::mem_wal::WalCompression;
 use crate::dataset::mem_wal::observer::WalObserver;
 use crate::dataset::mem_wal::scanner::{LsmScanner, ShardSnapshot};
 use crate::dataset::mem_wal::test_util::failing_memory_store;
@@ -653,6 +654,48 @@ async fn test_memtable_replay_recovers_unflushed_writes() {
     );
 
     writer_b.close().await.unwrap();
+}
+
+/// A shard can hold uncompressed and compressed WAL entries side by side:
+/// turning compression on (or off) between writers needs no migration.
+#[tokio::test]
+async fn test_replay_reads_mixed_compressed_and_plain_entries() {
+    let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
+    let schema = schema_with_pk();
+    let shard_id = Uuid::new_v4();
+
+    for (start, compression) in [(0, None), (100, Some(WalCompression::Zstd))] {
+        let writer = ShardWriter::open(
+            store.clone(),
+            base_path.clone(),
+            base_uri.clone(),
+            memtable_config_with_pk(shard_id).with_wal_compression(compression),
+            schema.clone(),
+            vec![],
+        )
+        .await
+        .unwrap();
+        writer
+            .put(vec![create_test_batch(&schema, start, 5)])
+            .await
+            .unwrap();
+        // Drop without close so the rows live only in the WAL.
+    }
+
+    let writer = ShardWriter::open(
+        store,
+        base_path,
+        base_uri,
+        memtable_config_with_pk(shard_id),
+        schema,
+        vec![],
+    )
+    .await
+    .unwrap();
+    let stats = writer.memtable_stats().await.unwrap();
+    assert_eq!(stats.row_count, 10, "both entries replay");
+    assert_eq!(stats.batch_count, 2);
+    writer.close().await.unwrap();
 }
 
 /// A failing flush is retried before any later generation publishes, so no
