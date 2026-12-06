@@ -55,6 +55,7 @@ from ._dataset.scanner import (
     ScannerBuilder,
     VectorSearchQuery,
     _serialize_expression,
+    _without_pagination_and_ordering,
 )
 from ._dataset.sql import SqlQueryBuilder
 from ._dataset.stats import LanceStats
@@ -2437,6 +2438,9 @@ class LanceDataset(pa.dataset.Dataset):
     ) -> int:
         """Count rows in the dataset matching the filter.
 
+        Arrow-filtered counts on ordinary scans ignore saved ``limit``,
+        ``offset``, and ``order_by``.
+
         Parameters
         ----------
         filter : str or pyarrow.compute.Expression, optional
@@ -2458,9 +2462,8 @@ class LanceDataset(pa.dataset.Dataset):
             )
         if isinstance(filter, pa.compute.Expression):
             # TODO: consolidate all to use scanner
-            return self.scanner(
-                columns=[], with_row_id=True, filter=filter
-            ).count_rows()
+            scanner = self.scanner(columns=[], with_row_id=True, filter=filter)
+            return _without_pagination_and_ordering(scanner).count_rows()
 
         return self._ds.count_rows(filter)
 
