@@ -185,7 +185,8 @@ or independently of column indices due to variable encoding widths (for Lance fi
 
     In **2.1+**, non-leaf fields (unpacked structs, list containers) are assigned `-1` in
     `column_indices` because their validity information is folded into repetition/definition
-    levels. Only leaf fields and packed structs have column indices.
+    levels. Only leaf fields, packed structs and unions have column indices. A union's column
+    holds its type ids and comes before the columns of its variants.
 
     See the [5.0.0 migration guide](../../guide/migration.md#500) for a detailed example.
 

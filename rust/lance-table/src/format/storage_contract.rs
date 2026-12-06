@@ -178,7 +178,11 @@ pub fn validate_column_indices(manifest: &Manifest) -> Result<()> {
 fn field_column_requirements(manifest: &Manifest) -> HashMap<i32, (&Field, bool)> {
     let mut fields_by_id = HashMap::new();
     for field in manifest.schema.fields_pre_order() {
-        let needs_column = field.is_leaf() || field.is_packed_struct() || field.is_blob();
+        // A union's own column holds its type ids.
+        let needs_column = field.is_leaf()
+            || field.is_packed_struct()
+            || field.is_blob()
+            || field.logical_type.is_union();
         fields_by_id
             .entry(field.id)
             .or_insert((field, needs_column));
@@ -221,7 +225,7 @@ fn validate_file_column_indices(
         };
         if needs_column && *column_index == -1 {
             return Err(Error::invalid_input(format!(
-                "Field '{}' (id={}) in data file '{}' (fragment {}) has column_index=-1, but leaf fields, packed structs, and blob fields must have a valid column index in file format 2.1+.",
+                "Field '{}' (id={}) in data file '{}' (fragment {}) has column_index=-1, but leaf fields, packed structs, blob fields, and unions must have a valid column index in file format 2.1+.",
                 field.name, field_id, data_file.path, fragment_id
             )));
         }

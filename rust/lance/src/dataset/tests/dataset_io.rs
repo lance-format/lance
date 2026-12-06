@@ -20,7 +20,7 @@ use crate::dataset::mem_wal::DatasetMemWalExt;
 use crate::dataset::schema_evolution::ColumnAlteration;
 use crate::dataset::transaction::Operation;
 use crate::dataset::{
-    DatasetRuntimeConfig, ReadParams, deep_clone_copy_parallelism,
+    DatasetRuntimeConfig, NewColumnTransform, ReadParams, deep_clone_copy_parallelism,
     parse_deep_clone_stream_concurrency, sample_row_offsets, validate_dataset_root_for_drop,
     write_manifest_file,
 };
@@ -6105,7 +6105,6 @@ async fn an_exempt_operation_stays_exempt_when_its_transaction_spills() {
 /// or the only remaining fix is a full overwrite.
 #[tokio::test]
 async fn a_legacy_nullable_primary_key_can_be_repaired_in_place() {
-    use crate::dataset::NewColumnTransform;
     use crate::dataset::optimize::{CompactionOptions, compact_files};
     use lance_core::utils::tempfile::TempStrDir;
 
@@ -6857,4 +6856,206 @@ async fn test_append_converts_all_null_dictionary(#[case] table_type: DataType) 
     assert_eq!(result["value"].data_type(), &table_type);
     assert_eq!(result.num_rows(), 4);
     assert_eq!(result["value"].slice(2, 2).null_count(), 2);
+}
+
+fn union_batch(mode: arrow_schema::UnionMode, ids: std::ops::Range<i32>) -> RecordBatch {
+    use arrow_array::{Float64Array, UnionArray};
+    use arrow_buffer::ScalarBuffer;
+    use arrow_schema::{UnionFields, UnionMode};
+
+    let fields = UnionFields::try_new(
+        [3, 1],
+        [
+            ArrowField::new("int", DataType::Int32, true),
+            ArrowField::new("float", DataType::Float64, false),
+        ],
+    )
+    .unwrap();
+    let num_rows = ids.len();
+    // Two of every three rows select the int variant, whose value is null for
+    // every fifth id.
+    let is_int = |id: i32| id % 3 != 2;
+    let int_value = |id: i32| (id % 5 != 0).then_some(id);
+    let type_ids = ids
+        .clone()
+        .map(|id| if is_int(id) { 3 } else { 1 })
+        .collect::<ScalarBuffer<i8>>();
+    let union = match mode {
+        UnionMode::Sparse => UnionArray::try_new(
+            fields,
+            type_ids,
+            None,
+            vec![
+                Arc::new(Int32Array::from_iter(ids.clone().map(int_value))),
+                Arc::new(Float64Array::from_iter_values(
+                    ids.clone().map(|id| id as f64 / 2.0),
+                )),
+            ],
+        ),
+        UnionMode::Dense => {
+            let int_ids = ids.clone().filter(|id| is_int(*id)).collect::<Vec<_>>();
+            let float_ids = ids.clone().filter(|id| !is_int(*id)).collect::<Vec<_>>();
+            let (mut next_int, mut next_float) = (0, 0);
+            let offsets = ids
+                .clone()
+                .map(|id| {
+                    let next = if is_int(id) {
+                        &mut next_int
+                    } else {
+                        &mut next_float
+                    };
+                    *next += 1;
+                    *next - 1
+                })
+                .collect::<ScalarBuffer<i32>>();
+            UnionArray::try_new(
+                fields,
+                type_ids,
+                Some(offsets),
+                vec![
+                    Arc::new(Int32Array::from_iter(int_ids.into_iter().map(int_value))),
+                    Arc::new(Float64Array::from_iter_values(
+                        float_ids.into_iter().map(|id| id as f64 / 2.0),
+                    )),
+                ],
+            )
+        }
+    }
+    .unwrap();
+    assert_eq!(union.len(), num_rows);
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("value", union.data_type().clone(), true),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![Arc::new(Int32Array::from_iter_values(ids)), Arc::new(union)],
+    )
+    .unwrap()
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_union_write_and_read(
+    #[values(arrow_schema::UnionMode::Sparse, arrow_schema::UnionMode::Dense)]
+    mode: arrow_schema::UnionMode,
+) {
+    let test_uri = TempStrDir::default();
+    let batch = union_batch(mode, 0..250);
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], schema.clone()),
+        &test_uri,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_3),
+            max_rows_per_file: 100,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 3);
+
+    let appended = union_batch(mode, 250..300);
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(appended.clone())], schema.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let dataset = Dataset::open(&test_uri).await.unwrap();
+    assert_eq!(ArrowSchema::from(dataset.schema()), *schema.as_ref());
+    let expected = concat_batches(&schema, [&batch, &appended]).unwrap();
+    let actual = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(actual, expected);
+
+    // The filter column is read before the union, which is then taken from
+    // the matching rows of every fragment.
+    let filtered = dataset
+        .scan()
+        .filter("id % 40 = 7")
+        .unwrap()
+        .project(&["value"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let matching_rows = (7..300u64).step_by(40).collect::<Vec<_>>();
+    let expected_values = arrow_select::take::take(
+        expected["value"].as_ref(),
+        &arrow_array::UInt64Array::from(matching_rows.clone()),
+        None,
+    )
+    .unwrap();
+    assert_eq!(filtered["value"].as_ref(), expected_values.as_ref());
+
+    let taken = dataset
+        .take(&matching_rows, dataset.schema().clone())
+        .await
+        .unwrap();
+    assert_eq!(taken["value"].as_ref(), expected_values.as_ref());
+}
+
+/// Unions are only written by the 2.3 file format, and the earlier formats
+/// reject them with an error instead of writing a file they cannot read. An
+/// all-null column is added without writing data, so the commit checks it.
+#[rstest]
+#[case::write_v2_0(LanceFileVersion::V2_0, false)]
+#[case::write_v2_1(LanceFileVersion::V2_1, false)]
+#[case::write_v2_2(LanceFileVersion::V2_2, false)]
+#[case::all_nulls_v2_2(LanceFileVersion::V2_2, true)]
+#[case::all_nulls_v2_3(LanceFileVersion::V2_3, true)]
+#[tokio::test]
+async fn test_union_requires_v2_3(#[case] version: LanceFileVersion, #[case] is_all_nulls: bool) {
+    let test_uri = TempStrDir::default();
+    let batch = union_batch(arrow_schema::UnionMode::Sparse, 0..10);
+    let write_params = Some(WriteParams {
+        data_storage_version: Some(version),
+        ..Default::default()
+    });
+    if !is_all_nulls {
+        let schema = batch.schema();
+        let error = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            &test_uri,
+            write_params,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("Union"), "{version}: {error}");
+        return;
+    }
+
+    let ids = batch.project(&[0]).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(ids.clone())], ids.schema()),
+        &test_uri,
+        write_params,
+    )
+    .await
+    .unwrap();
+    let union_schema = Arc::new(batch.schema().project(&[1]).unwrap());
+    let result = dataset
+        .add_columns(NewColumnTransform::AllNulls(union_schema), None, None)
+        .await;
+
+    if version != LanceFileVersion::V2_3 {
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        let message = error.to_string();
+        assert!(
+            message.contains("'value'")
+                && message.contains("Union columns require data storage version 2.3"),
+            "{message}"
+        );
+        assert_eq!(dataset.schema().fields.len(), 1);
+        return;
+    }
+    result.unwrap();
+    let scanned = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(scanned.schema(), batch.schema());
+    assert_eq!(scanned["id"].as_ref(), batch["id"].as_ref());
+    assert_eq!(scanned["value"].logical_null_count(), batch.num_rows());
 }

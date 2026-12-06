@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::paths::DATA_DIR;
 use crate::write::representation::TableRepresentation;
-use crate::write::schema::validate_decimal32_and_decimal64;
+use crate::write::schema::{validate_decimal32_and_decimal64, validate_union_fields};
 use crate::write::{
     SeedCollector, WriteMode, WriteParams, WriterOptions, blob_v2_external_base_resolver,
     blob_write_comparison_schemas, open_writer, promote_legacy_blob_schema,
@@ -153,6 +153,7 @@ impl<'a> FragmentCreateBuilder<'a> {
         let id = id.unwrap_or_default();
         // The legacy writer below is opened directly, not through `open_writer`.
         validate_decimal32_and_decimal64(&schema, version)?;
+        validate_union_fields(&schema, version)?;
         let fragment = if version == ConcreteFileVersion::V1 {
             self.write_v1_impl(stream, schema, id).await
         } else {

@@ -10,6 +10,7 @@ use std::{
 use super::{
     fixed_size_list::StructuralFixedSizeListDecoder, list::StructuralListDecoder,
     map::StructuralMapDecoder, primitive::StructuralPrimitiveFieldDecoder,
+    union::StructuralUnionDecoder,
 };
 use crate::{
     decoder::{
@@ -487,7 +488,11 @@ impl StructuralStructDecoder {
             }
             DataType::RunEndEncoded(_, _) => todo!(),
             DataType::ListView(_) | DataType::LargeListView(_) => todo!(),
-            DataType::Union(_, _) => todo!(),
+            DataType::Union(union_fields, mode) => Ok(Box::new(StructuralUnionDecoder::new(
+                union_fields.clone(),
+                *mode,
+                should_validate,
+            )?)),
             _ => Ok(Box::new(
                 StructuralPrimitiveFieldDecoder::new(field, should_validate)
                     .with_nullable_ancestor(parent_nullable),

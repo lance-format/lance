@@ -275,25 +275,37 @@ fn field_column_shape(field: &Field) -> (bool, bool) {
     if field.is_blob() || field.is_packed_struct() {
         return (true, false);
     }
+    // A union stores its type ids in a column of its own, ahead of its variants.
+    if field.logical_type.is_union() {
+        return (true, true);
+    }
     (field.children.is_empty(), !field.children.is_empty())
 }
 
 /// Count physical columns in the leaf-column layout used by v2.1+.
 pub fn physical_column_count(field: &Field) -> usize {
-    if field.children.is_empty() || field.is_blob() || field.is_packed_struct() {
-        1
+    let (contributes, recurse) = field_column_shape(field);
+    let own_columns = usize::from(contributes);
+    if recurse {
+        own_columns
+            + field
+                .children
+                .iter()
+                .map(physical_column_count)
+                .sum::<usize>()
     } else {
-        field.children.iter().map(physical_column_count).sum()
+        own_columns
     }
 }
 
 fn visit_physical_fields<'a>(fields: &'a [Field], visit: &mut impl FnMut(&'a Field)) {
     for field in fields {
-        let (_, recurse) = field_column_shape(field);
+        let (contributes, recurse) = field_column_shape(field);
+        if contributes {
+            visit(field);
+        }
         if recurse {
             visit_physical_fields(&field.children, visit);
-        } else {
-            visit(field);
         }
     }
 }
@@ -332,8 +344,15 @@ impl ReaderProjection {
             stored_fields: &[&Field],
         ) -> Result<()> {
             for field in fields {
-                let (_, recurse) = field_column_shape(field);
+                let (contributes, recurse) = field_column_shape(field);
                 if recurse {
+                    // A union's type ids column comes ahead of its variants.
+                    if contributes && indices.next().is_none() {
+                        return Err(Error::invalid_input(format!(
+                            "Missing physical column index for projected field '{}'",
+                            field.name
+                        )));
+                    }
                     expand(&mut field.children, indices, stored_fields)?;
                     continue;
                 }
@@ -425,7 +444,8 @@ pub fn projection_from_column_names(
 }
 
 fn children_share_parent_length(field: &Field) -> bool {
-    field.logical_type.is_struct()
+    // Union variants are stored row aligned with their type ids in both modes.
+    field.logical_type.is_struct() || field.logical_type.is_union()
 }
 
 fn validate_field_length<F: Fn(usize, u64) -> Result<u64>>(

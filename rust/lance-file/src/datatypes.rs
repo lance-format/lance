@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use arrow_schema::DataType;
+use arrow_schema::{DataType, Field as ArrowField, UnionFields};
 use lance_arrow::ARROW_EXT_NAME_KEY;
 use lance_core::datatypes::{Dictionary, Encoding, Field, LogicalType, Schema};
 use lance_core::{Error, Result};
@@ -248,9 +248,7 @@ impl TryFrom<&Fields> for Schema {
         // The logical types come from the file, so reject anything that cannot be
         // converted to an Arrow type here instead of panicking later in
         // `Field::data_type`.
-        for field in &fields {
-            validate_field_logical_type(field)?;
-        }
+        validate_logical_types(&fields)?;
 
         Ok(Self {
             fields,
@@ -259,11 +257,32 @@ impl TryFrom<&Fields> for Schema {
     }
 }
 
-/// Validates that a field and its descendants can be converted to an Arrow type.
+/// Validates that every field in the trees rooted at `fields` can be converted
+/// to an Arrow type.
+///
+/// File schemas can nest deeply, so the trees are walked without recursion.
+/// Descendants are validated before their parent because a union builds Arrow
+/// fields from its children, which must already be known to convert.
+fn validate_logical_types(fields: &[Field]) -> Result<()> {
+    let mut pending: Vec<&Field> = fields.iter().collect();
+    let mut pre_order = Vec::with_capacity(pending.len());
+    while let Some(field) = pending.pop() {
+        pre_order.push(field);
+        pending.extend(&field.children);
+    }
+    pre_order
+        .into_iter()
+        .rev()
+        .try_for_each(validate_field_logical_type)
+}
+
+/// Validates that a single field can be converted to an Arrow type, assuming
+/// its children already are.
 ///
 /// Mirrors the special cases in [`Field::data_type`]: lists, maps and
 /// fixed-size-list-structs derive their type from a child field, so only their
-/// children need to be validated.
+/// children need to be validated. Unions pair their type ids with their
+/// children, so both must agree.
 fn validate_field_logical_type(field: &Field) -> Result<()> {
     let logical_type = &field.logical_type;
     if logical_type.is_list()
@@ -293,6 +312,19 @@ fn validate_field_logical_type(field: &Field) -> Result<()> {
                 ))
             })?;
         }
+    } else if logical_type.is_union() {
+        let (_, type_ids) = logical_type.parse_union()?;
+        UnionFields::try_new(type_ids, field.children.iter().map(ArrowField::from)).map_err(
+            |error| {
+                Error::schema(format!(
+                    "Invalid union logical type '{}' on field '{}' with {} children: {}",
+                    logical_type.as_str(),
+                    field.name,
+                    field.children.len(),
+                    error
+                ))
+            },
+        )?;
     } else if !logical_type.is_struct() {
         DataType::try_from(logical_type).map_err(|error| {
             Error::schema(format!(
@@ -302,9 +334,6 @@ fn validate_field_logical_type(field: &Field) -> Result<()> {
                 error
             ))
         })?;
-    }
-    for child in &field.children {
-        validate_field_logical_type(child)?;
     }
     Ok(())
 }
@@ -657,6 +686,31 @@ mod tests {
         let error = Schema::try_from(&fields).expect_err("invalid fixed_size_list size must fail");
         assert!(
             error.to_string().contains("Invalid fixed_size_list size"),
+            "unexpected error: {error}"
+        );
+    }
+
+    // A union converts its children to Arrow fields, so a malformed child must be
+    // reported before the union is checked instead of panicking.
+    #[rstest::rstest]
+    #[case::type_ids_do_not_match_children(
+        "union:sparse:0,1",
+        "int32",
+        "Invalid union logical type"
+    )]
+    #[case::invalid_variant("union:dense:0", "int;2", "Invalid logical type 'int;2'")]
+    fn test_schema_rejects_invalid_union(
+        #[case] union_type: &str,
+        #[case] variant_type: &str,
+        #[case] expected: &str,
+    ) {
+        let fields = Fields(vec![
+            proto_field(0, -1, "u".to_string(), union_type),
+            proto_field(1, 0, "variant".to_string(), variant_type),
+        ]);
+        let error = Schema::try_from(&fields).expect_err("invalid union must fail");
+        assert!(
+            error.to_string().contains(expected),
             "unexpected error: {error}"
         );
     }

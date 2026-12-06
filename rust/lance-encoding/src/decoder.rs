@@ -263,6 +263,7 @@ use crate::encodings::logical::primitive::{PageSchedulerPool, StructuralPrimitiv
 use crate::encodings::logical::r#struct::{
     ReusableStructScheduler, StructuralStructDecoder, StructuralStructScheduler,
 };
+use crate::encodings::logical::union::{UNION_TYPE_IDS_FIELD_NAME, union_storage_fields};
 use crate::format::metadata;
 use crate::format::pb::{self, column_encoding};
 use crate::repdef::{CompositeRepDefUnraveler, RepDefUnraveler};
@@ -406,6 +407,9 @@ pub(crate) fn has_i32_offsets(data_type: &DataType) -> bool {
     match data_type {
         DataType::Binary | DataType::Utf8 | DataType::List(_) | DataType::ListView(_) => true,
         DataType::Map(_, _) => true,
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, field)| has_i32_offsets(field.data_type())),
         DataType::LargeList(field)
         | DataType::LargeListView(field)
         | DataType::FixedSizeList(field, _) => has_i32_offsets(field.data_type()),
@@ -1121,6 +1125,30 @@ impl CoreFieldDecoderStrategy {
                 Ok(Box::new(ReusableMapScheduler::new(child_scheduler))
                     as Box<dyn ReusableFieldScheduler>)
             }
+            DataType::Union(union_fields, _) => {
+                // The union's own column holds its type ids, ahead of the
+                // variant columns, and all are read as one struct.
+                let mut type_ids_field =
+                    Field::new_arrow(UNION_TYPE_IDS_FIELD_NAME, DataType::Int8, false)?;
+                type_ids_field.id = field.id;
+                let child_mode = mode.map(|_| ListReadMode::Length);
+                let mut child_schedulers = Vec::with_capacity(field.children.len() + 1);
+                for child in std::iter::once(&type_ids_field).chain(&field.children) {
+                    child_schedulers.push(
+                        self.create_reusable_field_scheduler_with_mode(
+                            child,
+                            column_infos,
+                            child_mode,
+                            page_pool,
+                        )
+                        .map_err(|source| wrap_scheduler_error(child, source))?,
+                    );
+                }
+                Ok(Box::new(ReusableStructScheduler::new(
+                    child_schedulers,
+                    union_storage_fields(union_fields),
+                )) as Box<dyn ReusableFieldScheduler>)
+            }
             _ => todo!("create_reusable_field_scheduler for {}", data_type),
         }
     }
@@ -1273,7 +1301,36 @@ impl CoreFieldDecoderStrategy {
                 Ok(Box::new(StructuralMapScheduler::new(child_scheduler))
                     as Box<dyn StructuralFieldScheduler>)
             }
-            _ => todo!("create_structural_field_scheduler for {}", data_type),
+            DataType::Union(union_fields, _) => {
+                // The union's own column holds its type ids, ahead of the
+                // variant columns, and all are read as one struct.
+                let mut type_ids_field =
+                    Field::new_arrow(UNION_TYPE_IDS_FIELD_NAME, DataType::Int8, false)?;
+                type_ids_field.id = field.id;
+                let child_mode = mode.map(|_| ListReadMode::Length);
+                let mut child_schedulers = Vec::with_capacity(field.children.len() + 1);
+                for child in std::iter::once(&type_ids_field).chain(&field.children) {
+                    child_schedulers.push(
+                        self.create_structural_field_scheduler_with_mode(
+                            child,
+                            column_infos,
+                            child_mode,
+                        )
+                        .map_err(|source| wrap_scheduler_error(child, source))?,
+                    );
+                }
+                Ok(Box::new(StructuralStructScheduler::new(
+                    child_schedulers,
+                    union_storage_fields(union_fields),
+                )) as Box<dyn StructuralFieldScheduler>)
+            }
+            _ => Err(Error::not_supported_source(
+                format!(
+                    "Cannot read field '{}' with data type {} from a structural file",
+                    field.name, data_type
+                )
+                .into(),
+            )),
         }
     }
 
@@ -2443,6 +2500,13 @@ pub fn estimate_bytes_per_row(data_type: &DataType) -> f64 {
         }
         DataType::Dictionary(_, value_type) => estimate_bytes_per_row(value_type),
         DataType::Map(entries, _) => 5.0 * estimate_bytes_per_row(entries.data_type()),
+        // Type ids plus every variant, since variants are stored row aligned.
+        DataType::Union(fields, _) => {
+            1.0 + fields
+                .iter()
+                .map(|(_, field)| estimate_bytes_per_row(field.data_type()))
+                .sum::<f64>()
+        }
         _ => 64.0,
     }
 }

@@ -3,9 +3,15 @@
 
 //! Extension to arrow struct arrays
 
-use arrow_array::{Array, StructArray, cast::AsArray, make_array};
+use std::sync::Arc;
+
+use arrow_array::{
+    Array, ArrayRef, Int32Array, StructArray, UnionArray, cast::AsArray, make_array,
+};
+use arrow_buffer::NullBuffer;
 use arrow_data::{ArrayData, ArrayDataBuilder};
-use arrow_schema::ArrowError;
+use arrow_schema::{ArrowError, DataType};
+use arrow_select::take::take;
 
 use crate::compose_child_validity;
 
@@ -79,6 +85,80 @@ fn normalized_struct_array_data(data: ArrayData) -> Result<ArrayData, ArrowError
         .build()
 }
 
+/// Masks the rows of `child` that `parent_validity` marks null.
+fn with_parent_validity(
+    child: &ArrayRef,
+    parent_validity: &NullBuffer,
+) -> Result<ArrayRef, ArrowError> {
+    match child.as_union_opt() {
+        Some(union) => Ok(Arc::new(pushdown_nulls_into_union(union, parent_validity)?)),
+        None => Ok(make_array(
+            child
+                .to_data()
+                .into_builder()
+                .nulls(compose_child_validity(
+                    child.as_ref(),
+                    Some(parent_validity),
+                ))
+                .build()?,
+        )),
+    }
+}
+
+/// A union cannot carry a validity bitmap, so the parent's null rows are
+/// pushed into the variant value each of those rows selects instead.
+///
+/// A dense union is rebuilt with one variant value per row, because a
+/// variant value may be shared by a null and a valid row.
+fn pushdown_nulls_into_union(
+    union: &UnionArray,
+    parent_validity: &NullBuffer,
+) -> Result<UnionArray, ArrowError> {
+    let DataType::Union(fields, _) = union.data_type() else {
+        unreachable!("a union array always has a union data type")
+    };
+    let type_ids = union.type_ids();
+    let (offsets, children) = match union.offsets() {
+        None => {
+            let children = fields
+                .iter()
+                .map(|(type_id, _)| with_parent_validity(union.child(type_id), parent_validity))
+                .collect::<Result<Vec<_>, _>>()?;
+            (None, children)
+        }
+        Some(offsets) => {
+            let mut variant_indices = vec![Vec::new(); fields.len()];
+            let mut new_offsets = Vec::with_capacity(union.len());
+            for (row, (type_id, offset)) in type_ids.iter().zip(offsets.iter()).enumerate() {
+                let variant = fields
+                    .iter()
+                    .position(|(field_type_id, _)| field_type_id == *type_id)
+                    .ok_or_else(|| {
+                        ArrowError::InvalidArgumentError(format!(
+                            "Union row {row} has type id {type_id} that is not in {fields:?}"
+                        ))
+                    })?;
+                let indices: &mut Vec<Option<i32>> = &mut variant_indices[variant];
+                new_offsets.push(i32::try_from(indices.len()).map_err(|_| {
+                    ArrowError::InvalidArgumentError(format!(
+                        "Dense union variant {type_id} has more than i32::MAX values"
+                    ))
+                })?);
+                indices.push(parent_validity.is_valid(row).then_some(*offset));
+            }
+            let children = fields
+                .iter()
+                .zip(variant_indices)
+                .map(|((type_id, _), indices)| {
+                    take(union.child(type_id), &Int32Array::from(indices), None)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            (Some(new_offsets.into()), children)
+        }
+    };
+    UnionArray::try_new(fields.clone(), type_ids.clone(), offsets, children)
+}
+
 impl StructArrayExt for StructArray {
     fn normalize_slicing(&self) -> Result<Self, ArrowError>
     where
@@ -102,14 +182,8 @@ impl StructArrayExt for StructArray {
         let children = self
             .columns()
             .iter()
-            .map(|child| {
-                child
-                    .to_data()
-                    .into_builder()
-                    .nulls(compose_child_validity(child.as_ref(), Some(validity)))
-                    .build()
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+            .map(|child| Ok(with_parent_validity(child, validity)?.to_data()))
+            .collect::<Result<Vec<_>, ArrowError>>()?;
         let arr = make_array(self.to_data().into_builder().child_data(children).build()?);
         Ok(arr.as_struct().clone())
     }
@@ -118,11 +192,11 @@ impl StructArrayExt for StructArray {
 #[cfg(test)]
 mod tests {
     use arrow_array::{
-        Array, ArrayRef, DictionaryArray, Int32Array, NullArray, StringArray, StructArray,
-        cast::AsArray, make_array, types::Int32Type,
+        Array, ArrayRef, DictionaryArray, Int32Array, ListArray, NullArray, StringArray,
+        StructArray, UnionArray, cast::AsArray, make_array, types::Int32Type,
     };
-    use arrow_buffer::NullBuffer;
-    use arrow_schema::{DataType, Field, Fields};
+    use arrow_buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
+    use arrow_schema::{DataType, Field, Fields, UnionFields};
     use std::sync::Arc;
 
     use crate::r#struct::StructArrayExt;
@@ -294,5 +368,72 @@ mod tests {
         assert!(pushed.values().is_null(1));
         assert!(pushed.keys().is_valid(1));
         assert!(pushed.keys().is_null(2));
+    }
+
+    /// A union cannot hold a validity bitmap, so the parent's nulls have to
+    /// reach the variant value each null row selects. A list variant must be
+    /// masked too, or its items would be written under a null parent.
+    #[rstest::rstest]
+    #[case::sparse(false)]
+    #[case::dense(true)]
+    fn test_pushdown_nulls_into_union(#[case] is_dense: bool) {
+        let fields = UnionFields::try_new(
+            [3, 1],
+            [
+                Field::new("int", DataType::Int32, false),
+                Field::new(
+                    "list",
+                    DataType::List(Arc::new(Field::new("item", DataType::Int32, true))),
+                    true,
+                ),
+            ],
+        )
+        .unwrap();
+        let type_ids = ScalarBuffer::from(vec![3, 1, 3, 1]);
+        let list = |lengths: &[usize]| -> ArrayRef {
+            let num_items = lengths.iter().sum::<usize>() as i32;
+            Arc::new(ListArray::new(
+                Arc::new(Field::new("item", DataType::Int32, true)),
+                OffsetBuffer::from_lengths(lengths.iter().copied()),
+                Arc::new(Int32Array::from_iter_values(0..num_items)),
+                None,
+            ))
+        };
+        let union = if is_dense {
+            // The second int value is shared by a valid and a null row.
+            UnionArray::try_new(
+                fields,
+                type_ids,
+                Some(ScalarBuffer::from(vec![0, 0, 0, 1])),
+                vec![Arc::new(Int32Array::from(vec![10])), list(&[1, 2])],
+            )
+        } else {
+            UnionArray::try_new(
+                fields,
+                type_ids,
+                None,
+                vec![
+                    Arc::new(Int32Array::from(vec![10, 11, 12, 13])),
+                    list(&[0, 1, 0, 2]),
+                ],
+            )
+        }
+        .unwrap();
+        let validity = NullBuffer::from(vec![true, true, false, false]);
+        let parent = StructArray::new(
+            Fields::from(vec![Field::new("u", union.data_type().clone(), true)]),
+            vec![Arc::new(union)],
+            Some(validity),
+        );
+
+        let pushed = parent.pushdown_nulls().unwrap();
+        let union = pushed.column(0).as_union();
+        let int_values = union.child(3).as_primitive::<Int32Type>();
+        let list_values = union.child(1).as_list::<i32>();
+        assert!(int_values.is_valid(union.value_offset(0)));
+        assert_eq!(int_values.value(union.value_offset(0)), 10);
+        assert!(list_values.is_valid(union.value_offset(1)));
+        assert!(int_values.is_null(union.value_offset(2)));
+        assert!(list_values.is_null(union.value_offset(3)));
     }
 }

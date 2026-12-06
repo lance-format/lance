@@ -28,7 +28,7 @@ use crate::frag_reuse::{
     apply_frag_reuse_with_stable_row_ids_flag, validate_stable_row_id_fri_shape,
 };
 use crate::paths::TRANSACTIONS_DIR;
-use crate::write::schema::validate_decimal32_and_decimal64;
+use crate::write::schema::{validate_decimal32_and_decimal64, validate_union_fields};
 
 use super::CommitHooks;
 use super::conflict_resolver::AppendIdempotencyKey;
@@ -503,11 +503,10 @@ async fn publish_manifest(
     // This runs after finalizing, which can raise a legacy default to the files'
     // version, so it checks the version being published.
     if may_change_schema {
-        validate_decimal32_and_decimal64(
-            &manifest.schema,
-            manifest.data_storage_format.lance_file_format(),
-        )
-        .map_err(CommitError::OtherError)?;
+        let version = manifest.data_storage_format.lance_file_format();
+        validate_decimal32_and_decimal64(&manifest.schema, version)
+            .map_err(CommitError::OtherError)?;
+        validate_union_fields(&manifest.schema, version).map_err(CommitError::OtherError)?;
     }
     // After the user-facing check above, so a schema change on an older version
     // still reports the caller's mistake rather than a corrupt manifest.

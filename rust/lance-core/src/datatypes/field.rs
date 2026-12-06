@@ -18,7 +18,7 @@ use arrow_array::{
         Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
     },
 };
-use arrow_schema::{DataType, Field as ArrowField};
+use arrow_schema::{DataType, Field as ArrowField, UnionFields};
 use lance_arrow::{
     ARROW_EXT_NAME_KEY, BLOB_META_KEY, BLOB_V2_EXT_NAME, DataTypeExt,
     json::{is_arrow_json_field, is_json_field},
@@ -252,6 +252,19 @@ impl Field {
             lt if lt.is_map() => {
                 DataType::Map(Arc::new(ArrowField::from(&self.children[0])), false)
             }
+            lt if lt.is_union() => {
+                let (mode, type_ids) = lt
+                    .parse_union()
+                    .expect("union logical type is validated when the schema is loaded");
+                let fields = UnionFields::try_new(
+                    type_ids,
+                    self.children.iter().map(ArrowField::from),
+                )
+                .expect(
+                    "union type ids are validated against the children when the schema is loaded",
+                );
+                DataType::Union(fields, mode)
+            }
             lt => DataType::try_from(lt).unwrap(),
         }
     }
@@ -334,10 +347,12 @@ impl Field {
     }
 
     pub fn apply_projection(&self, projection: &Projection) -> Option<Self> {
-        // Maps and blob descriptors are atomic physical layouts. Map children
-        // must remain together, while projected blob descriptor children may
-        // have synthetic IDs that cannot be selected independently.
-        let is_atomic_layout = self.logical_type.is_map() || self.is_blob();
+        // Maps, unions and blob descriptors are atomic physical layouts. Map
+        // children must remain together, union type ids refer to every variant
+        // by position, and projected blob descriptor children may have
+        // synthetic IDs that cannot be selected independently.
+        let is_atomic_layout =
+            self.logical_type.is_map() || self.logical_type.is_union() || self.is_blob();
         if is_atomic_layout && !projection.contains_field_id(self.id) {
             return None;
         }
@@ -800,7 +815,7 @@ impl Field {
         fn is_atomic(field: &Field) -> bool {
             field.is_blob()
                 || field.is_packed_struct()
-                || matches!(field.data_type(), DataType::Map(..))
+                || matches!(field.data_type(), DataType::Map(..) | DataType::Union(..))
         }
         fn walk(field: &Field, list_depth: usize) -> Option<((usize, usize), Vec<&str>)> {
             if is_atomic(field) {
@@ -841,6 +856,14 @@ impl Field {
         if path_components.is_empty() {
             // Project stops here, copy all the remaining children.
             f.children.clone_from(&self.children)
+        } else if self.logical_type.is_union() {
+            // The union's type ids refer to every variant by position, so a
+            // single variant cannot be selected on its own.
+            return Err(Error::invalid_input(format!(
+                "Cannot project '{}' inside union field '{}': a union can only be projected as a whole",
+                path_components.join("."),
+                self.name
+            )));
         } else {
             let first = path_components[0];
             for c in self.children.as_slice() {
@@ -861,6 +884,15 @@ impl Field {
     ///
     /// Returns None if the field itself does not match the filter.
     pub fn project_by_filter<F: Fn(&Self) -> bool>(&self, filter: &F) -> Option<Self> {
+        if self.logical_type.is_union() {
+            // A union's variants cannot be trimmed, so keep it whole if any part matches.
+            let matches = filter(self)
+                || self
+                    .children
+                    .iter()
+                    .any(|child| child.project_by_filter(filter).is_some());
+            return matches.then(|| self.clone());
+        }
         let children = self
             .children
             .iter()
@@ -896,6 +928,15 @@ impl Field {
     /// If the ids are `[2]`, then this will include the parent `0` and the
     /// child `3`.
     pub(crate) fn project_by_ids(&self, ids: &[i32], include_all_children: bool) -> Option<Self> {
+        if self.logical_type.is_union() {
+            // A union's variants cannot be trimmed, so keep it whole if any part is selected.
+            let selected = ids.contains(&self.id)
+                || self
+                    .children
+                    .iter()
+                    .any(|child| child.project_by_ids(ids, true).is_some());
+            return selected.then(|| self.clone());
+        }
         let children = self
             .children
             .iter()
@@ -981,6 +1022,12 @@ impl Field {
                 DataType::Dictionary(other_key, other_value),
             ) if self_key == other_key && self_value == other_value => Ok(self.clone()),
             (DataType::Null, DataType::Null) => Ok(self.clone()),
+            // Unions are read whole, so they project as a unit like a leaf.
+            (self_dt @ DataType::Union(..), other_dt @ DataType::Union(..))
+                if self_dt == other_dt =>
+            {
+                Ok(self.clone())
+            }
             (DataType::FixedSizeBinary(self_width), DataType::FixedSizeBinary(other_width))
                 if self_width == other_width =>
             {
@@ -1429,6 +1476,10 @@ impl TryFrom<&ArrowField> for Field {
                 }
                 vec![Self::try_from(entries.as_ref())?]
             }
+            DataType::Union(fields, _) => fields
+                .iter()
+                .map(|(_, f)| Self::try_from(f.as_ref()))
+                .collect::<Result<_>>()?,
             _ => vec![],
         };
         let unenforced_primary_key_position = metadata
@@ -2514,6 +2565,55 @@ mod tests {
 
         let projected = Projection::full(Arc::new(descriptor_schema)).to_bare_schema();
         assert_eq!(projected.fields[0].children.len(), 5);
+    }
+
+    fn union_field() -> Field {
+        let union_type = DataType::Union(
+            arrow_schema::UnionFields::try_new(
+                [0, 1],
+                [
+                    ArrowField::new("int", DataType::Int32, true),
+                    ArrowField::new("str", DataType::Utf8, true),
+                ],
+            )
+            .unwrap(),
+            arrow_schema::UnionMode::Sparse,
+        );
+        let mut field = Field::try_from(&ArrowField::new("u", union_type, true)).unwrap();
+        let mut next_id = 0;
+        field.set_id(-1, &mut next_id);
+        field
+    }
+
+    // Trimming a union's variants would leave type ids without a child, which
+    // `data_type` cannot convert, so projections keep or reject a union whole.
+    #[test]
+    fn test_union_projects_as_a_whole() {
+        let union = union_field();
+        let variant_id = union.children[0].id;
+
+        let error = union.project(&["int"]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Cannot project 'int' inside union field 'u'"),
+            "{error}"
+        );
+
+        for include_all_children in [false, true] {
+            let projected = union
+                .project_by_ids(&[variant_id], include_all_children)
+                .unwrap();
+            assert_eq!(projected, union);
+        }
+        assert!(union.project_by_ids(&[100], false).is_none());
+
+        let projected = union
+            .project_by_filter(&|field: &Field| field.id == variant_id)
+            .unwrap();
+        assert_eq!(projected, union);
+        assert!(union.project_by_filter(&|_: &Field| false).is_none());
+        assert_eq!(projected.data_type(), union.data_type());
     }
 
     #[test]
