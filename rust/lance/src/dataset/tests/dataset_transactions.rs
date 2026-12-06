@@ -5643,6 +5643,7 @@ mod composite {
                     hnsw_index_config: None,
                     compression: Some(Compression::Flat(FlatCompression {})),
                     runtime_hints: Default::default(),
+                    coarse_quantizer_fingerprint: None,
                 })
                 .unwrap(),
             ))
