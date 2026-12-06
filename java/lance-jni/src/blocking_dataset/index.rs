@@ -1130,14 +1130,30 @@ pub extern "system" fn Java_org_lance_Dataset_nativeGetZonemapStats<'local>(
 ) -> JObject<'local> {
     ok_or_throw!(
         env,
-        inner_get_zonemap_stats(&mut env, java_dataset, jcolumn_name)
+        inner_get_zonemap_stats(&mut env, java_dataset, jcolumn_name, false)
     )
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeGetAllZonemapStats<'local>(
+    mut env: JNIEnv<'local>,
+    java_dataset: JObject,
+    jcolumn_name: JString,
+) -> JObject<'local> {
+    ok_or_throw!(
+        env,
+        inner_get_zonemap_stats(&mut env, java_dataset, jcolumn_name, true)
+    )
+}
+
+/// The zones of the column's first zonemap index, or of every zonemap index
+/// on it when `every_index` is set, each tagged with its index name and
+/// segment UUID.
 fn inner_get_zonemap_stats<'local>(
     env: &mut JNIEnv<'local>,
     java_dataset: JObject,
     jcolumn_name: JString,
+    every_index: bool,
 ) -> Result<JObject<'local>> {
     use arrow_array::Array;
     use datafusion_common::ScalarValue;
@@ -1172,13 +1188,16 @@ fn inner_get_zonemap_stats<'local>(
         if !zone_bounds_convertible(&field.data_type()) {
             return Ok(env.new_object("java/util/ArrayList", "()V", &[])?);
         }
+        // Indices record the column by its canonical path, which quotes a
+        // name that needs it; the caller may have spelled it differently.
+        let field_path = dataset.schema().field_path(field.id)?;
 
         // Do all async work in a single block_on call to avoid nested runtime issues
         block_on(async {
             // Find the zonemap index for this column using describe_indices
             let descriptions = dataset
                 .describe_indices(Some(lance_index::IndexCriteria {
-                    for_column: Some(&column_name),
+                    for_column: Some(&field_path),
                     has_name: None,
                     must_support_fts: false,
                     fts_document_granularity: None,
@@ -1188,53 +1207,55 @@ fn inner_get_zonemap_stats<'local>(
                 .await
                 .map_err(Error::from)?;
 
-            let zonemap_desc = descriptions
+            let zonemap_descs = descriptions
                 .iter()
-                .find(|desc| desc.index_type().to_lowercase().contains("zonemap"));
+                .filter(|desc| desc.index_type().to_lowercase().contains("zonemap"))
+                .take(if every_index { usize::MAX } else { 1 });
 
-            match zonemap_desc {
-                Some(desc) => {
-                    let mut indices = dataset
-                        .load_indices_by_name(desc.name())
+            let mut batches = Vec::new();
+            for desc in zonemap_descs {
+                let mut indices = dataset
+                    .load_indices_by_name(desc.name())
+                    .await
+                    .map_err(Error::from)?;
+                indices.sort_by_key(|idx| {
+                    idx.fragment_bitmap
+                        .as_ref()
+                        .and_then(|bitmap| bitmap.iter().next())
+                        .unwrap_or_default()
+                });
+
+                for index in &indices {
+                    // Decode through the index's own reader (version check,
+                    // invariants, typed bounds) but read only the zones:
+                    // no null bitmap, no cache entry.
+                    let version = ZoneMapIndexVersion::from_metadata(
+                        u32::try_from(index.index_version).unwrap_or(u32::MAX),
+                    )
+                    .map_err(Error::from)?;
+                    let store = LanceIndexStore::from_dataset_for_existing(&dataset, index)
                         .await
                         .map_err(Error::from)?;
-                    indices.sort_by_key(|idx| {
-                        idx.fragment_bitmap
-                            .as_ref()
-                            .and_then(|bitmap| bitmap.iter().next())
-                            .unwrap_or_default()
-                    });
-
-                    let mut batches = Vec::with_capacity(indices.len());
-                    for index in &indices {
-                        // Decode through the index's own reader (version check,
-                        // invariants, typed bounds) but read only the zones:
-                        // no null bitmap, no cache entry.
-                        let version = ZoneMapIndexVersion::from_metadata(
-                            u32::try_from(index.index_version).unwrap_or(u32::MAX),
-                        )
-                        .map_err(Error::from)?;
-                        let store = LanceIndexStore::from_dataset_for_existing(&dataset, index)
+                    batches.push((
+                        desc.name().to_string(),
+                        index.uuid,
+                        ZoneMapIndex::load_zone_statistics(&store, version)
                             .await
-                            .map_err(Error::from)?;
-                        batches.push(
-                            ZoneMapIndex::load_zone_statistics(&store, version)
-                                .await
-                                .map_err(Error::from)?,
-                        );
-                    }
-                    // A UInt64 bound fits a Java long only up to i64::MAX. One
-                    // zone above that and the column reports no stats rather
-                    // than a wrapped value.
-                    if field.data_type() == arrow_schema::DataType::UInt64
-                        && batches.iter().any(uint64_max_exceeds_java_long)
-                    {
-                        return Ok(Vec::new());
-                    }
-                    Ok::<_, Error>(batches)
+                            .map_err(Error::from)?,
+                    ));
                 }
-                None => Ok(Vec::new()),
             }
+            // A UInt64 bound fits a Java long only up to i64::MAX. One
+            // zone above that and the column reports no stats rather
+            // than a wrapped value.
+            if field.data_type() == arrow_schema::DataType::UInt64
+                && batches
+                    .iter()
+                    .any(|(_, _, batch)| uint64_max_exceeds_java_long(batch))
+            {
+                return Ok(Vec::new());
+            }
+            Ok::<_, Error>(batches)
         })?
     };
 
@@ -1244,7 +1265,9 @@ fn inner_get_zonemap_stats<'local>(
         return Ok(array_list);
     }
 
-    for record_batch in zonemap_batches {
+    for (index_name, segment_uuid, record_batch) in zonemap_batches {
+        let j_index_name = JObject::from(env.new_string(&index_name)?);
+        let j_segment_uuid = segment_uuid.into_java(env)?;
         let min_col = record_batch.column_by_name("min").ok_or_else(|| {
             Error::input_error("ZoneMap index file missing 'min' column".to_string())
         })?;
@@ -1321,7 +1344,7 @@ fn inner_get_zonemap_stats<'local>(
 
             let zone_stats = env.new_object(
                 "org/lance/index/scalar/ZoneStats",
-                "(IJJLjava/lang/Comparable;Ljava/lang/Comparable;JJ)V",
+                "(IJJLjava/lang/Comparable;Ljava/lang/Comparable;JJLjava/lang/String;Ljava/util/UUID;)V",
                 &[
                     JValue::Int(fragment_id),
                     JValue::Long(zone_start),
@@ -1330,6 +1353,8 @@ fn inner_get_zonemap_stats<'local>(
                     JValue::Object(&j_max),
                     JValue::Long(null_count),
                     JValue::Long(nan_count),
+                    JValue::Object(&j_index_name),
+                    JValue::Object(&j_segment_uuid),
                 ],
             )?;
 
