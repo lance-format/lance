@@ -442,6 +442,7 @@ mod tests {
     use crate::data::{BlockInfo, FixedWidthDataBlock};
     use crate::encodings::physical::binary::{BinaryMiniBlockDecompressor, BinaryMiniBlockEncoder};
     use crate::encodings::physical::block::CompressionScheme;
+    use crate::encodings::physical::fsst::FsstMiniBlockDecompressor;
     use crate::encodings::physical::rle::RleEncoder;
     use crate::encodings::physical::value::ValueEncoder;
     use crate::format::metadata;
@@ -547,11 +548,21 @@ mod tests {
         #[case] expected: Option<u64>,
         #[values(CompressionScheme::Lz4, CompressionScheme::Zstd)] scheme: CompressionScheme,
         #[values(32, 64)] bits_per_offset: u8,
+        #[values(false, true)] is_fsst_encoded: bool,
     ) {
-        let decoder = GeneralMiniBlockDecompressor::new(
-            Box::new(BinaryMiniBlockDecompressor::new(bits_per_offset).unwrap()),
-            CompressionConfig::new(scheme, None),
-        );
+        let inner: Box<dyn MiniBlockDecompressor> =
+            Box::new(BinaryMiniBlockDecompressor::new(bits_per_offset).unwrap());
+        let inner = if is_fsst_encoded {
+            Box::new(FsstMiniBlockDecompressor::new(
+                &metadata::Fsst::default(),
+                inner,
+            )) as Box<dyn MiniBlockDecompressor>
+        } else {
+            inner
+        };
+        let decoder =
+            GeneralMiniBlockDecompressor::new(inner, CompressionConfig::new(scheme, None));
+        let expected = expected.map(|bound| if is_fsst_encoded { bound * 8 } else { bound });
         // A header with no compressed body proves that planning does not decode values.
         let header = LanceBuffer::from(match scheme {
             CompressionScheme::Lz4 => size.to_le_bytes().to_vec(),
