@@ -1150,18 +1150,21 @@ impl StructuralPageDecoder for PlanarSparseDecoder {
         if num_rows == 0 {
             return Ok(0);
         }
-        // Ancestor validity can introduce a leaf bitmap that field planning does
-        // not count. Lists also need a separate parent-to-child row mapping.
+        // Struct validity preserves the leaf row domain. Lists require a
+        // separate parent-to-child row mapping.
         if self.structural_projection.is_some()
             || self.scalar.is_some()
             || self.row_scale != 1
-            || !matches!(
-                self.state.plan.layers.as_slice(),
-                [SparseStructuralLayerPlan::Validity { .. }]
-            )
+            || self.state.plan.layers.is_empty()
+            || self
+                .state
+                .plan
+                .layers
+                .iter()
+                .any(|layer| !matches!(layer, SparseStructuralLayerPlan::Validity { .. }))
         {
             return Err(Error::not_supported(
-                "Sparse byte planning requires a flat leaf with one validity layer",
+                "Sparse byte planning requires row-preserving validity layers",
             ));
         }
         let offset_width = match self.data_type {
@@ -2342,7 +2345,8 @@ mod tests {
     }
 
     enum UnsupportedLayout {
-        AncestorValidity,
+        EmptyLayers,
+        Projection,
         List,
         FixedSizeList,
         ScaledRows,
@@ -2351,7 +2355,8 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::ancestor_validity(UnsupportedLayout::AncestorValidity)]
+    #[case::empty_layers(UnsupportedLayout::EmptyLayers)]
+    #[case::projection(UnsupportedLayout::Projection)]
     #[case::list(UnsupportedLayout::List)]
     #[case::fixed_size_list(UnsupportedLayout::FixedSizeList)]
     #[case::scaled_rows(UnsupportedLayout::ScaledRows)]
@@ -2359,22 +2364,31 @@ mod tests {
     #[case::scalar(UnsupportedLayout::Scalar)]
     fn byte_planning_declines_unsupported_layouts(#[case] layout: UnsupportedLayout) {
         let mut decoder = null_decoder(2, DataType::Utf8);
+        let expected_message = if matches!(&layout, UnsupportedLayout::Type) {
+            "requires binary or string values"
+        } else {
+            "requires row-preserving validity layers"
+        };
         let validity = SparseValiditySet {
             meaning: SparseValidityMeaning::NullPositions,
             positions: SparsePositionPlan::empty(),
         };
         match layout {
-            UnsupportedLayout::AncestorValidity => Arc::get_mut(&mut decoder.state)
-                .unwrap()
-                .plan
-                .layers
-                .insert(
-                    0,
-                    SparseStructuralLayerPlan::Validity {
-                        num_slots: 2,
-                        validity,
+            UnsupportedLayout::EmptyLayers => {
+                Arc::get_mut(&mut decoder.state)
+                    .unwrap()
+                    .plan
+                    .layers
+                    .clear();
+            }
+            UnsupportedLayout::Projection => {
+                decoder.structural_projection = Some(
+                    crate::encodings::logical::primitive::structure::StructuralProjection {
+                        mode: crate::decoder::ListReadMode::Length,
+                        data_type: DataType::Utf8,
                     },
-                ),
+                );
+            }
             UnsupportedLayout::List => {
                 Arc::get_mut(&mut decoder.state).unwrap().plan.layers[0] =
                     SparseStructuralLayerPlan::List {
@@ -2399,10 +2413,9 @@ mod tests {
                 decoder.scalar = Some(Arc::new(StringArray::from(vec!["value"])))
             }
         }
-        assert!(matches!(
-            decoder.decoded_expanded_bytes(1),
-            Err(Error::NotSupported { .. })
-        ));
+        let error = decoder.decoded_expanded_bytes(1).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }));
+        assert!(error.to_string().contains(expected_message));
     }
 
     #[tokio::test]

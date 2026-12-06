@@ -3791,6 +3791,7 @@ mod tests {
     #[case::non_nullable(false, false, false)]
     #[case::nullable_field(true, false, false)]
     #[case::nullable_struct(false, true, false)]
+    #[case::nullable_struct_and_field(true, true, false)]
     #[case::multiple_children(false, false, true)]
     fn test_miniblock_planned_general_large_bound(
         #[case] is_field_nullable: bool,
@@ -3863,6 +3864,7 @@ mod tests {
                 let rows = u64::from(candidate).min(64);
                 bound
                     + u64::from(is_field_nullable || is_struct_nullable) * rows.div_ceil(8)
+                    + u64::from(is_struct_nullable) * rows.div_ceil(8)
                     + u64::from(has_other_child) * rows * 8
             });
             assert_eq!(result.unwrap(), expected);
