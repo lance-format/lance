@@ -1714,6 +1714,21 @@ impl ANNIvfSubIndexExec {
     pub fn prefilter_source(&self) -> &PreFilterSource {
         &self.prefilter_source
     }
+
+    /// Returns the quantized refinement candidate overfetch factor, if configured.
+    pub fn quantized_refine_factor(&self) -> Option<u32> {
+        self.quantized_refine_factor
+    }
+
+    /// Returns the stale-overlay row-address block mask, if configured.
+    pub fn overlay_block(&self) -> Option<&RowAddrMask> {
+        self.overlay_block.as_ref()
+    }
+
+    /// Returns the external row-address restriction mask, if configured.
+    pub fn external_mask(&self) -> Option<&Arc<RowAddrMask>> {
+        self.external_mask.as_ref()
+    }
 }
 
 impl DisplayAs for ANNIvfSubIndexExec {
