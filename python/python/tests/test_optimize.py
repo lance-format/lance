@@ -109,19 +109,56 @@ def test_compaction_data_cache_bytes(
     assert dataset.to_table() == data
 
 
-@pytest.mark.parametrize("api", ["optimizer", "execute", "plan"])
-def test_compaction_data_cache_bytes_validation(tmp_path: Path, api):
+@pytest.mark.parametrize("api", ["optimizer", "execute", "plan", "commit"])
+@pytest.mark.parametrize(
+    "option",
+    [
+        "target_rows_per_fragment",
+        "max_rows_per_group",
+        "max_bytes_per_file",
+        "min_bytes_per_file",
+        "num_threads",
+        "batch_size",
+        "data_cache_bytes",
+        "binary_copy_read_batch_bytes",
+        "max_source_fragments",
+        "max_source_rows",
+        "max_source_bytes",
+        "max_data_files_per_fragment",
+    ],
+)
+@pytest.mark.parametrize("value", [-1, 2**128])
+def test_compaction_rejects_out_of_range_options(tmp_path: Path, api, option, value):
     dataset = lance.write_dataset(
         pa.table({"a": range(4)}), tmp_path / "dataset", max_rows_per_file=2
     )
-    options = dict(target_rows_per_fragment=4, data_cache_bytes=-1)
-    with pytest.raises(OverflowError):
+    options = {option: value}
+    with pytest.raises(ValueError, match=f"^{option} is out of range: {value}$"):
         if api == "optimizer":
             dataset.optimize.compact_files(**options)
         elif api == "execute":
             Compaction.execute(dataset, options)
-        else:
+        elif api == "plan":
             Compaction.plan(dataset, options)
+        else:
+            Compaction.commit(dataset, [], options)
+
+
+@pytest.mark.parametrize("value", [-1, 2**128])
+def test_compaction_rejects_out_of_range_io_buffer_size(tmp_path, value):
+    dataset = lance.write_dataset(
+        pa.table({"a": range(4)}), tmp_path, max_rows_per_file=2
+    )
+    with pytest.raises(ValueError, match=f"^io_buffer_size is out of range: {value}$"):
+        Compaction.plan(dataset, {"io_buffer_size": value})
+
+
+def test_compaction_preserves_option_type_errors(tmp_path):
+    dataset = lance.write_dataset(
+        pa.table({"a": range(4)}), tmp_path, max_rows_per_file=2
+    )
+    with pytest.raises(TypeError):
+        Compaction.plan(dataset, {"num_threads": "invalid"})
 
 
 @pytest.mark.parametrize("mode", ["reencode", "try_binary_copy", "force_binary_copy"])
@@ -1530,7 +1567,7 @@ def test_min_bytes_per_file(tmp_path: Path, min_bytes):
     dataset.update_config({"lance.compaction.min_bytes_per_file": "1"})
     options = dict(max_bytes_per_file=1024 * 1024, min_bytes_per_file=min_bytes)
     if min_bytes is not None and (min_bytes <= 0 or min_bytes > 1024 * 1024):
-        error = OverflowError if min_bytes < 0 else OSError
+        error = ValueError if min_bytes < 0 else OSError
         with pytest.raises(error):
             Compaction.plan(dataset, options)
         with pytest.raises(error):

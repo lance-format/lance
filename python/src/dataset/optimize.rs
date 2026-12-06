@@ -37,16 +37,16 @@ fn parse_compaction_options(
 
         match key.as_str() {
             "target_rows_per_fragment" => {
-                opts.target_rows_per_fragment = value.extract()?;
+                opts.target_rows_per_fragment = extract_option(&value, &key)?;
             }
             "max_rows_per_group" => {
-                opts.max_rows_per_group = value.extract()?;
+                opts.max_rows_per_group = extract_option(&value, &key)?;
             }
             "max_bytes_per_file" => {
-                opts.max_bytes_per_file = value.extract()?;
+                opts.max_bytes_per_file = extract_option(&value, &key)?;
             }
             "min_bytes_per_file" => {
-                if let Some(bytes) = value.extract::<Option<usize>>()? {
+                if let Some(bytes) = extract_option::<Option<usize>>(&value, &key)? {
                     opts.min_bytes_per_file = Some(bytes);
                 }
             }
@@ -60,16 +60,16 @@ fn parse_compaction_options(
                 opts.defer_index_remap = value.extract()?;
             }
             "num_threads" => {
-                opts.num_threads = value.extract()?;
+                opts.num_threads = extract_option(&value, &key)?;
             }
             "batch_size" => {
-                opts.batch_size = value.extract()?;
+                opts.batch_size = extract_option(&value, &key)?;
             }
             "data_cache_bytes" => {
-                opts.data_cache_bytes = value.extract()?;
+                opts.data_cache_bytes = extract_option(&value, &key)?;
             }
             "io_buffer_size" => {
-                opts.io_buffer_size = value.extract()?;
+                opts.io_buffer_size = extract_option(&value, &key)?;
             }
             "compaction_mode" => {
                 let mode_str: Option<String> = value.extract()?;
@@ -81,16 +81,16 @@ fn parse_compaction_options(
                 }
             }
             "binary_copy_read_batch_bytes" => {
-                opts.binary_copy_read_batch_bytes = value.extract()?;
+                opts.binary_copy_read_batch_bytes = extract_option(&value, &key)?;
             }
             "max_source_fragments" => {
-                opts.max_source_fragments = value.extract()?;
+                opts.max_source_fragments = extract_option(&value, &key)?;
             }
             "max_source_rows" => {
-                opts.max_source_rows = value.extract()?;
+                opts.max_source_rows = extract_option(&value, &key)?;
             }
             "max_source_bytes" => {
-                opts.max_source_bytes = value.extract()?;
+                opts.max_source_bytes = extract_option(&value, &key)?;
             }
             "source_budget_mode" => {
                 let mode_str: Option<String> = value.extract()?;
@@ -110,7 +110,7 @@ fn parse_compaction_options(
                 }
             }
             "max_data_files_per_fragment" => {
-                opts.max_data_files_per_fragment = value.extract()?;
+                opts.max_data_files_per_fragment = extract_option(&value, &key)?;
             }
             "scope" => {
                 let scope: Option<String> = value.extract()?;

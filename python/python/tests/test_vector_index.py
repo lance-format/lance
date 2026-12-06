@@ -1132,6 +1132,46 @@ def test_ann_append(tmp_path):
     run(dataset, q=np.array(q), assert_func=func)
 
 
+@pytest.mark.parametrize(
+    "option",
+    [
+        "num_partitions",
+        "num_sub_vectors",
+        "num_bits",
+        "sample_rate",
+        "max_iters",
+        "streaming_sample_rate",
+        "streaming_coreset_rate",
+        "streaming_refine_passes",
+        "target_partition_size",
+        "shuffle_partition_concurrency",
+        "max_level",
+        "m",
+        "ef_construction",
+    ],
+)
+@pytest.mark.parametrize("value", [-1, 2**128])
+def test_create_index_rejects_out_of_range_options(tmp_path, option, value):
+    table = vec_to_table(np.zeros((4, 8), dtype=np.float32))
+    dataset = lance.write_dataset(table, tmp_path, max_rows_per_file=2)
+    options = dict(num_partitions=2, num_sub_vectors=2)
+    options[option] = value
+    # Python can reject num_sub_vectors against the dimension before Rust conversion.
+    with pytest.raises(ValueError, match=f"{option}.*{value}"):
+        dataset.create_index("vector", "IVF_HNSW_PQ", **options)
+
+
+@pytest.mark.parametrize("value,error", [(256, ValueError), ("invalid", TypeError)])
+def test_create_index_num_bits_validation(tmp_path, value, error):
+    table = vec_to_table(np.zeros((4, 8), dtype=np.float32))
+    dataset = lance.write_dataset(table, tmp_path, max_rows_per_file=2)
+    message = f"^num_bits is out of range: {value}$" if error is ValueError else None
+    with pytest.raises(error, match=message):
+        dataset.create_index(
+            "vector", "IVF_PQ", num_partitions=2, num_sub_vectors=2, num_bits=value
+        )
+
+
 def test_invalid_subvectors(tmp_path):
     tbl = create_table()
     dataset = lance.write_dataset(tbl, tmp_path)
