@@ -1296,20 +1296,17 @@ impl StructuralPrimitiveFieldDecoder {
                 page.num_rows()
             };
             let take = available.min(remaining);
-            if matches!(self.field.data_type(), DataType::Utf8) && page.dictionary_len().is_some() {
-                // A dictionary-page estimate counts the dictionary once. UTF-8
-                // output expands its values and can require many more bytes.
-                return Err(lance_core::Error::not_supported(
-                    "Cannot bound expanded UTF-8 dictionary bytes".to_string(),
-                ));
-            }
-            total = total
-                .checked_add(page.decoded_bytes(take)?)
-                .ok_or_else(|| {
-                    lance_core::Error::not_supported(
-                        "plan_decoded_bytes: decoded byte count overflowed u64".to_string(),
-                    )
-                })?;
+            let page_bytes = match self.field.data_type() {
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Binary | DataType::LargeBinary => {
+                    page.decoded_expanded_bytes(take)?
+                }
+                _ => page.decoded_bytes(take)?,
+            };
+            total = total.checked_add(page_bytes).ok_or_else(|| {
+                lance_core::Error::not_supported(
+                    "plan_decoded_bytes: decoded byte count overflowed u64".to_string(),
+                )
+            })?;
             remaining -= take;
         }
         if remaining > 0 {

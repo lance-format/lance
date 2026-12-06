@@ -5,13 +5,11 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::{iter, vec};
 
-#[cfg(feature = "bitpacking")]
 use arrow_buffer::ArrowNativeType;
 use arrow_buffer::ScalarBuffer;
-#[cfg(feature = "bitpacking")]
 use bytemuck::Pod;
 use bytes::Bytes;
 use futures::FutureExt;
@@ -1226,7 +1224,34 @@ struct MiniBlockDecoder {
     num_rows: u64,
     num_buffers: u64,
     dictionary: Option<Arc<DataBlock>>,
+    // A loaded dictionary is immutable; scan its offsets at most once per decoder.
+    dictionary_max_value_size: OnceLock<Option<u64>>,
     has_large_chunk: bool,
+}
+
+impl MiniBlockDecoder {
+    fn max_dictionary_value_size<T: ArrowNativeType + Pod + Into<u64>>(
+        dictionary: &VariableWidthBlock,
+    ) -> Option<u64> {
+        if !dictionary.offsets.len().is_multiple_of(size_of::<T>()) {
+            return None;
+        }
+        let count = usize::try_from(dictionary.num_values)
+            .ok()?
+            .checked_add(1)?;
+        let offsets = dictionary.offsets.borrow_to_typed_view::<T>();
+        let offsets = offsets.get(..count)?;
+        if offsets.first().copied().map(Into::into) != Some(0) {
+            return None;
+        }
+        offsets.windows(2).try_fold(0, |max_length, pair| {
+            let end = pair[1].into();
+            if end > dictionary.data.len() as u64 {
+                return None;
+            }
+            Some(max_length.max(end.checked_sub(pair[0].into())?))
+        })
+    }
 }
 
 /// See [`MiniBlockScheduler`] for more details on the scheduling and decoding
@@ -1236,6 +1261,63 @@ impl StructuralPageDecoder for MiniBlockDecoder {
         self.dictionary
             .as_ref()
             .map(|dictionary| dictionary.num_values())
+    }
+
+    fn decoded_expanded_bytes(&self, num_rows: u64) -> Result<u64> {
+        let Some(dictionary) = &self.dictionary else {
+            return self.decoded_bytes(num_rows);
+        };
+        if num_rows == 0 {
+            return Ok(0);
+        }
+        if self.structural_projection.is_some()
+            || self
+                .def_meaning
+                .iter()
+                .any(DefinitionInterpretation::is_list)
+        {
+            return Err(Error::not_supported(
+                "Expanded dictionary byte planning is unavailable for list reads",
+            ));
+        }
+        let bytes = match dictionary.as_ref() {
+            DataBlock::FixedWidth(values) => {
+                // Two u64 factors fit in u128, including when only the rounded
+                // byte count fits in u64.
+                let bits = u128::from(num_rows) * u128::from(values.bits_per_value);
+                u64::try_from(bits.div_ceil(8)).ok()
+            }
+            DataBlock::VariableWidth(values) => {
+                let max_value_size = self
+                    .dictionary_max_value_size
+                    .get_or_init(|| match values.bits_per_offset {
+                        32 => Self::max_dictionary_value_size::<u32>(values),
+                        64 => Self::max_dictionary_value_size::<u64>(values),
+                        _ => None,
+                    })
+                    .ok_or_else(|| {
+                        Error::not_supported(
+                            "Cannot bound expanded dictionary bytes from its offsets",
+                        )
+                    })?;
+                let offset_bytes = num_rows
+                    .checked_add(1)
+                    .and_then(|count| count.checked_mul(u64::from(values.bits_per_offset / 8)));
+                num_rows
+                    .checked_mul(max_value_size)
+                    .and_then(|values| values.checked_add(offset_bytes?))
+            }
+            _ => {
+                return Err(Error::not_supported(
+                    "Expanded dictionary byte planning requires fixed-width or variable-width values",
+                ));
+            }
+        };
+        bytes.ok_or_else(|| {
+            Error::not_supported(format!(
+                "Expanded dictionary byte count overflowed u64 for {num_rows} rows",
+            ))
+        })
     }
 
     fn decoded_bytes(&self, num_rows: u64) -> Result<u64> {
@@ -2442,6 +2524,7 @@ impl StructuralPageScheduler for MiniBlockScheduler {
                 dictionary,
                 num_rows,
                 num_buffers,
+                dictionary_max_value_size: Default::default(),
                 has_large_chunk,
             }) as Box<dyn StructuralPageDecoder>)
         }
@@ -2460,8 +2543,9 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::Arc;
 
-    use arrow_array::{ArrayRef, LargeStringArray, StringArray};
-    #[cfg(feature = "zstd")]
+    use arrow_array::{
+        Array, ArrayRef, BinaryArray, LargeBinaryArray, LargeStringArray, StringArray,
+    };
     use arrow_schema::{DataType, Field};
     use bytes::Bytes;
     #[cfg(feature = "bitpacking")]
@@ -2471,10 +2555,10 @@ mod tests {
 
     use crate::buffer::LanceBuffer;
     use crate::compression::{
-        BlockCompressor, DecompressionStrategy, DefaultDecompressionStrategy, MiniBlockDecompressor,
+        BlockCompressor, BlockDecompressor, DecompressionStrategy, DefaultDecompressionStrategy,
+        MiniBlockDecompressor,
     };
-    use crate::data::{BlockInfo, DataBlock, FixedWidthDataBlock};
-    #[cfg(feature = "zstd")]
+    use crate::data::{BlockInfo, DataBlock, FixedWidthDataBlock, VariableWidthBlock};
     use crate::decoder::{CANDIDATE_BATCH_SIZES, LoadedPageShard, StructuralFieldDecoder};
     use crate::decoder::{DecodePageTask, StructuralPageDecoder};
     use crate::encodings::logical::primitive::chunk_index::{
@@ -2484,7 +2568,9 @@ mod tests {
         MiniBlockCompressionContext, MiniBlockCompressor,
     };
     use crate::encodings::logical::primitive::tests::encoded_u16_frame;
-    use crate::encodings::logical::primitive::{LoadedChunk, MINIBLOCK_ALIGNMENT};
+    use crate::encodings::logical::primitive::{
+        LoadedChunk, MINIBLOCK_ALIGNMENT, StructuralPrimitiveFieldDecoder,
+    };
     #[cfg(feature = "zstd")]
     use crate::encodings::logical::r#struct::StructuralStructDecoder;
     use crate::encodings::physical::binary::{
@@ -2500,6 +2586,7 @@ mod tests {
     use crate::encodings::physical::rle::{RleDecompressor, RunLengthWidth};
     use crate::encodings::physical::value::ValueDecompressor;
     use crate::format::{EncodingUtils, metadata};
+    use crate::repdef::DefinitionInterpretation;
 
     use super::{
         ChunkDrainInstructions, ChunkInstructions, DecodeMiniBlockTask, MiniBlockDecoder,
@@ -2546,6 +2633,7 @@ mod tests {
             num_rows: 2,
             num_buffers: 1,
             dictionary: None,
+            dictionary_max_value_size: Default::default(),
             has_large_chunk: false,
         };
 
@@ -2839,6 +2927,7 @@ mod tests {
             num_rows: selected_rows,
             num_buffers: 1,
             dictionary: None,
+            dictionary_max_value_size: Default::default(),
             has_large_chunk: large_header,
         };
 
@@ -2920,6 +3009,7 @@ mod tests {
             num_rows: values.len() as u64,
             num_buffers: 1,
             dictionary: None,
+            dictionary_max_value_size: Default::default(),
             has_large_chunk: large_header,
         };
 
@@ -3008,6 +3098,7 @@ mod tests {
             num_rows: 64,
             num_buffers: 1,
             dictionary: None,
+            dictionary_max_value_size: Default::default(),
             has_large_chunk: false,
         };
         let data_type = if bits_per_offset == 32 {
@@ -3150,6 +3241,7 @@ mod tests {
             num_rows: values.len() as u64,
             num_buffers: 1,
             dictionary: None,
+            dictionary_max_value_size: Default::default(),
             has_large_chunk: large_header,
         };
 
@@ -3244,6 +3336,7 @@ mod tests {
             num_rows: 8,
             num_buffers: 1,
             dictionary: None,
+            dictionary_max_value_size: Default::default(),
             has_large_chunk: large_header,
         };
 
@@ -3285,11 +3378,186 @@ mod tests {
         assert_eq!(decoder.decoded_bytes(0).unwrap(), 0);
     }
 
+    fn dictionary_test_page(
+        dictionary: DataBlock,
+        indices: &[u32],
+        is_nullable: bool,
+    ) -> MiniBlockDecoder {
+        let loaded_chunks: VecDeque<_> = indices
+            .chunks(4)
+            .enumerate()
+            .map(|(chunk_idx, indices)| {
+                let mut chunk = Vec::new();
+                chunk.extend_from_slice(&(indices.len() as u16).to_le_bytes());
+                if is_nullable {
+                    chunk.extend_from_slice(&(indices.len() as u16 * 2).to_le_bytes());
+                }
+                chunk.extend_from_slice(&(indices.len() as u16 * 4).to_le_bytes());
+                chunk.resize(chunk.len().next_multiple_of(MINIBLOCK_ALIGNMENT), 0);
+                if is_nullable {
+                    for i in 0..indices.len() {
+                        let level = u16::from((chunk_idx * 4 + i).is_multiple_of(3));
+                        chunk.extend_from_slice(&level.to_le_bytes());
+                    }
+                    chunk.resize(chunk.len().next_multiple_of(MINIBLOCK_ALIGNMENT), 0);
+                }
+                for index in indices {
+                    chunk.extend_from_slice(&index.to_le_bytes());
+                }
+                chunk.resize(chunk.len().next_multiple_of(MINIBLOCK_ALIGNMENT), 0);
+                LoadedChunk {
+                    byte_range: 0..chunk.len() as u64,
+                    data: LanceBuffer::from(chunk),
+                    items_in_chunk: indices.len() as u64,
+                    chunk_idx,
+                }
+            })
+            .collect();
+        MiniBlockDecoder {
+            structural_projection: None,
+            rep_decompressor: None,
+            def_decompressor: is_nullable.then(|| {
+                Arc::new(ValueDecompressor::from_flat(&metadata::Flat {
+                    bits_per_value: 16,
+                    data: None,
+                })) as Arc<dyn BlockDecompressor>
+            }),
+            value_decompressor: Arc::new(ValueDecompressor::from_flat(&metadata::Flat {
+                bits_per_value: 32,
+                data: None,
+            })),
+            def_meaning: Arc::from([if is_nullable {
+                DefinitionInterpretation::NullableItem
+            } else {
+                DefinitionInterpretation::AllValidItem
+            }]),
+            instructions: loaded_chunks
+                .iter()
+                .map(|chunk| ChunkInstructions {
+                    chunk_idx: chunk.chunk_idx,
+                    preamble: PreambleAction::Absent,
+                    rows_to_skip: 0,
+                    rows_to_take: chunk.items_in_chunk,
+                    take_trailer: false,
+                })
+                .collect(),
+            loaded_chunks,
+            offset_in_current_chunk: 0,
+            num_rows: indices.len() as u64,
+            num_buffers: 1,
+            dictionary: Some(Arc::new(dictionary)),
+            dictionary_max_value_size: Default::default(),
+            has_large_chunk: false,
+        }
+    }
+
+    #[rstest]
+    #[case::utf8(DataType::Utf8)]
+    #[case::large_utf8(DataType::LargeUtf8)]
+    #[case::binary(DataType::Binary)]
+    #[case::large_binary(DataType::LargeBinary)]
+    fn test_miniblock_planned_dictionary_field_bytes(
+        #[case] data_type: DataType,
+        #[values(false, true)] is_nullable: bool,
+        #[values(&[16][..], &[1, 10, 5][..])] batch_sizes: &[u64],
+    ) {
+        let to_array = |values: Vec<Option<&str>>| -> ArrayRef {
+            match data_type {
+                DataType::Utf8 => Arc::new(StringArray::from(values)),
+                DataType::LargeUtf8 => Arc::new(LargeStringArray::from(values)),
+                DataType::Binary => Arc::new(BinaryArray::from(
+                    values
+                        .iter()
+                        .map(|v| v.map(str::as_bytes))
+                        .collect::<Vec<_>>(),
+                )),
+                DataType::LargeBinary => Arc::new(LargeBinaryArray::from(
+                    values
+                        .iter()
+                        .map(|v| v.map(str::as_bytes))
+                        .collect::<Vec<_>>(),
+                )),
+                _ => unreachable!(),
+            }
+        };
+        let offset_width = if matches!(data_type, DataType::Utf8 | DataType::Binary) {
+            4
+        } else {
+            8
+        };
+        let mut field = StructuralPrimitiveFieldDecoder::new(
+            &Arc::new(Field::new("value", data_type.clone(), is_nullable)),
+            true,
+        );
+        let mut expected_values = Vec::new();
+        for max_length in [128, 257] {
+            let longest = "x".repeat(max_length);
+            let values = ["", "abc", longest.as_str()];
+            let indices = [2, 0, 1, 2, 2, 2, 0, 2];
+            let dictionary =
+                DataBlock::from_decoded_array(to_array(values.iter().copied().map(Some).collect()));
+            let page = dictionary_test_page(dictionary, &indices, is_nullable);
+            field
+                .accept_page(LoadedPageShard {
+                    decoder: Box::new(page),
+                    path: VecDeque::new(),
+                })
+                .unwrap();
+            expected_values.extend(indices.iter().enumerate().map(|(i, &index)| {
+                (!is_nullable || !i.is_multiple_of(3)).then(|| values[index as usize].to_string())
+            }));
+        }
+
+        let mut start = 0;
+        for &num_rows in batch_sizes {
+            assert_eq!(field.plan_decoded_bytes(0).unwrap(), [0; 8]);
+            let planned = field.plan_decoded_bytes(16 - start).unwrap();
+            assert_eq!(field.plan_decoded_bytes(16 - start).unwrap(), planned);
+            let expected = CANDIDATE_BATCH_SIZES.map(|candidate| {
+                let rows = u64::from(candidate).min(16 - start);
+                let first_rows = rows.min(8_u64.saturating_sub(start));
+                let second_rows = rows - first_rows;
+                let mut bytes = first_rows * 128 + second_rows * 257;
+                for page_rows in [first_rows, second_rows] {
+                    if page_rows > 0 {
+                        bytes += (page_rows + 1) * offset_width;
+                    }
+                }
+                bytes + u64::from(is_nullable) * rows.div_ceil(8)
+            });
+            assert_eq!(planned, expected);
+            let decoded = field.drain(num_rows).unwrap().decode().unwrap();
+            let end = start + num_rows;
+            let expected_array = to_array(
+                expected_values[start as usize..end as usize]
+                    .iter()
+                    .map(Option::as_deref)
+                    .collect(),
+            );
+            assert_eq!(decoded.array.as_ref(), expected_array.as_ref());
+            let payload_bytes = decoded
+                .array
+                .to_data()
+                .buffers()
+                .iter()
+                .map(|buffer| buffer.len() as u64)
+                .sum::<u64>();
+            let bound = planned[CANDIDATE_BATCH_SIZES
+                .iter()
+                .position(|&candidate| u64::from(candidate) >= num_rows)
+                .unwrap()];
+            assert!(bound >= payload_bytes);
+            start = end;
+        }
+        assert_eq!(start, 16);
+        assert_eq!(field.plan_decoded_bytes(0).unwrap(), [0; 8]);
+    }
+
     #[test]
     fn test_miniblock_planned_dictionary_bytes_include_shared_values() {
         let dictionary = Arc::new(DataBlock::FixedWidth(FixedWidthDataBlock {
             data: LanceBuffer::from(vec![0_u8; 64]),
-            bits_per_value: 8,
+            bits_per_value: 64,
             num_values: 8,
             block_info: BlockInfo::new(),
         }));
@@ -3305,11 +3573,199 @@ mod tests {
             num_rows: 3,
             num_buffers: 1,
             dictionary: Some(dictionary),
+            dictionary_max_value_size: Default::default(),
             has_large_chunk: false,
         };
 
         assert_eq!(decoder.dictionary_len(), Some(8));
         assert_eq!(decoder.decoded_bytes(3).unwrap(), 64 + 3 * 8);
+        assert_eq!(decoder.decoded_expanded_bytes(3).unwrap(), 3 * 8);
+    }
+
+    #[rstest]
+    #[case::zero(64, 0, Some(0))]
+    #[case::bitmap(1, 9, Some(2))]
+    #[case::wide_value(256, 3, Some(96))]
+    #[case::large_bitmap(1, u64::MAX, Some(u64::MAX / 8 + 1))]
+    #[case::large_byte_count(8, u64::MAX, Some(u64::MAX))]
+    #[case::large_value_width(u64::MAX, 8, Some(u64::MAX))]
+    #[case::overflow(64, u64::MAX, None)]
+    fn test_miniblock_planned_dictionary_fixed_width_limits(
+        #[case] bits_per_value: u64,
+        #[case] num_rows: u64,
+        #[case] expected: Option<u64>,
+    ) {
+        // Metadata-only cases exercise large counts without large allocations.
+        let dictionary = DataBlock::FixedWidth(FixedWidthDataBlock {
+            data: LanceBuffer::empty(),
+            bits_per_value,
+            num_values: 1,
+            block_info: BlockInfo::new(),
+        });
+        let page = dictionary_test_page(dictionary, &[], false);
+        let result = page.decoded_expanded_bytes(num_rows);
+        if let Some(expected) = expected {
+            assert_eq!(result.unwrap(), expected);
+        } else {
+            let error = result.unwrap_err();
+            assert!(matches!(error, lance_core::Error::NotSupported { .. }));
+            assert!(error.to_string().contains("overflowed u64"), "{error}");
+        }
+    }
+
+    #[rstest]
+    #[case::empty_value(&[0, 0], 1, Some(0))]
+    #[case::unequal_values(&[0, 3, 15, 16], 3, Some(12))]
+    #[case::trailing_offsets(&[0, 3, 15], 1, Some(3))]
+    #[case::nonzero_start(&[1, 3], 1, None)]
+    #[case::descending(&[0, 8, 3], 2, None)]
+    #[case::outside_values(&[0, 17], 1, None)]
+    #[case::truncated(&[0, 3], 2, None)]
+    #[case::missing_offsets(&[], 1, None)]
+    #[case::count_overflow(&[0], u64::MAX, None)]
+    fn test_miniblock_planned_dictionary_offsets(
+        #[case] offsets: &[u64],
+        #[case] num_values: u64,
+        #[case] max_value_size: Option<u64>,
+        #[values(32, 64)] bits_per_offset: u8,
+        #[values(false, true)] unaligned: bool,
+    ) {
+        let offsets = if bits_per_offset == 32 {
+            LanceBuffer::reinterpret_vec(offsets.iter().map(|&v| v as u32).collect::<Vec<_>>())
+        } else {
+            LanceBuffer::reinterpret_vec(offsets.to_vec())
+        };
+        let offsets = if unaligned {
+            let mut bytes = vec![0];
+            bytes.extend_from_slice(&offsets);
+            LanceBuffer::from(bytes).slice_with_length(1, offsets.len())
+        } else {
+            offsets
+        };
+        let dictionary = DataBlock::VariableWidth(VariableWidthBlock {
+            data: LanceBuffer::from(vec![0_u8; 16]),
+            offsets,
+            bits_per_offset,
+            num_values,
+            block_info: BlockInfo::new(),
+        });
+        let page = dictionary_test_page(dictionary, &[], false);
+        assert_eq!(page.decoded_expanded_bytes(0).unwrap(), 0);
+        let result = page.decoded_expanded_bytes(3);
+        if let Some(max_value_size) = max_value_size {
+            assert_eq!(
+                result.unwrap(),
+                3 * max_value_size + 4 * u64::from(bits_per_offset / 8)
+            );
+        } else {
+            let error = result.unwrap_err();
+            assert!(matches!(error, lance_core::Error::NotSupported { .. }));
+            assert!(error.to_string().contains("from its offsets"), "{error}");
+        }
+    }
+
+    #[rstest]
+    #[case::invalid_offset_width(16, vec![0; 4])]
+    #[case::truncated_scalar(32, vec![0; 7])]
+    fn test_miniblock_planned_dictionary_invalid_offset_layout(
+        #[case] bits_per_offset: u8,
+        #[case] offsets: Vec<u8>,
+    ) {
+        let dictionary = DataBlock::VariableWidth(VariableWidthBlock {
+            data: LanceBuffer::empty(),
+            offsets: LanceBuffer::from(offsets),
+            bits_per_offset,
+            num_values: 1,
+            block_info: BlockInfo::new(),
+        });
+        let page = dictionary_test_page(dictionary, &[], false);
+        let error = page.decoded_expanded_bytes(1).unwrap_err();
+        assert!(matches!(error, lance_core::Error::NotSupported { .. }));
+        assert!(error.to_string().contains("from its offsets"), "{error}");
+    }
+
+    #[rstest]
+    fn test_miniblock_planned_dictionary_variable_width_limits(#[values(32, 64)] bits: u8) {
+        let values: ArrayRef = if bits == 32 {
+            Arc::new(StringArray::from(vec![""]))
+        } else {
+            Arc::new(LargeStringArray::from(vec![""]))
+        };
+        let page = dictionary_test_page(DataBlock::from_decoded_array(values), &[], false);
+        let width = u64::from(bits / 8);
+        let rows = u64::MAX / width - 1;
+        assert_eq!(
+            page.decoded_expanded_bytes(rows).unwrap(),
+            (rows + 1) * width
+        );
+        for rows in [rows + 1, u64::MAX] {
+            let error = page.decoded_expanded_bytes(rows).unwrap_err();
+            assert!(matches!(error, lance_core::Error::NotSupported { .. }));
+            assert!(error.to_string().contains("overflowed u64"), "{error}");
+        }
+        let values: ArrayRef = if bits == 32 {
+            Arc::new(StringArray::from(vec!["abcdefghijklmnop"]))
+        } else {
+            Arc::new(LargeStringArray::from(vec!["abcdefghijklmnop"]))
+        };
+        let page = dictionary_test_page(DataBlock::from_decoded_array(values), &[], false);
+        for rows in [u64::MAX / 16, u64::MAX / 16 + 1] {
+            let error = page.decoded_expanded_bytes(rows).unwrap_err();
+            assert!(matches!(error, lance_core::Error::NotSupported { .. }));
+            assert!(error.to_string().contains("overflowed u64"), "{error}");
+        }
+    }
+
+    #[test]
+    fn test_miniblock_planned_dictionary_retained_output() {
+        let dictionary = DataBlock::from_decoded_array(Arc::new(StringArray::from(vec![
+            "",
+            "abc",
+            "longest value",
+        ])));
+        let dictionary_bytes = dictionary.data_size();
+        let page = dictionary_test_page(dictionary, &[2, 1, 0, 2], false);
+        let data_type = DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8));
+        let mut field = StructuralPrimitiveFieldDecoder::new(
+            &Arc::new(Field::new("value", data_type.clone(), false)),
+            true,
+        );
+        field
+            .accept_page(LoadedPageShard {
+                decoder: Box::new(page),
+                path: VecDeque::new(),
+            })
+            .unwrap();
+        assert_eq!(
+            field.plan_decoded_bytes(4).unwrap(),
+            CANDIDATE_BATCH_SIZES.map(|n| dictionary_bytes + u64::from(n).min(4) * 8)
+        );
+        let decoded = field.drain(4).unwrap().decode().unwrap();
+        assert_eq!(decoded.array.data_type(), &data_type);
+        assert_eq!(decoded.array.len(), 4);
+        assert_eq!(decoded.array.to_data().child_data()[0].len(), 3);
+    }
+
+    #[test]
+    fn test_miniblock_planned_dictionary_unsupported_layouts() {
+        let page = dictionary_test_page(DataBlock::Empty(), &[], false);
+        let error = page.decoded_expanded_bytes(1).unwrap_err();
+        assert!(matches!(error, lance_core::Error::NotSupported { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("requires fixed-width or variable-width")
+        );
+
+        let dictionary = DataBlock::from_decoded_array(Arc::new(StringArray::from(vec!["abc"])));
+        let mut page = dictionary_test_page(dictionary, &[0], false);
+        page.def_meaning = Arc::from([
+            DefinitionInterpretation::AllValidItem,
+            DefinitionInterpretation::AllValidList,
+        ]);
+        let error = page.decoded_expanded_bytes(1).unwrap_err();
+        assert!(matches!(error, lance_core::Error::NotSupported { .. }));
+        assert!(error.to_string().contains("list reads"));
     }
 
     #[cfg(feature = "bitpacking")]
