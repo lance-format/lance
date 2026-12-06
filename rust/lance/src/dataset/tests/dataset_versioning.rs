@@ -70,13 +70,14 @@ fn assert_all_manifests_use_scheme(test_dir: &TempStdDir, scheme: ManifestNaming
         .read_dir()
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        // Ignore the version hint file, which is not a manifest.
-        .filter(|name| !name.starts_with("latest_version_hint"))
+        // Ignore the version hint and the persistent local publication lock.
+        .filter(|name| !name.starts_with("latest_version_hint") && name != ".lancedb_v1.lock")
         .collect::<Vec<_>>();
     assert!(
-        entries_names
-            .iter()
-            .all(|name| ManifestNamingScheme::detect_scheme(name) == Some(scheme)),
+        !entries_names.is_empty()
+            && entries_names
+                .iter()
+                .all(|name| ManifestNamingScheme::detect_scheme(name) == Some(scheme)),
         "Entries: {:?}",
         entries_names
     );
