@@ -684,7 +684,8 @@ mod tests {
             decoded.repdef.unravel_validity(&mut validity).unwrap();
             assert_eq!(validity.finish().iter().collect::<Vec<_>>(), expected);
 
-            let reads = std::mem::take(&mut *io.reads.lock().unwrap());
+            let mut reads = std::mem::take(&mut *io.reads.lock().unwrap());
+            reads.sort_unstable_by_key(|range| range.start);
             if is_cached {
                 assert!(reads.is_empty());
             } else if should_group {
