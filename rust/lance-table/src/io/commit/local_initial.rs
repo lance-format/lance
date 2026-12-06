@@ -65,6 +65,16 @@ pub struct InitialHistoryLock {
 }
 
 impl InitialHistoryLock {
+    async fn with_blocking<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&Self) -> io::Result<T> + Send + 'static,
+    ) -> Result<T> {
+        // Capture the whole guard, including the lock file and stage, even
+        // when the operation itself only uses the directory.
+        let lock = self.clone();
+        blocking(move || operation(&lock)).await
+    }
+
     /// Take the publication lock before copying any files with reused names.
     pub async fn for_deep_clone(
         handler: &dyn CommitHandler,
@@ -105,21 +115,21 @@ impl InitialHistoryLock {
         let local_path = native
             .path_to_filesystem(&stage_object_path)
             .map_err(Error::from)?;
-        let guard = lock.clone();
-        let stage = blocking(move || {
-            if has_attached_manifest(&guard.directory)? {
-                return Ok(None);
-            }
-            let stage_root = guard.directory.join(CLONE_STAGING_DIR);
-            remove_abandoned_clone_stages(&stage_root)?;
-            fs::create_dir_all(&stage_root)?;
-            fs::create_dir(&local_path)?;
-            Ok(Some(Arc::new(CloneStage {
-                object_path: stage_object_path,
-                local_path,
-            })))
-        })
-        .await?;
+        let stage = lock
+            .with_blocking(move |guard| {
+                if has_attached_manifest(&guard.directory)? {
+                    return Ok(None);
+                }
+                let stage_root = guard.directory.join(CLONE_STAGING_DIR);
+                remove_abandoned_clone_stages(&stage_root)?;
+                fs::create_dir_all(&stage_root)?;
+                fs::create_dir(&local_path)?;
+                Ok(Some(Arc::new(CloneStage {
+                    object_path: stage_object_path,
+                    local_path,
+                })))
+            })
+            .await?;
         let Some(stage) = stage else {
             return Err(Error::dataset_already_exists(uri.to_owned()));
         };
@@ -160,8 +170,10 @@ impl InitialHistoryLock {
         let destination = native.path_to_filesystem(to).map_err(Error::from)?;
         source.copy_bulk(from, target, &staged_path).await?;
 
-        let lock = lock.clone();
-        blocking(move || promote_clone_file(&stage.0, &destination, &lock.directory, fsync)).await
+        lock.with_blocking(move |lock| {
+            promote_clone_file(&stage.0, &destination, &lock.directory, fsync)
+        })
+        .await
     }
 }
 
@@ -303,18 +315,18 @@ pub(super) async fn commit(
     };
     if let Some(lock) = lock {
         let (cancelled, wait) = oneshot::channel::<()>();
-        let result = blocking(move || {
-            let _lock = lock;
-            publish_locked(
-                stage,
-                &directory,
-                &destination,
-                _lock.copy_stage.is_none(),
-                || cancelled.is_closed(),
-                |directory| sync_directory(directory, fsync),
-            )
-        })
-        .await;
+        let result = lock
+            .with_blocking(move |lock| {
+                publish_locked(
+                    stage,
+                    &directory,
+                    &destination,
+                    lock.copy_stage.is_none(),
+                    || cancelled.is_closed(),
+                    |directory| sync_directory(directory, fsync),
+                )
+            })
+            .await;
         drop(wait);
         match result? {
             LocalPublish::Conflict => {
@@ -513,6 +525,60 @@ mod tests {
         #[cfg(unix)]
         assert!(fs::symlink_metadata(symlink).unwrap().is_symlink());
         assert_eq!(fs::read(winner).unwrap(), b"complete manifest");
+    }
+
+    #[test]
+    fn queued_clone_operation_retains_the_lock_and_stage_after_cancellation() {
+        tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let tmp = TempStrDir::default();
+                let directory = PathBuf::from(tmp.as_str());
+                let lock_path = directory.join(INITIAL_LOCK_FILE);
+                let stage_path = directory.join(CLONE_STAGING_DIR);
+                fs::create_dir(&stage_path).unwrap();
+                let lock = InitialHistoryLock {
+                    directory,
+                    copy_stage: Some(Arc::new(CloneStage {
+                        object_path: ObjectPath::from(CLONE_STAGING_DIR),
+                        local_path: stage_path.clone(),
+                    })),
+                    _file: Arc::new(try_initial_lock(&lock_path).unwrap().unwrap()),
+                };
+
+                let (started, worker_started) = oneshot::channel();
+                let (release, worker_release) = oneshot::channel::<()>();
+                let blocker = tokio::task::spawn_blocking(move || {
+                    started.send(()).unwrap();
+                    let _ = worker_release.blocking_recv();
+                });
+                worker_started.await.unwrap();
+
+                let (verified, result) = oneshot::channel();
+                let mut operation = Box::pin(lock.with_blocking(move |guard| {
+                    let held =
+                        try_initial_lock(&guard.directory.join(INITIAL_LOCK_FILE))?.is_none();
+                    let staged = guard.directory.join(CLONE_STAGING_DIR).is_dir();
+                    verified.send((held, staged)).unwrap();
+                    Ok(())
+                }));
+                assert!(futures::poll!(&mut operation).is_pending());
+                drop(operation);
+                drop(lock);
+                assert!(try_initial_lock(&lock_path).unwrap().is_none());
+                assert!(stage_path.is_dir());
+
+                release.send(()).unwrap();
+                blocker.await.unwrap();
+                assert_eq!(result.await.unwrap(), (true, true));
+                // Drain the only blocking slot before checking that the guard was dropped.
+                tokio::task::spawn_blocking(|| ()).await.unwrap();
+                assert!(try_initial_lock(&lock_path).unwrap().is_some());
+                assert!(!stage_path.exists());
+            });
     }
 
     #[cfg(unix)]
