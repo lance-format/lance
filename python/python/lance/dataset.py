@@ -168,8 +168,10 @@ def _check_cleanup_args(
     _check_non_negative("delete_rate_limit", delete_rate_limit)
     _check_non_negative("delete_concurrency", delete_concurrency)
     _check_non_negative("before_version", before_version)
-    for version in versions or ():
-        _check_non_negative("versions", version)
+    # versions can be a NumPy array, whose truth value is ambiguous.
+    if versions is not None:
+        for version in versions:
+            _check_non_negative("versions", version)
 
 
 def _snapshot_scan_scope_defaults(
