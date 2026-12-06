@@ -2138,6 +2138,15 @@ pub mod transaction {
             /// Empty if file sizes are not available (e.g. older writers).
             #[prost(message, repeated, tag = "5")]
             pub new_index_files: ::prost::alloc::vec::Vec<super::super::IndexFile>,
+            /// The format generation of the new index segment's layout, to record
+            /// in its metadata under its new id. A writer that copies the old
+            /// segment's contents states the old segment's generation, and no more
+            /// than its own current generation for that index type.
+            ///
+            /// Absent when the writer did not state one: the new segment then
+            /// records generation 0. Not used when new_id equals old_id.
+            #[prost(uint32, optional, tag = "6")]
+            pub new_format_generation: ::core::option::Option<u32>,
         }
         impl ::prost::Name for RewrittenIndex {
             const NAME: &'static str = "RewrittenIndex";

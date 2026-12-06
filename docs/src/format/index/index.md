@@ -309,6 +309,50 @@ must remain valid after changes to the segment.
 A nonempty map requires `FLAG_OBJECT_METADATA` (`1 << 17`) in
 `writer_feature_flags`. Readers may ignore it.
 
+### Format generation
+
+Every index type has a **format generation**: a non-negative integer that starts at 0,
+never decreases, and increments with each change to the layout the type's writer
+produces. That includes changes that leave `version` alone because every reader of that
+version can still read the result (an added optional column, for example) and changes
+that raise `version`. A type may define the generation per kind of segment, so that a
+change to one kind leaves the others current.
+
+A writer records the generation of the layout it wrote in `IndexMetadata.metadata` under
+the key `lance.format_generation`, as `<generation>@<uuid>`: the generation as a base-10
+integer and the UUID of the segment it describes. Generation 0 is recorded by omitting
+the key. A missing or unparsable value reads as 0, and so does one that names a UUID
+other than the segment's own.
+
+- A segment built from source rows records the writer's current generation.
+- A segment produced by copying the contents of other segments records the lowest
+  generation among them, and no more than the writer's current generation.
+- A change that gives a segment a new UUID, such as a remap after compaction, records
+  the key again for that UUID, under the rule above for copied contents. A `Rewrite`
+  transaction states that generation in `RewrittenIndex.new_format_generation`, and a
+  remapped segment whose transaction states none records generation 0.
+
+Because the key lives in the segment metadata, a writer that does not understand the
+key either preserves it or lacks `FLAG_OBJECT_METADATA` and cannot commit. Because the
+value names its segment, a value such a writer carries over to a segment it wrote reads
+as 0, so that segment is rebuilt rather than taken for a layout it may no longer have.
+
+Recording a generation above 0 therefore sets `FLAG_OBJECT_METADATA` on the table, and
+writers that predate that flag are refused from then on. A table whose segments are all
+at generation 0 is unaffected.
+
+A segment is **behind** when its generation is lower than the one the engine's writer
+would produce for it. Being behind never affects whether a segment may be read: readers
+must not reject a segment for its generation, lower or higher than they know. An engine
+may bring a behind segment up to date by rebuilding it from its source rows, and should
+bound how much it rebuilds at a time.
+
+Segments of one index are rebuilt independently, and a writer that predates a generation
+may add segments at any lower one, so segments of every generation of a segment version
+must remain usable together in one index. A layout that cannot be queried beside the
+earlier ones is not a new generation: it raises the segment version, which readers and
+writers check.
+
 ## Handling deleted and invalidated rows
 
 Since index segments are immutable, they may contain references to rows that have been deleted
