@@ -2261,7 +2261,7 @@ async fn test_opt_c_legacy_v0_11_v0_16_with_files_and_block_size_16_open_cleanly
         }
 
         // Also open with block_size = 16 (< FOOTER_LEN = 40) to verify footer-length clamping.
-        let ds_small_block = DatasetBuilder::from_uri(&test_dir.path_str())
+        let ds_small_block = DatasetBuilder::from_uri(test_dir.path_str())
             .with_block_size(16)
             .load()
             .await
@@ -2308,5 +2308,72 @@ async fn test_opt_b_named_branch_recreation_checks_branch_existence() {
     assert!(
         matches!(err, crate::Error::RefNotFound { .. }),
         "deleted+recreated branch must fail ensure_branch_exists, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_opt_c2_merge_existing_index_segments_persists_both_metadata_size_hints() {
+    use arrow_array::FixedSizeListArray;
+    use lance_arrow::FixedSizeListArrayExt;
+
+    let tmp_dir = TempStrDir::default();
+    let uri = tmp_dir.as_str();
+    let mut dataset = gen_batch()
+        .col("vector", array::rand_vec::<Float32Type>(16.into()))
+        .into_dataset(uri, FragmentCount::from(2), FragmentRowCount::from(64))
+        .await
+        .unwrap();
+
+    let centroids = FixedSizeListArray::try_new_from_values(
+        arrow_array::Float32Array::from(vec![0.0f32; 32]),
+        16,
+    )
+    .unwrap();
+    let params = VectorIndexParams::with_ivf_flat_params(
+        DistanceType::L2,
+        IvfBuildParams::try_with_centroids(2, Arc::new(centroids)).unwrap(),
+    );
+    let seg0 = dataset
+        .create_index_builder(&["vector"], IndexType::Vector, &params)
+        .name("vector_idx".to_string())
+        .fragments(vec![0])
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    let seg1 = dataset
+        .create_index_builder(&["vector"], IndexType::Vector, &params)
+        .name("vector_idx".to_string())
+        .fragments(vec![1])
+        .execute_uncommitted()
+        .await
+        .unwrap();
+
+    let merged = dataset
+        .merge_existing_index_segments(vec![seg0, seg1])
+        .await
+        .unwrap();
+    let meta_sizes = merged.file_metadata_size_map();
+    let file_sizes = merged.file_size_map();
+    assert!(
+        meta_sizes.contains_key(INDEX_FILE_NAME),
+        "merged index.idx must persist file_metadata_size_bytes"
+    );
+    assert!(
+        meta_sizes.contains_key(INDEX_AUXILIARY_FILE_NAME),
+        "merged auxiliary.idx must persist file_metadata_size_bytes"
+    );
+    assert!(meta_sizes[INDEX_FILE_NAME] <= file_sizes[INDEX_FILE_NAME]);
+    assert!(meta_sizes[INDEX_AUXILIARY_FILE_NAME] <= file_sizes[INDEX_AUXILIARY_FILE_NAME]);
+
+    dataset
+        .commit_existing_index_segments("vector_idx", "vector", vec![merged.clone()])
+        .await
+        .unwrap();
+    let committed = dataset.load_indices_by_name("vector_idx").await.unwrap();
+    assert_eq!(committed.len(), 1);
+    assert_eq!(committed[0].file_size_map(), merged.file_size_map());
+    assert_eq!(
+        committed[0].file_metadata_size_map(),
+        merged.file_metadata_size_map()
     );
 }

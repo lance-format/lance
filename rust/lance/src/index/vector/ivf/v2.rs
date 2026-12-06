@@ -896,7 +896,7 @@ impl Drop for PreparedPartitionGuard {
 #[derive(Debug)]
 enum RabitSearchCacheSource {
     Lazy {
-        quantizer: RabitQuantizer,
+        quantizer: Box<RabitQuantizer>,
         centroids: FixedSizeListArray,
     },
     #[cfg(test)]
@@ -918,7 +918,7 @@ impl RabitSearchCache {
         slots.resize_with(num_partitions, OnceLock::new);
         Self {
             source: RabitSearchCacheSource::Lazy {
-                quantizer,
+                quantizer: Box::new(quantizer),
                 centroids,
             },
             rotated_centroids: slots.into_boxed_slice(),
@@ -2366,9 +2366,10 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
                 meta.target() == TRACE_IO_EVENTS && meta.name() == "ivf_index_initialize"
             })
         });
-        let mut checkpoint = span.as_ref().map(|_| Instant::now());
-        let mut finish_phase = |field: &'static str| {
-            if let (Some(span), Some(last)) = (&span, &mut checkpoint) {
+        let record_phases = span.is_some();
+        let mut checkpoint = record_phases.then(Instant::now);
+        let finish_phase = |field: &'static str, checkpoint: &mut Option<Instant>| {
+            if let (Some(span), Some(last)) = (&span, checkpoint.as_mut()) {
                 let now = Instant::now();
                 span.record(
                     field,
@@ -2425,38 +2426,59 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             .get(S::metadata_key())
             .ok_or(Error::index(format!("{} not found", S::metadata_key())))?;
         let sub_index_metadata: Vec<String> = serde_json::from_str(sub_index_metadata)?;
-        finish_phase("index_reader_us");
+        finish_phase("index_reader_us", &mut checkpoint);
 
-        let (ivf_pb_bytes, storage) =
-            tokio::try_join!(index_reader.read_global_buffer(ivf_pos), async move {
-                match frag_reuse_index {
+        let ((ivf_pb_bytes, model_read_us), (storage, quantizer_open_us)) = tokio::try_join!(
+            async {
+                let start = record_phases.then(Instant::now);
+                let bytes = index_reader.read_global_buffer(ivf_pos).await?;
+                let elapsed_us =
+                    start.map(|s| i64::try_from(s.elapsed().as_micros()).unwrap_or(i64::MAX));
+                Ok::<_, Error>((bytes, elapsed_us))
+            },
+            async move {
+                let start = record_phases.then(Instant::now);
+                let storage = match frag_reuse_index {
                     Some(ResolvedRemapping::V0 { remapper, .. }) => {
                         IvfQuantizationStorage::try_new_with_remapper(
                             storage_reader,
                             Some(remapper),
                         )
-                        .await
+                        .await?
                     }
-                    Some(ResolvedRemapping::V1Translate { remapper, .. }) => Ok(
+                    Some(ResolvedRemapping::V1Translate { remapper, .. }) => {
                         IvfQuantizationStorage::try_new_with_remapper(storage_reader, None)
                             .await?
-                            .with_row_id_remapping(remapper),
-                    ),
+                            .with_row_id_remapping(remapper)
+                    }
                     // An untouched segment on a tagged dataset decodes the original
                     // way, with no remapper.
                     Some(ResolvedRemapping::V1Identity) | None => {
-                        IvfQuantizationStorage::try_new_with_remapper(storage_reader, None).await
+                        IvfQuantizationStorage::try_new_with_remapper(storage_reader, None).await?
                     }
-                }
-            })?;
+                };
+                let elapsed_us =
+                    start.map(|s| i64::try_from(s.elapsed().as_micros()).unwrap_or(i64::MAX));
+                Ok::<_, Error>((storage, elapsed_us))
+            }
+        )?;
         // Drop retained global buffer bytes from the live index reader now that
         // the IVF protobuf has been fetched (storage_reader already cleared its
         // retained buffers inside `IvfQuantizationStorage::try_new_with_remapper`).
         index_reader.clear_retained_global_buffers();
-        finish_phase("model_read_us");
+        if let Some(span) = &span {
+            if let Some(us) = model_read_us {
+                span.record("model_read_us", us);
+            }
+            if let Some(us) = quantizer_open_us {
+                span.record("quantizer_open_us", us);
+            }
+        }
+        if let Some(last) = &mut checkpoint {
+            *last = Instant::now();
+        }
         let ivf = IvfModel::try_from(pb::Ivf::decode(ivf_pb_bytes)?)?;
-        finish_phase("model_decode_us");
-        finish_phase("quantizer_open_us");
+        finish_phase("model_decode_us", &mut checkpoint);
         let resident_columns = Self::resident_columns_at_open(
             &storage,
             context.file_cache.as_ref(),
@@ -2484,7 +2506,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         // load's requests with the rest of the open's I/O, so the load adds
         // them to no other stats.
         storage.load_resident_store(None).await?;
-        finish_phase("resident_open_us");
+        finish_phase("resident_open_us", &mut checkpoint);
 
         // Cache file metadata so reconstructions from IvfIndexState can skip
         // footer reads.
@@ -2516,7 +2538,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         let open_io_stats = scheduler.stats();
 
         let read_projection = Self::read_projection(&index_reader)?;
-        finish_phase("query_state_us");
+        finish_phase("query_state_us", &mut checkpoint);
         if let Some(span) = span {
             span.record(
                 "scheduler_requests",

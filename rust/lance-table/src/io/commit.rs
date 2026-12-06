@@ -995,7 +995,7 @@ pub trait CommitHandler: Debug + Send + Sync {
         version: u64,
         object_store: &ObjectStore,
         fetch_tail: bool,
-    ) -> Result<(ManifestLocation, Option<Bytes>)> {
+    ) -> Result<(ManifestLocation, Option<PrefetchedManifestTail>)> {
         let _ = fetch_tail;
         let location = self
             .resolve_version_location(base_path, version, &object_store.inner)
@@ -1014,7 +1014,7 @@ pub trait CommitHandler: Debug + Send + Sync {
         base_path: &Path,
         object_store: &ObjectStore,
         should_fetch_tail: &(dyn Fn(u64) -> bool + Sync),
-    ) -> Result<(ManifestLocation, Option<Bytes>)> {
+    ) -> Result<(ManifestLocation, Option<PrefetchedManifestTail>)> {
         let _ = should_fetch_tail;
         let location = self
             .resolve_latest_location(base_path, object_store)
@@ -1282,7 +1282,20 @@ async fn default_resolve_version(
     }
 }
 
-pub(crate) enum ManifestSuffixRead {
+/// A prefetched manifest tail block returned by a fused suffix `GET`.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct PrefetchedManifestTail {
+    /// Raw trailing bytes from the manifest object.
+    pub bytes: Bytes,
+    /// Authoritative committed byte length from an external manifest store
+    /// (e.g. DynamoDB), when known. Any retry on a large manifest must still
+    /// verify the observed object size matches this length.
+    pub expected_size: Option<u64>,
+}
+
+#[doc(hidden)]
+pub enum ManifestSuffixRead {
     Ok {
         meta: ObjectMeta,
         bytes: Bytes,
@@ -1312,7 +1325,8 @@ async fn collect_byte_stream(
     Ok(buf.freeze())
 }
 
-pub(crate) async fn read_manifest_suffix(
+#[doc(hidden)]
+pub async fn read_manifest_suffix(
     object_store: &ObjectStore,
     path: &Path,
 ) -> Result<ManifestSuffixRead> {
@@ -1353,7 +1367,7 @@ async fn default_resolve_version_with_tail(
     version: u64,
     object_store: &ObjectStore,
     fetch_tail: bool,
-) -> Result<(ManifestLocation, Option<Bytes>)> {
+) -> Result<(ManifestLocation, Option<PrefetchedManifestTail>)> {
     if !fetch_tail || is_detached_version(version) {
         let location = default_resolve_version(base_path, version, &object_store.inner).await?;
         return Ok((location, None));
@@ -1371,32 +1385,28 @@ async fn default_resolve_version_with_tail(
                 identity: None,
                 last_modified: None,
             },
-            Some(bytes),
+            Some(PrefetchedManifestTail {
+                bytes,
+                expected_size: None,
+            }),
         )),
         ManifestSuffixRead::NotFound { .. } => {
-            let v1_path = ManifestNamingScheme::V1.manifest_path(base_path, version);
-            match read_manifest_suffix(object_store, &v1_path).await? {
-                ManifestSuffixRead::Ok { meta, bytes } => Ok((
-                    ManifestLocation {
-                        version,
-                        path: v1_path,
-                        size: Some(meta.size),
-                        naming_scheme: ManifestNamingScheme::V1,
-                        e_tag: meta.e_tag,
-                        identity: None,
-                        last_modified: None,
-                    },
-                    Some(bytes),
-                )),
-                ManifestSuffixRead::NotFound { path, source } => {
-                    Err(Error::dataset_not_found(path, source))
-                }
-                ManifestSuffixRead::Fallback => {
-                    let location =
-                        default_resolve_version(base_path, version, &object_store.inner).await?;
-                    Ok((location, None))
-                }
-            }
+            // Preserve `default_resolve_version`'s V1 fallback semantics:
+            // explicit V1 resolution does not probe or populate `size`/`e_tag`
+            // here; the subsequent manifest read opens the V1 path directly.
+            let scheme = ManifestNamingScheme::V1;
+            Ok((
+                ManifestLocation {
+                    version,
+                    path: scheme.manifest_path(base_path, version),
+                    size: None,
+                    naming_scheme: scheme,
+                    e_tag: None,
+                    identity: None,
+                    last_modified: None,
+                },
+                None,
+            ))
         }
         ManifestSuffixRead::Fallback => {
             let location = default_resolve_version(base_path, version, &object_store.inner).await?;
@@ -1670,7 +1680,7 @@ impl CommitHandler for UnsafeCommitHandler {
         version: u64,
         object_store: &ObjectStore,
         fetch_tail: bool,
-    ) -> Result<(ManifestLocation, Option<Bytes>)> {
+    ) -> Result<(ManifestLocation, Option<PrefetchedManifestTail>)> {
         default_resolve_version_with_tail(base_path, version, object_store, fetch_tail).await
     }
 
@@ -1921,7 +1931,7 @@ impl CommitHandler for RenameCommitHandler {
         version: u64,
         object_store: &ObjectStore,
         fetch_tail: bool,
-    ) -> Result<(ManifestLocation, Option<Bytes>)> {
+    ) -> Result<(ManifestLocation, Option<PrefetchedManifestTail>)> {
         default_resolve_version_with_tail(base_path, version, object_store, fetch_tail).await
     }
 
@@ -2003,7 +2013,7 @@ impl CommitHandler for ConditionalPutCommitHandler {
         version: u64,
         object_store: &ObjectStore,
         fetch_tail: bool,
-    ) -> Result<(ManifestLocation, Option<Bytes>)> {
+    ) -> Result<(ManifestLocation, Option<PrefetchedManifestTail>)> {
         default_resolve_version_with_tail(base_path, version, object_store, fetch_tail).await
     }
 
@@ -2089,7 +2099,7 @@ impl CommitHandler for TencentCosCommitHandler {
         version: u64,
         object_store: &ObjectStore,
         fetch_tail: bool,
-    ) -> Result<(ManifestLocation, Option<Bytes>)> {
+    ) -> Result<(ManifestLocation, Option<PrefetchedManifestTail>)> {
         default_resolve_version_with_tail(base_path, version, object_store, fetch_tail).await
     }
 

@@ -2109,8 +2109,9 @@ mod tests {
                     let expected = &batch[row * code_dim..(row + 1) * code_dim];
                     assert_eq!(single.len(), expected.len());
                     for (a, b) in single.iter().zip(expected.iter()) {
-                        assert!(
-                            (a - b).abs() <= 1e-5,
+                        assert_eq!(
+                            a.to_bits(),
+                            b.to_bits(),
                             "rotation_type={rotation_type:?} dt={} row={row}: {a} != {b}",
                             fsl.value_type()
                         );
@@ -2127,7 +2128,12 @@ mod tests {
                     let single = q.rotate_single_fsl_to_f32_validated(sliced, row);
                     let expected = &batch[(row + 2) * code_dim..(row + 3) * code_dim];
                     for (a, b) in single.iter().zip(expected.iter()) {
-                        assert!((a - b).abs() <= 1e-5);
+                        assert_eq!(
+                            a.to_bits(),
+                            b.to_bits(),
+                            "sliced rotation_type={rotation_type:?} dt={} row={row}: {a} != {b}",
+                            sliced.value_type()
+                        );
                     }
                 }
             }

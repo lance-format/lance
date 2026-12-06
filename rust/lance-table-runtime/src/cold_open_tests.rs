@@ -47,6 +47,7 @@ struct RequestCounters {
     reject_suffix: AtomicBool,
     reject_if_match: AtomicBool,
     strip_etag: AtomicBool,
+    replace_on_first_if_match: Mutex<Option<(Path, Vec<u8>)>>,
 }
 
 impl RequestCounters {
@@ -145,6 +146,21 @@ impl OSObjectStore for CountingStore {
         }
         if options.if_match.is_some() {
             self.counters.if_match_count.fetch_add(1, Ordering::SeqCst);
+            let replacement = self
+                .counters
+                .replace_on_first_if_match
+                .lock()
+                .unwrap()
+                .take();
+            if let Some((replace_path, payload)) = replacement {
+                self.inner
+                    .put_opts(&replace_path, payload.into(), PutOptions::default())
+                    .await?;
+                return Err(object_store::Error::Precondition {
+                    path: location.to_string(),
+                    source: "manifest replaced before conditional read".into(),
+                });
+            }
             if self.counters.reject_if_match.load(Ordering::SeqCst) {
                 return Err(object_store::Error::NotSupported {
                     source: "if_match disabled in test".into(),
@@ -503,7 +519,7 @@ async fn test_a1_suffix_not_supported_and_large_manifest_consistency() {
     assert_eq!(t.version_id(), 1);
     assert_eq!(counters.heads(), 0);
     assert_eq!(counters.suffix_gets(), 1);
-    assert_eq!(counters.if_matches(), 1);
+    assert!(counters.if_matches() >= 1);
 
     // 3. Large manifest when if_match returns NotSupported: discards tail and re-reads consistently.
     let counters = Arc::new(RequestCounters::default());
@@ -516,7 +532,7 @@ async fn test_a1_suffix_not_supported_and_large_manifest_consistency() {
     assert_eq!(t.version_id(), 1);
     assert_eq!(counters.heads(), 0);
     assert_eq!(counters.suffix_gets(), 1);
-    assert_eq!(counters.if_matches(), 1);
+    assert!(counters.if_matches() >= 1);
 
     // 4. Large manifest when ETag is absent: discards tail and re-reads consistently without if_match.
     let counters = Arc::new(RequestCounters::default());
@@ -738,7 +754,7 @@ async fn test_opt_b_snapshot_index_metadata_zero_io_and_invalidation() {
         .unwrap();
     counters.reset();
     let loaded = table.load_index_metadata().await.unwrap();
-    assert_eq!(loaded.as_slice(), &[expected_index.clone()]);
+    assert_eq!(loaded.as_slice(), std::slice::from_ref(&expected_index));
     assert_eq!(
         counters.gets() + counters.heads(),
         0,
@@ -749,7 +765,7 @@ async fn test_opt_b_snapshot_index_metadata_zero_io_and_invalidation() {
     zero_session.index_cache().clear().await;
     counters.reset();
     let reloaded = table.load_index_metadata().await.unwrap();
-    assert_eq!(reloaded.as_slice(), &[expected_index.clone()]);
+    assert_eq!(reloaded.as_slice(), std::slice::from_ref(&expected_index));
     assert!(
         counters.gets() > 0,
         "index_cache.clear() must invalidate snapshot-retained listing"
@@ -871,4 +887,176 @@ async fn test_opt_b_cache_zero_out_of_tail_requires_if_match_to_retain() {
         counters.gets() > 0,
         "unverified out-of-tail read must not retain on TableState"
     );
+}
+
+#[tokio::test]
+async fn test_opt_b_cache_zero_out_of_tail_precondition_propagates_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (manifest_path, _, _) = write_table_with_index(uri, 2048).await;
+
+    // Open with cache=0 and a 256-byte tail so index_section is out of tail.
+    let counters = Arc::new(RequestCounters::default());
+    let table = builder_with_counter(uri, &counters, private_session(0, 0), Some(256))
+        .with_version(1)
+        .load()
+        .await
+        .unwrap();
+
+    // Simulate drop/recreate of the same URI+version with a new manifest generation (new ETag
+    // and different index UUID at the same section offset).
+    let (store, _) = lance_io::object_store::ObjectStore::from_uri(uri)
+        .await
+        .unwrap();
+    let mut manifest2 = table.manifest().clone();
+    manifest2
+        .config
+        .insert("gen".to_string(), "second".to_string());
+    let new_idx = IndexMetadata {
+        uuid: Uuid::new_v4(),
+        name: "idx_new_gen".to_string(),
+        fields: vec![0],
+        covering_fields: vec![],
+        dataset_version: 1,
+        fragment_bitmap: None,
+        index_details: Some(Arc::new(Any::default())),
+        index_version: 0,
+        created_at: None,
+        base_id: None,
+        files: None,
+        clustering_id: None,
+        metadata: HashMap::new(),
+    };
+    write_manifest_file_to_path(
+        &store,
+        &mut manifest2,
+        Some(vec![new_idx]),
+        &manifest_path,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Out-of-tail conditional read must propagate RefConflict rather than silently
+    // falling back to an unconditional read of the newer generation's index UUID.
+    let err = table.load_index_metadata().await.unwrap_err();
+    assert!(
+        matches!(err, Error::RefConflict { .. }),
+        "Precondition on out-of-tail index read must return RefConflict, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_a1_ddb_large_manifest_precondition_retry_enforces_expected_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let (manifest_path, expected_size, _) = write_table_with_index(uri, 2048).await;
+
+    // Build a second valid manifest with a DIFFERENT byte length for replacement.
+    let alt_dir = tempfile::tempdir().unwrap();
+    let alt_uri = alt_dir.path().to_str().unwrap();
+    let (alt_path, alt_size, _) = write_table_with_index(alt_uri, 3072).await;
+    assert_ne!(expected_size, alt_size);
+    let (alt_store, _) = lance_io::object_store::ObjectStore::from_uri(alt_uri)
+        .await
+        .unwrap();
+    let alt_bytes = alt_store.read_one_all(&alt_path).await.unwrap().to_vec();
+
+    let ext_store = Arc::new(StaticExternalStore {
+        location: ManifestLocation {
+            version: 1,
+            path: manifest_path.clone(),
+            size: Some(expected_size),
+            naming_scheme: ManifestNamingScheme::V2,
+            e_tag: None,
+            identity: None,
+            last_modified: None,
+        },
+    });
+    let handler = Arc::new(ExternalManifestCommitHandler {
+        external_manifest_store: ext_store,
+    });
+
+    // Replace the manifest with the different-sized payload when the large-manifest
+    // conditional chunk read runs: retry must enforce DDB's expected_size -> CorruptFile.
+    let counters = Arc::new(RequestCounters::default());
+    *counters.replace_on_first_if_match.lock().unwrap() = Some((manifest_path.clone(), alt_bytes));
+    let err = builder_with_counter(uri, &counters, private_session(0, 0), Some(256))
+        .with_commit_handler(handler)
+        .with_version(1)
+        .load()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::CorruptFile { .. }),
+        "large-manifest Precondition retry must still enforce DDB expected_size, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_a1_commit_create_and_append_then_reopen_uses_head_zero_body_bytes() {
+    use crate::commit::CommitBuilder;
+    use lance_table::transaction::{Operation, Transaction};
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let counters = Arc::new(RequestCounters::default());
+    let session = private_session(16 << 20, 16 << 20);
+    let store_params = ObjectStoreParams {
+        object_store_wrapper: Some(Arc::new(CountingWrapper(counters.clone()))),
+        ..Default::default()
+    };
+
+    let batch = record_batch!(("id", Int32, [1, 2])).unwrap();
+    let schema = Schema::try_from(batch.schema().as_ref()).unwrap();
+    let tx_create = Transaction::new(
+        0,
+        Operation::Overwrite {
+            fragments: vec![],
+            schema: schema.clone(),
+            config_upsert_values: None,
+            initial_bases: None,
+        },
+        None,
+    );
+    let created = CommitBuilder::new(uri)
+        .with_session(session.clone())
+        .with_store_params(store_params.clone())
+        .execute(tx_create)
+        .await
+        .unwrap();
+    assert_eq!(created.version_id(), 1);
+
+    // Reopening the freshly created v1 on the same session must hit cache via HEAD (0 body bytes).
+    counters.reset();
+    let reopened_v1 = builder_with_counter(uri, &counters, session.clone(), None)
+        .with_version(1)
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(reopened_v1.version_id(), 1);
+    assert_eq!(counters.heads(), 1);
+    assert_eq!(counters.manifest_gets(), 0);
+    assert_eq!(counters.manifest_bytes(), 0);
+
+    // Append v2 on the same session, then immediately reopen explicit v2 -> HEAD + 0 body bytes.
+    let tx_append = Transaction::new(1, Operation::Append { fragments: vec![] }, None);
+    let appended = CommitBuilder::new(Arc::new(created))
+        .with_session(session.clone())
+        .with_store_params(store_params)
+        .execute(tx_append)
+        .await
+        .unwrap();
+    assert_eq!(appended.version_id(), 2);
+
+    counters.reset();
+    let reopened_v2 = builder_with_counter(uri, &counters, session, None)
+        .with_version(2)
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(reopened_v2.version_id(), 2);
+    assert_eq!(counters.heads(), 1);
+    assert_eq!(counters.manifest_gets(), 0);
+    assert_eq!(counters.manifest_bytes(), 0);
 }

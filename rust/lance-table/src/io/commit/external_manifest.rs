@@ -24,8 +24,8 @@ use tracing::info;
 
 use super::{
     MANIFEST_EXTENSION, ManifestLocation, ManifestNamingScheme, ManifestSuffixRead,
-    current_manifest_path, default_resolve_version, make_staging_manifest_path,
-    read_manifest_suffix, write_version_hint,
+    PrefetchedManifestTail, current_manifest_path, default_resolve_version,
+    make_staging_manifest_path, read_manifest_suffix, write_version_hint,
 };
 use crate::format::{IndexMetadata, Manifest, Transaction};
 use crate::io::commit::{
@@ -604,7 +604,7 @@ impl ExternalManifestCommitHandler {
         base_path: &Path,
         location: ManifestLocation,
         object_store: &ObjectStore,
-    ) -> Result<(ManifestLocation, Option<Bytes>)> {
+    ) -> Result<(ManifestLocation, Option<PrefetchedManifestTail>)> {
         let expected_size = location.size;
         match read_manifest_suffix(object_store, &location.path).await? {
             ManifestSuffixRead::Ok { meta, bytes } => {
@@ -617,7 +617,13 @@ impl ExternalManifestCommitHandler {
                 if let Some(expected) = expected_size {
                     Self::check_manifest_size(&observed, expected, meta.size)?;
                 }
-                Ok((observed, Some(bytes)))
+                Ok((
+                    observed,
+                    Some(PrefetchedManifestTail {
+                        bytes,
+                        expected_size,
+                    }),
+                ))
             }
             ManifestSuffixRead::NotFound { .. } => {
                 let observed = default_resolve_version(
@@ -867,7 +873,7 @@ impl CommitHandler for ExternalManifestCommitHandler {
         base_path: &Path,
         object_store: &ObjectStore,
         should_fetch_tail: &(dyn Fn(u64) -> bool + Sync),
-    ) -> Result<(ManifestLocation, Option<Bytes>)> {
+    ) -> Result<(ManifestLocation, Option<PrefetchedManifestTail>)> {
         let location = self
             .external_manifest_store
             .get_latest_manifest_location(base_path.as_ref())
@@ -1011,7 +1017,7 @@ impl CommitHandler for ExternalManifestCommitHandler {
         version: u64,
         object_store: &ObjectStore,
         fetch_tail: bool,
-    ) -> Result<(ManifestLocation, Option<Bytes>)> {
+    ) -> Result<(ManifestLocation, Option<PrefetchedManifestTail>)> {
         if !fetch_tail {
             let location = self
                 .resolve_version_location(base_path, version, &object_store.inner)

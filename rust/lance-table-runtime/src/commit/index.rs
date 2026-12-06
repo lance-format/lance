@@ -112,48 +112,52 @@ impl Table {
             };
         }
 
-        // 2. Check index_listing_cache() first so post-clear() manual inserts always win.
+        // 2. Check snapshot-retained loaded_index_metadata eligibility first.
+        // We only probe `index_listing_cache()` via `get_with_key` when a live
+        // retained listing is available (so manual cache overwrites still win).
+        // When no retained listing is available (including right after `clear()`),
+        // fall straight through to `get_or_insert_with_key` so concurrent
+        // callers singleflight and record a single cache miss.
         let listing_cache = self.index_listing_cache();
         let key = self.index_metadata_key();
-        if let Some(cache) = &listing_cache
-            && let Some(cached) = cache.get_with_key(&key).await
-        {
-            return Ok(cached);
-        }
-
-        // 3. Check snapshot-retained loaded_index_metadata when eligible.
         let is_same_manifest = self.state.is_same_manifest(&self.manifest);
         let current_backend_epoch = self.index_cache().backend_clear_epoch();
         let current_wrapper_epoch = self.index_cache().wrapper_clear_epoch();
         let current_store_ptr = Arc::as_ptr(&self.state.object_store) as usize;
-        if is_same_manifest
-            && !self.state.is_manifest_view()
-            && let Some(backend_epoch) = current_backend_epoch
-        {
-            let retained = {
-                let guard = self
-                    .state
-                    .loaded_index_metadata
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                guard.as_ref().and_then(|stored| {
-                    (stored.backend_epoch == backend_epoch
-                        && stored.wrapper_epoch == current_wrapper_epoch
-                        && stored.store_ptr == current_store_ptr)
-                        .then(|| stored.indices.clone())
-                })
-            };
-            if let Some(indices) = retained {
-                if self.manifest.branch.is_some() {
-                    self.view().ensure_branch_exists().await?;
-                }
-                return Ok(indices);
-            }
-        }
-
-        // 4. Read from storage, run post-read branch check, observe, and cache.
         let can_retain_snapshot =
             is_same_manifest && !self.state.is_manifest_view() && current_backend_epoch.is_some();
+        let retained = if let (true, Some(backend_epoch)) = (
+            is_same_manifest && !self.state.is_manifest_view(),
+            current_backend_epoch,
+        ) {
+            let guard = self
+                .state
+                .loaded_index_metadata
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().and_then(|stored| {
+                (stored.backend_epoch == backend_epoch
+                    && stored.wrapper_epoch == current_wrapper_epoch
+                    && stored.store_ptr == current_store_ptr)
+                    .then(|| stored.indices.clone())
+            })
+        } else {
+            None
+        };
+
+        if let Some(indices) = retained {
+            if let Some(cache) = &listing_cache
+                && let Some(cached) = cache.get_with_key(&key).await
+            {
+                return Ok(cached);
+            }
+            if self.manifest.branch.is_some() {
+                self.view().ensure_branch_exists().await?;
+            }
+            return Ok(indices);
+        }
+
+        // 3. Read from storage, run post-read branch check, observe, and cache.
         if let Some(cache) = listing_cache {
             if cache.capacity_bytes() == Some(0) && can_retain_snapshot {
                 let (indices, verified) = self

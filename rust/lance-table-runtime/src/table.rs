@@ -66,7 +66,7 @@ impl std::fmt::Debug for Table {
 }
 
 #[derive(Clone)]
-pub(crate) struct SnapshotIndexMetadata {
+pub struct SnapshotIndexMetadata {
     pub(crate) wrapper_epoch: u64,
     pub(crate) backend_epoch: u64,
     pub(crate) store_ptr: usize,
