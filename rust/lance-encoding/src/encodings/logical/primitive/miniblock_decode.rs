@@ -1445,17 +1445,26 @@ impl StructuralPageDecoder for MiniBlockDecoder {
                 })?;
             let chunk_bytes = self
                 .value_decompressor
-                .decoded_bytes_from_chunk(&sections.value_buffers, item_range.start, item_count)
+                .decoded_bytes_from_range(&sections.value_buffers, chunk.items_in_chunk, item_range)
                 .ok_or_else(|| {
                     Error::not_supported(
                         "decoded_bytes is not implemented for this value decompressor".to_string(),
                     )
                 })?;
-            // The builder may reserve twice the stored chunk size even if the
-            // selection uses only part of that chunk. The batch planner applies
-            // that factor to this bound.
+            // The builder may reserve twice the stored chunk size even for a partial
+            // selection. Generic offsets grow separately from the value buffer, so
+            // include their allowance before the batch planner doubles this bound.
+            let allocation_bytes = self
+                .value_decompressor
+                .stored_chunk_allocation_overhead(item_count)
+                .and_then(|extra| (chunk.data.len() as u64).checked_add(extra))
+                .ok_or_else(|| {
+                    Error::not_supported(
+                        "decoded_bytes: miniblock allocation bound overflowed u64".to_string(),
+                    )
+                })?;
             total_bytes = total_bytes
-                .checked_add(chunk_bytes.max(chunk.data.len() as u64))
+                .checked_add(chunk_bytes.max(allocation_bytes))
                 .ok_or_else(|| {
                     Error::not_supported(
                         "decoded_bytes: miniblock decoded byte count overflowed u64".to_string(),
@@ -2554,10 +2563,11 @@ mod tests {
     use crate::encodings::physical::block::{
         CompressionConfig, CompressionScheme, GeneralBufferCompressor,
     };
+    use crate::encodings::physical::delta::DeltaEncoder;
     use crate::encodings::physical::fsst::FsstMiniBlockEncoder;
     use crate::encodings::physical::general::GeneralMiniBlockCompressor;
     use crate::encodings::physical::rle::{RleDecompressor, RunLengthWidth};
-    use crate::encodings::physical::value::ValueDecompressor;
+    use crate::encodings::physical::value::{ValueDecompressor, ValueEncoder};
     use crate::format::{EncodingUtils, metadata};
     use crate::repdef::DefinitionInterpretation;
 
@@ -3022,6 +3032,252 @@ mod tests {
                 buffer.capacity()
             );
         }
+    }
+
+    #[rstest]
+    #[case::utf8(DataType::Utf8)]
+    #[case::large_utf8(DataType::LargeUtf8)]
+    #[case::binary(DataType::Binary)]
+    #[case::large_binary(DataType::LargeBinary)]
+    fn test_miniblock_planned_generic_variable_field_bytes(
+        #[case] data_type: DataType,
+        #[values(false, true)] nullable: bool,
+        #[values(false, true)] offset_payload: bool,
+        #[values(&[16][..], &[1, 10, 5][..])] batch_sizes: &[u64],
+    ) {
+        let bits_per_offset = if matches!(data_type, DataType::Utf8 | DataType::Binary) {
+            32
+        } else {
+            64
+        };
+        let mut field = StructuralPrimitiveFieldDecoder::new(
+            &Arc::new(Field::new("value", data_type.clone(), nullable)),
+            true,
+        );
+        let mut expected = Vec::new();
+        for page_idx in 0..2 {
+            let mut chunks = VecDeque::new();
+            let mut value_encoding = None;
+            for chunk_idx in 0..2 {
+                let mut offsets = vec![0_u64];
+                let mut values = Vec::new();
+                let mut defs = Vec::new();
+                for i in 0..4 {
+                    let row = page_idx * 8 + chunk_idx * 4 + i;
+                    let length = if offset_payload { [0, 3, 257, 1][i] } else { 3 };
+                    let value = char::from(b'a' + row as u8).to_string().repeat(length);
+                    let is_null = nullable && row % 3 == 0;
+                    expected.push((!is_null).then_some(value.clone()));
+                    values.extend_from_slice(value.as_bytes());
+                    offsets.push(values.len() as u64);
+                    defs.extend_from_slice(&u16::from(is_null).to_le_bytes());
+                }
+                let (payload, encoding) = if offset_payload {
+                    let data = if bits_per_offset == 32 {
+                        LanceBuffer::reinterpret_vec(
+                            offsets.iter().map(|&v| v as u32).collect::<Vec<_>>(),
+                        )
+                    } else {
+                        LanceBuffer::reinterpret_vec(offsets)
+                    };
+                    DeltaEncoder::new(bits_per_offset, 0, Box::new(ValueEncoder::default()))
+                        .compress(DataBlock::FixedWidth(FixedWidthDataBlock {
+                            data,
+                            bits_per_value: bits_per_offset,
+                            num_values: 5,
+                            block_info: BlockInfo::default(),
+                        }))
+                        .unwrap()
+                } else {
+                    (None, EncodingUtils::range(bits_per_offset, 0, 3))
+                };
+                value_encoding = Some(metadata::Variable {
+                    offsets: Some(Box::new(encoding)),
+                    values: None,
+                });
+                let mut sections = Vec::new();
+                if nullable {
+                    sections.push(LanceBuffer::from(defs));
+                }
+                sections.extend(payload);
+                sections.push(LanceBuffer::from(values));
+                let mut chunk = 4_u16.to_le_bytes().to_vec();
+                for section in &sections {
+                    chunk.extend_from_slice(&(section.len() as u16).to_le_bytes());
+                }
+                for section in sections {
+                    chunk.resize(chunk.len().next_multiple_of(MINIBLOCK_ALIGNMENT), 0);
+                    chunk.extend_from_slice(&section);
+                }
+                chunk.resize(chunk.len().next_multiple_of(MINIBLOCK_ALIGNMENT), 0);
+                chunks.push_back(LoadedChunk {
+                    byte_range: 0..chunk.len() as u64,
+                    data: LanceBuffer::from(chunk),
+                    items_in_chunk: 4,
+                    chunk_idx,
+                });
+            }
+            let page = MiniBlockDecoder {
+                structural_projection: None,
+                rep_decompressor: None,
+                def_decompressor: nullable.then(|| {
+                    Arc::new(ValueDecompressor::from_flat(&metadata::Flat {
+                        bits_per_value: 16,
+                        data: None,
+                    })) as Arc<dyn BlockDecompressor>
+                }),
+                value_decompressor: Arc::new(
+                    BinaryMiniBlockDecompressor::from_variable(&value_encoding.unwrap()).unwrap(),
+                ),
+                def_meaning: Arc::from([if nullable {
+                    DefinitionInterpretation::NullableItem
+                } else {
+                    DefinitionInterpretation::AllValidItem
+                }]),
+                instructions: chunks
+                    .iter()
+                    .map(|chunk| ChunkInstructions {
+                        chunk_idx: chunk.chunk_idx,
+                        preamble: PreambleAction::Absent,
+                        rows_to_skip: 0,
+                        rows_to_take: 4,
+                        take_trailer: false,
+                    })
+                    .collect(),
+                loaded_chunks: chunks,
+                offset_in_current_chunk: 0,
+                num_rows: 8,
+                num_buffers: 1 + u64::from(offset_payload),
+                dictionary: None,
+                dictionary_max_value_size: Default::default(),
+                has_large_chunk: false,
+            };
+            field
+                .accept_page(LoadedPageShard {
+                    decoder: Box::new(page),
+                    path: VecDeque::new(),
+                })
+                .unwrap();
+        }
+
+        let mut start = 0;
+        for &count in batch_sizes {
+            assert_eq!(field.plan_decoded_bytes(0).unwrap(), [0; 8]);
+            let planned = field.plan_decoded_bytes(16 - start).unwrap();
+            assert_eq!(field.plan_decoded_bytes(16 - start).unwrap(), planned);
+            let decoded = field.drain(count).unwrap().decode().unwrap();
+            let end = start + count;
+            let expected_array = arrow_cast::cast(
+                &StringArray::from(expected[start as usize..end as usize].to_vec()),
+                &data_type,
+            )
+            .unwrap();
+            assert_eq!(decoded.array.as_ref(), expected_array.as_ref());
+            let data = decoded.array.to_data();
+            let actual_bytes = data
+                .buffers()
+                .iter()
+                .map(|buffer| buffer.len() as u64)
+                .sum::<u64>()
+                + data
+                    .nulls()
+                    .map_or(0, |nulls| nulls.len().div_ceil(8) as u64);
+            let candidate = CANDIDATE_BATCH_SIZES
+                .iter()
+                .position(|&n| u64::from(n) >= count)
+                .unwrap();
+            assert!(planned[candidate] >= actual_bytes);
+            start = end;
+        }
+        assert_eq!(start, 16);
+        assert_eq!(field.plan_decoded_bytes(0).unwrap(), [0; 8]);
+    }
+
+    #[rstest]
+    fn test_miniblock_planned_generic_variable_retained_capacity(
+        #[values(4, 64, 256)] rows_per_chunk: u64,
+        #[values(32, 64)] bits_per_offset: u64,
+    ) {
+        let data_type = if bits_per_offset == 32 {
+            DataType::Utf8
+        } else {
+            DataType::LargeUtf8
+        };
+        let value_length = 256;
+        let has_large_chunk = rows_per_chunk * value_length as u64 > u64::from(u16::MAX);
+        let chunks: VecDeque<_> = (0..2)
+            .map(|chunk_idx| {
+                let data = miniblock_chunk(
+                    &vec![b'a' + chunk_idx as u8; rows_per_chunk as usize * value_length],
+                    has_large_chunk,
+                );
+                LoadedChunk {
+                    byte_range: 0..data.len() as u64,
+                    data,
+                    items_in_chunk: rows_per_chunk,
+                    chunk_idx,
+                }
+            })
+            .collect();
+        let page = MiniBlockDecoder {
+            structural_projection: None,
+            rep_decompressor: None,
+            def_decompressor: None,
+            value_decompressor: Arc::new(
+                BinaryMiniBlockDecompressor::from_variable(&metadata::Variable {
+                    offsets: Some(Box::new(EncodingUtils::range(
+                        bits_per_offset,
+                        0,
+                        value_length as u64,
+                    ))),
+                    values: None,
+                })
+                .unwrap(),
+            ),
+            def_meaning: Arc::from([DefinitionInterpretation::AllValidItem]),
+            instructions: chunks
+                .iter()
+                .map(|chunk| ChunkInstructions {
+                    chunk_idx: chunk.chunk_idx,
+                    preamble: PreambleAction::Absent,
+                    rows_to_skip: 0,
+                    rows_to_take: rows_per_chunk,
+                    take_trailer: false,
+                })
+                .collect(),
+            loaded_chunks: chunks,
+            offset_in_current_chunk: 0,
+            num_rows: rows_per_chunk * 2,
+            num_buffers: 1,
+            dictionary: None,
+            dictionary_max_value_size: Default::default(),
+            has_large_chunk,
+        };
+        let mut field = StructuralPrimitiveFieldDecoder::new(
+            &Arc::new(Field::new("value", data_type, false)),
+            true,
+        );
+        field
+            .accept_page(LoadedPageShard {
+                decoder: Box::new(page),
+                path: VecDeque::new(),
+            })
+            .unwrap();
+        field.drain(1).unwrap().decode().unwrap();
+        let estimates = field.plan_decoded_bytes(rows_per_chunk).unwrap();
+        let decoded = field.drain(rows_per_chunk).unwrap().decode().unwrap();
+        let candidate = CANDIDATE_BATCH_SIZES
+            .iter()
+            .position(|&n| u64::from(n) == rows_per_chunk)
+            .unwrap();
+        // Bound both buffer capacities before the batch planner adds its offsets
+        // and validity margin.
+        let budget = 2 * estimates[candidate];
+        let retained = decoded.array.get_buffer_memory_size() as u64;
+        assert!(
+            retained <= budget,
+            "retained {retained} bytes, budget {budget}"
+        );
     }
 
     #[cfg(feature = "zstd")]
