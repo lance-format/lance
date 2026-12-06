@@ -752,6 +752,30 @@ nullable fixed size lists with full-zip encoding the validity buffer is zipped t
 The good news is that fixed size lists are entirely a structural encoding concern. Compression techniques are
 free to pretend that the fixed-size list data type does not exist.
 
+### Union
+
+Starting with Lance 2.3, Arrow unions are stored as a non-nullable struct whose first child is a non-nullable
+`int8` column of type ids, followed by one child per variant in the union's field order. Every variant is
+nullable in this struct and has one value per row, whichever variant the row selects:
+
+```text
+Union<a: A, b: B>          Struct<type_ids: int8, a: A, b: B>
+  type ids [0, 1, 0]  -->    type_ids [0, 1, 0]
+                             a        [a0, ?, a2]
+                             b        [?, b1, ?]
+```
+
+The type ids column is the union field's own column. The variant columns follow it, so a union occupies one
+column more than its variants.
+
+A sparse union is stored as-is, so its unselected values (`?` above) are preserved. A dense union is scattered
+into this shape on write: row `i` of the variant selected by row `i` holds the value at the row's offset, and
+every other variant is null in row `i`. On read, each dense variant keeps only the rows that select it, in row
+order, and the offset of each row is the number of earlier rows that select the same variant.
+
+The union itself has no validity. When a parent of the union is null, that row is null in the variant the row
+selects. Readers return a union with the mode and type ids of its logical type.
+
 ## Compression
 
 Generic block compression (including Range, MonotonicDelta, block dictionary compositions and generic
