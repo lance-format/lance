@@ -93,6 +93,10 @@ impl TryFrom<&DataType> for JsonDataType {
                     length: Some(*len as usize),
                 });
             }
+            // Lance table LogicalType normalizes views to `string`/`binary`, so
+            // encode them explicitly here to preserve the Arrow layout on round-trip.
+            DataType::Utf8View => ("string_view".to_string(), None),
+            DataType::BinaryView => ("binary_view".to_string(), None),
             DataType::Struct(fields) => {
                 let fields = fields
                     .iter()
@@ -181,6 +185,8 @@ impl TryFrom<&JsonDataType> for DataType {
                     _ => unreachable!(),
                 }
             }
+            "string_view" => Ok(Self::Utf8View),
+            "binary_view" => Ok(Self::BinaryView),
             "fixed_size_binary" => {
                 let length = value.length.ok_or_else(|| {
                     Error::arrow(
@@ -333,6 +339,7 @@ mod test {
     use super::*;
 
     use arrow_schema::TimeUnit;
+    use lance_arrow::{ARROW_EXT_META_KEY, ARROW_EXT_NAME_KEY};
     use serde_json::{Value, json};
 
     fn assert_type_json_str(dt: DataType, val: Value) {
@@ -366,8 +373,10 @@ mod test {
         assert_primitive_types(DataType::Float64, "double");
         assert_primitive_types(DataType::Utf8, "string");
         assert_primitive_types(DataType::LargeUtf8, "large_string");
+        assert_primitive_types(DataType::Utf8View, "string_view");
         assert_primitive_types(DataType::Binary, "binary");
         assert_primitive_types(DataType::LargeBinary, "large_binary");
+        assert_primitive_types(DataType::BinaryView, "binary_view");
         assert_primitive_types(DataType::Date32, "date32:day");
         assert_primitive_types(DataType::Date64, "date64:ms");
         assert_primitive_types(DataType::Time32(TimeUnit::Second), "time32:s");
@@ -596,5 +605,104 @@ mod test {
 
         assert_eq!(actual.field(0).metadata(), &field1_metadata);
         assert_eq!(actual.field(1).metadata(), &HashMap::new());
+    }
+
+    #[test]
+    fn test_view_types_schema_roundtrip() {
+        let ext_meta = |name: &str, meta: &str| {
+            HashMap::from([
+                (ARROW_EXT_NAME_KEY.to_string(), name.to_string()),
+                (ARROW_EXT_META_KEY.to_string(), meta.to_string()),
+            ])
+        };
+
+        let mut text_meta = ext_meta("example.text", r#"{"lang":"en"}"#);
+        text_meta.insert("custom_key".to_string(), "custom_val".to_string());
+        let bin_meta = ext_meta("example.blob", "v1");
+        let list_item_meta = ext_meta("example.item", "list");
+        let large_list_item_meta = HashMap::from([("ll_key".to_string(), "ll_val".to_string())]);
+        let fixed_list_item_meta = HashMap::from([("fl_key".to_string(), "fl_val".to_string())]);
+        let struct_text_meta = ext_meta("example.nested_text", "s1");
+        let struct_bin_meta = HashMap::from([("sb_key".to_string(), "sb_val".to_string())]);
+        let schema_meta = HashMap::from([("schema_key".to_string(), "schema_val".to_string())]);
+
+        let schema = Schema::new_with_metadata(
+            vec![
+                Field::new("text_view", DataType::Utf8View, false).with_metadata(text_meta.clone()),
+                Field::new("bin_view", DataType::BinaryView, true).with_metadata(bin_meta.clone()),
+                Field::new(
+                    "list_view",
+                    DataType::List(Arc::new(
+                        Field::new("item", DataType::Utf8View, false)
+                            .with_metadata(list_item_meta.clone()),
+                    )),
+                    true,
+                ),
+                Field::new(
+                    "large_list_view",
+                    DataType::LargeList(Arc::new(
+                        Field::new("item", DataType::BinaryView, true)
+                            .with_metadata(large_list_item_meta.clone()),
+                    )),
+                    false,
+                ),
+                Field::new(
+                    "fixed_list_view",
+                    DataType::FixedSizeList(
+                        Arc::new(
+                            Field::new("item", DataType::Utf8View, false)
+                                .with_metadata(fixed_list_item_meta.clone()),
+                        ),
+                        3,
+                    ),
+                    true,
+                ),
+                Field::new(
+                    "nested_struct",
+                    DataType::Struct(
+                        vec![
+                            Field::new("s_text", DataType::Utf8View, true)
+                                .with_metadata(struct_text_meta.clone()),
+                            Field::new("s_bin", DataType::BinaryView, false)
+                                .with_metadata(struct_bin_meta.clone()),
+                        ]
+                        .into(),
+                    ),
+                    false,
+                ),
+            ],
+            schema_meta.clone(),
+        );
+
+        let json_str = schema.to_json().unwrap();
+        let json_val: Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(json_val["fields"][0]["type"]["type"], "string_view");
+        assert_eq!(json_val["fields"][1]["type"]["type"], "binary_view");
+        assert_eq!(
+            json_val["fields"][2]["type"]["fields"][0]["type"]["type"],
+            "string_view"
+        );
+        assert_eq!(
+            json_val["fields"][3]["type"]["fields"][0]["type"]["type"],
+            "binary_view"
+        );
+        assert_eq!(
+            json_val["fields"][4]["type"]["fields"][0]["type"]["type"],
+            "string_view"
+        );
+        assert_eq!(
+            json_val["fields"][5]["type"]["fields"][0]["type"]["type"],
+            "string_view"
+        );
+        assert_eq!(
+            json_val["fields"][5]["type"]["fields"][1]["type"]["type"],
+            "binary_view"
+        );
+
+        let roundtrip = Schema::from_json(&json_str).unwrap();
+        assert_eq!(roundtrip, schema);
+        assert_eq!(roundtrip.metadata, schema_meta);
+        assert_eq!(roundtrip.field(0).metadata(), &text_meta);
+        assert_eq!(roundtrip.field(1).metadata(), &bin_meta);
     }
 }
