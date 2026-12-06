@@ -1144,6 +1144,36 @@ def test_invalid_subvectors(tmp_path):
         )
 
 
+@pytest.mark.parametrize(
+    "param",
+    ["num_partitions", "num_sub_vectors", "num_bits", "sample_rate", "max_iters"],
+)
+@pytest.mark.parametrize("value", [-1, 2**128])
+def test_create_index_rejects_out_of_range_params(tmp_path, param, value):
+    dataset = lance.write_dataset(create_table(nvec=100, ndim=16), tmp_path)
+    params = dict(num_partitions=2, num_sub_vectors=2)
+    params[param] = value
+    # Python checks num_sub_vectors against the dimension before Rust reads it,
+    # so match only the option name and the value.
+    with pytest.raises(ValueError, match=f"{param}.*{value}"):
+        dataset.create_index("vector", index_type="IVF_PQ", **params)
+
+
+@pytest.mark.parametrize("value,error", [(256, ValueError), ("invalid", TypeError)])
+def test_create_index_num_bits_validation(tmp_path, value, error):
+    # 256 is one past the u8 limit; a wrong type still raises TypeError.
+    dataset = lance.write_dataset(create_table(nvec=100, ndim=16), tmp_path)
+    message = f"^num_bits is out of range: {value}$" if error is ValueError else None
+    with pytest.raises(error, match=message):
+        dataset.create_index(
+            "vector",
+            index_type="IVF_PQ",
+            num_partitions=2,
+            num_sub_vectors=2,
+            num_bits=value,
+        )
+
+
 @pytest.mark.cuda
 def test_invalid_subvectors_cuda(tmp_path):
     tbl = create_table()

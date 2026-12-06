@@ -5118,6 +5118,23 @@ impl Dataset {
     }
 }
 
+/// Extract `value`, raising `ValueError` naming `key` instead of
+/// `OverflowError` when an integer is out of range for the target type
+/// (e.g. a negative value for an unsigned option).
+pub(crate) fn extract_in_range<'py, T: FromPyObjectOwned<'py>>(
+    key: &str,
+    value: &Bound<'py, PyAny>,
+) -> PyResult<T> {
+    value.extract::<T>().map_err(|err| {
+        let err: PyErr = err.into();
+        if err.is_instance_of::<PyOverflowError>(value.py()) {
+            PyValueError::new_err(format!("{key} is out of range: {value}"))
+        } else {
+            err
+        }
+    })
+}
+
 // Gets a value from the dictionary and attempts to extract it to
 // the desired type.  If the value is None then it treats it as if
 // it were never present in the dictionary.  If the value is not
@@ -5133,14 +5150,7 @@ fn get_dict_opt<'py, D: FromPyObjectOwned<'py>>(
             if v.is_none() {
                 None
             } else {
-                Some(v.extract::<D>().map_err(|err| {
-                    let err: PyErr = err.into();
-                    if err.is_instance_of::<PyOverflowError>(dict.py()) {
-                        PyValueError::new_err(format!("{key} is out of range: {v}"))
-                    } else {
-                        err
-                    }
-                }))
+                Some(extract_in_range::<D>(key, &v))
             }
         })
         .transpose()
@@ -5170,26 +5180,33 @@ fn prepare_vector_index_params(
 
         // Parse sample rate
         if let Some(sample_rate) = kwargs.get_item("sample_rate")? {
-            let sample_rate: usize = sample_rate.extract()?;
+            let sample_rate: usize = extract_in_range("sample_rate", &sample_rate)?;
             ivf_params.sample_rate = sample_rate;
             pq_params.sample_rate = sample_rate;
             sq_params.sample_rate = sample_rate;
         }
 
         if let Some(max_iters) = kwargs.get_item("max_iters")? {
-            let max_iters: usize = max_iters.extract()?;
+            let max_iters: usize = extract_in_range("max_iters", &max_iters)?;
             ivf_params.max_iters = max_iters;
             pq_params.max_iters = max_iters;
         }
 
         if let Some(streaming_sample_rate) = kwargs.get_item("streaming_sample_rate")? {
-            ivf_params.streaming_sample_rate = Some(streaming_sample_rate.extract()?);
+            ivf_params.streaming_sample_rate = Some(extract_in_range(
+                "streaming_sample_rate",
+                &streaming_sample_rate,
+            )?);
         }
         if let Some(streaming_coreset_rate) = kwargs.get_item("streaming_coreset_rate")? {
-            ivf_params.streaming_coreset_rate = Some(streaming_coreset_rate.extract()?);
+            ivf_params.streaming_coreset_rate = Some(extract_in_range(
+                "streaming_coreset_rate",
+                &streaming_coreset_rate,
+            )?);
         }
         if let Some(streaming_refine_passes) = kwargs.get_item("streaming_refine_passes")? {
-            ivf_params.streaming_refine_passes = streaming_refine_passes.extract()?;
+            ivf_params.streaming_refine_passes =
+                extract_in_range("streaming_refine_passes", &streaming_refine_passes)?;
         }
         if let Some(kmeans_algorithm) = kwargs.get_item("kmeans_algorithm")? {
             let kmeans_algorithm: String = kmeans_algorithm.extract()?;
@@ -5208,15 +5225,16 @@ fn prepare_vector_index_params(
 
         // Parse IVF params
         if let Some(n) = kwargs.get_item("num_partitions")? {
-            ivf_params.num_partitions = Some(n.extract()?)
+            ivf_params.num_partitions = Some(extract_in_range("num_partitions", &n)?)
         };
 
         if let Some(n) = kwargs.get_item("target_partition_size")? {
-            ivf_params.target_partition_size = Some(n.extract()?)
+            ivf_params.target_partition_size = Some(extract_in_range("target_partition_size", &n)?)
         };
 
         if let Some(n) = kwargs.get_item("shuffle_partition_concurrency")? {
-            ivf_params.shuffle_partition_concurrency = n.extract()?
+            ivf_params.shuffle_partition_concurrency =
+                extract_in_range("shuffle_partition_concurrency", &n)?
         };
 
         if let Some(c) = kwargs.get_item("ivf_centroids")? {
@@ -5292,26 +5310,26 @@ fn prepare_vector_index_params(
 
         // Parse HNSW params
         if let Some(max_level) = kwargs.get_item("max_level")? {
-            hnsw_params.max_level = max_level.extract()?;
+            hnsw_params.max_level = extract_in_range("max_level", &max_level)?;
         }
 
         if let Some(m) = kwargs.get_item("m")? {
-            hnsw_params.m = m.extract()?;
+            hnsw_params.m = extract_in_range("m", &m)?;
         }
 
         if let Some(ef_c) = kwargs.get_item("ef_construction")? {
-            hnsw_params.ef_construction = ef_c.extract()?;
+            hnsw_params.ef_construction = extract_in_range("ef_construction", &ef_c)?;
         }
 
         // Parse PQ/RQ params
         if let Some(n) = kwargs.get_item("num_bits")? {
-            let num_bits: u8 = n.extract()?;
+            let num_bits: u8 = extract_in_range("num_bits", &n)?;
             pq_params.num_bits = num_bits as usize;
             rq_params.num_bits = num_bits;
         };
 
         if let Some(n) = kwargs.get_item("num_sub_vectors")? {
-            pq_params.num_sub_vectors = n.extract()?
+            pq_params.num_sub_vectors = extract_in_range("num_sub_vectors", &n)?
         };
 
         if let Some(c) = kwargs.get_item("pq_codebook")? {
