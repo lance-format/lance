@@ -1928,6 +1928,7 @@ fn fsl_child_bitmap_bytes(data_type: &arrow_schema::DataType, rows: u64) -> u64 
 #[derive(Debug)]
 pub struct StructuralPrimitiveFieldDecoder {
     field: Arc<ArrowField>,
+    has_nullable_ancestor: bool,
     page_decoders: VecDeque<Box<dyn StructuralPageDecoder>>,
     should_validate: bool,
     rows_drained_in_current: u64,
@@ -1937,10 +1938,16 @@ impl StructuralPrimitiveFieldDecoder {
     pub fn new(field: &Arc<ArrowField>, should_validate: bool) -> Self {
         Self {
             field: field.clone(),
+            has_nullable_ancestor: false,
             page_decoders: VecDeque::new(),
             should_validate,
             rows_drained_in_current: 0,
         }
+    }
+
+    pub(crate) fn with_nullable_ancestor(mut self, has_nullable_ancestor: bool) -> Self {
+        self.has_nullable_ancestor = has_nullable_ancestor;
+        self
     }
 
     fn decoded_bytes_for_rows(&self, rows: u64) -> lance_core::Result<u64> {
@@ -2046,7 +2053,9 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
     fn plan_decoded_bytes(&self, rows_remaining: u64) -> lance_core::Result<[u64; 8]> {
         use crate::decoder::CANDIDATE_BATCH_SIZES;
         let data_type = self.field.data_type();
-        let is_nullable = self.field.is_nullable();
+        // Struct encoding pushes parent nulls into children without changing
+        // their schema, so a non-nullable field can still restore a bitmap.
+        let is_nullable = self.field.is_nullable() || self.has_nullable_ancestor;
 
         // Fixed-width: exact from type metadata, no page inspection needed.
         if let Some(byte_width) = data_type.byte_width_opt() {
