@@ -2539,6 +2539,167 @@ async fn test_tag_checkout_branch_replacement_dictionary(
 }
 
 #[rstest]
+#[case::etag_full_tail(true, 65536, false)]
+#[case::etag_partial_tail(true, 128, false)]
+#[case::tokenless_partial_tail(false, 128, false)]
+#[case::replace_after_opening_spill(false, 4096, true)]
+#[tokio::test]
+async fn test_explicit_version_open_replacement_dictionary(
+    #[case] etag: bool,
+    #[case] block_size: usize,
+    #[case] replace_after_opening_spill: bool,
+) {
+    let dir = TempDir::default();
+    let prefix = if cfg!(windows) { "/" } else { "" };
+    let uri = format!("file-object-store://{prefix}{}", dir.path_str());
+    let repeats = if replace_after_opening_spill { 4096 } else { 1 };
+    let original_value = "before".repeat(repeats);
+    let column: Int8DictionaryArray = std::iter::once(Some(original_value.as_str())).collect();
+    let batch =
+        RecordBatch::try_from_iter([("word", Arc::new(column) as arrow_array::ArrayRef)]).unwrap();
+    let schema = batch.schema();
+    let root = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        &uri,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::Legacy),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let path = root.manifest_location().path.clone();
+    let replacement = root.table_state.base.clone().join("replacement.manifest");
+    let mut manifest = root.manifest().clone();
+    manifest
+        .schema
+        .metadata
+        .insert("publication".into(), "after!".into());
+    manifest.schema.fields[0]
+        .dictionary
+        .as_mut()
+        .unwrap()
+        .values = Some(Arc::new(StringArray::from(vec!["after!".repeat(repeats)])));
+    lance_table::io::commit::write_manifest_file_to_path(
+        &root.table_state.object_store,
+        &mut manifest,
+        None,
+        &replacement,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let spill_replacement = replace_after_opening_spill.then(|| {
+        Arc::new(SpillManifestReplacement {
+            path: path.clone(),
+            staged_file: to_local_path(&replacement),
+            full_reads: AtomicUsize::new(0),
+            reads_after_replacement: AtomicUsize::new(0),
+        })
+    });
+    let reads = AtomicUsize::new(0);
+    let mut policy = ProxyObjectStorePolicy::new();
+    let target_path = path.clone();
+    policy.set_obj_meta_policy(
+        "manifest_meta",
+        Arc::new(move |method, mut meta| {
+            if (method == "head" || method == "get_opts") && meta.location == target_path && !etag {
+                meta.e_tag = None;
+            }
+            Ok(meta)
+        }),
+    );
+    policy.set_before_policy(
+        "replace_after_suffix_get",
+        Arc::new(move |method, target| {
+            if method == "get_opts"
+                && target == &path
+                && reads.fetch_add(1, AtomicOrdering::SeqCst) == 1
+                && std::path::Path::new(&to_local_path(&replacement)).exists()
+            {
+                std::fs::rename(to_local_path(&replacement), to_local_path(&path))?;
+            }
+            Ok(())
+        }),
+    );
+
+    let wrapper: Arc<dyn lance_io::object_store::WrappingObjectStore> =
+        if let Some(replacement) = &spill_replacement {
+            Arc::new(ManifestReadProbe {
+                omit_listing_etag: true,
+                omit_body_etag: true,
+                spill_replacement: Some(replacement.clone()),
+                ..Default::default()
+            })
+        } else {
+            Arc::new(BranchTagReadPolicy(Arc::new(Mutex::new(policy))))
+        };
+    let session = Arc::new(crate::session::Session::default());
+    let opened = DatasetBuilder::from_uri(&uri)
+        .with_session(session)
+        .with_version(1)
+        .with_store_params(ObjectStoreParams {
+            block_size: Some(block_size),
+            object_store_wrapper: Some(wrapper),
+            ..Default::default()
+        })
+        .load()
+        .await;
+
+    match opened {
+        Ok(snapshot) => {
+            let schema = snapshot.schema();
+            let expected = schema
+                .metadata
+                .get("publication")
+                .map_or("before", String::as_str);
+            let values = schema.fields[0]
+                .dictionary
+                .as_ref()
+                .unwrap()
+                .values
+                .as_ref()
+                .unwrap();
+            if let Some(replacement) = &spill_replacement {
+                assert_eq!(replacement.full_reads.load(AtomicOrdering::SeqCst), 1);
+                assert!(!std::path::Path::new(&replacement.staged_file).exists());
+                assert_eq!(
+                    replacement
+                        .reads_after_replacement
+                        .load(AtomicOrdering::SeqCst),
+                    0
+                );
+                assert_eq!(expected, "before");
+                assert_eq!(values.as_string::<i32>().value(0), original_value);
+                return;
+            }
+            assert_eq!(
+                values.as_string::<i32>().value(0),
+                expected,
+                "dictionary values must match schema generation (never mix A and B)"
+            );
+            if etag && block_size == 65536 {
+                assert_eq!(
+                    expected, "before",
+                    "full-tail suffix GET must decode dictionary from in-memory tail without reopening"
+                );
+            }
+        }
+        Err(err) => {
+            assert!(
+                etag && block_size == 128,
+                "unexpected error for etag={etag}, block_size={block_size}: {err}"
+            );
+            assert!(
+                matches!(err, Error::RefConflict { .. }),
+                "expected RefConflict on dictionary generation mismatch, got {err:?}"
+            );
+        }
+    }
+}
+
+#[rstest]
 #[case::tokenless_tail(false, 32, false)]
 #[case::tokenless_stream(false, 8192, false)]
 #[case::conditional(true, 8192, false)]
@@ -5872,6 +6033,7 @@ struct ManifestReadProbe {
     omit_listing_etag: bool,
     omit_body_etag: bool,
     replacement: Option<Arc<ManifestReplacement>>,
+    spill_replacement: Option<Arc<SpillManifestReplacement>>,
     interrupt_if_match: Arc<AtomicBool>,
     in_flight: Arc<AtomicUsize>,
     peak_in_flight: Arc<AtomicUsize>,
@@ -5886,6 +6048,7 @@ impl lance_io::object_store::WrappingObjectStore for ManifestReadProbe {
             omit_listing_etag: self.omit_listing_etag,
             omit_body_etag: self.omit_body_etag,
             replacement: self.replacement.clone(),
+            spill_replacement: self.spill_replacement.clone(),
             interrupt_if_match: self.interrupt_if_match.clone(),
             in_flight: self.in_flight.clone(),
             peak_in_flight: self.peak_in_flight.clone(),
@@ -5911,12 +6074,21 @@ struct ManifestReplacement {
 }
 
 #[derive(Debug)]
+struct SpillManifestReplacement {
+    path: Path,
+    staged_file: String,
+    full_reads: AtomicUsize,
+    reads_after_replacement: AtomicUsize,
+}
+
+#[derive(Debug)]
 struct ManifestReadProbeStore {
     inner: Arc<dyn OSObjectStore>,
     reject_if_match: bool,
     omit_listing_etag: bool,
     omit_body_etag: bool,
     replacement: Option<Arc<ManifestReplacement>>,
+    spill_replacement: Option<Arc<SpillManifestReplacement>>,
     interrupt_if_match: Arc<AtomicBool>,
     in_flight: Arc<AtomicUsize>,
     peak_in_flight: Arc<AtomicUsize>,
@@ -5951,6 +6123,14 @@ impl OSObjectStore for ManifestReadProbeStore {
     async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
         if !path.as_ref().contains("_versions/") {
             return self.inner.get_opts(path, options).await;
+        }
+        let spill_replacement = self.spill_replacement.as_ref().filter(|r| &r.path == path);
+        if let Some(replacement) = spill_replacement
+            && replacement.full_reads.load(AtomicOrdering::SeqCst) > 0
+        {
+            replacement
+                .reads_after_replacement
+                .fetch_add(1, AtomicOrdering::SeqCst);
         }
         if self.reject_if_match && options.if_match.is_some() {
             return Err(object_store::Error::NotSupported {
@@ -5990,12 +6170,24 @@ impl OSObjectStore for ManifestReadProbeStore {
         } else {
             self.omit_body_etag
         };
-        let result = self.inner.get_opts(path, options).await.map(|mut result| {
-            if omit_etag {
-                result.meta.e_tag = None;
-            }
-            result
-        });
+        let full_get = !options.head && options.range.is_none();
+        let result = self
+            .inner
+            .get_opts(path, options)
+            .await
+            .and_then(|mut result| {
+                if omit_etag {
+                    result.meta.e_tag = None;
+                }
+                if full_get
+                    && let Some(replacement) = spill_replacement
+                    && replacement.full_reads.fetch_add(1, AtomicOrdering::SeqCst) == 0
+                {
+                    std::fs::rename(&replacement.staged_file, to_local_path(path))
+                        .map_err(Error::from)?;
+                }
+                Ok(result)
+            });
         self.in_flight.fetch_sub(1, AtomicOrdering::SeqCst);
         result
     }

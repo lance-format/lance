@@ -1824,7 +1824,7 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
 
     #[doc(hidden)]
     pub async fn try_new_with_remapper(
-        reader: FileReader,
+        mut reader: FileReader,
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
     ) -> Result<Self> {
         let schema = reader.schema();
@@ -1878,6 +1878,9 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
         if let Some(bytes) = quantizer_bytes {
             metadata.parse_buffer(bytes)?;
         }
+        // All open-time global buffers (IVF + optional quantizer codebook) have
+        // been decoded; drop retained raw tail copies from the live reader.
+        reader.clear_retained_global_buffers();
         let quantizer = if Q::retain_quantizer_for_partition_storage() {
             Some(Q::from_metadata(&metadata, distance_type)?)
         } else {

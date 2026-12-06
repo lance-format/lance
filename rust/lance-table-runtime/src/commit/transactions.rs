@@ -284,7 +284,7 @@ async fn read_bound_indices(
         return Ok(None);
     }
     if let Some(indices) = sections.indices.take() {
-        return Ok(Some(Arc::new(indices)));
+        return Ok(Some(indices));
     }
     let Some(position) = sections.manifest.index_section else {
         return Ok(None);

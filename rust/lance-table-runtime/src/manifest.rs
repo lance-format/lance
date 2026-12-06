@@ -4,6 +4,7 @@
 use std::{borrow::Cow, sync::Arc};
 
 use byteorder::{ByteOrder, LittleEndian};
+use bytes::{Bytes, BytesMut};
 use futures::TryStreamExt;
 use lance_core::{Error, Result, box_error};
 use lance_file::version::ConcreteFileVersion;
@@ -18,8 +19,12 @@ use lance_table::format::{
     IndexMetadata, MAGIC, Manifest, pb, populate_manifest_schema_dictionaries,
     storage_contract::check_manifest_storage_version,
 };
-use lance_table::io::{commit::ManifestLocation, manifest::read_manifest_with_size};
+use lance_table::io::{
+    commit::{ManifestLocation, ManifestSuffixRead, PrefetchedManifestTail, read_manifest_suffix},
+    manifest::read_manifest_with_size,
+};
 use lance_table::transaction::Transaction;
+use object_store::{GetOptions, GetRange, ObjectMeta};
 use prost::Message;
 use sha2::{Digest, Sha256};
 
@@ -43,8 +48,14 @@ pub fn decode_index_metadata(
 }
 
 #[derive(Clone, Copy)]
+enum OrdinaryManifestRead<'a> {
+    Storage,
+    PrefetchedTail(PrefetchedManifestTail),
+    SpillReader(&'a dyn Reader),
+}
+
 enum ManifestRead<'a> {
-    Ordinary,
+    Ordinary(OrdinaryManifestRead<'a>),
     Tagged(Option<&'a dyn Reader>),
     CatchUp {
         reader: &'a dyn Reader,
@@ -55,8 +66,245 @@ enum ManifestRead<'a> {
 pub struct ManifestSections {
     pub manifest: Manifest,
     pub transaction: Option<Arc<Transaction>>,
-    pub indices: Option<Vec<IndexMetadata>>,
+    pub indices: Option<Arc<Vec<IndexMetadata>>>,
     tagged: Option<TaggedManifest>,
+}
+
+async fn collect_byte_stream(
+    mut stream: lance_io::traits::ByteStream,
+) -> object_store::Result<Bytes> {
+    let Some(first) = stream.try_next().await? else {
+        return Ok(Bytes::new());
+    };
+    let Some(second) = stream.try_next().await? else {
+        return Ok(first);
+    };
+    let mut buf = BytesMut::with_capacity(first.len() + second.len());
+    buf.extend_from_slice(&first);
+    buf.extend_from_slice(&second);
+    while let Some(chunk) = stream.try_next().await? {
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf.freeze())
+}
+
+fn check_expected_manifest_size(
+    path: &object_store::path::Path,
+    expected_size: Option<u64>,
+    actual_size: u64,
+) -> Result<()> {
+    if let Some(expected) = expected_size
+        && actual_size != expected
+    {
+        return Err(Error::corrupt_file(
+            path.clone(),
+            format!(
+                "manifest {} size {} does not match committed size {}",
+                path, actual_size, expected
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn is_precondition_error(err: &Error) -> bool {
+    match err {
+        Error::RefConflict { .. } => true,
+        Error::IO { source, .. } => source
+            .downcast_ref::<object_store::Error>()
+            .is_some_and(|e| matches!(e, object_store::Error::Precondition { .. })),
+        _ => false,
+    }
+}
+
+fn is_not_supported_error(err: &Error) -> bool {
+    match err {
+        Error::NotSupported { .. } => true,
+        Error::IO { source, .. } => source
+            .downcast_ref::<object_store::Error>()
+            .is_some_and(|e| {
+                matches!(
+                    e,
+                    object_store::Error::NotSupported { .. }
+                        | object_store::Error::NotImplemented { .. }
+                )
+            }),
+        _ => false,
+    }
+}
+
+async fn read_consistent_manifest_from_offset(
+    object_store: &ObjectStore,
+    path: &object_store::path::Path,
+    hint_offset: u64,
+    expected_size: Option<u64>,
+) -> Result<(ObjectMeta, std::ops::Range<u64>, Bytes, usize)> {
+    let mut try_full = false;
+    let first_attempt = object_store
+        .read_object_stream(
+            path,
+            GetOptions {
+                range: Some(GetRange::Offset(hint_offset)),
+                ..Default::default()
+            },
+        )
+        .await;
+    let (meta, range, bytes) = match first_attempt {
+        Ok((meta, range, stream)) => {
+            let bytes = collect_byte_stream(stream).await.map_err(|err| match err {
+                object_store::Error::NotFound { path, source } => {
+                    Error::dataset_not_found(path, source)
+                }
+                other => Error::io(format!("failed to read manifest {}: {}", path, other)),
+            })?;
+            (meta, range, bytes)
+        }
+        Err(
+            object_store::Error::NotSupported { .. } | object_store::Error::NotImplemented { .. },
+        ) => {
+            try_full = true;
+            (
+                ObjectMeta {
+                    location: path.clone(),
+                    last_modified: Default::default(),
+                    size: 0,
+                    e_tag: None,
+                    version: None,
+                },
+                0..0,
+                Bytes::new(),
+            )
+        }
+        Err(object_store::Error::Generic { ref source, .. })
+            if {
+                let msg = source.to_string();
+                msg.contains("416") || msg.contains("InvalidRange") || msg.contains("invalid range")
+            } =>
+        {
+            try_full = true;
+            (
+                ObjectMeta {
+                    location: path.clone(),
+                    last_modified: Default::default(),
+                    size: 0,
+                    e_tag: None,
+                    version: None,
+                },
+                0..0,
+                Bytes::new(),
+            )
+        }
+        Err(object_store::Error::NotFound { path, source }) => {
+            return Err(Error::dataset_not_found(path, source));
+        }
+        Err(err) => {
+            return Err(Error::io(format!(
+                "failed to read manifest {}: {}",
+                path, err
+            )));
+        }
+    };
+
+    if !try_full {
+        check_expected_manifest_size(path, expected_size, meta.size)?;
+        let size = usize::try_from(meta.size).map_err(|_| {
+            Error::invalid_input(format!("manifest size {} exceeds usize::MAX", meta.size))
+        })?;
+        if size < 16 {
+            return Err(Error::corrupt_file(
+                path.clone(),
+                format!("Invalid format: manifest is only {size} bytes (minimum 16)"),
+            ));
+        }
+        if !bytes.ends_with(MAGIC) {
+            return Err(Error::corrupt_file(
+                path.clone(),
+                format!("Invalid format: magic number does not match, manifest is {size} bytes"),
+            ));
+        }
+        let offset = read_metadata_offset(&bytes)?;
+        if offset > size.saturating_sub(20) {
+            return Err(Error::corrupt_file(
+                path.clone(),
+                format!("invalid manifest offset {offset} for {size} bytes"),
+            ));
+        }
+        if range.end == meta.size && (offset as u64) >= range.start {
+            return Ok((meta, range, bytes, offset));
+        }
+    }
+
+    let (meta, range, stream) = object_store
+        .read_object_stream(path, GetOptions::default())
+        .await
+        .map_err(|err| match err {
+            object_store::Error::NotFound { path, source } => {
+                Error::dataset_not_found(path, source)
+            }
+            other => Error::io(format!("failed to read manifest {}: {}", path, other)),
+        })?;
+    let bytes = collect_byte_stream(stream).await.map_err(|err| match err {
+        object_store::Error::NotFound { path, source } => Error::dataset_not_found(path, source),
+        other => Error::io(format!("failed to read manifest {}: {}", path, other)),
+    })?;
+    check_expected_manifest_size(path, expected_size, meta.size)?;
+    let size = usize::try_from(meta.size).map_err(|_| {
+        Error::invalid_input(format!("manifest size {} exceeds usize::MAX", meta.size))
+    })?;
+    if size < 16 {
+        return Err(Error::corrupt_file(
+            path.clone(),
+            format!("Invalid format: manifest is only {size} bytes (minimum 16)"),
+        ));
+    }
+    if !bytes.ends_with(MAGIC) {
+        return Err(Error::corrupt_file(
+            path.clone(),
+            format!("Invalid format: magic number does not match, manifest is {size} bytes"),
+        ));
+    }
+    let offset = read_metadata_offset(&bytes)?;
+    if offset > size.saturating_sub(20) {
+        return Err(Error::corrupt_file(
+            path.clone(),
+            format!("invalid manifest offset {offset} for {size} bytes"),
+        ));
+    }
+    if range.start != 0 || range.end != meta.size || bytes.len() != size {
+        return Err(Error::io(format!(
+            "manifest full read for {} returned {} bytes for size {}",
+            path,
+            bytes.len(),
+            size
+        )));
+    }
+    Ok((meta, range, bytes, offset))
+}
+
+pub async fn read_index_section_conditional(
+    object_store: &ObjectStore,
+    manifest_location: &ManifestLocation,
+    pos: usize,
+) -> Result<Option<pb::IndexSection>> {
+    let (Some(size), Some(etag)) = (manifest_location.size, manifest_location.e_tag.as_deref())
+    else {
+        return Ok(None);
+    };
+    let size = usize::try_from(size)
+        .map_err(|_| Error::invalid_input(format!("manifest size {size} exceeds usize::MAX")))?;
+    let reader =
+        tagged_reader::TaggedReader::conditional(object_store, manifest_location, size, etag);
+    match read_message::<pb::IndexSection>(&reader, pos).await {
+        Ok(section) => Ok(Some(section)),
+        Err(ref err) if is_not_supported_error(err) => Ok(None),
+        Err(ref err) if is_precondition_error(err) => Err(Error::RefConflict {
+            message: format!(
+                "manifest {} changed while reading index section",
+                manifest_location.path
+            ),
+        }),
+        Err(err) => Err(err),
+    }
 }
 
 impl Table {
@@ -68,19 +316,18 @@ impl Table {
         uri: &str,
         session: &TableSession,
     ) -> Result<Manifest> {
+        let mut location = manifest_location.clone();
         Ok(Self::load_manifest_sections(
             object_store,
-            manifest_location,
+            &mut location,
             uri,
             session,
-            ManifestRead::Ordinary,
+            ManifestRead::Ordinary(OrdinaryManifestRead::Storage),
         )
         .await?
         .manifest)
     }
 
-    /// Read catch-up sections with the supplied object generation or snapshot.
-    /// Keep the sections private until the caller validates the transaction.
     pub(crate) async fn load_manifest_from_reader(
         object_store: &ObjectStore,
         location: &ManifestLocation,
@@ -164,16 +411,16 @@ impl Table {
                 .with_key_prefix(&object_store.store_prefix)
                 .with_key_prefix(location.path.as_ref())
         });
-        let key = ManifestKey {
-            version: location.version,
-            e_tag: location.e_tag.as_deref(),
-        };
-        if let (Some(cache), Some(etag)) = (&cache, &location.e_tag)
-            && let Some(manifest) = cache.get_with_key(&key).await
-        {
-            ensure_can_read_manifest(&manifest)?;
-            let transaction = TaggedManifest::with_etag(&manifest, etag);
-            return Ok((manifest, Some(transaction)));
+        if let (Some(cache), Some(etag)) = (&cache, &location.e_tag) {
+            let key = ManifestKey {
+                version: location.version,
+                e_tag: Some(etag.as_str()),
+            };
+            if let Some(manifest) = cache.get_with_key(&key).await {
+                ensure_can_read_manifest(&manifest)?;
+                let transaction = TaggedManifest::with_etag(&manifest, etag);
+                return Ok((manifest, Some(transaction)));
+            }
         }
         let result = Self::load_manifest_sections(
             object_store,
@@ -202,106 +449,92 @@ impl Table {
         let sections = result?;
         let manifest = Arc::new(sections.manifest);
         if let Some(cache) = cache {
+            let key = ManifestKey {
+                version: location.version,
+                e_tag: location.e_tag.as_deref(),
+            };
             cache.insert_with_key(&key, manifest.clone()).await;
+            session.record_cached_manifest_version(uri, location.version);
         }
         Ok((manifest, sections.tagged))
     }
 
     async fn load_manifest_sections(
         object_store: &ObjectStore,
-        manifest_location: &ManifestLocation,
+        manifest_location: &mut ManifestLocation,
         uri: &str,
         session: &TableSession,
         read: ManifestRead<'_>,
     ) -> Result<ManifestSections> {
-        let tagged = matches!(read, ManifestRead::Tagged(_));
-        let catch_up = matches!(read, ManifestRead::CatchUp { .. });
-        let (provided_reader, prefetch_indices) = match read {
-            ManifestRead::Ordinary => (None, true),
-            ManifestRead::Tagged(snapshot) => (snapshot, manifest_location.e_tag.is_some()),
+        let tagged = matches!(&read, ManifestRead::Tagged(_));
+        let catch_up = matches!(&read, ManifestRead::CatchUp { .. });
+        let (prefetched_tail, snapshot_reader, prefetch_indices) = match read {
+            ManifestRead::Ordinary(OrdinaryManifestRead::Storage) => (None, None, true),
+            ManifestRead::Ordinary(OrdinaryManifestRead::PrefetchedTail(tail)) => {
+                (Some(tail), None, true)
+            }
+            ManifestRead::Ordinary(OrdinaryManifestRead::SpillReader(reader)) => {
+                (None, Some(reader), true)
+            }
+            ManifestRead::Tagged(reader) => (None, reader, manifest_location.e_tag.is_some()),
             ManifestRead::CatchUp {
                 reader,
                 prefetch_indices,
-            } => (Some(reader), prefetch_indices),
+            } => (None, Some(reader), prefetch_indices),
         };
-        let storage_reader;
-        let object_reader = if let Some(reader) = provided_reader {
-            reader
-        } else {
-            storage_reader = if let Some(size) = manifest_location.size {
-                object_store
-                    .open_with_size_u64(&manifest_location.path, size)
-                    .await
-            } else {
-                object_store.open(&manifest_location.path).await
-            }
-            .map_err(|e| match &e {
-                Error::NotFound { uri, .. } => Error::dataset_not_found(uri.clone(), box_error(e)),
-                _ => e,
+        let mut storage_reader: Option<Box<dyn Reader>> = None;
+        let expected_size = prefetched_tail.as_ref().and_then(|t| t.expected_size);
+        let (mut manifest_size, mut last_block, from_prefetched_tail) = if let (
+            Some(tail),
+            Some(size),
+            false,
+            None,
+        ) = (
+            prefetched_tail,
+            manifest_location.size,
+            tagged,
+            snapshot_reader,
+        ) {
+            let manifest_size = usize::try_from(size).map_err(|_| {
+                Error::invalid_input(format!("manifest size {size} exceeds usize::MAX"))
             })?;
-            storage_reader.as_ref()
-        };
-
-        let manifest_size = object_reader.size_u64().await.map_err(|err| match err {
-            object_store::Error::NotFound { path, source } => {
-                Error::dataset_not_found(path, source)
+            if manifest_size < 16 {
+                return Err(Error::corrupt_file(
+                    manifest_location.path.clone(),
+                    format!("Invalid format: manifest is only {manifest_size} bytes (minimum 16)"),
+                ));
             }
-            _ => Error::io(format!(
-                "failed to read manifest {}: {}",
-                manifest_location.path, err
-            )),
-        })?;
-        let manifest_size = usize::try_from(manifest_size).map_err(|_| {
-            Error::invalid_input(format!("manifest size {manifest_size} exceeds usize::MAX"))
-        })?;
-        if manifest_size < 16 {
-            if manifest_location.size.is_some() && !catch_up {
-                let manifest_location = ManifestLocation {
-                    size: None,
-                    ..manifest_location.clone()
-                };
-                return Box::pin(Self::load_manifest_sections(
-                    object_store,
-                    &manifest_location,
-                    uri,
-                    session,
-                    read,
-                ))
-                .await;
-            }
-            return Err(Error::corrupt_file(
-                manifest_location.path.clone(),
-                format!("Invalid format: manifest is only {manifest_size} bytes (minimum 16)"),
-            ));
-        }
-
-        let conditional_reader;
-        let object_reader: &dyn Reader = if tagged && let Some(etag) = &manifest_location.e_tag {
-            conditional_reader = tagged_reader::TaggedReader::conditional(
-                object_store,
-                manifest_location,
-                manifest_size,
-                etag,
-            );
-            &conditional_reader
-        } else {
-            object_reader
-        };
-        let mut last_block = read_last_block(object_reader)
-            .await
-            .map_err(|err| match err {
-                err @ (object_store::Error::NotSupported { .. }
-                | object_store::Error::NotImplemented { .. })
-                    if tagged && manifest_location.e_tag.is_some() =>
-                {
-                    Error::not_supported_source(box_error(err))
-                }
-                object_store::Error::Precondition { .. } if tagged => Error::RefConflict {
-                    message: format!(
-                        "manifest {} changed during tag checkout",
-                        manifest_location.path
+            if !tail.bytes.ends_with(MAGIC) {
+                return Err(Error::corrupt_file(
+                    manifest_location.path.clone(),
+                    format!(
+                        "Invalid format: magic number does not match, manifest is {manifest_size} bytes"
                     ),
-                },
+                ));
+            }
+            (manifest_size, tail.bytes, true)
+        } else {
+            let object_reader = if let Some(reader) = snapshot_reader {
+                reader
+            } else {
+                let reader = if let Some(size) = manifest_location.size {
+                    object_store
+                        .open_with_size_u64(&manifest_location.path, size)
+                        .await
+                } else {
+                    object_store.open(&manifest_location.path).await
+                }
+                .map_err(|e| match &e {
+                    Error::NotFound { uri, .. } => {
+                        Error::dataset_not_found(uri.clone(), box_error(e))
+                    }
+                    _ => e,
+                })?;
+                storage_reader = Some(reader);
+                storage_reader.as_deref().unwrap()
+            };
+
+            let manifest_size = object_reader.size_u64().await.map_err(|err| match err {
                 object_store::Error::NotFound { path, source } => {
                     Error::dataset_not_found(path, source)
                 }
@@ -310,34 +543,97 @@ impl Table {
                     manifest_location.path, err
                 )),
             })?;
-
-        // A stale cached size yields a bogus footer offset. Detect it (the block
-        // lacks the trailing magic) and retry with the true size, like
-        // read_manifest. At the true size, the file itself is damaged.
-        if !last_block.ends_with(MAGIC) {
-            if manifest_location.size.is_some() && !catch_up {
-                let manifest_location = ManifestLocation {
-                    size: None,
-                    ..manifest_location.clone()
-                };
-                return Box::pin(Self::load_manifest_sections(
-                    object_store,
-                    &manifest_location,
-                    uri,
-                    session,
-                    read,
-                ))
-                .await;
+            let manifest_size = usize::try_from(manifest_size).map_err(|_| {
+                Error::invalid_input(format!("manifest size {manifest_size} exceeds usize::MAX"))
+            })?;
+            if manifest_size < 16 {
+                if snapshot_reader.is_none() && manifest_location.size.is_some() {
+                    manifest_location.size = None;
+                    return Box::pin(Self::load_manifest_sections(
+                        object_store,
+                        manifest_location,
+                        uri,
+                        session,
+                        if tagged {
+                            ManifestRead::Tagged(None)
+                        } else {
+                            ManifestRead::Ordinary(OrdinaryManifestRead::Storage)
+                        },
+                    ))
+                    .await;
+                }
+                return Err(Error::corrupt_file(
+                    manifest_location.path.clone(),
+                    format!("Invalid format: manifest is only {manifest_size} bytes (minimum 16)"),
+                ));
             }
-            return Err(Error::corrupt_file(
-                manifest_location.path.clone(),
-                format!(
-                    "Invalid format: magic number does not match, manifest is {manifest_size} bytes"
-                ),
-            ));
-        }
 
-        let offset = read_metadata_offset(&last_block)?;
+            let conditional_reader;
+            let tail_reader: &dyn Reader = if tagged && let Some(etag) = &manifest_location.e_tag {
+                conditional_reader = tagged_reader::TaggedReader::conditional(
+                    object_store,
+                    manifest_location,
+                    manifest_size,
+                    etag,
+                );
+                &conditional_reader
+            } else {
+                object_reader
+            };
+            let last_block = read_last_block(tail_reader)
+                .await
+                .map_err(|err| match err {
+                    err @ (object_store::Error::NotSupported { .. }
+                    | object_store::Error::NotImplemented { .. })
+                        if tagged && manifest_location.e_tag.is_some() =>
+                    {
+                        Error::not_supported_source(box_error(err))
+                    }
+                    object_store::Error::Precondition { .. } if tagged => Error::RefConflict {
+                        message: format!(
+                            "manifest {} changed during tag checkout",
+                            manifest_location.path
+                        ),
+                    },
+                    object_store::Error::NotFound { path, source } => {
+                        Error::dataset_not_found(path, source)
+                    }
+                    _ => Error::io(format!(
+                        "failed to read manifest {}: {}",
+                        manifest_location.path, err
+                    )),
+                })?;
+
+            // A stale cached size yields a bogus footer offset. Detect it (the block
+            // lacks the trailing magic) and retry with the true size, like
+            // read_manifest. At the true size, the file itself is damaged.
+            if !last_block.ends_with(MAGIC) {
+                if snapshot_reader.is_none() && manifest_location.size.is_some() {
+                    manifest_location.size = None;
+                    return Box::pin(Self::load_manifest_sections(
+                        object_store,
+                        manifest_location,
+                        uri,
+                        session,
+                        if tagged {
+                            ManifestRead::Tagged(None)
+                        } else {
+                            ManifestRead::Ordinary(OrdinaryManifestRead::Storage)
+                        },
+                    ))
+                    .await;
+                }
+                return Err(Error::corrupt_file(
+                    manifest_location.path.clone(),
+                    format!(
+                        "Invalid format: magic number does not match, manifest is {manifest_size} bytes"
+                    ),
+                ));
+            }
+            (manifest_size, last_block, false)
+        };
+
+        let mut offset = read_metadata_offset(&last_block)?;
 
         // If manifest is in the last block, we can decode directly from memory.
         if offset > manifest_size.saturating_sub(20) {
@@ -350,7 +646,143 @@ impl Table {
             let manifest_len = manifest_size - offset;
             let offset_in_block = last_block.len() - manifest_len;
             read_struct_from_buf::<pb::Manifest, Manifest>(&last_block.slice(offset_in_block..))
-        } else if tagged && manifest_location.e_tag.is_none() && provided_reader.is_none() {
+        } else if from_prefetched_tail {
+            // Large manifest on the fused suffix-GET path: box the retry/fallback
+            // future so the common small-manifest path does not inflate the caller's
+            // async stack frame. Reads concurrently in chunks via
+            // `TaggedReader::conditional_with_tail` + `read_struct` (preserving
+            // `if_match`, parallel chunked reads, and `ChunkedBuf` decoding without
+            // double-buffering). On `Precondition`, refresh once via suffix GET while
+            // enforcing any committed `expected_size` from an external manifest store.
+            // If ETag is absent or `if_match` is unsupported, re-read in a single
+            // consistent GET and enforce `expected_size` + EOF/footer validation.
+            Box::pin(async {
+                let mut attempt = 0u8;
+                loop {
+                    if manifest_size - offset <= last_block.len() {
+                        let manifest_len = manifest_size - offset;
+                        let offset_in_block = last_block.len() - manifest_len;
+                        let mut m: Manifest =
+                            read_struct_from_buf(&last_block.slice(offset_in_block..))?;
+                        m.detach_sparse_inline_row_ids(manifest_len);
+                        break Ok(m);
+                    }
+
+                    let mut need_consistent_reread = manifest_location.e_tag.is_none();
+                    if let Some(etag) = manifest_location.e_tag.clone() {
+                        let reader = tagged_reader::TaggedReader::conditional_with_tail(
+                            object_store,
+                            manifest_location,
+                            manifest_size,
+                            &etag,
+                            last_block.clone(),
+                        );
+                        match read_struct::<pb::Manifest, Manifest>(&reader, offset).await {
+                            Ok(mut m) => {
+                                m.detach_sparse_inline_row_ids(manifest_size - offset);
+                                break Ok(m);
+                            }
+                            Err(ref err) if is_precondition_error(err) && attempt == 0 => {
+                                attempt += 1;
+                                match read_manifest_suffix(object_store, &manifest_location.path)
+                                    .await?
+                                {
+                                    ManifestSuffixRead::Ok { meta, bytes } => {
+                                        check_expected_manifest_size(
+                                            &manifest_location.path,
+                                            expected_size,
+                                            meta.size,
+                                        )?;
+                                        let refreshed_size =
+                                            usize::try_from(meta.size).map_err(|_| {
+                                                Error::invalid_input(format!(
+                                                    "manifest size {} exceeds usize::MAX",
+                                                    meta.size
+                                                ))
+                                            })?;
+                                        if refreshed_size < 16 {
+                                            return Err(Error::corrupt_file(
+                                                manifest_location.path.clone(),
+                                                format!(
+                                                    "Invalid format: manifest is only {refreshed_size} bytes (minimum 16)"
+                                                ),
+                                            ));
+                                        }
+                                        if !bytes.ends_with(MAGIC) {
+                                            return Err(Error::corrupt_file(
+                                                manifest_location.path.clone(),
+                                                format!(
+                                                    "Invalid format: magic number does not match, manifest is {refreshed_size} bytes"
+                                                ),
+                                            ));
+                                        }
+                                        let refreshed_offset = read_metadata_offset(&bytes)?;
+                                        if refreshed_offset > refreshed_size.saturating_sub(20) {
+                                            return Err(Error::corrupt_file(
+                                                manifest_location.path.clone(),
+                                                format!(
+                                                    "invalid manifest offset {refreshed_offset} for {refreshed_size} bytes"
+                                                ),
+                                            ));
+                                        }
+                                        manifest_location.size = Some(meta.size);
+                                        manifest_location.e_tag = meta.e_tag;
+                                        manifest_size = refreshed_size;
+                                        offset = refreshed_offset;
+                                        last_block = bytes;
+                                        continue;
+                                    }
+                                    ManifestSuffixRead::NotFound { path, source } => {
+                                        return Err(Error::dataset_not_found(path, source));
+                                    }
+                                    ManifestSuffixRead::Fallback => {
+                                        need_consistent_reread = true;
+                                    }
+                                }
+                            }
+                            Err(ref err) if is_precondition_error(err) => {
+                                return Err(Error::RefConflict {
+                                    message: format!(
+                                        "manifest {} changed while reading",
+                                        manifest_location.path
+                                    ),
+                                });
+                            }
+                            Err(ref err) if is_not_supported_error(err) => {
+                                need_consistent_reread = true;
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+
+                    debug_assert!(need_consistent_reread);
+                    let (meta2, _range2, bytes2, offset2) = read_consistent_manifest_from_offset(
+                        object_store,
+                        &manifest_location.path,
+                        offset as u64,
+                        expected_size,
+                    )
+                    .await?;
+                    manifest_location.size = Some(meta2.size);
+                    manifest_location.e_tag = meta2.e_tag;
+                    manifest_size = usize::try_from(meta2.size).map_err(|_| {
+                        Error::invalid_input(format!(
+                            "manifest size {} exceeds usize::MAX",
+                            meta2.size
+                        ))
+                    })?;
+                    offset = offset2;
+                    last_block = bytes2;
+                    let manifest_len = manifest_size - offset;
+                    let offset_in_block = last_block.len() - manifest_len;
+                    let mut m: Manifest =
+                        read_struct_from_buf(&last_block.slice(offset_in_block..))?;
+                    m.detach_sparse_inline_row_ids(manifest_len);
+                    break Ok(m);
+                }
+            })
+            .await
+        } else if tagged && manifest_location.e_tag.is_none() && snapshot_reader.is_none() {
             let frame = tagged_manifest::read_range(
                 object_store,
                 manifest_location,
@@ -370,7 +802,21 @@ impl Table {
             manifest.detach_sparse_inline_row_ids(manifest_size - offset);
             Ok(manifest)
         } else {
-            let mut manifest: Manifest = read_struct(object_reader, offset).await?;
+            let conditional_reader;
+            let body_reader: &dyn Reader = if tagged && let Some(etag) = &manifest_location.e_tag {
+                conditional_reader = tagged_reader::TaggedReader::conditional(
+                    object_store,
+                    manifest_location,
+                    manifest_size,
+                    etag,
+                );
+                &conditional_reader
+            } else if let Some(reader) = snapshot_reader {
+                reader
+            } else {
+                storage_reader.as_deref().expect("storage_reader opened")
+            };
+            let mut manifest: Manifest = read_struct(body_reader, offset).await?;
             manifest.detach_sparse_inline_row_ids(manifest_size - offset);
             Ok(manifest)
         }?;
@@ -386,29 +832,95 @@ impl Table {
             ));
         }
 
-        let tokenless = tagged && manifest_location.e_tag.is_none() && provided_reader.is_none();
+        let tokenless = tagged && manifest_location.e_tag.is_none() && snapshot_reader.is_none();
         let has_dictionary = |manifest: &Manifest| {
             manifest.data_storage_format.version == ConcreteFileVersion::V1
                 && manifest.schema.has_dictionary_types()
         };
-        let load_dictionary_snapshot = async || {
-            let snapshot = tagged_reader::dictionary_snapshot(
-                object_store,
-                manifest_location,
-                session.spill_store(),
-            )
-            .await?;
+        let load_dictionary_snapshot = async |loc: &mut ManifestLocation| {
+            let snapshot =
+                tagged_reader::dictionary_snapshot(object_store, loc, session.spill_store())
+                    .await?;
             Box::pin(Self::load_manifest_sections(
                 object_store,
-                manifest_location,
+                loc,
                 uri,
                 session,
                 ManifestRead::Tagged(Some(snapshot.as_ref())),
             ))
             .await
         };
+        let load_ordinary_dictionary_snapshot = async |loc: &mut ManifestLocation| {
+            let (meta, snapshot) = tagged_reader::dictionary_snapshot_with_meta(
+                object_store,
+                loc,
+                session.spill_store(),
+            )
+            .await?;
+            check_expected_manifest_size(&loc.path, expected_size, meta.size)?;
+            loc.size = Some(meta.size);
+            loc.e_tag = meta.e_tag;
+            Box::pin(Self::load_manifest_sections(
+                object_store,
+                loc,
+                uri,
+                session,
+                ManifestRead::Ordinary(OrdinaryManifestRead::SpillReader(snapshot.as_ref())),
+            ))
+            .await
+        };
         if tokenless && last_block.len() != manifest_size && has_dictionary(&manifest) {
-            return load_dictionary_snapshot().await;
+            return load_dictionary_snapshot(manifest_location).await;
+        }
+        let mut dictionaries_populated = false;
+        if from_prefetched_tail
+            && has_dictionary(&manifest)
+            && let Some(reloaded) = Box::pin(async {
+                if last_block.len() == manifest_size {
+                    let complete_reader = tagged_reader::TaggedReader::from_tail(
+                        manifest_location,
+                        last_block.clone(),
+                    );
+                    populate_manifest_schema_dictionaries(&mut manifest, &complete_reader).await?;
+                    dictionaries_populated = true;
+                    Ok(None)
+                } else if let Some(etag) = manifest_location.e_tag.clone() {
+                    let conditional_reader = tagged_reader::TaggedReader::conditional_with_tail(
+                        object_store,
+                        manifest_location,
+                        manifest_size,
+                        &etag,
+                        last_block.clone(),
+                    );
+                    match populate_manifest_schema_dictionaries(&mut manifest, &conditional_reader)
+                        .await
+                    {
+                        Ok(()) => {
+                            dictionaries_populated = true;
+                            Ok(None)
+                        }
+                        Err(ref err) if is_precondition_error(err) => Err(Error::RefConflict {
+                            message: format!(
+                                "manifest {} changed while reading dictionary",
+                                manifest_location.path
+                            ),
+                        }),
+                        Err(ref err) if is_not_supported_error(err) => {
+                            load_ordinary_dictionary_snapshot(manifest_location)
+                                .await
+                                .map(Some)
+                        }
+                        Err(err) => Err(err),
+                    }
+                } else {
+                    load_ordinary_dictionary_snapshot(manifest_location)
+                        .await
+                        .map(Some)
+                }
+            })
+            .await?
+        {
+            return Ok(reloaded);
         }
         let tagged_manifest = if tagged {
             Some(
@@ -419,7 +931,7 @@ impl Table {
                     manifest_size,
                     offset,
                     &mut last_block,
-                    provided_reader,
+                    snapshot_reader,
                 ))
                 .await?,
             )
@@ -428,21 +940,10 @@ impl Table {
         };
         ensure_can_read_manifest(&manifest)?;
         check_manifest_storage_version(&mut manifest)?;
-        let complete_reader;
-        let object_reader: &dyn Reader = if tokenless && has_dictionary(&manifest) {
-            if last_block.len() != manifest_size {
-                return load_dictionary_snapshot().await;
-            }
-            complete_reader =
-                tagged_reader::TaggedReader::from_tail(manifest_location, last_block.clone());
-            &complete_reader
-        } else {
-            object_reader
-        };
 
         // If indices were also in the last block, we can take the opportunity to
         // decode them now and cache them.
-        let mut prefetched_indices = None;
+        let mut prefetched_indices: Option<Arc<Vec<IndexMetadata>>> = None;
         if prefetch_indices
             && let Some(index_offset) = manifest.index_section
             && index_offset <= manifest_size
@@ -455,7 +956,7 @@ impl Table {
             // from, and an index this build cannot decode still has to survive
             // into the next manifest. Version filtering happens on the way out,
             // when a consumer chooses indices for a query.
-            let indices = decode_index_metadata(section, &manifest)?;
+            let indices = Arc::new(decode_index_metadata(section, &manifest)?);
             let metadata_key = IndexMetadataKey {
                 version: manifest_location.version,
                 store_identity: &object_store.store_prefix,
@@ -471,12 +972,13 @@ impl Table {
                     manifest_location,
                     etag,
                 )
-                .insert_with_key(&metadata_key, Arc::new(indices))
+                .insert_with_key(&metadata_key, indices)
                 .await;
             } else {
                 session
-                    .cache_index_metadata(uri, &metadata_key, &manifest, indices)
+                    .cache_index_metadata(uri, &metadata_key, &manifest, indices.clone())
                     .await;
+                prefetched_indices = Some(indices);
             }
         }
 
@@ -512,7 +1014,43 @@ impl Table {
             }
         }
 
-        populate_manifest_schema_dictionaries(&mut manifest, object_reader).await?;
+        if has_dictionary(&manifest) && !dictionaries_populated {
+            if tokenless {
+                if last_block.len() != manifest_size {
+                    return load_dictionary_snapshot(manifest_location).await;
+                }
+                let complete_reader =
+                    tagged_reader::TaggedReader::from_tail(manifest_location, last_block);
+                populate_manifest_schema_dictionaries(&mut manifest, &complete_reader).await?;
+            } else if tagged && let Some(etag) = &manifest_location.e_tag {
+                let conditional_reader = tagged_reader::TaggedReader::conditional(
+                    object_store,
+                    manifest_location,
+                    manifest_size,
+                    etag,
+                );
+                populate_manifest_schema_dictionaries(&mut manifest, &conditional_reader).await?;
+            } else if let Some(reader) = snapshot_reader {
+                populate_manifest_schema_dictionaries(&mut manifest, reader).await?;
+            } else {
+                let reader = if let Some(reader) = storage_reader.as_deref() {
+                    reader
+                } else {
+                    let opened = object_store
+                        .open_with_size_u64(&manifest_location.path, manifest_size as u64)
+                        .await
+                        .map_err(|e| match &e {
+                            Error::NotFound { uri, .. } => {
+                                Error::dataset_not_found(uri.clone(), box_error(e))
+                            }
+                            _ => e,
+                        })?;
+                    storage_reader = Some(opened);
+                    storage_reader.as_deref().unwrap()
+                };
+                populate_manifest_schema_dictionaries(&mut manifest, reader).await?;
+            }
+        }
 
         Ok(ManifestSections {
             manifest,
@@ -520,6 +1058,63 @@ impl Table {
             indices: prefetched_indices,
             tagged: tagged_manifest,
         })
+    }
+
+    pub(crate) async fn get_manifest_with_tail(
+        object_store: &ObjectStore,
+        manifest_location: &mut ManifestLocation,
+        uri: &str,
+        session: &TableSession,
+        prefetched_tail: Option<PrefetchedManifestTail>,
+    ) -> Result<(Arc<Manifest>, Option<Arc<Vec<IndexMetadata>>>)> {
+        let has_prefetched_tail = prefetched_tail.is_some();
+        let read = ManifestRead::Ordinary(prefetched_tail.map_or(
+            OrdinaryManifestRead::Storage,
+            OrdinaryManifestRead::PrefetchedTail,
+        ));
+        if session.require_manifest_etag && manifest_location.e_tag.is_none() {
+            // A live branch can reuse a deleted version number. Keep the manifest
+            // and its inline transaction and index metadata out of the shared caches.
+            let isolated = session.with_cache_identity(None);
+            let sections =
+                Self::load_manifest_sections(object_store, manifest_location, uri, &isolated, read)
+                    .await?;
+            return Ok((Arc::new(sections.manifest), None));
+        }
+        if manifest_location.size.is_none() {
+            let sections =
+                Self::load_manifest_sections(object_store, manifest_location, uri, session, read)
+                    .await?;
+            return Ok((Arc::new(sections.manifest), sections.indices));
+        }
+        let metadata_cache = session.metadata_cache().for_dataset(uri);
+        if !has_prefetched_tail {
+            let manifest_key = ManifestKey {
+                version: manifest_location.version,
+                e_tag: manifest_location.e_tag.as_deref(),
+            };
+            if let Some(cached) = metadata_cache.get_with_key(&manifest_key).await {
+                ensure_can_read_manifest(&cached)?;
+                return Ok((cached, None));
+            }
+        }
+        let sections =
+            Self::load_manifest_sections(object_store, manifest_location, uri, session, read)
+                .await?;
+        let loaded = Arc::new(sections.manifest);
+        if manifest_location.size.is_some()
+            && (!session.require_manifest_etag || manifest_location.e_tag.is_some())
+        {
+            let manifest_key = ManifestKey {
+                version: manifest_location.version,
+                e_tag: manifest_location.e_tag.as_deref(),
+            };
+            metadata_cache
+                .insert_with_key(&manifest_key, loaded.clone())
+                .await;
+            session.record_cached_manifest_version(uri, manifest_location.version);
+        }
+        Ok((loaded, sections.indices))
     }
 
     /// Fetch the manifest for `manifest_location` from the session metadata
@@ -531,34 +1126,10 @@ impl Table {
         uri: &str,
         session: &TableSession,
     ) -> Result<Arc<Manifest>> {
-        if session.require_manifest_etag && manifest_location.e_tag.is_none() {
-            // A live branch can reuse a deleted version number. Keep the manifest
-            // and its inline transaction and index metadata out of the shared caches.
-            let isolated = session.with_cache_identity(None);
-            return Self::load_manifest(object_store, manifest_location, uri, &isolated)
-                .await
-                .map(Arc::new);
-        }
-        if manifest_location.size.is_none() {
-            return Ok(Arc::new(
-                Self::load_manifest(object_store, manifest_location, uri, session).await?,
-            ));
-        }
-        let metadata_cache = session.metadata_cache().for_dataset(uri);
-        let manifest_key = ManifestKey {
-            version: manifest_location.version,
-            e_tag: manifest_location.e_tag.as_deref(),
-        };
-        if let Some(cached) = metadata_cache.get_with_key(&manifest_key).await {
-            ensure_can_read_manifest(&cached)?;
-            return Ok(cached);
-        }
-        let loaded =
-            Arc::new(Self::load_manifest(object_store, manifest_location, uri, session).await?);
-        metadata_cache
-            .insert_with_key(&manifest_key, loaded.clone())
-            .await;
-        Ok(loaded)
+        let mut location = manifest_location.clone();
+        Self::get_manifest_with_tail(object_store, &mut location, uri, session, None)
+            .await
+            .map(|(manifest, _)| manifest)
     }
 }
 
@@ -588,7 +1159,7 @@ impl TableView<'_> {
             .map(Arc::unwrap_or_clone))
     }
 
-    async fn load_ordinary_transaction(&self) -> Result<Option<Arc<Transaction>>> {
+    pub(crate) async fn load_ordinary_transaction(&self) -> Result<Option<Arc<Transaction>>> {
         let state = self.state;
         let (record, location) = self
             .read_ordinary_version_transaction(self.manifest.version)
@@ -911,7 +1482,6 @@ fn snapshot_conflict(location: &ManifestLocation) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bytes::Bytes;
     use futures::StreamExt;
     use lance_table::transaction::Operation;
 

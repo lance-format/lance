@@ -765,6 +765,18 @@ impl Reader for SmallReader {
         Box::pin(async move { Ok(size) })
     }
 
+    fn try_get_range_sync(&self, range: Range<u64>) -> Option<OSResult<Bytes>> {
+        let state = self.inner.state.try_lock().ok()?;
+        let bytes = match &*state {
+            SmallReaderState::Finished(Ok(bytes)) => bytes.clone(),
+            _ => return None,
+        };
+        drop(state);
+        let start = usize::try_from(range.start).ok()?;
+        let end = usize::try_from(range.end).ok()?;
+        Some(self.inner.slice(bytes, start..end))
+    }
+
     fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, OSResult<Bytes>> {
         let inner = self.inner.clone();
         Box::pin(async move {
@@ -2343,5 +2355,26 @@ mod tests {
         drop(opening);
         assert_eq!(Arc::strong_count(&gate), 2); // Test and store only; no pending stream.
         assert_eq!(store.body_polls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn small_reader_try_get_range_sync_ready_and_contended() {
+        let store = Arc::new(InMemory::new());
+        let path = Path::from("small_sync");
+        let payload = Bytes::from_static(b"0123456789abcdef");
+        store.put(&path, payload.clone().into()).await.unwrap();
+
+        let reader = SmallReader::new(store, path, 3, payload.len());
+        // Force download to finish before testing the synchronous slice path.
+        assert_eq!(reader.get_all().await.unwrap(), payload);
+        assert_eq!(
+            reader.try_get_range_sync(4..10).unwrap().unwrap(),
+            Bytes::from_static(b"456789")
+        );
+
+        // Holding the internal state lock must cause try_get_range_sync to
+        // return None immediately rather than blocking the calling thread.
+        let _guard = reader.inner.state.lock().unwrap();
+        assert!(reader.try_get_range_sync(0..4).is_none());
     }
 }

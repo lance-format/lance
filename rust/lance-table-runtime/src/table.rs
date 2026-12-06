@@ -65,6 +65,14 @@ impl std::fmt::Debug for Table {
     }
 }
 
+#[derive(Clone)]
+pub struct SnapshotIndexMetadata {
+    pub(crate) wrapper_epoch: u64,
+    pub(crate) backend_epoch: u64,
+    pub(crate) store_ptr: usize,
+    pub(crate) indices: Arc<Vec<IndexMetadata>>,
+}
+
 /// Runtime state of a checked-out table snapshot, shared between embedders.
 #[doc(hidden)]
 #[derive(Clone)]
@@ -77,6 +85,7 @@ pub struct TableState {
     snapshot_manifest: Option<Weak<Manifest>>,
     pub(crate) tagged_manifest: Option<Arc<TaggedManifest>>,
     pub(crate) catch_up_snapshot: Option<Arc<CatchUpSnapshot>>,
+    pub(crate) loaded_index_metadata: Arc<Mutex<Option<SnapshotIndexMetadata>>>,
     row_visibility_fingerprint: Arc<OnceLock<String>>,
     is_manifest_view: bool,
     pub(crate) session: Arc<TableSession>,
@@ -126,6 +135,7 @@ impl TableState {
             snapshot_manifest: None,
             tagged_manifest: None,
             catch_up_snapshot: None,
+            loaded_index_metadata: Default::default(),
             row_visibility_fingerprint: Default::default(),
             is_manifest_view: false,
             session,
@@ -146,6 +156,49 @@ impl TableState {
         self.index_cache = session.index_cache().with_key_prefix(&self.uri);
         self.metadata_cache = Arc::new(session.metadata_cache().for_dataset(&self.uri));
         self.session = session;
+        self.clear_loaded_index_metadata();
+    }
+
+    /// Discard any snapshot-retained index metadata listing.
+    #[doc(hidden)]
+    pub fn clear_loaded_index_metadata(&mut self) {
+        self.loaded_index_metadata = Default::default();
+    }
+
+    pub(crate) fn store_loaded_index_metadata(
+        &self,
+        indices: Arc<Vec<IndexMetadata>>,
+        captured_epoch: (u64, Option<u64>),
+    ) {
+        let (wrapper_epoch, Some(backend_epoch)) = captured_epoch else {
+            return;
+        };
+        // Never publish pre-clear results under a post-clear epoch. Even if a
+        // concurrent `clear()` runs between this check and the lock write, the
+        // stored snapshot keeps `captured_epoch` so subsequent reads reject it.
+        if self.index_cache.clear_epoch() != (wrapper_epoch, Some(backend_epoch)) {
+            return;
+        }
+        let snapshot = SnapshotIndexMetadata {
+            wrapper_epoch,
+            backend_epoch,
+            store_ptr: Arc::as_ptr(&self.object_store) as usize,
+            indices,
+        };
+        *self
+            .loaded_index_metadata
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(snapshot);
+    }
+
+    pub(crate) fn is_same_manifest(&self, manifest: &Manifest) -> bool {
+        self.snapshot_manifest
+            .as_ref()
+            .is_some_and(|snapshot| std::ptr::eq(snapshot.as_ptr(), manifest))
+    }
+
+    pub(crate) fn is_manifest_view(&self) -> bool {
+        self.is_manifest_view
     }
 
     /// Replace the manifest and location together and refresh derived metadata.
@@ -169,25 +222,20 @@ impl TableState {
         self.snapshot_manifest = Some(Arc::downgrade(new));
         self.tagged_manifest = None;
         self.catch_up_snapshot = None;
+        self.clear_loaded_index_metadata();
         self.row_visibility_fingerprint = Default::default();
-    }
-
-    fn holds_manifest(&self, manifest: &Arc<Manifest>) -> bool {
-        self.snapshot_manifest
-            .as_ref()
-            .is_some_and(|snapshot| std::ptr::eq(snapshot.as_ptr(), Arc::as_ptr(manifest)))
     }
 
     pub(crate) fn selected_manifest(&self, manifest: &Arc<Manifest>) -> Option<&TaggedManifest> {
         self.tagged_manifest
             .as_deref()
-            .filter(|_| self.holds_manifest(manifest))
+            .filter(|_| self.is_same_manifest(manifest))
     }
 
     pub(crate) fn catch_up_snapshot(&self, manifest: &Arc<Manifest>) -> Option<&CatchUpSnapshot> {
         self.catch_up_snapshot
             .as_deref()
-            .filter(|_| self.holds_manifest(manifest))
+            .filter(|_| self.is_same_manifest(manifest))
     }
 
     /// Scope caches for row visibility and stable row addresses to this snapshot.

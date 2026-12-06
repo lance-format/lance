@@ -9,7 +9,7 @@ use std::marker::PhantomData;
 use std::{
     any::Any,
     borrow::Cow,
-    collections::{BinaryHeap, HashMap},
+    collections::BinaryHeap,
     ops::Range,
     sync::{
         Arc, LazyLock, Mutex, OnceLock,
@@ -23,7 +23,7 @@ use crate::index::{PreFilter, vector::VectorIndex};
 use arrow::compute::concat_batches;
 use arrow_arith::numeric::sub;
 use arrow_array::{
-    ArrayRef, FixedSizeListArray, Float32Array, RecordBatch, UInt32Array, UInt64Array,
+    Array, ArrayRef, FixedSizeListArray, Float32Array, RecordBatch, UInt32Array, UInt64Array,
 };
 use arrow_schema::DataType;
 use async_trait::async_trait;
@@ -61,7 +61,7 @@ use lance_index::vector::bq::rabit_ex_bits;
 use lance_index::vector::bq::scan_stats;
 use lance_index::vector::bq::storage::{RabitQueryEstimator, SEGMENT_NUM_CODES};
 use lance_index::vector::flat::index::{FlatBinQuantizer, FlatIndex, FlatQuantizer};
-use lance_index::vector::graph::OrderedNode;
+use lance_index::vector::graph::{OrderedFloat, OrderedNode};
 use lance_index::vector::hnsw::HNSW;
 use lance_index::vector::ivf::storage::IvfModel;
 use lance_index::vector::pq::ProductQuantizer;
@@ -116,7 +116,40 @@ use partition_search::{
     BatchPartition, NativeRabitScan, PartitionSearchRequest, PartitionSearchSource,
     PreparedPartition,
 };
-use rabit_scan::{RabitCacheLayout, RabitIndex, RabitScan, RabitScanFactory};
+pub(crate) use rabit_scan::RabitIndex;
+use rabit_scan::{RabitCacheLayout, RabitScan, RabitScanFactory};
+
+/// Per-segment lazy query preparation shared across all probed partitions of a
+/// single `IVF_RQ` quantized-refinement query.
+///
+/// Bound to one physical index segment and its post-`normalize_query_for_index`
+/// query vector. Initialized on the first cache miss so cache-hit queries do
+/// zero rotation or distance-table work, while cache-miss queries prepare the
+/// partition-independent `RabitRawQueryContext` once instead of `2 * nprobes`
+/// times.
+pub(crate) struct PreparedRqQuantizedQuery {
+    raw_query_context: OnceLock<Option<Arc<RabitRawQueryContext>>>,
+}
+
+impl PreparedRqQuantizedQuery {
+    pub(crate) fn new() -> Self {
+        Self {
+            raw_query_context: OnceLock::new(),
+        }
+    }
+
+    fn get_or_init(
+        &self,
+        index: &RabitIndex,
+        query: &ArrayRef,
+    ) -> Result<Option<Arc<RabitRawQueryContext>>> {
+        if let Some(cached) = self.raw_query_context.get() {
+            return Ok(cached.clone());
+        }
+        let prepared = index.prepare_rq_raw_query_context(query)?;
+        Ok(self.raw_query_context.get_or_init(|| prepared).clone())
+    }
+}
 
 pub(crate) type RabitSearchCacheCell = Arc<Mutex<Option<Option<Arc<RabitSearchCache>>>>>;
 
@@ -895,9 +928,81 @@ impl Drop for PreparedPartitionGuard {
 }
 
 #[derive(Debug)]
+enum RabitSearchCacheSource {
+    Lazy {
+        quantizer: Box<RabitQuantizer>,
+        centroids: FixedSizeListArray,
+    },
+    #[cfg(test)]
+    Precomputed,
+}
+
+#[derive(Debug)]
 pub(crate) struct RabitSearchCache {
-    rotated_centroids: Vec<f32>,
+    source: RabitSearchCacheSource,
+    rotated_centroids: Box<[OnceLock<Box<[f32]>>]>,
     code_dim: usize,
+}
+
+impl RabitSearchCache {
+    fn new_lazy(quantizer: RabitQuantizer, centroids: FixedSizeListArray) -> Self {
+        let code_dim = quantizer.code_dim();
+        let num_partitions = centroids.len();
+        let mut slots = Vec::with_capacity(num_partitions);
+        slots.resize_with(num_partitions, OnceLock::new);
+        Self {
+            source: RabitSearchCacheSource::Lazy {
+                quantizer: Box::new(quantizer),
+                centroids,
+            },
+            rotated_centroids: slots.into_boxed_slice(),
+            code_dim,
+        }
+    }
+
+    #[cfg(test)]
+    fn from_precomputed(rotated: &[f32], code_dim: usize) -> Self {
+        let slots = rotated
+            .chunks_exact(code_dim)
+            .map(|chunk| {
+                let lock = OnceLock::new();
+                let _ = lock.set(chunk.to_vec().into_boxed_slice());
+                lock
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            source: RabitSearchCacheSource::Precomputed,
+            rotated_centroids: slots,
+            code_dim,
+        }
+    }
+
+    fn rotated_partition_centroid(&self, partition_id: usize) -> Option<&[f32]> {
+        let slot = self.rotated_centroids.get(partition_id)?;
+        let rotated = slot.get_or_init(|| match &self.source {
+            RabitSearchCacheSource::Lazy {
+                quantizer,
+                centroids,
+            } => quantizer.rotate_single_fsl_to_f32_validated(centroids, partition_id),
+            #[cfg(test)]
+            RabitSearchCacheSource::Precomputed => {
+                unreachable!("precomputed slots are initialized at construction")
+            }
+        });
+        Some(rotated.as_ref())
+    }
+
+    fn estimated_memory_bytes_for(num_partitions: usize, code_dim: usize) -> usize {
+        num_partitions.saturating_mul(
+            std::mem::size_of::<OnceLock<Box<[f32]>>>()
+                .saturating_add(code_dim.saturating_mul(std::mem::size_of::<f32>())),
+        )
+    }
+
+    fn estimated_memory_bytes(&self) -> usize {
+        Self::estimated_memory_bytes_for(self.rotated_centroids.len(), self.code_dim)
+    }
 }
 
 pub(crate) fn empty_rabit_search_cache_cell() -> RabitSearchCacheCell {
@@ -991,10 +1096,7 @@ fn rotated_partition_centroid_slice(
     cache: Option<&RabitSearchCache>,
     partition_id: usize,
 ) -> Option<&[f32]> {
-    let cache = cache?;
-    let start = partition_id.checked_mul(cache.code_dim)?;
-    let end = start.checked_add(cache.code_dim)?;
-    cache.rotated_centroids.get(start..end)
+    cache?.rotated_partition_centroid(partition_id)
 }
 
 /// `f32` scratch needed for the ex-bit query state: a zero-padded query copy
@@ -1083,19 +1185,23 @@ pub(super) fn query_scratch_pool<Q: Quantization>(
 
 impl<Q: Quantization> DeepSizeOf for IvfIndexState<Q> {
     fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+        let rq_search_cache_size = if Q::quantization_type() == QuantizationType::Rabit
+            && matches!(self.sub_index_type, SubIndexType::Flat)
+            && self.distance_type == DistanceType::Dot
+            && let Ok(Quantizer::Rabit(rq)) = Q::from_metadata(&self.metadata, self.distance_type)
+            && rq.metadata_ref().query_estimator == RabitQueryEstimator::RawQuery
+        {
+            RabitSearchCache::estimated_memory_bytes_for(self.ivf.num_partitions(), rq.code_dim())
+        } else {
+            0
+        };
         self.index_file_path.deep_size_of_children(context)
             + self.uuid.deep_size_of_children(context)
             + self.ivf.deep_size_of_children(context)
             + self.aux_ivf.deep_size_of_children(context)
             + self.sub_index_metadata.deep_size_of_children(context)
             + self.metadata.deep_size_of_children(context)
-            + self
-                .rq_search_cache
-                .lock()
-                .ok()
-                .and_then(|cache| cache.as_ref().and_then(|cache| cache.as_ref().cloned()))
-                .map(|cache| cache.rotated_centroids.len() * std::mem::size_of::<f32>())
-                .unwrap_or_default()
+            + rq_search_cache_size
             + self.quantizer.deep_size_of_children(context)
             + self.scratch_pool.deep_size_of_children(context)
     }
@@ -1434,7 +1540,7 @@ impl<Q: Quantization + 'static> IvfStateEntry for IvfIndexState<Q> {
     }
 }
 
-struct FileMetadataCacheKey;
+pub(crate) struct FileMetadataCacheKey;
 
 impl CacheKey for FileMetadataCacheKey {
     type ValueType = CachedFileMetadata;
@@ -1479,7 +1585,7 @@ async fn open_reader_cached(
         .await
     } else {
         let file_scheduler = scheduler.open_file(path, &cached_size).await?;
-        let reader = FileReader::try_open(
+        let mut reader = FileReader::try_open(
             file_scheduler,
             None,
             Arc::<DecoderPlugins>::default(),
@@ -1487,6 +1593,10 @@ async fn open_reader_cached(
             FileReaderOptions::default(),
         )
         .await?;
+        // Reconstructions already hold decoded IVF/quantizer models in state;
+        // drop retained raw global buffer copies before caching metadata and
+        // returning the live reader.
+        reader.clear_retained_global_buffers();
         // File metadata is store-free, so it outlives the reader opened here:
         // cache it to spare later reconstructions the footer read.
         file_cache
@@ -1822,7 +1932,7 @@ impl<S: IvfSubIndex, Q: Quantization> DeepSizeOf for IVFIndex<S, Q> {
             + self
                 .rq_search_cache
                 .as_ref()
-                .map(|cache| cache.rotated_centroids.len() * std::mem::size_of::<f32>())
+                .map(|cache| cache.estimated_memory_bytes())
                 .unwrap_or_default()
         // Skipping session since it is a weak ref
     }
@@ -1924,11 +2034,17 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         let centroids = ivf
             .centroids_array()
             .ok_or_else(|| Error::index("IVF_RQ raw-query search requires centroids"))?;
-        let rotated_centroids = rq.rotate_fsl_to_f32(centroids)?;
-        Ok(Some(Arc::new(RabitSearchCache {
-            rotated_centroids,
-            code_dim: rq.code_dim(),
-        })))
+        // Validate centroids and rotation payload at open time for all RawQuery
+        // metrics so malformed indexes fail on open and lazy Dot rotation is infallible.
+        rq.validate_centroid_rotation(centroids)?;
+        if storage.distance_type() != DistanceType::Dot {
+            // Cosine and L2 raw-query factor calculation never reads rotated centroids.
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(RabitSearchCache::new_lazy(
+            rq,
+            centroids.clone(),
+        ))))
     }
 
     fn rq_search_cache_from_state(
@@ -2151,6 +2267,110 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
     }
 
     /// Create a new IVF index.
+    #[cfg(test)]
+    pub(crate) fn index_reader_retained_global_buffers_len(&self) -> usize {
+        self.reader.metadata().retained_global_buffers.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn storage_reader_retained_global_buffers_len(&self) -> usize {
+        self.storage
+            .reader()
+            .metadata()
+            .retained_global_buffers
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_rq_search_cache(&self) -> bool {
+        self.rq_search_cache.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rq_search_cache_initialized_slots(&self) -> usize {
+        self.rq_search_cache
+            .as_ref()
+            .map(|c| {
+                c.rotated_centroids
+                    .iter()
+                    .filter(|slot| slot.get().is_some())
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Create a new IVF index.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn try_new(
+        object_store: Arc<ObjectStore>,
+        index_dir: Path,
+        uuid: Uuid,
+        frag_reuse_index: Option<ResolvedRemapping>,
+        file_metadata_cache: &LanceCache,
+        index_cache: LanceCache,
+        file_sizes: std::collections::HashMap<String, u64>,
+        context: IvfOpenContext,
+    ) -> Result<Self> {
+        let uuid_str = uuid.to_string();
+        let uri = index_dir
+            .clone()
+            .join(uuid_str.as_str())
+            .join(INDEX_FILE_NAME);
+        let aux_path = index_dir
+            .clone()
+            .join(uuid_str.as_str())
+            .join(INDEX_AUXILIARY_FILE_NAME);
+        let scheduler_config = SchedulerConfig::max_bandwidth(&object_store);
+        let scheduler = ScanScheduler::new(object_store.clone(), scheduler_config);
+
+        let cached_size = file_sizes
+            .get(INDEX_FILE_NAME)
+            .map(|&size| CachedFileSize::new(size))
+            .unwrap_or_else(CachedFileSize::unknown);
+        let aux_cached_size = file_sizes
+            .get(INDEX_AUXILIARY_FILE_NAME)
+            .map(|&size| CachedFileSize::new(size))
+            .unwrap_or_else(CachedFileSize::unknown);
+        let (index_reader, storage_reader) = tokio::try_join!(
+            async {
+                FileReader::try_open(
+                    scheduler.open_file(&uri, &cached_size).await?,
+                    None,
+                    Arc::<DecoderPlugins>::default(),
+                    file_metadata_cache,
+                    FileReaderOptions::default(),
+                )
+                .await
+            },
+            async {
+                FileReader::try_open(
+                    scheduler.open_file(&aux_path, &aux_cached_size).await?,
+                    None,
+                    Arc::<DecoderPlugins>::default(),
+                    file_metadata_cache,
+                    FileReaderOptions::default(),
+                )
+                .await
+            }
+        )?;
+        Self::try_new_with_readers(
+            object_store,
+            index_dir,
+            uuid,
+            frag_reuse_index,
+            file_metadata_cache,
+            index_cache,
+            scheduler,
+            index_reader,
+            storage_reader,
+            context,
+        )
+        .await
+    }
+
+    /// Create a new IVF index from pre-opened `index.idx` and `auxiliary.idx`
+    /// readers sharing `scheduler`.
     #[instrument(
         name = "ivf_index_initialize",
         target = TRACE_IO_EVENTS,
@@ -2160,14 +2380,16 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             resident_open_us, query_state_us, scheduler_requests, scheduler_bytes)
     )]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn try_new(
+    pub(crate) async fn try_new_with_readers(
         object_store: Arc<ObjectStore>,
         index_dir: Path,
         uuid: Uuid,
         frag_reuse_index: Option<ResolvedRemapping>,
         file_metadata_cache: &LanceCache,
         index_cache: LanceCache,
-        file_sizes: HashMap<String, u64>,
+        scheduler: Arc<ScanScheduler>,
+        mut index_reader: FileReader,
+        storage_reader: FileReader,
         mut context: IvfOpenContext,
     ) -> Result<Self> {
         // Consecutive wall intervals include time awaiting their futures. Keep counters
@@ -2178,9 +2400,10 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
                 meta.target() == TRACE_IO_EVENTS && meta.name() == "ivf_index_initialize"
             })
         });
-        let mut checkpoint = span.as_ref().map(|_| Instant::now());
-        let mut finish_phase = |field: &'static str| {
-            if let (Some(span), Some(last)) = (&span, &mut checkpoint) {
+        let record_phases = span.is_some();
+        let mut checkpoint = record_phases.then(Instant::now);
+        let finish_phase = |field: &'static str, checkpoint: &mut Option<Instant>| {
+            if let (Some(span), Some(last)) = (&span, checkpoint.as_mut()) {
                 let now = Instant::now();
                 span.record(
                     field,
@@ -2209,25 +2432,11 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
                 .with_key_prefix(&object_store.store_prefix)
                 .with_key_prefix(aux_path.as_ref()),
         );
-        let scheduler_config = SchedulerConfig::max_bandwidth(&object_store);
-        let scheduler = ScanScheduler::new(object_store, scheduler_config);
-
         let uri = index_dir
             .clone()
             .join(uuid_str.as_str())
             .join(INDEX_FILE_NAME);
-        let cached_size = file_sizes
-            .get(INDEX_FILE_NAME)
-            .map(|&size| CachedFileSize::new(size))
-            .unwrap_or_else(CachedFileSize::unknown);
-        let index_reader = FileReader::try_open(
-            scheduler.open_file(&uri, &cached_size).await?,
-            None,
-            Arc::<DecoderPlugins>::default(),
-            file_metadata_cache,
-            FileReaderOptions::default(),
-        )
-        .await?;
+
         let index_metadata: IndexMetadata = serde_json::from_str(
             index_reader
                 .schema()
@@ -2245,48 +2454,65 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             .ok_or(Error::index(format!("{} not found", IVF_METADATA_KEY)))?
             .parse()
             .map_err(|e| Error::index(format!("Failed to decode IVF position: {}", e)))?;
-        finish_phase("index_reader_us");
-        let ivf_pb_bytes = index_reader.read_global_buffer(ivf_pos).await?;
-        finish_phase("model_read_us");
-        let ivf = IvfModel::try_from(pb::Ivf::decode(ivf_pb_bytes)?)?;
-
         let sub_index_metadata = index_reader
             .schema()
             .metadata
             .get(S::metadata_key())
             .ok_or(Error::index(format!("{} not found", S::metadata_key())))?;
         let sub_index_metadata: Vec<String> = serde_json::from_str(sub_index_metadata)?;
+        finish_phase("index_reader_us", &mut checkpoint);
 
-        finish_phase("model_decode_us");
-        let aux_cached_size = file_sizes
-            .get(INDEX_AUXILIARY_FILE_NAME)
-            .map(|&size| CachedFileSize::new(size))
-            .unwrap_or_else(CachedFileSize::unknown);
-        let storage_reader = FileReader::try_open(
-            scheduler.open_file(&aux_path, &aux_cached_size).await?,
-            None,
-            Arc::<DecoderPlugins>::default(),
-            file_metadata_cache,
-            FileReaderOptions::default(),
-        )
-        .await?;
-        let storage = match frag_reuse_index {
-            Some(ResolvedRemapping::V0 { remapper, .. }) => {
-                IvfQuantizationStorage::try_new_with_remapper(storage_reader, Some(remapper))
-                    .await?
+        let ((ivf_pb_bytes, model_read_us), (storage, quantizer_open_us)) = tokio::try_join!(
+            async {
+                let start = record_phases.then(Instant::now);
+                let bytes = index_reader.read_global_buffer(ivf_pos).await?;
+                let elapsed_us =
+                    start.map(|s| i64::try_from(s.elapsed().as_micros()).unwrap_or(i64::MAX));
+                Ok::<_, Error>((bytes, elapsed_us))
+            },
+            async move {
+                let start = record_phases.then(Instant::now);
+                let storage = match frag_reuse_index {
+                    Some(ResolvedRemapping::V0 { remapper, .. }) => {
+                        IvfQuantizationStorage::try_new_with_remapper(
+                            storage_reader,
+                            Some(remapper),
+                        )
+                        .await?
+                    }
+                    Some(ResolvedRemapping::V1Translate { remapper, .. }) => {
+                        IvfQuantizationStorage::try_new_with_remapper(storage_reader, None)
+                            .await?
+                            .with_row_id_remapping(remapper)
+                    }
+                    // An untouched segment on a tagged dataset decodes the original
+                    // way, with no remapper.
+                    Some(ResolvedRemapping::V1Identity) | None => {
+                        IvfQuantizationStorage::try_new_with_remapper(storage_reader, None).await?
+                    }
+                };
+                let elapsed_us =
+                    start.map(|s| i64::try_from(s.elapsed().as_micros()).unwrap_or(i64::MAX));
+                Ok::<_, Error>((storage, elapsed_us))
             }
-            Some(ResolvedRemapping::V1Translate { remapper, .. }) => {
-                IvfQuantizationStorage::try_new_with_remapper(storage_reader, None)
-                    .await?
-                    .with_row_id_remapping(remapper)
+        )?;
+        // Drop retained global buffer bytes from the live index reader now that
+        // the IVF protobuf has been fetched (storage_reader already cleared its
+        // retained buffers inside `IvfQuantizationStorage::try_new_with_remapper`).
+        index_reader.clear_retained_global_buffers();
+        if let Some(span) = &span {
+            if let Some(us) = model_read_us {
+                span.record("model_read_us", us);
             }
-            // An untouched segment on a tagged dataset decodes the original
-            // way, with no remapper.
-            Some(ResolvedRemapping::V1Identity) | None => {
-                IvfQuantizationStorage::try_new_with_remapper(storage_reader, None).await?
+            if let Some(us) = quantizer_open_us {
+                span.record("quantizer_open_us", us);
             }
-        };
-        finish_phase("quantizer_open_us");
+        }
+        if let Some(last) = &mut checkpoint {
+            *last = Instant::now();
+        }
+        let ivf = IvfModel::try_from(pb::Ivf::decode(ivf_pb_bytes)?)?;
+        finish_phase("model_decode_us", &mut checkpoint);
         let resident_columns = Self::resident_columns_at_open(
             &storage,
             context.file_cache.as_ref(),
@@ -2314,7 +2540,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         // load's requests with the rest of the open's I/O, so the load adds
         // them to no other stats.
         storage.load_resident_store(None).await?;
-        finish_phase("resident_open_us");
+        finish_phase("resident_open_us", &mut checkpoint);
 
         // Cache file metadata so reconstructions from IvfIndexState can skip
         // footer reads.
@@ -2346,7 +2572,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         let open_io_stats = scheduler.stats();
 
         let read_projection = Self::read_projection(&index_reader)?;
-        finish_phase("query_state_us");
+        finish_phase("query_state_us", &mut checkpoint);
         if let Some(span) = span {
             span.record(
                 "scheduler_requests",
@@ -2658,6 +2884,25 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             .await
     }
 
+    pub(super) fn validate_partition_id(&self, partition_id: usize) -> Result<()> {
+        if partition_id >= self.ivf.num_partitions() {
+            return Err(Error::index(format!(
+                "partition id {} is out of range of {} partitions",
+                partition_id,
+                self.ivf.num_partitions()
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_query_partition_id(&self, partition_id: usize) -> Result<()> {
+        if self.uses_rabit_plane_cache() {
+            self.check_plane_partition_id(partition_id)
+        } else {
+            self.validate_partition_id(partition_id)
+        }
+    }
+
     /// [`Self::load_partition`], with the resident rows of a code-only
     /// partition attached as `attach` says; see
     /// [`IvfQuantizationStorage::partition_from_codes`].
@@ -2669,13 +2914,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         metrics: &dyn MetricsCollector,
     ) -> Result<Arc<PartitionEntry<S, Q>>> {
         let _stage_timer = IndexTimer::new(metrics, IndexTiming::PartitionLoad);
-        if partition_id >= self.ivf.num_partitions() {
-            return Err(Error::index(format!(
-                "partition id {} is out of range of {} partitions",
-                partition_id,
-                self.ivf.num_partitions()
-            )));
-        }
+        self.validate_partition_id(partition_id)?;
 
         if self.caches_partition_codes() {
             return self
@@ -3775,18 +4014,27 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
         });
         // A search without early stopping scores every partition in its range,
         // so their loads can share one planned read.
-        let source: Arc<dyn PartitionSearchSource> = if control.is_none()
+        let (source, preloaded_probes): (Arc<dyn PartitionSearchSource>, usize) = if control
+            .is_none()
+            && partitions.len() == q_c_dists.len()
             && start_idx <= end_idx
             && end_idx <= partitions.len()
             && self.preloads_partitions()
+            && !(S::supports_global_topk_heap() && pre_filter.selects_nothing())
         {
             let partition_ids = (start_idx..end_idx).map(|idx| partitions.value(idx) as usize);
             let entries = self
                 .preload_partitions(partition_ids, metrics.as_ref())
                 .await?;
-            Arc::new(request_planning::PreloadedPartitions::new(self, entries))
+            let preloaded_probes = (start_idx..end_idx)
+                .filter(|&idx| entries.contains_key(&(partitions.value(idx) as usize)))
+                .count();
+            (
+                Arc::new(request_planning::PreloadedPartitions::new(self, entries)),
+                preloaded_probes,
+            )
         } else {
-            self
+            (self, 0)
         };
         partition_search::search_partitions(
             source,
@@ -3801,6 +4049,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
                 pre_filter,
                 control,
                 metrics,
+                preloaded_probes,
             },
         )
         .await
@@ -4085,6 +4334,12 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IVFIndex<S, Q> {
             partition_centroid.as_ref(),
             query,
         )?;
+        if S::name() != HNSW::name() && pre_filter.selects_nothing() {
+            return Ok(PartitionSearchResult {
+                batch: RecordBatch::new_empty(VECTOR_RESULT_SCHEMA.clone()),
+                candidates: Vec::new(),
+            });
+        }
         let scratch_pool = self.scratch_pool.clone();
         let use_query_residual = self.use_query_residual;
         let use_residual_scratch = self.use_residual_scratch;
@@ -4200,6 +4455,388 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IVFIndex<S, Q> {
 
         local_metrics.dump_into(metrics);
         Ok(batch)
+    }
+}
+
+/// Prepared inputs for scoring one loaded `IVF_RQ` partition through the fused
+/// Fast candidate discovery + Accurate rescoring pass.
+struct LoadedQuantizedRqPartition {
+    partition_id: usize,
+    partition_id_u32: u32,
+    part_entry: Arc<PartitionEntry<FlatIndex, RabitQuantizer>>,
+    partition_centroid: Option<ArrayRef>,
+    coarse_query: Query,
+    score_query: Query,
+    candidate_pre_filter: Arc<dyn PreFilter>,
+}
+
+impl RabitIndex {
+    #[allow(clippy::too_many_arguments)]
+    fn score_loaded_quantized_partition(
+        loaded: LoadedQuantizedRqPartition,
+        query_k: usize,
+        lower_bound: f32,
+        upper_bound: f32,
+        candidate_limit: usize,
+        seg_mask: Option<&RowAddrMask>,
+        rq_search_cache: Option<&RabitSearchCache>,
+        raw_query_context: Option<&RabitRawQueryContext>,
+        use_query_residual: bool,
+        use_residual_scratch: bool,
+        scratch: &mut QueryScratch,
+        local_metrics: &LocalMetricsCollector,
+    ) -> Result<RecordBatch> {
+        let LoadedQuantizedRqPartition {
+            partition_id,
+            partition_id_u32,
+            part_entry,
+            partition_centroid,
+            coarse_query,
+            score_query,
+            candidate_pre_filter,
+        } = loaded;
+
+        let rotated_partition_centroid =
+            rotated_partition_centroid_slice(rq_search_cache, partition_id);
+        let residual = Self::query_context_for_scratch(
+            use_query_residual,
+            use_residual_scratch,
+            partition_id,
+            partition_centroid.as_ref(),
+            rotated_partition_centroid,
+            raw_query_context,
+        )?;
+        let coarse_param = part_entry.index.partition_query_params(
+            &coarse_query,
+            &coarse_query.key,
+            coarse_query.dist_q_c,
+        );
+        let candidates = part_entry.index.search_with_candidates_with_scratch(
+            coarse_query.key,
+            candidate_limit,
+            coarse_param,
+            &part_entry.storage,
+            candidate_pre_filter,
+            local_metrics,
+            partition_id_u32,
+            residual,
+            scratch,
+        )?;
+
+        if candidates.candidates.is_empty() {
+            return Ok(RecordBatch::new_empty(VECTOR_RESULT_SCHEMA.clone()));
+        }
+
+        let partition_len = part_entry.storage.len();
+        for candidate in &candidates.candidates {
+            let offset = candidate.offset_in_partition;
+            if offset as usize >= partition_len {
+                return Err(Error::index(format!(
+                    "partition offset {offset} is out of range for partition {partition_id} with {partition_len} rows"
+                )));
+            }
+        }
+
+        let dist_calc = part_entry.storage.dist_calculator_with_scratch(
+            score_query.key,
+            score_query.dist_q_c,
+            residual,
+            &mut scratch.query_f32,
+            DistanceCalculatorOptions {
+                approx_mode: ApproxMode::Accurate,
+            },
+        );
+        let mut top_results = BinaryHeap::<(OrderedFloat, u64)>::with_capacity(query_k);
+        for candidate in &candidates.candidates {
+            let offset = candidate.offset_in_partition;
+            let row_id = part_entry.storage.row_id(offset);
+            if seg_mask.is_some_and(|mask| !mask.selected(row_id)) {
+                continue;
+            }
+            let distance = dist_calc.distance(offset);
+            if distance.is_nan() || distance < lower_bound || distance >= upper_bound {
+                continue;
+            }
+            if query_k == 0 {
+                continue;
+            }
+            let node = (OrderedFloat(distance), row_id);
+            if top_results.len() < query_k {
+                top_results.push(node);
+            } else if top_results.peek().is_some_and(|farthest| farthest > &node) {
+                top_results.pop();
+                top_results.push(node);
+            }
+        }
+        local_metrics.record_comparisons(candidates.candidates.len());
+
+        let mut ordered = top_results.into_vec();
+        ordered.sort_unstable();
+        let mut distances = Vec::with_capacity(ordered.len());
+        let mut row_ids = Vec::with_capacity(ordered.len());
+        for (distance, row_id) in ordered {
+            distances.push(distance.0);
+            row_ids.push(row_id);
+        }
+        Ok(RecordBatch::try_new(
+            VECTOR_RESULT_SCHEMA.clone(),
+            vec![
+                Arc::new(Float32Array::from(distances)),
+                Arc::new(UInt64Array::from(row_ids)),
+            ],
+        )?)
+    }
+
+    async fn load_quantized_partition(
+        &self,
+        partition_id: usize,
+        query: &Query,
+        candidate_pre_filter: Arc<dyn PreFilter>,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<LoadedQuantizedRqPartition> {
+        let partition_id_u32 = u32::try_from(partition_id).map_err(|_| {
+            Error::invalid_input(format!(
+                "partition id {partition_id} exceeds the candidate identity limit"
+            ))
+        })?;
+        // Compute centroid distance locally for Accurate scoring so results are
+        // bit-exact even if upstream centroid ranking ran on a different arch/kernel.
+        let score_dist_q_c = self.query_centroid_distance(partition_id, query)?;
+        let part_entry = self.load_partition(partition_id, true, metrics).await?;
+        let partition_centroid = self.ivf.centroid(partition_id);
+
+        let mut coarse_query = query.clone();
+        coarse_query.refine_factor = None;
+        coarse_query.approx_mode = ApproxMode::Fast;
+        coarse_query.lower_bound = None;
+        coarse_query.upper_bound = None;
+        let coarse_query = Self::preprocess_partition_query(
+            self.use_query_residual,
+            self.use_residual_scratch,
+            partition_id,
+            partition_centroid.as_ref(),
+            &coarse_query,
+        )?;
+
+        let mut score_query = query.clone();
+        score_query.dist_q_c = score_dist_q_c;
+        let score_query = Self::preprocess_partition_query_owned(
+            self.use_query_residual,
+            self.use_residual_scratch,
+            partition_id,
+            partition_centroid.as_ref(),
+            score_query,
+        )?;
+
+        Ok(LoadedQuantizedRqPartition {
+            partition_id,
+            partition_id_u32,
+            part_entry,
+            partition_centroid,
+            coarse_query,
+            score_query,
+            candidate_pre_filter,
+        })
+    }
+
+    /// Fused single-load, single-`spawn_cpu` quantized refinement for one
+    /// `IVF_RQ` partition.
+    ///
+    /// Runs Fast 1-bit candidate discovery (`candidate_limit`) and Accurate
+    /// multi-bit rescoring against the exact same loaded (and FRI-remapped)
+    /// partition, reusing the segment-scoped `PreparedRqQuantizedQuery`.
+    /// Returns a compact, independently owned `VECTOR_RESULT_SCHEMA` batch of
+    /// at most `query.k` rows sorted by `(distance ASC, row_id ASC)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn search_and_refine_quantized_partition(
+        &self,
+        partition_id: usize,
+        query: &Query,
+        raw_pre_filter: Arc<dyn PreFilter>,
+        candidate_pre_filter: Arc<dyn PreFilter>,
+        seg_mask: Option<Arc<RowAddrMask>>,
+        metrics: &dyn MetricsCollector,
+        candidate_limit: usize,
+        prepared_query: &PreparedRqQuantizedQuery,
+    ) -> Result<RecordBatch> {
+        if partition_id >= self.ivf.num_partitions() {
+            return Err(Error::index(format!(
+                "partition id {partition_id} is out of range of {} partitions",
+                self.ivf.num_partitions()
+            )));
+        }
+        // Check raw segment prefilter readiness & emptiness BEFORE loading the
+        // partition (and before RestrictedPreFilter hides `selects_nothing()`).
+        raw_pre_filter.wait_for_ready().await?;
+        if raw_pre_filter.selects_nothing()
+            || seg_mask
+                .as_deref()
+                .is_some_and(|mask| mask.max_len() == Some(0))
+        {
+            return Ok(RecordBatch::new_empty(VECTOR_RESULT_SCHEMA.clone()));
+        }
+
+        let loaded = self
+            .load_quantized_partition(partition_id, query, candidate_pre_filter, metrics)
+            .await?;
+        let raw_query_context = prepared_query.get_or_init(self, &query.key)?;
+        let rq_search_cache = self.rq_search_cache.clone();
+        let scratch_pool = self.scratch_pool.clone();
+        let use_query_residual = self.use_query_residual;
+        let use_residual_scratch = self.use_residual_scratch;
+        let query_k = query.k;
+        let lower_bound = query.lower_bound.unwrap_or(f32::MIN);
+        let upper_bound = query.upper_bound.unwrap_or(f32::MAX);
+
+        let (batch, local_metrics) = spawn_cpu(move || {
+            let local_metrics = LocalMetricsCollector::default();
+            let batch = scratch_pool.with_scratch(|scratch| {
+                Self::score_loaded_quantized_partition(
+                    loaded,
+                    query_k,
+                    lower_bound,
+                    upper_bound,
+                    candidate_limit,
+                    seg_mask.as_deref(),
+                    rq_search_cache.as_deref(),
+                    raw_query_context.as_deref(),
+                    use_query_residual,
+                    use_residual_scratch,
+                    scratch,
+                    &local_metrics,
+                )
+            })?;
+            Result::Ok((batch, local_metrics))
+        })
+        .await?;
+
+        local_metrics.dump_into(metrics);
+        Ok(batch)
+    }
+
+    /// Chunked fused quantized refinement across a range of partitions when
+    /// `QuantizedRefinementCache` is disabled and `query_parallelism <= 1`.
+    ///
+    /// Bounds pinned partition memory by [`GLOBAL_TOPK_CHUNK_BYTES`] and
+    /// [`GLOBAL_TOPK_CHUNK_MAX_PARTITIONS`], amortizing `spawn_cpu` dispatches
+    /// while streaming each partition's `<= query.k` batch to `on_batch` in
+    /// partition order so the caller can update `state` and an `O(k)` heap
+    /// immediately without retaining all partition batches in memory.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn search_and_refine_quantized_partitions_chunked(
+        &self,
+        partitions: &UInt32Array,
+        q_c_dists: &Float32Array,
+        count: usize,
+        query: &Query,
+        raw_pre_filter: Arc<dyn PreFilter>,
+        candidate_pre_filter: Arc<dyn PreFilter>,
+        seg_mask: Option<Arc<RowAddrMask>>,
+        metrics: &dyn MetricsCollector,
+        candidate_limit: usize,
+        prepared_query: &PreparedRqQuantizedQuery,
+        mut on_batch: impl FnMut(RecordBatch),
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        if partitions.len() != q_c_dists.len() {
+            return Err(Error::invalid_input(format!(
+                "partition count {} does not match centroid distance count {}",
+                partitions.len(),
+                q_c_dists.len()
+            )));
+        }
+        for idx in 0..count {
+            let part_id = partitions.value(idx) as usize;
+            if part_id >= self.ivf.num_partitions() {
+                return Err(Error::index(format!(
+                    "partition id {part_id} is out of range of {} partitions",
+                    self.ivf.num_partitions()
+                )));
+            }
+        }
+        raw_pre_filter.wait_for_ready().await?;
+        if raw_pre_filter.selects_nothing()
+            || seg_mask
+                .as_deref()
+                .is_some_and(|mask| mask.max_len() == Some(0))
+        {
+            return Ok(());
+        }
+
+        let raw_query_context = prepared_query.get_or_init(self, &query.key)?;
+        let chunk_bytes_limit = *GLOBAL_TOPK_CHUNK_BYTES;
+        let query_k = query.k;
+        let lower_bound = query.lower_bound.unwrap_or(f32::MIN);
+        let upper_bound = query.upper_bound.unwrap_or(f32::MAX);
+
+        let mut idx = 0;
+        while idx < count {
+            let mut chunk = Vec::new();
+            let mut chunk_bytes = 0usize;
+            while idx < count
+                && (chunk.is_empty()
+                    || (chunk_bytes < chunk_bytes_limit
+                        && chunk.len() < GLOBAL_TOPK_CHUNK_MAX_PARTITIONS))
+            {
+                let part_id = partitions.value(idx) as usize;
+                let mut part_query = query.clone();
+                part_query.dist_q_c = q_c_dists.value(idx);
+                let loaded = self
+                    .load_quantized_partition(
+                        part_id,
+                        &part_query,
+                        candidate_pre_filter.clone(),
+                        metrics,
+                    )
+                    .await?;
+                chunk_bytes = chunk_bytes.saturating_add(loaded.part_entry.size_bytes());
+                chunk.push(loaded);
+                idx += 1;
+            }
+
+            let rq_search_cache = self.rq_search_cache.clone();
+            let raw_query_context = raw_query_context.clone();
+            let scratch_pool = self.scratch_pool.clone();
+            let seg_mask = seg_mask.clone();
+            let use_query_residual = self.use_query_residual;
+            let use_residual_scratch = self.use_residual_scratch;
+
+            let (batches, local_metrics) = spawn_cpu(move || {
+                let local_metrics = LocalMetricsCollector::default();
+                let mut out = Vec::with_capacity(chunk.len());
+                scratch_pool.with_scratch(|scratch| -> Result<()> {
+                    for loaded in chunk {
+                        let batch = Self::score_loaded_quantized_partition(
+                            loaded,
+                            query_k,
+                            lower_bound,
+                            upper_bound,
+                            candidate_limit,
+                            seg_mask.as_deref(),
+                            rq_search_cache.as_deref(),
+                            raw_query_context.as_deref(),
+                            use_query_residual,
+                            use_residual_scratch,
+                            scratch,
+                            &local_metrics,
+                        )?;
+                        out.push(batch);
+                    }
+                    Ok(())
+                })?;
+                Result::Ok((out, local_metrics))
+            })
+            .await?;
+
+            local_metrics.dump_into(metrics);
+            for batch in batches {
+                on_batch(batch);
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -4444,6 +5081,13 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> PartitionSearchSource 
             }) as Box<dyn BatchPartition>)
         }
         .boxed()
+    }
+
+    fn validate_partition_ids(&self, partitions: &UInt32Array, range: Range<usize>) -> Result<()> {
+        for idx in range {
+            self.validate_query_partition_id(partitions.value(idx) as usize)?;
+        }
+        Ok(())
     }
 
     fn raw_query_context(&self, query: &ArrayRef) -> Result<Option<Arc<RabitRawQueryContext>>> {

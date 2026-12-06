@@ -5163,23 +5163,31 @@ mod tests {
 
     #[tokio::test]
     async fn test_local_expected_generation() {
-        let file = TempStdFile::default();
-        let path = Path::from_filesystem_path(&file).unwrap();
-        let store = ObjectStore::local();
+        let directory = TempStdDir::default();
+        let file = directory.join("manifest");
+        let replacement = directory.join("replacement");
         let data = b"published";
         write(&file, data).unwrap();
-        let metadata = std::fs::metadata(&file).unwrap();
-        let etag = crate::object_writer::get_etag(&metadata);
-        for tag in [&etag, &format!("\"{etag}\"")] {
-            let reader = store
-                .open_with_expected_generation(&path, metadata.len(), tag)
-                .await
-                .unwrap();
-            assert_eq!(reader.get_all().await.unwrap().as_ref(), data);
-        }
-        let wrong_tag = format!("{etag}x");
+        let path = Path::from_filesystem_path(&file).unwrap();
+        let store = ObjectStore::local();
+        let meta = store.inner.head(&path).await.unwrap();
+        let etag = meta.e_tag.unwrap();
+        let bare_etag = etag.strip_prefix('"').unwrap().strip_suffix('"').unwrap();
+        let reader = store
+            .open_with_expected_generation(&path, meta.size, &etag)
+            .await
+            .unwrap();
+        let legacy_reader = store
+            .open_with_expected_generation(&path, meta.size, bare_etag)
+            .await
+            .unwrap();
+
+        write(&replacement, b"different").unwrap();
+        std::fs::rename(replacement, file).unwrap();
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), data);
+        assert_eq!(legacy_reader.get_all().await.unwrap().as_ref(), data);
         let result = store
-            .open_with_expected_generation(&path, metadata.len(), &wrong_tag)
+            .open_with_expected_generation(&path, meta.size, &etag)
             .await;
         assert!(
             result

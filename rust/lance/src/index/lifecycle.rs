@@ -209,6 +209,7 @@ pub(super) async fn build_index_metadata_from_segments(
     let new_indices = futures::stream::iter(segments.into_iter().map(|segment| async move {
         let clustering_id = segment.clustering_id();
         let metadata = segment.metadata().clone();
+        let file_metadata_sizes = segment.file_metadata_sizes().clone();
         let (
             uuid,
             fragment_bitmap,
@@ -241,6 +242,13 @@ pub(super) async fn build_index_metadata_from_segments(
         let index_dir = dataset.indices_dir().join(uuid.to_string());
         let mut files =
             list_index_files_with_sizes(&dataset.table_state.object_store, &index_dir).await?;
+        for file in &mut files {
+            if let Some(&(expected_size, meta_size)) = file_metadata_sizes.get(&file.path)
+                && file.size_bytes == expected_size
+            {
+                file.file_metadata_size_bytes = Some(meta_size);
+            }
+        }
         if is_inverted_index {
             retain_committed_inverted_files(&mut files);
         }

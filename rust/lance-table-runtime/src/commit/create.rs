@@ -327,6 +327,8 @@ pub async fn commit_new_dataset_with_publication(
             }
             record_new_dataset_commit(
                 metadata_cache,
+                session.as_ref(),
+                uri,
                 object_store,
                 transaction,
                 &manifest,
@@ -369,6 +371,8 @@ pub async fn commit_new_dataset_with_publication(
                     let committed_manifest = *committed_manifest;
                     record_new_dataset_commit(
                         metadata_cache,
+                        session.as_ref(),
+                        uri,
                         object_store,
                         transaction,
                         &committed_manifest,
@@ -422,6 +426,8 @@ pub async fn commit_new_dataset_with_publication(
                     let committed_manifest = *committed_manifest;
                     record_new_dataset_commit(
                         metadata_cache,
+                        session.as_ref(),
+                        uri,
                         object_store,
                         transaction,
                         &committed_manifest,
@@ -457,6 +463,8 @@ pub async fn commit_new_dataset_with_publication(
 /// direct-success and verified-own-commit paths of [`commit_new_dataset`].
 async fn record_new_dataset_commit(
     metadata_cache: &DSMetadataCache,
+    session: &TableSession,
+    uri: &str,
     object_store: &ObjectStore,
     transaction: &Transaction,
     manifest: &Manifest,
@@ -475,4 +483,5 @@ async fn record_new_dataset_commit(
     metadata_cache
         .insert_with_key(&manifest_key, Arc::new(manifest.clone()))
         .await;
+    session.record_cached_manifest_version(uri, location.version);
 }

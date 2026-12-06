@@ -65,7 +65,7 @@ pub const DEFAULT_READ_CHUNK_SIZE: u64 = 8 * 1024 * 1024;
 // use these later we should make them lazily loaded and then cached once loaded.
 //
 // We store their position / length for debugging purposes
-#[derive(Debug, DeepSizeOf)]
+#[derive(Debug, Clone, Copy, DeepSizeOf)]
 pub struct BufferDescriptor {
     pub position: u64,
     pub size: u64,
@@ -168,6 +168,30 @@ impl CachedFileMetadata {
     /// Total file size in bytes.
     pub fn file_size(&self) -> u64 {
         self.file_size_bytes
+    }
+
+    /// Return a cloned `CachedFileMetadata` with `retained_global_buffers` cleared.
+    ///
+    /// Callers that eagerly decode all required global buffers at open time can
+    /// drop the retained raw byte copies so live readers and metadata caches do
+    /// not hold duplicate buffers in RAM.
+    pub fn without_retained_global_buffers(&self) -> Arc<Self> {
+        Arc::new(Self {
+            file_schema: self.file_schema.clone(),
+            column_metadatas: self.column_metadatas.clone(),
+            column_infos: self.column_infos.clone(),
+            num_rows: self.num_rows,
+            file_buffers: self.file_buffers.clone(),
+            num_data_bytes: self.num_data_bytes,
+            num_column_metadata_bytes: self.num_column_metadata_bytes,
+            num_global_buffer_bytes: self.num_global_buffer_bytes,
+            num_footer_bytes: self.num_footer_bytes,
+            major_version: self.major_version,
+            minor_version: self.minor_version,
+            version: self.version,
+            file_size_bytes: self.file_size_bytes,
+            retained_global_buffers: BTreeMap::new(),
+        })
     }
 }
 
@@ -2388,7 +2412,7 @@ impl FileReader {
         }
     }
 
-    pub(crate) async fn try_open_for_dispatch(
+    pub async fn try_open_for_dispatch(
         scheduler: FileScheduler,
         base_projection: Option<ReaderProjection>,
         decoder_plugins: Arc<DecoderPlugins>,
@@ -2503,6 +2527,22 @@ impl FileReader {
 
     pub fn version(&self) -> ConcreteFileVersion {
         self.metadata.version
+    }
+
+    /// Release any raw global buffers retained from the initial tail read on
+    /// both `self.metadata` and the internal metadata provider.
+    ///
+    /// Subsequent `read_global_buffer` calls transparently fall back to
+    /// reading from the underlying scheduler.
+    pub fn clear_retained_global_buffers(&mut self) {
+        if self.metadata.retained_global_buffers.is_empty() {
+            return;
+        }
+        let stripped = self.metadata.without_retained_global_buffers();
+        self.metadata = stripped.clone();
+        if matches!(self.core.metadata_provider, FileMetadataProvider::Full(_)) {
+            self.core.metadata_provider = FileMetadataProvider::Full(stripped);
+        }
     }
 
     async fn prepare(&self, projection: ReaderProjection) -> Result<(PreparedProjection, u64)> {
@@ -8159,6 +8199,53 @@ mod tests {
 
         let stats = fs.object_store.io_stats_incremental();
         assert_eq!(stats.read_iops, expected_read_iops);
+    }
+
+    #[tokio::test]
+    async fn test_clear_retained_global_buffers_releases_tail_copy_and_falls_back() {
+        use lance_core::deepsize::DeepSizeOf;
+        let fs = FsFixture::default();
+        let block_size = fs.object_store.block_size();
+        // Keep total file size > block_size so ObjectStore does not wrap it in
+        // SmallReader (which caches the full file), while setting a larger tail
+        // read window so global buffer 1 is still retained at open time.
+        let buffer = Bytes::from(vec![42u8; block_size + 256]);
+        write_file_with_global_buffer(&fs, buffer.clone()).await;
+
+        let file_scheduler = fs
+            .scheduler
+            .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+            .await
+            .unwrap()
+            .with_metadata_read_size(4 * block_size)
+            .unwrap();
+        let mut file_reader = FileReader::try_open(
+            file_scheduler,
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &test_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            file_reader
+                .metadata()
+                .retained_global_buffers
+                .contains_key(&1)
+        );
+        let size_before = file_reader.metadata().deep_size_of();
+        fs.object_store.io_stats_incremental();
+        assert_eq!(file_reader.read_global_buffer(1).await.unwrap(), buffer);
+        assert_eq!(fs.object_store.io_stats_incremental().read_iops, 0);
+
+        file_reader.clear_retained_global_buffers();
+        assert!(file_reader.metadata().retained_global_buffers.is_empty());
+        assert!(file_reader.metadata().deep_size_of() < size_before);
+
+        assert_eq!(file_reader.read_global_buffer(1).await.unwrap(), buffer);
+        assert_eq!(fs.object_store.io_stats_incremental().read_iops, 1);
     }
 
     /// A file whose only global buffer is the schema (i.e. a plain data file, the

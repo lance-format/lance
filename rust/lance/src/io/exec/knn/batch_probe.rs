@@ -273,15 +273,25 @@ pub(super) async fn search_batch(
         .iter()
         .flat_map(|parts| parts.values().iter().copied())
         .collect();
-    // The batch search loads each distinct partition once for every query that
-    // probes it, so the union is the honest "partitions searched" count.
-    metrics
-        .partitions_searched
-        .add(distinct_partitions.len() as usize);
     let index_metrics: Arc<dyn MetricsCollector> = Arc::new(metrics.index_metrics.clone());
     let per_query = index
-        .search_partitions_batch(query, partitions, q_c_dists, pre_filter, index_metrics)
+        .search_partitions_batch(
+            query,
+            partitions,
+            q_c_dists,
+            pre_filter.clone(),
+            index_metrics,
+        )
         .await?;
+    // The batch search loads each distinct partition once for every query that
+    // probes it, so the union is the honest "partitions searched" count. When
+    // the prefilter selects nothing, `search_partitions_batch` short-circuits
+    // before loading any partitions.
+    if !pre_filter.selects_nothing() {
+        metrics
+            .partitions_searched
+            .add(distinct_partitions.len() as usize);
+    }
     // A mismatch would silently drop or misattribute results.
     if per_query.len() != query_count {
         return Err(DataFusionError::Internal(format!(

@@ -1722,21 +1722,21 @@ async fn merge_partitions(
         serde_json::to_string(&partition_index_metadata)?,
     );
 
-    let storage_summary = storage_writer.finish().await?;
-    let index_summary = index_writer.finish().await?;
+    let storage_result = storage_writer.finish_with_metadata_size().await?;
+    let index_result = index_writer.finish_with_metadata_size().await?;
 
     log::info!("merging {} partitions done", ivf.num_partitions());
 
     Ok(vec![
         IndexFile {
             path: INDEX_AUXILIARY_FILE_NAME.to_string(),
-            size_bytes: storage_summary.size_bytes,
-            file_metadata_size_bytes: None,
+            size_bytes: storage_result.summary().size_bytes,
+            file_metadata_size_bytes: Some(storage_result.metadata_size_bytes()),
         },
         IndexFile {
             path: INDEX_FILE_NAME.to_string(),
-            size_bytes: index_summary.size_bytes,
-            file_metadata_size_bytes: None,
+            size_bytes: index_result.summary().size_bytes,
+            file_metadata_size_bytes: Some(index_result.metadata_size_bytes()),
         },
     ])
 }

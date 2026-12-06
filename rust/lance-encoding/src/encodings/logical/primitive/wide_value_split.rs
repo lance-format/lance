@@ -574,7 +574,7 @@ pub(super) mod tests {
         let mut repdef = RepDefBuilder::default();
         repdef.add_validity_bitmap(array.nulls().unwrap().clone());
         let repdef = RepDefBuilder::normalize(vec![repdef]).serialize();
-        let metadata = dictionary_limit
+        let metadata: HashMap<String, String> = dictionary_limit
             .map(|limit| (DICT_MAX_SIZE_META_KEY.to_string(), limit.to_string()))
             .into_iter()
             .collect();
