@@ -241,6 +241,19 @@ message AddFragment {
    * this file.
    */
   bool data_unchanged = 9;
+  /*
+   * The clustering definition used to organize this fragment. When present,
+   * this is a non-zero id in the resulting Manifest.clustering list. Absent
+   * means the writer makes no clustering claim. Carried unchanged into the
+   * DataFragment; it is not a transaction-local id and is not remapped.
+   */
+  optional uint32 clustering_id = 10;
+  /*
+   * Generic fragment metadata, carried unchanged into DataFragment.metadata,
+   * including unknown keys. Empty means the writer supplies no metadata.
+   * New fragments do not inherit metadata from fragments they replace.
+   */
+  map<string, string> metadata = 11;
 }
 
 /*
@@ -552,6 +565,19 @@ message AddIndexSegment {
    * pruning of stale coverage, which would admit older segments.
    */
   optional uint64 dataset_version = 11;
+  /*
+   * The clustering definition used to build this segment. When present,
+   * this is a non-zero id in the resulting Manifest.clustering list. Absent
+   * means the writer makes no clustering claim. Carried unchanged into the
+   * IndexMetadata; it is not a transaction-local id and is not remapped.
+   */
+  optional uint32 clustering_id = 13;
+  /*
+   * Generic segment metadata, carried unchanged into IndexMetadata.metadata,
+   * including unknown keys. Empty means the writer supplies no metadata.
+   * New segments do not inherit metadata from segments they replace.
+   */
+  map<string, string> metadata = 14;
 }
 
 /*
