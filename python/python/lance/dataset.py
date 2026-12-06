@@ -2797,6 +2797,7 @@ class LanceDataset(pa.dataset.Dataset):
         >>> dataset.delete("a = 1 or b in ('a', 'b')")
         {'num_deleted_rows': 2}
         """
+        _check_non_negative("conflict_retries", conflict_retries)
         encoded_predicate = (
             _serialize_expression(predicate, self._ds.schema)
             if isinstance(predicate, pa.compute.Expression)
@@ -3002,6 +3003,7 @@ class LanceDataset(pa.dataset.Dataset):
         1  4  b
         2  5  c
         """
+        _check_non_negative("conflict_retries", conflict_retries)
         encoded_where = (
             _serialize_expression(where, self._ds.schema)
             if isinstance(where, pa.compute.Expression)
