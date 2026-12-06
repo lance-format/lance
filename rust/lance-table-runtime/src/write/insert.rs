@@ -249,6 +249,16 @@ impl<'a> InsertBuilder<'a> {
             .with_disable_transaction_file(context.params.disable_transaction_file)
             .use_non_reusable_field_ids(context.params.enable_non_reusable_field_ids);
 
+        if context.dest.table().is_none()
+            && context
+                .object_store
+                .native_initial_manifest_fsync()
+                .is_some()
+        {
+            let original_mode = self.params.map_or(WriteMode::Create, |params| params.mode);
+            commit_builder = commit_builder.with_initial_insert_mode(original_mode);
+        }
+
         if let Some(params) = context.params.store_params.as_ref() {
             commit_builder = commit_builder.with_store_params(params.clone());
         }
