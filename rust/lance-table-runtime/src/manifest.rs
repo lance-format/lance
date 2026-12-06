@@ -47,7 +47,6 @@ pub fn decode_index_metadata(
         .collect()
 }
 
-#[derive(Clone, Copy)]
 enum OrdinaryManifestRead<'a> {
     Storage,
     PrefetchedTail(PrefetchedManifestTail),
@@ -336,9 +335,10 @@ impl Table {
         reader: &dyn Reader,
         prefetch_indices: bool,
     ) -> Result<ManifestSections> {
+        let mut location = location.clone();
         Self::load_manifest_sections(
             object_store,
-            location,
+            &mut location,
             uri,
             session,
             ManifestRead::CatchUp {
