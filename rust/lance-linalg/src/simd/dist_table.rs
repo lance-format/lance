@@ -37,6 +37,22 @@ lance_core::dispatch! {
     };
 }
 
+/// [`SumU16Fn`] widening into `u32`s for arbitrarily wide `code_len`.
+type SumU32Fn = unsafe fn(&[u8], &[u8], usize, &mut [MaybeUninit<u32>]);
+
+lance_core::dispatch! {
+    static SUM_U32: Dispatch<SumU32Fn> = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            &[SUM_U32_AVX512, SUM_U32_AVX2, SUM_U32_SCALAR]
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            &[SUM_U32_SCALAR]
+        }
+    };
+}
+
 /// [`SumU16Fn`] for the high-accuracy table, which holds `64` bytes per code
 /// byte and sums into `u32`s.
 type SumHaccFn = unsafe fn(&[u8], &[u8], usize, &mut [MaybeUninit<u32>]);
@@ -45,7 +61,7 @@ lance_core::dispatch! {
     static SUM_HACC: Dispatch<SumHaccFn> = {
         #[cfg(target_arch = "x86_64")]
         {
-            &[SUM_HACC_AVX2, SUM_HACC_SCALAR]
+            &[SUM_HACC_AVX512, SUM_HACC_AVX2, SUM_HACC_SCALAR]
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
@@ -192,7 +208,21 @@ lance_core::target_kernel! {
     ) {
         let n = dists.len();
         assert_row_major_bounds(n, code_len, codes, dist_table, BATCH_SIZE);
-        for i in (0..n).step_by(BATCH_SIZE) {
+        let mut i = 0;
+        while i + 2 * BATCH_SIZE <= n {
+            unsafe {
+                let (ret_a, ret_b) = sum_dist_table_chunk_pair_avx512(
+                    &codes[i * code_len..(i + BATCH_SIZE) * code_len],
+                    &codes[(i + BATCH_SIZE) * code_len..(i + 2 * BATCH_SIZE) * code_len],
+                    dist_table,
+                );
+                let out = dists.as_mut_ptr().add(i) as *mut __m512i;
+                _mm512_storeu_si512(out, ret_a);
+                _mm512_storeu_si512(out.add(1), ret_b);
+            }
+            i += 2 * BATCH_SIZE;
+        }
+        if i < n {
             // The bounds asserted above cover every load of the batch.
             unsafe {
                 sum_dist_table_32bytes_batch_avx512(
@@ -307,45 +337,282 @@ pub fn sum_4bit_dist_table_u32_uninit(
     dist_table: &[u8],
     dists: &mut [MaybeUninit<u32>],
 ) {
-    // The chunk kernels check only their own chunk, so the whole input is
-    // checked here for a clear panic.
-    assert_row_major_bounds(n, code_len, codes, dist_table, BATCH_SIZE);
-    let dists = &mut dists[..n];
+    SUM_U32
+        .get()
+        .call(codes, dist_table, code_len, &mut dists[..n]);
+}
 
-    if code_len == 0 {
-        dists.fill(MaybeUninit::new(0));
-        return;
+lance_core::target_kernel! {
+    #[target_features()]
+    #[candidate(SUM_U32_SCALAR: SumU32Fn)]
+    fn sum_u32_scalar(
+        codes: &[u8],
+        dist_table: &[u8],
+        code_len: usize,
+        dists: &mut [MaybeUninit<u32>],
+    ) {
+        let n = dists.len();
+        assert_row_major_bounds(n, code_len, codes, dist_table, BATCH_SIZE);
+        if code_len == 0 {
+            dists.fill(MaybeUninit::new(0));
+            return;
+        }
+        let sum_u16 = SUM_U16.get();
+        for i in (0..n).step_by(BATCH_SIZE) {
+            let batch_codes = &codes[i * code_len..(i + BATCH_SIZE) * code_len];
+            let mut sums = [0u32; BATCH_SIZE];
+            for chunk_start in (0..code_len).step_by(SAFE_U16_CODE_LEN) {
+                let chunk_end = (chunk_start + SAFE_U16_CODE_LEN).min(code_len);
+                let bytes = chunk_start * BATCH_SIZE..chunk_end * BATCH_SIZE;
+                let mut chunk_dists = [MaybeUninit::<u16>::uninit(); BATCH_SIZE];
+                sum_u16.call(
+                    &batch_codes[bytes.clone()],
+                    &dist_table[bytes],
+                    chunk_end - chunk_start,
+                    &mut chunk_dists,
+                );
+                let chunk_dists = unsafe {
+                    std::slice::from_raw_parts(chunk_dists.as_ptr().cast::<u16>(), BATCH_SIZE)
+                };
+                sums.iter_mut()
+                    .zip(chunk_dists.iter())
+                    .for_each(|(sum, chunk_dist)| *sum += *chunk_dist as u32);
+            }
+            dists[i..i + BATCH_SIZE]
+                .iter_mut()
+                .zip(sums.iter())
+                .for_each(|(dist, sum)| {
+                    dist.write(*sum);
+                });
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+lance_core::target_kernel! {
+    #[target_features("avx2")]
+    #[candidate(SUM_U32_AVX2: SumU32Fn)]
+    fn sum_u32_avx2(
+        codes: &[u8],
+        dist_table: &[u8],
+        code_len: usize,
+        dists: &mut [MaybeUninit<u32>],
+    ) {
+        let n = dists.len();
+        assert_row_major_bounds(n, code_len, codes, dist_table, BATCH_SIZE);
+        if code_len == 0 {
+            dists.fill(MaybeUninit::new(0));
+            return;
+        }
+        for i in (0..n).step_by(BATCH_SIZE) {
+            let batch_codes = &codes[i * code_len..(i + BATCH_SIZE) * code_len];
+            let mut sum0 = _mm256_setzero_si256();
+            let mut sum1 = _mm256_setzero_si256();
+            let mut sum2 = _mm256_setzero_si256();
+            let mut sum3 = _mm256_setzero_si256();
+            for chunk_start in (0..code_len).step_by(SAFE_U16_CODE_LEN) {
+                let chunk_end = (chunk_start + SAFE_U16_CODE_LEN).min(code_len);
+                let bytes = chunk_start * BATCH_SIZE..chunk_end * BATCH_SIZE;
+                let mut chunk_dists = [MaybeUninit::<u16>::uninit(); BATCH_SIZE];
+                unsafe {
+                    sum_dist_table_32bytes_batch_avx2(
+                        &batch_codes[bytes.clone()],
+                        &dist_table[bytes],
+                        &mut chunk_dists,
+                    );
+                    let ptr = chunk_dists.as_ptr() as *const __m128i;
+                    sum0 = _mm256_add_epi32(sum0, _mm256_cvtepu16_epi32(_mm_loadu_si128(ptr)));
+                    sum1 = _mm256_add_epi32(sum1, _mm256_cvtepu16_epi32(_mm_loadu_si128(ptr.add(1))));
+                    sum2 = _mm256_add_epi32(sum2, _mm256_cvtepu16_epi32(_mm_loadu_si128(ptr.add(2))));
+                    sum3 = _mm256_add_epi32(sum3, _mm256_cvtepu16_epi32(_mm_loadu_si128(ptr.add(3))));
+                }
+            }
+            unsafe {
+                let out = dists.as_mut_ptr().add(i) as *mut __m256i;
+                _mm256_storeu_si256(out, sum0);
+                _mm256_storeu_si256(out.add(1), sum1);
+                _mm256_storeu_si256(out.add(2), sum2);
+                _mm256_storeu_si256(out.add(3), sum3);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+#[inline]
+unsafe fn sum_dist_table_chunk_pair_avx512(
+    codes_a: &[u8],
+    codes_b: &[u8],
+    dist_table: &[u8],
+) -> (__m512i, __m512i) {
+    let low_mask = _mm512_set1_epi8(0x0f);
+    let mut a0 = _mm512_setzero_si512();
+    let mut a1 = _mm512_setzero_si512();
+    let mut a2 = _mm512_setzero_si512();
+    let mut a3 = _mm512_setzero_si512();
+    let mut b0 = _mm512_setzero_si512();
+    let mut b1 = _mm512_setzero_si512();
+    let mut b2 = _mm512_setzero_si512();
+    let mut b3 = _mm512_setzero_si512();
+
+    let len = codes_a.len();
+    let full64 = len & !63;
+    let mut i = 0;
+    while i < full64 {
+        let lut = _mm512_loadu_si512(dist_table.as_ptr().add(i) as *const __m512i);
+        let ca = _mm512_loadu_si512(codes_a.as_ptr().add(i) as *const __m512i);
+        let cb = _mm512_loadu_si512(codes_b.as_ptr().add(i) as *const __m512i);
+
+        let loa = _mm512_and_si512(ca, low_mask);
+        let hia = _mm512_and_si512(_mm512_srli_epi16::<4>(ca), low_mask);
+        let lob = _mm512_and_si512(cb, low_mask);
+        let hib = _mm512_and_si512(_mm512_srli_epi16::<4>(cb), low_mask);
+
+        let r_loa = _mm512_shuffle_epi8(lut, loa);
+        let r_hia = _mm512_shuffle_epi8(lut, hia);
+        let r_lob = _mm512_shuffle_epi8(lut, lob);
+        let r_hib = _mm512_shuffle_epi8(lut, hib);
+
+        a0 = _mm512_add_epi16(a0, r_loa);
+        a1 = _mm512_add_epi16(a1, _mm512_srli_epi16::<8>(r_loa));
+        a2 = _mm512_add_epi16(a2, r_hia);
+        a3 = _mm512_add_epi16(a3, _mm512_srli_epi16::<8>(r_hia));
+
+        b0 = _mm512_add_epi16(b0, r_lob);
+        b1 = _mm512_add_epi16(b1, _mm512_srli_epi16::<8>(r_lob));
+        b2 = _mm512_add_epi16(b2, r_hib);
+        b3 = _mm512_add_epi16(b3, _mm512_srli_epi16::<8>(r_hib));
+
+        i += 64;
+    }
+    if i < len {
+        let load_mask: __mmask64 = (1u64 << (len - i)) - 1;
+        let lut = _mm512_maskz_loadu_epi8(load_mask, dist_table.as_ptr().add(i) as *const i8);
+        let ca = _mm512_maskz_loadu_epi8(load_mask, codes_a.as_ptr().add(i) as *const i8);
+        let cb = _mm512_maskz_loadu_epi8(load_mask, codes_b.as_ptr().add(i) as *const i8);
+
+        let loa = _mm512_and_si512(ca, low_mask);
+        let hia = _mm512_and_si512(_mm512_srli_epi16::<4>(ca), low_mask);
+        let lob = _mm512_and_si512(cb, low_mask);
+        let hib = _mm512_and_si512(_mm512_srli_epi16::<4>(cb), low_mask);
+
+        let r_loa = _mm512_shuffle_epi8(lut, loa);
+        let r_hia = _mm512_shuffle_epi8(lut, hia);
+        let r_lob = _mm512_shuffle_epi8(lut, lob);
+        let r_hib = _mm512_shuffle_epi8(lut, hib);
+
+        a0 = _mm512_add_epi16(a0, r_loa);
+        a1 = _mm512_add_epi16(a1, _mm512_srli_epi16::<8>(r_loa));
+        a2 = _mm512_add_epi16(a2, r_hia);
+        a3 = _mm512_add_epi16(a3, _mm512_srli_epi16::<8>(r_hia));
+
+        b0 = _mm512_add_epi16(b0, r_lob);
+        b1 = _mm512_add_epi16(b1, _mm512_srli_epi16::<8>(r_lob));
+        b2 = _mm512_add_epi16(b2, r_hib);
+        b3 = _mm512_add_epi16(b3, _mm512_srli_epi16::<8>(r_hib));
     }
 
-    let sum_u16 = SUM_U16.get();
-    for i in (0..n).step_by(BATCH_SIZE) {
-        let batch_codes = &codes[i * code_len..(i + BATCH_SIZE) * code_len];
-        let mut sums = [0u32; BATCH_SIZE];
-        for chunk_start in (0..code_len).step_by(SAFE_U16_CODE_LEN) {
-            let chunk_end = (chunk_start + SAFE_U16_CODE_LEN).min(code_len);
-            // Bytes are grouped by sub-vector, so one range slices both arrays.
-            let bytes = chunk_start * BATCH_SIZE..chunk_end * BATCH_SIZE;
-            let mut chunk_dists = [MaybeUninit::<u16>::uninit(); BATCH_SIZE];
-            sum_u16.call(
-                &batch_codes[bytes.clone()],
-                &dist_table[bytes],
-                chunk_end - chunk_start,
-                &mut chunk_dists,
-            );
-            // The dispatched kernel initialized every chunk output slot.
-            let chunk_dists = unsafe {
-                std::slice::from_raw_parts(chunk_dists.as_ptr().cast::<u16>(), BATCH_SIZE)
-            };
-            sums.iter_mut()
-                .zip(chunk_dists.iter())
-                .for_each(|(sum, chunk_dist)| *sum += *chunk_dist as u32);
+    let fold = |x0: __m512i, x1: __m512i, x2: __m512i, x3: __m512i| -> __m512i {
+        let x0 = _mm512_sub_epi16(x0, _mm512_slli_epi16::<8>(x1));
+        let x2 = _mm512_sub_epi16(x2, _mm512_slli_epi16::<8>(x3));
+        let r1 = _mm512_add_epi16(
+            _mm512_mask_blend_epi64(0xF0, x0, x1),
+            _mm512_shuffle_i64x2::<0x4E>(x0, x1),
+        );
+        let r2 = _mm512_add_epi16(
+            _mm512_mask_blend_epi64(0xF0, x2, x3),
+            _mm512_shuffle_i64x2::<0x4E>(x2, x3),
+        );
+        _mm512_add_epi16(
+            _mm512_shuffle_i64x2::<0x88>(r1, r2),
+            _mm512_shuffle_i64x2::<0xDD>(r1, r2),
+        )
+    };
+    (fold(a0, a1, a2, a3), fold(b0, b1, b2, b3))
+}
+
+#[cfg(target_arch = "x86_64")]
+lance_core::target_kernel! {
+    #[target_features("avx512f", "avx512bw")]
+    #[candidate(SUM_U32_AVX512: SumU32Fn)]
+    fn sum_u32_avx512(
+        codes: &[u8],
+        dist_table: &[u8],
+        code_len: usize,
+        dists: &mut [MaybeUninit<u32>],
+    ) {
+        let n = dists.len();
+        assert_row_major_bounds(n, code_len, codes, dist_table, BATCH_SIZE);
+        if code_len == 0 {
+            dists.fill(MaybeUninit::new(0));
+            return;
         }
-        dists[i..i + BATCH_SIZE]
-            .iter_mut()
-            .zip(sums.iter())
-            .for_each(|(dist, sum)| {
-                dist.write(*sum);
-            });
+        let mut i = 0;
+        while i + 2 * BATCH_SIZE <= n {
+            let batch_a = &codes[i * code_len..(i + BATCH_SIZE) * code_len];
+            let batch_b = &codes[(i + BATCH_SIZE) * code_len..(i + 2 * BATCH_SIZE) * code_len];
+            let mut sum_a_lo = _mm512_setzero_si512();
+            let mut sum_a_hi = _mm512_setzero_si512();
+            let mut sum_b_lo = _mm512_setzero_si512();
+            let mut sum_b_hi = _mm512_setzero_si512();
+            for chunk_start in (0..code_len).step_by(SAFE_U16_CODE_LEN) {
+                let chunk_end = (chunk_start + SAFE_U16_CODE_LEN).min(code_len);
+                let bytes = chunk_start * BATCH_SIZE..chunk_end * BATCH_SIZE;
+                let (ret_a, ret_b) = unsafe {
+                    sum_dist_table_chunk_pair_avx512(
+                        &batch_a[bytes.clone()],
+                        &batch_b[bytes.clone()],
+                        &dist_table[bytes],
+                    )
+                };
+                sum_a_lo = _mm512_add_epi32(
+                    sum_a_lo,
+                    _mm512_cvtepu16_epi32(_mm512_castsi512_si256(ret_a)),
+                );
+                sum_a_hi = _mm512_add_epi32(
+                    sum_a_hi,
+                    _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64::<1>(ret_a)),
+                );
+                sum_b_lo = _mm512_add_epi32(
+                    sum_b_lo,
+                    _mm512_cvtepu16_epi32(_mm512_castsi512_si256(ret_b)),
+                );
+                sum_b_hi = _mm512_add_epi32(
+                    sum_b_hi,
+                    _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64::<1>(ret_b)),
+                );
+            }
+            unsafe {
+                let out = dists.as_mut_ptr().add(i) as *mut __m512i;
+                _mm512_storeu_si512(out, sum_a_lo);
+                _mm512_storeu_si512(out.add(1), sum_a_hi);
+                _mm512_storeu_si512(out.add(2), sum_b_lo);
+                _mm512_storeu_si512(out.add(3), sum_b_hi);
+            }
+            i += 2 * BATCH_SIZE;
+        }
+        if i < n {
+            let batch_codes = &codes[i * code_len..(i + BATCH_SIZE) * code_len];
+            let mut sum_lo = _mm512_setzero_si512();
+            let mut sum_hi = _mm512_setzero_si512();
+            for chunk_start in (0..code_len).step_by(SAFE_U16_CODE_LEN) {
+                let chunk_end = (chunk_start + SAFE_U16_CODE_LEN).min(code_len);
+                let bytes = chunk_start * BATCH_SIZE..chunk_end * BATCH_SIZE;
+                let ret = unsafe {
+                    sum_dist_table_chunk_avx512(&batch_codes[bytes.clone()], &dist_table[bytes])
+                };
+                let lo = _mm512_cvtepu16_epi32(_mm512_castsi512_si256(ret));
+                let hi = _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64::<1>(ret));
+                sum_lo = _mm512_add_epi32(sum_lo, lo);
+                sum_hi = _mm512_add_epi32(sum_hi, hi);
+            }
+            unsafe {
+                let out = dists.as_mut_ptr().add(i) as *mut __m512i;
+                _mm512_storeu_si512(out, sum_lo);
+                _mm512_storeu_si512(out.add(1), sum_hi);
+            }
+        }
     }
 }
 
@@ -523,6 +790,126 @@ pub fn sum_4bit_dist_table_u16_scalar(
                     + next_dist_table[low_next_code] as u32;
                 dists[higher_id] += current_dist_table[high_current_code] as u32
                     + next_dist_table[high_next_code] as u32;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+lance_core::target_kernel! {
+    #[target_features("avx512f", "avx512bw")]
+    #[candidate(SUM_HACC_AVX512: SumHaccFn)]
+    fn sum_hacc_avx512(
+        codes: &[u8],
+        hacc_dist_table: &[u8],
+        code_len: usize,
+        dists: &mut [MaybeUninit<u32>],
+    ) {
+        let n = dists.len();
+        assert_row_major_bounds(n, code_len, codes, hacc_dist_table, 64);
+        if code_len == 0 {
+            dists.fill(MaybeUninit::new(0));
+            return;
+        }
+        let low_mask = _mm512_set1_epi8(0x0f);
+        for i in (0..n).step_by(BATCH_SIZE) {
+            let batch_codes = &codes[i * code_len..(i + BATCH_SIZE) * code_len];
+            let mut sum_lo = _mm512_setzero_si512();
+            let mut sum_hi = _mm512_setzero_si512();
+            for code_start in (0..code_len).step_by(SAFE_U16_CODE_LEN) {
+                let code_end = (code_start + SAFE_U16_CODE_LEN).min(code_len);
+                let mut low_accu0 = _mm512_setzero_si512();
+                let mut low_accu1 = _mm512_setzero_si512();
+                let mut low_accu2 = _mm512_setzero_si512();
+                let mut low_accu3 = _mm512_setzero_si512();
+                let mut high_accu0 = _mm512_setzero_si512();
+                let mut high_accu1 = _mm512_setzero_si512();
+                let mut high_accu2 = _mm512_setzero_si512();
+                let mut high_accu3 = _mm512_setzero_si512();
+
+                let mut c_idx = code_start;
+                while c_idx + 2 <= code_end {
+                    unsafe {
+                        let c = _mm512_loadu_si512(batch_codes.as_ptr().add(c_idx * 32) as *const __m512i);
+                        let lo = _mm512_and_si512(c, low_mask);
+                        let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(c), low_mask);
+                        // Table for c_idx has [lo0(32B), hi0(32B)]; c_idx+1 has [lo1(32B), hi1(32B)].
+                        let t0 = _mm512_loadu_si512(hacc_dist_table.as_ptr().add(c_idx * 64) as *const __m512i);
+                        let t1 = _mm512_loadu_si512(hacc_dist_table.as_ptr().add((c_idx + 1) * 64) as *const __m512i);
+                        let lut_low = _mm512_inserti64x4::<1>(t0, _mm512_castsi512_si256(t1));
+                        let lut_high = _mm512_inserti64x4::<0>(t1, _mm512_extracti64x4_epi64::<1>(t0));
+
+                        let r_lo_low = _mm512_shuffle_epi8(lut_low, lo);
+                        let r_hi_low = _mm512_shuffle_epi8(lut_low, hi);
+                        low_accu0 = _mm512_add_epi16(low_accu0, r_lo_low);
+                        low_accu1 = _mm512_add_epi16(low_accu1, _mm512_srli_epi16::<8>(r_lo_low));
+                        low_accu2 = _mm512_add_epi16(low_accu2, r_hi_low);
+                        low_accu3 = _mm512_add_epi16(low_accu3, _mm512_srli_epi16::<8>(r_hi_low));
+
+                        let r_lo_high = _mm512_shuffle_epi8(lut_high, lo);
+                        let r_hi_high = _mm512_shuffle_epi8(lut_high, hi);
+                        high_accu0 = _mm512_add_epi16(high_accu0, r_lo_high);
+                        high_accu1 = _mm512_add_epi16(high_accu1, _mm512_srli_epi16::<8>(r_lo_high));
+                        high_accu2 = _mm512_add_epi16(high_accu2, r_hi_high);
+                        high_accu3 = _mm512_add_epi16(high_accu3, _mm512_srli_epi16::<8>(r_hi_high));
+                    }
+                    c_idx += 2;
+                }
+                if c_idx < code_end {
+                    unsafe {
+                        let mask32: __mmask64 = 0x0000_0000_FFFF_FFFF;
+                        let c = _mm512_maskz_loadu_epi8(mask32, batch_codes.as_ptr().add(c_idx * 32) as *const i8);
+                        let lo = _mm512_and_si512(c, low_mask);
+                        let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(c), low_mask);
+                        let lut_low = _mm512_maskz_loadu_epi8(mask32, hacc_dist_table.as_ptr().add(c_idx * 64) as *const i8);
+                        let lut_high = _mm512_maskz_loadu_epi8(mask32, hacc_dist_table.as_ptr().add(c_idx * 64 + 32) as *const i8);
+
+                        let r_lo_low = _mm512_shuffle_epi8(lut_low, lo);
+                        let r_hi_low = _mm512_shuffle_epi8(lut_low, hi);
+                        low_accu0 = _mm512_add_epi16(low_accu0, r_lo_low);
+                        low_accu1 = _mm512_add_epi16(low_accu1, _mm512_srli_epi16::<8>(r_lo_low));
+                        low_accu2 = _mm512_add_epi16(low_accu2, r_hi_low);
+                        low_accu3 = _mm512_add_epi16(low_accu3, _mm512_srli_epi16::<8>(r_hi_low));
+
+                        let r_lo_high = _mm512_shuffle_epi8(lut_high, lo);
+                        let r_hi_high = _mm512_shuffle_epi8(lut_high, hi);
+                        high_accu0 = _mm512_add_epi16(high_accu0, r_lo_high);
+                        high_accu1 = _mm512_add_epi16(high_accu1, _mm512_srli_epi16::<8>(r_lo_high));
+                        high_accu2 = _mm512_add_epi16(high_accu2, r_hi_high);
+                        high_accu3 = _mm512_add_epi16(high_accu3, _mm512_srli_epi16::<8>(r_hi_high));
+                    }
+                }
+
+                let fold = |a0: __m512i, a1: __m512i, a2: __m512i, a3: __m512i| -> __m512i {
+                    let a0 = _mm512_sub_epi16(a0, _mm512_slli_epi16::<8>(a1));
+                    let a2 = _mm512_sub_epi16(a2, _mm512_slli_epi16::<8>(a3));
+                    let r1 = _mm512_add_epi16(
+                        _mm512_mask_blend_epi64(0xF0, a0, a1),
+                        _mm512_shuffle_i64x2::<0x4E>(a0, a1),
+                    );
+                    let r2 = _mm512_add_epi16(
+                        _mm512_mask_blend_epi64(0xF0, a2, a3),
+                        _mm512_shuffle_i64x2::<0x4E>(a2, a3),
+                    );
+                    _mm512_add_epi16(
+                        _mm512_shuffle_i64x2::<0x88>(r1, r2),
+                        _mm512_shuffle_i64x2::<0xDD>(r1, r2),
+                    )
+                };
+                let low_u16 = fold(low_accu0, low_accu1, low_accu2, low_accu3);
+                let high_u16 = fold(high_accu0, high_accu1, high_accu2, high_accu3);
+
+                let low_lo = _mm512_cvtepu16_epi32(_mm512_castsi512_si256(low_u16));
+                let low_hi = _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64::<1>(low_u16));
+                let high_lo = _mm512_slli_epi32::<8>(_mm512_cvtepu16_epi32(_mm512_castsi512_si256(high_u16)));
+                let high_hi = _mm512_slli_epi32::<8>(_mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64::<1>(high_u16)));
+                sum_lo = _mm512_add_epi32(sum_lo, _mm512_add_epi32(low_lo, high_lo));
+                sum_hi = _mm512_add_epi32(sum_hi, _mm512_add_epi32(low_hi, high_hi));
+            }
+            unsafe {
+                let out = dists.as_mut_ptr().add(i) as *mut __m512i;
+                _mm512_storeu_si512(out, sum_lo);
+                _mm512_storeu_si512(out.add(1), sum_hi);
             }
         }
     }
@@ -765,44 +1152,70 @@ unsafe fn sum_dist_table_32bytes_batch_avx2(
 /// # Safety
 ///
 /// The host must support `avx512f` and `avx512bw`. `codes.len()` must be a
-/// multiple of 32, `dist_table.len() >= codes.len()` and `dists.len() >= 32`.
+/// multiple of 32 and `dist_table.len() >= codes.len()`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw")]
 #[inline]
-unsafe fn sum_dist_table_32bytes_batch_avx512(
-    codes: &[u8],
-    dist_table: &[u8],
-    dists: &mut [MaybeUninit<u16>],
-) {
+unsafe fn sum_dist_table_chunk_avx512(codes: &[u8], dist_table: &[u8]) -> __m512i {
     let low_mask = _mm512_set1_epi8(0x0f);
     let mut accu0 = _mm512_setzero_si512();
     let mut accu1 = _mm512_setzero_si512();
     let mut accu2 = _mm512_setzero_si512();
     let mut accu3 = _mm512_setzero_si512();
 
-    for i in (0..codes.len()).step_by(64) {
-        let remaining = codes.len() - i;
-        let (c, lut_vec) = if remaining >= 64 {
-            (
-                _mm512_loadu_si512(codes.as_ptr().add(i) as *const __m512i),
-                _mm512_loadu_si512(dist_table.as_ptr().add(i) as *const __m512i),
-            )
-        } else {
-            // Only an odd `code_len` reaches here, leaving exactly 32 bytes,
-            // so the shift cannot overflow.
-            let load_mask: __mmask64 = (1 << remaining) - 1;
-            (
-                _mm512_maskz_loadu_epi8(load_mask, codes.as_ptr().add(i) as *const i8),
-                _mm512_maskz_loadu_epi8(load_mask, dist_table.as_ptr().add(i) as *const i8),
-            )
-        };
+    let len = codes.len();
+    let full128 = len & !127;
+    let mut i = 0;
+    while i < full128 {
+        let c0 = _mm512_loadu_si512(codes.as_ptr().add(i) as *const __m512i);
+        let lut0 = _mm512_loadu_si512(dist_table.as_ptr().add(i) as *const __m512i);
+        let c1 = _mm512_loadu_si512(codes.as_ptr().add(i + 64) as *const __m512i);
+        let lut1 = _mm512_loadu_si512(dist_table.as_ptr().add(i + 64) as *const __m512i);
 
+        let lo0 = _mm512_and_si512(c0, low_mask);
+        let hi0 = _mm512_and_si512(_mm512_srli_epi16::<4>(c0), low_mask);
+        let lo1 = _mm512_and_si512(c1, low_mask);
+        let hi1 = _mm512_and_si512(_mm512_srli_epi16::<4>(c1), low_mask);
+
+        let res_lo0 = _mm512_shuffle_epi8(lut0, lo0);
+        let res_hi0 = _mm512_shuffle_epi8(lut0, hi0);
+        let res_lo1 = _mm512_shuffle_epi8(lut1, lo1);
+        let res_hi1 = _mm512_shuffle_epi8(lut1, hi1);
+
+        accu0 = _mm512_add_epi16(accu0, res_lo0);
+        accu1 = _mm512_add_epi16(accu1, _mm512_srli_epi16::<8>(res_lo0));
+        accu2 = _mm512_add_epi16(accu2, res_hi0);
+        accu3 = _mm512_add_epi16(accu3, _mm512_srli_epi16::<8>(res_hi0));
+
+        accu0 = _mm512_add_epi16(accu0, res_lo1);
+        accu1 = _mm512_add_epi16(accu1, _mm512_srli_epi16::<8>(res_lo1));
+        accu2 = _mm512_add_epi16(accu2, res_hi1);
+        accu3 = _mm512_add_epi16(accu3, _mm512_srli_epi16::<8>(res_hi1));
+
+        i += 128;
+    }
+    if i + 64 <= len {
+        let c = _mm512_loadu_si512(codes.as_ptr().add(i) as *const __m512i);
+        let lut_vec = _mm512_loadu_si512(dist_table.as_ptr().add(i) as *const __m512i);
         let lo = _mm512_and_si512(c, low_mask);
         let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(c), low_mask);
-
         let res_lo = _mm512_shuffle_epi8(lut_vec, lo);
         let res_hi = _mm512_shuffle_epi8(lut_vec, hi);
-
+        accu0 = _mm512_add_epi16(accu0, res_lo);
+        accu1 = _mm512_add_epi16(accu1, _mm512_srli_epi16::<8>(res_lo));
+        accu2 = _mm512_add_epi16(accu2, res_hi);
+        accu3 = _mm512_add_epi16(accu3, _mm512_srli_epi16::<8>(res_hi));
+        i += 64;
+    }
+    if i < len {
+        // Only an odd `code_len` reaches here, leaving 32 bytes.
+        let load_mask: __mmask64 = (1u64 << (len - i)) - 1;
+        let c = _mm512_maskz_loadu_epi8(load_mask, codes.as_ptr().add(i) as *const i8);
+        let lut_vec = _mm512_maskz_loadu_epi8(load_mask, dist_table.as_ptr().add(i) as *const i8);
+        let lo = _mm512_and_si512(c, low_mask);
+        let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(c), low_mask);
+        let res_lo = _mm512_shuffle_epi8(lut_vec, lo);
+        let res_hi = _mm512_shuffle_epi8(lut_vec, hi);
         accu0 = _mm512_add_epi16(accu0, res_lo);
         accu1 = _mm512_add_epi16(accu1, _mm512_srli_epi16::<8>(res_lo));
         accu2 = _mm512_add_epi16(accu2, res_hi);
@@ -824,10 +1237,25 @@ unsafe fn sum_dist_table_32bytes_batch_avx512(
         _mm512_mask_blend_epi64(0xF0, accu2, accu3),
         _mm512_shuffle_i64x2::<0x4E>(accu2, accu3),
     );
-    let ret = _mm512_add_epi16(
+    _mm512_add_epi16(
         _mm512_shuffle_i64x2::<0x88>(ret1, ret2),
         _mm512_shuffle_i64x2::<0xDD>(ret1, ret2),
-    );
+    )
+}
+
+/// # Safety
+///
+/// The host must support `avx512f` and `avx512bw`. `codes.len()` must be a
+/// multiple of 32, `dist_table.len() >= codes.len()` and `dists.len() >= 32`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+#[inline]
+unsafe fn sum_dist_table_32bytes_batch_avx512(
+    codes: &[u8],
+    dist_table: &[u8],
+    dists: &mut [MaybeUninit<u16>],
+) {
+    let ret = sum_dist_table_chunk_avx512(codes, dist_table);
     _mm512_storeu_si512(dists.as_mut_ptr() as *mut __m512i, ret);
 }
 
