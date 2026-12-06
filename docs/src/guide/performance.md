@@ -456,6 +456,17 @@ one-second success window. Setting the max rate to `0` removes the client-side
 ceiling while leaving AIMD feedback active. Cloud stores with the same bucket
 and store parameters share each category's budget within a process.
 
+For generic AIMD DELETE streams, `LANCE_IO_THREADS` sets the maximum number
+of pending paths per stream (64 by default). The built-in S3, GCS, and Azure
+providers use this path when both `use_opendal=true` and AIMD are enabled.
+Applications can also use it by wrapping a store with `AimdThrottledStore::new`.
+Native providers manage their own delete concurrency, including native S3 with
+bulk deletion disabled. In the generic wrapper, zero selects one. Values
+above 128 use 128, and invalid values use 64, with a warning. First attempts
+and retries wait for tokens from the shared delete bucket.
+Dropping a stream cancels pending admission. An already issued delete can take effect. Native
+bulk DELETE uses a token per physical HTTP request.
+
 For GET and HEAD on general purpose buckets using the built-in S3 client and
 the default AWS endpoint, the read rate grows by 600 requests/s per successful
 window, up to 20,000 requests/s. S3 Express, custom endpoints, OpenDAL, GCS,
