@@ -21,7 +21,8 @@ use super::{
 use crate::format::{IndexMetadata, Manifest, Transaction};
 
 const INITIAL_LOCK_FILE: &str = ".lancedb_v1.lock";
-const COPY_STAGE_PREFIX: &str = ".lance-clone-";
+// Dataset cleanup already treats files below _versions/.tmp* as staging.
+const CLONE_STAGING_DIR: &str = ".tmp-lance-clone";
 
 struct StagedFile(PathBuf);
 
@@ -40,20 +41,30 @@ enum LocalPublish {
     Linked { durability: io::Result<()> },
 }
 
+struct CloneStage {
+    object_path: ObjectPath,
+    local_path: PathBuf,
+}
+
+impl Drop for CloneStage {
+    fn drop(&mut self) {
+        if let Err(error) = fs::remove_dir_all(&self.local_path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(path = %self.local_path.display(), %error, "Failed to remove clone staging directory");
+        }
+    }
+}
+
 /// Keeps parallel deep clones from overwriting copied files with the same names.
 #[derive(Clone)]
 pub struct InitialHistoryLock {
     directory: PathBuf,
+    copy_stage: Option<Arc<CloneStage>>,
     _file: Arc<File>,
 }
 
 impl InitialHistoryLock {
-    pub fn is_copy_stage(filename: &str) -> bool {
-        filename
-            .strip_prefix(COPY_STAGE_PREFIX)
-            .is_some_and(|suffix| uuid::Uuid::parse_str(suffix).is_ok())
-    }
-
     /// Take the publication lock before copying any files with reused names.
     pub async fn for_deep_clone(
         handler: &dyn CommitHandler,
@@ -82,19 +93,42 @@ impl InitialHistoryLock {
             .put(&probe_path, bytes::Bytes::new().into())
             .await?;
         let directory = manifest_directory(&probe.0)?;
-        let Some(lock) = acquire(&probe, directory).await? else {
+        let Some(mut lock) = acquire(&probe, directory).await? else {
             return Ok(None);
         };
-        let directory = lock.directory.clone();
-        if blocking(move || has_attached_manifest(&directory)).await? {
+
+        let stage_object_path = path
+            .parent()
+            .ok_or_else(|| Error::internal("Clone manifest has no versions directory"))?
+            .join(CLONE_STAGING_DIR)
+            .join(uuid::Uuid::new_v4().to_string());
+        let local_path = native
+            .path_to_filesystem(&stage_object_path)
+            .map_err(Error::from)?;
+        let guard = lock.clone();
+        let stage = blocking(move || {
+            if has_attached_manifest(&guard.directory)? {
+                return Ok(None);
+            }
+            let stage_root = guard.directory.join(CLONE_STAGING_DIR);
+            remove_abandoned_clone_stages(&stage_root)?;
+            fs::create_dir_all(&stage_root)?;
+            fs::create_dir(&local_path)?;
+            Ok(Some(Arc::new(CloneStage {
+                object_path: stage_object_path,
+                local_path,
+            })))
+        })
+        .await?;
+        let Some(stage) = stage else {
             return Err(Error::dataset_already_exists(uri.to_owned()));
-        }
+        };
+        lock.copy_stage = Some(stage);
         Ok(Some(lock))
     }
 
-    /// Copy a relative file for a deep clone. A protected copy stages under a
-    /// unique name so a shutdown or cancellation cannot leave a delayed
-    /// multipart completion writing to a future winner's path.
+    /// Copy a relative file for a deep clone. An asynchronous upload can
+    /// only write under this invocation's private staging directory.
     pub async fn copy_file(
         lock: Option<&Self>,
         source: &ObjectStore,
@@ -110,10 +144,14 @@ impl InitialHistoryLock {
             .native_initial_manifest_fsync()
             .ok_or_else(|| Error::internal("Deep clone copy lost its native store"))?;
         let native = LocalFileSystem::new();
-        let staged_path = to
-            .parent()
-            .ok_or_else(|| Error::internal("Clone copy destination has no parent"))?
-            .join(format!("{COPY_STAGE_PREFIX}{}", uuid::Uuid::new_v4()));
+        let stage_root = lock
+            .copy_stage
+            .as_ref()
+            .ok_or_else(|| Error::internal("Deep clone copy has no staging directory"))?;
+        let staged_path = stage_root
+            .object_path
+            .clone()
+            .join(uuid::Uuid::new_v4().to_string());
         let stage = StagedFile(
             native
                 .path_to_filesystem(&staged_path)
@@ -123,16 +161,74 @@ impl InitialHistoryLock {
         source.copy_bulk(from, target, &staged_path).await?;
 
         let lock = lock.clone();
-        blocking(move || {
-            let _lock = lock;
-            fs::rename(&stage.0, &destination)?;
-            let parent = destination
-                .parent()
-                .ok_or_else(|| io::Error::other("Clone copy destination has no parent"))?;
-            sync_directory(parent, fsync)
-        })
-        .await
+        blocking(move || promote_clone_file(&stage.0, &destination, &lock.directory, fsync)).await
     }
+}
+
+fn remove_abandoned_clone_stages(root: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(root) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Err(io::Error::other("Clone staging root is not a directory")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_str().is_some_and(|name| {
+            uuid::Uuid::parse_str(name)
+                .is_ok_and(|id| id.get_version_num() == 4 && id.hyphenated().to_string() == name)
+        }) && entry.file_type()?.is_dir()
+        {
+            match fs::remove_dir_all(entry.path()) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn promote_clone_file(
+    stage: &Path,
+    destination: &Path,
+    versions: &Path,
+    fsync: bool,
+) -> io::Result<()> {
+    let dataset = versions
+        .parent()
+        .ok_or_else(|| io::Error::other("Clone manifest directory has no parent"))?;
+    let parent = destination
+        .parent()
+        .filter(|parent| parent.starts_with(dataset))
+        .ok_or_else(|| io::Error::other("Clone copy destination is outside the dataset"))?;
+    fs::create_dir_all(parent)?;
+    match fs::rename(stage, destination) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+            // A data directory can be on a separate mount. The worker holds
+            // the history lock throughout this copy, including on cancellation.
+            match fs::remove_file(destination) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+            fs::copy(stage, destination)?;
+            if fsync {
+                File::open(destination)?.sync_all()?;
+            }
+        }
+        Err(error) => return Err(error),
+    }
+    if fsync {
+        // The copy may have created the destination's parent directories.
+        for directory in parent
+            .ancestors()
+            .take_while(|directory| directory.starts_with(dataset))
+        {
+            sync_directory(directory, true)?;
+        }
+    }
+    Ok(())
 }
 
 async fn acquire(stage: &StagedFile, directory: PathBuf) -> Result<Option<InitialHistoryLock>> {
@@ -152,6 +248,7 @@ async fn acquire(stage: &StagedFile, directory: PathBuf) -> Result<Option<Initia
         if let Some(file) = blocking(move || try_initial_lock(&lock_path)).await? {
             return Ok(Some(InitialHistoryLock {
                 directory,
+                copy_stage: None,
                 _file: Arc::new(file),
             }));
         }
@@ -212,6 +309,7 @@ pub(super) async fn commit(
                 stage,
                 &directory,
                 &destination,
+                _lock.copy_stage.is_none(),
                 || cancelled.is_closed(),
                 |directory| sync_directory(directory, fsync),
             )
@@ -290,6 +388,7 @@ fn publish_locked(
     stage: StagedFile,
     directory: &Path,
     destination: &Path,
+    reclaim_clone_stages: bool,
     is_cancelled: impl FnOnce() -> bool,
     sync: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<LocalPublish> {
@@ -299,6 +398,10 @@ fn publish_locked(
     // rename from replacing this directory with another inode.
     if has_attached_manifest(directory)? {
         return Ok(LocalPublish::Conflict);
+    }
+
+    if reclaim_clone_stages {
+        remove_abandoned_clone_stages(&directory.join(CLONE_STAGING_DIR))?;
     }
 
     if is_cancelled() {
@@ -359,6 +462,7 @@ mod tests {
             StagedFile(stage_path.clone()),
             directory,
             &destination,
+            false,
             || false,
             |_| Err(io::Error::other("injected directory fsync failure")),
         )
@@ -369,6 +473,46 @@ mod tests {
         ));
         assert_eq!(fs::read(destination).unwrap(), b"complete manifest");
         assert!(!stage_path.exists());
+    }
+
+    #[test]
+    fn first_publication_reclaims_only_abandoned_clone_stages() {
+        let tmp = TempStrDir::default();
+        let directory = Path::new(tmp.as_str());
+        let root = directory.join(CLONE_STAGING_DIR);
+        let abandoned = root.join(uuid::Uuid::new_v4().to_string());
+        let unrelated = root.join("other-user-files");
+        fs::create_dir_all(&abandoned).unwrap();
+        fs::write(abandoned.join("upload#1"), b"partial clone").unwrap();
+        fs::create_dir(&unrelated).unwrap();
+        fs::write(unrelated.join("keep"), b"other data").unwrap();
+        #[cfg(unix)]
+        let symlink = {
+            let symlink = root.join(uuid::Uuid::new_v4().to_string());
+            std::os::unix::fs::symlink(&unrelated, &symlink).unwrap();
+            symlink
+        };
+
+        let stage = directory.join("winner.manifest-stage");
+        fs::write(&stage, b"complete manifest").unwrap();
+        let winner = directory.join("1.manifest");
+        let result = publish_locked(
+            StagedFile(stage),
+            directory,
+            &winner,
+            true,
+            || false,
+            |_| Ok(()),
+        );
+        assert!(matches!(
+            result.unwrap(),
+            LocalPublish::Linked { durability: Ok(()) }
+        ));
+        assert!(!abandoned.exists());
+        assert_eq!(fs::read(unrelated.join("keep")).unwrap(), b"other data");
+        #[cfg(unix)]
+        assert!(fs::symlink_metadata(symlink).unwrap().is_symlink());
+        assert_eq!(fs::read(winner).unwrap(), b"complete manifest");
     }
 
     #[cfg(unix)]

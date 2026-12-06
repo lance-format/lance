@@ -3681,9 +3681,7 @@ impl Dataset {
                 if blob_dirs.insert(blob_dir.clone()) {
                     let mut stream = self.table_state.object_store.read_dir_all(&blob_dir, None);
                     while let Some(meta) = stream.next().await.transpose()? {
-                        if let Some(filename) = meta.location.filename()
-                            && !InitialHistoryLock::is_copy_stage(filename)
-                        {
+                        if let Some(filename) = meta.location.filename() {
                             file_paths.push((
                                 format!("{}/{}", relative_blob_dir, filename),
                                 base_root.clone(),
@@ -3745,9 +3743,7 @@ impl Dataset {
                 .object_store
                 .read_dir_all(&index_root, None);
             while let Some(meta) = stream.next().await.transpose()? {
-                if let Some(filename) = meta.location.filename()
-                    && !InitialHistoryLock::is_copy_stage(filename)
-                {
+                if let Some(filename) = meta.location.filename() {
                     file_paths.push((
                         format!("{}/{}/{}", INDICES_DIR, index.uuid, filename),
                         base_root.clone(),

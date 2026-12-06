@@ -232,6 +232,11 @@ async fn initial_mount_inspection_error_does_not_publish_alternate_manifest() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn initial_deep_clone_limited_worker() {
+    extern "C" fn stop_copy(_: libc::c_int) {
+        // SAFETY: raise is async-signal-safe and SIGSTOP pauses this worker.
+        unsafe { libc::raise(libc::SIGSTOP) };
+    }
+
     let Ok(source_uri) = std::env::var("LANCE_INITIAL_CLONE_TEST_SOURCE") else {
         return;
     };
@@ -241,10 +246,15 @@ async fn initial_deep_clone_limited_worker() {
         rlim_cur: 4096,
         rlim_max: 4096,
     };
+    let handler = if std::env::var_os("LANCE_INITIAL_CLONE_TEST_KILL").is_some() {
+        stop_copy as *const () as libc::sighandler_t
+    } else {
+        libc::SIG_IGN
+    };
     // SAFETY: The signal disposition and file-size limit affect only this
     // subprocess. The limit pointer is valid through the system call.
     unsafe {
-        assert_ne!(libc::signal(libc::SIGXFSZ, libc::SIG_IGN), libc::SIG_ERR);
+        assert_ne!(libc::signal(libc::SIGXFSZ, handler), libc::SIG_ERR);
         assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
     }
     let error = source.deep_clone(&target_uri, 2, None).await.unwrap_err();
@@ -262,13 +272,52 @@ async fn initial_deep_clone_limited_worker() {
 }
 
 #[cfg(target_os = "linux")]
+async fn wait_for_stopped_copy(child: &std::process::Child) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let mut status = 0;
+            // SAFETY: `status` is writable and the child PID belongs to our live process.
+            let result = unsafe {
+                libc::waitpid(
+                    child.id() as i32,
+                    &mut status,
+                    libc::WNOHANG | libc::WUNTRACED,
+                )
+            };
+            match result {
+                0 => tokio::time::sleep(Duration::from_millis(5)).await,
+                result if result > 0 => {
+                    assert!(
+                        libc::WIFSTOPPED(status),
+                        "worker exited before stopping: {status}"
+                    );
+                    break;
+                }
+                _ => panic!(
+                    "failed to wait for worker: {}",
+                    std::io::Error::last_os_error()
+                ),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for worker to stop while copying");
+}
+
+#[cfg(target_os = "linux")]
 #[rstest]
-#[case::winner_before_limited_copy(true, false)]
-#[case::retry_after_limited_copy(false, false)]
-#[case::winner_before_limited_managed_copy(true, true)]
-#[case::retry_after_limited_managed_copy(false, true)]
+#[case::winner_before_limited_copy(true, false, false)]
+#[case::retry_after_limited_copy(false, false, false)]
+#[case::winner_before_limited_managed_copy(true, true, false)]
+#[case::retry_after_limited_managed_copy(false, true, false)]
+#[case::retry_after_killed_copy(false, false, true)]
+#[case::retry_after_killed_managed_copy(false, true, true)]
 #[tokio::test]
-async fn initial_deep_clone_keeps_winner_files(#[case] winner_first: bool, #[case] managed: bool) {
+async fn initial_deep_clone_keeps_winner_files(
+    #[case] winner_first: bool,
+    #[case] managed: bool,
+    #[case] kill: bool,
+) {
     use crate::blob::{BlobArrayBuilder, blob_field};
     use crate::dataset::blob::test_util::managed_blob_schema;
     use lance_datagen::ByteCount;
@@ -279,6 +328,14 @@ async fn initial_deep_clone_keeps_winner_files(#[case] winner_first: bool, #[cas
     let target_alias = Url::from_directory_path(&target).unwrap();
     let source_uri = source.to_str().unwrap();
     let target_uri = target.to_str().unwrap();
+    // The devbox can rerun this matrix with destination data on tmpfs.
+    let _data_mount = std::env::var_os("LANCE_INITIAL_CLONE_TEST_DATA_MOUNT").map(|mount| {
+        let data_mount = tempfile::tempdir_in(mount).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let directory = if managed { "_blobs" } else { "data" };
+        std::os::unix::fs::symlink(data_mount.path(), target.join(directory)).unwrap();
+        data_mount
+    });
     let payload = vec![42; 256 * 1024];
     let batch = if managed {
         let mut blobs = BlobArrayBuilder::new(1);
@@ -327,20 +384,54 @@ async fn initial_deep_clone_keeps_winner_files(#[case] winner_first: bool, #[cas
     if managed {
         command.env("LANCE_INITIAL_CLONE_TEST_MANAGED", "1");
     }
-    let child = command.spawn().unwrap();
+    if kill {
+        command.env("LANCE_INITIAL_CLONE_TEST_KILL", "1");
+    }
+    let mut child = command.spawn().unwrap();
     if winner_first {
         wait_for_clone_file(&root.join("ready")).await;
         dataset.deep_clone(target_uri, 2, None).await.unwrap();
         std::fs::write(root.join("release"), []).unwrap();
     }
-    let output = child.wait_with_output().unwrap();
-    assert!(output.status.success(), "{output:?}");
+    let mut abandoned = None;
+    if kill {
+        use std::os::unix::process::ExitStatusExt;
+
+        wait_for_stopped_copy(&child).await;
+        child.kill().unwrap();
+        assert_eq!(
+            child.wait_with_output().unwrap().status.signal(),
+            Some(libc::SIGKILL)
+        );
+        let stages = target.join("_versions/.tmp-lance-clone");
+        let attempt = std::fs::read_dir(&stages)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(
+            std::fs::read_dir(&attempt).unwrap().any(|file| file
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .len()
+                == 4096)
+        );
+        abandoned = Some(attempt);
+    } else {
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
     if !winner_first {
         assert!(matches!(
             Dataset::open(target_uri).await,
             Err(Error::DatasetNotFound { .. })
         ));
         dataset.deep_clone(target_uri, 2, None).await.unwrap();
+    }
+    if let Some(abandoned) = abandoned {
+        assert!(!abandoned.exists());
     }
 
     let reopened = Dataset::open(target_alias.as_str()).await.unwrap();
