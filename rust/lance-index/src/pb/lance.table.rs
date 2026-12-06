@@ -275,6 +275,25 @@ pub struct InvertedIndexDetails {
     /// which identifies the overall inverted-index layout.
     #[prost(uint32, optional, tag = "15")]
     pub posting_format_version: ::core::option::Option<u32>,
+    /// JSON document tokenization mode. Absent means SingleDocument JSON tokenization,
+    /// which is how indexes written before flattened JSON sub-docs are interpreted.
+    #[prost(string, optional, tag = "16")]
+    pub json_tokenizer_mode: ::core::option::Option<::prost::alloc::string::String>,
+    /// If true, avoid cross-array unnesting during flattened JSON tokenization.
+    /// The default false value preserves exact Cartesian-product semantics.
+    #[prost(bool, tag = "17")]
+    pub disable_cross_array_unnest: bool,
+    /// Maximum flattened sub-documents emitted for one JSON row. Absence means
+    /// unlimited.
+    #[prost(uint64, optional, tag = "18")]
+    pub max_sub_docs_per_row: ::core::option::Option<u64>,
+    /// Action taken when max_sub_docs_per_row is exceeded. FAIL aborts index
+    /// ingestion; SKIP_ROW omits the source row from the index.
+    #[prost(
+        enumeration = "inverted_index_details::MaxSubDocsPerRowExceedAction",
+        tag = "19"
+    )]
+    pub max_sub_docs_per_row_exceed_action: i32,
 }
 /// Nested message and enum types in `InvertedIndexDetails`.
 pub mod inverted_index_details {
@@ -331,6 +350,32 @@ pub mod inverted_index_details {
             match value {
                 "ROW" => Some(Self::Row),
                 "LIST_ELEMENT" => Some(Self::ListElement),
+                _ => None,
+            }
+        }
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+    #[repr(i32)]
+    pub enum MaxSubDocsPerRowExceedAction {
+        Fail = 0,
+        SkipRow = 1,
+    }
+    impl MaxSubDocsPerRowExceedAction {
+        /// String value of the enum field names used in the ProtoBuf definition.
+        ///
+        /// The values are not transformed in any way and thus are considered stable
+        /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+        pub fn as_str_name(&self) -> &'static str {
+            match self {
+                Self::Fail => "FAIL",
+                Self::SkipRow => "SKIP_ROW",
+            }
+        }
+        /// Creates an enum from field names used in the ProtoBuf definition.
+        pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+            match value {
+                "FAIL" => Some(Self::Fail),
+                "SKIP_ROW" => Some(Self::SkipRow),
                 _ => None,
             }
         }
