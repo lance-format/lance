@@ -987,8 +987,11 @@ mod test {
     /// A fragment whose commit conclusively cannot publish is removed. Appending
     /// to a detached version is such a refusal: the fragment is written first,
     /// and the commit rejects the transaction before it writes any manifest.
+    #[rstest]
+    #[case::fresh_fragment(false)]
+    #[case::reused_fragment(true)]
     #[tokio::test]
-    async fn failed_commit_reclaims_written_fragments() {
+    async fn failed_commit_reclaims_written_fragments(#[case] reuse_file: bool) {
         let tmp = TempStrDir::default();
         let batch = record_batch!(("id", Int32, [1, 2, 3])).unwrap();
         let dataset = InsertBuilder::new(tmp.as_str())
@@ -1016,11 +1019,16 @@ mod test {
         let data_before = dir_entries(&detached, "data").await;
         let rows_before = detached.count_rows(None).await.unwrap();
 
-        let error = InsertBuilder::new(detached.clone())
-            .with_params(&WriteParams {
-                mode: WriteMode::Append,
-                ..Default::default()
-            })
+        let append = WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        };
+        let mut builder = InsertBuilder::new(detached.clone()).with_params(&append);
+        if reuse_file {
+            let file = &dataset.manifest.fragments[0].files[0];
+            builder = builder.with_preassigned_data_file_name(file.path.as_str());
+        }
+        let error = builder
             .execute(vec![batch.clone()])
             .await
             .expect_err("a detached version cannot be appended to");
@@ -1034,6 +1042,8 @@ mod test {
         // Only what this write created is removed: the detached version still
         // reads back its own rows.
         assert_eq!(detached.count_rows(None).await.unwrap(), rows_before);
+        let reopened = Dataset::open(tmp.as_str()).await.unwrap();
+        assert_eq!(reopened.scan().try_into_batch().await.unwrap(), batch);
 
         // Control: the same append on the attached version keeps one more file.
         let appended = InsertBuilder::new(Arc::new(dataset.clone()))
@@ -1047,49 +1057,6 @@ mod test {
         assert_eq!(
             dir_entries(&appended, "data").await.len(),
             data_before.len() + 1
-        );
-    }
-
-    /// A create reclaims through the other commit entry point:
-    /// `verify_commit_outcome` only reports `Absent` for handlers that
-    /// guarantee a definitive not-found, which is the signal to delete.
-    #[tokio::test]
-    async fn failed_create_reclaims_written_fragments() {
-        use lance_table::io::commit::CommitHandler;
-
-        use crate::utils::test::{AmbiguousCommitHandler, AmbiguousFailure};
-
-        let tmp = TempStrDir::default();
-        let handler = Arc::new(AmbiguousCommitHandler::default());
-        handler.fail_next(AmbiguousFailure::FailOutright);
-        let commit_handler: Arc<dyn CommitHandler> = handler.clone();
-
-        let batch = record_batch!(("id", Int32, [1, 2, 3])).unwrap();
-        let error = InsertBuilder::new(tmp.as_str())
-            .with_params(&WriteParams {
-                commit_handler: Some(commit_handler),
-                ..Default::default()
-            })
-            .execute(vec![batch])
-            .await
-            .expect_err("the injected failure must surface");
-        assert!(
-            error
-                .to_string()
-                .contains("simulated outright commit failure"),
-            "{error}"
-        );
-        assert!(
-            Dataset::open(tmp.as_str()).await.is_err(),
-            "the create must not publish a dataset"
-        );
-        let data_dir = std::path::Path::new(tmp.as_str()).join("data");
-        let remaining = std::fs::read_dir(&data_dir)
-            .map(|entries| entries.count())
-            .unwrap_or(0);
-        assert_eq!(
-            remaining, 0,
-            "a definitively unpublished create must reclaim its fragment"
         );
     }
 

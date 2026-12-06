@@ -88,6 +88,7 @@ pub async fn commit_new_dataset_with_publication(
     hooks: CommitHooks<'_>,
     mut publication: Option<&mut ManifestPublication>,
 ) -> Result<(Manifest, ManifestLocation)> {
+    commit_handler.check_can_commit()?;
     let build_config = build_config
         .clone()
         .with_timestamp_nanos(hooks.timestamp_nanos());
@@ -296,6 +297,7 @@ pub async fn commit_new_dataset_with_publication(
     if let Some(publication) = publication.as_mut() {
         **publication = ManifestPublication::Unknown;
     }
+    let mut submitted = false;
     let result = write_manifest_file_for_transaction(
         object_store,
         commit_handler.as_ref(),
@@ -310,6 +312,7 @@ pub async fn commit_new_dataset_with_publication(
         manifest_naming_scheme,
         inline_transaction.then(|| pb_transaction.into()),
         transaction,
+        &mut submitted,
         may_change_schema,
         hooks,
     )
@@ -332,6 +335,14 @@ pub async fn commit_new_dataset_with_publication(
             .await;
             Ok((manifest, manifest_location))
         }
+        Err(error) if !submitted => {
+            if let Some(publication) = publication.as_mut() {
+                **publication = ManifestPublication::NotPublished;
+            }
+            cleanup_transaction_file(object_store, base_path, &transaction_file).await;
+            cleanup_spilled_clone_files(object_store, &spilled_clone_files).await;
+            Err(error.into())
+        }
         Err(CommitError::CommitConflict) => {
             // The dataset may "already exist" because this attempt's own
             // manifest write landed but returned an ambiguous error. Verify
@@ -342,6 +353,7 @@ pub async fn commit_new_dataset_with_publication(
                 commit_handler.as_ref(),
                 base_path,
                 manifest.version,
+                manifest_naming_scheme,
                 transaction,
                 None,
             )
@@ -365,14 +377,14 @@ pub async fn commit_new_dataset_with_publication(
                     .await;
                     return Ok((committed_manifest, location));
                 }
-                CommitOutcome::Foreign { .. } | CommitOutcome::Absent => {
-                    // Conclusive: another commit owns the version, or the
-                    // handler guarantees a definitive not-found, so this
-                    // attempt's manifest is not in the store and a caller may
-                    // reclaim what it wrote.
+                CommitOutcome::Foreign { .. } if commit_handler.is_manifest_write_once() => {
                     if let Some(publication) = publication.as_mut() {
                         **publication = ManifestPublication::NotPublished;
                     }
+                }
+                // An outstanding manifest write can complete after this read.
+                CommitOutcome::Absent | CommitOutcome::Foreign { .. } => {
+                    return Err(Error::dataset_already_exists(base_path.to_string()));
                 }
                 CommitOutcome::Unknown => {
                     return Err(Error::commit_status_unknown_source(
@@ -394,6 +406,7 @@ pub async fn commit_new_dataset_with_publication(
                 commit_handler.as_ref(),
                 base_path,
                 manifest.version,
+                manifest_naming_scheme,
                 transaction,
                 None,
             )
@@ -420,15 +433,12 @@ pub async fn commit_new_dataset_with_publication(
                     }
                     return Ok((committed_manifest, location));
                 }
-                CommitOutcome::Foreign { .. } | CommitOutcome::Absent => {
-                    // Conclusive: another commit owns the version, or the
-                    // handler guarantees a definitive not-found, so this
-                    // attempt's manifest is not in the store and a caller may
-                    // reclaim what it wrote.
+                CommitOutcome::Foreign { .. } if commit_handler.is_manifest_write_once() => {
                     if let Some(publication) = publication.as_mut() {
                         **publication = ManifestPublication::NotPublished;
                     }
                 }
+                CommitOutcome::Absent | CommitOutcome::Foreign { .. } => return Err(err),
                 CommitOutcome::Unknown => {
                     return Err(Error::commit_status_unknown_source(
                         manifest.version,

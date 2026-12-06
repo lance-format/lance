@@ -268,9 +268,12 @@ impl<'a> InsertBuilder<'a> {
             commit_builder = commit_builder.with_index_hook(hook.clone());
         }
 
-        // The transaction owns the fragments and the writers own the blob
-        // payloads from here on, so capture what a failed commit would orphan.
-        let cleanup = CommitCleanup::new(&transaction, context);
+        // A MemWAL retry may promote or reuse the same fixed name. Either
+        // attempt's manifest can reference that file and its blob payloads.
+        let cleanup = self
+            .preassigned_data_file_name
+            .is_none()
+            .then(|| CommitCleanup::new(&transaction, context));
 
         let stage = stages.start("commit");
         let mut publication = ManifestPublication::NotPublished;
@@ -289,7 +292,9 @@ impl<'a> InsertBuilder<'a> {
                 // Only a conclusive verdict may reclaim: an unknown outcome may
                 // have landed, and so may a commit that landed and still
                 // reported an error.
-                if publication == ManifestPublication::NotPublished {
+                if publication == ManifestPublication::NotPublished
+                    && let Some(cleanup) = cleanup
+                {
                     cleanup.reclaim(context).await;
                 }
                 Err(err)
@@ -379,7 +384,7 @@ impl<'a> InsertBuilder<'a> {
         // Reclaimed if the commit in this call fails conclusively. A staged
         // write hands its transaction, and the files it references, to a
         // caller that commits them itself.
-        let created_blob_payloads = if staged {
+        let created_blob_payloads = if staged || self.preassigned_data_file_name.is_some() {
             None
         } else {
             Some(BlobPayloadInventory::default())
