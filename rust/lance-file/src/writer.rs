@@ -117,18 +117,32 @@ pub enum FileWriter {
     V2_3(Box<versions::v2_3::Writer>),
 }
 
+fn encode_any_envelope<M: prost::Name>(msg: &M) -> Result<Vec<u8>> {
+    let type_url = M::type_url();
+    let value_len = msg.encoded_len();
+    let total_len = prost::encoding::string::encoded_len(1, &type_url)
+        + prost::encoding::key_len(2)
+        + prost::encoding::encoded_len_varint(value_len as u64)
+        + value_len;
+    let mut buf = Vec::with_capacity(total_len);
+    prost::encoding::string::encode(1, &type_url, &mut buf);
+    prost::encoding::encode_key(2, prost::encoding::WireType::LengthDelimited, &mut buf);
+    prost::encoding::encode_varint(value_len as u64, &mut buf);
+    msg.encode(&mut buf)?;
+    Ok(buf)
+}
+
 /// Serialize an execution description using its format's wire grammar.
 pub(crate) fn encode_page_encoding(encoding: &PageEncoding) -> Result<Vec<u8>> {
-    let envelope = match encoding {
-        PageEncoding::Legacy(layout) => Any::from_msg(layout)?,
+    match encoding {
+        PageEncoding::Legacy(layout) => encode_any_envelope(layout),
         PageEncoding::Structural(layout) => {
             let layout =
                 lance_encoding::format::pb21::PageLayout::try_from(layout.as_ref().clone())?;
-            Any::from_msg(&layout)?
+            encode_any_envelope(&layout)
         }
-        PageEncoding::Planar(layout) => Any::from_msg(layout.as_ref())?,
-    };
-    Ok(envelope.encode_to_vec())
+        PageEncoding::Planar(layout) => encode_any_envelope(layout.as_ref()),
+    }
 }
 
 fn column_info_to_metadata(column: &ColumnInfo) -> Result<pbfile::ColumnMetadata> {

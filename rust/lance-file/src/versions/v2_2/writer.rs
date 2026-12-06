@@ -13,7 +13,6 @@ use lance_encoding::{
 };
 use lance_io::{object_store::ObjectStore, traits::Writer as ObjectWriter};
 use object_store::path::Path;
-use tokio::io::AsyncWriteExt;
 
 use crate::{
     format::{MAGIC, pbfile},
@@ -211,7 +210,7 @@ impl Writer {
         if self.failed || self.encoding.is_unusable() {
             return Err(unusable_writer_error());
         }
-        Ok(())
+        self.sink.check_not_poisoned()
     }
 
     pub fn prepare_for_flush(&mut self) {
@@ -282,17 +281,16 @@ impl Writer {
             .await?;
         let global_buffer_offsets_start =
             self.sink.write_offset_table(&global_buffer_offsets).await?;
-        let num_columns = self.sink.num_columns();
-
-        let output = self.sink.output_mut();
-        output.write_u64_le(column_metadata_start).await?;
-        output.write_u64_le(column_metadata_offsets_start).await?;
-        output.write_u64_le(global_buffer_offsets_start).await?;
-        output.write_u32_le(num_global_buffers).await?;
-        output.write_u32_le(num_columns).await?;
-        output.write_u16_le(2).await?;
-        output.write_u16_le(2).await?;
-        output.write_all(MAGIC).await?;
+        self.sink
+            .write_footer(
+                column_metadata_start,
+                column_metadata_offsets_start,
+                global_buffer_offsets_start,
+                num_global_buffers,
+                2,
+                2,
+            )
+            .await?;
 
         let summary = FileWriteSummary {
             num_rows: self.encoding.rows_written(),
