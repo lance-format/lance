@@ -725,6 +725,7 @@ async fn commit_transaction_inner(
         tagged_frag_reuse_trim,
         ..
     } = options;
+    commit_handler.check_can_commit()?;
     // The next attached version follows the one the transaction read. A
     // detached version has no place in the history to follow, so this is the
     // caller's mistake rather than an exhausted version space.
@@ -1068,6 +1069,7 @@ async fn commit_transaction_inner(
         original_dataset.view().ensure_branch_exists().await?;
         let prior_publication = attempt.publication;
         attempt.publication = ManifestPublication::Unknown;
+        let mut submitted = false;
         let result = write_manifest_file_for_transaction(
             object_store,
             commit_handler,
@@ -1082,6 +1084,7 @@ async fn commit_transaction_inner(
             manifest_naming_scheme,
             inline_transaction.then(|| pb_transaction.into()),
             &attempt_transaction,
+            &mut submitted,
             may_change_schema,
             hooks,
         )
@@ -1103,6 +1106,16 @@ async fn commit_transaction_inner(
                 attempt.publication = ManifestPublication::Published(manifest.version);
                 return Ok((manifest, manifest_location));
             }
+            Err(error) if !submitted => {
+                attempt.publication = prior_publication;
+                cleanup_transaction_file(
+                    object_store,
+                    &dataset.state.base,
+                    &current_transaction_file,
+                )
+                .await;
+                return Err(error.into());
+            }
             Err(error) => error,
         };
 
@@ -1112,6 +1125,7 @@ async fn commit_transaction_inner(
             commit_handler,
             &dataset.state.base,
             target_version,
+            manifest_naming_scheme,
             &attempt_transaction,
             append_idempotency_key.map(|key| (key, transaction_file)),
         )
@@ -1145,13 +1159,15 @@ async fn commit_transaction_inner(
                 return Ok((committed_manifest, location));
             }
             CommitOutcome::Foreign { duplicate_append } => {
-                attempt.publication = prior_publication;
-                cleanup_transaction_file(
-                    object_store,
-                    &dataset.state.base,
-                    &current_transaction_file,
-                )
-                .await;
+                if commit_handler.is_manifest_write_once() {
+                    attempt.publication = prior_publication;
+                    cleanup_transaction_file(
+                        object_store,
+                        &dataset.state.base,
+                        &current_transaction_file,
+                    )
+                    .await;
+                }
                 if duplicate_append {
                     return Err(Error::append_already_committed(target_version));
                 }

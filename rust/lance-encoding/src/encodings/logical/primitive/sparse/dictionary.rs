@@ -14,6 +14,7 @@ use crate::encodings::physical::checked_fixed_values;
 use crate::encodings::physical::sequence::{BlockCost, select_block_codec};
 use lance_core::cache::WeakLanceCache;
 use lance_core::utils::tokio::spawn_cpu;
+use std::sync::OnceLock;
 
 pub(in crate::encodings::logical::primitive) fn validate(
     layout: &pb23::IndexedValues,
@@ -394,6 +395,7 @@ impl StructuralPageScheduler for IndexedScheduler {
                     indices,
                     offset: 0,
                     items: Arc::new(items),
+                    max_value_length: OnceLock::new(),
                 }) as Box<dyn StructuralPageDecoder>)
             }
             .boxed(),
@@ -406,11 +408,41 @@ struct IndexedDecoder {
     indices: Arc<[u32]>,
     offset: usize,
     items: Arc<DataBlock>,
+    max_value_length: OnceLock<Option<u64>>,
 }
 impl StructuralPageDecoder for IndexedDecoder {
     fn num_rows(&self) -> u64 {
         self.indices.len() as u64
     }
+
+    fn decoded_expanded_bytes(&self, count: u64) -> Result<u64> {
+        if count > (self.indices.len() - self.offset) as u64 {
+            return Err(Error::invalid_input(
+                "Dictionary byte planning exceeds selected rows",
+            ));
+        }
+        if count == 0 {
+            return Ok(0);
+        }
+        let DataBlock::VariableWidth(items) = self.items.as_ref() else {
+            return Err(Error::not_supported(
+                "Indexed dictionary byte planning requires variable-width values",
+            ));
+        };
+        // The loaded dictionary is immutable, including after a partial drain.
+        let max_length = self
+            .max_value_length
+            .get_or_init(|| items.max_value_length())
+            .ok_or_else(|| Error::not_supported("Cannot bound indexed dictionary value lengths"))?;
+        let offsets = count
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(u64::from(items.bits_per_offset / 8)));
+        count
+            .checked_mul(max_length)
+            .and_then(|bytes| bytes.checked_add(offsets?))
+            .ok_or_else(|| Error::not_supported("Indexed dictionary byte count overflowed u64"))
+    }
+
     fn drain(&mut self, count: u64) -> Result<Box<dyn DecodePageTask>> {
         let end = self
             .offset
@@ -580,5 +612,89 @@ impl EncodingsIo for DictionaryItemsIo {
         })
         .map(|result| result.map_err(Error::from).and_then(|result| result))
         .boxed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::StringArray;
+
+    #[rstest::rstest]
+    #[case::utf8(DataType::Utf8, 4)]
+    #[case::large_utf8(DataType::LargeUtf8, 8)]
+    fn expanded_bytes_do_not_consume_indices(#[case] data_type: DataType, #[case] width: u64) {
+        let array =
+            arrow_cast::cast(&StringArray::from(vec!["", "abc", "longest"]), &data_type).unwrap();
+        let mut decoder = IndexedDecoder {
+            indices: Arc::from([2, 0, 1, 2]),
+            offset: 0,
+            items: Arc::new(DataBlock::from_decoded_array(array)),
+            max_value_length: OnceLock::new(),
+        };
+        assert_eq!(decoder.decoded_expanded_bytes(0).unwrap(), 0);
+        assert!(decoder.max_value_length.get().is_none());
+        for _ in 0..2 {
+            assert_eq!(decoder.decoded_expanded_bytes(1).unwrap(), 7 + 2 * width);
+            assert_eq!(
+                decoder.decoded_expanded_bytes(4).unwrap(),
+                4 * 7 + 5 * width
+            );
+        }
+        assert_eq!(decoder.max_value_length.get(), Some(&Some(7)));
+        assert!(matches!(
+            decoder.decoded_bytes(1),
+            Err(Error::NotSupported { .. })
+        ));
+        for expected in [["longest", ""], ["abc", "longest"]] {
+            assert_eq!(
+                decoder.decoded_expanded_bytes(2).unwrap(),
+                2 * 7 + 3 * width
+            );
+            let decoded = decoder.drain(2).unwrap().decode().unwrap();
+            let actual = make_array(decoded.data.into_arrow(data_type.clone(), true).unwrap());
+            let expected =
+                arrow_cast::cast(&StringArray::from(expected.to_vec()), &data_type).unwrap();
+            assert_eq!(actual.as_ref(), expected.as_ref());
+        }
+        assert_eq!(decoder.decoded_expanded_bytes(0).unwrap(), 0);
+        for rows in [1, u64::MAX] {
+            assert!(matches!(
+                decoder.decoded_expanded_bytes(rows),
+                Err(Error::InvalidInput { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn expanded_bytes_decline_invalid_dictionary_offsets() {
+        let mut items = DataBlock::from_decoded_array(Arc::new(StringArray::from(vec!["value"])));
+        let DataBlock::VariableWidth(values) = &mut items else {
+            unreachable!()
+        };
+        values.offsets = LanceBuffer::reinterpret_vec(vec![0_u32, 6]);
+        let decoder = IndexedDecoder {
+            indices: Arc::from([0]),
+            offset: 0,
+            items: Arc::new(items),
+            max_value_length: OnceLock::new(),
+        };
+        for _ in 0..2 {
+            assert!(matches!(
+                decoder.decoded_expanded_bytes(1),
+                Err(Error::NotSupported { .. })
+            ));
+        }
+        assert_eq!(decoder.max_value_length.get(), Some(&None));
+        let unsupported = IndexedDecoder {
+            items: Arc::new(DataBlock::AllNull(crate::data::AllNullDataBlock {
+                num_values: 1,
+            })),
+            ..decoder
+        };
+        assert!(matches!(
+            unsupported.decoded_expanded_bytes(1),
+            Err(Error::NotSupported { .. })
+        ));
     }
 }

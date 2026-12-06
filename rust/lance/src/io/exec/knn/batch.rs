@@ -368,6 +368,7 @@ impl ExecutionPlan for ANNIvfBatchExec {
                 segment_pre_filter.wait_for_ready().await?;
                 if segment_pre_filter.selects_nothing() {
                     metrics.segments_skipped.add(1);
+                    continue;
                 }
                 let mut delta = batch_probe::BatchDelta {
                     index,

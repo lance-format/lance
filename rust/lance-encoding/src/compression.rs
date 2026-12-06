@@ -1659,6 +1659,32 @@ pub trait MiniBlockDecompressor: std::fmt::Debug + Send + Sync {
     ) -> Option<u64> {
         None
     }
+
+    /// Returns a conservative decoded byte bound using only the lengths of this
+    /// codec's input buffers, for example after an outer General wrapper.
+    ///
+    /// The range has the same meaning as in [`Self::decoded_bytes_from_chunk`].
+    /// Unlike that method, this cannot inspect offsets or other buffer contents,
+    /// so it may bound the whole chunk even for a partial selection. Returns
+    /// `None` when lengths alone cannot bound expansion by this codec.
+    ///
+    /// ```
+    /// use lance_encoding::compression::MiniBlockDecompressor;
+    /// use lance_encoding::encodings::physical::binary::BinaryMiniBlockDecompressor;
+    ///
+    /// let decoder = BinaryMiniBlockDecompressor::new(32)?;
+    /// // The 64-byte chunk includes the offset table and values for this selection.
+    /// assert_eq!(decoder.decoded_bytes_from_buffer_sizes(&[64], 1, 2), Some(64));
+    /// # Ok::<(), lance_core::Error>(())
+    /// ```
+    fn decoded_bytes_from_buffer_sizes(
+        &self,
+        _buffer_sizes: &[u64],
+        _offset_in_chunk: u64,
+        _num_rows: u64,
+    ) -> Option<u64> {
+        None
+    }
 }
 
 pub trait FixedPerValueDecompressor: std::fmt::Debug + Send + Sync {
