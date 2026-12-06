@@ -416,10 +416,18 @@ pub(super) async fn search_rabit_direct(
         pre_filter.wait_for_ready().await?;
     }
     if pre_filter.selects_nothing() {
-        let empty = RecordBatch::new_empty(VECTOR_RESULT_SCHEMA.clone());
+        let num_partitions = index.storage.ivf().num_partitions();
+        for idx in start_idx..end_idx {
+            let part_id = partitions.value(idx) as usize;
+            if part_id >= num_partitions {
+                return Err(Error::index(format!(
+                    "partition id {part_id} out of bounds for {num_partitions} partitions"
+                )));
+            }
+        }
         return Ok(Some(Box::pin(RecordBatchStreamAdapter::new(
             VECTOR_RESULT_SCHEMA.clone(),
-            stream::once(async move { Ok(empty) }),
+            stream::empty(),
         ))));
     }
     if pre_filter.needs_partition_row_ids()
@@ -945,6 +953,17 @@ pub(super) async fn search_rabit_direct_batch(
         pre_filter.wait_for_ready().await?;
     }
     if pre_filter.selects_nothing() {
+        let num_partitions = index.storage.ivf().num_partitions();
+        for parts in &partitions_per_query {
+            for idx in 0..parts.len() {
+                let part_id = parts.value(idx) as usize;
+                if part_id >= num_partitions {
+                    return Err(Error::index(format!(
+                        "partition id {part_id} out of bounds for {num_partitions} partitions"
+                    )));
+                }
+            }
+        }
         let empty = RecordBatch::new_empty(VECTOR_RESULT_SCHEMA.clone());
         return Ok(Some(vec![empty; query_count]));
     }

@@ -1022,6 +1022,30 @@ impl MiniBlockDecompressor for BinaryMiniBlockDecompressor {
         data_bytes.checked_add(offset_bytes)
     }
 
+    fn decoded_bytes_from_buffer_sizes(
+        &self,
+        buffer_sizes: &[u64],
+        offset_in_chunk: u64,
+        num_rows: u64,
+    ) -> Option<u64> {
+        let BinaryMiniBlockLayout::Legacy { bits_per_offset } = &self.layout else {
+            // Generic offset buffers may expand independently of the value buffer.
+            return None;
+        };
+        let [size] = buffer_sizes else {
+            return None;
+        };
+        let bytes_per_offset = u64::from(bits_per_offset / 8);
+        let end = offset_in_chunk.checked_add(num_rows)?;
+        let offset_bytes = end.checked_add(1)?.checked_mul(bytes_per_offset)?;
+        if !size.is_multiple_of(bytes_per_offset) || *size < offset_bytes {
+            return None;
+        }
+        // The single buffer contains both the full offset table and the values.
+        // Its length bounds any selected range, including the output offsets.
+        Some(*size)
+    }
+
     // decompress a MiniBlock of binary data, the num_values must be less than or equal
     // to the number of values this MiniBlock has, BinaryMiniBlock doesn't store `the number of values`
     // it has so assertion can not be done here and the caller of `decompress` must ensure
@@ -1868,6 +1892,7 @@ mod tests {
             values: None,
         };
         let decoder = BinaryMiniBlockDecompressor::from_variable(&variable).unwrap();
+        assert_eq!(decoder.decoded_bytes_from_buffer_sizes(&[6], 0, 2), None);
         let error = decoder
             .decompress(vec![LanceBuffer::empty(), LanceBuffer::empty()], 2)
             .unwrap_err();

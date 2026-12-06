@@ -126,7 +126,8 @@ pub(super) enum CommitOutcome {
         manifest: Box<Manifest>,
         location: ManifestLocation,
     },
-    /// A manifest exists at the version and belongs to another writer.
+    /// A manifest exists at the attempted key and belongs to another writer.
+    /// Only a write-once handler guarantees that our outstanding write cannot replace it.
     Foreign { duplicate_append: bool },
     /// No manifest was visible at verification time. An outstanding write
     /// may still complete after this observation.
@@ -156,6 +157,7 @@ pub(super) async fn verify_commit_outcome(
     commit_handler: &dyn CommitHandler,
     base_path: &Path,
     version: u64,
+    naming_scheme: ManifestNamingScheme,
     transaction: &Transaction,
     keyed_append: Option<(AppendIdempotencyKey<'_>, &str)>,
 ) -> CommitOutcome {
@@ -177,6 +179,11 @@ pub(super) async fn verify_commit_outcome(
             .await
         {
             Ok(Some((manifest, location))) => {
+                // Concurrent creators can publish version one under different keys.
+                // A manifest at the other key does not rule out our outstanding PUT.
+                if location.naming_scheme != naming_scheme {
+                    return CommitOutcome::Unknown;
+                }
                 if keyed_append
                     .is_some_and(|(_, file)| manifest.transaction_file.as_deref() == Some(file))
                 {
@@ -368,6 +375,7 @@ pub async fn write_manifest_file(
 /// uuid and read version reach the handler through
 /// [`CommitHandler::commit_with_transaction_id`] whether or not `transaction`
 /// carries an inline copy.
+/// Sets `submitted` only after the manifest has passed local validation.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn write_manifest_file_for_transaction(
     object_store: &ObjectStore,
@@ -379,6 +387,7 @@ pub(super) async fn write_manifest_file_for_transaction(
     naming_scheme: ManifestNamingScheme,
     transaction: Option<lance_table::format::Transaction>,
     attempted: &Transaction,
+    submitted: &mut bool,
     may_change_schema: bool,
     hooks: CommitHooks<'_>,
 ) -> std::result::Result<ManifestLocation, CommitError> {
@@ -391,7 +400,7 @@ pub(super) async fn write_manifest_file_for_transaction(
         config,
         naming_scheme,
         transaction,
-        Some(attempted),
+        Some((attempted, submitted)),
         may_change_schema,
         hooks,
     )
@@ -408,7 +417,7 @@ async fn publish_manifest(
     config: &ManifestBuildConfig,
     naming_scheme: ManifestNamingScheme,
     transaction: Option<lance_table::format::Transaction>,
-    attempted: Option<&Transaction>,
+    attempted: Option<(&Transaction, &mut bool)>,
     may_change_schema: bool,
     hooks: CommitHooks<'_>,
 ) -> std::result::Result<ManifestLocation, CommitError> {
@@ -514,7 +523,8 @@ async fn publish_manifest(
     manifest.update_max_fragment_id();
 
     match attempted {
-        Some(attempted) => {
+        Some((attempted, submitted)) => {
+            *submitted = true;
             commit_handler
                 .commit_with_transaction_id(
                     manifest,

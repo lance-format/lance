@@ -56,6 +56,8 @@ struct InlineRowIdsInner {
     /// fetched buffer this is a slice of that buffer, not a copy of it.
     data: Bytes,
     digest: OnceLock<[u8; 32]>,
+    /// Memoized result of [`crate::rowids::is_range_only_inline`].
+    is_range_only: OnceLock<bool>,
 }
 
 impl InlineRowIds {
@@ -64,6 +66,20 @@ impl InlineRowIds {
         self.inner
             .digest
             .get_or_init(|| blake3::hash(&self.inner.data).into())
+    }
+
+    /// Whether [`Self::digest`] has already been computed and memoized.
+    pub fn has_digest(&self) -> bool {
+        self.inner.digest.get().is_some()
+    }
+
+    /// Whether decoding these inline bytes yields only `U64Segment::Range`
+    /// segments, memoized on first use and shared across clones.
+    pub fn is_range_only(&self) -> bool {
+        *self
+            .inner
+            .is_range_only
+            .get_or_init(|| crate::rowids::is_range_only_inline(&self.inner.data))
     }
 
     /// The encoded bytes, sharing the underlying allocation.
@@ -78,6 +94,7 @@ impl From<Bytes> for InlineRowIds {
             inner: Arc::new(InlineRowIdsInner {
                 data,
                 digest: OnceLock::new(),
+                is_range_only: OnceLock::new(),
             }),
         }
     }
