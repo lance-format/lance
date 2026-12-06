@@ -19,6 +19,7 @@ use lance_core::{
     Error, ROW_ADDR_FIELD, ROW_CREATED_AT_VERSION_FIELD, ROW_ID_FIELD,
     ROW_LAST_UPDATED_AT_VERSION_FIELD, Result,
 };
+use lance_file::reader::ReadEstimate;
 use lance_file::version::ConcreteFileVersion;
 use lance_io::ReadBatchParams;
 use lance_table::rowids::RowIdSequence;
@@ -298,6 +299,35 @@ impl Clone for FragmentReader {
             num_physical_rows: self.num_physical_rows,
             overlay: self.overlay.clone(),
         }
+    }
+}
+
+impl FragmentReader {
+    /// A clone whose data file reads, overlays included, are recorded into
+    /// `stats` in place of any recorder the reader was opened with.
+    pub fn with_io_stats(&self, stats: Arc<dyn IoStatsRecorder>) -> Self {
+        let mut reader = self.clone();
+        reader.readers = self
+            .readers
+            .iter()
+            .map(|reader| reader.with_io_stats(stats.clone()))
+            .collect();
+        if let Some(overlay) = &mut reader.overlay {
+            overlay.io_stats = Some(stats);
+        }
+        reader
+    }
+
+    /// Estimates what [`Self::read_ranges`] loads for `ranges` (sorted and
+    /// disjoint).
+    pub async fn estimate_read(&self, ranges: Arc<[Range<u64>]>) -> Result<ReadEstimate> {
+        let estimates = futures::future::try_join_all(
+            self.readers
+                .iter()
+                .map(|reader| reader.estimate_read(ranges.clone(), reader.projection().clone())),
+        )
+        .await?;
+        Ok(estimates.into_iter().sum())
     }
 }
 
@@ -901,7 +931,7 @@ impl FragmentReader {
         Ok(batch)
     }
 
-    pub(super) async fn take_rows(&self, row_offsets: &[u32]) -> Result<RecordBatch> {
+    pub(crate) async fn take_rows(&self, row_offsets: &[u32]) -> Result<RecordBatch> {
         if row_offsets.len() > 1 && row_ids_contiguous(row_offsets) {
             let range =
                 (row_offsets[0] as usize)..(row_offsets[row_offsets.len() - 1] as usize + 1);
