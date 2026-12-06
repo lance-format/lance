@@ -3228,13 +3228,14 @@ mod tests {
     use bytes::Bytes;
     use futures::{StreamExt, prelude::stream::TryStreamExt};
     use lance_arrow::{BLOB_META_KEY, RecordBatchExt};
-    use lance_core::{ArrowResult, datatypes::Schema};
+    use lance_core::{ArrowResult, cache::LanceCache, datatypes::Schema};
     use lance_datagen::{ArrayGeneratorExt, BatchCount, ByteCount, RowCount, array, gen_batch};
     use lance_encoding::format::pb23::{self, compressive_encoding::Compression};
     use lance_encoding::{
         constants::{
-            STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY,
-            STRUCTURAL_ENCODING_MINIBLOCK, STRUCTURAL_ENCODING_SPARSE,
+            COMPRESSION_META_KEY, MINICHUNK_SIZE_META_KEY, STRUCTURAL_ENCODING_FULLZIP,
+            STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_MINIBLOCK,
+            STRUCTURAL_ENCODING_SPARSE,
         },
         decoder::{
             DecodeBatchScheduler, DecoderPlugins, EncodedBatchLayout, FilterExpression,
@@ -3278,7 +3279,7 @@ mod tests {
         .unwrap()
     }
 
-    fn integer_bitpacking_file_compression(
+    fn chunked_file_value_compression(
         encoding: &PageEncoding,
     ) -> &metadata::compressive_encoding::Compression {
         match encoding {
@@ -3446,7 +3447,7 @@ mod tests {
         {
             for page in column.page_infos.iter() {
                 let metadata::compressive_encoding::Compression::IntegerBitpacking(desc) =
-                    integer_bitpacking_file_compression(&page.encoding)
+                    chunked_file_value_compression(&page.encoding)
                 else {
                     panic!(
                         "{} did not select integer bitpacking: {:?}",
@@ -3521,7 +3522,7 @@ mod tests {
             };
             assert_eq!(layout.sparse().is_some(), sparse);
             assert!(matches!(
-                integer_bitpacking_file_compression(&page.encoding),
+                chunked_file_value_compression(&page.encoding),
                 metadata::compressive_encoding::Compression::IntegerBitpacking(_)
             ));
             let Some(pb23::value_plane::Codec::Chunked(values)) =
@@ -3600,7 +3601,7 @@ mod tests {
         let page = &reader.metadata().column_infos[0].page_infos[0];
         assert!(
             matches!(
-                integer_bitpacking_file_compression(&page.encoding),
+                chunked_file_value_compression(&page.encoding),
                 metadata::compressive_encoding::Compression::IntegerBitpacking(_)
             ),
             "unexpected page encoding {:?}",
@@ -3665,7 +3666,7 @@ mod tests {
             let actual_codec = if matches!(page.encoding, PageEncoding::Legacy(_)) {
                 "legacy"
             } else {
-                match integer_bitpacking_file_compression(&page.encoding) {
+                match chunked_file_value_compression(&page.encoding) {
                     Compression::Flat(_) => "flat",
                     Compression::InlineBitpacking(_) => "inline",
                     Compression::General(_) => "general",
@@ -7577,6 +7578,95 @@ mod tests {
                 .map(|row| format!("{row:04x}-row-{row:04x}")),
         );
         assert_eq!(output.column(0).as_string::<i32>(), &expected);
+    }
+
+    #[tokio::test]
+    async fn test_reused_reader_keeps_decoded_byte_budget_for_zstd_miniblocks() {
+        let fs = FsFixture::default();
+        // Unique prefixes avoid dictionary encoding while the suffix compresses well.
+        let suffix = "x".repeat(252);
+        let strings =
+            StringArray::from_iter_values((0..1024).map(|row| format!("{row:04x}{suffix}")));
+        let field = Field::new("text", DataType::Utf8, false).with_metadata(HashMap::from([
+            (
+                STRUCTURAL_ENCODING_META_KEY.to_owned(),
+                STRUCTURAL_ENCODING_MINIBLOCK.to_owned(),
+            ),
+            (COMPRESSION_META_KEY.to_owned(), "zstd".to_owned()),
+            (MINICHUNK_SIZE_META_KEY.to_owned(), "4096".to_owned()),
+        ]));
+        let schema = Arc::new(ArrowSchema::new(vec![field]));
+        let input = RecordBatch::try_new(schema.clone(), vec![Arc::new(strings)]).unwrap();
+        let range = 128..896;
+        let expected = input.slice(range.start, range.len());
+        write_lance_file(
+            RecordBatchIterator::new([Ok(input)], schema),
+            &fs,
+            ConcreteFileVersion::V2_2,
+            FileWriterOptions::default(),
+        )
+        .await;
+
+        let target = 160 * 1024;
+        let mut reader = FileReader::try_open(
+            fs.scheduler
+                .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+                .await
+                .unwrap(),
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &test_cache(),
+            FileReaderOptions {
+                batch_size_bytes: Some(target),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let pages = &reader.metadata().column_infos[0].page_infos;
+        assert_eq!(pages.len(), 1);
+        let metadata::compressive_encoding::Compression::General(compression) =
+            chunked_file_value_compression(&pages[0].encoding)
+        else {
+            panic!("expected general-purpose compression on the mini-block values");
+        };
+        assert_eq!(
+            compression.compression.as_ref().unwrap().scheme(),
+            metadata::CompressionScheme::CompressionAlgorithmZstd
+        );
+        assert!(pages[0].buffer_offsets_and_sizes[1].1 < target / 4);
+
+        // Keep the pool's cache active so an unpooled read would reread the page's chunk index.
+        reader.core.cache = Arc::new(LanceCache::no_cache());
+        let cold_stats = IoStats::new();
+        let warm_stats = IoStats::new();
+        for stats in [&cold_stats, &warm_stats] {
+            let batches = reader
+                .with_io_stats(stats.recorder())
+                .read_stream(
+                    ReadBatchParams::Range(range.clone()),
+                    1024,
+                    1,
+                    FilterExpression::no_filter(),
+                )
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            // The 128-row probe can grow to 256 rows with the decoded byte estimate.
+            // Using compressed sizes would admit all 768 rows at once.
+            assert_eq!(batches[0].num_rows(), 256);
+            let output = concat_batches(&batches[0].schema(), &batches).unwrap();
+            assert_eq!(output.columns(), expected.columns());
+        }
+        assert!(reader.core.base_plan.get().unwrap().scheduler.is_some());
+        let cold_bytes = cold_stats.snapshot().bytes_read;
+        let warm_bytes = warm_stats.snapshot().bytes_read;
+        assert!(
+            warm_bytes < cold_bytes,
+            "expected the reused scheduler to skip reading the chunk index ({warm_bytes} vs {cold_bytes} bytes read)"
+        );
     }
 
     async fn write_file_with_global_buffer(fs: &FsFixture, buffer: Bytes) {
