@@ -310,6 +310,8 @@ impl std::fmt::Display for FieldId {
 ///             row_id_meta: None,
 ///             last_updated_at_version_meta: None,
 ///             created_at_version_meta: None,
+///             clustering_id: None,
+///             metadata: Default::default(),
 ///             data_change: true,
 ///         })],
 ///     ),
@@ -492,6 +494,8 @@ mod tests {
                 base: None,
                 created_at: None,
                 dataset_version: None,
+                clustering_id: None,
+                metadata: Default::default(),
                 data_change,
             });
             assert_eq!(add.is_data_change(), data_change);
