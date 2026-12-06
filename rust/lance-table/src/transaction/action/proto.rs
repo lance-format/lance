@@ -179,7 +179,7 @@ mod tests {
         AdjustIndexCoverage, AlterField, AssertCellsUnchanged, AssertUniqueKeys, ConfigUpdate,
         DropField, DropIndex, FieldMetadataUpdate, RefreshRowVersionMetadata, RemoveFragment,
         RemoveIndexSegment, ReserveFragmentIds, ReserveRowIds, ResetTable, RowSelection,
-        SelectedRows, SetDeletionFile, TombstoneFieldData, UpdateCompactedSsTables,
+        SelectedRows, SetDeletionFile, SsTableSource, TombstoneFieldData, UpdateCompactedSsTables,
     };
     use arrow_schema::{DataType, Field as ArrowField};
     use chrono::DateTime;
@@ -318,6 +318,14 @@ mod tests {
                     CompactedSsTable::new(Uuid::from_u128(10), 2),
                     CompactedSsTable::new(Uuid::from_u128(11), 5),
                 ],
+                mem_wal_dir_id: Some("dir".into()),
+                sstable_source: Some(SsTableSource {
+                    shard_id: Uuid::from_u128(10),
+                    min_generation: 1,
+                    min_sstable_path: "abc_gen_1".into(),
+                    max_generation: 2,
+                    fragments: vec![Ref::Committed(4), Ref::Local(0)],
+                }),
             }),
             Action::AssertUniqueKeys(AssertUniqueKeys {
                 key_fields: vec![FieldRef::Committed(1), FieldRef::Local(3)],

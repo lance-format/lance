@@ -432,9 +432,40 @@ message RefreshRowVersionMetadata {
 /*
  * Mark MemWAL SSTables as compacted into the base table. Covers
  * UpdateMemWalState and the compaction bookkeeping of Update.
+ *
+ * Must name at least one of compacted_sstables, mem_wal_dir_id or
+ * sstable_source.
  */
 message UpdateCompactedSsTables {
   repeated lance.table.CompactedSsTable compacted_sstables = 1;
+  /*
+   * The dir_id of the MemWAL this operation was built for. When set, apply
+   * rejects the operation unless the table's MemWAL index carries it, as
+   * Update.mem_wal_dir_id does. When absent, the MemWAL is not checked.
+   */
+  optional string mem_wal_dir_id = 2;
+  /*
+   * When set, every row of the named fragments came from this SSTable range,
+   * and apply records them in MemWalIndexDetails.fragment_provenance. When
+   * absent, no provenance is recorded.
+   */
+  optional SsTableSource sstable_source = 3;
+}
+
+// The SSTable range a compaction folded into fragments of the same operation.
+message SsTableSource {
+  lance.table.UUID shard_id = 1;
+  // Oldest generation in the range.
+  uint64 min_generation = 2;
+  /*
+   * Directory name of the oldest generation's SSTable,
+   * `{random_hash}_gen_{generation}`, which pins one MemWAL incarnation.
+   */
+  string min_sstable_path = 3;
+  // Newest generation in the range.
+  uint64 max_generation = 4;
+  // The fragments, each committed or added earlier in the same operation.
+  repeated Ref fragments = 5;
 }
 
 /*
