@@ -84,6 +84,7 @@ pub struct TableState {
     pub manifest_location: ManifestLocation,
     snapshot_manifest: Option<Weak<Manifest>>,
     pub(crate) tagged_manifest: Option<Arc<TaggedManifest>>,
+    pub(crate) catch_up_snapshot: Option<Arc<CatchUpSnapshot>>,
     pub(crate) loaded_index_metadata: Arc<Mutex<Option<SnapshotIndexMetadata>>>,
     row_visibility_fingerprint: Arc<OnceLock<String>>,
     is_manifest_view: bool,
@@ -97,6 +98,12 @@ pub struct TableState {
     pub store_params: Option<Box<ObjectStoreParams>>,
     pub base_store_params: Option<Arc<HashMap<String, ObjectStoreParams>>>,
     pub(crate) base_object_stores: BaseObjectStores,
+}
+
+pub struct CatchUpSnapshot {
+    pub transaction: Arc<Transaction>,
+    /// Raw index metadata from this publication, if it has an index section.
+    pub indices: Option<Arc<Vec<IndexMetadata>>>,
 }
 
 /// The cell coalesces concurrent first resolutions into one build.
@@ -127,6 +134,7 @@ impl TableState {
             manifest_location,
             snapshot_manifest: None,
             tagged_manifest: None,
+            catch_up_snapshot: None,
             loaded_index_metadata: Default::default(),
             row_visibility_fingerprint: Default::default(),
             is_manifest_view: false,
@@ -213,16 +221,21 @@ impl TableState {
         self.fragment_bitmap = Arc::new(new.fragments.iter().map(|f| f.id as u32).collect());
         self.snapshot_manifest = Some(Arc::downgrade(new));
         self.tagged_manifest = None;
+        self.catch_up_snapshot = None;
         self.clear_loaded_index_metadata();
         self.row_visibility_fingerprint = Default::default();
     }
 
     pub(crate) fn selected_manifest(&self, manifest: &Arc<Manifest>) -> Option<&TaggedManifest> {
-        self.tagged_manifest.as_deref().filter(|_| {
-            self.snapshot_manifest
-                .as_ref()
-                .is_some_and(|snapshot| std::ptr::eq(snapshot.as_ptr(), Arc::as_ptr(manifest)))
-        })
+        self.tagged_manifest
+            .as_deref()
+            .filter(|_| self.is_same_manifest(manifest))
+    }
+
+    pub(crate) fn catch_up_snapshot(&self, manifest: &Arc<Manifest>) -> Option<&CatchUpSnapshot> {
+        self.catch_up_snapshot
+            .as_deref()
+            .filter(|_| self.is_same_manifest(manifest))
     }
 
     /// Scope caches for row visibility and stable row addresses to this snapshot.
