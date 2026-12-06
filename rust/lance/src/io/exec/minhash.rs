@@ -268,6 +268,10 @@ impl ExecutionPlan for MinHashSearchExec {
                     external_mask,
                 },
                 &metrics,
+                // MinHash translates each segment's stored addresses into row
+                // ids as it collects hits, so the mask belongs in row-id
+                // domain (see `segment_row_addr_to_row_id`).
+                false,
             )?;
             pre_filter.wait_for_ready().await?;
             let mask = pre_filter.mask();

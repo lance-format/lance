@@ -275,6 +275,9 @@ impl ExecutionPlan for ANNIvfBatchExec {
                 external_mask: None,
             },
             &self.metrics,
+            // A vector index stores row ids, and the exec above it consults
+            // the mask against those, so the mask stays in row-id domain.
+            false,
         )?;
 
         // Same per-segment ownership gate as `ANNIvfSubIndexExec`: only restrict

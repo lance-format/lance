@@ -3645,6 +3645,9 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                 external_mask: self.external_mask.clone(),
             },
             &self.metrics,
+            // A vector index stores row ids, and the exec above it consults
+            // the mask against those, so the mask stays in row-id domain.
+            false,
         )?;
         let indices_by_uuid = Arc::new(
             indices

@@ -184,6 +184,7 @@ async fn controlled_native_strategy_preserves_partition_batches(
             Arc::new(dataset.clone()),
             &dataset.load_indices().await.unwrap(),
             Some(async { Ok(Arc::new(RowAddrMask::AllowList(RowAddrTreeMap::default()))) }.boxed()),
+            false,
         ))
     } else {
         Arc::new(NoFilter)
@@ -734,6 +735,7 @@ async fn eager_rq_filtered_scores_follow_stable_ids_after_compaction() {
         Arc::new(dataset),
         &indices,
         Some(async move { Ok(mask) }.boxed()),
+        false,
     );
     let actual = search_global(&index, &query, Arc::new(filter))
         .await
@@ -893,6 +895,7 @@ async fn test_native_strategy_scoring_through_fragment_reuse(
             Arc::new(dataset.clone()),
             &dataset.load_indices().await.unwrap(),
             Some(async move { Ok(mask) }.boxed()),
+            false,
         ))
     } else {
         Arc::new(NoFilter)
@@ -1602,6 +1605,7 @@ async fn test_partition_survivors_preserve_native_batches(
             Arc::new(dataset.clone()),
             &dataset.load_indices().await.unwrap(),
             Some(async move { Ok(mask) }.boxed()),
+            false,
         ))
     } else {
         Arc::new(DatasetPreFilter::new(
@@ -1840,6 +1844,7 @@ async fn portable_state_survives_remapping(#[case] tagged: bool, #[case] seriali
             Arc::new(view.clone()),
             &metadata,
             Some(async move { Ok(mask) }.boxed()),
+            false,
         ));
         let eager_dataset = crate::DatasetBuilder::from_uri(dir.as_str())
             .with_version(view.version().version)
@@ -1986,6 +1991,7 @@ async fn portable_state_survives_remapping(#[case] tagged: bool, #[case] seriali
             Arc::new(dataset.clone()),
             std::slice::from_ref(&meta),
             None,
+            false,
         ));
         let identity_query = lazy_test_query(query.key.clone(), query.k, 1);
         let first = search_global(&index, &identity_query, filter.clone())
