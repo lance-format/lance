@@ -59,39 +59,155 @@ use crate::object_store::copy_diagnostics::{CopyOperationEvent, record_current};
 /// and token reservations for stores without HTTP-level admission.
 const DELETE_CONCURRENCY: usize = 10;
 
-/// Check whether an `object_store::Error` represents a throttle response
-/// (HTTP 429 / 503) from a cloud object store.
-///
-/// Native cloud stores wrap HTTP errors in a private `RetryError`. Inspect the
-/// underlying error message for a 503, including responses without a body or
-/// retry count. Keep the existing message checks for other store implementations.
-pub fn is_throttle_error(err: &object_store::Error) -> bool {
-    // Only Generic errors can carry throttle responses
-    if let object_store::Error::Generic { source, .. } = err {
-        let is_service_unavailable = source.source().is_some_and(|cause| {
-            cause
-                .to_string()
-                .starts_with("Server returned non-2xx status code: 503 ")
-        });
-        let message = source.to_string();
-        let lowercase = message.to_ascii_lowercase();
-        is_service_unavailable
-            || lowercase.contains("retries, max_retries")
-            || lowercase.contains("serverbusy")
-            || lowercase.contains("server busy")
-            || lowercase.contains("egress is over the account limit")
-            || lowercase.contains("http 429")
-            || lowercase.contains("status code: 429")
-            || lowercase.contains("429 too many requests")
-            || lowercase.contains("too many requests")
-            || lowercase.contains("slowdown")
-            || lowercase.contains("please reduce your request rate")
-            || lowercase.contains("rate limit")
-            || lowercase.contains("throttling")
-            || lowercase.contains("throttled")
-    } else {
-        false
+// Mock stores cannot construct `object_store::RetryError`, whose fields are private.
+#[cfg(test)]
+#[derive(Debug)]
+struct TestThrottleError;
+
+#[cfg(test)]
+impl Display for TestThrottleError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "request failed, after 3 retries, max_retries: 3, retry_timeout: 30s - \
+             Server returned non-2xx status code: 503: x-ms-request-id: azure-request-id",
+        )
     }
+}
+
+#[cfg(test)]
+impl std::error::Error for TestThrottleError {}
+
+#[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
+fn retry_error(err: &object_store::Error) -> Option<&object_store::RetryError> {
+    let mut current: &(dyn std::error::Error + 'static) = err;
+    loop {
+        if let Some(retry) = current.downcast_ref::<object_store::RetryError>() {
+            return Some(retry);
+        }
+        current = current.source()?;
+    }
+}
+
+/// Check whether a terminal request explicitly reports throttling.
+///
+/// `object_store` exposes the original HTTP status and response body through
+/// `RetryError`; provider-specific interpretation remains here in Lance.
+#[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
+pub fn is_throttle_error(err: &object_store::Error) -> bool {
+    let Some(retry) = retry_error(err) else {
+        return is_test_throttle_error(err);
+    };
+    match retry.status() {
+        Some(::http::StatusCode::TOO_MANY_REQUESTS) => true,
+        Some(status)
+            if status == ::http::StatusCode::SERVICE_UNAVAILABLE || status.is_success() =>
+        {
+            retry.body().is_some_and(response_body_reports_throttle)
+        }
+        _ => false,
+    }
+}
+
+#[cfg(not(any(feature = "aws", feature = "azure", feature = "gcp")))]
+pub fn is_throttle_error(err: &object_store::Error) -> bool {
+    is_test_throttle_error(err)
+}
+
+#[cfg(test)]
+fn is_test_throttle_error(err: &object_store::Error) -> bool {
+    let mut current: &(dyn std::error::Error + 'static) = err;
+    loop {
+        if current.downcast_ref::<TestThrottleError>().is_some() {
+            return true;
+        }
+        let Some(source) = current.source() else {
+            return false;
+        };
+        current = source;
+    }
+}
+
+#[cfg(not(test))]
+fn is_test_throttle_error(_err: &object_store::Error) -> bool {
+    false
+}
+
+/// Recognize the provider errors returned for individual native batch items.
+///
+/// Batch-item errors do not pass through `RetryError`, so this deliberately
+/// narrow fallback is separate from whole-request classification.
+#[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
+fn is_native_batch_item_throttle(err: &object_store::Error) -> bool {
+    let object_store::Error::Generic { store, source } = err else {
+        return false;
+    };
+    if source.source().is_some() {
+        return false;
+    }
+    let message = source.to_string();
+    let native_delete_error = message.starts_with("DeleteObjects request failed for key ")
+        || message.starts_with("Bulk delete request failed for key ");
+    if !native_delete_error {
+        return false;
+    }
+    let Some((_, code)) = message.rsplit_once("(code: ") else {
+        return false;
+    };
+    let Some(code) = code.strip_suffix(')') else {
+        return false;
+    };
+    // Azure Storage defines 503 as ServerBusy, but its batch parser retains
+    // only the numeric item status and drops the x-ms-error-code header.
+    code == "429" || (*store == "MicrosoftAzure" && code == "503") || is_throttle_error_code(code)
+}
+
+/// Check provider error documents, including S3's successful `DeleteResult`
+/// envelope whose individual `Error` entries can still report throttling.
+#[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
+fn response_body_reports_throttle(body: &str) -> bool {
+    if error_document_code(body).is_some_and(|code| is_throttle_error_code(&code)) {
+        return true;
+    }
+
+    #[cfg(feature = "aws")]
+    {
+        #[derive(serde::Deserialize)]
+        struct DeleteError {
+            #[serde(rename = "Code")]
+            code: String,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct DeleteResult {
+            #[serde(rename = "Error", default)]
+            errors: Vec<DeleteError>,
+        }
+
+        quick_xml::de::from_str::<DeleteResult>(body).is_ok_and(|result| {
+            result
+                .errors
+                .iter()
+                .any(|error| is_throttle_error_code(&error.code))
+        })
+    }
+
+    #[cfg(not(feature = "aws"))]
+    false
+}
+
+#[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
+fn is_unobserved_native_delete_throttle(err: &object_store::Error) -> bool {
+    if is_native_batch_item_throttle(err) {
+        return true;
+    }
+    retry_error(err).is_some_and(|retry| {
+        retry.status().is_some_and(|status| status.is_success()) && is_throttle_error(err)
+    })
+}
+
+#[cfg(not(any(feature = "aws", feature = "azure", feature = "gcp")))]
+fn is_unobserved_native_delete_throttle(_err: &object_store::Error) -> bool {
+    false
 }
 
 /// Configuration for the AIMD-throttled ObjectStore wrapper.
@@ -409,6 +525,15 @@ impl OperationThrottle {
             .err()
             .map(|error| error as &dyn std::fmt::Display);
         let new_rate = self.record_outcome(outcome, error);
+        if let Ok(mut bucket) = self.bucket.try_lock() {
+            bucket.rate = new_rate;
+        }
+    }
+
+    /// Record a throttle already identified at a boundary that does not carry
+    /// a `RetryError`, such as one item in a successful batch response.
+    fn observe_throttle(&self, error: &dyn std::fmt::Display) {
+        let new_rate = self.record_outcome(RequestOutcome::Throttled, Some(error));
         if let Ok(mut bucket) = self.bucket.try_lock() {
             bucket.rate = new_rate;
         }
@@ -1366,23 +1491,12 @@ impl ObjectStore for AimdThrottledStore {
                     // A successful bulk HTTP response can contain per-object
                     // throttle failures that only the native client can parse.
                     // Admission and request-level outcomes stay at the HTTP hook.
-                    let is_unobserved_throttle = item.as_ref().err().is_some_and(|error| {
-                        let object_store::Error::Generic { source, .. } = error else {
-                            return false;
-                        };
-                        // Native per-object errors have no nested source. RetryError
-                        // wraps RequestError: only its successful-status error body
-                        // needs feedback here; HTTP failures were already observed.
-                        // These private types cannot be downcast through the public API.
-                        let is_parsed_response = source.source().is_none_or(|cause| {
-                            cause
-                                .to_string()
-                                .starts_with("Server returned error response:")
-                        });
-                        is_parsed_response && is_throttle_error(error)
-                    });
-                    if is_unobserved_throttle {
-                        delete.observe_outcome(&item);
+                    if let Some(error) = item
+                        .as_ref()
+                        .err()
+                        .filter(|error| is_unobserved_native_delete_throttle(error))
+                    {
+                        delete.observe_throttle(error);
                     }
                     item
                 })
@@ -1767,12 +1881,17 @@ mod tests {
         }
     }
 
-    const THROTTLE_ERROR_RESPONSE: &str = "request failed, after 3 retries, max_retries: 3, retry_timeout: 30s - Server returned non-2xx status code: 503: x-ms-request-id: azure-request-id";
-
     fn make_generic_error(msg: &str) -> object_store::Error {
         object_store::Error::Generic {
             store: "test",
             source: msg.into(),
+        }
+    }
+
+    fn make_throttle_error() -> object_store::Error {
+        object_store::Error::Generic {
+            store: "test",
+            source: Box::new(TestThrottleError),
         }
     }
 
@@ -1845,32 +1964,122 @@ mod tests {
     }
 
     #[rstest]
-    #[case::retry_error("Error after 10 retries, max_retries: 10, retry_timeout: 180s", true)]
-    #[case::retries_in_message(
-        "request failed, after 3 retries, max_retries: 5, retry_timeout: 60s",
+    #[case::retry_error_without_cause(
+        "Error after 10 retries, max_retries: 10, retry_timeout: 180s"
+    )]
+    #[case::connection_retry(
+        "Error performing GET http://example.invalid in 3s, after 3 retries, max_retries: 3, retry_timeout: 180s - HTTP error: dns error"
+    )]
+    #[case::server_error_retry(
+        "request failed, after 3 retries, max_retries: 5, retry_timeout: 60s - Server returned non-2xx status code: 500"
+    )]
+    #[case::retry_metadata_only(
+        "request failed, after 3 retries, max_retries: 5, retry_timeout: 60s"
+    )]
+    #[case::not_found("Object not found")]
+    #[case::permission_denied("Access denied")]
+    #[case::timeout("Connection timed out")]
+    #[case::http_429_without_type("HTTP 429 Too Many Requests")]
+    #[case::http_503_without_type("HTTP 503 Service Unavailable")]
+    #[case::status_503_with_retries(
+        "request failed, after 3 retries, max_retries: 5, retry_timeout: 60s - Server returned non-2xx status code: 503"
+    )]
+    #[case::slowdown_without_type("SlowDown: Please reduce your request rate")]
+    #[case::azure_server_busy_without_type("Code: ServerBusy")]
+    #[case::azure_egress_limit_without_type("Message: Egress is over the account limit")]
+    fn test_generic_error_messages_are_not_throttle(#[case] msg: &str) {
+        let err = make_generic_error(msg);
+        assert!(!is_throttle_error(&err), "message: {msg}");
+    }
+
+    #[test]
+    fn test_explicit_test_throttle_is_throttle() {
+        assert!(is_throttle_error(&make_throttle_error()));
+    }
+
+    #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
+    #[rstest]
+    #[case::s3_slowdown(
+        "DeleteObjects request failed for key object: reduce request rate (code: SlowDown)",
         true
     )]
-    #[case::not_found("Object not found", false)]
-    #[case::permission_denied("Access denied", false)]
-    #[case::timeout("Connection timed out", false)]
-    #[case::http_429_without_retries("HTTP 429 Too Many Requests", true)]
-    #[case::slowdown_without_retries("SlowDown: Please reduce your request rate", true)]
-    #[case::azure_server_busy("Code: ServerBusy", true)]
-    #[case::azure_egress_limit("Message: Egress is over the account limit", true)]
-    fn test_is_throttle_error(#[case] msg: &str, #[case] expected: bool) {
-        let err = make_generic_error(msg);
-        assert_eq!(
-            is_throttle_error(&err),
-            expected,
-            "is_throttle_error for '{}' should be {}",
-            msg,
-            expected
-        );
+    #[case::azure_503(
+        "Bulk delete request failed for key object: Service Unavailable (code: 503)",
+        false
+    )]
+    #[case::azure_server_busy(
+        "Bulk delete request failed for key object: unavailable (code: ServerBusy)",
+        true
+    )]
+    #[case::ordinary_batch_failure(
+        "Bulk delete request failed for key object: Internal Server Error (code: 500)",
+        false
+    )]
+    #[case::unscoped_503("HTTP 503 Service Unavailable", false)]
+    #[case::throttle_word_in_key(
+        "DeleteObjects request failed for key throttled/object: denied (code: AccessDenied)",
+        false
+    )]
+    fn test_native_batch_item_throttle(
+        #[case] message: &str,
+        #[case] expected: bool,
+        #[values("test", "MicrosoftAzure")] store: &'static str,
+    ) {
+        let error = object_store::Error::Generic {
+            store,
+            source: message.into(),
+        };
+        let expected = expected || (store == "MicrosoftAzure" && message.ends_with("(code: 503)"));
+        assert_eq!(is_native_batch_item_throttle(&error), expected);
+    }
+
+    #[cfg(feature = "aws")]
+    #[rstest]
+    #[case::too_many_requests(429, "", true)]
+    #[case::slow_down(
+        503,
+        "<Error><Code>SlowDown</Code><Message>reduce request rate</Message></Error>",
+        true
+    )]
+    #[case::service_unavailable(503, "<Error><Code>ServiceUnavailable</Code></Error>", false)]
+    #[case::wrong_status(500, "<Error><Code>SlowDown</Code></Error>", false)]
+    #[tokio::test]
+    async fn test_s3_retry_error_classification(
+        #[case] status: u16,
+        #[case] body: &str,
+        #[case] expected: bool,
+    ) {
+        use object_store::RetryConfig;
+        use object_store::aws::AmazonS3Builder;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(status).set_body_string(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let store = AmazonS3Builder::new()
+            .with_bucket_name("bucket")
+            .with_region("us-east-1")
+            .with_endpoint(server.uri())
+            .with_allow_http(true)
+            .with_skip_signature(true)
+            .with_retry(RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+
+        let err = store.get(&Path::from("object")).await.unwrap_err();
+        assert_eq!(is_throttle_error(&err), expected, "{err:?}");
     }
 
     #[cfg(feature = "aws")]
     #[tokio::test]
-    async fn test_retries_s3_head_with_bodyless_503_and_no_client_retries() {
+    async fn test_does_not_retry_s3_head_with_bodyless_503() {
         use object_store::RetryConfig;
         use object_store::aws::AmazonS3Builder;
         use wiremock::matchers::method;
@@ -1879,7 +2088,7 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("HEAD"))
             .respond_with(ResponseTemplate::new(503))
-            .expect(2)
+            .expect(1)
             .mount(&server)
             .await;
         let store = AmazonS3Builder::new()
@@ -1904,7 +2113,7 @@ mod tests {
         let store = AimdThrottledStore::new(Arc::new(store), config).unwrap();
         let err = store.head(&Path::from("object")).await.unwrap_err();
         assert!(err.to_string().contains("status code: 503"));
-        assert!(is_throttle_error(&err));
+        assert!(!is_throttle_error(&err));
     }
 
     #[test]
@@ -1914,6 +2123,35 @@ mod tests {
             source: "not found".into(),
         };
         assert!(!is_throttle_error(&err));
+    }
+
+    #[tokio::test]
+    async fn test_retry_exhausted_connection_error_is_not_retried_as_throttle() {
+        let config = AimdThrottleConfig {
+            burst_capacity: 1,
+            max_retries: 3,
+            min_backoff_ms: 1,
+            max_backoff_ms: 1,
+            ..Default::default()
+        };
+        let throttle =
+            OperationThrottle::new(AimdConfig::default().with_initial_rate(100.0), &config)
+                .unwrap();
+        let calls = AtomicUsize::new(0);
+
+        let result: OSResult<()> = throttle
+            .throttled(|| async {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Err(make_generic_error(
+                    "Error performing GET http://example.invalid in 3s, after 3 retries, \
+                     max_retries: 3, retry_timeout: 180s - HTTP error: dns error",
+                ))
+            })
+            .await;
+
+        assert!(result.is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(throttle.controller.current_rate(), 100.0);
     }
 
     #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
@@ -2301,10 +2539,13 @@ mod tests {
         if has_per_object_result {
             assert_eq!(results.len(), 2);
             assert_eq!(results[0].as_ref().unwrap(), &Path::from("fragments/1"));
-            assert!(matches!(
-                results[1],
-                Err(object_store::Error::Generic { .. })
-            ));
+            let error = results[1].as_ref().unwrap_err();
+            assert!(matches!(error, object_store::Error::Generic { .. }));
+            assert_eq!(
+                is_native_batch_item_throttle(error),
+                error_code.eq_ignore_ascii_case("SlowDown"),
+                "failed to classify {error:?}"
+            );
         }
         assert!(results.iter().any(|result| {
             result
@@ -2312,7 +2553,6 @@ mod tests {
                 .err()
                 .is_some_and(|error| error.to_string().contains(error_code))
         }));
-
         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
         throttled
             .delete
@@ -2369,7 +2609,7 @@ mod tests {
 
     #[cfg(feature = "azure")]
     #[tokio::test]
-    async fn test_native_azure_batch_server_busy_reduces_rate() {
+    async fn test_native_azure_batch_503_reduces_rate() {
         use futures::stream;
         use object_store::azure::MicrosoftAzureBuilder;
 
@@ -2411,6 +2651,7 @@ mod tests {
         assert_eq!(results[0].as_ref().unwrap(), &Path::from("fragments/1"));
         let error = results[1].as_ref().unwrap_err();
         assert!(matches!(error, object_store::Error::Generic { .. }));
+        assert!(is_native_batch_item_throttle(error));
         assert!(error.to_string().contains("ServerBusy"), "{error}");
 
         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
@@ -2489,6 +2730,7 @@ mod tests {
         assert_eq!(results.len(), 1);
         let error = results[0].as_ref().unwrap_err();
         assert!(matches!(error, object_store::Error::Generic { .. }));
+        assert!(is_throttle_error(error));
         assert!(
             error
                 .to_string()
@@ -2509,7 +2751,7 @@ mod tests {
     #[derive(Default)]
     struct CountingListStore {
         calls: AtomicUsize,
-        fail_with: Option<String>,
+        return_throttle: bool,
     }
 
     #[async_trait]
@@ -2520,16 +2762,17 @@ mod tests {
             _opts: PaginatedListOptions,
         ) -> OSResult<PaginatedListResult> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            match &self.fail_with {
-                Some(message) => Err(make_generic_error(message)),
-                None => Ok(PaginatedListResult {
+            if self.return_throttle {
+                Err(make_throttle_error())
+            } else {
+                Ok(PaginatedListResult {
                     result: ListResult {
                         common_prefixes: vec![Path::from("prefix/child")],
                         objects: Vec::new(),
                         extensions: Default::default(),
                     },
                     page_token: None,
-                }),
+                })
             }
         }
     }
@@ -2568,7 +2811,7 @@ mod tests {
     async fn test_paginated_lister_throttle_errors_decrease_rate() {
         let lister = Arc::new(CountingListStore {
             calls: AtomicUsize::new(0),
-            fail_with: Some(THROTTLE_ERROR_RESPONSE.to_string()),
+            return_throttle: true,
         });
         let mut config = AimdThrottleConfig::default().with_list_aimd(
             AimdConfig::default()
@@ -2797,13 +3040,7 @@ mod tests {
         fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
             let n = self.throttle_count;
             let inner_stream = self.inner.list(prefix);
-            let errors = futures::stream::iter((0..n).map(|_| {
-                Err(object_store::Error::Generic {
-                    store: "ThrottlingListMock",
-                    source: "request failed, after 3 retries, max_retries: 5, retry_timeout: 60s"
-                        .into(),
-                })
-            }));
+            let errors = futures::stream::iter((0..n).map(|_| Err(make_throttle_error())));
             errors.chain(inner_stream).boxed()
         }
         fn list_with_offset(
@@ -3142,10 +3379,7 @@ mod tests {
         }
 
         fn throttle_error() -> object_store::Error {
-            object_store::Error::Generic {
-                store: "RateLimitingMock",
-                source: THROTTLE_ERROR_RESPONSE.into(),
-            }
+            make_throttle_error()
         }
     }
 
@@ -3348,10 +3582,7 @@ mod tests {
             let mut remaining = self.errors_remaining.lock().unwrap();
             if *remaining > 0 {
                 *remaining -= 1;
-                Err(object_store::Error::Generic {
-                    store: "RetryTestMock",
-                    source: THROTTLE_ERROR_RESPONSE.into(),
-                })
+                Err(make_throttle_error())
             } else {
                 Ok(())
             }
@@ -3879,9 +4110,7 @@ mod tests {
 
             async fn complete(&mut self) -> OSResult<PutResult> {
                 self.complete_calls.fetch_add(1, Ordering::SeqCst);
-                Err(make_generic_error(
-                    "SlowDown: Please reduce your request rate",
-                ))
+                Err(make_throttle_error())
             }
 
             async fn abort(&mut self) -> OSResult<()> {
@@ -4036,10 +4265,7 @@ mod tests {
         }
 
         fn throttle_error() -> object_store::Error {
-            object_store::Error::Generic {
-                store: "RenameRetryMock",
-                source: THROTTLE_ERROR_RESPONSE.into(),
-            }
+            make_throttle_error()
         }
     }
 
