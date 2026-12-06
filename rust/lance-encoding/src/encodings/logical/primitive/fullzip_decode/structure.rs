@@ -290,7 +290,7 @@ async fn read_fixed_row_structure(
     payload_bytes: usize,
     priority: u64,
 ) -> Result<Vec<RowStructure>> {
-    let control_width = details.ctrl_word_parser.bytes_per_word() as usize;
+    let control_width = details.ctrl_word_parser.bytes_per_word();
     let stride = payload_bytes + control_width;
     // End each read at the final control word and leave unselected rows unread.
     let rows_per_read = (MAX_CONTROL_READ_BYTES - control_width) / stride + 1;
