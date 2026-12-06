@@ -55,6 +55,7 @@ from ._dataset.scanner import (
     ScannerBuilder,
     VectorSearchQuery,
     _check_non_negative,
+    _check_positive,
     _serialize_expression,
 )
 from ._dataset.sql import SqlQueryBuilder
@@ -198,6 +199,17 @@ class LanceDataset(pa.dataset.Dataset):
         uri = os.fspath(uri) if isinstance(uri, Path) else uri
         self._storage_options = storage_options
         self._base_store_params = base_store_params
+        # operator.index raises TypeError for a non-integer, as the bindings do.
+        if block_size is not None:
+            _check_positive("block_size", operator.index(block_size))
+        for name, value in (
+            ("index_cache_size", index_cache_size),
+            ("metadata_cache_size", metadata_cache_size),
+            ("metadata_cache_size_bytes", metadata_cache_size_bytes),
+            ("index_cache_size_bytes", index_cache_size_bytes),
+        ):
+            if value is not None:
+                _check_non_negative(name, operator.index(value))
 
         # Handle deprecation warning for index_cache_size
         if index_cache_size is not None:
