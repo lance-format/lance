@@ -465,7 +465,7 @@ fn encode_stored_json_text(text: &str) -> Result<Vec<u8>, ArrowError> {
         }
     }
     lance_jsonb::parse_value(text.as_bytes())
-        .map(|value| value.to_vec())
+        .and_then(|value| value.try_to_vec())
         .map_err(|error| ArrowError::InvalidArgumentError(format!("Invalid JSON value: {error}")))
 }
 
