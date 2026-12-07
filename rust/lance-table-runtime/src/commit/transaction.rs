@@ -1086,24 +1086,28 @@ async fn commit_transaction_inner(
                     Err(ApplyError::Rejected(error))
                         if dataset.manifest.version != read_version_dataset.manifest.version =>
                     {
-                        let replay = Box::pin(replay_at_read_version(
-                            &read_version_dataset,
-                            // The question is whether the set as written was
-                            // valid where it was written, so the replay takes
-                            // it as submitted, not as rebased for this attempt.
-                            submitted_transaction,
-                            build_config,
-                            transaction_file,
-                            read_version_state,
-                            hooks,
-                        ))
-                        .await;
-                        Err(classify_failed_apply(
-                            error,
-                            replay,
-                            read_version_dataset.manifest.version,
-                            dataset.manifest.version,
-                        ))
+                        Err(Box::pin(async {
+                            let replay = replay_at_read_version(
+                                &read_version_dataset,
+                                // The question is whether the set as written
+                                // was valid where it was written, so the replay
+                                // takes it as submitted, not as rebased for
+                                // this attempt.
+                                submitted_transaction,
+                                build_config,
+                                transaction_file,
+                                read_version_state,
+                                hooks,
+                            )
+                            .await;
+                            classify_failed_apply(
+                                error,
+                                replay,
+                                read_version_dataset.manifest.version,
+                                dataset.manifest.version,
+                            )
+                        })
+                        .await)
                     }
                     built => built.map_err(Error::from),
                 };
