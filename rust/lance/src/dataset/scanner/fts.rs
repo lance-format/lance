@@ -2467,7 +2467,9 @@ impl Scanner {
     /// steers deep paging to the cursor instead. Fixing these here means either
     /// adopting a cursor, or carrying the index's tiebreak out as a sort column
     /// through the `AggregateExec` that dedups by row id. Left to a follow-up.
-
+    ///
+    /// # Sort keys
+    ///
     /// Sort keys for an FTS plan whose scores come from more than one source, or
     /// from a source that does not sort.
     ///
