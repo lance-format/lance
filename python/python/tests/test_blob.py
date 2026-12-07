@@ -3368,6 +3368,28 @@ def test_to_pandas_without_blobs_matches_arrow_with_kwargs(
     assert actual.dtypes["id"] == pd.ArrowDtype(pa.int64())
 
 
+@pytest.mark.parametrize("blob_mode", ["descriptions", "bytes", "lazy"])
+def test_scanner_to_pandas_calls_original_stats_callback(tmp_path, blob_mode):
+    ds = lance.write_dataset(
+        _complete_blob_table([1, 2], [b"a", b"b"]),
+        tmp_path / "blobs",
+        data_storage_version="2.2",
+        max_rows_per_file=1,
+    )
+
+    class ScanLog:
+        def __init__(self):
+            self.rows = []
+
+        def record(self, stats):
+            self.rows.append(stats.all_counts["rows_scanned"])
+
+    log = ScanLog()
+    frame = ds.scanner(scan_stats_callback=log.record).to_pandas(blob_mode=blob_mode)
+    assert frame["id"].tolist() == [1, 2]
+    assert log.rows == [2]
+
+
 def test_dataset_to_pandas_blob_lazy(dataset_for_pandas_blob_tests):
     df = dataset_for_pandas_blob_tests.to_pandas()
 
