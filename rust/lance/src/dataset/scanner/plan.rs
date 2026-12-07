@@ -1220,7 +1220,14 @@ impl Scanner {
                     is_index_ordered = true;
                     ordered_read
                 } else {
-                    let planned_read = self
+                    let scoped_scanner = filter_plan
+                        .expr_filter_plan
+                        .full_expr
+                        .as_ref()
+                        .and_then(|filter| self.with_clustering_pruned_fragments(filter));
+                    let planned_read = scoped_scanner
+                        .as_ref()
+                        .unwrap_or(self)
                         .filtered_read_source(
                             &mut filter_plan.expr_filter_plan,
                             has_deferred_filter,

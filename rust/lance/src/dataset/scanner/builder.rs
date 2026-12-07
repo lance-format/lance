@@ -97,6 +97,7 @@ impl Scanner {
             nearest_query_count: 1,
             is_batch_nearest: false,
             use_stats: true,
+            use_clustering_pruning: true,
             ordered: true,
             ordered_results: true,
             fragments: None,
@@ -172,6 +173,27 @@ impl Scanner {
     /// the fragment list's order; vector search ranks results by distance instead.
     pub fn with_fragments(&mut self, fragments: Vec<Fragment>) -> &mut Self {
         self.fragments = Some(fragments);
+        self
+    }
+
+    /// Enable or disable fragment pruning using enforced identity clustering
+    /// metadata (enabled by default).
+    ///
+    /// Both modes evaluate the same row predicate on the same snapshot; toggling
+    /// this option is primarily useful for A/B benchmarking and debugging.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # async fn example(dataset: &Dataset) -> Result<()> {
+    /// let mut scan = dataset.scan();
+    /// scan.use_clustering_pruning(false)
+    ///     .filter("collection = 'manuals'")?;
+    /// let batch = scan.try_into_batch().await?;
+    /// # let _ = batch;
+    /// # Ok(()) }
+    /// ```
+    pub fn use_clustering_pruning(&mut self, enabled: bool) -> &mut Self {
+        self.use_clustering_pruning = enabled;
         self
     }
 
