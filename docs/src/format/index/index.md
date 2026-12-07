@@ -112,6 +112,7 @@ Index segments are created and updated through a transactional process:
    - `version`: The format version of this index type
    - `index_feature_flags`: The capabilities a client needs to use this segment that are
      independent of its version.
+   - `minor_version`: The segment's [minor version](#minor-version) within `version`
    - See the full protobuf definition in [table.proto](https://github.com/lance-format/lance/blob/main/protos/table.proto).
 
 3. **Commit the transaction**: Write a new manifest that includes the new index segment
@@ -135,7 +136,7 @@ Before using an index segment, engines must verify they support it:
 2. **Check the version**: The `version` field in `IndexMetadata` indicates the format
    version of the index segment. If the engine does not support this version, it should
    skip this index segment. This allows index formats to evolve over time while
-   maintaining backwards compatibility.
+   maintaining backwards compatibility. Readers do not check `minor_version`.
 
 3. **Check the feature flags**: The `index_feature_flags` field in `IndexMetadata` is a
    bitmap of capabilities the segment requires that are independent of its version. If
@@ -377,49 +378,43 @@ must remain valid after changes to the segment.
 A nonempty map requires `FLAG_OBJECT_METADATA` (`1 << 17`) in
 `writer_feature_flags`. Readers may ignore it.
 
-### Format generation
+### Minor version
 
-Every index type has a **format generation**: a non-negative integer that starts at 0,
-never decreases, and increments with each change to the layout the type's writer
-produces. That includes changes that leave `version` alone because every reader of that
-version can still read the result (an added optional column, for example) and changes
-that raise `version`. A type may define the generation per kind of segment, so that a
-change to one kind leaves the others current.
+`IndexMetadata.minor_version` tells maintenance that a segment is stale. It is not a
+capability declaration: readers must ignore it, and must not reject a segment for its minor
+version, lower or higher than they know. An absent value reads as 0.
 
-A writer records the generation of the layout it wrote in `IndexMetadata.metadata` under
-the key `lance.format_generation`, as `<generation>@<uuid>`: the generation as a base-10
-integer and the UUID of the segment it describes. Generation 0 is recorded by omitting
-the key. A missing or unparsable value reads as 0, and so does one that names a UUID
-other than the segment's own.
+Each index type numbers minor versions within each `version`. The minor version starts at
+0, never decreases, and increments with each change to the layout the type's writer
+produces that every reader of that `version` can still read, such as an added optional
+column or a writer fix. It resets to 0 when `version` is raised. Segments of one index are
+rebuilt independently, so segments at every minor version of one `version` must remain
+usable together in one index; a layout that cannot be queried beside the earlier ones
+raises `version` instead.
 
-- A segment built from source rows records the writer's current generation.
-- A segment produced by copying the contents of other segments records the lowest
-  generation among them, and no more than the writer's current generation.
-- A change that gives a segment a new UUID, such as a remap after compaction, records
-  the key again for that UUID, under the rule above for copied contents. A `Rewrite`
-  transaction states that generation in `RewrittenIndex.new_format_generation`, and a
-  remapped segment whose transaction states none records generation 0.
+A type may compute its latest minor version from a segment's `index_details`, so that a
+change to one layout the details select, such as a full text search posting format, leaves
+segments with other details current.
 
-Because the key lives in the segment metadata, a writer that does not understand the
-key either preserves it or lacks `FLAG_OBJECT_METADATA` and cannot commit. Because the
-value names its segment, a value such a writer carries over to a segment it wrote reads
-as 0, so that segment is rebuilt rather than taken for a layout it may no longer have.
+A writer records the minor version of the layout it wrote; callers do not choose it.
 
-Recording a generation above 0 therefore sets `FLAG_OBJECT_METADATA` on the table, and
-writers that predate that flag are refused from then on. A table whose segments are all
-at generation 0 is unaffected.
+- A segment built from source rows records the latest minor version for its `version` and
+  details.
+- A segment built from the contents of other segments without rereading source rows, such
+  as a remap after compaction or a merge of segments, records the lowest minor version
+  among them, unless the writer rewrote the contents in a later layout, in which case it
+  records that layout's. A `Rewrite` transaction states it in
+  `RewrittenIndex.new_minor_version`; a remapped segment whose transaction states none
+  records 0.
 
-A segment is **behind** when its generation is lower than the one the engine's writer
-would produce for it. Being behind never affects whether a segment may be read: readers
-must not reject a segment for its generation, lower or higher than they know. An engine
-may bring a behind segment up to date by rebuilding it from its source rows, and should
-bound how much it rebuilds at a time.
+A segment is **behind** when its minor version is lower than the latest one the writer
+produces for its `version` and details. An engine may rebuild a behind segment, keeping its
+`version` and details, and should bound how much it rebuilds at a time.
 
-Segments of one index are rebuilt independently, and a writer that predates a generation
-may add segments at any lower one, so segments of every generation of a segment version
-must remain usable together in one index. A layout that cannot be queried beside the
-earlier ones is not a new generation: it raises the segment version, which readers and
-writers check.
+A manifest in which any segment has a nonzero minor version sets
+`FLAG_INDEX_MINOR_VERSIONS` (`1 << 25`) in `writer_feature_flags`, so writers that do not
+record minor versions are refused. A table whose segments are all at minor version 0 does
+not need it.
 
 ## Handling deleted and invalidated rows
 

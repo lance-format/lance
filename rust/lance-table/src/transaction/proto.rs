@@ -486,7 +486,7 @@ impl TryFrom<&pb::transaction::rewrite::RewrittenIndex> for RewrittenIndex {
                         .collect(),
                 )
             },
-            new_format_generation: message.new_format_generation,
+            new_minor_version: message.new_minor_version,
         })
     }
 }
@@ -792,7 +792,7 @@ impl From<&RewrittenIndex> for pb::transaction::rewrite::RewrittenIndex {
                         .collect()
                 })
                 .unwrap_or_default(),
-            new_format_generation: value.new_format_generation,
+            new_minor_version: value.new_minor_version,
         }
     }
 }
@@ -1124,7 +1124,7 @@ mod tests {
                     file_metadata_size_bytes: None,
                 },
             ]),
-            new_format_generation: Some(2),
+            new_minor_version: Some(2),
         };
 
         let message = pb::transaction::rewrite::RewrittenIndex::from(&rewritten_index);

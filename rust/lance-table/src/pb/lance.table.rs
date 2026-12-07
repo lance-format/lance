@@ -1318,6 +1318,14 @@ pub struct IndexMetadata {
     /// fragments the segment covers, exactly as for an unsupported index_version.
     #[prost(uint64, tag = "15")]
     pub index_feature_flags: u64,
+
+    /// Minor version of this segment's layout within its index_version: a
+    /// staleness signal for maintenance that readers ignore. Absent reads as 0.
+    /// Requires writer flag 1 << 25 (FLAG_INDEX_MINOR_VERSIONS) while any retained
+    /// segment sets a nonzero value. See "Minor version" in the index format
+    /// specification.
+    #[prost(uint32, optional, tag = "16")]
+    pub minor_version: ::core::option::Option<u32>,
 }
 impl ::prost::Name for IndexMetadata {
     const NAME: &'static str = "IndexMetadata";
@@ -2155,15 +2163,15 @@ pub mod transaction {
             /// Empty if file sizes are not available (e.g. older writers).
             #[prost(message, repeated, tag = "5")]
             pub new_index_files: ::prost::alloc::vec::Vec<super::super::IndexFile>,
-            /// The format generation of the new index segment's layout, to record
-            /// in its metadata under its new id. A writer that copies the old
-            /// segment's contents states the old segment's generation, and no more
-            /// than its own current generation for that index type.
+            /// The minor version of the new index segment's layout, to record as
+            /// its IndexMetadata.minor_version. A writer that carries the old
+            /// segment's contents over states the old segment's minor version; one
+            /// that rewrote them in a later layout states that layout's.
             ///
             /// Absent when the writer did not state one: the new segment then
-            /// records generation 0. Not used when new_id equals old_id.
+            /// records minor version 0. Not used when new_id equals old_id.
             #[prost(uint32, optional, tag = "6")]
-            pub new_format_generation: ::core::option::Option<u32>,
+            pub new_minor_version: ::core::option::Option<u32>,
         }
         impl ::prost::Name for RewrittenIndex {
             const NAME: &'static str = "RewrittenIndex";

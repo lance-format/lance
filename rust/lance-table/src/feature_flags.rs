@@ -196,8 +196,15 @@ pub const FLAG_DECIMAL32_AND_DECIMAL64: u64 = 1 << 23;
 /// Reserved ahead of its implementation. This build masks the bit out in
 /// `supported_flags_when`, so it refuses to read or write a table that sets it.
 pub const FLAG_INDEX_FEATURE_FLAGS: u64 = 1 << 24;
+/// Some retained index segment sets a nonzero `IndexMetadata.minor_version`.
+/// Writer-only: writers that do not record minor versions would drop or
+/// mis-state them.
+///
+/// Reserved ahead of its implementation. This build masks the bit out in
+/// `supported_flags_when`, so it refuses to write a table that sets it.
+pub const FLAG_INDEX_MINOR_VERSIONS: u64 = 1 << 25;
 /// The first bit that is unknown as a feature flag
-pub const FLAG_UNKNOWN: u64 = 1 << 25;
+pub const FLAG_UNKNOWN: u64 = 1 << 26;
 
 const _: () = assert!(FLAG_COVERED_INDEX_METADATA < FLAG_UNKNOWN);
 // The fence needs a bit the current released build already refuses, which means
@@ -232,6 +239,9 @@ const _: () = assert!(FLAG_DECIMAL32_AND_DECIMAL64 < FLAG_UNKNOWN);
 // the previous `FLAG_UNKNOWN` boundary guarantees.
 const _: () = assert!(FLAG_INDEX_FEATURE_FLAGS >= 1 << 24);
 const _: () = assert!(FLAG_INDEX_FEATURE_FLAGS < FLAG_UNKNOWN);
+// Same fence for this bit: v16.0.0-beta.10 refuses bit 24 and up.
+const _: () = assert!(FLAG_INDEX_MINOR_VERSIONS >= 1 << 24);
+const _: () = assert!(FLAG_INDEX_MINOR_VERSIONS < FLAG_UNKNOWN);
 
 pub(crate) const STICKY_PAIRED_FLAGS: u64 = FLAG_MIXED_DATA_FILE_VERSIONS
     | FLAG_FRAGMENT_REUSE_INDEX
@@ -914,6 +924,7 @@ fn supported_flags_when(
     mark_supported(&mut supported, FLAG_OBJECT_METADATA, true);
     mark_supported(&mut supported, FLAG_BTREE_KEY_LAYOUT, false);
     mark_supported(&mut supported, FLAG_INDEX_FEATURE_FLAGS, false);
+    mark_supported(&mut supported, FLAG_INDEX_MINOR_VERSIONS, false);
     supported
 }
 
