@@ -345,10 +345,11 @@ other operation. Here are the operations that conflict with Restore:
 - UpdateConfig (only if it changes schema or field metadata, or changes table metadata
   by setting `table_metadata_updates.replace` or providing an `update_entries` entry)
 
-A config-only UpdateConfig and an empty, non-replacing `table_metadata_updates` remain
-compatible. A table metadata change cannot be rebased over Restore: provider metadata
-keys are opaque to Lance and may refer to clustering definitions discarded by the
-restore. The update must be recomputed from the restored snapshot.
+A config-only UpdateConfig and an empty, non-replacing `table_metadata_updates` are
+compatible with Restore. Any other table metadata change is an incompatible conflict:
+it must not be rebased over Restore, because Restore rewinds `Manifest.table_metadata`
+and provider metadata keys are opaque to Lance and may refer to clustering definitions
+the restore discarded. The writer must recompute the update from the restored snapshot.
 
 ### ReserveFragments
 
