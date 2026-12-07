@@ -48,11 +48,9 @@ use roaring::RoaringBitmap;
 
 use super::fragment::{FileFragment, FragmentUpdateColumnsResult};
 use super::hash_joiner::HashJoiner;
-use super::utils::SchemaAdapter;
+use super::utils::{SchemaAdapter, unique_column_name};
 use super::{UpdateJoinOptions, UpdateJoinStrategy, WriteParams, blob};
-use late_materialize::{
-    enumerate_stream, materialize_payloads, project_stream, unique_column_name,
-};
+use late_materialize::{enumerate_stream, materialize_payloads, project_stream};
 use skip_null::{interleave_skipping_nulls, null_mask};
 
 /// Row count used by scans, DataFusion operators, and the physical updater.

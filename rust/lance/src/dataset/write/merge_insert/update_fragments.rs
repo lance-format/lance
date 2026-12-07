@@ -6,7 +6,7 @@ use super::job::fragment_update_session_context;
 use super::{MergeInsertBudget, analysis};
 use super::{MergeInsertJob, PatchedFragments};
 use crate::dataset::rowids::load_spilled_row_lineage;
-use crate::dataset::utils::SchemaAdapter;
+use crate::dataset::utils::{SchemaAdapter, unique_column_name};
 use crate::dataset::write::seeds::collect_write_seeds;
 use crate::dataset::write::{
     TargetBaseInfo, WriteParams, write_fragments_internal, write_fragments_internal_impl,
@@ -342,8 +342,13 @@ impl MergeInsertJob {
         // a warning.
         let sorted = session_ctx
             .read_one_shot(source)?
-            .with_column("_fragment_id", col(ROW_ADDR) >> lit(32))?
             .sort(vec![col(ROW_ADDR).sort(true, true)])?;
+        let partition_column = unique_column_name(&source_schema, "_fragment_id");
+        let sorted = if sparse.is_none() {
+            sorted.with_column(&partition_column, col(ROW_ADDR) >> lit(32))?
+        } else {
+            sorted
+        };
         let sorted_plan = sorted.create_physical_plan().await?;
         // Walk the physical plan and insert HardCapBatchSizeExec below every
         // sort node to enforce the input cap (deep-copying oversized slices).
@@ -405,7 +410,7 @@ impl MergeInsertJob {
             }
             return Ok(Self::finish_patches(&dataset, patched, vec![], true, true));
         }
-        let mut group_stream = BatchStreamGrouper::new(capped_stream, "_fragment_id".into());
+        let mut group_stream = BatchStreamGrouper::new(capped_stream, partition_column);
 
         // Can update the fragments in parallel.
         let patched = Arc::new(PatchSink::default());

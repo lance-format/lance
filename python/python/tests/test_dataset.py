@@ -4707,6 +4707,36 @@ def test_staged_merge_with_json_text_and_jsonb_keys(tmp_path, keyed_merge_schema
     assert sorted((row["id"], row["value"]) for row in rows) == [("2", 20), ("90", 20)]
 
 
+@pytest.mark.parametrize("mode", ["auto", "rewrite_columns"])
+@pytest.mark.parametrize("indexed", [False, True])
+def test_partial_merge_preserves_user_fragment_id(tmp_path, mode, indexed):
+    table = pa.table(
+        {
+            "id": [1, 2, 3],
+            "_fragment_id": pa.array([12, 13, 14], type=pa.uint64()),
+            "_fragment_id_1": pa.array([21, 22, 23], type=pa.uint64()),
+            "payload": ["a", "b", "c"],
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=2)
+    if indexed:
+        ds.create_scalar_index("id", "BTREE")
+    updates = pa.table(
+        {
+            "id": [3, 1],
+            "_fragment_id": pa.array([902, 900], type=pa.uint64()),
+            "_fragment_id_1": pa.array([802, 800], type=pa.uint64()),
+        }
+    )
+    ds.merge_insert("id").when_matched_update_all().write_mode(mode).execute(updates)
+    assert lance.dataset(tmp_path).to_table().sort_by("id").to_pydict() == {
+        "id": [1, 2, 3],
+        "_fragment_id": [900, 13, 902],
+        "_fragment_id_1": [800, 22, 802],
+        "payload": ["a", "b", "c"],
+    }
+
+
 @pytest.mark.parametrize("indexed", [False, True])
 @pytest.mark.parametrize("matched", [1, 3, 4])
 @pytest.mark.parametrize(
