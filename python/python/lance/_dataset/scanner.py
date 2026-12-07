@@ -158,16 +158,19 @@ def _snapshot_scanner_builder(builder: "ScannerBuilder") -> Dict[str, Any]:
     handling modes or injects `_rowaddr` for lazy blob export.
     """
 
-    def snapshot_value(value: Any) -> Any:
+    def snapshot_value(key: str, value: Any) -> Any:
+        if key == "_scan_stats_callback":
+            # A bound callback must still notify the caller's original object.
+            return value
+        if key == "_fragments" and value is not None:
+            return tuple(value)
         try:
             return copy.deepcopy(value)
         except (TypeError, AttributeError):
             return value
 
     return {
-        key: tuple(value)
-        if key == "_fragments" and value is not None
-        else snapshot_value(value)
+        key: snapshot_value(key, value)
         for key, value in vars(builder).items()
         if key != "ds"
     }
