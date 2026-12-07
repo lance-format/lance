@@ -537,10 +537,9 @@ impl<'a> ApplyState<'a> {
         validate_written_auto_cleanup_interval(&manifest, auto_cleanup_interval_written)
             .map_err(ApplyError::Rejected)?;
         // Both read the final schema and config, so they come after those land.
-        // Range segments decode every inline row id sequence. On a stable row
-        // id table the ones the set supplied were decoded when they were
-        // validated, so a failure here is a committed sequence that cannot be
-        // read.
+        // Range segments decode every inline row id sequence. The ones the set
+        // supplied were decoded when their AddFragment applied, so a failure
+        // here is a committed sequence that cannot be read.
         apply_range_segments(&mut manifest, Some(current_manifest))
             .map_err(ApplyError::Internal)?;
         if managed_blobs_enabled(&manifest.schema).map_err(ApplyError::Rejected)? {
