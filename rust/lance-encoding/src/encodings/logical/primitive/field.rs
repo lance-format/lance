@@ -2050,6 +2050,74 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
         self.field.data_type()
     }
 
+    fn decoded_repeated_bytes(
+        &self,
+        num_rows: u64,
+    ) -> Result<crate::decoder::RepeatedSizeEstimate> {
+        let mut estimate = crate::decoder::RepeatedSizeEstimate::default();
+        if num_rows == 0 {
+            return Ok(estimate);
+        }
+        if matches!(
+            self.field.data_type(),
+            DataType::FixedSizeList(..) | DataType::Struct(..) | DataType::Dictionary(..)
+        ) {
+            return Err(Error::not_supported(format!(
+                "Repeated byte planning is unavailable for {:?}",
+                self.field.data_type()
+            )));
+        }
+        let bits_per_value = match self.field.data_type() {
+            DataType::Boolean => Some(1),
+            DataType::Null => Some(0),
+            data_type => data_type
+                .byte_width_opt()
+                .map(|width| {
+                    (width as u64).checked_mul(8).ok_or_else(|| {
+                        Error::not_supported(format!("Repeated value width {width} overflowed u64"))
+                    })
+                })
+                .transpose()?,
+        };
+        let mut remaining = num_rows;
+        for (page_num, page) in self.page_decoders.iter().enumerate() {
+            if remaining == 0 {
+                break;
+            }
+            let available = if page_num == 0 {
+                page.num_rows().saturating_sub(self.rows_drained_in_current)
+            } else {
+                page.num_rows()
+            };
+            let take = available.min(remaining);
+            let page = page.decoded_repeated_bytes(take, bits_per_value)?;
+            estimate.bytes = estimate
+                .bytes
+                .checked_add(page.bytes)
+                .ok_or_else(|| Error::not_supported("Repeated page bytes overflowed u64"))?;
+            estimate.max_items = estimate
+                .max_items
+                .checked_add(page.max_items)
+                .ok_or_else(|| Error::not_supported("Repeated page item count overflowed u64"))?;
+            remaining -= take;
+        }
+        if remaining > 0 {
+            return Err(Error::not_supported(format!(
+                "Repeated byte planning: queued pages cover only {} of {num_rows} requested rows",
+                num_rows - remaining,
+            )));
+        }
+        if self.field.data_type() != &DataType::Null
+            && (self.field.is_nullable() || self.has_nullable_ancestor)
+        {
+            estimate.bytes = estimate
+                .bytes
+                .checked_add(estimate.max_items.div_ceil(8))
+                .ok_or_else(|| Error::not_supported("Repeated field validity overflowed u64"))?;
+        }
+        Ok(estimate)
+    }
+
     fn plan_decoded_bytes(&self, rows_remaining: u64) -> lance_core::Result<[u64; 8]> {
         use crate::decoder::CANDIDATE_BATCH_SIZES;
         let data_type = self.field.data_type();

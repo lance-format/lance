@@ -557,6 +557,34 @@ impl StructuralFieldDecoder for StructuralStructDecoder {
         &self.data_type
     }
 
+    fn decoded_repeated_bytes(
+        &self,
+        num_rows: u64,
+    ) -> Result<crate::decoder::RepeatedSizeEstimate> {
+        let mut estimate = crate::decoder::RepeatedSizeEstimate::default();
+        if self.children.is_empty() && num_rows > 0 {
+            return Err(Error::not_supported(
+                "Repeated Struct planning requires a child",
+            ));
+        }
+        for child in &self.children {
+            let child = child.decoded_repeated_bytes(num_rows)?;
+            estimate.bytes = estimate.bytes.checked_add(child.bytes).ok_or_else(|| {
+                Error::not_supported("Repeated Struct child bytes overflowed u64")
+            })?;
+            // Children can use different chunk boundaries. Every child's count
+            // bounds this Struct's length; retain a bound for all enclosing layers.
+            estimate.max_items = estimate.max_items.max(child.max_items);
+        }
+        if self.nullable {
+            estimate.bytes = estimate
+                .bytes
+                .checked_add(estimate.max_items.div_ceil(8))
+                .ok_or_else(|| Error::not_supported("Repeated Struct validity overflowed u64"))?;
+        }
+        Ok(estimate)
+    }
+
     fn plan_decoded_bytes(&self, rows_remaining: u64) -> lance_core::Result<[u64; 8]> {
         use crate::decoder::CANDIDATE_BATCH_SIZES;
         let mut out = [0u64; 8];
@@ -878,8 +906,8 @@ mod tests {
     use std::{collections::HashMap, ops::Range, sync::Arc};
 
     use arrow_array::{
-        Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, ListArray, NullArray,
-        RecordBatch, StringArray, StructArray,
+        Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, LargeListArray,
+        ListArray, NullArray, RecordBatch, StringArray, StructArray,
         builder::{Int32Builder, ListBuilder},
         cast::AsArray,
     };
@@ -889,8 +917,8 @@ mod tests {
 
     use super::StructuralStructDecoder;
     use crate::constants::{
-        COMPRESSION_META_KEY, STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY,
-        STRUCTURAL_ENCODING_MINIBLOCK, STRUCTURAL_ENCODING_SPARSE,
+        COMPRESSION_META_KEY, DICT_DIVISOR_META_KEY, STRUCTURAL_ENCODING_FULLZIP,
+        STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_MINIBLOCK, STRUCTURAL_ENCODING_SPARSE,
     };
     use crate::decoder::{
         CANDIDATE_BATCH_SIZES, DecodeBatchScheduler, DecoderConfig, DecoderPlugins,
@@ -1431,6 +1459,384 @@ mod tests {
                 .iter()
                 .map(logical_buffer_bytes)
                 .sum::<u64>()
+    }
+
+    fn list_estimate_field(name: &str, data_type: DataType, is_nullable: bool) -> Field {
+        Field::new(name, data_type, is_nullable).with_metadata(HashMap::from([
+            (COMPRESSION_META_KEY.to_string(), "none".to_string()),
+            (DICT_DIVISOR_META_KEY.to_string(), u32::MAX.to_string()),
+        ]))
+    }
+
+    fn list_estimate_array(field: &Field, rows: usize, has_long_row: bool) -> ArrayRef {
+        let nulls = field
+            .is_nullable()
+            .then(|| NullBuffer::from_iter((0..rows).map(|i| i % 11 != 0)));
+        match field.data_type() {
+            DataType::List(child) | DataType::LargeList(child) => {
+                let mut offsets = vec![0_i64];
+                for i in 0..rows {
+                    let length = if nulls.as_ref().is_some_and(|nulls| nulls.is_null(i)) {
+                        0
+                    } else if has_long_row && i == 7 {
+                        8193
+                    } else {
+                        [0, 1, 3, 4, 0, 2, 9, 5][i % 8]
+                    };
+                    offsets.push(offsets.last().unwrap() + length);
+                }
+                let values = list_estimate_array(child, *offsets.last().unwrap() as usize, false);
+                if matches!(field.data_type(), DataType::List(_)) {
+                    Arc::new(ListArray::new(
+                        child.clone(),
+                        OffsetBuffer::new(
+                            offsets
+                                .into_iter()
+                                .map(|n| n as i32)
+                                .collect::<Vec<_>>()
+                                .into(),
+                        ),
+                        values,
+                        nulls,
+                    ))
+                } else {
+                    Arc::new(LargeListArray::new(
+                        child.clone(),
+                        OffsetBuffer::new(offsets.into()),
+                        values,
+                        nulls,
+                    ))
+                }
+            }
+            DataType::Struct(fields) => Arc::new(StructArray::new(
+                fields.clone(),
+                fields
+                    .iter()
+                    .map(|field| list_estimate_array(field, rows, false))
+                    .collect(),
+                nulls,
+            )),
+            DataType::Int32 => {
+                Arc::new(Int32Array::from_iter((0..rows).map(|i| {
+                    (!field.is_nullable() || i % 7 != 0).then_some(i as i32)
+                })))
+            }
+            DataType::Boolean => {
+                Arc::new(BooleanArray::from_iter((0..rows).map(|i| {
+                    (!field.is_nullable() || i % 7 != 0).then_some(i % 3 == 0)
+                })))
+            }
+            data_type => arrow_cast::cast(
+                &StringArray::from_iter((0..rows).map(|i| {
+                    (!field.is_nullable() || i % 7 != 0)
+                        .then(|| format!("{i:08x}").repeat(i % 4 + 1))
+                })),
+                data_type,
+            )
+            .unwrap(),
+        }
+    }
+
+    async fn check_list_estimates(
+        field: Field,
+        array: ArrayRef,
+        encoding: TestEncoding,
+        ranges: &[Range<u64>],
+        has_continuations: bool,
+    ) {
+        let field = field.with_metadata(HashMap::from([(
+            STRUCTURAL_ENCODING_META_KEY.to_string(),
+            STRUCTURAL_ENCODING_MINIBLOCK.to_string(),
+        )]));
+        let batch =
+            RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![field])), vec![array]).unwrap();
+        let encoded = encode_batch(
+            &batch,
+            Arc::new(Schema::try_from(batch.schema().as_ref()).unwrap()),
+            test_encoding_strategy(encoding).as_ref(),
+            &EncodingOptions::default(),
+        )
+        .await
+        .unwrap();
+        for column in &encoded.page_table {
+            for page in column.page_infos.iter() {
+                if has_continuations {
+                    // Both tested formats use u32 chunk metadata. A single row
+                    // across three chunks requires continuation-only chunks.
+                    assert!(page.buffer_offsets_and_sizes[0].1 / 4 >= 3);
+                }
+                let compression = match &page.encoding {
+                    PageEncoding::Structural(page) => match page.layout.as_ref().unwrap() {
+                        metadata::page_layout::Layout::MiniBlockLayout(page) => {
+                            assert!(page.dictionary.is_none());
+                            page.value_compression.as_ref().unwrap()
+                        }
+                        other => panic!("expected MiniBlock layout: {other:?}"),
+                    },
+                    PageEncoding::Planar(page) => {
+                        match page.values.as_ref().unwrap().codec.as_ref().unwrap() {
+                            pb23::value_plane::Codec::Chunked(page) => {
+                                assert!(page.dictionary.is_none());
+                                page.compression.as_ref().unwrap()
+                            }
+                            other => panic!("expected chunked values: {other:?}"),
+                        }
+                    }
+                    other => panic!("unexpected page encoding: {other:?}"),
+                };
+                assert!(!matches!(
+                    compression.compression,
+                    Some(metadata::compressive_encoding::Compression::General(_))
+                        | Some(metadata::compressive_encoding::Compression::Fsst(_))
+                ));
+                if let Some(metadata::compressive_encoding::Compression::Variable(variable)) =
+                    compression.compression.as_ref()
+                {
+                    let has_flat_offsets = matches!(
+                        variable.offsets.as_ref().unwrap().compression,
+                        Some(metadata::compressive_encoding::Compression::Flat(_))
+                    );
+                    assert_eq!(
+                        has_flat_offsets,
+                        encoding != TestEncoding::StructuralSparse,
+                        "exercise Legacy offsets in 2.2 and Generic offsets in 2.3"
+                    );
+                }
+            }
+        }
+        let mut decoder =
+            StructuralStructDecoder::new(batch.schema().fields.clone(), true, true, false).unwrap();
+        let mut expected = Vec::new();
+        // Queue separate pages so a later drain crosses page boundaries.
+        for _ in 0..2 {
+            load_struct_pages(&mut decoder, &encoded, ranges).await;
+            expected.extend(ranges.iter().map(|range| {
+                batch.slice(range.start as usize, (range.end - range.start) as usize)
+            }));
+        }
+        let expected = arrow_select::concat::concat_batches(&batch.schema(), &expected).unwrap();
+        let mut start = 0;
+        for requested in [1, 4, 16, expected.num_rows() as u64] {
+            let remaining = expected.num_rows() as u64 - start;
+            if remaining == 0 {
+                break;
+            }
+            let count = requested.min(remaining);
+            assert_eq!(decoder.plan_decoded_bytes(0).unwrap(), [0; 8]);
+            let planned = decoder.plan_decoded_bytes(remaining).unwrap();
+            assert_eq!(decoder.plan_decoded_bytes(remaining).unwrap(), planned);
+            let decoded = decoder.drain(count).unwrap().decode().unwrap();
+            assert_eq!(
+                RecordBatch::from(decoded.array.as_struct()),
+                expected.slice(start as usize, count as usize)
+            );
+            let candidate = CANDIDATE_BATCH_SIZES
+                .iter()
+                .position(|&rows| u64::from(rows) >= count)
+                .unwrap();
+            let actual = logical_buffer_bytes(&decoded.array.to_data());
+            assert!(
+                planned[candidate] >= actual,
+                "planned {} bytes, decoded {actual}",
+                planned[candidate]
+            );
+            assert!(
+                decoded.array.get_buffer_memory_size() as u64 <= 2 * planned[candidate] + 64,
+                "retained {} bytes, planned {}",
+                decoded.array.get_buffer_memory_size(),
+                planned[candidate]
+            );
+            start += count;
+        }
+        assert_eq!(start as usize, expected.num_rows());
+        assert_eq!(decoder.plan_decoded_bytes(0).unwrap(), [0; 8]);
+        let err = decoder.plan_decoded_bytes(1).unwrap_err();
+        assert!(matches!(err, lance_core::Error::NotSupported { .. }));
+        assert!(err.to_string().contains("queued pages"));
+    }
+
+    #[rstest::rstest]
+    #[case::ordinary(1, false)]
+    #[case::nested(2, false)]
+    #[case::three_levels(3, false)]
+    #[case::struct_items(1, true)]
+    #[case::nested_struct_items(2, true)]
+    #[tokio::test]
+    async fn test_plan_decoded_bytes_list(
+        #[case] depth: usize,
+        #[case] has_struct_items: bool,
+        #[values(
+            DataType::Int32,
+            DataType::Boolean,
+            DataType::Utf8,
+            DataType::LargeUtf8,
+            DataType::Binary,
+            DataType::LargeBinary
+        )]
+        leaf_type: DataType,
+        #[values(false, true)] is_large_outer: bool,
+        #[values(false, true)] is_nullable: bool,
+        #[values(TestEncoding::StructuralU32, TestEncoding::StructuralSparse)]
+        encoding: TestEncoding,
+    ) {
+        let mut field = list_estimate_field("value", leaf_type, is_nullable && !has_struct_items);
+        if has_struct_items {
+            field = list_estimate_field(
+                "item",
+                DataType::Struct(
+                    vec![
+                        field,
+                        list_estimate_field(
+                            "lists",
+                            DataType::List(Arc::new(list_estimate_field(
+                                "item",
+                                DataType::Int32,
+                                true,
+                            ))),
+                            false,
+                        ),
+                    ]
+                    .into(),
+                ),
+                is_nullable,
+            );
+        }
+        for level in 0..depth {
+            let child = Arc::new(field);
+            let is_large = is_large_outer ^ !(depth - level - 1).is_multiple_of(2);
+            field = list_estimate_field(
+                "lists",
+                if is_large {
+                    DataType::LargeList(child)
+                } else {
+                    DataType::List(child)
+                },
+                is_nullable,
+            );
+        }
+        // An enclosing nullable Struct can restore validity on a non-nullable list.
+        field = field.with_nullable(false);
+        field = list_estimate_field("parent", DataType::Struct(vec![field].into()), is_nullable);
+        let array = list_estimate_array(&field, 49, false).slice(1, 48);
+        check_list_estimates(
+            field,
+            array,
+            encoding,
+            &[0..2, 5..10, 14..20, 31..48],
+            false,
+        )
+        .await;
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_plan_decoded_bytes_list_continuation(
+        #[values(DataType::Int32, DataType::Utf8)] leaf_type: DataType,
+        #[values(TestEncoding::StructuralU32, TestEncoding::StructuralSparse)]
+        encoding: TestEncoding,
+        #[values(false, true)] is_single_row: bool,
+    ) {
+        let field = list_estimate_field(
+            "lists",
+            DataType::LargeList(Arc::new(list_estimate_field(
+                "items",
+                DataType::List(Arc::new(list_estimate_field("value", leaf_type, true))),
+                true,
+            ))),
+            true,
+        );
+        let array = list_estimate_array(&field, 48, true);
+        if is_single_row {
+            check_list_estimates(field, array.slice(7, 1), encoding, &[0..1], true).await;
+        } else {
+            check_list_estimates(field, array, encoding, &[0..2, 6..10, 14..20, 31..48], true)
+                .await;
+        }
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_plan_decoded_bytes_list_empty_inner(
+        #[values(TestEncoding::StructuralU32, TestEncoding::StructuralSparse)]
+        encoding: TestEncoding,
+    ) {
+        let mut offsets = vec![0_i32; 1001];
+        offsets.extend([1, 2]);
+        let inner = ListArray::new(
+            Arc::new(list_estimate_field("value", DataType::Int32, false)),
+            OffsetBuffer::new(offsets.into()),
+            Arc::new(Int32Array::from(vec![17, 29])),
+            Some(NullBuffer::from_iter(
+                (0..1002).map(|i| i >= 1000 || i % 3 != 0),
+            )),
+        );
+        let outer = ListArray::new(
+            Arc::new(list_estimate_field("item", inner.data_type().clone(), true)),
+            OffsetBuffer::new(vec![0_i32, 1002].into()),
+            Arc::new(inner),
+            None,
+        );
+        let field = list_estimate_field("lists", outer.data_type().clone(), false);
+        check_list_estimates(field, Arc::new(outer), encoding, &[0..1], false).await;
+    }
+
+    #[rstest::rstest]
+    #[case::empty(false, false, STRUCTURAL_ENCODING_MINIBLOCK)]
+    #[case::all_null(true, false, STRUCTURAL_ENCODING_MINIBLOCK)]
+    #[case::sparse(true, true, STRUCTURAL_ENCODING_SPARSE)]
+    #[case::fullzip(true, true, STRUCTURAL_ENCODING_FULLZIP)]
+    #[tokio::test]
+    async fn test_plan_decoded_bytes_list_unsupported_layout(
+        #[case] is_nullable: bool,
+        #[case] has_values: bool,
+        #[case] layout: &str,
+    ) {
+        let child = Arc::new(list_estimate_field("item", DataType::Int32, true));
+        let field =
+            list_estimate_field("lists", DataType::List(child.clone()), is_nullable).with_metadata(
+                HashMap::from([(STRUCTURAL_ENCODING_META_KEY.to_string(), layout.to_string())]),
+            );
+        let array = if has_values {
+            list_estimate_array(&field, 32, false)
+        } else {
+            Arc::new(ListArray::new(
+                child,
+                OffsetBuffer::new(vec![0_i32; 33].into()),
+                Arc::new(Int32Array::from(Vec::<i32>::new())),
+                is_nullable.then(|| NullBuffer::new_null(32)),
+            )) as ArrayRef
+        };
+        let batch =
+            RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![field])), vec![array]).unwrap();
+        let encoded = encode_batch(
+            &batch,
+            Arc::new(Schema::try_from(batch.schema().as_ref()).unwrap()),
+            test_encoding_strategy(TestEncoding::StructuralSparse).as_ref(),
+            &EncodingOptions::default(),
+        )
+        .await
+        .unwrap();
+        let mut decoder =
+            StructuralStructDecoder::new(batch.schema().fields.clone(), true, true, false).unwrap();
+        load_struct_pages(&mut decoder, &encoded, &[0..32]).await;
+        let err = decoder.plan_decoded_bytes(32).unwrap_err();
+        assert!(matches!(err, lance_core::Error::NotSupported { .. }));
+        assert!(
+            err.to_string()
+                .contains("Repeated byte planning is unavailable")
+        );
+        assert_eq!(
+            RecordBatch::from(
+                decoder
+                    .drain(32)
+                    .unwrap()
+                    .decode()
+                    .unwrap()
+                    .array
+                    .as_struct()
+            ),
+            batch
+        );
     }
 
     #[rstest::rstest]

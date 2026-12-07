@@ -1573,6 +1573,52 @@ struct MiniBlockDecoder {
     has_large_chunk: bool,
 }
 
+impl MiniBlockDecoder {
+    fn visit_planned_chunks(
+        &self,
+        num_rows: u64,
+        mut visit: impl FnMut(ChunkDrainInstructions, &LoadedChunk) -> Result<()>,
+    ) -> Result<()> {
+        let mut rows_desired = num_rows;
+        let mut need_preamble = false;
+        let mut skip_in_chunk = self.offset_in_current_chunk;
+        let mut instruction_idx = 0;
+        let mut chunks = self.loaded_chunks.iter().peekable();
+        while rows_desired > 0 || need_preamble {
+            let instruction = self.instructions.get(instruction_idx).ok_or_else(|| {
+                Error::not_supported(
+                    "decoded_bytes: drain instructions do not cover the requested rows",
+                )
+            })?;
+            let (drain_inst, consumed) = instruction.drain_from_instruction(
+                &mut rows_desired,
+                &mut need_preamble,
+                &mut skip_in_chunk,
+            );
+            if consumed {
+                instruction_idx += 1;
+            }
+            let chunk_idx = drain_inst.chunk_instructions.chunk_idx;
+            // Instructions and loaded chunks are ordered. Keep the current
+            // chunk for repeated selections instead of searching from the front.
+            while chunks
+                .peek()
+                .is_some_and(|chunk| chunk.chunk_idx < chunk_idx)
+            {
+                chunks.next();
+            }
+            let chunk = chunks
+                .peek()
+                .filter(|chunk| chunk.chunk_idx == chunk_idx)
+                .ok_or_else(|| {
+                    Error::not_supported("decoded_bytes: chunk not loaded for miniblock decoder")
+                })?;
+            visit(drain_inst, chunk)?;
+        }
+        Ok(())
+    }
+}
+
 /// See [`MiniBlockScheduler`] for more details on the scheduling and decoding
 /// process for miniblock encoded data.
 impl StructuralPageDecoder for MiniBlockDecoder {
@@ -1635,6 +1681,75 @@ impl StructuralPageDecoder for MiniBlockDecoder {
         })
     }
 
+    fn decoded_repeated_bytes(
+        &self,
+        num_rows: u64,
+        bits_per_value: Option<u64>,
+    ) -> Result<crate::decoder::RepeatedSizeEstimate> {
+        let mut estimate = crate::decoder::RepeatedSizeEstimate::default();
+        if num_rows == 0 {
+            return Ok(estimate);
+        }
+        if self.structural_projection.is_some()
+            || self.dictionary.is_some()
+            || !self
+                .def_meaning
+                .iter()
+                .any(DefinitionInterpretation::is_list)
+        {
+            return Err(Error::not_supported(
+                "Repeated MiniBlock planning requires ordinary list values without structural projection",
+            ));
+        }
+        // Scheduling already used the repetition index to locate these chunks.
+        // Count whole boundary chunks, including continuations with no row starts.
+        self.visit_planned_chunks(num_rows, |_, chunk| {
+            let sections = DecodeMiniBlockTask::split_miniblock_chunk(
+                &chunk.data,
+                self.rep_decompressor.is_some(),
+                self.def_decompressor.is_some(),
+                self.num_buffers,
+                self.has_large_chunk,
+            )?;
+            let num_levels = DecodeMiniBlockTask::resolve_num_levels(
+                self.rep_decompressor.as_deref(),
+                sections.rep.as_ref(),
+                self.def_decompressor.as_deref(),
+                sections.def.as_ref(),
+                sections.num_levels,
+            )?;
+            let bytes = match bits_per_value {
+                Some(bits) => {
+                    u64::try_from((u128::from(chunk.items_in_chunk) * u128::from(bits)).div_ceil(8))
+                        .ok()
+                }
+                None => self.value_decompressor.decoded_bytes_from_range(
+                    &sections.value_buffers,
+                    chunk.items_in_chunk,
+                    0..chunk.items_in_chunk,
+                ),
+            }
+            .ok_or_else(|| {
+                Error::not_supported("Repeated value bytes are unavailable or overflowed u64")
+            })?;
+            // Reserve stored buffers per instruction, including repeated selections
+            // of a chunk. Generic offsets need their separate allocation allowance.
+            estimate.bytes = self
+                .value_decompressor
+                .stored_chunk_allocation_overhead(chunk.items_in_chunk)
+                .and_then(|extra| bytes.checked_add(extra))
+                .and_then(|bytes| bytes.checked_add(chunk.data.len() as u64))
+                .and_then(|bytes| estimate.bytes.checked_add(bytes))
+                .ok_or_else(|| Error::not_supported("Repeated MiniBlock bytes overflowed u64"))?;
+            // Empty/null lists contribute levels even when there are no leaf items.
+            estimate.max_items = estimate.max_items.checked_add(num_levels).ok_or_else(|| {
+                Error::not_supported("Repeated MiniBlock level count overflowed u64")
+            })?;
+            Ok(())
+        })?;
+        Ok(estimate)
+    }
+
     fn decoded_bytes(&self, num_rows: u64) -> Result<u64> {
         if self.structural_projection.is_some() {
             return Err(Error::not_supported(
@@ -1668,41 +1783,14 @@ impl StructuralPageDecoder for MiniBlockDecoder {
             .filter(|level| level.is_list())
             .count() as u16;
         let max_visible_level = max_visible_level(&self.def_meaning);
-        let mut rows_desired = num_rows;
-        let mut need_preamble = false;
-        let mut skip_in_chunk = self.offset_in_current_chunk;
-        let mut instruction_idx = 0usize;
         let mut previous_chunk_idx = None;
         let mut has_repeated_chunk = false;
         let mut disjoint_allocation_bytes = Some(0_u64);
         let mut total_bytes = 0u64;
 
-        while rows_desired > 0 || need_preamble {
-            let instruction = self.instructions.get(instruction_idx).ok_or_else(|| {
-                Error::not_supported(
-                    "decoded_bytes: drain instructions do not cover the requested rows".to_string(),
-                )
-            })?;
-            let (drain_inst, consumed) = instruction.drain_from_instruction(
-                &mut rows_desired,
-                &mut need_preamble,
-                &mut skip_in_chunk,
-            );
-            if consumed {
-                instruction_idx += 1;
-            }
-
+        self.visit_planned_chunks(num_rows, |drain_inst, chunk| {
             let chunk_idx = drain_inst.chunk_instructions.chunk_idx;
             has_repeated_chunk |= previous_chunk_idx.replace(chunk_idx) == Some(chunk_idx);
-            let chunk = self
-                .loaded_chunks
-                .iter()
-                .find(|chunk| chunk.chunk_idx == chunk_idx)
-                .ok_or_else(|| {
-                    Error::not_supported(
-                        "decoded_bytes: chunk not loaded for miniblock decoder".to_string(),
-                    )
-                })?;
             let sections = DecodeMiniBlockTask::split_miniblock_chunk(
                 &chunk.data,
                 self.rep_decompressor.is_some(),
@@ -1815,7 +1903,8 @@ impl StructuralPageDecoder for MiniBlockDecoder {
                         "decoded_bytes: miniblock decoded byte count overflowed u64".to_string(),
                     )
                 })?;
-        }
+            Ok(())
+        })?;
 
         if has_repeated_chunk {
             // Contiguous reads keep their existing bound, even if the additional
@@ -2948,6 +3037,81 @@ mod tests {
         ChunkDrainInstructions, ChunkInstructions, DecodeMiniBlockTask, MiniBlockDecoder,
         PreambleAction, RepetitionIndex, Words, build_chunk_index,
     };
+
+    #[rstest]
+    #[case::fixed(Some(32), false)]
+    #[case::boolean(Some(1), false)]
+    #[case::overflow(Some(u64::MAX), true)]
+    #[case::unknown_variable(None, true)]
+    fn test_plan_decoded_bytes_list_metadata_only(
+        #[case] bits_per_value: Option<u64>,
+        #[case] is_unsupported: bool,
+    ) {
+        #[derive(Debug)]
+        struct MetadataOnly;
+        impl BlockDecompressor for MetadataOnly {
+            fn decompress(&self, _: Option<LanceBuffer>, _: u64) -> crate::Result<DataBlock> {
+                panic!("planning must not decompress repetition levels");
+            }
+        }
+        impl MiniBlockDecompressor for MetadataOnly {
+            fn decompress(&self, _: Vec<LanceBuffer>, _: u64) -> crate::Result<DataBlock> {
+                panic!("planning must not decompress values");
+            }
+        }
+        // A metadata-only codec needs no payload. Empty inner lists make the
+        // structural count larger than the leaf count.
+        let mut chunk = 64_u16.to_le_bytes().to_vec();
+        chunk.extend_from_slice(&[0; 4]);
+        chunk.resize(MINIBLOCK_ALIGNMENT, 0);
+        let decoder = MiniBlockDecoder {
+            structural_projection: None,
+            rep_decompressor: Some(Arc::new(MetadataOnly)),
+            def_decompressor: None,
+            value_decompressor: Arc::new(MetadataOnly),
+            def_meaning: Arc::from([
+                DefinitionInterpretation::AllValidItem,
+                DefinitionInterpretation::EmptyableList,
+                DefinitionInterpretation::AllValidList,
+            ]),
+            loaded_chunks: VecDeque::from([LoadedChunk {
+                byte_range: 0..chunk.len() as u64,
+                data: LanceBuffer::from(chunk),
+                items_in_chunk: 32,
+                chunk_idx: 0,
+            }]),
+            instructions: VecDeque::from([ChunkInstructions {
+                chunk_idx: 0,
+                preamble: PreambleAction::Absent,
+                rows_to_skip: 0,
+                rows_to_take: 1,
+                take_trailer: false,
+            }]),
+            offset_in_current_chunk: 0,
+            num_rows: 1,
+            num_buffers: 1,
+            dictionary: None,
+            dictionary_max_value_size: Default::default(),
+            has_large_chunk: false,
+        };
+        let result = decoder.decoded_repeated_bytes(1, bits_per_value);
+        if is_unsupported {
+            let err = result.unwrap_err();
+            assert!(matches!(err, lance_core::Error::NotSupported { .. }));
+            assert!(err.to_string().contains("unavailable or overflowed"));
+        } else {
+            let estimate = result.unwrap();
+            assert_eq!(estimate.max_items, 64);
+            assert_eq!(
+                decoder.decoded_repeated_bytes(1, bits_per_value).unwrap(),
+                estimate
+            );
+            assert!(estimate.bytes >= (32 * bits_per_value.unwrap()).div_ceil(8));
+        }
+        assert_eq!(decoder.offset_in_current_chunk, 0);
+        assert_eq!(decoder.instructions.len(), 1);
+        assert_eq!(decoder.loaded_chunks.len(), 1);
+    }
 
     #[rstest]
     fn test_miniblock_cancelled_tasks_release_exhausted_input(
