@@ -1789,9 +1789,97 @@ async fn test_partition_scoped_load_validation_and_persistent_ids() {
     );
     assert_transient_io(
         "unscoped load_with_remapping(Some)",
-        InvertedIndex::load_with_remapping(failing_store, Some(noop_remapper), &cache)
+        InvertedIndex::load_with_remapping(failing_store, Some(noop_remapper.clone()), &cache)
             .await
             .unwrap_err(),
+    );
+
+    // Real 0.27.0 legacy FTS fixture with simulated S3 403 (non-NotFound) on missing
+    // `metadata.lance`: unscoped loads without a batch remapper must probe root `tokens.lance`
+    // and load cleanly, while V1 batch remapping returns `NotSupported` and partition-scoped
+    // loads return `InvalidInput`.
+    let legacy_fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        "../../test_data/0.27.0/legacy_fts_index/_indices/14e07e1c-324a-4bae-bc3a-753ed66d41fc",
+    );
+    let legacy_obj_path = object_store::path::Path::from_filesystem_path(&legacy_fixture_path)
+        .expect("valid legacy fixture path");
+    let legacy_inner: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        legacy_obj_path,
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let legacy_403_store: Arc<dyn IndexStore> = Arc::new(ScopedCountingStore {
+        inner: legacy_inner,
+        counters: Arc::new(ScopedIoCounters::default()),
+        binding_id: 100,
+        fail_metadata_io: true,
+    });
+
+    let happy_tokens = Arc::new(Tokens::new(
+        vec!["happy".to_owned()],
+        crate::scalar::inverted::document_tokenizer::DocType::Text,
+    ));
+    let legacy_search_params = Arc::new(FtsSearchParams::default().with_limit(Some(10)));
+
+    let legacy_plain = InvertedIndex::load(legacy_403_store.clone(), None, &cache)
+        .await
+        .expect("legacy index should load when missing metadata.lance returns 403");
+    assert!(legacy_plain.is_legacy());
+    let hits = legacy_plain
+        .bm25_search_documents(
+            happy_tokens.clone(),
+            legacy_search_params.clone(),
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+
+    let legacy_remap_none =
+        InvertedIndex::load_with_remapping(legacy_403_store.clone(), None, &cache)
+            .await
+            .expect("legacy index should load_with_remapping(None) on 403 metadata.lance");
+    assert!(legacy_remap_none.is_legacy());
+    let hits_remap = legacy_remap_none
+        .bm25_search_documents(
+            happy_tokens,
+            legacy_search_params,
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(hits_remap.len(), 1);
+
+    let err =
+        InvertedIndex::load_with_remapping(legacy_403_store.clone(), Some(noop_remapper), &cache)
+            .await
+            .unwrap_err();
+    assert!(
+        matches!(err, Error::NotSupported { .. }),
+        "legacy index with batch remapper should return NotSupported, got {err:?}"
+    );
+
+    let err = InvertedIndex::load(legacy_403_store.clone(), None, &cache)
+        .with_partition_ids(vec![0])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidInput { .. }),
+        "scoped load on legacy index (403 metadata.lance) should return InvalidInput, got {err:?}"
+    );
+    let err = InvertedIndex::load_with_remapping(legacy_403_store, None, &cache)
+        .with_partition_ids(vec![0])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidInput { .. }),
+        "scoped load_with_remapping on legacy index (403 metadata.lance) should return InvalidInput, got {err:?}"
     );
 }
 

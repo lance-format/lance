@@ -543,24 +543,21 @@ impl InvertedIndex {
 
     async fn load_legacy_index(
         store: Arc<dyn IndexStore>,
+        token_reader: Arc<dyn IndexReader>,
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         index_cache: &LanceCache,
     ) -> Result<Arc<Self>> {
         log::warn!("loading legacy FTS index");
-        let tokens_fut = lance_core::utils::tokio::spawn({
-            let store = store.clone();
-            async move {
-                let token_reader = store.open_index_file(TOKENS_FILE).await?;
-                let tokenizer = token_reader
-                    .schema()
-                    .metadata
-                    .get("tokenizer")
-                    .map(|s| serde_json::from_str::<InvertedIndexParams>(s))
-                    .transpose()?
-                    .unwrap_or_default();
-                let tokens = TokenSet::load(token_reader, TokenSetFormat::Arrow).await?;
-                Result::Ok((tokenizer, tokens))
-            }
+        let tokens_fut = lance_core::utils::tokio::spawn(async move {
+            let tokenizer = token_reader
+                .schema()
+                .metadata
+                .get("tokenizer")
+                .map(|s| serde_json::from_str::<InvertedIndexParams>(s))
+                .transpose()?
+                .unwrap_or_default();
+            let tokens = TokenSet::load(token_reader, TokenSetFormat::Arrow).await?;
+            Result::Ok((tokenizer, tokens))
         });
         let invert_list_fut = lance_core::utils::tokio::spawn({
             let store = store.clone();
@@ -616,24 +613,21 @@ impl InvertedIndex {
     /// require asynchronous batch row-ID translation.
     async fn load_legacy_index_with_remapping(
         store: Arc<dyn IndexStore>,
+        token_reader: Arc<dyn IndexReader>,
         remapping: Option<Arc<dyn BatchRowIdRemapper>>,
         index_cache: &LanceCache,
     ) -> Result<Arc<Self>> {
         log::warn!("loading legacy FTS index");
-        let tokens_fut = lance_core::utils::tokio::spawn({
-            let store = store.clone();
-            async move {
-                let token_reader = store.open_index_file(TOKENS_FILE).await?;
-                let tokenizer = token_reader
-                    .schema()
-                    .metadata
-                    .get("tokenizer")
-                    .map(|s| serde_json::from_str::<InvertedIndexParams>(s))
-                    .transpose()?
-                    .unwrap_or_default();
-                let tokens = TokenSet::load(token_reader, TokenSetFormat::Arrow).await?;
-                Result::Ok((tokenizer, tokens))
-            }
+        let tokens_fut = lance_core::utils::tokio::spawn(async move {
+            let tokenizer = token_reader
+                .schema()
+                .metadata
+                .get("tokenizer")
+                .map(|s| serde_json::from_str::<InvertedIndexParams>(s))
+                .transpose()?
+                .unwrap_or_default();
+            let tokens = TokenSet::load(token_reader, TokenSetFormat::Arrow).await?;
+            Result::Ok((tokenizer, tokens))
         });
         let invert_list_fut = lance_core::utils::tokio::spawn({
             let store = store.clone();
@@ -950,17 +944,26 @@ impl InvertedIndex {
                     results_are_row_addresses,
                 }))
             }
-            Err(err) => {
-                if !err.is_not_found() {
-                    return Err(err);
-                }
+            Err(metadata_error) => {
+                // Some S3 configurations (without `s3:ListBucket`) return 403 for a missing
+                // `metadata.lance` on pre-partitioned legacy indices, so a readable root
+                // `tokens.lance` is the authoritative legacy-layout probe (matching
+                // `load_params_with_metadata`).
+                let Ok(token_reader) = store.open_index_file(TOKENS_FILE).await else {
+                    if requested_partitions.is_some() && metadata_error.is_not_found() {
+                        return Err(Error::invalid_input(format!(
+                            "partition-scoped FTS load requires partitioned metadata.lance: {metadata_error}"
+                        )));
+                    }
+                    return Err(metadata_error);
+                };
                 if requested_partitions.is_some() {
                     return Err(Error::invalid_input(format!(
-                        "partition-scoped FTS load requires partitioned metadata.lance: {err}"
+                        "partition-scoped FTS load requires partitioned metadata.lance: {metadata_error}"
                     )));
                 }
                 // old index format
-                Self::load_legacy_index(store, frag_reuse_index, index_cache).await
+                Self::load_legacy_index(store, token_reader, frag_reuse_index, index_cache).await
             }
         }
     }
@@ -1094,13 +1097,22 @@ impl InvertedIndex {
                     results_are_row_addresses,
                 }))
             }
-            Err(err) => {
-                if !err.is_not_found() {
-                    return Err(err);
-                }
+            Err(metadata_error) => {
+                // Some S3 configurations (without `s3:ListBucket`) return 403 for a missing
+                // `metadata.lance` on pre-partitioned legacy indices, so a readable root
+                // `tokens.lance` is the authoritative legacy-layout probe (matching
+                // `load_params_with_metadata`).
+                let Ok(token_reader) = store.open_index_file(TOKENS_FILE).await else {
+                    if requested_partitions.is_some() && metadata_error.is_not_found() {
+                        return Err(Error::invalid_input(format!(
+                            "partition-scoped FTS load requires partitioned metadata.lance: {metadata_error}"
+                        )));
+                    }
+                    return Err(metadata_error);
+                };
                 if requested_partitions.is_some() {
                     return Err(Error::invalid_input(format!(
-                        "partition-scoped FTS load requires partitioned metadata.lance: {err}"
+                        "partition-scoped FTS load requires partitioned metadata.lance: {metadata_error}"
                     )));
                 }
                 // Old index format. Its document store keeps per-document
@@ -1116,7 +1128,7 @@ impl InvertedIndex {
                          fragment reuse history; rebuild the index to use it there",
                     ));
                 }
-                Self::load_legacy_index_with_remapping(store, None, index_cache).await
+                Self::load_legacy_index_with_remapping(store, token_reader, None, index_cache).await
             }
         }
     }
