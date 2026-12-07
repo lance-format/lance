@@ -14,12 +14,15 @@ use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result, cache::LanceCache};
 use lance_encoding::decoder::{DecoderPlugins, FilterExpression};
 use lance_file::LanceEncodingsIo;
-use lance_file::reader::{CachedFileMetadata, FileReader as CurrentFileReader, FileReaderOptions};
+use lance_file::reader::{
+    CachedFileMetadata, FileReader as CurrentFileReader, FileReaderOptions, ReaderProjection,
+};
 use lance_file::version::ConcreteFileVersion;
 use lance_file::versions::v1::reader::FileReader as V1FileReader;
 use lance_file::versions::{self, OpenedFileReader};
 use lance_file::writer as current_writer;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::stream::RecordBatchStream;
 use lance_io::utils::CachedFileSize;
 use lance_io::{ReadBatchParams, object_store::ObjectStore};
 use lance_table::format::SelfDescribingFileReader;
@@ -27,6 +30,7 @@ use lance_table::format::list_index_files_with_sizes;
 use object_store::path::Path;
 use std::cmp::min;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::pin::Pin;
 use std::{any::Any, sync::Arc};
 
@@ -278,23 +282,7 @@ impl IndexReader for V1IndexReader {
 }
 
 /// Newtype wrapper to allow implementing IndexReader for CurrentFileReader (a foreign type)
-struct CurrentIndexReader {
-    reader: CurrentFileReader,
-    whole_projection: lance_file::reader::ReaderProjection,
-}
-
-impl CurrentIndexReader {
-    fn new(reader: CurrentFileReader) -> Self {
-        let whole_projection = versions::reader_projection_from_whole_schema(
-            reader.schema(),
-            reader.metadata().version(),
-        );
-        Self {
-            reader,
-            whole_projection,
-        }
-    }
-}
+struct CurrentIndexReader(CurrentFileReader);
 
 #[derive(Debug)]
 struct LanceBinaryReader(lance_encoding::encodings::physical::binary::PreparedBinaryValue);
@@ -312,33 +300,163 @@ impl IndexBinaryReader for LanceBinaryReader {
 
 impl CurrentIndexReader {
     /// Row range covered by batch `offset`, clamped to the end of the file.
-    fn batch_bounds(&self, offset: u64, batch_size: u64) -> (usize, usize) {
-        let num_rows = self.reader.num_rows();
-        let start = (offset * batch_size).min(num_rows);
-        let end = (start + batch_size).min(num_rows);
-        (start as usize, end as usize)
+    fn batch_range(&self, offset: u64, batch_size: u64) -> Range<usize> {
+        // Match `num_batches` and `read_range_stream` for a zero batch size.
+        let batch_size = batch_size.max(1);
+        let num_rows = self.0.num_rows();
+        let start = offset.saturating_mul(batch_size).min(num_rows);
+        let end = start.saturating_add(batch_size).min(num_rows);
+        start as usize..end as usize
     }
 
-    fn resolve_projection(
-        &self,
-        projection: Option<&[&str]>,
-    ) -> Result<lance_file::reader::ReaderProjection> {
-        if let Some(projection) = projection {
-            versions::reader_projection_from_column_names(
-                self.reader.metadata().version(),
-                self.reader.schema(),
-                projection,
-            )
-        } else {
-            Ok(self.whole_projection.clone())
+    fn resolve_projection(&self, columns: Option<&[&str]>) -> Result<ReaderProjection> {
+        match columns {
+            Some(columns) => versions::reader_projection_from_column_names(
+                self.0.version(),
+                self.0.schema(),
+                columns,
+            ),
+            None => Ok(versions::reader_projection_from_whole_schema(
+                self.0.schema(),
+                self.0.version(),
+            )),
         }
     }
+
+    async fn read_sorted_batches(
+        &self,
+        batch_numbers: &[u64],
+        batch_size: u64,
+        columns: Option<&[&str]>,
+    ) -> Result<Vec<RecordBatch>> {
+        if let [batch_number] = batch_numbers {
+            let range = self.batch_range(*batch_number, batch_size);
+            return Ok(vec![self.read_range(range, columns).await?]);
+        }
+
+        let projection = self.resolve_projection(columns)?;
+        let mut runs: Vec<Range<u64>> = Vec::with_capacity(batch_numbers.len());
+        let mut page_rows = Vec::with_capacity(batch_numbers.len());
+        for &batch_number in batch_numbers {
+            let range = self.batch_range(batch_number, batch_size);
+            page_rows.push(range.len());
+            if range.is_empty() {
+                continue;
+            }
+            let start = range.start as u64;
+            let end = range.end as u64;
+            if let Some(last) = runs.last_mut()
+                && last.end == start
+            {
+                last.end = end;
+            } else {
+                runs.push(start..end);
+            }
+        }
+        let params = match runs.as_slice() {
+            [] => {
+                let schema = Arc::new(projection.schema.as_ref().into());
+                return Ok(vec![RecordBatch::new_empty(schema); batch_numbers.len()]);
+            }
+            [run] => ReadBatchParams::Range(run.start as usize..run.end as usize),
+            _ => ReadBatchParams::Ranges(runs.into()),
+        };
+
+        // Small fixed-width requests (including ids-only reads) can decode in
+        // one batch. Keep variable-width requests page-sized so the decoder's
+        // byte limits apply without materializing all pages into one array.
+        const MAX_COMBINED_BATCH_BYTES: usize = 8 * 1024 * 1024;
+        let total_rows = page_rows.iter().sum::<usize>();
+        let combined_bytes = projection
+            .schema
+            .fields
+            .iter()
+            .try_fold(0usize, |width, field| {
+                field
+                    .data_type()
+                    .primitive_width()
+                    .map(|bytes| width + bytes + 1)
+            })
+            .and_then(|width| width.checked_mul(total_rows));
+        let rows_per_decode =
+            if combined_bytes.is_some_and(|bytes| bytes <= MAX_COMBINED_BATCH_BYTES) {
+                total_rows as u64
+            } else {
+                batch_size.max(1).min(total_rows as u64)
+            };
+        let batches = self
+            .0
+            .read_stream_projected(
+                params,
+                u32::try_from(rows_per_decode).unwrap_or(u32::MAX),
+                batch_numbers.len().min(16) as u32,
+                projection,
+                FilterExpression::no_filter(),
+            )
+            .await?;
+        collect_index_batches(batches, page_rows).await
+    }
+}
+
+/// Restore logical page boundaries across physical decode batches, including
+/// when the decoder splits one requested page at its decoded byte limit.
+async fn collect_index_batches(
+    mut batches: Pin<Box<dyn RecordBatchStream>>,
+    page_rows: Vec<usize>,
+) -> Result<Vec<RecordBatch>> {
+    let schema = batches.schema();
+    let empty = RecordBatch::new_empty(schema.clone());
+    let mut decoded = empty.clone();
+    let mut offset = 0;
+    let mut pages = Vec::with_capacity(page_rows.len());
+    for mut remaining in page_rows {
+        if remaining == 0 {
+            pages.push(empty.clone());
+            continue;
+        }
+        let mut pieces = Vec::new();
+        loop {
+            if offset == decoded.num_rows() {
+                decoded = batches.try_next().await?.ok_or_else(|| {
+                    Error::internal(format!(
+                        "index page read ended with {remaining} rows missing"
+                    ))
+                })?;
+                offset = 0;
+                if decoded.num_rows() == 0 {
+                    continue;
+                }
+            }
+            let take = remaining.min(decoded.num_rows() - offset);
+            let piece = if take == decoded.num_rows() {
+                decoded.clone()
+            } else {
+                decoded.slice(offset, take)
+            };
+            remaining -= take;
+            offset += take;
+            if remaining == 0 {
+                if pieces.is_empty() {
+                    pages.push(piece);
+                } else {
+                    pieces.push(piece);
+                    pages.push(arrow_select::concat::concat_batches(&schema, &pieces)?);
+                }
+                break;
+            }
+            pieces.push(piece);
+        }
+    }
+    if offset != decoded.num_rows() || batches.try_next().await?.is_some() {
+        return Err(Error::internal("index page read returned excess rows"));
+    }
+    Ok(pages)
 }
 
 #[async_trait]
 impl IndexReader for CurrentIndexReader {
     fn metadata_cache(&self) -> Option<WeakLanceCache> {
-        Some(self.reader.metadata_cache())
+        Some(self.0.metadata_cache())
     }
 
     async fn try_prepare_binary_value(
@@ -346,7 +464,7 @@ impl IndexReader for CurrentIndexReader {
         column: &str,
         row: u64,
     ) -> Result<Option<Arc<dyn IndexBinaryReader>>> {
-        let schema = self.reader.schema();
+        let schema = self.0.schema();
         let field = schema.field(column).ok_or_else(|| {
             Error::invalid_input(format!("binary byte read column {column:?} is missing"))
         })?;
@@ -354,7 +472,7 @@ impl IndexReader for CurrentIndexReader {
             return Ok(None);
         }
         let projection = versions::reader_projection_from_column_names(
-            self.reader.metadata().version(),
+            self.0.metadata().version(),
             schema,
             &[column],
         )?;
@@ -362,24 +480,17 @@ impl IndexReader for CurrentIndexReader {
             return Ok(None);
         };
         Ok(self
-            .reader
+            .0
             .try_prepare_binary_value(*column_index as usize, row)
             .await?
             .map(|value| Arc::new(LanceBinaryReader(value)) as Arc<dyn IndexBinaryReader>))
     }
 
     async fn read_record_batch(&self, offset: u64, batch_size: u64) -> Result<RecordBatch> {
-        let (start, end) = self.batch_bounds(offset, batch_size);
-        self.read_range(start..end, None).await
+        self.read_range(self.batch_range(offset, batch_size), None)
+            .await
     }
 
-    /// Fold every requested batch into one [`Self::read_ranges`] call.
-    ///
-    /// Batch N occupies rows `[N * batch_size, (N + 1) * batch_size)`, so a set
-    /// of batch numbers maps directly onto a set of row ranges, and `read_ranges`
-    /// already merges adjacent and nearby ranges into shared requests.  A range
-    /// query that touches thousands of consecutive batches therefore becomes a
-    /// handful of large reads rather than one request per batch.
     async fn read_record_batches(
         &self,
         batch_numbers: &[u64],
@@ -398,202 +509,80 @@ impl IndexReader for CurrentIndexReader {
         if batch_numbers.is_empty() {
             return Ok(Vec::new());
         }
-        let ranges = batch_numbers
+        if batch_numbers.windows(2).all(|pair| pair[0] < pair[1]) {
+            return self
+                .read_sorted_batches(batch_numbers, batch_size, projection)
+                .await;
+        }
+
+        // The scheduler needs disjoint ascending ranges. Read each unique
+        // page once and restore the caller's order and multiplicity.
+        let mut unique = batch_numbers.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        let batches = self
+            .read_sorted_batches(&unique, batch_size, projection)
+            .await?;
+        batch_numbers
             .iter()
-            .map(|n| {
-                let (start, end) = self.batch_bounds(*n, batch_size);
-                start..end
+            .map(|number| {
+                let index = unique.binary_search(number).map_err(|_| {
+                    Error::internal(format!("batch {number} missing from index page request"))
+                })?;
+                Ok(batches[index].clone())
             })
-            .collect::<Vec<_>>();
-
-        // Single-page fast path: avoid coalescing, sorting, and `Ranges` overhead.
-        if ranges.len() == 1 {
-            let range = ranges[0].clone();
-            let projection = self.resolve_projection(projection)?;
-            let empty_schema: Arc<arrow_schema::Schema> =
-                Arc::new(projection.schema.as_ref().into());
-            if range.is_empty() {
-                return Ok(vec![RecordBatch::new_empty(empty_schema)]);
-            }
-            let total_rows = (range.end - range.start) as u32;
-            let batches = self
-                .reader
-                .read_stream_projected(
-                    ReadBatchParams::Range(range),
-                    total_rows.max(1),
-                    1,
-                    projection,
-                    FilterExpression::no_filter(),
-                )
-                .await?
-                .try_collect::<Vec<_>>()
-                .await?;
-            let batch = match batches.len() {
-                0 => RecordBatch::new_empty(empty_schema),
-                1 => batches.into_iter().next().unwrap(),
-                _ => {
-                    let schema = batches[0].schema();
-                    arrow_select::concat::concat_batches(&schema, &batches)?
-                }
-            };
-            return Ok(vec![batch]);
-        }
-
-        // Deduplicate and sort out-of-order or repeated page requests so the
-        // underlying decoder never receives overlapping ranges, then map the
-        // decoded batches back to the caller's exact order and multiplicity.
-        let strictly_increasing = batch_numbers.windows(2).all(|w| w[0] < w[1]);
-        if !strictly_increasing {
-            let mut unique = batch_numbers.to_vec();
-            unique.sort_unstable();
-            unique.dedup();
-            let unique_batches = self
-                .read_record_batches_projected(&unique, batch_size, projection)
-                .await?;
-            return batch_numbers
-                .iter()
-                .map(|n| {
-                    let idx = unique.binary_search(n).map_err(|_| {
-                        Error::internal(format!(
-                            "batch number {n} missing from deduplicated request"
-                        ))
-                    })?;
-                    Ok(unique_batches[idx].clone())
-                })
-                .collect();
-        }
-
-        // Multi-page fast path for variable-width projections (guaranteed strictly
-        // increasing here): stream in `batch_size`-row decode tasks so pages decode
-        // concurrently across cores and avoid concatenating variable-width byte
-        // arrays across all pages only to slice them back apart.
-        //
-        // Fixed-width projections (such as `ids`-only or `Int64 + ids`) decode faster
-        // in a single coalesced batch via `read_ranges`, avoiding per-page Tokio task
-        // spawn overhead.
-        let has_var_width = {
-            let schema = self.schema();
-            match projection {
-                Some(cols) => cols.iter().any(|name| {
-                    schema
-                        .field(name)
-                        .is_some_and(|f| f.data_type().primitive_width().is_none())
-                }),
-                None => schema
-                    .fields
-                    .iter()
-                    .any(|f| f.data_type().primitive_width().is_none()),
-            }
-        };
-        if has_var_width
-            && let Ok(decode_batch_size) = u32::try_from(batch_size)
-            && decode_batch_size > 0
-            && ranges.iter().all(|r| !r.is_empty())
-        {
-            let projection = self.resolve_projection(projection)?;
-            let mut coalesced: Vec<std::ops::Range<u64>> = Vec::with_capacity(ranges.len());
-            for range in &ranges {
-                let start = range.start as u64;
-                let end = range.end as u64;
-                if let Some(last) = coalesced.last_mut()
-                    && last.end == start
-                {
-                    last.end = end;
-                } else {
-                    coalesced.push(start..end);
-                }
-            }
-            let params = if coalesced.len() == 1 {
-                ReadBatchParams::Range(coalesced[0].start as usize..coalesced[0].end as usize)
-            } else {
-                ReadBatchParams::Ranges(Arc::from(coalesced))
-            };
-            let readahead = (ranges.len() as u32).min(32);
-            let batches = self
-                .reader
-                .read_stream_projected(
-                    params,
-                    decode_batch_size,
-                    readahead,
-                    projection,
-                    FilterExpression::no_filter(),
-                )
-                .await?
-                .try_collect::<Vec<_>>()
-                .await?;
-            if batches.len() == ranges.len()
-                && batches
-                    .iter()
-                    .zip(&ranges)
-                    .all(|(b, r)| b.num_rows() == r.end - r.start)
-            {
-                return Ok(batches);
-            }
-            if !batches.is_empty() {
-                let schema = batches[0].schema();
-                let merged = if batches.len() == 1 {
-                    batches.into_iter().next().unwrap()
-                } else {
-                    arrow_select::concat::concat_batches(&schema, &batches)?
-                };
-                let mut offset = 0;
-                return Ok(ranges
-                    .iter()
-                    .map(|range| {
-                        let len = range.end - range.start;
-                        let batch = merged.slice(offset, len);
-                        offset += len;
-                        batch
-                    })
-                    .collect());
-            }
-        }
-
-        let merged = self.read_ranges(&ranges, projection).await?;
-        // `read_ranges` returns the rows in the order the ranges were given, so
-        // the batches come back out as consecutive slices of the merged batch.
-        let mut offset = 0;
-        Ok(ranges
-            .iter()
-            .map(|range| {
-                let len = range.end - range.start;
-                let batch = merged.slice(offset, len);
-                offset += len;
-                batch
-            })
-            .collect())
+            .collect()
     }
 
     async fn read_global_buffer(&self, n: u32) -> Result<Bytes> {
-        CurrentFileReader::read_global_buffer(&self.reader, n).await
+        CurrentFileReader::read_global_buffer(&self.0, n).await
     }
 
     async fn read_range(
         &self,
-        range: std::ops::Range<usize>,
+        range: Range<usize>,
         projection: Option<&[&str]>,
     ) -> Result<RecordBatch> {
+        let projection = self.resolve_projection(projection)?;
         if range.is_empty() {
-            let projection = self.resolve_projection(projection)?;
             return Ok(RecordBatch::new_empty(Arc::new(
                 projection.schema.as_ref().into(),
             )));
         }
-        let projection = self.resolve_projection(projection)?;
-        let batches = self
-            .reader
+        let rows = range.len();
+        let batch_size = u32::try_from(rows).unwrap_or(u32::MAX);
+        let mut batches = self
+            .0
             .read_stream_projected(
                 ReadBatchParams::Range(range),
-                u32::MAX,
-                u32::MAX,
+                batch_size,
+                1,
                 projection,
                 FilterExpression::no_filter(),
             )
-            .await?
-            .try_collect::<Vec<_>>()
             .await?;
-        assert_eq!(batches.len(), 1);
-        Ok(batches[0].clone())
+        let first = batches.try_next().await?.ok_or_else(|| {
+            Error::internal(format!(
+                "index range read returned no rows, expected {rows}"
+            ))
+        })?;
+        if first.num_rows() == rows {
+            return Ok(first);
+        }
+        // The decoder can split the range at its decoded byte limit.
+        let schema = first.schema();
+        let mut pieces = vec![first];
+        while let Some(batch) = batches.try_next().await? {
+            pieces.push(batch);
+        }
+        let batch = arrow_select::concat::concat_batches(&schema, &pieces)?;
+        if batch.num_rows() != rows {
+            return Err(Error::internal(format!(
+                "index range read returned {} rows, expected {rows}",
+                batch.num_rows()
+            )));
+        }
+        Ok(batch)
     }
 
     async fn read_ranges(
@@ -601,78 +590,41 @@ impl IndexReader for CurrentIndexReader {
         ranges: &[std::ops::Range<usize>],
         projection: Option<&[&str]>,
     ) -> Result<RecordBatch> {
-        let projection = self.resolve_projection(projection)?;
-        let empty_schema: Arc<arrow_schema::Schema> = Arc::new(projection.schema.as_ref().into());
-        let empty_batch = || Ok(RecordBatch::new_empty(empty_schema.clone()));
+        let empty_batch = || {
+            Ok(RecordBatch::new_empty(Arc::new(
+                self.0.schema().as_ref().into(),
+            )))
+        };
         if ranges.is_empty() {
             return empty_batch();
         }
-        // Fast path for a single range: avoid sorting and `Ranges` wrapper overhead.
-        if ranges.len() == 1 {
-            let range = ranges[0].clone();
-            if range.is_empty() {
-                return empty_batch();
-            }
-            let total_rows = (range.end - range.start) as u32;
-            let batches = self
-                .reader
-                .read_stream_projected(
-                    ReadBatchParams::Range(range),
-                    total_rows.max(1),
-                    16,
-                    projection,
-                    FilterExpression::no_filter(),
-                )
-                .await?
-                .try_collect::<Vec<_>>()
-                .await?;
-            return match batches.len() {
-                0 => empty_batch(),
-                1 => Ok(batches.into_iter().next().unwrap()),
-                _ => {
-                    let schema = batches[0].schema();
-                    Ok(arrow_select::concat::concat_batches(&schema, &batches)?)
-                }
-            };
-        }
+        let projection = if let Some(projection) = projection {
+            versions::reader_projection_from_column_names(
+                self.0.metadata().version(),
+                self.0.schema(),
+                projection,
+            )?
+        } else {
+            versions::reader_projection_from_whole_schema(
+                self.0.schema(),
+                self.0.metadata().version(),
+            )
+        };
         // `DecodeBatchScheduler::schedule_ranges` requires sorted,
         // non-overlapping ranges; sort internally and permute the
         // result back to caller order so callers don't have to know.
         let mut order: Vec<usize> = (0..ranges.len()).collect();
         order.sort_by_key(|&i| ranges[i].start);
         let already_sorted = order.iter().enumerate().all(|(i, &j)| i == j);
-
-        // Coalesce contiguous sorted ranges (`prev.end == next.start`) so a run
-        // of adjacent BTree pages becomes a single `ReadBatchParams::Range`.
-        let mut coalesced: Vec<std::ops::Range<u64>> = Vec::with_capacity(order.len());
-        let mut total_rows: u64 = 0;
-        for &i in &order {
-            let start = ranges[i].start as u64;
-            let end = ranges[i].end as u64;
-            if start >= end {
-                continue;
-            }
-            total_rows += end - start;
-            if let Some(last) = coalesced.last_mut()
-                && last.end == start
-            {
-                last.end = end;
-            } else {
-                coalesced.push(start..end);
-            }
-        }
-        if total_rows == 0 {
-            return empty_batch();
-        }
-        let params = if coalesced.len() == 1 {
-            ReadBatchParams::Range(coalesced[0].start as usize..coalesced[0].end as usize)
-        } else {
-            ReadBatchParams::Ranges(Arc::from(coalesced))
-        };
+        let sorted_ranges: Arc<[std::ops::Range<u64>]> = order
+            .iter()
+            .map(|&i| ranges[i].start as u64..ranges[i].end as u64)
+            .collect();
+        let total_rows: u64 = sorted_ranges.iter().map(|r| r.end - r.start).sum();
         let batches = self
-            .reader
+            .0
             .read_stream_projected(
-                params,
+                ReadBatchParams::Ranges(sorted_ranges),
                 (total_rows as u32).max(1),
                 16,
                 projection,
@@ -725,16 +677,27 @@ impl IndexReader for CurrentIndexReader {
     ) -> Result<Pin<Box<dyn lance_io::stream::RecordBatchStream>>> {
         if range.is_empty() {
             return Ok(Box::pin(lance_io::stream::RecordBatchStreamAdapter::new(
-                Arc::new(self.reader.schema().as_ref().into()),
+                Arc::new(self.0.schema().as_ref().into()),
                 futures::stream::empty(),
             )));
         }
-        let projection = self.resolve_projection(projection)?;
+        let projection = if let Some(projection) = projection {
+            versions::reader_projection_from_column_names(
+                self.0.metadata().version(),
+                self.0.schema(),
+                projection,
+            )?
+        } else {
+            versions::reader_projection_from_whole_schema(
+                self.0.schema(),
+                self.0.metadata().version(),
+            )
+        };
         // The v2 decoder emits exactly `batch_size` rows per batch for a range read
         // (only the final batch is shorter), so the stream is page-aligned with
         // `read_record_batch` when the range starts on a page boundary.
         let batch_size = u32::try_from(batch_size.max(1)).unwrap_or(u32::MAX);
-        self.reader
+        self.0
             .read_stream_projected(
                 ReadBatchParams::Range(range),
                 batch_size,
@@ -752,7 +715,7 @@ impl IndexReader for CurrentIndexReader {
         batch_size: u64,
         batch_readahead: u32,
     ) -> Result<Pin<Box<dyn lance_io::stream::RecordBatchStream>>> {
-        let num_rows = CurrentFileReader::num_rows(&self.reader) as usize;
+        let num_rows = CurrentFileReader::num_rows(&self.0) as usize;
         self.read_range_stream(0..num_rows, None, batch_size, batch_readahead)
             .await
     }
@@ -761,27 +724,28 @@ impl IndexReader for CurrentIndexReader {
         // The V2.0 decoder splits a batch before its i32 offsets overflow
         // (#9225). The V2.1+ structural decoder drains by row count alone, so
         // a multi-row batch of huge rows can overflow inside one batch.
-        self.reader.metadata().version() == ConcreteFileVersion::V2_0
+        self.0.metadata().version() == ConcreteFileVersion::V2_0
     }
 
     // V2 format has removed the row group concept,
     // so here we assume each batch is with 4096 rows.
     async fn num_batches(&self, batch_size: u64) -> u32 {
-        CurrentFileReader::num_rows(&self.reader).div_ceil(batch_size) as u32
+        // Match `read_range_stream`: a zero batch size selects one row per batch.
+        CurrentFileReader::num_rows(&self.0).div_ceil(batch_size.max(1)) as u32
     }
 
     fn num_rows(&self) -> usize {
-        CurrentFileReader::num_rows(&self.reader) as usize
+        CurrentFileReader::num_rows(&self.0) as usize
     }
 
     fn schema(&self) -> &lance_core::datatypes::Schema {
-        CurrentFileReader::schema(&self.reader)
+        CurrentFileReader::schema(&self.0)
     }
 
     fn file_size_bytes(&self) -> Option<u64> {
         // The manifest records each index file's size and passes it to the reader
         // at open, so it's already in metadata here (no extra I/O).
-        Some(self.reader.metadata().file_size())
+        Some(self.0.metadata().file_size())
     }
 }
 
@@ -899,7 +863,7 @@ impl IndexStore for LanceIndexStore {
                 options,
             )
             .await?;
-            return Ok(Arc::new(CurrentIndexReader::new(reader)));
+            return Ok(Arc::new(CurrentIndexReader(reader)));
         }
 
         match versions::open_self_described_reader(
@@ -925,7 +889,7 @@ impl IndexStore for LanceIndexStore {
                 self.metadata_cache
                     .insert_with_key(&metadata_key, reader.metadata().clone())
                     .await;
-                Ok(Arc::new(CurrentIndexReader::new(reader)))
+                Ok(Arc::new(CurrentIndexReader(reader)))
             }
         }
     }
@@ -1311,6 +1275,45 @@ mod tests {
         let fresh_stats = object_store2.io_stats_incremental();
         assert!(fresh_stats.read_iops > 0, "got {:?}", fresh_stats);
         assert_eq!(fresh.num_rows(), 1000);
+    }
+
+    #[tokio::test]
+    async fn test_num_batches_clamps_zero_batch_size() {
+        const FILE_NAME: &str = "pages.lance";
+        let tempdir = TempDir::default();
+        let (_, store) = concrete_test_store(&tempdir);
+        let expected = write_int_index_file(&store, FILE_NAME).await;
+        let reader = store.open_index_file(FILE_NAME).await.unwrap();
+
+        // A zero batch size would divide by zero; it is treated as one row per
+        // batch, matching `read_range_stream`.
+        assert_eq!(reader.num_batches(0).await, 1000);
+        assert_eq!(reader.num_batches(1).await, 1000);
+        assert_eq!(reader.num_batches(1000).await, 1);
+
+        // Every advertised batch reads back the row the stream returns for the
+        // same batch number, so iterating the batches loses no rows.
+        let streamed = reader
+            .clone()
+            .read_record_batch_stream(0, 1)
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(streamed.len(), 1000);
+        let streamed_rows =
+            arrow_select::concat::concat_batches(&Arc::new(reader.schema().into()), &streamed)
+                .unwrap();
+        assert_eq!(streamed_rows, expected);
+
+        for (batch_number, streamed_batch) in streamed.iter().enumerate() {
+            let batch = reader
+                .read_record_batch(batch_number as u64, 0)
+                .await
+                .unwrap();
+            assert_eq!(&batch, streamed_batch);
+        }
     }
 
     #[tokio::test]
@@ -2740,71 +2743,94 @@ mod tests {
         }
     }
 
+    #[rstest::rstest]
+    #[case::v2_0(ConcreteFileVersion::V2_0, None)]
+    #[case::stable(ConcreteFileVersion::V2_2, None)]
+    #[case::stable_byte_budget(ConcreteFileVersion::V2_2, Some(16))]
     #[tokio::test]
-    async fn test_read_record_batches_projected_duplicate_and_out_of_order() {
+    async fn test_read_record_batches_projected_duplicate_and_out_of_order(
+        #[case] version: ConcreteFileVersion,
+        #[case] byte_budget: Option<u64>,
+    ) -> Result<()> {
         let tempdir = TempDir::default();
-        let store = test_store(&tempdir);
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("values", DataType::Int32, false),
-            Field::new("ids", DataType::UInt64, false),
-        ]));
-        let mut writer = store
-            .new_index_file("pages.lance", schema.clone())
-            .await
-            .unwrap();
-        // Write 3 pages of 4 rows each (12 rows total).
-        let batch = RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(Int32Array::from_iter_values(0..12)),
-                Arc::new(UInt64Array::from_iter_values(100..112)),
-            ],
-        )
-        .unwrap();
-        writer.write_record_batch(batch).await.unwrap();
-        writer.finish().await.unwrap();
+        let (object_store, store) = concrete_test_store(&tempdir);
+        let store = LanceIndexStore::with_format_version(
+            object_store,
+            store.index_dir,
+            store.metadata_cache,
+            version,
+        );
+        let batch = arrow_array::record_batch!(
+            (
+                "values",
+                Utf8,
+                [
+                    "a", "bb", "ccc", "dddd", "eeee", "f", "gg", "h", "iii", "jj", "k"
+                ]
+            ),
+            (
+                "ids",
+                UInt64,
+                [100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110]
+            )
+        )?;
+        let mut writer = store.new_index_file("pages.lance", batch.schema()).await?;
+        writer.write_record_batch(batch.clone()).await?;
+        let file = writer.finish().await?;
+        let reader: Arc<dyn IndexReader> = if let Some(bytes) = byte_budget {
+            let scheduler = store
+                .scheduler
+                .open_file_with_priority(
+                    &store.index_file_path(&file.path)?,
+                    store.io_priority,
+                    &CachedFileSize::new(file.size_bytes),
+                )
+                .await?;
+            let reader = CurrentFileReader::try_open(
+                scheduler,
+                None,
+                Arc::default(),
+                &store.metadata_cache,
+                FileReaderOptions {
+                    batch_size_bytes: Some(bytes),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            let reader = CurrentIndexReader(reader);
+            let split = reader.read_range_stream(0..4, None, 4, 1).await?;
+            assert!(split.try_collect::<Vec<_>>().await?.len() > 1);
+            Arc::new(reader)
+        } else {
+            store.open_index_file(&file.path).await?
+        };
 
-        let reader = store.open_index_file("pages.lance").await.unwrap();
-
-        for projection in [None, Some(&["ids"][..])] {
-            let dup = reader
-                .read_record_batches_projected(&[1, 1], 4, projection)
-                .await
-                .unwrap();
-            assert_eq!(dup.len(), 2);
-            for b in &dup {
-                let ids = b
-                    .column_by_name("ids")
-                    .unwrap()
-                    .as_primitive::<UInt64Type>()
-                    .values();
-                assert_eq!(ids.as_ref(), &[104, 105, 106, 107]);
-            }
-
+        for (columns, expected) in [
+            (None, batch.clone()),
+            (Some(&["ids"][..]), batch.project(&[1])?),
+        ] {
             let reordered = reader
-                .read_record_batches_projected(&[2, 0, 2, 1], 4, projection)
-                .await
-                .unwrap();
-            assert_eq!(reordered.len(), 4);
-            let got: Vec<Vec<u64>> = reordered
-                .iter()
-                .map(|b| {
-                    b.column_by_name("ids")
-                        .unwrap()
-                        .as_primitive::<UInt64Type>()
-                        .values()
-                        .to_vec()
-                })
-                .collect();
+                .read_record_batches_projected(&[2, 0, 2, u64::MAX, 1], 4, columns)
+                .await?;
             assert_eq!(
-                got,
-                vec![
-                    vec![108, 109, 110, 111],
-                    vec![100, 101, 102, 103],
-                    vec![108, 109, 110, 111],
-                    vec![104, 105, 106, 107],
+                reordered,
+                [
+                    expected.slice(8, 3),
+                    expected.slice(0, 4),
+                    expected.slice(8, 3),
+                    expected.slice(11, 0),
+                    expected.slice(4, 4),
                 ]
             );
+            let disjoint = reader
+                .read_record_batches_projected(&[0, 2], 4, columns)
+                .await?;
+            assert_eq!(disjoint, [expected.slice(0, 4), expected.slice(8, 3)]);
+            let repeated = reader
+                .read_record_batches_projected(&[2, 2], 0, columns)
+                .await?;
+            assert_eq!(repeated, [expected.slice(2, 1), expected.slice(2, 1)]);
         }
+        Ok(())
     }
 }

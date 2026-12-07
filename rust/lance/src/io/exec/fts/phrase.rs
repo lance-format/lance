@@ -37,9 +37,9 @@ use super::corpus::SharedFtsScorer;
 use super::matches::scored_documents_batch;
 use super::query_tokens::{TokenizedQuery, fmt_tokenized_query, record_tokenized_query};
 use super::segments::{
-    cutoff_may_be_tied, cutoff_tie_unresolved, fts_row_addr_to_row_id,
-    fts_segments_are_address_domain, open_fts_segments, search_segments,
-    segments_the_prefilter_may_match, widen_limit_for_tie_rerank,
+    cutoff_may_be_tied, cutoff_tie_unresolved, fts_needs_row_addr_translation,
+    fts_row_addr_to_row_id_for_addrs, fts_segments_are_address_domain, open_fts_segments,
+    search_segments, segments_the_prefilter_may_match, widen_limit_for_tie_rerank,
 };
 use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
 
@@ -654,20 +654,19 @@ impl ExecutionPlan for PhraseQueryExec {
             .await;
             let tokens = Arc::new(tokens);
             let params = Arc::new(params);
-            let row_addr_to_row_id = fts_row_addr_to_row_id(&ds_for_scope, address_domain).await?;
+            let translating = fts_needs_row_addr_translation(&ds_for_scope, address_domain);
             // Selection ranks ties by stored row address, so any tie at the
             // cutoff has to survive translation intact before `_rowid` order is
             // restored; see `finalize_row_ids_and_scores`.
             let requested_limit = params.limit;
-            let params =
-                match widen_limit_for_tie_rerank(requested_limit, row_addr_to_row_id.is_some()) {
-                    widened if widened != requested_limit => {
-                        let mut widened_params = params.as_ref().clone();
-                        widened_params.limit = widened;
-                        Arc::new(widened_params)
-                    }
-                    _ => params,
-                };
+            let params = match widen_limit_for_tie_rerank(requested_limit, translating) {
+                widened if widened != requested_limit => {
+                    let mut widened_params = params.as_ref().clone();
+                    widened_params.limit = widened;
+                    Arc::new(widened_params)
+                }
+                _ => params,
+            };
             let mut documents = search_segments(
                 &indices,
                 tokens.clone(),
@@ -705,6 +704,12 @@ impl ExecutionPlan for PhraseQueryExec {
                 }
             }
             metrics.baseline_metrics.record_output(documents.len());
+            let row_addr_to_row_id = fts_row_addr_to_row_id_for_addrs(
+                &ds_for_scope,
+                address_domain,
+                documents.iter().map(|document| document.row_id),
+            )
+            .await?;
             let batch = scored_documents_batch(
                 schema,
                 documents,

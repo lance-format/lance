@@ -807,20 +807,6 @@ where
     }
 }
 
-/// Satisfies scalar queries by searching the `page_lookup.lance` batch directly.
-///
-/// The batch holds one row per page with columns `min | max | null_count | page_idx`,
-/// sorted ascending by `min` with NULLs first (the order the index is trained in).
-/// Both query paths binary-search the sorted `min` column for a starting row and
-/// scan forward filtering by `max`:
-///
-/// - Equality / `IN` (`candidate_pages_for_values`) dispatch on the query's
-///   *physical storage type* to a monomorphized, inlined comparator: numerics go
-///   through `scan_native` (logical types sharing a native — e.g. `Date32` and
-///   `Int32` — fold to one path), byte-likes through `scan_accessor`. Only types
-///   without a native fast path (struct-backed intervals, booleans) fall back to the
-///   boxed [`make_comparator`] via `scan_fallback`.
-/// - Range searches (`pages_between`) currently use [`make_comparator`] directly.
 #[derive(Debug, Default)]
 struct NullPageSet(RoaringBitmap);
 
@@ -830,6 +816,8 @@ impl DeepSizeOf for NullPageSet {
     }
 }
 
+/// Searches the `page_lookup.lance` batch for pages whose value ranges can
+/// match a query. The directory is sorted by `min` with NULLs first.
 #[derive(Debug, DeepSizeOf)]
 pub struct BTreeLookup {
     /// One row per page (`min | max | null_count | page_idx`), sorted by `min`.
@@ -838,7 +826,7 @@ pub struct BTreeLookup {
     null_pages: Vec<u32>,
     /// Pages that are entirely null.
     all_null_pages: Vec<u32>,
-    /// O(1) membership index over `null_pages ∪ all_null_pages`.
+    /// Bitmap membership index over `null_pages ∪ all_null_pages`.
     null_page_set: NullPageSet,
     /// Index of the first row whose `max` is non-null. Entirely-null pages sort to
     /// the front (NULLs first) and are skipped when searching value ranges.
@@ -2282,6 +2270,11 @@ impl BTreeIndex {
             .read_record_batch(page_number as u64, self.batch_size)
             .await?;
         metrics.record_single_page_read();
+        let serialized_page = if self.cache_enabled() {
+            FlatIndex::compact_batch_for_cache(serialized_page)?
+        } else {
+            serialized_page
+        };
         self.build_page(page_number, serialized_page, metrics).await
     }
 
@@ -2302,21 +2295,19 @@ impl BTreeIndex {
         if let Some(remapper) = self.batch_remapper.as_ref() {
             let serialized_page =
                 remap_record_batch_async(remapper.as_ref(), serialized_page, 1).await?;
-            return FlatIndex::try_new(serialized_page);
+            return FlatIndex::from_remapped_batch(serialized_page);
         }
         Self::decode_page(serialized_page, self.frag_reuse_index.as_deref())
     }
 
-    /// Turn a serialized page into a searchable [`FlatIndex`], applying the
-    /// legacy synchronous fragment-reuse row id remap first when there is one.
-    /// The tagged asynchronous remapper is applied by the caller before this,
-    /// since it cannot run on the synchronous CPU pool.
+    /// Decode a page, applying the legacy synchronous row id remapping if present.
     fn decode_page(
-        mut serialized_page: RecordBatch,
+        serialized_page: RecordBatch,
         frag_reuse_index: Option<&dyn RowIdRemapper>,
     ) -> Result<FlatIndex> {
         if let Some(frag_reuse_index) = frag_reuse_index {
-            serialized_page = frag_reuse_index.remap_row_ids_record_batch(serialized_page, 1)?;
+            let remapped = frag_reuse_index.remap_row_ids_record_batch(serialized_page, 1)?;
+            return FlatIndex::from_remapped_batch(remapped);
         }
         FlatIndex::try_new(serialized_page)
     }
@@ -2889,14 +2880,17 @@ impl Index for BTreeIndex {
                 async move {
                     let (page_idx, mut serialized_page) = page?;
                     info!(target: TRACE_IO_EVENTS, r#type=IO_TYPE_LOAD_SCALAR_PART, index_type="btree", part_id=page_idx);
-                    // Tagged async remap runs here in the async context; the
-                    // legacy synchronous remap stays on the CPU pool below.
                     if let Some(remapper) = batch_remapper.as_ref() {
                         serialized_page =
                             remap_record_batch_async(remapper.as_ref(), serialized_page, 1).await?;
                     }
                     let page = spawn_cpu(move || {
-                        Self::decode_page(serialized_page, frag_reuse_index.as_deref())
+                        let serialized_page = FlatIndex::compact_batch_for_cache(serialized_page)?;
+                        if batch_remapper.is_some() {
+                            FlatIndex::from_remapped_batch(serialized_page)
+                        } else {
+                            Self::decode_page(serialized_page, frag_reuse_index.as_deref())
+                        }
                     })
                     .await?;
                     Result::Ok((page_idx, page))
@@ -9773,6 +9767,19 @@ mod tests {
             .await
             .unwrap();
         assert_page_stream_matches_pages(reader.clone(), page_size, 5).await;
+        let projected = reader
+            .read_record_batches_projected(&[4, 0, 2, 4, 3], page_size, Some(&[BTREE_IDS_COLUMN]))
+            .await
+            .unwrap();
+        let expected = [224..256, 0..64, 128..160, 224..256, 160..224];
+        assert_eq!(projected.len(), expected.len());
+        for (batch, rows) in projected.iter().zip(expected) {
+            assert_eq!(batch.num_columns(), 1);
+            assert_eq!(
+                &batch[BTREE_IDS_COLUMN],
+                &(Arc::new(UInt64Array::from_iter_values(rows)) as ArrayRef)
+            );
+        }
         assert_eq!(
             reader
                 .read_record_batch(2, page_size)

@@ -30,6 +30,15 @@ impl BranchLocation {
         }
     }
 
+    /// The table root uri of a dataset opened at `uri` on `branch` (`None`
+    /// for main), without needing an object store.
+    pub fn root_uri(uri: &str, branch: Option<&str>) -> Result<String> {
+        match branch {
+            Some(branch) => Self::get_root_path(uri, branch),
+            None => Ok(uri.to_string()),
+        }
+    }
+
     fn get_root_path(path_str: &str, branch_name: &str) -> Result<String> {
         // A uri may carry a query string (e.g. `s3+ddb://...?ddbTableName=t`);
         // the branch suffix sits on the path part, before the query.
@@ -321,6 +330,20 @@ mod tests {
         assert_eq!(main.uri, "s3+ddb://bucket/table.lance?ddbTableName=t");
         assert_eq!(main.path.as_ref(), "bucket/table.lance");
         assert_eq!(main.branch, None);
+    }
+
+    #[test]
+    fn test_root_uri() {
+        assert_eq!(
+            BranchLocation::root_uri("s3://bucket/table.lance/tree/bugfix/a", Some("bugfix/a"))
+                .unwrap(),
+            "s3://bucket/table.lance"
+        );
+        assert_eq!(
+            BranchLocation::root_uri("s3://bucket/table.lance", None).unwrap(),
+            "s3://bucket/table.lance"
+        );
+        assert!(BranchLocation::root_uri("s3://bucket/table.lance", Some("dev")).is_err());
     }
 
     #[test]

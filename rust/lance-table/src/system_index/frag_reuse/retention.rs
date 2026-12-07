@@ -19,9 +19,12 @@ use crate::format::IndexMetadata;
 use crate::format::pb::fragment_reuse_index_details as pb_fri;
 use crate::system_index::is_system_index;
 
-/// Every fragment the reuse chain touches (old + new) across all versions. An
-/// index disjoint from this set holds no row address the FRI remaps, so trimming
-/// can never strand it (fragment ids are never reused).
+/// Every fragment the reuse chain touches (old + new) across all versions.
+///
+/// Prefer [`ReuseVersionReachIndex::versions_overlapping_bitmap`],
+/// [`compute_v0_retention`], or [`stable_v0_trimmable_versions`] when checking
+/// retention, so an index rebuilt after an earlier version does not falsely pin
+/// later disjoint versions.
 pub fn reuse_chain_frag_bitmap(versions: &[FragReuseVersion]) -> RoaringBitmap {
     let mut bitmap = RoaringBitmap::new();
     for version in versions {
@@ -31,22 +34,434 @@ pub fn reuse_chain_frag_bitmap(versions: &[FragReuseVersion]) -> RoaringBitmap {
     bitmap
 }
 
+/// Pre-indexed view of a fragment reuse history for reach-overlap queries.
+///
+/// Building the index sorts the versions stably by `dataset_version` and
+/// indexes consumer rewrite groups by their `old_frags` without cloning
+/// version payloads. [`Self::versions_overlapping_bitmap`] evaluates every
+/// version's overlap against a fragment bitmap in a single reverse-topological
+/// boolean pass without materializing per-version reach bitmaps.
+///
+/// # Example
+///
+/// ```
+/// use lance_table::system_index::frag_reuse::{
+///     FragDigest, FragReuseGroup, FragReuseVersion,
+///     retention::ReuseVersionReachIndex,
+/// };
+/// use roaring::RoaringBitmap;
+///
+/// # fn digest(id: u64) -> FragDigest {
+/// #     FragDigest { id, physical_rows: 10, num_deleted_rows: 0 }
+/// # }
+/// # fn version(dataset_version: u64, old: &[u64], new: &[u64]) -> FragReuseVersion {
+/// #     FragReuseVersion {
+/// #         dataset_version,
+/// #         groups: vec![FragReuseGroup {
+/// #             changed_row_addrs: Vec::new(),
+/// #             old_frags: old.iter().copied().map(digest).collect(),
+/// #             new_frags: new.iter().copied().map(digest).collect(),
+/// #         }],
+/// #     }
+/// # }
+/// let versions = [version(10, &[1, 2], &[3]), version(20, &[3], &[4])];
+/// let index = ReuseVersionReachIndex::new(versions.iter());
+/// assert_eq!(
+///     index.versions_overlapping_bitmap(&RoaringBitmap::from_iter([4])),
+///     vec![true, true],
+/// );
+/// assert_eq!(
+///     index.versions_overlapping_bitmap(&RoaringBitmap::from_iter([1])),
+///     vec![true, false],
+/// );
+/// ```
+pub struct ReuseVersionReachIndex<'a> {
+    versions: Vec<&'a FragReuseVersion>,
+    /// Input indices sorted stably by `dataset_version`.
+    order: Vec<usize>,
+    /// `rank_of[input_idx]` is the position of `input_idx` in `order`.
+    rank_of: Vec<usize>,
+    /// For each `old_frag.id`, the `(rank, group_idx)` pairs of groups that
+    /// consume it, sorted by `(rank, group_idx)`.
+    consumers_by_old_frag: HashMap<u64, Vec<(usize, usize)>>,
+}
+
+impl<'a> ReuseVersionReachIndex<'a> {
+    /// Build a reach index borrowing `versions`.
+    pub fn new(versions: impl IntoIterator<Item = &'a FragReuseVersion>) -> Self {
+        let versions: Vec<&'a FragReuseVersion> = versions.into_iter().collect();
+        let mut order: Vec<usize> = (0..versions.len()).collect();
+        order.sort_by_key(|&i| versions[i].dataset_version);
+
+        let mut rank_of = vec![0; versions.len()];
+        let mut consumers_by_old_frag: HashMap<u64, Vec<(usize, usize)>> = HashMap::new();
+        for (rank, &input_idx) in order.iter().enumerate() {
+            rank_of[input_idx] = rank;
+            for (group_idx, group) in versions[input_idx].groups.iter().enumerate() {
+                for old_frag in &group.old_frags {
+                    consumers_by_old_frag
+                        .entry(old_frag.id)
+                        .or_default()
+                        .push((rank, group_idx));
+                }
+            }
+        }
+
+        Self {
+            versions,
+            order,
+            rank_of,
+            consumers_by_old_frag,
+        }
+    }
+
+    /// Whether each indexed version's reach intersects `bitmap`, aligned with
+    /// input positions, computed via reverse-topological boolean propagation
+    /// without materializing per-version reach bitmaps.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use lance_table::system_index::frag_reuse::{
+    ///     FragDigest, FragReuseGroup, FragReuseVersion,
+    ///     retention::ReuseVersionReachIndex,
+    /// };
+    /// use roaring::RoaringBitmap;
+    ///
+    /// # fn digest(id: u64) -> FragDigest {
+    /// #     FragDigest { id, physical_rows: 10, num_deleted_rows: 0 }
+    /// # }
+    /// # fn version(dataset_version: u64, old: &[u64], new: &[u64]) -> FragReuseVersion {
+    /// #     FragReuseVersion {
+    /// #         dataset_version,
+    /// #         groups: vec![FragReuseGroup {
+    /// #             changed_row_addrs: Vec::new(),
+    /// #             old_frags: old.iter().copied().map(digest).collect(),
+    /// #             new_frags: new.iter().copied().map(digest).collect(),
+    /// #         }],
+    /// #     }
+    /// # }
+    /// let versions = [
+    ///     version(10, &[1], &[2]),
+    ///     version(20, &[2], &[3]),
+    ///     version(30, &[8], &[9]),
+    /// ];
+    /// let index = ReuseVersionReachIndex::new(versions.iter());
+    /// assert_eq!(
+    ///     index.versions_overlapping_bitmap(&RoaringBitmap::from_iter([3])),
+    ///     vec![true, true, false],
+    /// );
+    /// ```
+    pub fn versions_overlapping_bitmap(&self, bitmap: &RoaringBitmap) -> Vec<bool> {
+        self.versions_overlapping_bitmap_with_work(bitmap).0
+    }
+
+    fn versions_overlapping_bitmap_with_work(
+        &self,
+        bitmap: &RoaringBitmap,
+    ) -> (Vec<bool>, usize, usize) {
+        if bitmap.is_empty() {
+            return (vec![false; self.versions.len()], 0, 0);
+        }
+
+        let mut group_hits: Vec<Vec<bool>> = self
+            .order
+            .iter()
+            .map(|&input_idx| vec![false; self.versions[input_idx].groups.len()])
+            .collect();
+        let mut overlaps = vec![false; self.versions.len()];
+        let mut visited_groups = 0usize;
+        let mut downstream_edges = 0usize;
+
+        for rank in (0..self.order.len()).rev() {
+            let input_idx = self.order[rank];
+            let version = self.versions[input_idx];
+            for (group_idx, group) in version.groups.iter().enumerate().rev() {
+                visited_groups += 1;
+                let mut hit = false;
+                for new_frag in &group.new_frags {
+                    if bitmap_contains(bitmap, new_frag.id) {
+                        hit = true;
+                        break;
+                    }
+                    if let Some(consumers) = self.consumers_by_old_frag.get(&new_frag.id) {
+                        let pos = consumers.partition_point(|&entry| entry <= (rank, group_idx));
+                        for &(consumer_rank, consumer_group_idx) in &consumers[pos..] {
+                            downstream_edges += 1;
+                            if group_hits[consumer_rank][consumer_group_idx] {
+                                hit = true;
+                                break;
+                            }
+                        }
+                        if hit {
+                            break;
+                        }
+                    }
+                }
+                group_hits[rank][group_idx] = hit;
+            }
+
+            let mut version_hit = false;
+            'version_check: for group in &version.groups {
+                for old_frag in &group.old_frags {
+                    if bitmap_contains(bitmap, old_frag.id) {
+                        version_hit = true;
+                        break 'version_check;
+                    }
+                }
+                for new_frag in &group.new_frags {
+                    if bitmap_contains(bitmap, new_frag.id) {
+                        version_hit = true;
+                        break 'version_check;
+                    }
+                    if let Some(consumers) = self.consumers_by_old_frag.get(&new_frag.id) {
+                        let pos = consumers.partition_point(|&(r, _)| r <= rank);
+                        for &(consumer_rank, consumer_group_idx) in &consumers[pos..] {
+                            if group_hits[consumer_rank][consumer_group_idx] {
+                                version_hit = true;
+                                break 'version_check;
+                            }
+                        }
+                    }
+                }
+            }
+            overlaps[input_idx] = version_hit;
+        }
+
+        (overlaps, visited_groups, downstream_edges)
+    }
+}
+
+/// How many of the oldest v0 reuse versions a cleanup of a stable-row-id table
+/// may remove: those before the first version any index in `indices` still
+/// needs (including versions where [`index_postdates_rewrite`] cannot decide
+/// because an index straddles a rewrite group).
+///
+/// The kept versions always form a complete suffix of the history so every
+/// remapped address translates through all later rewrites.
+///
+/// # Example
+///
+/// ```
+/// use lance_table::format::IndexMetadata;
+/// use lance_table::system_index::frag_reuse::{
+///     FragDigest, FragReuseGroup, FragReuseVersion,
+///     retention::stable_v0_trimmable_versions,
+/// };
+/// use roaring::RoaringBitmap;
+///
+/// # fn digest(id: u64) -> FragDigest {
+/// #     FragDigest { id, physical_rows: 10, num_deleted_rows: 0 }
+/// # }
+/// # fn version(dataset_version: u64, old: &[u64], new: &[u64]) -> FragReuseVersion {
+/// #     FragReuseVersion {
+/// #         dataset_version,
+/// #         groups: vec![FragReuseGroup {
+/// #             changed_row_addrs: Vec::new(),
+/// #             old_frags: old.iter().copied().map(digest).collect(),
+/// #             new_frags: new.iter().copied().map(digest).collect(),
+/// #         }],
+/// #     }
+/// # }
+/// # fn index_meta(name: &str, dataset_version: u64, frags: &[u32]) -> IndexMetadata {
+/// #     IndexMetadata {
+/// #         uuid: uuid::Uuid::new_v4(),
+/// #         name: name.to_string(),
+/// #         fields: vec![0],
+/// #         covering_fields: vec![],
+/// #         dataset_version,
+/// #         fragment_bitmap: Some(RoaringBitmap::from_iter(frags.iter().copied())),
+/// #         index_details: None,
+/// #         index_version: 0,
+/// #         created_at: None,
+/// #         base_id: None,
+/// #         files: None,
+/// #         clustering_id: None,
+/// #         metadata: Default::default(),
+/// #     }
+/// # }
+/// let v1 = version(10, &[1, 2], &[3]);
+/// let v2 = version(20, &[8, 9], &[10]);
+/// // Stale index still needs v1, so stable-v0 keeps the full suffix [v1, v2].
+/// let stale = index_meta("stale", 5, &[3]);
+/// assert_eq!(stable_v0_trimmable_versions(&[v1.clone(), v2.clone()], &[stale]), 0);
+/// // Rebuilt after v1 over [3] and disjoint from v2: both can be trimmed.
+/// let rebuilt = index_meta("rebuilt", 15, &[3]);
+/// assert_eq!(stable_v0_trimmable_versions(&[v1, v2], &[rebuilt]), 2);
+/// ```
+pub fn stable_v0_trimmable_versions<'a>(
+    versions: impl IntoIterator<Item = &'a FragReuseVersion>,
+    indices: &[IndexMetadata],
+) -> usize {
+    let versions: Vec<&'a FragReuseVersion> = versions.into_iter().collect();
+    if versions.is_empty() {
+        return 0;
+    }
+    let reach_index = ReuseVersionReachIndex::new(versions.iter().copied());
+    let mut first_needed = versions.len();
+    for index in indices {
+        if is_system_index(index) {
+            continue;
+        }
+        let overlaps = index
+            .fragment_bitmap
+            .as_ref()
+            .map(|bitmap| reach_index.versions_overlapping_bitmap(bitmap));
+        if let Some(pos) = (0..first_needed).find(|&pos| {
+            overlaps.as_ref().is_none_or(|hits| hits[pos])
+                && !matches!(index_postdates_rewrite(versions[pos], index), Ok(true))
+        }) {
+            first_needed = pos;
+            if first_needed == 0 {
+                break;
+            }
+        }
+    }
+    first_needed
+}
+
+/// Which versions of a non-stable-row-id v0 fragment reuse history are still
+/// required by `indices`, aligned with input positions.
+///
+/// Seeds are computed per version via [`is_index_remap_caught_up`] against each
+/// version's own reach. A version is seeded whenever an overlapping index is
+/// behind it (`Ok(false)`) or straddles one of its rewrite groups
+/// ([`Error::InvalidInput`]), because the load path tolerates and recovers
+/// straddling groups (matching [`compute_tagged_retention`] and
+/// [`stable_v0_trimmable_versions`]). Final retention is the forward closure of
+/// all seeds along producer-to-consumer edges (`new_frags` -> `old_frags`) in
+/// `dataset_version` order at whole-version granularity: an index committed
+/// from a pre-compaction snapshot can still hold raw source fragment IDs whose
+/// row addresses must translate through every downstream hop to reach live
+/// fragments, while unrelated later versions remain eligible for cleanup.
+///
+/// # Example
+///
+/// ```
+/// use lance_table::format::IndexMetadata;
+/// use lance_table::system_index::frag_reuse::{
+///     FragDigest, FragReuseGroup, FragReuseVersion,
+///     retention::compute_v0_retention,
+/// };
+/// use roaring::RoaringBitmap;
+///
+/// # fn digest(id: u64) -> FragDigest {
+/// #     FragDigest { id, physical_rows: 10, num_deleted_rows: 0 }
+/// # }
+/// # fn version(dataset_version: u64, old: &[u64], new: &[u64]) -> FragReuseVersion {
+/// #     FragReuseVersion {
+/// #         dataset_version,
+/// #         groups: vec![FragReuseGroup {
+/// #             changed_row_addrs: Vec::new(),
+/// #             old_frags: old.iter().copied().map(digest).collect(),
+/// #             new_frags: new.iter().copied().map(digest).collect(),
+/// #         }],
+/// #     }
+/// # }
+/// # fn index_meta(name: &str, dataset_version: u64, frags: &[u32]) -> IndexMetadata {
+/// #     IndexMetadata {
+/// #         uuid: uuid::Uuid::new_v4(),
+/// #         name: name.to_string(),
+/// #         fields: vec![0],
+/// #         covering_fields: vec![],
+/// #         dataset_version,
+/// #         fragment_bitmap: Some(RoaringBitmap::from_iter(frags.iter().copied())),
+/// #         index_details: None,
+/// #         index_version: 0,
+/// #         created_at: None,
+/// #         base_id: None,
+/// #         files: None,
+/// #         clustering_id: None,
+/// #         metadata: Default::default(),
+/// #     }
+/// # }
+/// let v1 = version(10, &[1], &[2]);
+/// let v2 = version(20, &[2], &[3]);
+/// let v3 = version(30, &[8], &[9]);
+/// // Stale index still holding raw fragment [1] needs both v1 and v2, not disjoint v3.
+/// let stale = index_meta("stale", 5, &[1]);
+/// assert_eq!(compute_v0_retention(&[v1, v2, v3], &[stale]), vec![true, true, false]);
+/// ```
+pub fn compute_v0_retention(versions: &[FragReuseVersion], indices: &[IndexMetadata]) -> Vec<bool> {
+    if versions.is_empty() {
+        return Vec::new();
+    }
+
+    let reach_index = ReuseVersionReachIndex::new(versions.iter());
+    let mut retained = vec![false; versions.len()];
+
+    // Evaluate each index via boolean reach propagation without materializing
+    // per-version suffix bitmaps across long chains.
+    for index in indices {
+        if is_system_index(index) {
+            continue;
+        }
+        let overlaps = index
+            .fragment_bitmap
+            .as_ref()
+            .map(|bitmap| reach_index.versions_overlapping_bitmap(bitmap));
+        for (idx, version) in versions.iter().enumerate() {
+            if retained[idx] {
+                continue;
+            }
+            if overlaps.as_ref().is_some_and(|hits| !hits[idx]) {
+                continue;
+            }
+            match index_postdates_rewrite(version, index) {
+                Ok(true) => {}
+                // A straddling index is tolerated and recovered on load, so
+                // keep the reuse version rather than dropping history that
+                // this or another index may still need.
+                Ok(false) | Err(Error::InvalidInput { .. }) => retained[idx] = true,
+                Err(_) => unreachable!("index_postdates_rewrite only returns InvalidInput"),
+            }
+        }
+    }
+
+    let mut queue: VecDeque<usize> = retained
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &keep)| keep.then_some(idx))
+        .collect();
+    while let Some(idx) = queue.pop_front() {
+        let prod_rank = reach_index.rank_of[idx];
+        for group in &versions[idx].groups {
+            for new_frag in &group.new_frags {
+                let Some(consumers) = reach_index.consumers_by_old_frag.get(&new_frag.id) else {
+                    continue;
+                };
+                let start = consumers.partition_point(|&(r, _)| r <= prod_rank);
+                for &(consumer_rank, _) in &consumers[start..] {
+                    let consumer_idx = reach_index.order[consumer_rank];
+                    if !retained[consumer_idx] {
+                        retained[consumer_idx] = true;
+                        queue.push_back(consumer_idx);
+                    }
+                }
+            }
+        }
+    }
+
+    retained
+}
+
 pub fn is_index_remap_caught_up(
     frag_reuse_version: &FragReuseVersion,
     index_meta: &IndexMetadata,
-    chain_frag_bitmap: &RoaringBitmap,
+    version_reach: &RoaringBitmap,
 ) -> Result<bool> {
     if is_system_index(index_meta) {
         return Ok(true);
     }
 
     // Disjoint coverage => caught up regardless of dataset_version, bypassing the
-    // stale-version gate below (see fn docs). The chain includes NEW fragments
-    // deliberately: a deferred-remap commit advances a covering index's bitmap
-    // onto them before its data is remapped, so an old-frag-only check would
+    // stale-version gate below. `version_reach` includes this version's NEW
+    // fragments and their forward closure through later rewrites deliberately:
+    // a deferred-remap commit advances a covering index's bitmap onto new
+    // fragments before its data is remapped, so an old-frag-only check would
     // clear a still-stale index and trim a version it needs.
     if let Some(index_frag_bitmap) = &index_meta.fragment_bitmap
-        && index_frag_bitmap.is_disjoint(chain_frag_bitmap)
+        && index_frag_bitmap.is_disjoint(version_reach)
     {
         return Ok(true);
     }
@@ -70,7 +485,7 @@ pub fn index_postdates_rewrite(
             for group in frag_reuse_version.groups.iter() {
                 let mut old_frag_in_index = 0;
                 for old_frag in group.old_frags.iter() {
-                    if index_frag_bitmap.contains(old_frag.id as u32) {
+                    if bitmap_contains(index_frag_bitmap, old_frag.id) {
                         old_frag_in_index += 1;
                     }
                 }
@@ -379,17 +794,19 @@ pub fn compute_tagged_retention(
     live_fragments: &RoaringBitmap,
     is_usable: impl Fn(&IndexMetadata) -> bool,
 ) -> Vec<bool> {
-    // The v0 predicate's disjointness rule is scoped to the legacy chain, as
-    // in v0: an index touching only tagged-transition fragments holds nothing
-    // a legacy version remaps.
-    let legacy_versions: Vec<FragReuseVersion> = elements
+    // The v0 predicate's disjointness rule is scoped to each version's reach
+    // within the legacy chain: an index touching only tagged-transition
+    // fragments or disjoint legacy versions holds nothing this version remaps.
+    let legacy_entries: Vec<(usize, &FragReuseVersion)> = elements
         .iter()
-        .filter_map(|element| match &element.record {
-            TrimRecord::LegacyVersion(version) => Some(version.clone()),
+        .enumerate()
+        .filter_map(|(position, element)| match &element.record {
+            TrimRecord::LegacyVersion(version) => Some((position, version)),
             TrimRecord::Transition(_) => None,
         })
         .collect();
-    let chain_frag_bitmap = reuse_chain_frag_bitmap(&legacy_versions);
+    let legacy_reach_index =
+        ReuseVersionReachIndex::new(legacy_entries.iter().map(|&(_, version)| version));
 
     // Stored segments grouped by logical index name. Every segment's bitmap
     // counts as provenance (pinning); only usable segments' bitmaps count as
@@ -453,22 +870,30 @@ pub fn compute_tagged_retention(
     let producer_of = producers_of(&nodes);
 
     let mut retained = vec![false; elements.len()];
-    for (position, element) in elements.iter().enumerate() {
-        if let TrimRecord::LegacyVersion(version) = &element.record {
-            let check_results = indices
-                .iter()
-                .map(|idx| is_index_remap_caught_up(version, idx, &chain_frag_bitmap))
-                .collect::<Vec<_>>();
-            if check_results
-                .iter()
-                .any(|r| matches!(r, Err(Error::InvalidInput { .. })))
-            {
-                // If the check fails, the reuse version is likely corrupted,
-                // do not retain it (v0 behavior).
+    if !legacy_entries.is_empty() {
+        for index in indices {
+            if is_system_index(index) {
                 continue;
             }
-            if !check_results.into_iter().all(|r| r.unwrap()) {
-                retained[position] = true;
+            let overlaps = index
+                .fragment_bitmap
+                .as_ref()
+                .map(|bitmap| legacy_reach_index.versions_overlapping_bitmap(bitmap));
+            for (legacy_idx, &(position, version)) in legacy_entries.iter().enumerate() {
+                if retained[position] {
+                    continue;
+                }
+                if overlaps.as_ref().is_some_and(|hits| !hits[legacy_idx]) {
+                    continue;
+                }
+                match index_postdates_rewrite(version, index) {
+                    Ok(true) => {}
+                    // A straddling index is tolerated and recovered on load, so
+                    // keep the legacy version rather than dropping history that
+                    // this or another index may still need.
+                    Ok(false) | Err(Error::InvalidInput { .. }) => retained[position] = true,
+                    Err(_) => unreachable!("index_postdates_rewrite only returns InvalidInput"),
+                }
             }
         }
     }
@@ -522,6 +947,42 @@ pub fn compute_tagged_retention(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::system_index::frag_reuse::{FragDigest, FragReuseGroup};
+    use uuid::Uuid;
+
+    fn frag_digest(id: u64) -> FragDigest {
+        FragDigest {
+            id,
+            physical_rows: 100,
+            num_deleted_rows: 0,
+        }
+    }
+
+    fn pb_frag_digest(id: u64) -> pb_fri::FragmentDigest {
+        pb_fri::FragmentDigest {
+            id,
+            physical_rows: 100,
+            num_deleted_rows: 0,
+        }
+    }
+
+    fn user_index(name: &str, dataset_version: u64, fragments: &[u32]) -> IndexMetadata {
+        IndexMetadata {
+            uuid: Uuid::new_v4(),
+            fields: vec![0],
+            covering_fields: Vec::new(),
+            name: name.to_string(),
+            dataset_version,
+            fragment_bitmap: Some(fragments.iter().copied().collect()),
+            index_details: None,
+            index_version: 0,
+            created_at: None,
+            base_id: None,
+            files: None,
+            clustering_id: None,
+            metadata: HashMap::new(),
+        }
+    }
 
     fn node(
         sources: impl IntoIterator<Item = u64>,
@@ -590,6 +1051,409 @@ mod tests {
             walk.verdicts
                 .iter()
                 .all(|verdict| *verdict == Some(Verdict::Pinned))
+        );
+    }
+
+    fn reuse_group(old: &[u64], new: &[u64]) -> super::super::FragReuseGroup {
+        super::super::FragReuseGroup {
+            changed_row_addrs: Vec::new(),
+            old_frags: old.iter().copied().map(frag_digest).collect(),
+            new_frags: new.iter().copied().map(frag_digest).collect(),
+        }
+    }
+
+    fn reuse_version(dataset_version: u64, old: &[u64], new: &[u64]) -> FragReuseVersion {
+        FragReuseVersion {
+            dataset_version,
+            groups: vec![reuse_group(old, new)],
+        }
+    }
+
+    fn index_meta(name: &str, dataset_version: u64, frags: &[u32]) -> IndexMetadata {
+        IndexMetadata {
+            uuid: uuid::Uuid::new_v4(),
+            name: name.to_string(),
+            fields: vec![0],
+            covering_fields: vec![],
+            dataset_version,
+            fragment_bitmap: Some(frags.iter().copied().collect()),
+            index_details: None,
+            index_version: 0,
+            created_at: None,
+            base_id: None,
+            files: None,
+            clustering_id: None,
+            metadata: Default::default(),
+        }
+    }
+
+    /// Small test-only reference implementation that materializes each
+    /// version's reach bitmap via forward closure in `dataset_version` order
+    /// (preserving input order on ties).
+    fn reference_version_reaches(versions: &[FragReuseVersion]) -> Vec<RoaringBitmap> {
+        let mut order: Vec<usize> = (0..versions.len()).collect();
+        order.sort_by_key(|&i| versions[i].dataset_version);
+
+        let mut reaches = vec![RoaringBitmap::new(); versions.len()];
+        for (rank, &input_idx) in order.iter().enumerate() {
+            let mut reachable = std::collections::HashSet::new();
+            let mut bitmap = RoaringBitmap::new();
+            for group in &versions[input_idx].groups {
+                for old_frag in &group.old_frags {
+                    if let Ok(id) = u32::try_from(old_frag.id) {
+                        bitmap.insert(id);
+                    }
+                }
+                for new_frag in &group.new_frags {
+                    reachable.insert(new_frag.id);
+                    if let Ok(id) = u32::try_from(new_frag.id) {
+                        bitmap.insert(id);
+                    }
+                }
+            }
+            for &later_idx in &order[rank + 1..] {
+                for group in &versions[later_idx].groups {
+                    if group.old_frags.iter().any(|f| reachable.contains(&f.id)) {
+                        for new_frag in &group.new_frags {
+                            reachable.insert(new_frag.id);
+                            if let Ok(id) = u32::try_from(new_frag.id) {
+                                bitmap.insert(id);
+                            }
+                        }
+                    }
+                }
+            }
+            reaches[input_idx] = bitmap;
+        }
+        reaches
+    }
+
+    #[test]
+    fn test_caught_up_is_judged_per_version() {
+        let v1 = reuse_version(10, &[4, 5], &[6]);
+        let v2 = reuse_version(20, &[8, 9], &[10]);
+        let versions = [v1.clone(), v2.clone()];
+        let reaches = reference_version_reaches(&versions);
+        let reach_index = ReuseVersionReachIndex::new(versions.iter());
+
+        assert_eq!(reaches[0], RoaringBitmap::from_iter([4, 5, 6]));
+        assert_eq!(reaches[1], RoaringBitmap::from_iter([8, 9, 10]));
+        assert_eq!(
+            reach_index.versions_overlapping_bitmap(&RoaringBitmap::from_iter([6])),
+            vec![true, false]
+        );
+        assert_eq!(
+            reach_index.versions_overlapping_bitmap(&RoaringBitmap::from_iter([10])),
+            vec![false, true]
+        );
+
+        // Rebuilt after v1 over v1's output [6]: caught up with v1 AND v2
+        // despite dataset_version 15 <= 20, because v2's reach is disjoint.
+        let idx_a = index_meta("a", 15, &[6]);
+        assert!(is_index_remap_caught_up(&v1, &idx_a, &reaches[0]).unwrap());
+        assert!(is_index_remap_caught_up(&v2, &idx_a, &reaches[1]).unwrap());
+
+        // Stale index still behind v1 does not pin unrelated v2.
+        let idx_f = index_meta("f", 5, &[6]);
+        assert!(!is_index_remap_caught_up(&v1, &idx_f, &reaches[0]).unwrap());
+        assert!(is_index_remap_caught_up(&v2, &idx_f, &reaches[1]).unwrap());
+
+        // Index covering v2's output pins v2, not v1.
+        let idx_c = index_meta("c", 15, &[10]);
+        assert!(is_index_remap_caught_up(&v1, &idx_c, &reaches[0]).unwrap());
+        assert!(!is_index_remap_caught_up(&v2, &idx_c, &reaches[1]).unwrap());
+    }
+
+    #[test]
+    fn test_reuse_version_reaches_follows_group_closure_and_order() {
+        let v1 = reuse_version(10, &[1, 2], &[3]);
+        // Two groups in v2: only [3, 4] -> [5] connects to v1's output [3].
+        let v2 = FragReuseVersion {
+            dataset_version: 20,
+            groups: vec![reuse_group(&[3, 4], &[5]), reuse_group(&[10, 11], &[12])],
+        };
+        let v3 = reuse_version(30, &[5], &[6]);
+
+        // Unsorted input order must still follow dataset_version order and
+        // return overlap results aligned with input indices.
+        let versions = [v3, v1.clone(), v2.clone()];
+        let reaches = reference_version_reaches(&versions);
+        let reach_index = ReuseVersionReachIndex::new(versions.iter());
+        assert_eq!(reaches[0], RoaringBitmap::from_iter([5, 6]));
+        assert_eq!(reaches[1], RoaringBitmap::from_iter([1, 2, 3, 5, 6]));
+        assert_eq!(
+            reaches[2],
+            RoaringBitmap::from_iter([3, 4, 5, 6, 10, 11, 12])
+        );
+        for probe in [1u32, 2, 3, 4, 5, 6, 10, 12, 99] {
+            let bitmap = RoaringBitmap::from_iter([probe]);
+            let expected: Vec<bool> = reaches.iter().map(|r| !r.is_disjoint(&bitmap)).collect();
+            assert_eq!(reach_index.versions_overlapping_bitmap(&bitmap), expected);
+        }
+
+        // Stale index advanced along v1 -> v2 -> v3 onto [6] is still behind v1.
+        let stale = index_meta("stale", 5, &[6]);
+        assert!(!is_index_remap_caught_up(&v1, &stale, &reaches[1]).unwrap());
+
+        // Stale index on unrelated group's output [12] is disjoint from v1's reach.
+        let unrelated = index_meta("unrelated", 5, &[12]);
+        assert!(is_index_remap_caught_up(&v1, &unrelated, &reaches[1]).unwrap());
+        assert!(!is_index_remap_caught_up(&v2, &unrelated, &reaches[2]).unwrap());
+    }
+
+    #[test]
+    fn test_tagged_retention_legacy_branch_uses_per_version_reach() {
+        let v1 = reuse_version(10, &[4, 5], &[6]);
+        let v2 = reuse_version(20, &[8, 9], &[10]);
+        let elements = vec![
+            TrimElement {
+                raw: Vec::new(),
+                record: TrimRecord::LegacyVersion(v1),
+            },
+            TrimElement {
+                raw: Vec::new(),
+                record: TrimRecord::LegacyVersion(v2),
+            },
+        ];
+        // `f` still pins v1; `a` was rebuilt after v1 over [6]. Neither touches v2.
+        let indices = vec![index_meta("a", 15, &[6]), index_meta("f", 5, &[6])];
+        let live: RoaringBitmap = [6, 10].into_iter().collect();
+
+        let retained = compute_tagged_retention(&elements, &indices, &live, |_| true);
+        assert_eq!(retained, vec![true, false]);
+    }
+
+    #[rstest::rstest]
+    #[case::same_stamp_preserves_input_order(
+        vec![reuse_version(10, &[1], &[2]), reuse_version(10, &[2], &[3])],
+        vec![vec![1, 2, 3], vec![2, 3]],
+    )]
+    #[case::same_stamp_does_not_flow_backwards(
+        vec![reuse_version(10, &[2], &[3]), reuse_version(10, &[1], &[2])],
+        vec![vec![2, 3], vec![1, 2]],
+    )]
+    #[case::whole_fragment_removal_does_not_propagate(
+        vec![reuse_version(10, &[7], &[]), reuse_version(20, &[7], &[8])],
+        vec![vec![7], vec![7, 8]],
+    )]
+    #[case::u32_max_and_overflow_id_do_not_alias(
+        vec![
+            reuse_version(10, &[u64::from(u32::MAX)], &[u64::from(u32::MAX) + 1]),
+            reuse_version(20, &[0], &[99]),
+        ],
+        vec![vec![u32::MAX], vec![0, 99]],
+    )]
+    fn test_reuse_version_reaches_boundaries(
+        #[case] versions: Vec<FragReuseVersion>,
+        #[case] expected: Vec<Vec<u32>>,
+    ) {
+        let reaches = reference_version_reaches(&versions);
+        let expected: Vec<RoaringBitmap> = expected
+            .into_iter()
+            .map(|ids| ids.into_iter().collect())
+            .collect();
+        assert_eq!(reaches, expected);
+
+        let reach_index = ReuseVersionReachIndex::new(versions.iter());
+        let mut probes: Vec<u32> = expected.iter().flat_map(|b| b.iter()).collect();
+        probes.extend([0, 999]);
+        for probe in probes {
+            let bitmap = RoaringBitmap::from_iter([probe]);
+            let want: Vec<bool> = expected.iter().map(|r| !r.is_disjoint(&bitmap)).collect();
+            assert_eq!(reach_index.versions_overlapping_bitmap(&bitmap), want);
+        }
+    }
+
+    #[test]
+    fn test_compute_v0_retention_preserves_downstream_hops_and_drops_disjoint() {
+        let v1 = reuse_version(10, &[1, 2], &[3]);
+        let v2 = reuse_version(20, &[3], &[4]);
+        let v3 = reuse_version(30, &[8, 9], &[10]);
+
+        // Index committed from a pre-v1 snapshot still holding raw {1, 2}:
+        // v1 is seeded directly, v2 is retained by forward closure, disjoint v3 is dropped.
+        let stale_raw = index_meta("stale_raw", 5, &[1, 2]);
+        assert_eq!(
+            compute_v0_retention(&[v1.clone(), v2.clone(), v3.clone()], &[stale_raw]),
+            vec![true, true, false]
+        );
+
+        // Index rebuilt after v1 over [3] needs v2 (stamp 20 >= 15) but neither v1 nor disjoint v3.
+        let rebuilt_after_v1 = index_meta("rebuilt", 15, &[3]);
+        assert_eq!(
+            compute_v0_retention(&[v1.clone(), v2.clone(), v3.clone()], &[rebuilt_after_v1]),
+            vec![false, true, false]
+        );
+
+        // Unsorted input order still propagates forward in dataset_version order and
+        // returns retention aligned with input positions.
+        let stale_raw_unsorted = index_meta("stale_raw", 5, &[1, 2]);
+        assert_eq!(
+            compute_v0_retention(&[v3, v2, v1], &[stale_raw_unsorted]),
+            vec![false, true, true]
+        );
+    }
+
+    #[test]
+    fn test_reach_index_avoids_quadratic_work_on_disjoint_and_chained_histories() {
+        // 2,000 disjoint single-group versions: boolean propagation visits every
+        // group once with zero downstream edges.
+        const DISJOINT: usize = 2_000;
+        let disjoint: Vec<FragReuseVersion> = (0..DISJOINT)
+            .map(|i| {
+                let base = (i as u64) * 2;
+                reuse_version(i as u64 + 1, &[base], &[base + 1])
+            })
+            .collect();
+        let disjoint_index = ReuseVersionReachIndex::new(disjoint.iter());
+        let (hits, visited, edges) =
+            disjoint_index.versions_overlapping_bitmap_with_work(&RoaringBitmap::from_iter([1]));
+        assert_eq!(visited, DISJOINT);
+        assert_eq!(edges, 0);
+        assert!(hits[0]);
+        assert!(hits[1..].iter().all(|&hit| !hit));
+
+        // A 500-hop linear chain alongside 1,000 unrelated disjoint versions:
+        // boolean propagation visits every group once and traverses only the
+        // 499 chain edges.
+        const HOPS: usize = 500;
+        let mut mixed: Vec<FragReuseVersion> = (0..HOPS)
+            .map(|i| reuse_version(i as u64 + 1, &[i as u64], &[i as u64 + 1]))
+            .collect();
+        for i in 0..1_000usize {
+            let base = 100_000 + (i as u64) * 2;
+            mixed.push(reuse_version((HOPS + i + 1) as u64, &[base], &[base + 1]));
+        }
+        let mixed_index = ReuseVersionReachIndex::new(mixed.iter());
+        let (mixed_hits, mixed_visited, mixed_edges) = mixed_index
+            .versions_overlapping_bitmap_with_work(&RoaringBitmap::from_iter([HOPS as u32]));
+        assert_eq!(mixed_visited, mixed.len());
+        assert_eq!(mixed_edges, HOPS - 1);
+        assert!(mixed_hits[..HOPS].iter().all(|&hit| hit));
+        assert!(mixed_hits[HOPS..].iter().all(|&hit| !hit));
+
+        // Multi-container chain (every hop in its own Roaring container):
+        // boolean reach propagation evaluates every version in O(V + E)
+        // without materializing per-version suffix bitmaps.
+        const MULTI_HOPS: usize = 500;
+        let multi_chain: Vec<FragReuseVersion> = (0..MULTI_HOPS)
+            .map(|i| {
+                let src = ((i as u64) + 1) * 100_000;
+                let dst = ((i as u64) + 2) * 100_000;
+                reuse_version(i as u64 + 1, &[src], &[dst])
+            })
+            .collect();
+        let multi_index = ReuseVersionReachIndex::new(multi_chain.iter());
+        let leaf_bitmap = RoaringBitmap::from_iter([((MULTI_HOPS as u32) + 1) * 100_000]);
+        let (overlaps, prop_groups, prop_edges) =
+            multi_index.versions_overlapping_bitmap_with_work(&leaf_bitmap);
+        assert_eq!(prop_groups, MULTI_HOPS);
+        assert_eq!(prop_edges, MULTI_HOPS - 1);
+        assert!(overlaps.iter().all(|&hit| hit));
+        let stale_leaf = index_meta("stale_leaf", 0, &[((MULTI_HOPS as u32) + 1) * 100_000]);
+        assert_eq!(
+            compute_v0_retention(&multi_chain, &[stale_leaf]),
+            vec![true; MULTI_HOPS]
+        );
+    }
+
+    #[test]
+    fn test_overflow_old_frag_id_does_not_alias_in_postdate_check() {
+        // Output fragment 0 prevents the disjoint shortcut from firing for an
+        // index covering {0}; the out-of-range old_frag `u32::MAX + 1` must
+        // not truncate to 0 and trigger a spurious partial-group InvalidInput.
+        let version = reuse_version(10, &[u64::from(u32::MAX) + 1, 7], &[0]);
+        let reach = &reference_version_reaches(std::slice::from_ref(&version))[0];
+        let post_index = index_meta("post", 11, &[0]);
+
+        assert!(is_index_remap_caught_up(&version, &post_index, reach).unwrap());
+        assert_eq!(compute_v0_retention(&[version], &[post_index]), vec![false]);
+    }
+
+    #[test]
+    fn test_compute_v0_retention_straddled_version_retains_downstream_and_drops_disjoint() {
+        let v1 = reuse_version(10, &[1], &[2]);
+        let v2 = reuse_version(20, &[2, 3], &[4]);
+        let v3 = reuse_version(30, &[4], &[5]);
+        let v4 = reuse_version(40, &[8], &[9]);
+        // Post-v2 index straddles v2's old_frags [2, 3] (covers only [2]),
+        // causing `is_index_remap_caught_up` on v2 to return `InvalidInput`.
+        let straddling = index_meta("straddling", 25, &[2]);
+
+        // Straddled v2 is retained on its own and forward closure retains
+        // downstream v3, while caught-up v1 and disjoint v4 are dropped.
+        assert_eq!(
+            compute_v0_retention(
+                &[v1.clone(), v2.clone(), v3.clone(), v4.clone()],
+                std::slice::from_ref(&straddling),
+            ),
+            vec![false, true, true, false]
+        );
+
+        // When a stale index also pins v1 on raw [1], v1..=v3 are retained
+        // while disjoint v4 still drops.
+        let stale_raw = index_meta("stale_raw", 5, &[1]);
+        assert_eq!(
+            compute_v0_retention(&[v1, v2, v3, v4], &[straddling, stale_raw]),
+            vec![true, true, true, false]
+        );
+    }
+
+    #[test]
+    fn straddling_legacy_version_is_retained_with_downstream_transition() {
+        let legacy = FragReuseVersion {
+            dataset_version: 5,
+            groups: vec![
+                FragReuseGroup {
+                    changed_row_addrs: Vec::new(),
+                    old_frags: vec![frag_digest(1), frag_digest(2)],
+                    new_frags: vec![frag_digest(10)],
+                },
+                FragReuseGroup {
+                    changed_row_addrs: Vec::new(),
+                    old_frags: vec![frag_digest(3)],
+                    new_frags: vec![frag_digest(11)],
+                },
+            ],
+        };
+        let downstream = pb_fri::Transition {
+            sources: vec![pb_frag_digest(11)],
+            destinations: vec![pb_frag_digest(21)],
+            mapping: None,
+        };
+        let elements = vec![
+            TrimElement {
+                raw: Vec::new(),
+                record: TrimRecord::LegacyVersion(legacy.clone()),
+            },
+            TrimElement {
+                raw: Vec::new(),
+                record: TrimRecord::Transition(downstream),
+            },
+        ];
+        let live_fragments: RoaringBitmap = [10u32, 21u32].into_iter().collect();
+
+        // Covers only fragment 1 of Group A's [1, 2] rewrite at a newer dataset version,
+        // so it straddles without touching Group B's source 3.
+        let straddling = user_index("i_idx", 6, &[1]);
+        let chain = reuse_chain_frag_bitmap(std::slice::from_ref(&legacy));
+        assert!(matches!(
+            is_index_remap_caught_up(&legacy, &straddling, &chain),
+            Err(Error::InvalidInput { .. })
+        ));
+        assert_eq!(
+            compute_tagged_retention(&elements, &[straddling], &live_fragments, |_| true),
+            vec![true, true]
+        );
+
+        let caught_up = user_index("i_idx", 6, &[10, 21]);
+        assert!(matches!(
+            is_index_remap_caught_up(&legacy, &caught_up, &chain),
+            Ok(true)
+        ));
+        assert_eq!(
+            compute_tagged_retention(&elements, &[caught_up], &live_fragments, |_| true),
+            vec![false, false]
         );
     }
 }

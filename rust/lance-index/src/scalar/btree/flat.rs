@@ -394,14 +394,22 @@ impl DeepSizeOf for FlatIndex {
 impl FlatIndex {
     #[instrument(name = "FlatIndex::try_new", level = "debug", skip_all)]
     pub fn try_new(data: RecordBatch) -> Result<Self> {
+        Self::try_new_with_sorted_search(data, true)
+    }
+
+    pub(super) fn from_remapped_batch(data: RecordBatch) -> Result<Self> {
+        Self::try_new_with_sorted_search(data, false)
+    }
+
+    fn try_new_with_sorted_search(data: RecordBatch, allow_sorted_search: bool) -> Result<Self> {
         let ids = data.column(IDS_COL_IDX).as_primitive::<UInt64Type>();
         if let Some(ids_order) = classify_sorted_ids(ids.values()) {
             // Row ids are already sorted: skip sorting/copying the batch and check
             // whether `values` is also value-sorted for O(log N) binary search.
             let values = data.column(VALUES_COL_IDX);
             let null_count = values.null_count();
-            let is_value_sorted =
-                sorted_col::try_is_sorted_asc_nulls_first(values.as_ref(), null_count)
+            let is_value_sorted = allow_sorted_search
+                && sorted_col::try_is_sorted_asc_nulls_first(values.as_ref(), null_count)
                     .unwrap_or(false);
             return Ok(Self {
                 data: Arc::new(data),
@@ -418,15 +426,9 @@ impl FlatIndex {
         // remains sorted for cheap `RowAddrTreeMap::from_sorted_runs` assembly.
         let row_order = sort_to_indices(data.column(IDS_COL_IDX), None, None)?;
         let data = data.take(&row_order)?;
-        let ids_order = classify_sorted_ids(
-            data.column(IDS_COL_IDX)
-                .as_primitive::<UInt64Type>()
-                .values(),
-        )
-        .unwrap_or(IdsOrder::Sorted);
         Ok(Self {
             data: Arc::new(data),
-            ids_order,
+            ids_order: IdsOrder::Sorted,
             is_value_sorted: false,
             null_prefix_len: 0,
             lookup_order: Mutex::new(LookupOrder::Source(row_order)),
@@ -904,8 +906,10 @@ impl CacheCodecImpl for FlatIndex {
     where
         Self: Sized,
     {
+        // The IPC stores address order and carries no evidence that the page
+        // already had that order on disk.
         let batch = r.read_ipc()?;
-        Self::try_new(batch)
+        Self::try_new_with_sorted_search(batch, false)
     }
 }
 
@@ -1198,6 +1202,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[rstest]
+    #[case::sorted([0, 1, 1_u64 << 32, (1_u64 << 32) + 1], true)]
+    #[case::shuffled([1_u64 << 32, 0, (1_u64 << 32) + 1, 1], false)]
+    fn test_sorted_search_uses_original_id_order(#[case] ids: [u64; 4], #[case] sorted: bool) {
+        let batch = record_batch!(
+            (BTREE_VALUES_COLUMN, Int32, [10, 10, 20, 20]),
+            (BTREE_IDS_COLUMN, UInt64, ids.to_vec())
+        )
+        .unwrap();
+        let page = FlatIndex::try_new(batch.clone()).unwrap();
+        assert_eq!(page.is_value_sorted, sorted);
+        assert_eq!(
+            page.ids().values().as_ref(),
+            &[0, 1, 1_u64 << 32, (1_u64 << 32) + 1]
+        );
+        if sorted {
+            assert!(Arc::ptr_eq(page.values(), &batch[BTREE_VALUES_COLUMN]));
+        }
+
+        let query = SargableQuery::Equals(ScalarValue::Int32(Some(10)));
+        let expected = NullableRowAddrSet::new(
+            RowAddrTreeMap::from_iter(ids[..2].iter().copied()),
+            RowAddrTreeMap::new(),
+        );
+        assert_eq!(
+            page.search(&query, true, &NoOpMetricsCollector).unwrap(),
+            expected
+        );
+
+        let mut bytes = Vec::new();
+        page.serialize(&mut CacheEntryWriter::new(&mut bytes))
+            .unwrap();
+        let bytes = bytes::Bytes::from(bytes);
+        let cached = FlatIndex::deserialize(&mut CacheEntryReader::new(
+            &bytes,
+            0,
+            FlatIndex::CURRENT_VERSION,
+        ))
+        .unwrap();
+        assert!(!cached.is_value_sorted);
+        assert_eq!(
+            cached.search(&query, true, &NoOpMetricsCollector).unwrap(),
+            expected
+        );
     }
 
     #[tokio::test]

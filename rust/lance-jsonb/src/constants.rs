@@ -5,6 +5,21 @@
 
 // JSON text constants
 pub const UNICODE_LEN: usize = 4;
+/// The greatest number of parentheses that may enclose one JSONPath
+/// expression. Every recursive rule of the grammar (`(expr)`, `? (expr)`,
+/// `exists(...)`) consumes a `(`, so this bounds the parser's recursion; the
+/// parser uses much more stack per level than data traversal does.
+pub const MAX_JSON_PATH_DEPTH: usize = 64;
+
+/// The greatest number of `&&` and `||` operators in one JSONPath
+/// expression. Each one adds a level to the parsed tree, and dropping that
+/// tree recurses. Unquoted field names may contain `&`, so only the parser
+/// can tell an operator from part of a name such as `$.a&&b`.
+pub const MAX_JSON_PATH_LOGICAL_OPERATORS: usize = 256;
+
+/// The most hex digits a braced escape `\u{X}` may hold: a code point has
+/// at most six.
+pub const MAX_UNICODE_ESCAPE_DIGITS: usize = 6;
 
 // JSON text escape characters constants
 pub const BS: char = '\x5C'; // \\ Backslash

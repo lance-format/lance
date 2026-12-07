@@ -209,6 +209,12 @@ pub async fn rewrite_files_binary_copy(
         Some(hook) => hook.index_rows_per_zone(dataset).await?,
         None => Default::default(),
     };
+    let unindexed_rows_per_zone =
+        lance_table::feature_flags::ZoneWriteSeedsConfig::from_config(&dataset.manifest.config)
+            .map_or(
+                lance_table::format::index_seed::ROWS_PER_ZONE_DEFAULT,
+                |config| config.rows_per_zone,
+            );
 
     // Visit each fragment and all of its data files (a fragment may contain multiple files)
     for frag in fragments.iter() {
@@ -416,7 +422,7 @@ pub async fn rewrite_files_binary_copy(
             total_rows_in_current += file_meta.num_rows;
             if total_rows_in_current >= max_rows_per_file {
                 let output_seeds = if carry_v1_seeds {
-                    seed_acc.finish(&schema, &index_rows_per_zone)?
+                    seed_acc.finish(&schema, &index_rows_per_zone, unindexed_rows_per_zone)?
                 } else {
                     seed_acc.clear();
                     Vec::new()
@@ -454,7 +460,7 @@ pub async fn rewrite_files_binary_copy(
         init_writer_if_necessary(dataset, version, &mut current_writer, &mut current_filename)
             .await?;
         let output_seeds = if carry_v1_seeds {
-            seed_acc.finish(&schema, &index_rows_per_zone)?
+            seed_acc.finish(&schema, &index_rows_per_zone, unindexed_rows_per_zone)?
         } else {
             seed_acc.clear();
             Vec::new()

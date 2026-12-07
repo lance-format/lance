@@ -145,6 +145,45 @@ def test_create_scalar_index_rejects_invalid_uuid(tmp_path):
         dataset.merge_index_metadata("also-not-a-uuid", index_type="BTREE")
 
 
+def test_create_scalar_index_type_errors(tmp_path):
+    schema = pa.schema(
+        [
+            pa.field("vec", pa.list_(pa.float32(), 1)),
+            pa.field("plain_binary", pa.large_binary()),
+            pa.field("tagged_binary", pa.large_binary(), metadata={"k": "v"}),
+        ]
+    )
+    data = pa.table(
+        [
+            pa.array([[1.0], [2.0]], pa.list_(pa.float32(), 1)),
+            pa.array([b"a", b"b"], pa.large_binary()),
+            pa.array([b"a", b"b"], pa.large_binary()),
+        ],
+        schema=schema,
+    )
+    dataset = lance.write_dataset(data, tmp_path / "ds")
+
+    with pytest.raises(NotImplementedError) as exc_info:
+        dataset.create_scalar_index("vec", "BOGUS")
+    assert exc_info.value.args == (
+        'Only "BTREE", "BITMAP", "NGRAM", "ZONEMAP", "LABEL_LIST", "INVERTED", '
+        '"BLOOMFILTER", "RTREE", "MINHASHLSH" or "FM" are supported for scalar '
+        "columns.  Received BOGUS",
+    )
+
+    with pytest.raises(TypeError) as exc_info:
+        dataset.create_scalar_index("vec", "BTREE")
+    assert exc_info.value.args == (
+        "BTREE/BITMAP index column vec must be int, float, bool, str, large_str, "
+        "binary, large_binary, decimal, fixed-size-binary, or temporal",
+    )
+
+    # large_binary is only accepted for INVERTED when it is lance.json
+    for column in ["plain_binary", "tagged_binary"]:
+        with pytest.raises(TypeError, match="INVERTED index column .* must be string"):
+            dataset.create_scalar_index(column, "INVERTED")
+
+
 @pytest.fixture
 def btree_comparison_datasets(tmp_path):
     """Setup datasets for B-tree comparison tests"""
@@ -7649,7 +7688,9 @@ def test_ordered_index_read_serves_order_by_limit(tmp_path, options):
 
 def test_ordered_index_rejects_unknown_mode(tmp_path):
     dataset = lance.write_dataset(pa.table({"ts": pa.array([2, 1])}), tmp_path)
-    expected = "unknown ordered_index mode 'sorted', expected one of: off, auto"
+    expected = (
+        "unknown ordered_index mode 'sorted', expected one of: off, auto, required"
+    )
     with pytest.raises(ValueError, match=expected):
         dataset.scanner(order_by=["ts"], limit=1, ordered_index="sorted")
 
@@ -7666,6 +7707,37 @@ def test_ordered_index_read_honors_batch_size(tmp_path):
     batches = list(dataset.to_batches(**options))
     assert all(batch.num_rows <= 2 for batch in batches), [b.num_rows for b in batches]
     assert pa.Table.from_batches(batches)["ts"].to_pylist() == list(range(16))
+
+
+@pytest.fixture
+def ts_index_dataset(tmp_path):
+    table = pa.table({"ts": pa.array(range(59, -1, -1), pa.int32())})
+    dataset = lance.write_dataset(table, tmp_path, max_rows_per_file=20)
+    dataset.create_scalar_index("ts", "BTREE", name="ts_idx")
+    return dataset
+
+
+def test_ordered_index_required_without_limit(ts_index_dataset):
+    reason = (
+        "OrderedIndexScan declined: the scan has no limit, so an ordered index read "
+        "of column 'ts' could not stop early"
+    )
+    with pytest.raises(ValueError, match=re.escape(reason)):
+        ts_index_dataset.to_table(order_by=["ts"], ordered_index="required")
+    required = ts_index_dataset.scanner(order_by=["ts"], ordered_index="required")
+    with pytest.raises(ValueError, match=re.escape(reason)):
+        required.explain_plan(verbose=True)
+    plan = ts_index_dataset.scanner(order_by=["ts"]).explain_plan(verbose=True)
+    assert plan.endswith(reason + "\n") and "SortExec" in plan, plan
+
+
+def test_ordered_index_required_reads_the_index(ts_index_dataset):
+    scanner = ts_index_dataset.scanner(
+        order_by=["ts"], limit=10, ordered_index="required"
+    )
+    plan = scanner.explain_plan(verbose=True)
+    assert "OrderedIndexScan: index=ts_idx" in plan and "declined" not in plan, plan
+    assert scanner.to_table()["ts"].to_pylist() == list(range(10))
 
 
 @pytest.mark.parametrize("second_size", [64, 16_384], ids=["equal", "different"])
@@ -8011,3 +8083,21 @@ def test_index_scan_statistics_ngram_postings(tmp_path, stable_row_ids):
         0,
         "ngram_posting",
     )
+
+
+@pytest.mark.skipif(
+    not hasattr(pa, "decimal32"), reason="pyarrow before 19 has no decimal32"
+)
+@pytest.mark.parametrize("index_type", ["BTREE", "BITMAP", "ZONEMAP"])
+@pytest.mark.parametrize("width", [32, 64])
+def test_decimal32_and_decimal64_scalar_index(tmp_path, index_type, width):
+    data_type = pa.decimal32(9, 2) if width == 32 else pa.decimal64(18, 2)
+    values = pa.array([Decimal("1.00"), Decimal("-2.00"), None], data_type)
+    ds = lance.write_dataset(
+        pa.table({"value": values}), tmp_path, data_storage_version="2.3"
+    )
+    ds.create_scalar_index("value", index_type)
+
+    scanner = ds.scanner(filter="value = -2")
+    assert "ScalarIndexQuery" in scanner.explain_plan()
+    assert scanner.to_table()["value"].to_pylist() == [Decimal("-2.00")]

@@ -189,31 +189,46 @@ fn u32_bits(value: u32) -> usize {
     (32 - value.leading_zeros()) as usize
 }
 
-#[inline]
-fn varint_u32_len(value: u32) -> usize {
-    u32_bits(value).max(1).div_ceil(7)
-}
-
 fn compress_pfor_block_with<P: BitPacker>(
     data: &[u32],
     buffer: &mut [u8],
     builder: &mut impl Write,
 ) -> Result<()> {
     debug_assert_eq!(data.len(), P::BLOCK_LEN);
-    let max_bits = data.iter().map(|&v| u32_bits(v)).max().unwrap_or(0);
+    // Build a 33-bucket bit-width histogram in a single pass instead of
+    // rescanning all 256 values for every candidate width.
+    let mut bit_hist = [0u16; 33];
+    let mut max_bits = 0usize;
+    for &value in data {
+        let bits = u32_bits(value);
+        bit_hist[bits] += 1;
+        if bits > max_bits {
+            max_bits = bits;
+        }
+    }
+
     let mut best_width = max_bits;
     let mut best_cost = P::BLOCK_LEN * max_bits / 8;
+    let mut exceptions = 0usize;
     for width in (0..max_bits).rev() {
-        let mut exceptions = 0usize;
-        let mut exception_bytes = 0usize;
-        for &value in data {
-            if u32_bits(value) > width {
-                exceptions += 1;
-                exception_bytes += 1 + varint_u32_len(value >> width);
-            }
-        }
+        exceptions += bit_hist[width + 1] as usize;
         if exceptions > PFOR_MAX_EXCEPTIONS {
             break;
+        }
+        // Compute exact varint exception bytes from the histogram of values
+        // with bit-width > width: a value with `b` bits shifted right by
+        // `width` has `b - width` bits, needing `ceil((b - width) / 7)` bytes.
+        let mut exception_bytes = exceptions; // 1 index byte per exception
+        for (b, &count) in bit_hist
+            .iter()
+            .enumerate()
+            .take(max_bits + 1)
+            .skip(width + 1)
+        {
+            if count > 0 {
+                let shifted_bits = b - width;
+                exception_bytes += (count as usize) * shifted_bits.div_ceil(7);
+            }
         }
         let cost = P::BLOCK_LEN * width / 8 + exception_bytes;
         if cost < best_cost {
@@ -228,13 +243,27 @@ fn compress_pfor_block_with<P: BitPacker>(
         (1u32 << best_width) - 1
     };
     let mut body = [0u32; MAX_POSTING_BLOCK_SIZE];
-    let mut exception_buf = Vec::new();
+    // At most PFOR_MAX_EXCEPTIONS entries, each 1 index byte + up to 5 varint bytes.
+    let mut exception_buf = [0u8; PFOR_MAX_EXCEPTIONS * 6];
+    let mut exception_len = 0usize;
     let mut exception_count = 0u8;
     for (index, &value) in data.iter().enumerate() {
         body[index] = value & mask;
         if u32_bits(value) > best_width {
-            exception_buf.push(index as u8);
-            encode_varint_u32(&mut exception_buf, value >> best_width);
+            exception_buf[exception_len] = index as u8;
+            exception_len += 1;
+            let mut v = value >> best_width;
+            loop {
+                let byte = (v & 0x7f) as u8;
+                v >>= 7;
+                if v == 0 {
+                    exception_buf[exception_len] = byte;
+                    exception_len += 1;
+                    break;
+                }
+                exception_buf[exception_len] = byte | 0x80;
+                exception_len += 1;
+            }
             exception_count += 1;
         }
     }
@@ -242,30 +271,26 @@ fn compress_pfor_block_with<P: BitPacker>(
     let num_bytes = compressor.compress(&body[..P::BLOCK_LEN], buffer, best_width as u8);
     let _ = builder.write(&[best_width as u8, exception_count])?;
     let _ = builder.write(&buffer[..num_bytes])?;
-    let _ = builder.write(&exception_buf)?;
+    let _ = builder.write(&exception_buf[..exception_len])?;
     Ok(())
 }
 
-fn decompress_pfor_block_with<P: BitPacker>(
-    block: &[u8],
-    buffer: &mut [u32],
-    res: &mut Vec<u32>,
-) -> usize {
-    debug_assert!(buffer.len() >= P::BLOCK_LEN);
-    let buffer = &mut buffer[..P::BLOCK_LEN];
+fn decompress_pfor_block_with<P: BitPacker>(block: &[u8], res: &mut Vec<u32>) -> usize {
+    let start = res.len();
+    res.resize(start + P::BLOCK_LEN, 0);
+    let out = &mut res[start..start + P::BLOCK_LEN];
     let width = block[0];
     let exception_count = block[1] as usize;
     let compressor = P::new();
-    let num_bytes = compressor.decompress(&block[2..], buffer, width);
+    let num_bytes = compressor.decompress(&block[2..], out, width);
     let mut offset = 2 + num_bytes;
     for _ in 0..exception_count {
         let index = block[offset] as usize;
         offset += 1;
         let high = decode_varint_u32(block, &mut offset)
             .expect("pfor exception high bits should be a valid varint");
-        buffer[index] |= high << width;
+        out[index] |= high << width;
     }
-    res.extend_from_slice(buffer);
     offset
 }
 
@@ -1188,48 +1213,51 @@ pub fn decompress_posting_block(
     decompress_posting_block_frequencies(block, frequency_offset, buffer, frequencies, block_size);
 }
 
-/// Decode only the document-id stream of a full posting block and return the
-/// byte offset at which the frequency stream starts.
-pub(super) fn decompress_posting_block_doc_ids(
+/// Decode only the document-id stream of a full posting block directly into
+/// `doc_ids` and return the byte offset at which the frequency stream starts.
+pub(super) fn decompress_posting_block_doc_ids_direct(
     block: &[u8],
-    buffer: &mut [u32],
     doc_ids: &mut Vec<u32>,
     block_size: usize,
 ) -> usize {
     debug_assert!(validate_block_size(block_size).is_ok());
-    debug_assert!(buffer.len() >= block_size);
     let prefix_len = posting_block_score_prefix_len(block_size);
     let payload = &block[prefix_len..];
     prefix_len
         + match block_size {
-            BitPacker4x::BLOCK_LEN => {
-                decompress_sorted_block_with::<BitPacker4x>(payload, buffer, doc_ids)
-            }
-            BitPacker8x::BLOCK_LEN => {
-                decompress_sorted_block_with::<BitPacker8x>(payload, buffer, doc_ids)
-            }
+            BitPacker4x::BLOCK_LEN => decompress_sorted_block_with::<BitPacker4x>(payload, doc_ids),
+            BitPacker8x::BLOCK_LEN => decompress_sorted_block_with::<BitPacker8x>(payload, doc_ids),
             _ => unreachable!("validated posting block size should be supported"),
         }
 }
 
-/// Decode the frequency stream of a full posting block from the offset
-/// returned by [`decompress_posting_block_doc_ids`].
-pub(super) fn decompress_posting_block_frequencies(
+/// Decode only the document-id stream of a full posting block and return the
+/// byte offset at which the frequency stream starts.
+pub(super) fn decompress_posting_block_doc_ids(
+    block: &[u8],
+    _buffer: &mut [u32],
+    doc_ids: &mut Vec<u32>,
+    block_size: usize,
+) -> usize {
+    decompress_posting_block_doc_ids_direct(block, doc_ids, block_size)
+}
+
+/// Decode the frequency stream of a full posting block directly into
+/// `frequencies` from the offset returned by [`decompress_posting_block_doc_ids_direct`].
+pub(super) fn decompress_posting_block_frequencies_direct(
     block: &[u8],
     frequency_offset: usize,
-    buffer: &mut [u32],
     frequencies: &mut Vec<u32>,
     block_size: usize,
 ) {
     debug_assert!(validate_block_size(block_size).is_ok());
-    debug_assert!(buffer.len() >= block_size);
     let frequency_block = &block[frequency_offset..];
     let num_bytes = match block_size {
         BitPacker4x::BLOCK_LEN => {
-            decompress_block_with::<BitPacker4x>(frequency_block, buffer, frequencies)
+            decompress_block_with::<BitPacker4x>(frequency_block, frequencies)
         }
         BitPacker8x::BLOCK_LEN => {
-            decompress_pfor_block_with::<BitPacker8x>(frequency_block, buffer, frequencies)
+            decompress_pfor_block_with::<BitPacker8x>(frequency_block, frequencies)
         }
         _ => unreachable!("validated posting block size should be supported"),
     };
@@ -1238,6 +1266,18 @@ pub(super) fn decompress_posting_block_frequencies(
         "posting block has {} trailing bytes after decoding",
         block.len().saturating_sub(frequency_offset + num_bytes)
     );
+}
+
+/// Decode the frequency stream of a full posting block from the offset
+/// returned by [`decompress_posting_block_doc_ids`].
+pub(super) fn decompress_posting_block_frequencies(
+    block: &[u8],
+    frequency_offset: usize,
+    _buffer: &mut [u32],
+    frequencies: &mut Vec<u32>,
+    block_size: usize,
+) {
+    decompress_posting_block_frequencies_direct(block, frequency_offset, frequencies, block_size)
 }
 
 pub fn decompress_posting_remainder(
@@ -1334,38 +1374,30 @@ pub fn decode_full_posting_block(
 
 pub fn decompress_sorted_block(
     block: &[u8],
-    buffer: &mut [u32; BLOCK_SIZE],
+    _buffer: &mut [u32; BLOCK_SIZE],
     res: &mut Vec<u32>,
 ) -> usize {
-    decompress_sorted_block_with::<BitPacker4x>(block, buffer, res)
+    decompress_sorted_block_with::<BitPacker4x>(block, res)
 }
 
-fn decompress_sorted_block_with<P: BitPacker>(
-    block: &[u8],
-    buffer: &mut [u32],
-    res: &mut Vec<u32>,
-) -> usize {
-    debug_assert!(buffer.len() >= P::BLOCK_LEN);
-    let buffer = &mut buffer[..P::BLOCK_LEN];
+fn decompress_sorted_block_with<P: BitPacker>(block: &[u8], res: &mut Vec<u32>) -> usize {
+    let start = res.len();
+    res.resize(start + P::BLOCK_LEN, 0);
+    let out = &mut res[start..start + P::BLOCK_LEN];
     let compressor = P::new();
     let initial = u32::from_le_bytes(block[0..4].try_into().unwrap());
     let num_bits = block[4];
-    let num_bytes = compressor.decompress_sorted(initial, &block[5..], buffer, num_bits);
-    res.extend_from_slice(&buffer[..]);
+    let num_bytes = compressor.decompress_sorted(initial, &block[5..], out, num_bits);
     5 + num_bytes
 }
 
-fn decompress_block_with<P: BitPacker>(
-    block: &[u8],
-    buffer: &mut [u32],
-    res: &mut Vec<u32>,
-) -> usize {
-    debug_assert!(buffer.len() >= P::BLOCK_LEN);
-    let buffer = &mut buffer[..P::BLOCK_LEN];
+fn decompress_block_with<P: BitPacker>(block: &[u8], res: &mut Vec<u32>) -> usize {
+    let start = res.len();
+    res.resize(start + P::BLOCK_LEN, 0);
+    let out = &mut res[start..start + P::BLOCK_LEN];
     let compressor = P::new();
     let num_bits = block[0];
-    let num_bytes = compressor.decompress(&block[1..], buffer, num_bits);
-    res.extend_from_slice(&buffer[..]);
+    let num_bytes = compressor.decompress(&block[1..], out, num_bits);
     1 + num_bytes
 }
 

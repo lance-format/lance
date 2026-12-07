@@ -11,6 +11,7 @@ use lance_core::utils::tracing::{IO_TYPE_LOAD_SCALAR_PART, TRACE_IO_EVENTS};
 use lance_core::{Error, Result};
 use lance_io::stream::RecordBatchStream;
 use rangemap::RangeInclusiveMap;
+use tokio::sync::{Mutex, OnceCell};
 use tracing::info;
 
 use super::{
@@ -127,10 +128,12 @@ pub(super) async fn read_ids_only_pages(
 /// callers reuse the initialized reader without acquiring a mutex.
 #[derive(Clone)]
 pub(super) struct LazyIndexReader {
-    index_reader: Arc<tokio::sync::OnceCell<Arc<dyn IndexReader>>>,
+    index_reader: Arc<ReaderCell>,
     store: Arc<dyn IndexStore>,
     ranges_to_files: Option<Arc<RangeInclusiveMap<u32, (String, u32)>>>,
 }
+
+type ReaderCell = OnceCell<Arc<dyn IndexReader>>;
 
 impl Debug for LazyIndexReader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -146,7 +149,7 @@ impl LazyIndexReader {
         ranges_to_files: Option<Arc<RangeInclusiveMap<u32, (String, u32)>>>,
     ) -> Self {
         Self {
-            index_reader: Arc::new(tokio::sync::OnceCell::new()),
+            index_reader: Arc::new(OnceCell::new()),
             store,
             ranges_to_files,
         }
@@ -173,9 +176,7 @@ impl LazyIndexReader {
 /// Index reader that dispatches global page numbers to their corresponding
 /// range-partitioned page files.
 struct LazyRangedIndexReader {
-    #[allow(clippy::type_complexity)]
-    readers:
-        Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Arc<dyn IndexReader>>>>>>,
+    readers: Arc<Mutex<HashMap<String, Arc<ReaderCell>>>>,
     store: Arc<dyn IndexStore>,
     ranges_to_files: Arc<RangeInclusiveMap<u32, (String, u32)>>,
 }
@@ -186,7 +187,7 @@ impl LazyRangedIndexReader {
         ranges_to_files: Arc<RangeInclusiveMap<u32, (String, u32)>>,
     ) -> Self {
         Self {
-            readers: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            readers: Arc::new(Mutex::new(HashMap::new())),
             store,
             ranges_to_files,
         }
@@ -197,7 +198,7 @@ impl LazyRangedIndexReader {
             let mut guard = self.readers.lock().await;
             guard
                 .entry(file_name.to_string())
-                .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
+                .or_insert_with(|| Arc::new(OnceCell::new()))
                 .clone()
         };
         let reader = reader_cell
@@ -217,7 +218,7 @@ impl LazyRangedIndexReader {
             ))
         })?;
         let reader = self.get_reader(page_file_name).await?;
-        Ok((reader.clone(), page_idx - *offset))
+        Ok((reader, page_idx - *offset))
     }
 }
 
@@ -249,7 +250,7 @@ impl IndexReader for LazyRangedIndexReader {
     ) -> Result<Vec<RecordBatch>> {
         // Keep each page's position in the request so the grouped reads can be
         // scattered back into the order the caller asked for.
-        let mut by_file: HashMap<String, (Vec<u64>, Vec<usize>)> = HashMap::new();
+        let mut by_file: HashMap<&str, (Vec<u64>, Vec<usize>)> = HashMap::new();
         for (position, page) in batch_numbers.iter().enumerate() {
             let page_idx = *page as u32;
             let (file_name, offset) = self.ranges_to_files.get(&page_idx).ok_or_else(|| {
@@ -258,7 +259,7 @@ impl IndexReader for LazyRangedIndexReader {
                     page_idx
                 ))
             })?;
-            let entry = by_file.entry(file_name.clone()).or_default();
+            let entry = by_file.entry(file_name).or_default();
             entry.0.push((page_idx - *offset) as u64);
             entry.1.push(position);
         }
@@ -266,17 +267,25 @@ impl IndexReader for LazyRangedIndexReader {
         let groups = by_file
             .into_iter()
             .map(|(file_name, (local_pages, positions))| async move {
-                let reader = self.get_reader(&file_name).await?;
+                let reader = self.get_reader(file_name).await?;
                 let batches = reader
                     .read_record_batches_projected(&local_pages, batch_size, projection)
                     .await?;
-                Result::Ok(positions.into_iter().zip(batches))
+                if batches.len() != positions.len() {
+                    return Err(Error::internal(format!(
+                        "index file {file_name} returned {} batches for {} requested pages",
+                        batches.len(),
+                        positions.len()
+                    )));
+                }
+                Ok(positions.into_iter().zip(batches))
             });
-        let groups = futures::future::try_join_all(groups).await?;
-
+        let mut groups = stream::iter(groups).buffer_unordered(self.store.io_parallelism().max(1));
         let mut results: Vec<Option<RecordBatch>> = vec![None; batch_numbers.len()];
-        for (position, batch) in groups.into_iter().flatten() {
-            results[position] = Some(batch);
+        while let Some(group) = groups.try_next().await? {
+            for (position, batch) in group {
+                results[position] = Some(batch);
+            }
         }
         results
             .into_iter()
@@ -354,12 +363,80 @@ impl IndexReader for LazyRangedIndexReader {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Bound;
     use std::sync::Arc;
 
-    use arrow_array::{ArrayRef, Int32Array, RecordBatch, UInt32Array};
+    use arrow_array::{ArrayRef, Int32Array, RecordBatch, UInt32Array, record_batch};
     use arrow_schema::{DataType, Field, Schema};
+    use datafusion_common::ScalarValue;
+    use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
+    use futures::stream;
+    use lance_core::{ROW_ADDR, cache::LanceCache, utils::address::RowAddress};
+    use lance_file::version::ConcreteFileVersion;
+    use lance_io::object_store::ObjectStore;
+    use lance_select::RowAddrTreeMap;
+    use object_store::path::Path;
 
-    use super::super::{BTreeLookup, Matches};
+    use super::super::{BTreeIndex, BTreeLookup, Matches, train_btree_index};
+    use crate::metrics::LocalMetricsCollector;
+    use crate::scalar::{SargableQuery, ScalarIndex, SearchResult, lance_format::LanceIndexStore};
+
+    #[tokio::test]
+    async fn test_null_heavy_range_reads_projected_pages() {
+        let store = Arc::new(LanceIndexStore::with_format_version(
+            Arc::new(ObjectStore::memory()),
+            Path::default(),
+            Arc::new(LanceCache::no_cache()),
+            ConcreteFileVersion::V2_2,
+        ));
+        // Eight all-null pages, one mixed page, and a run of fully covered
+        // pages between two pages that still need predicate evaluation.
+        let null_count = 8 * 16 + 3;
+        let values = std::iter::repeat_n(None, null_count as usize)
+            .chain((0..140).map(|key| Some(format!("{key:03}"))))
+            .collect::<Vec<_>>();
+        let address = |row| u64::from(RowAddress::new_from_parts(row % 3, row / 3));
+        let ids = (0..null_count + 140).map(address).collect::<Vec<_>>();
+        let batch = record_batch!(("value", Utf8, values), (ROW_ADDR, UInt64, ids)).unwrap();
+        let input = Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            stream::iter([Ok(batch)]),
+        ));
+        train_btree_index(input, store.as_ref(), 16, None, None)
+            .await
+            .unwrap();
+
+        let cache = LanceCache::no_cache();
+        let index = BTreeIndex::load(store, None, &cache, true).await.unwrap();
+        let query = SargableQuery::Range(
+            Bound::Included(ScalarValue::Utf8(Some("010".into()))),
+            Bound::Excluded(ScalarValue::Utf8(Some("130".into()))),
+        );
+        let metrics = LocalMetricsCollector::default();
+        let SearchResult::Exact(result) = index.search(&query, &metrics).await.unwrap() else {
+            panic!("BTree must return an exact result");
+        };
+        assert_eq!(
+            result.selected_rows(),
+            &RowAddrTreeMap::from_iter((10..130).map(|key| address(null_count + key)))
+        );
+        assert_eq!(
+            result.null_rows(),
+            &RowAddrTreeMap::from_iter((0..null_count).map(address))
+        );
+        assert_eq!(
+            metrics.batch_reads(),
+            2,
+            "one projected read and one full read"
+        );
+
+        let reader = index.page_reader().get().await.unwrap();
+        let reused = index.page_reader().get().await.unwrap();
+        assert!(Arc::ptr_eq(&reader, &reused));
+        let rebound = index.with_io_buffer_size(1024 * 1024);
+        let rebound_reader = rebound.page_reader().get().await.unwrap();
+        assert!(!Arc::ptr_eq(&reader, &rebound_reader));
+    }
 
     #[test]
     fn test_page_has_no_nulls_and_split_ids_only_pages() {

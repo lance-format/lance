@@ -115,13 +115,48 @@ def test_compaction_data_cache_bytes_validation(tmp_path: Path, api):
         pa.table({"a": range(4)}), tmp_path / "dataset", max_rows_per_file=2
     )
     options = dict(target_rows_per_fragment=4, data_cache_bytes=-1)
-    with pytest.raises(OverflowError):
+    with pytest.raises(ValueError, match="data_cache_bytes is out of range: -1"):
         if api == "optimizer":
             dataset.optimize.compact_files(**options)
         elif api == "execute":
             Compaction.execute(dataset, options)
         else:
             Compaction.plan(dataset, options)
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        "target_rows_per_fragment",
+        "max_rows_per_group",
+        "max_bytes_per_file",
+        "min_bytes_per_file",
+        "num_threads",
+        "batch_size",
+        "max_source_fragments",
+    ],
+)
+@pytest.mark.parametrize("value", [-1, 2**128])
+def test_compaction_rejects_out_of_range_options(tmp_path: Path, option, value):
+    dataset = lance.write_dataset(
+        pa.table({"a": range(4)}), tmp_path / "dataset", max_rows_per_file=2
+    )
+    message = f"^{option} is out of range: {value}$"
+    with pytest.raises(ValueError, match=message):
+        dataset.optimize.compact_files(**{option: value})
+    with pytest.raises(ValueError, match=message):
+        Compaction.plan(dataset, {option: value})
+    # Options are checked even when there are no results to commit.
+    with pytest.raises(ValueError, match=message):
+        Compaction.commit(dataset, [], {option: value})
+
+
+def test_compaction_option_wrong_type_raises_type_error(tmp_path: Path):
+    dataset = lance.write_dataset(
+        pa.table({"a": range(4)}), tmp_path / "dataset", max_rows_per_file=2
+    )
+    with pytest.raises(TypeError):
+        Compaction.plan(dataset, {"num_threads": "invalid"})
 
 
 @pytest.mark.parametrize("mode", ["reencode", "try_binary_copy", "force_binary_copy"])
@@ -1530,7 +1565,7 @@ def test_min_bytes_per_file(tmp_path: Path, min_bytes):
     dataset.update_config({"lance.compaction.min_bytes_per_file": "1"})
     options = dict(max_bytes_per_file=1024 * 1024, min_bytes_per_file=min_bytes)
     if min_bytes is not None and (min_bytes <= 0 or min_bytes > 1024 * 1024):
-        error = OverflowError if min_bytes < 0 else OSError
+        error = ValueError if min_bytes < 0 else OSError
         with pytest.raises(error):
             Compaction.plan(dataset, options)
         with pytest.raises(error):
@@ -1952,3 +1987,72 @@ def test_compaction_while_the_handle_is_borrowed(tmp_path: Path):
     assert ds.version > version_before
     assert len(ds.get_fragments()) == 1
     assert sorted(ds.to_table()["a"].to_pylist()) == list(range(40))
+
+
+def test_cleanup_frag_reuse_index(tmp_path: Path):
+    base_dir = tmp_path / "dataset"
+    data = pa.table({"i": range(6_000), "val": range(6_000)})
+    dataset = lance.write_dataset(data, base_dir, max_rows_per_file=1_000)
+    dataset.create_scalar_index("i", "BTREE")
+    dataset.delete("i < 500")
+    dataset.optimize.compact_files(
+        target_rows_per_fragment=2_000, defer_index_remap=True, num_threads=1
+    )
+    assert dataset.stats.index_stats("__lance_frag_reuse")["num_versions"] == 1
+
+    # Before indices catch up, cleanup must retain the generation and be a no-op.
+    version_before_catchup = dataset.version
+    dataset.optimize.cleanup_frag_reuse_index()
+    assert dataset.version == version_before_catchup
+    assert dataset.stats.index_stats("__lance_frag_reuse")["num_versions"] == 1
+    assert dataset.to_table(filter="i = 2500")["i"].to_pylist() == [2500]
+
+    # Catch the scalar index up, then prune obsolete generations.
+    dataset.create_scalar_index("i", "BTREE", replace=True)
+    assert dataset.stats.index_stats("__lance_frag_reuse")["num_versions"] == 1
+    dataset.optimize.cleanup_frag_reuse_index()
+    assert dataset.stats.index_stats("__lance_frag_reuse")["num_versions"] == 0
+    assert dataset.to_table(filter="i = 2500")["i"].to_pylist() == [2500]
+
+    # Running cleanup again when already at zero versions is a no-op.
+    version_after_prune = dataset.version
+    dataset.optimize.cleanup_frag_reuse_index()
+    assert dataset.version == version_after_prune
+
+
+def test_cleanup_frag_reuse_index_no_fri_is_noop(tmp_path: Path):
+    base_dir = tmp_path / "dataset"
+    dataset = lance.write_dataset(pa.table({"i": range(100)}), base_dir)
+    version_before = dataset.version
+
+    dataset.optimize.cleanup_frag_reuse_index()
+
+    assert dataset.version == version_before
+    assert not any(
+        idx.name == "__lance_frag_reuse" for idx in dataset.describe_indices()
+    )
+
+
+def test_cleanup_frag_reuse_index_concurrent_conflict(tmp_path: Path):
+    base_dir = tmp_path / "dataset"
+    data = pa.table({"i": range(6_000), "val": range(6_000)})
+    dataset = lance.write_dataset(data, base_dir, max_rows_per_file=1_000)
+    dataset.create_scalar_index("i", "BTREE")
+    dataset.optimize.compact_files(
+        target_rows_per_fragment=2_000, defer_index_remap=True, num_threads=1
+    )
+    dataset.create_scalar_index("i", "BTREE", replace=True)
+    assert dataset.stats.index_stats("__lance_frag_reuse")["num_versions"] == 1
+
+    stale = lance.dataset(base_dir)
+    dataset.optimize.cleanup_frag_reuse_index()
+    assert dataset.stats.index_stats("__lance_frag_reuse")["num_versions"] == 0
+
+    with pytest.raises(CommitConflictError) as exc_info:
+        stale.optimize.cleanup_frag_reuse_index()
+    assert exc_info.value.retryable is True
+
+    stale.checkout_latest()
+    version_latest = stale.version
+    stale.optimize.cleanup_frag_reuse_index()
+    assert stale.version == version_latest

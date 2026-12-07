@@ -94,6 +94,8 @@ impl JiebaTokenizerBuilder for JiebaBuilder {
                 ))
             })?
         }
-        Ok(JiebaTokenizer::new(jieba).analyzer_builder())
+        Ok(JiebaTokenizer::new(jieba)
+            .into_streaming()
+            .analyzer_builder())
     }
 }

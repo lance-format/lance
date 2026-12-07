@@ -299,7 +299,9 @@ class ShardWriter:
     def close(self) -> None:
         """Flush and close the writer.
 
-        After ``close()``, calling :meth:`put` raises an error.
+        After ``close()`` returns, or raises ``IOError`` because a flush failed or
+        an earlier ``close()`` was interrupted after it began closing the writer,
+        calling :meth:`put` raises an error.
 
         Leaving a ``with`` block closes the writer the same way. If the block is
         exiting on an exception, an error recorded by an earlier ``close()`` is not
@@ -312,8 +314,11 @@ class ShardWriter:
         Raises
         ------
         IOError
-            If the flush fails. A ``close()`` that failed or was interrupted is
-            reported again by every later ``close()``.
+            If the flush fails, or an earlier ``close()`` failed or was interrupted
+            after it began closing the writer. A ``close()`` interrupted before that
+            leaves the writer as it was. Either way the interrupted call raises the
+            signal handler's exception, ``KeyboardInterrupt`` for Ctrl-C; call
+            ``close()`` again, which either closes the writer or raises ``IOError``.
         """
         self._raw.close()
 

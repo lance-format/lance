@@ -313,6 +313,7 @@ struct CacheState {
     misses: AtomicU64,
     hits_at_clear: AtomicU64,
     misses_at_clear: AtomicU64,
+    clear_epoch: AtomicU64,
     native_hits: std::sync::atomic::AtomicU64,
     native_misses: std::sync::atomic::AtomicU64,
     activity: diagnostics::ActivityCounters,
@@ -334,6 +335,7 @@ impl CacheState {
             misses: AtomicU64::new(0),
             hits_at_clear: AtomicU64::new(0),
             misses_at_clear: AtomicU64::new(0),
+            clear_epoch: AtomicU64::new(0),
             native_hits: std::sync::atomic::AtomicU64::new(0),
             native_misses: std::sync::atomic::AtomicU64::new(0),
             activity: Default::default(),
@@ -880,12 +882,30 @@ impl LanceCache {
 
     pub async fn clear(&self) {
         self.state.backend.clear().await;
+        self.state.clear_epoch.fetch_add(1, Ordering::AcqRel);
         // Reset the legacy view using watermarks so hot lookups still need
         // only one atomic increment for both lifetime and resettable stats.
         self.state.record_clear(
             self.state.hits.load(Ordering::Relaxed),
             self.state.misses.load(Ordering::Relaxed),
         );
+    }
+
+    /// Monotonic epoch incremented each time [`clear`](Self::clear) is called
+    /// on this wrapper (or any of its clones / child namespaces).
+    pub fn wrapper_clear_epoch(&self) -> u64 {
+        self.state.clear_epoch.load(Ordering::Acquire)
+    }
+
+    /// Underlying backend clear epoch, if the backend tracks clears across
+    /// distinct wrappers sharing the same backend.
+    pub fn backend_clear_epoch(&self) -> Option<u64> {
+        self.state.backend.clear_epoch()
+    }
+
+    /// Combined `(wrapper_clear_epoch, backend_clear_epoch)` snapshot.
+    pub fn clear_epoch(&self) -> (u64, Option<u64>) {
+        (self.wrapper_clear_epoch(), self.backend_clear_epoch())
     }
 
     /// Cheap lifetime diagnostics, shared with clones and child namespaces.
@@ -1065,6 +1085,29 @@ impl LanceCache {
             .get_rows(&self.sized_key(cache_key), rows, cache_key.codec_for_key())
             .await;
         self.lookup_result(entry, by_type, K::stable_type_id(), false)
+    }
+
+    /// Synchronous fast-path lookup for an in-memory cache hit.
+    ///
+    /// Returns `Some(value)` only when the backend resolves the entry immediately
+    /// without async I/O. Returns `None` on a miss or when the backend requires an
+    /// async lookup, without recording miss metrics so callers can fall through to
+    /// the async load path.
+    pub fn try_get_immediate_with_key<K>(&self, cache_key: &K) -> Option<Arc<K::ValueType>>
+    where
+        K: CacheKey,
+        K::ValueType: DeepSizeOf + Send + Sync + 'static,
+    {
+        let key = self.sized_key(cache_key);
+        let codec = cache_key.codec_for_key();
+        let ImmediateCacheRead::Ready(Some(entry)) = self.state.backend.get_immediate(&key, codec)
+        else {
+            return None;
+        };
+        let by_type = self.state.type_activity.get(K::stable_type_id());
+        self.state.record_warm_attempt(by_type, self.origin);
+        self.record_prewarm_hit(key, true);
+        self.lookup_result(Some(entry), by_type, K::stable_type_id(), true)
     }
 
     pub async fn get_with_key<K>(&self, cache_key: &K) -> Option<Arc<K::ValueType>>
@@ -1563,11 +1606,26 @@ impl WeakLanceCache {
         self.upgrade()?.capacity_bytes()
     }
 
-    /// Returns `true` if the underlying cache is still alive and active
-    /// (i.e., not a `no_cache()` instance with zero capacity).
+    /// Whether the cache is live and can retain entries. A backend with
+    /// unreported capacity is treated as enabled.
+    ///
+    /// ```
+    /// use lance_core::cache::{LanceCache, WeakLanceCache};
+    /// let cache = LanceCache::with_capacity(4096);
+    /// assert!(WeakLanceCache::from(&cache).is_enabled());
+    /// assert!(!WeakLanceCache::from(&LanceCache::no_cache()).is_enabled());
+    /// ```
     pub fn is_enabled(&self) -> bool {
         self.upgrade()
             .is_some_and(|cache| cache.capacity_bytes() != Some(0))
+    }
+
+    pub fn try_get_immediate_with_key<K>(&self, cache_key: &K) -> Option<Arc<K::ValueType>>
+    where
+        K: CacheKey,
+        K::ValueType: DeepSizeOf + Send + Sync + 'static,
+    {
+        self.upgrade()?.try_get_immediate_with_key(cache_key)
     }
 
     pub async fn get_with_key<K>(&self, cache_key: &K) -> Option<Arc<K::ValueType>>
@@ -3456,5 +3514,36 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(value.as_slice(), &[7]);
+    }
+
+    #[tokio::test]
+    async fn clear_epoch_tracks_builtin_shared_and_custom_backends() {
+        for backend in [
+            Arc::new(MokaCacheBackend::with_capacity(4096)) as Arc<dyn CacheBackend>,
+            Arc::new(MokaCacheBackend::no_cache()) as Arc<dyn CacheBackend>,
+            Arc::new(QuickCacheBackend::with_capacity(4096)) as Arc<dyn CacheBackend>,
+            Arc::new(QuickCacheBackend::with_capacity(0)) as Arc<dyn CacheBackend>,
+        ] {
+            let wrapper_a = LanceCache::with_backend(backend.clone());
+            let wrapper_b = LanceCache::with_backend(backend.clone());
+            assert_eq!(wrapper_a.wrapper_clear_epoch(), 0);
+            assert_eq!(wrapper_a.backend_clear_epoch(), Some(0));
+            assert_eq!(wrapper_b.backend_clear_epoch(), Some(0));
+
+            wrapper_b.clear().await;
+            assert_eq!(wrapper_b.wrapper_clear_epoch(), 1);
+            assert_eq!(wrapper_a.wrapper_clear_epoch(), 0);
+            assert_eq!(wrapper_b.backend_clear_epoch(), Some(1));
+            assert_eq!(wrapper_a.backend_clear_epoch(), Some(1));
+        }
+
+        let custom: Arc<dyn CacheBackend> = Arc::new(HashMapBackend::default());
+        let wrapper_a = LanceCache::with_backend(custom.clone());
+        let wrapper_b = LanceCache::with_backend(custom);
+        assert_eq!(wrapper_a.backend_clear_epoch(), None);
+        wrapper_b.clear().await;
+        assert_eq!(wrapper_b.wrapper_clear_epoch(), 1);
+        assert_eq!(wrapper_a.wrapper_clear_epoch(), 0);
+        assert_eq!(wrapper_a.backend_clear_epoch(), None);
     }
 }
