@@ -1391,6 +1391,138 @@ struct ScopedIoCounters {
     token_opens: std::sync::atomic::AtomicUsize,
     posting_opens: std::sync::atomic::AtomicUsize,
     doc_opens: std::sync::atomic::AtomicUsize,
+    posting_payload_reads: std::sync::atomic::AtomicUsize,
+    posting_metadata_reads: std::sync::atomic::AtomicUsize,
+    doc_length_reads: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ScopedFileKind {
+    Posting,
+    Docs,
+    Other,
+}
+
+struct ScopedCountingReader {
+    inner: Arc<dyn IndexReader>,
+    counters: Arc<ScopedIoCounters>,
+    kind: ScopedFileKind,
+}
+
+impl ScopedCountingReader {
+    fn record_read(&self, projection: Option<&[&str]>) {
+        match self.kind {
+            ScopedFileKind::Posting => {
+                let is_metadata_only = projection.is_some_and(|cols| {
+                    !cols.is_empty()
+                        && cols
+                            .iter()
+                            .all(|col| *col == LENGTH_COL || *col == MAX_SCORE_COL)
+                });
+                if is_metadata_only {
+                    self.counters
+                        .posting_metadata_reads
+                        .fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.counters
+                        .posting_payload_reads
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            ScopedFileKind::Docs => {
+                let reads_lengths = projection.is_none_or(|cols| cols.contains(&NUM_TOKEN_COL));
+                if reads_lengths {
+                    self.counters
+                        .doc_length_reads
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            ScopedFileKind::Other => {}
+        }
+    }
+}
+
+#[async_trait]
+impl IndexReader for ScopedCountingReader {
+    fn metadata_cache(&self) -> Option<lance_core::cache::WeakLanceCache> {
+        self.inner.metadata_cache()
+    }
+
+    async fn try_prepare_binary_value(
+        &self,
+        column: &str,
+        row: u64,
+    ) -> Result<Option<Arc<dyn crate::scalar::IndexBinaryReader>>> {
+        self.record_read(Some(&[column]));
+        self.inner.try_prepare_binary_value(column, row).await
+    }
+
+    async fn read_record_batch(&self, n: u64, batch_size: u64) -> Result<RecordBatch> {
+        self.record_read(None);
+        self.inner.read_record_batch(n, batch_size).await
+    }
+
+    async fn read_record_batches(
+        &self,
+        batch_numbers: &[u64],
+        batch_size: u64,
+    ) -> Result<Vec<RecordBatch>> {
+        self.record_read(None);
+        self.inner
+            .read_record_batches(batch_numbers, batch_size)
+            .await
+    }
+
+    async fn read_record_batches_projected(
+        &self,
+        batch_numbers: &[u64],
+        batch_size: u64,
+        projection: Option<&[&str]>,
+    ) -> Result<Vec<RecordBatch>> {
+        self.record_read(projection);
+        self.inner
+            .read_record_batches_projected(batch_numbers, batch_size, projection)
+            .await
+    }
+
+    async fn read_global_buffer(&self, index: u32) -> Result<bytes::Bytes> {
+        self.record_read(None);
+        self.inner.read_global_buffer(index).await
+    }
+
+    async fn read_range(
+        &self,
+        range: std::ops::Range<usize>,
+        projection: Option<&[&str]>,
+    ) -> Result<RecordBatch> {
+        self.record_read(projection);
+        self.inner.read_range(range, projection).await
+    }
+
+    async fn read_ranges(
+        &self,
+        ranges: &[std::ops::Range<usize>],
+        projection: Option<&[&str]>,
+    ) -> Result<RecordBatch> {
+        self.record_read(projection);
+        self.inner.read_ranges(ranges, projection).await
+    }
+
+    async fn num_batches(&self, batch_size: u64) -> u32 {
+        self.inner.num_batches(batch_size).await
+    }
+
+    fn num_rows(&self) -> usize {
+        self.inner.num_rows()
+    }
+
+    fn schema(&self) -> &lance_core::datatypes::Schema {
+        self.inner.schema()
+    }
+
+    fn file_size_bytes(&self) -> Option<u64> {
+        self.inner.file_size_bytes()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1398,6 +1530,7 @@ struct ScopedCountingStore {
     inner: Arc<dyn IndexStore>,
     counters: Arc<ScopedIoCounters>,
     binding_id: usize,
+    fail_metadata_io: bool,
 }
 
 impl lance_core::deepsize::DeepSizeOf for ScopedCountingStore {
@@ -1432,6 +1565,7 @@ impl IndexStore for ScopedCountingStore {
             inner: self.inner.with_io_priority(io_priority),
             counters: self.counters.clone(),
             binding_id: self.binding_id,
+            fail_metadata_io: self.fail_metadata_io,
         })
     }
 
@@ -1440,6 +1574,7 @@ impl IndexStore for ScopedCountingStore {
             inner: self.inner.with_io_buffer_size(bytes),
             counters: self.counters.clone(),
             binding_id: self.binding_id,
+            fail_metadata_io: self.fail_metadata_io,
         })
     }
 
@@ -1452,14 +1587,27 @@ impl IndexStore for ScopedCountingStore {
     }
 
     async fn open_index_file(&self, name: &str) -> Result<Arc<dyn IndexReader>> {
-        if name.ends_with("_tokens.lance") {
+        if self.fail_metadata_io && name == METADATA_FILE {
+            return Err(Error::io("simulated transient object store timeout"));
+        }
+        let kind = if name.ends_with("_tokens.lance") {
             self.counters.token_opens.fetch_add(1, Ordering::Relaxed);
+            ScopedFileKind::Other
         } else if name.ends_with("_invert.lance") {
             self.counters.posting_opens.fetch_add(1, Ordering::Relaxed);
+            ScopedFileKind::Posting
         } else if name.ends_with("_docs.lance") {
             self.counters.doc_opens.fetch_add(1, Ordering::Relaxed);
-        }
-        self.inner.open_index_file(name).await
+            ScopedFileKind::Docs
+        } else {
+            ScopedFileKind::Other
+        };
+        let reader = self.inner.open_index_file(name).await?;
+        Ok(Arc::new(ScopedCountingReader {
+            inner: reader,
+            counters: self.counters.clone(),
+            kind,
+        }))
     }
 
     async fn copy_index_file(
@@ -1576,6 +1724,35 @@ async fn test_partition_scoped_load_validation_and_persistent_ids() {
         err.to_string().contains("metadata.lance"),
         "unexpected error: {err}"
     );
+    assert!(
+        matches!(err, Error::InvalidInput { .. }),
+        "missing metadata.lance should report InvalidInput, got {err:?}"
+    );
+
+    // Preserves non-NotFound errors (e.g. transient IO/timeouts) on metadata.lance instead of
+    // rewriting them into permanent InvalidInput failures on both load and load_with_remapping.
+    let failing_store: Arc<dyn IndexStore> = Arc::new(ScopedCountingStore {
+        inner: store.clone(),
+        counters: Arc::new(ScopedIoCounters::default()),
+        binding_id: 99,
+        fail_metadata_io: true,
+    });
+    let err = InvertedIndex::load(failing_store.clone(), None, &cache)
+        .with_partition_ids(vec![5])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::IO { .. }),
+        "non-NotFound error on load should preserve Error::IO, got {err:?}"
+    );
+    let err = InvertedIndex::load_with_remapping(failing_store, None, &cache)
+        .with_partition_ids(vec![5])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::IO { .. }),
+        "non-NotFound error on load_with_remapping should preserve Error::IO, got {err:?}"
+    );
 }
 
 #[tokio::test]
@@ -1625,6 +1802,7 @@ async fn test_with_store_and_cache_rebinds_across_session_turnover_and_overlappi
             inner: base_store.clone(),
             counters: counters1,
             binding_id: 1,
+            fail_metadata_io: false,
         });
         let index1 = InvertedIndex::load(store1, None, &session1_cache)
             .with_partition_ids(vec![0, 1])
@@ -1646,6 +1824,7 @@ async fn test_with_store_and_cache_rebinds_across_session_turnover_and_overlappi
         inner: base_store.clone(),
         counters: counters2.clone(),
         binding_id: 2,
+        fail_metadata_io: false,
     });
     let rebound = Arc::new(
         snapshot
@@ -1659,7 +1838,7 @@ async fn test_with_store_and_cache_rebinds_across_session_turnover_and_overlappi
     ));
     let search_params = Arc::new(FtsSearchParams::default().with_limit(Some(64)));
     let scorer = crate::scalar::inverted::build_global_bm25_scorer(
-        &[rebound.clone()],
+        std::slice::from_ref(&rebound),
         &tokens,
         &search_params,
         None,
@@ -1678,18 +1857,22 @@ async fn test_with_store_and_cache_rebinds_across_session_turnover_and_overlappi
         .await
         .unwrap();
     assert_eq!(docs.len(), 32);
-    // Exact-scope reuse across session turnover + credential rotation incurs 0 origin opens.
+    // Exact-scope reuse across session turnover + credential rotation incurs 0 origin opens or reads.
     assert_eq!(counters2.token_opens.load(Ordering::Relaxed), 0);
     assert_eq!(counters2.posting_opens.load(Ordering::Relaxed), 0);
     assert_eq!(counters2.doc_opens.load(Ordering::Relaxed), 0);
+    assert_eq!(counters2.posting_payload_reads.load(Ordering::Relaxed), 0);
+    assert_eq!(counters2.posting_metadata_reads.load(Ordering::Relaxed), 0);
+    assert_eq!(counters2.doc_length_reads.load(Ordering::Relaxed), 0);
 
     // Overlapping different scope [0]: opens partition 0's token & doc metadata into the new
-    // container handle while hitting the shared `part-0` posting cache on search.
+    // container handle while hitting the shared `part-0` posting payload cache on search.
     let counters3 = Arc::new(ScopedIoCounters::default());
     let store3: Arc<dyn IndexStore> = Arc::new(ScopedCountingStore {
         inner: base_store.clone(),
         counters: counters3.clone(),
         binding_id: 3,
+        fail_metadata_io: false,
     });
     let overlap = InvertedIndex::load(store3, None, &session2_cache)
         .with_partition_ids(vec![0])
@@ -1698,11 +1881,44 @@ async fn test_with_store_and_cache_rebinds_across_session_turnover_and_overlappi
     let post_load_token_opens = counters3.token_opens.load(Ordering::Relaxed);
     let post_load_posting_opens = counters3.posting_opens.load(Ordering::Relaxed);
     let post_load_doc_opens = counters3.doc_opens.load(Ordering::Relaxed);
+    let post_load_posting_payload_reads = counters3.posting_payload_reads.load(Ordering::Relaxed);
+    let post_load_doc_length_reads = counters3.doc_length_reads.load(Ordering::Relaxed);
     assert_eq!(post_load_token_opens, 1);
     assert_eq!(post_load_posting_opens, 1);
     assert_eq!(post_load_doc_opens, 1);
+    assert_eq!(post_load_posting_payload_reads, 0);
+    assert_eq!(
+        post_load_doc_length_reads, 0,
+        "ModernDocSet loads NUM_TOKEN_COL lazily on first search"
+    );
 
     let overlap_docs = overlap
+        .bm25_search_documents(
+            tokens.clone(),
+            search_params.clone(),
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            Some(&scorer),
+        )
+        .await
+        .unwrap();
+    assert_eq!(overlap_docs.len(), 16);
+    // First search on [0] must hit shared `part-0` posting cache (0 posting payload reads)
+    // and load per-handle NUM_TOKEN_COL exactly once.
+    assert_eq!(
+        counters3.posting_payload_reads.load(Ordering::Relaxed),
+        0,
+        "overlapping scope [0] must hit shared part-0 posting cache with 0 posting payload reads"
+    );
+    let post_first_search_doc_length_reads = counters3.doc_length_reads.load(Ordering::Relaxed);
+    assert_eq!(
+        post_first_search_doc_length_reads, 1,
+        "overlapping scope [0] must read NUM_TOKEN_COL exactly once on first search"
+    );
+
+    // Repeat search on [0] incurs 0 posting payload reads and 0 additional doc-length reads.
+    let overlap_docs_repeat = overlap
         .bm25_search_documents(
             tokens,
             search_params,
@@ -1713,9 +1929,12 @@ async fn test_with_store_and_cache_rebinds_across_session_turnover_and_overlappi
         )
         .await
         .unwrap();
-    assert_eq!(overlap_docs.len(), 16);
-    // Posting list reads hit shared `part-0` cache (no additional posting file opens during search);
-    // doc lengths (`NUM_TOKEN_COL`) load once into the fresh `[0]` handle.
+    assert_eq!(overlap_docs_repeat.len(), 16);
+    assert_eq!(counters3.posting_payload_reads.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        counters3.doc_length_reads.load(Ordering::Relaxed),
+        post_first_search_doc_length_reads
+    );
     assert_eq!(
         counters3.posting_opens.load(Ordering::Relaxed),
         post_load_posting_opens

@@ -1052,30 +1052,6 @@ pub async fn open_inverted_index_partitions(
     partition_ids: Option<&[u64]>,
     metrics: &dyn MetricsCollector,
 ) -> Result<Arc<InvertedIndex>> {
-    let Some(raw_ids) = partition_ids else {
-        let index = dataset.open_scalar_index(column, uuid, metrics).await?;
-        let inverted = index
-            .as_any()
-            .downcast_ref::<InvertedIndex>()
-            .cloned()
-            .ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "Index for column {} and segment {} is not an inverted index",
-                    column, uuid
-                ))
-            })?;
-        return Ok(Arc::new(inverted));
-    };
-
-    if raw_ids.is_empty() {
-        return Err(Error::invalid_input(format!(
-            "partition-scoped FTS open for segment {uuid} requires at least one partition ID"
-        )));
-    }
-    let mut sorted_ids = raw_ids.to_vec();
-    sorted_ids.sort_unstable();
-    sorted_ids.dedup();
-
     let index = dataset
         .load_index_with_purpose(uuid, super::frag_reuse::OpenPurpose::Query)
         .await?
@@ -1102,6 +1078,32 @@ pub async fn open_inverted_index_partitions(
             index_details.type_url
         )));
     }
+
+    let Some(raw_ids) = partition_ids else {
+        let index = dataset
+            .open_scalar_index(&field.canonical_path, uuid, metrics)
+            .await?;
+        let inverted = index
+            .as_any()
+            .downcast_ref::<InvertedIndex>()
+            .cloned()
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "Index for column {} and segment {} is not an inverted index",
+                    column, uuid
+                ))
+            })?;
+        return Ok(Arc::new(inverted));
+    };
+
+    if raw_ids.is_empty() {
+        return Err(Error::invalid_input(format!(
+            "partition-scoped FTS open for segment {uuid} requires at least one partition ID"
+        )));
+    }
+    let mut sorted_ids = raw_ids.to_vec();
+    sorted_ids.sort_unstable();
+    sorted_ids.dedup();
 
     let resolved = super::frag_reuse::open_row_id_remapping_with_plan(
         dataset,

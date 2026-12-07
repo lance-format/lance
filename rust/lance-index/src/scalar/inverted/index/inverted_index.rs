@@ -952,9 +952,12 @@ impl InvertedIndex {
             }
             Err(err) => {
                 if requested_partitions.is_some() {
-                    return Err(Error::invalid_input(format!(
-                        "partition-scoped FTS load requires partitioned metadata.lance: {err}"
-                    )));
+                    if err.is_not_found() {
+                        return Err(Error::invalid_input(format!(
+                            "partition-scoped FTS load requires partitioned metadata.lance: {err}"
+                        )));
+                    }
+                    return Err(err);
                 }
                 // old index format
                 Self::load_legacy_index(store, frag_reuse_index, index_cache).await
@@ -1093,9 +1096,12 @@ impl InvertedIndex {
             }
             Err(err) => {
                 if requested_partitions.is_some() {
-                    return Err(Error::invalid_input(format!(
-                        "partition-scoped FTS load requires partitioned metadata.lance: {err}"
-                    )));
+                    if err.is_not_found() {
+                        return Err(Error::invalid_input(format!(
+                            "partition-scoped FTS load requires partitioned metadata.lance: {err}"
+                        )));
+                    }
+                    return Err(err);
                 }
                 // Old index format. Its document store keeps per-document
                 // lengths positionally aligned with the row ids it was built

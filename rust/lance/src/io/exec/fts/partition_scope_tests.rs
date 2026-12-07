@@ -1081,9 +1081,14 @@ async fn test_partition_scope_physical_fri_remap_and_prepared_fuzzy() {
     let mut tok = full.tokenizer();
     let tokens = try_collect_query_tokens("zephyr", &mut tok).unwrap();
     let exact_scorer = Arc::new(
-        build_global_bm25_scorer(&[full.clone()], &tokens, &FtsSearchParams::default(), None)
-            .await
-            .unwrap(),
+        build_global_bm25_scorer(
+            std::slice::from_ref(&full),
+            &tokens,
+            &FtsSearchParams::default(),
+            None,
+        )
+        .await
+        .unwrap(),
     );
 
     // 1. Exact Match parity under active V0 FRI remapping.
@@ -1249,41 +1254,47 @@ async fn test_partition_scope_physical_fri_remap_and_prepared_fuzzy() {
     );
 }
 
-/// Legacy row-id-domain multi-partition FTS segment on a stable-row-ID table (using
-/// `Restriction::LiveRowIds` / row-id domain prefilter) followed by `optimize_indices`
-/// migrating it to v4 address-domain, verifying partition-scoped parity before and after!
+/// Multi-segment legacy row-id-domain multi-partition FTS index on a stable-row-ID table
+/// (explicitly exercising `SegmentCoverage` `Restriction::LiveRowIds` across two legacy segments
+/// after deletes and cross-fragment updates) followed by `optimize_indices` migrating to v4
+/// address-domain, verifying partition-scoped parity against both whole-index oracle and live scan.
 #[tokio::test]
 async fn test_partition_scope_legacy_row_id_segment_and_migration_to_v4() {
+    use crate::index::segment_coverage::{SegmentCoverage, SegmentRowDomain};
+
     let tmp = TempStrDir::default();
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int32, false),
         Field::new("text", DataType::Utf8, false),
     ]));
-    // Single fragment initially so physical row_addr == stable row_id (0..2000), which makes
-    // relabeling to legacy row-id domain exact for pre-migration tests.
-    let ids: Vec<i32> = (0..2_000).collect();
-    let texts: Vec<String> = (0..2_000)
-        .map(|i| {
-            if i % 8 == 0 {
-                format!("legacy_hit common_term doc_{i} pad_{}", i % 53)
-            } else {
-                format!("background_doc_{i} pad_{}", i % 71)
-            }
-        })
-        .collect();
-    let batch = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            Arc::new(Int32Array::from(ids)),
-            Arc::new(StringArray::from(texts)),
-        ],
-    )
-    .unwrap();
+    // Build a 2-fragment table with stable row IDs, create 2 multi-partition FTS segments
+    // (one per fragment), rewrite both segments' docs files to store translated stable `_rowid`s
+    // under the pre-migration legacy row-id domain, and commit them as a 2-segment legacy index.
+    let make_batch = |range: std::ops::Range<i32>| {
+        let ids: Vec<i32> = range.clone().collect();
+        let texts: Vec<String> = range
+            .map(|i| {
+                if i % 8 == 0 {
+                    format!("legacy_hit common_term doc_{i} pad_{}", i % 53)
+                } else {
+                    format!("background_doc_{i} pad_{}", i % 71)
+                }
+            })
+            .collect();
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(ids)),
+                Arc::new(StringArray::from(texts)),
+            ],
+        )
+        .unwrap()
+    };
     let mut dataset = Dataset::write(
-        RecordBatchIterator::new(vec![Ok(batch)], schema.clone()),
+        RecordBatchIterator::new(vec![Ok(make_batch(0..2_000))], schema.clone()),
         &tmp,
         Some(WriteParams {
-            max_rows_per_file: 4_000,
+            max_rows_per_file: 2_000,
             enable_stable_row_ids: true,
             ..Default::default()
         }),
@@ -1297,48 +1308,187 @@ async fn test_partition_scope_legacy_row_id_segment_and_migration_to_v4() {
         .remove_stop_words(false)
         .num_workers(4)
         .memory_limit_mb(1);
-    let uncommitted = crate::index::CreateIndexBuilder::new(
-        &mut dataset,
-        &["text"],
-        IndexType::Inverted,
-        &params,
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::Inverted,
+            Some("text_idx".into()),
+            &params,
+            true,
+        )
+        .await
+        .unwrap();
+
+    // Append fragment 1 and create a second segment via incremental append optimize.
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(make_batch(2_000..4_000))], schema.clone()),
+        &tmp,
+        Some(WriteParams {
+            mode: WriteMode::Append,
+            max_rows_per_file: 2_000,
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
     )
-    .name("text_idx".into())
-    .execute_uncommitted()
     .await
     .unwrap();
-    let legacy_seg = crate::utils::test::as_legacy_row_id_fts_segment(&dataset, uncommitted)
-        .await
-        .unwrap();
     dataset
-        .commit_existing_index_segments("text_idx", "text", vec![legacy_seg])
+        .optimize_indices(&OptimizeOptions::append())
         .await
         .unwrap();
-    dataset.delete("id IN (0, 8, 16)").await.unwrap();
+    assert_eq!(dataset.fragments().len(), 2);
 
-    let ds_legacy = Arc::new(dataset);
+    // Rewrite both committed v4 segments into genuine legacy row-id-domain segments whose
+    // docs files store true stable `_rowid`s (translated from `_rowaddr`).
+    let v4_initial = load_segments(&dataset, "text", DocumentGranularity::Row)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(v4_initial.len(), 2);
+    let addr_to_rowid = crate::dataset::rowids::live_row_addr_to_row_id_lookup(
+        &dataset,
+        dataset.fragments().iter().map(|f| f.id as u32),
+    )
+    .await
+    .unwrap();
+    let mut legacy_segs = Vec::with_capacity(2);
+    for seg in v4_initial {
+        use lance_core::cache::LanceCache;
+        use lance_index::scalar::IndexStore;
+        use lance_index::scalar::inverted::METADATA_FILE;
+        use lance_index::scalar::inverted::builder::doc_file_path;
+        use lance_index::scalar::lance_format::LanceIndexStore;
+
+        let store = LanceIndexStore::new(
+            dataset.table_state.object_store.clone(),
+            dataset.indices_dir().join(seg.uuid.to_string()),
+            Arc::new(LanceCache::no_cache()),
+        );
+        let meta_reader = store.open_index_file(METADATA_FILE).await.unwrap();
+        let parts: Vec<u64> =
+            serde_json::from_str(meta_reader.schema().metadata.get("partitions").unwrap()).unwrap();
+        for part in parts {
+            let path = doc_file_path(part);
+            let reader = store.open_index_file(&path).await.unwrap();
+            let batch = reader.read_range(0..reader.num_rows(), None).await.unwrap();
+            let mut fields = Vec::with_capacity(batch.num_columns());
+            let mut cols: Vec<arrow_array::ArrayRef> = Vec::with_capacity(batch.num_columns());
+            for (idx, field) in batch.schema().fields().iter().enumerate() {
+                if field.name() == ROW_ADDR {
+                    let addrs = batch
+                        .column(idx)
+                        .as_any()
+                        .downcast_ref::<UInt64Array>()
+                        .unwrap();
+                    let rids: UInt64Array = addrs
+                        .values()
+                        .iter()
+                        .map(|&addr| addr_to_rowid(addr).expect("live row addr"))
+                        .collect();
+                    fields.push(Arc::new(Field::new(
+                        ROW_ID,
+                        DataType::UInt64,
+                        field.is_nullable(),
+                    )));
+                    cols.push(Arc::new(rids));
+                } else {
+                    fields.push(field.clone());
+                    cols.push(batch.column(idx).clone());
+                }
+            }
+            let new_schema = Arc::new(Schema::new(fields));
+            let rewritten = RecordBatch::try_new(new_schema.clone(), cols).unwrap();
+            let mut writer = store.new_index_file(&path, new_schema).await.unwrap();
+            writer.write_record_batch(rewritten).await.unwrap();
+            writer
+                .finish_with_metadata(reader.schema().metadata.clone())
+                .await
+                .unwrap();
+        }
+        let legacy = crate::utils::test::as_legacy_row_id_fts_segment(&dataset, seg)
+            .await
+            .unwrap();
+        legacy_segs.push(legacy);
+    }
+    dataset.drop_index("text_idx").await.unwrap();
+    dataset
+        .commit_existing_index_segments("text_idx", "text", legacy_segs)
+        .await
+        .unwrap();
+    // Reopen with a clean session cache so no pre-rewrite v4 handles remain cached.
+    let mut dataset = Dataset::open(&tmp).await.unwrap();
+    assert!(dataset.manifest.uses_stable_row_ids());
+    dataset
+        .delete("id IN (0, 8, 16, 2000, 2008)")
+        .await
+        .unwrap();
+
+    let upd_batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![24, 32])),
+            Arc::new(StringArray::from(vec![
+                "rewritten_without_match",
+                "rewritten_without_match",
+            ])),
+        ],
+    )
+    .unwrap();
+    let mut merge = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".to_string()]).unwrap();
+    merge
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::InsertAll);
+    let (ds_legacy, _) = merge
+        .try_build()
+        .unwrap()
+        .execute_reader(Box::new(RecordBatchIterator::new(
+            vec![Ok(upd_batch)],
+            schema.clone(),
+        )))
+        .await
+        .unwrap();
+
     let legacy_segments = load_segments(&ds_legacy, "text", DocumentGranularity::Row)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(legacy_segments.len(), 1);
-    assert!(!legacy_segments[0].results_are_row_addrs());
+    assert_eq!(legacy_segments.len(), 2);
+    assert!(
+        legacy_segments
+            .iter()
+            .all(|seg| !seg.results_are_row_addrs())
+    );
+    // Explicitly verify multi-segment `SegmentCoverage::resolve` takes the `Restriction::LiveRowIds`
+    // branch (returns `Some`) for these two legacy row-id-domain segments.
+    let legacy_seg_refs: Vec<&IndexMetadata> = legacy_segments.iter().collect();
+    assert!(
+        SegmentCoverage::resolve(&ds_legacy, &legacy_seg_refs, SegmentRowDomain::RowId)
+            .await
+            .unwrap()
+            .is_some(),
+        "expected multi-segment legacy index on stable-row-ID table to activate LiveRowIds coverage"
+    );
 
-    let legacy_full = open_inverted_index_partitions(
-        &ds_legacy,
-        "text",
-        &legacy_segments[0].uuid,
-        None,
-        &NoOpMetricsCollector,
-    )
-    .await
-    .unwrap();
-    let legacy_parts = legacy_full.partition_ids();
-    assert!(legacy_parts.len() >= 2);
-    let mut tok = legacy_full.tokenizer();
+    let mut legacy_opened = Vec::new();
+    for seg in &legacy_segments {
+        legacy_opened.push(
+            open_inverted_index_partitions(
+                &ds_legacy,
+                "text",
+                &seg.uuid,
+                None,
+                &NoOpMetricsCollector,
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    let seg0_parts = legacy_opened[0].partition_ids();
+    assert!(seg0_parts.len() >= 2);
+    let mut tok = legacy_opened[0].tokenizer();
     let tokens = try_collect_query_tokens("legacy_hit", &mut tok).unwrap();
     let legacy_scorer = Arc::new(
-        build_global_bm25_scorer(&[legacy_full], &tokens, &FtsSearchParams::default(), None)
+        build_global_bm25_scorer(&legacy_opened, &tokens, &FtsSearchParams::default(), None)
             .await
             .unwrap(),
     );
@@ -1364,16 +1514,23 @@ async fn test_partition_scope_legacy_row_id_segment_and_migration_to_v4() {
     sort_final_order(&mut legacy_oracle);
     assert!(!legacy_oracle.is_empty());
 
+    // Execute multi-segment partition-scoped queries (`[seg0 (scoped), seg1 (whole on shard 0)]`)
+    // so `SegmentCoverage::resolve` runs with `Restriction::LiveRowIds` during scoped search!
     let mut legacy_per_part = Vec::new();
-    for &part_id in &legacy_parts {
+    for (idx, &part_id) in seg0_parts.iter().enumerate() {
         let mut scopes = BTreeMap::new();
         scopes.insert(legacy_segments[0].uuid, vec![part_id]);
+        let segs = if idx == 0 {
+            legacy_segments.clone()
+        } else {
+            vec![legacy_segments[0].clone()]
+        };
         let exec = MatchQueryExec::new_with_segments(
             ds_legacy.clone(),
             match_q.clone(),
             FtsSearchParams::default().with_limit(None),
             PreFilterSource::None,
-            legacy_segments.clone(),
+            segs,
         )
         .unwrap()
         .with_segment_partition_scopes(scopes)
@@ -1381,19 +1538,43 @@ async fn test_partition_scope_legacy_row_id_segment_and_migration_to_v4() {
         .with_base_scorer(legacy_scorer.clone());
         legacy_per_part.push(run_exec(Arc::new(exec)).await.unwrap());
     }
+    let legacy_merged = merge_partition_results(legacy_per_part, None);
     assert_eq!(
-        merge_partition_results(legacy_per_part, None),
-        legacy_oracle,
-        "legacy row-id-domain partition-scoped parity failed"
+        legacy_merged, legacy_oracle,
+        "multi-segment legacy row-id-domain partition-scoped parity failed"
     );
 
-    // Append a new fragment and run optimize_indices -> migrates legacy segment to v4 address-domain!
+    // Cross-check against current live table scan row IDs (proving deleted + updated rows are excluded).
+    let live_legacy_batch = ds_legacy
+        .scan()
+        .filter("text LIKE '%legacy_hit%'")
+        .unwrap()
+        .with_row_id()
+        .project(&["id"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let mut expected_legacy_rids: Vec<u64> = live_legacy_batch
+        .column_by_name(ROW_ID)
+        .unwrap()
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .unwrap()
+        .values()
+        .to_vec();
+    expected_legacy_rids.sort_unstable();
+    let mut got_legacy_rids: Vec<u64> = legacy_merged.iter().map(|(rid, _)| *rid).collect();
+    got_legacy_rids.sort_unstable();
+    assert_eq!(got_legacy_rids, expected_legacy_rids);
+
+    // Append a new fragment and run optimize_indices -> migrates legacy segments to v4 address-domain!
     let extra_batch = RecordBatch::try_new(
         schema.clone(),
         vec![
-            Arc::new(Int32Array::from((2_000..2_200).collect::<Vec<_>>())),
+            Arc::new(Int32Array::from((4_000..4_200).collect::<Vec<_>>())),
             Arc::new(StringArray::from(
-                (2_000..2_200)
+                (4_000..4_200)
                     .map(|i| format!("legacy_hit migrated_doc_{i} pad_{}", i % 29))
                     .collect::<Vec<_>>(),
             )),
@@ -1422,7 +1603,7 @@ async fn test_partition_scope_legacy_row_id_segment_and_migration_to_v4() {
         .unwrap();
     assert!(
         v4_segments.iter().all(IndexMetadata::results_are_row_addrs),
-        "optimize_indices should migrate legacy segment to v4 address-domain"
+        "optimize_indices should migrate legacy segments to v4 address-domain"
     );
 
     let mut v4_opened = Vec::new();
@@ -1485,6 +1666,491 @@ async fn test_partition_scope_legacy_row_id_segment_and_migration_to_v4() {
         v4_oracle,
         "post-migration v4 partition-scoped parity failed"
     );
+}
+
+#[tokio::test]
+async fn test_open_inverted_index_partitions_rejects_wrong_column_for_none_and_some() {
+    let tmp = TempStrDir::default();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("title", DataType::Utf8, false),
+        Field::new("body", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from((0..2_000).collect::<Vec<_>>())),
+            Arc::new(StringArray::from(
+                (0..2_000)
+                    .map(|i| format!("title_tok_{i} common_title"))
+                    .collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(
+                (0..2_000)
+                    .map(|i| format!("body_tok_{i} common_body"))
+                    .collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        &tmp,
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let params = InvertedIndexParams::default()
+        .stem(false)
+        .remove_stop_words(false)
+        .num_workers(4)
+        .memory_limit_mb(1);
+    dataset
+        .create_index(&["title"], IndexType::Inverted, None, &params, true)
+        .await
+        .unwrap();
+    dataset
+        .create_index(&["body"], IndexType::Inverted, None, &params, true)
+        .await
+        .unwrap();
+
+    let title_seg = &load_segments(&dataset, "title", DocumentGranularity::Row)
+        .await
+        .unwrap()
+        .unwrap()[0];
+    let body_seg = &load_segments(&dataset, "body", DocumentGranularity::Row)
+        .await
+        .unwrap()
+        .unwrap()[0];
+    let body_full = open_inverted_index_partitions(
+        &dataset,
+        "body",
+        &body_seg.uuid,
+        None,
+        &NoOpMetricsCollector,
+    )
+    .await
+    .unwrap();
+    let body_part = body_full.partition_ids()[0];
+
+    // Passing body's segment UUID with column="title" MUST be rejected for BOTH None and Some.
+    assert!(
+        open_inverted_index_partitions(
+            &dataset,
+            "title",
+            &body_seg.uuid,
+            None,
+            &NoOpMetricsCollector,
+        )
+        .await
+        .is_err(),
+        "whole-segment open (partition_ids=None) must reject mismatched column/UUID"
+    );
+    assert!(
+        open_inverted_index_partitions(
+            &dataset,
+            "title",
+            &body_seg.uuid,
+            Some(&[body_part]),
+            &NoOpMetricsCollector,
+        )
+        .await
+        .is_err(),
+        "partition-scoped open (partition_ids=Some) must reject mismatched column/UUID"
+    );
+    assert!(
+        open_inverted_index_partitions(
+            &dataset,
+            "body",
+            &title_seg.uuid,
+            None,
+            &NoOpMetricsCollector,
+        )
+        .await
+        .is_err(),
+        "whole-segment open (partition_ids=None) must reject mismatched column/UUID (reverse)"
+    );
+}
+
+/// Physical row-ID table with tagged V1 FRI (`ResolvedRemapping::V1Translate`):
+/// verifies partition-scoped open and search translate relocated addresses identically to the
+/// whole-segment oracle and live table scan.
+#[tokio::test]
+async fn test_partition_scope_physical_v1_translate_fri() {
+    use lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
+
+    use crate::index::frag_reuse::{ResolvedRemapping, open_row_id_remapping};
+
+    let tmp = TempStrDir::default();
+    let (dataset, segment, part_ids) = build_multi_partition_dataset(&tmp, 2_000, false, |i| {
+        if i % 5 == 0 {
+            format!("v1_target quantum doc_{i} tail_{}", i % 47)
+        } else {
+            format!("ordinary_doc_{i} tail_{}", i % 67)
+        }
+    })
+    .await;
+
+    // Stamp FLAG_FRAGMENT_REUSE_INDEX so deferred-remap compaction writes a V1 tagged FRI.
+    let mut ds = (*dataset).clone();
+    let old_max_frag = ds.fragments().iter().map(|f| f.id).max().unwrap();
+    let indices = crate::index::loading::load_all_indices(&ds)
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    {
+        let manifest = Arc::make_mut(&mut ds.manifest);
+        manifest.reader_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+        manifest.writer_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+        manifest.version += 1;
+        manifest.update_max_fragment_id();
+        manifest.transaction_file = None;
+        manifest.transaction_section = None;
+        let location = crate::dataset::write_manifest_file(
+            &ds.table_state.object_store,
+            ds.table_state.commit_handler.as_ref(),
+            &ds.table_state.base,
+            manifest,
+            Some(indices),
+            &lance_table::format::ManifestBuildConfig::default(),
+            ds.table_state.manifest_location.naming_scheme,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        ds = ds.checkout_version(location.version).await.unwrap();
+    }
+
+    ds.delete("id < 150").await.unwrap();
+    let metrics = compact_files(
+        &mut ds,
+        CompactionOptions {
+            target_rows_per_fragment: 10_000,
+            defer_index_remap: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(metrics.fragments_removed > 0);
+    assert_eq!(ds.fragments().len(), 1);
+    assert!(
+        ds.fragments()[0].id > old_max_frag,
+        "compaction must relocate surviving rows to a new physical fragment"
+    );
+
+    let ds = Arc::new(ds);
+    let segments = load_segments(&ds, "text", DocumentGranularity::Row)
+        .await
+        .unwrap()
+        .unwrap();
+    let seg = segments
+        .iter()
+        .find(|s| s.uuid == segment.uuid)
+        .unwrap()
+        .clone();
+    let resolved = open_row_id_remapping(&ds, &seg, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert!(
+        matches!(resolved, Some((_, ResolvedRemapping::V1Translate { .. }))),
+        "expected V1Translate remapping on tagged physical-ID table, got {resolved:?}"
+    );
+
+    let full = open_inverted_index_partitions(&ds, "text", &seg.uuid, None, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let mut tok = full.tokenizer();
+    let tokens = try_collect_query_tokens("v1_target", &mut tok).unwrap();
+    let scorer = Arc::new(
+        build_global_bm25_scorer(&[full], &tokens, &FtsSearchParams::default(), None)
+            .await
+            .unwrap(),
+    );
+
+    let query = MatchQuery::new("v1_target".to_string())
+        .with_column(Some("text".to_string()))
+        .with_fuzziness(Some(0))
+        .with_document_granularity(DocumentGranularity::Row);
+    let mut oracle = run_exec(Arc::new(
+        MatchQueryExec::new_with_segments(
+            ds.clone(),
+            query.clone(),
+            FtsSearchParams::default().with_limit(None),
+            PreFilterSource::None,
+            vec![seg.clone()],
+        )
+        .unwrap()
+        .with_base_scorer(scorer.clone()),
+    ))
+    .await
+    .unwrap();
+    sort_final_order(&mut oracle);
+    assert!(!oracle.is_empty());
+
+    let mut per_part = Vec::new();
+    for &part_id in &part_ids {
+        let mut scopes = BTreeMap::new();
+        scopes.insert(seg.uuid, vec![part_id]);
+        let exec = MatchQueryExec::new_with_segments(
+            ds.clone(),
+            query.clone(),
+            FtsSearchParams::default().with_limit(None),
+            PreFilterSource::None,
+            vec![seg.clone()],
+        )
+        .unwrap()
+        .with_segment_partition_scopes(scopes)
+        .unwrap()
+        .with_base_scorer(scorer.clone());
+        per_part.push(run_exec(Arc::new(exec)).await.unwrap());
+    }
+    let merged = merge_partition_results(per_part, None);
+    assert_eq!(merged, oracle, "V1Translate partition-scoped parity failed");
+
+    // Verify all returned row IDs match the live table scan after physical address relocation.
+    let scan_batch = ds
+        .scan()
+        .filter("text LIKE '%v1_target%'")
+        .unwrap()
+        .with_row_id()
+        .project(&["id"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let mut live_rids: Vec<u64> = scan_batch
+        .column_by_name(ROW_ID)
+        .unwrap()
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .unwrap()
+        .values()
+        .to_vec();
+    live_rids.sort_unstable();
+    let mut got_rids: Vec<u64> = merged.iter().map(|(rid, _)| *rid).collect();
+    got_rids.sort_unstable();
+    assert_eq!(got_rids, live_rids);
+}
+
+/// Stable-row-ID table with debug-gated FRI (`frag_reuse_with_stable_row_ids_enabled()`):
+/// verifies partition-scoped v4 Match and Phrase search after deferred-remap compaction relocates
+/// physical row addresses match both the whole-segment oracle and live table scan.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn test_partition_scope_stable_row_id_fri_remap() {
+    use crate::index::frag_reuse::{ResolvedRemapping, open_row_id_remapping};
+
+    let tmp = TempStrDir::default();
+    let (dataset, segment, part_ids) = build_multi_partition_dataset(&tmp, 2_000, true, |i| {
+        if i % 5 == 0 {
+            format!("srid_fri alpha doc_{i} tail_{}", i % 43)
+        } else {
+            format!("background_doc_{i} tail_{}", i % 67)
+        }
+    })
+    .await;
+
+    let before_addr_batch = dataset
+        .scan()
+        .filter("id = 500")
+        .unwrap()
+        .with_row_address()
+        .project(&["id"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let before_addr = before_addr_batch
+        .column_by_name(ROW_ADDR)
+        .unwrap()
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .unwrap()
+        .value(0);
+
+    let mut ds = (*dataset).clone();
+    ds.delete("id < 150").await.unwrap();
+    let metrics = compact_files(
+        &mut ds,
+        CompactionOptions {
+            target_rows_per_fragment: 10_000,
+            defer_index_remap: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(metrics.fragments_removed > 0);
+    assert!(ds.manifest.uses_stable_row_ids());
+
+    let after_addr_batch = ds
+        .scan()
+        .filter("id = 500")
+        .unwrap()
+        .with_row_address()
+        .project(&["id"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let after_addr = after_addr_batch
+        .column_by_name(ROW_ADDR)
+        .unwrap()
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .unwrap()
+        .value(0);
+    assert_ne!(
+        before_addr, after_addr,
+        "compaction must relocate physical row addresses on stable-row-ID table"
+    );
+
+    let ds = Arc::new(ds);
+    let segments = load_segments(&ds, "text", DocumentGranularity::Row)
+        .await
+        .unwrap()
+        .unwrap();
+    let seg = segments
+        .iter()
+        .find(|s| s.uuid == segment.uuid)
+        .unwrap()
+        .clone();
+    let resolved = open_row_id_remapping(&ds, &seg, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            resolved,
+            Some((
+                _,
+                ResolvedRemapping::V1Translate { .. } | ResolvedRemapping::V0 { .. }
+            ))
+        ),
+        "expected active FRI remapping on compacted stable-row-ID table, got {resolved:?}"
+    );
+
+    let full = open_inverted_index_partitions(&ds, "text", &seg.uuid, None, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let mut tok = full.tokenizer();
+    let tokens = try_collect_query_tokens("srid_fri alpha", &mut tok).unwrap();
+    let scorer = Arc::new(
+        build_global_bm25_scorer(&[full], &tokens, &FtsSearchParams::default(), None)
+            .await
+            .unwrap(),
+    );
+
+    // Match parity.
+    let match_q = MatchQuery::new("srid_fri".to_string())
+        .with_column(Some("text".to_string()))
+        .with_fuzziness(Some(0))
+        .with_document_granularity(DocumentGranularity::Row);
+    let mut match_oracle = run_exec(Arc::new(
+        MatchQueryExec::new_with_segments(
+            ds.clone(),
+            match_q.clone(),
+            FtsSearchParams::default().with_limit(None),
+            PreFilterSource::None,
+            vec![seg.clone()],
+        )
+        .unwrap()
+        .with_base_scorer(scorer.clone()),
+    ))
+    .await
+    .unwrap();
+    sort_final_order(&mut match_oracle);
+    assert!(!match_oracle.is_empty());
+
+    let mut match_parts = Vec::new();
+    for &part_id in &part_ids {
+        let mut scopes = BTreeMap::new();
+        scopes.insert(seg.uuid, vec![part_id]);
+        let exec = MatchQueryExec::new_with_segments(
+            ds.clone(),
+            match_q.clone(),
+            FtsSearchParams::default().with_limit(None),
+            PreFilterSource::None,
+            vec![seg.clone()],
+        )
+        .unwrap()
+        .with_segment_partition_scopes(scopes)
+        .unwrap()
+        .with_base_scorer(scorer.clone());
+        match_parts.push(run_exec(Arc::new(exec)).await.unwrap());
+    }
+    let match_merged = merge_partition_results(match_parts, None);
+    assert_eq!(match_merged, match_oracle);
+
+    // Phrase parity.
+    let phrase_q = PhraseQuery::new("srid_fri alpha".to_string())
+        .with_column(Some("text".to_string()))
+        .with_document_granularity(DocumentGranularity::Row);
+    let mut phrase_oracle = run_exec(Arc::new(
+        PhraseQueryExec::new_with_segments(
+            ds.clone(),
+            phrase_q.clone(),
+            FtsSearchParams::default().with_limit(None),
+            PreFilterSource::None,
+            vec![seg.clone()],
+        )
+        .unwrap()
+        .with_base_scorer(scorer.clone()),
+    ))
+    .await
+    .unwrap();
+    sort_final_order(&mut phrase_oracle);
+    assert_eq!(phrase_oracle.len(), match_oracle.len());
+
+    let mut phrase_parts = Vec::new();
+    for &part_id in &part_ids {
+        let mut scopes = BTreeMap::new();
+        scopes.insert(seg.uuid, vec![part_id]);
+        let exec = PhraseQueryExec::new_with_segments(
+            ds.clone(),
+            phrase_q.clone(),
+            FtsSearchParams::default().with_limit(None),
+            PreFilterSource::None,
+            vec![seg.clone()],
+        )
+        .unwrap()
+        .with_segment_partition_scopes(scopes)
+        .unwrap()
+        .with_base_scorer(scorer.clone());
+        phrase_parts.push(run_exec(Arc::new(exec)).await.unwrap());
+    }
+    assert_eq!(merge_partition_results(phrase_parts, None), phrase_oracle);
+
+    // Cross-check against live table scan stable row IDs.
+    let scan_batch = ds
+        .scan()
+        .filter("text LIKE '%srid_fri%'")
+        .unwrap()
+        .with_row_id()
+        .project(&["id"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let mut live_rids: Vec<u64> = scan_batch
+        .column_by_name(ROW_ID)
+        .unwrap()
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .unwrap()
+        .values()
+        .to_vec();
+    live_rids.sort_unstable();
+    let mut got_rids: Vec<u64> = match_merged.iter().map(|(rid, _)| *rid).collect();
+    got_rids.sort_unstable();
+    assert_eq!(got_rids, live_rids);
 }
 
 #[tokio::test]
