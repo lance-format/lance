@@ -2767,14 +2767,48 @@ impl BTreeIndex {
     }
 
     /// Create a stream of all the data in the index, in the same format used to train the index
-    async fn data_stream(&self) -> Result<SendableRecordBatchStream> {
-        let lazy_reader = LazyIndexReader::new(self.store.clone(), self.ranges_to_files.clone());
-        let reader = lazy_reader.get().await?;
+    async fn data_stream(
+        &self,
+        readers: Option<Arc<tokio::sync::Semaphore>>,
+    ) -> Result<SendableRecordBatchStream> {
         let new_schema = Arc::new(self.train_schema());
         let new_schema_clone = new_schema.clone();
-        let batches = Self::page_stream(reader, self.batch_size, self.store.io_parallelism())
-            .await?
-            .map_ok(|(_, batch)| batch)
+        let pages = if let Some(readers) = readers {
+            // The ordered merge needs a head from every input. Holding a permit
+            // across a yield would deadlock before it could consume those heads.
+            let store = self.store.clone();
+            let ranges = self.ranges_to_files.clone();
+            let batch_size = self.batch_size;
+            stream::iter(0..self.page_lookup.batch.num_rows() as u64)
+                .then(move |page| {
+                    let store = store.clone();
+                    let readers = readers.clone();
+                    let ranges = ranges.clone();
+                    async move {
+                        let _permit = readers.acquire().await.expect("merge owns the semaphore");
+                        let (file, local_page) = if let Some(ranges) = &ranges {
+                            let (file, base) = ranges
+                                .get(&(page as u32))
+                                .ok_or_else(|| Error::internal("missing BTree page range"))?;
+                            (file.as_str(), page - u64::from(*base))
+                        } else {
+                            (BTREE_PAGES_NAME, page)
+                        };
+                        let reader = store.open_index_file(file).await?;
+                        reader.read_record_batch(local_page, batch_size).await
+                    }
+                })
+                .boxed()
+        } else {
+            let reader = LazyIndexReader::new(self.store.clone(), self.ranges_to_files.clone())
+                .get()
+                .await?;
+            Self::page_stream(reader, self.batch_size, self.store.io_parallelism())
+                .await?
+                .map_ok(|(_, batch)| batch)
+                .boxed()
+        };
+        let batches = pages
             .map_err(DataFusionError::from)
             .map_ok(move |batch| {
                 RecordBatch::try_new(
@@ -2851,13 +2885,32 @@ impl BTreeIndex {
         let source_io_buffer_size =
             merge_io_buffer_size(SchedulerConfig::default_io_buffer_bytes(), num_sources);
 
+        // Small local and remote merges keep their sequential page streams.
+        // In wide local merges a stream per page file would pin one FD each.
+        const LOCAL_MERGE_FILES: usize = 32;
+        let local_files: usize = segments
+            .iter()
+            .zip(old_data_filters)
+            .filter(|(s, f)| s.store.readers_may_pin_local_files() && !filter_keeps_nothing(f))
+            .map(|(s, _)| {
+                s.ranges_to_files
+                    .as_ref()
+                    .map_or(1, |ranges| ranges.iter().count())
+            })
+            .sum();
+        let readers = (local_files > LOCAL_MERGE_FILES)
+            .then(|| Arc::new(tokio::sync::Semaphore::new(LOCAL_MERGE_FILES)));
         let mut inputs: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(segments.len() + 1);
         for (segment, old_data_filter) in segments.iter().zip(old_data_filters) {
             if filter_keeps_nothing(old_data_filter) {
                 continue;
             }
             let segment = segment.with_io_buffer_size(source_io_buffer_size);
-            let stream = segment.data_stream().await?;
+            let local_readers = readers
+                .as_ref()
+                .filter(|_| segment.store.readers_may_pin_local_files())
+                .cloned();
+            let stream = segment.data_stream(local_readers).await?;
             let stream = if let Some(frag_reuse_index) = segment.frag_reuse_index.clone() {
                 // Legacy synchronous remapping path.
                 remap_row_ids(stream, frag_reuse_index)
@@ -9835,16 +9888,22 @@ mod tests {
         // The whole-index passes built on the stream still see every page.
         let frags = index.calculate_included_frags().await.unwrap();
         assert_eq!(frags.len(), 1);
-        let rows: usize = index
-            .data_stream()
+        let sequential: Vec<_> = index
+            .data_stream(None)
             .await
             .unwrap()
-            .try_collect::<Vec<_>>()
+            .try_collect()
+            .await
+            .unwrap();
+        let paged: Vec<_> = index
+            .data_stream(Some(Arc::new(tokio::sync::Semaphore::new(1))))
             .await
             .unwrap()
-            .iter()
-            .map(|b| b.num_rows())
-            .sum();
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(paged, sequential);
+        let rows: usize = paged.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(rows as u64, page_size * 4);
     }
 
@@ -9920,7 +9979,7 @@ mod tests {
 
         object_store.io_stats_incremental();
         let batches: Vec<RecordBatch> = index
-            .data_stream()
+            .data_stream(None)
             .await
             .unwrap()
             .try_collect()

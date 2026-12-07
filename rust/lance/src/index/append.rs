@@ -49,6 +49,7 @@ use crate::dataset::index::LanceIndexStoreExt;
 use crate::dataset::overlay::{collect_overlay_stale_rows_for_segment, overlaid_fragments};
 use crate::dataset::rowids::{load_row_id_sequences, translate_addr_treemap_to_row_ids};
 use crate::index::frag_reuse::{MergeClaim, tagged_merge_claim};
+use crate::index::scalar::segment_merge::open_source;
 use crate::index::scalar::zonemap;
 use crate::index::scalar::{
     IndexDetails, TrainingRows, TrainingScanOptions, fetch_index_details, label_list, list_element,
@@ -2316,35 +2317,39 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                 dataset.manifest.version,
             ))
         } else {
-            let mut indices = Vec::with_capacity(old_indices.len());
-            for idx in old_indices {
-                let index = dataset
-                    .open_generic_index_for_maintenance(
-                        &field_path,
-                        &idx.uuid,
-                        &NoOpMetricsCollector,
-                    )
-                    .await
-                    .map_err(|err| {
-                        Error::index(format!(
-                            "Cannot open index '{}' (segment {}) on column '{}': {}",
-                            idx.name, idx.uuid, field_path, err
-                        ))
-                    })?;
-                indices.push(index);
-            }
-
-            if indices
-                .windows(2)
-                .any(|w| w[0].index_type() != w[1].index_type())
+            let index_type = if old_indices
+                .iter()
+                .all(|idx| super::segment::segment_has_inverted_details(idx))
             {
-                return Err(Error::index(format!(
-                    "Append index: invalid index deltas: {:?}",
-                    old_indices
-                )));
-            }
-
-            let index_type = indices[0].index_type();
+                IndexType::Inverted
+            } else {
+                let mut kind = None;
+                for idx in old_indices {
+                    let index = dataset
+                        .open_generic_index_for_maintenance(
+                            &field_path,
+                            &idx.uuid,
+                            &NoOpMetricsCollector,
+                        )
+                        .await
+                        .map_err(|err| {
+                            Error::index(format!(
+                                "Cannot open index '{}' (segment {}) on column '{}': {}",
+                                idx.name, idx.uuid, field_path, err
+                            ))
+                        })?;
+                    if kind
+                        .replace(index.index_type())
+                        .is_some_and(|previous| previous != index.index_type())
+                    {
+                        return Err(Error::index(format!(
+                            "Append index: invalid index deltas: {:?}",
+                            old_indices
+                        )));
+                    }
+                }
+                kind.expect("old_indices is nonempty")
+            };
             match index_type {
                 IndexType::Inverted => {
                     let Some(mut selected_old_indices) = select_scalar_segments_to_optimize(
@@ -2495,7 +2500,7 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                     .await?;
 
                     let mut frag_bitmap = base_unindexed_bitmap;
-                    let mut selected_indices = Vec::with_capacity(selected_old_indices.len());
+
                     // Each segment keeps only its old rows still stored in the
                     // fragments it covers. A row-id-domain segment (legacy,
                     // predating `INVERTED_ROW_ADDR_DOMAIN_VERSION`) needs this:
@@ -2537,29 +2542,11 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                         )
                         .await?;
                         old_data_filters.push(filter);
-                        let scalar_index = dataset
-                            .open_scalar_index_for_maintenance(
-                                &field_path,
-                                &idx.uuid,
-                                &NoOpMetricsCollector,
-                            )
-                            .await?;
-                        let inverted_index = scalar_index
-                            .as_any()
-                            .downcast_ref::<InvertedIndex>()
-                            .ok_or_else(|| {
-                                Error::index(format!(
-                                    "Append index: expected inverted index segment {}, got {:?}",
-                                    idx.uuid,
-                                    scalar_index.index_type()
-                                ))
-                            })?;
-                        selected_indices.push(Arc::new(inverted_index.clone()));
                     }
 
                     let new_uuid = Uuid::new_v4();
                     let new_store = LanceIndexStore::from_dataset_for_new(&dataset, &new_uuid)?;
-                    let (created_index, new_dataset_version) = if selected_indices.is_empty() {
+                    let (created_index, new_dataset_version) = if selected_old_indices.is_empty() {
                         (
                             super::scalar::build_scalar_index(
                                 dataset.as_ref(),
@@ -2576,11 +2563,24 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                         )
                     } else {
                         (
-                            InvertedIndex::merge_segments(
-                                &selected_indices,
+                            InvertedIndex::merge_source_stream(
+                                stream::iter(
+                                    selected_old_indices.iter().copied().zip(old_data_filters),
+                                )
+                                .then(|(idx, filter)| {
+                                    let open = open_source::<InvertedIndex>(
+                                        &dataset,
+                                        &field_path,
+                                        idx,
+                                        None,
+                                        "Inverted",
+                                    );
+                                    async move { Ok((open.await?, filter)) }
+                                })
+                                .boxed(),
+                                None,
                                 new_data_stream,
                                 &new_store,
-                                &old_data_filters,
                                 options.progress.clone(),
                             )
                             .await?,
@@ -2638,7 +2638,7 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                 }
                 _ => Err(Error::index(format!(
                     "Append index: invalid index type: {:?}",
-                    indices[0].index_type()
+                    index_type
                 ))),
             }
         }?;
