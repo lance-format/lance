@@ -105,14 +105,18 @@ async fn classify_failed_apply(
     transaction_file: &str,
     read_version_state: Option<lance_table::transaction::ReadVersionState<'_>>,
     latest: u64,
-    index_hook: Option<&dyn CommitIndexHook>,
+    hooks: CommitHooks<'_>,
 ) -> Error {
+    let build_config = match build_config_for_attempt(read, staged, build_config, hooks).await {
+        Ok(build_config) => build_config,
+        Err(config_error) => return config_error,
+    };
     let prepared = match prepare_attempt(
         read,
         staged,
-        build_config,
+        &build_config,
         FragReuseUpdate::None,
-        index_hook,
+        hooks.index,
     )
     .await
     {
@@ -123,7 +127,7 @@ async fn classify_failed_apply(
         Some(read.manifest.as_ref()),
         prepared,
         transaction_file,
-        build_config,
+        &build_config,
         read_version_state,
     ) {
         Ok(replayed) => replayed,
@@ -1090,15 +1094,11 @@ async fn commit_transaction_inner(
                             // valid where it was written, so the replay takes
                             // it as submitted, not as rebased for this attempt.
                             submitted_transaction,
-                            // Derived from the latest version, but an action
-                            // set's config carries nothing version-specific:
-                            // only the timestamp, as no action set loads
-                            // spilled row lineage.
-                            &attempt_build_config,
+                            build_config,
                             transaction_file,
                             read_version_state,
                             dataset.manifest.version,
-                            hooks.index,
+                            hooks,
                         ))
                         .await)
                     }
@@ -1500,14 +1500,7 @@ mod tests {
                 ))],
             )])),
         );
-        let build_config = build_config_for_attempt(
-            &read,
-            &staged,
-            &ManifestBuildConfig::default(),
-            CommitHooks::default(),
-        )
-        .await
-        .unwrap();
+        let build_config = ManifestBuildConfig::default();
         let indices = load_attempt_indices(&read, &staged.operation, None)
             .await
             .unwrap();
@@ -1544,7 +1537,7 @@ mod tests {
             "transaction_file",
             read_version_state,
             read.manifest.version + 1,
-            None,
+            CommitHooks::default(),
         )
         .await;
 
@@ -1588,7 +1581,7 @@ mod tests {
             "transaction_file",
             read_version_state,
             read.manifest.version + 1,
-            None,
+            CommitHooks::default(),
         )
         .await;
 
