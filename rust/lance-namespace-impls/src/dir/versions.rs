@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use futures::TryStreamExt;
+use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use lance_core::Result;
+use lance_core::utils::parse::str_is_truthy;
 use lance_namespace::error::NamespaceError;
 use lance_namespace::models::{
     CreateTableVersionResponse, ListTableVersionsResponse, TableVersion,
@@ -588,8 +589,8 @@ impl DirectoryNamespace {
     /// Delete physical manifest files for the given table version ranges.
     ///
     /// This helper backs `batch_delete_table_versions`. It resolves each table's storage
-    /// location, computes the version file paths, and deletes them, returning an error on
-    /// the first failure.
+    /// location, computes the version file paths, and deletes them. On a failure, it
+    /// stops submitting deletes, but other keys in the current batch may be removed.
     ///
     /// Returns the number of files successfully deleted.
     pub(super) async fn delete_physical_version_files(
@@ -597,6 +598,15 @@ impl DirectoryNamespace {
         table_entries: &[TableDeleteEntry],
         branch: Option<&str>,
     ) -> Result<i64> {
+        // The native S3 store supports DeleteObjects and reports outcomes by key.
+        // Keep the existing single-path behavior for other providers.
+        let batch_s3_deletes = self.object_store.scheme() == "s3"
+            && !self
+                .storage_options
+                .as_ref()
+                .and_then(|options| options.get("use_opendal"))
+                .is_some_and(|value| str_is_truthy(value));
+
         let mut deleted_count = 0i64;
         for te in table_entries {
             let table_uri = self.resolve_table_location(&te.table_id).await?;
@@ -629,12 +639,34 @@ impl DirectoryNamespace {
                 })
                 .collect();
 
-            for (&v, version_path) in &location_by_version {
-                let vi = v as i64;
-                if !te.ranges.iter().any(|&(s, e)| vi >= s && (e < 0 || vi < e)) {
-                    continue;
+            let matched = location_by_version.into_iter().filter(|(version, _)| {
+                let version = *version as i64;
+                te.ranges
+                    .iter()
+                    .any(|&(start, end)| version >= start && (end < 0 || version < end))
+            });
+
+            if batch_s3_deletes {
+                // One S3 DeleteObjects request per batch limits partial deletion on
+                // a failure. Passing the full stream lets the client start up to 20
+                // requests before the first result is available.
+                const S3_DELETE_BATCH_SIZE: usize = 1_000;
+                let mut paths = matched.map(|(_, path)| path);
+                loop {
+                    let batch: Vec<_> = paths.by_ref().take(S3_DELETE_BATCH_SIZE).collect();
+                    if batch.is_empty() {
+                        break;
+                    }
+                    let pending = batch.iter().map(ToString::to_string).collect();
+                    let locations = stream::iter(batch.into_iter().map(Ok)).boxed();
+                    let results = self.object_store.delete_stream(locations);
+                    deleted_count += count_manifest_deletes(&table_uri, pending, results).await?;
                 }
-                match self.object_store.inner.delete(version_path).await {
+                continue;
+            }
+
+            for (v, version_path) in matched {
+                match self.object_store.inner.delete(&version_path).await {
                     Ok(_) => {
                         deleted_count += 1;
                     }
@@ -655,6 +687,42 @@ impl DirectoryNamespace {
     }
 }
 
+async fn count_manifest_deletes(
+    table_uri: &str,
+    mut pending: HashSet<String>,
+    mut results: BoxStream<'static, object_store::Result<Path>>,
+) -> Result<i64> {
+    let mut deleted_count = 0;
+    while let Some(result) = results.next().await {
+        match result {
+            Ok(path) if pending.remove(path.as_ref()) => deleted_count += 1,
+            Err(ObjectStoreError::NotFound { ref path, .. }) if pending.remove(path) => {}
+            outcome => {
+                let message = match outcome {
+                    Ok(path) => format!("unexpected delete result for '{path}'"),
+                    Err(error) => error.to_string(),
+                };
+                return Err(NamespaceError::Internal {
+                    message: format!(
+                        "Failed to delete versions for table at '{table_uri}': {message}"
+                    ),
+                }
+                .into());
+            }
+        }
+    }
+    if !pending.is_empty() {
+        return Err(NamespaceError::Internal {
+            message: format!(
+                "Failed to delete versions for table at '{table_uri}': missing delete results for {} manifest(s)",
+                pending.len(),
+            ),
+        }
+        .into());
+    }
+    Ok(deleted_count)
+}
+
 /// Parse a table version `page_token`: the canonical decimal form of a
 /// non-negative version. Empty or absent means the first page.
 fn parse_version_page_token(page_token: Option<&str>) -> Result<Option<i64>> {
@@ -670,4 +738,42 @@ fn parse_version_page_token(page_token: Option<&str>) -> Result<Option<i64>> {
                 })
         })
         .transpose()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rstest::rstest;
+
+    #[rstest]
+    #[case::already_absent("v1.manifest", Some("v2.manifest"), None)]
+    #[case::wrong_key("v1.manifest", Some("v3.manifest"), Some("v3.manifest"))]
+    #[case::duplicate("v1.manifest", Some("v1.manifest"), Some("v1.manifest"))]
+    #[case::omitted("v1.manifest", None, Some("missing delete results"))]
+    #[tokio::test]
+    async fn delete_results_must_account_for_each_requested_key(
+        #[case] deleted: &str,
+        #[case] absent: Option<&str>,
+        #[case] expected_error: Option<&str>,
+    ) {
+        let pending = HashSet::from(["v1.manifest".to_string(), "v2.manifest".to_string()]);
+        let mut results = vec![Ok(Path::from(deleted))];
+        if let Some(path) = absent {
+            results.push(Err(ObjectStoreError::NotFound {
+                path: path.to_string(),
+                source: "object is absent".into(),
+            }));
+        }
+        let result = count_manifest_deletes(
+            "s3://bucket/table.lance",
+            pending,
+            stream::iter(results).boxed(),
+        )
+        .await;
+        if let Some(message) = expected_error {
+            assert!(result.unwrap_err().to_string().contains(message));
+        } else {
+            assert_eq!(result.unwrap(), 1);
+        }
+    }
 }

@@ -2,6 +2,12 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::dataset::blob::test_util::{complete_blob_v2_array, complete_blob_v2_field};
+use crate::utils::test::data_file_schema;
+use crate::{BlobArrayBuilder, blob_field};
+use arrow_array::{GenericListArray, LargeBinaryArray, OffsetSizeTrait};
+use lance_arrow::BLOB_META_KEY;
+use lance_core::datatypes::{BlobHandling, OnMissing, OnTypeMismatch};
 
 #[tokio::test]
 async fn test_merge_insert_full_fragment_rewrite_with_json_columns() {
@@ -398,6 +404,410 @@ async fn test_merge_insert_with_blob_v1_source_provides_blob(
         expected.insert(0, (0, b"foo".to_vec()));
     }
     assert_eq!(actual, expected);
+}
+
+fn blob_list<O: OffsetSizeTrait>(payloads: &[&[u8]], legacy: bool) -> ArrayRef {
+    let (item, values): (Field, ArrayRef) = if legacy {
+        (
+            Field::new("item", DataType::LargeBinary, true).with_metadata(HashMap::from([(
+                BLOB_META_KEY.to_string(),
+                "true".to_string(),
+            )])),
+            Arc::new(LargeBinaryArray::from(payloads.to_vec())),
+        )
+    } else {
+        let mut builder = BlobArrayBuilder::new(payloads.len());
+        for payload in payloads {
+            builder.push_bytes(payload).unwrap();
+        }
+        (blob_field("item", true), builder.finish().unwrap())
+    };
+    Arc::new(GenericListArray::<O>::new(
+        Arc::new(item),
+        OffsetBuffer::from_lengths(std::iter::repeat_n(1, payloads.len())),
+        values,
+        None,
+    ))
+}
+
+#[rstest::rstest]
+#[case::full(false, false)]
+#[case::full_indexed(true, false)]
+#[case::partial_indexed(true, true)]
+#[tokio::test]
+async fn test_merge_insert_legacy_blob_lists(#[case] indexed: bool, #[case] partial: bool) {
+    let make_batch = |is_source| {
+        let (ids, payloads, flags): (_, [&[u8]; 2], _) = if is_source {
+            ([1, 2], [b"updated", b"inserted"], [200, 300])
+        } else {
+            ([0, 1], [b"keep", b"old"], [10, 20])
+        };
+        let flags: ArrayRef = Arc::new(Int64Array::from(flags.to_vec()));
+        // The source's ordinary struct child is non-nullable; the target's is nullable.
+        let flag = Arc::new(Field::new("flag", DataType::Int64, !is_source));
+        let attrs = Arc::new(StructArray::from(vec![(flag, flags.clone())])) as ArrayRef;
+        RecordBatch::try_from_iter_with_nullable([
+            (
+                "id",
+                Arc::new(Int64Array::from(ids.to_vec())) as ArrayRef,
+                false,
+            ),
+            ("list_blobs", blob_list::<i32>(&payloads, is_source), true),
+            (
+                "large_list_blobs",
+                blob_list::<i64>(&payloads, is_source),
+                true,
+            ),
+            ("attrs", attrs, true),
+            ("other", flags, true),
+        ])
+        .unwrap()
+    };
+    let mut dataset = InsertBuilder::new("memory://")
+        .with_params(&WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        })
+        .execute(vec![make_batch(false)])
+        .await
+        .unwrap();
+    if indexed {
+        dataset
+            .create_index(
+                &["id"],
+                IndexType::Scalar,
+                None,
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+
+    let dataset = Arc::new(dataset);
+    let make_job = || {
+        MergeInsertBuilder::try_new(dataset.clone(), vec!["id".to_string()])
+            .unwrap()
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(WhenNotMatched::InsertAll)
+            .try_build()
+            .unwrap()
+    };
+    let source = make_batch(true);
+    if !indexed {
+        let wrong_width = RecordBatch::try_from_iter([
+            ("id", source["id"].clone()),
+            ("list_blobs", source["large_list_blobs"].clone()),
+        ])
+        .unwrap();
+        let error = make_job()
+            .execute_batches(vec![wrong_width])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, Error::SchemaMismatch { difference, .. }
+                if difference.contains("list_blobs") && difference.contains("large_list")),
+            "{error}"
+        );
+    }
+    let source = if partial {
+        source.project(&[0, 1, 2, 3]).unwrap()
+    } else {
+        source
+    };
+    let (dataset, stats) = make_job().execute_batches(vec![source]).await.unwrap();
+    assert_eq!(stats.num_updated_rows, 1);
+    assert_eq!(stats.num_inserted_rows, 1);
+
+    let batch = dataset
+        .scan()
+        .blob_handling(BlobHandling::AllBinary)
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(batch.num_rows(), 3);
+    let ids = batch["id"].as_primitive::<arrow_array::types::Int64Type>();
+    let lists = batch["list_blobs"].as_list::<i32>();
+    let large_lists = batch["large_list_blobs"].as_list::<i64>();
+    let flags = batch["attrs"].as_struct()["flag"].as_primitive::<arrow_array::types::Int64Type>();
+    let others = batch["other"].as_primitive::<arrow_array::types::Int64Type>();
+    let expected: [(i64, &[u8], i64, Option<i64>); 3] = [
+        (0, b"keep", 10, Some(10)),
+        (1, b"updated", 200, Some(if partial { 20 } else { 200 })),
+        (2, b"inserted", 300, (!partial).then_some(300)),
+    ];
+    for (id, payload, flag, other) in expected {
+        let row = ids.iter().position(|value| value == Some(id)).unwrap();
+        assert_eq!(lists.value(row).as_binary::<i64>().value(0), payload);
+        assert_eq!(large_lists.value(row).as_binary::<i64>().value(0), payload);
+        assert_eq!(flags.value(row), flag);
+        assert_eq!(others.is_valid(row).then(|| others.value(row)), other);
+    }
+}
+
+#[tokio::test]
+async fn test_partial_merge_insert_with_reordered_blob_struct_children() {
+    let int = |value: i64| Arc::new(Int64Array::from(vec![value])) as ArrayRef;
+    let info = |children: [(&str, ArrayRef); 2]| {
+        Arc::new(StructArray::from(
+            RecordBatch::try_from_iter(children).unwrap(),
+        )) as ArrayRef
+    };
+    let target_info = info([
+        ("blobs", blob_list::<i32>(&[b"old"], false)),
+        ("flag", int(10)),
+    ]);
+    let target = RecordBatch::try_from_iter_with_nullable([
+        ("id", int(1), false),
+        ("info", target_info, false),
+        ("other", int(0), true),
+    ])
+    .unwrap();
+    let dataset = InsertBuilder::new("memory://")
+        .with_params(&WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        })
+        .execute(vec![target])
+        .await
+        .unwrap();
+    let source_info = info([
+        ("flag", int(55)),
+        ("blobs", blob_list::<i32>(&[b"inserted"], false)),
+    ]);
+    let source = RecordBatch::try_from_iter([("id", int(2)), ("info", source_info)]).unwrap();
+    let (dataset, stats) = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".into()])
+        .unwrap()
+        .when_matched(WhenMatched::DoNothing)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .try_build()
+        .unwrap()
+        .execute_batches(vec![source])
+        .await
+        .unwrap();
+    assert_eq!(stats.num_inserted_rows, 1);
+    let batch = dataset
+        .scan()
+        .blob_handling(BlobHandling::AllBinary)
+        .filter("id = 2")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(batch.num_rows(), 1);
+    let info = batch["info"].as_struct();
+    let flag = info["flag"].as_primitive::<arrow_array::types::Int64Type>();
+    let blobs = info["blobs"].as_list::<i32>().value(0);
+    assert_eq!(flag.value(0), 55);
+    assert_eq!(blobs.as_binary::<i64>().value(0), b"inserted");
+}
+
+#[tokio::test]
+async fn test_partial_merge_insert_preserves_promoted_blob_list_file_schema() {
+    // Creating a 2.2 table from legacy inputs reproduces the historical list
+    // tags around Blob v2 items.
+    let target = RecordBatch::try_from_iter_with_nullable([
+        ("id", Arc::new(Int64Array::from(vec![1])) as ArrayRef, false),
+        (
+            "other",
+            Arc::new(Int64Array::from(vec![10])) as ArrayRef,
+            true,
+        ),
+        ("list_blobs", blob_list::<i32>(&[b"old"], true), true),
+        ("large_list_blobs", blob_list::<i64>(&[b"old"], true), true),
+    ])
+    .unwrap();
+    let mut dataset = InsertBuilder::new("memory://")
+        .with_params(&WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        })
+        .execute(vec![target])
+        .await
+        .unwrap();
+    dataset
+        .create_index(
+            &["id"],
+            IndexType::Scalar,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    let dataset = Arc::new(dataset);
+    let original_schema = dataset.schema();
+    let list_fields = [("list_blobs", "list"), ("large_list_blobs", "large_list")];
+    for (name, tag) in list_fields {
+        let field = original_schema.field(name).unwrap();
+        assert_eq!(field.logical_type.as_str(), tag);
+        assert!(field.children[0].is_blob_v2());
+    }
+
+    let source = RecordBatch::try_from_iter_with_nullable([
+        ("id", Arc::new(Int64Array::from(vec![2])) as ArrayRef, false),
+        ("list_blobs", blob_list::<i32>(&[b"legacy"], true), true),
+        (
+            "large_list_blobs",
+            blob_list::<i64>(&[b"native"], false),
+            true,
+        ),
+    ])
+    .unwrap();
+    let source_schema = lance_core::datatypes::Schema::try_from(source.schema().as_ref()).unwrap();
+    // The legacy item forces the projection fallback. The native item would
+    // expose a fallback that rewrites the target's original list tag.
+    let error = original_schema
+        .project_by_schema(&source_schema, OnMissing::Error, OnTypeMismatch::Error)
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::Schema { .. }) && error.to_string().contains("incompatible fields"),
+        "{error}"
+    );
+
+    let UncommittedMergeInsert {
+        transaction, stats, ..
+    } = MergeInsertBuilder::try_new(dataset.clone(), vec!["id".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::DoNothing)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .try_build()
+        .unwrap()
+        .execute_uncommitted_batches(vec![source])
+        .await
+        .unwrap();
+    assert_eq!(stats.num_inserted_rows, 1);
+    assert_eq!(stats.num_updated_rows, 0);
+
+    let Operation::Update {
+        update_mode: Some(RewriteColumns),
+        new_fragments,
+        ..
+    } = &transaction.operation
+    else {
+        panic!("Expected the partial merge write path");
+    };
+    let [fragment] = new_fragments.as_slice() else {
+        panic!("Expected one inserted fragment");
+    };
+    let file_schema = data_file_schema(&dataset, &fragment.files[0].path).await;
+    for (name, _) in list_fields {
+        let original = original_schema.field(name).unwrap();
+        let input = source_schema.field(name).unwrap();
+        assert_ne!(input.id, original.id, "{name}");
+        assert_ne!(input.children[0].id, original.children[0].id, "{name}");
+        let written = file_schema.field(name).unwrap();
+        assert_eq!(written.logical_type, original.logical_type, "{name}");
+        assert_eq!(written.id, original.id, "{name}");
+        assert_eq!(written.children[0].id, original.children[0].id, "{name}");
+    }
+
+    let dataset = CommitBuilder::new(dataset)
+        .execute(transaction)
+        .await
+        .unwrap();
+    let mut scanner = dataset.scan();
+    scanner.blob_handling(BlobHandling::AllBinary);
+    scanner.filter("id = 2").unwrap();
+    let batch = scanner.try_into_batch().await.unwrap();
+    assert_eq!(batch.num_rows(), 1);
+    let list = batch["list_blobs"].as_list::<i32>().value(0);
+    let large_list = batch["large_list_blobs"].as_list::<i64>().value(0);
+    assert_eq!(list.as_binary::<i64>().value(0), b"legacy");
+    assert_eq!(large_list.as_binary::<i64>().value(0), b"native");
+    assert!(batch["other"].is_null(0));
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn test_merge_insert_preserves_range_in_promoted_blob_list(
+    #[values(false, true)] indexed: bool,
+) {
+    let make_batch = |item: Field, values: ArrayRef| {
+        let blobs: ArrayRef = Arc::new(ListArray::new(
+            Arc::new(item),
+            OffsetBuffer::from_lengths([1]),
+            values,
+            None,
+        ));
+        RecordBatch::try_from_iter([
+            ("id", Arc::new(Int64Array::from(vec![1])) as ArrayRef),
+            ("blobs", blobs),
+        ])
+        .unwrap()
+    };
+
+    let test_dir = TempStrDir::default();
+    let uri = format!("{test_dir}/table.lance");
+    let object = format!("{test_dir}/object.bin");
+    std::fs::write(&object, b"0123456789").unwrap();
+
+    let target = RecordBatch::try_from_iter([
+        ("id", Arc::new(Int64Array::from(vec![1])) as ArrayRef),
+        ("blobs", blob_list::<i32>(&[b"old"], true)),
+    ])
+    .unwrap();
+    let mut dataset = InsertBuilder::new(uri.as_str())
+        .with_params(&WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        })
+        .execute(vec![target])
+        .await
+        .unwrap();
+    let target_field = dataset.schema().field("blobs").unwrap();
+    // Promoting the item leaves the historical list tag and a minimal Blob v2 schema.
+    assert_eq!(target_field.logical_type.to_string(), "list");
+    assert!(target_field.children[0].is_blob_v2());
+    assert_eq!(target_field.children[0].children.len(), 2);
+    if indexed {
+        dataset
+            .create_index(
+                &["id"],
+                IndexType::Scalar,
+                None,
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+
+    let external_uri = Url::from_file_path(&object).unwrap().to_string();
+    let source = make_batch(
+        complete_blob_v2_field("item", true),
+        complete_blob_v2_array(
+            vec![None],
+            vec![Some(external_uri)],
+            vec![Some(2)],
+            vec![Some(3)],
+            None,
+        ),
+    );
+    let (_, stats) = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .with_params(&WriteParams {
+            allow_external_blob_outside_bases: true,
+            ..Default::default()
+        })
+        .try_build()
+        .unwrap()
+        .execute_batches(vec![source])
+        .await
+        .unwrap();
+    assert_eq!(stats.num_updated_rows, 1);
+
+    let dataset = Dataset::open(&uri).await.unwrap();
+    let batch = dataset
+        .scan()
+        .blob_handling(BlobHandling::AllBinary)
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(batch.num_rows(), 1);
+    let blobs = batch["blobs"].as_list::<i32>().value(0);
+    assert_eq!(blobs.as_binary::<i64>().value(0), b"234");
 }
 
 #[tokio::test]
@@ -1278,4 +1688,94 @@ async fn test_merge_insert_conversion_keeps_first_seen_order(#[case] source_type
             .collect::<Vec<_>>(),
         [Some("first"), Some("first")]
     );
+}
+
+/// A merge keyed on a JSON column must match a source given as Arrow JSON text
+/// against the stored documents. The join compares the key in the stored form
+/// (JSONB), so the source text is converted before the join; handed over as
+/// text it never compared equal and every source row was inserted again, even
+/// a document that exists in the target. Documents are compared by content: a
+/// differently formatted spelling of a stored document matches too.
+#[tokio::test]
+async fn test_merge_insert_on_json_key_matches_text_source() {
+    use lance_arrow::ARROW_EXT_NAME_KEY;
+    use lance_arrow::json::ARROW_JSON_EXT_NAME;
+
+    let json_metadata: HashMap<String, String> = [(
+        ARROW_EXT_NAME_KEY.to_string(),
+        ARROW_JSON_EXT_NAME.to_string(),
+    )]
+    .into();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("json", DataType::Utf8, false).with_metadata(json_metadata),
+        Field::new("value", DataType::Int32, false),
+    ]));
+    let docs = |rows: &[(&str, i32)]| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(
+                    rows.iter().map(|(doc, _)| *doc).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int32Array::from(
+                    rows.iter().map(|(_, value)| *value).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .unwrap()
+    };
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(
+            vec![Ok(docs(&[
+                (r#"{"p":"a"}"#, 1),
+                (r#"{"p":"b"}"#, 2),
+                (r#"{"p":"c"}"#, 3),
+            ]))],
+            schema.clone(),
+        ),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    // The first row repeats a stored document byte for byte, the second is the
+    // same document as a stored one spelled with other whitespace, and the
+    // third is new.
+    let source = docs(&[
+        (r#"{"p":"b"}"#, 20),
+        (r#"{"p": "c"}"#, 30),
+        (r#"{"p":"d"}"#, 40),
+    ]);
+    let (dataset, stats) = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["json".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .try_build()
+        .unwrap()
+        .execute_reader(Box::new(RecordBatchIterator::new(
+            vec![Ok(source)],
+            schema.clone(),
+        )))
+        .await
+        .unwrap();
+    assert_eq!(
+        (stats.num_updated_rows, stats.num_inserted_rows),
+        (2, 1),
+        "documents that exist in the target must be updated, not inserted again"
+    );
+
+    let batch = dataset
+        .scan()
+        .project(&["value"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let mut values = batch["value"].as_primitive::<Int32Type>().values().to_vec();
+    values.sort();
+    assert_eq!(values, vec![1, 20, 30, 40]);
 }

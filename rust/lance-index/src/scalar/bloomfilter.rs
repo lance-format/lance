@@ -15,8 +15,10 @@ use crate::scalar::registry::{
 use crate::scalar::{
     BloomFilterQuery, BuiltinIndexType, CreatedIndex, IndexFile, ScalarIndexParams, UpdateCriteria,
 };
+use arrow_array::cast::AsArray;
+use arrow_array::types;
 use arrow_array::{Array, BooleanArray, UInt64Array};
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use futures::TryStreamExt;
 use lance_arrow::stats::StatisticsAccumulator;
 use lance_core::utils::bloomfilter::as_bytes;
@@ -50,7 +52,8 @@ use lance_core::deepsize::DeepSizeOf;
 use roaring::RoaringBitmap;
 
 use super::zoned::{
-    ParallelZoneTrainer, ZoneBound, ZoneProcessor, rebuild_zones_parallel, search_zones,
+    ParallelZoneTrainer, ZoneBound, ZoneProcessor, matching_zone_fragments, rebuild_zones_parallel,
+    search_zones,
 };
 
 pub const BLOOMFILTER_FILENAME: &str = "bloomfilter.lance";
@@ -473,80 +476,84 @@ impl BloomFilterIndex {
                 }
             }
             BloomFilterQuery::IsIn(values) => {
-                // Check if any value in the set is in the bloom filter
-                for value in values {
-                    if value.is_null() {
-                        // Handle null values using has_null information
-                        if block.has_null {
-                            return Ok(true);
-                        }
-                        continue;
-                    }
-
-                    let found = match value {
-                        // Signed integers
-                        datafusion_common::ScalarValue::Int8(Some(val)) => sbbf.check(val),
-                        datafusion_common::ScalarValue::Int16(Some(val)) => sbbf.check(val),
-                        datafusion_common::ScalarValue::Int32(Some(val)) => sbbf.check(val),
-                        datafusion_common::ScalarValue::Int64(Some(val)) => sbbf.check(val),
-                        // Unsigned integers
-                        datafusion_common::ScalarValue::UInt8(Some(val)) => sbbf.check(val),
-                        datafusion_common::ScalarValue::UInt16(Some(val)) => sbbf.check(val),
-                        datafusion_common::ScalarValue::UInt32(Some(val)) => sbbf.check(val),
-                        datafusion_common::ScalarValue::UInt64(Some(val)) => sbbf.check(val),
-                        // Floating point
-                        datafusion_common::ScalarValue::Float32(Some(val)) => sbbf.check(val),
-                        datafusion_common::ScalarValue::Float64(Some(val)) => sbbf.check(val),
-                        // String types
-                        datafusion_common::ScalarValue::Utf8(Some(val)) => sbbf.check(val.as_str()),
-                        datafusion_common::ScalarValue::LargeUtf8(Some(val)) => {
-                            sbbf.check(val.as_str())
-                        }
-                        // Binary types
-                        datafusion_common::ScalarValue::Binary(Some(val)) => {
-                            sbbf.check(val.as_slice())
-                        }
-                        datafusion_common::ScalarValue::LargeBinary(Some(val)) => {
-                            sbbf.check(val.as_slice())
-                        }
-                        // Date and time types
-                        datafusion_common::ScalarValue::Date32(Some(val)) => sbbf.check(val),
-                        datafusion_common::ScalarValue::Date64(Some(val)) => sbbf.check(val),
-                        datafusion_common::ScalarValue::Time32Second(Some(val)) => sbbf.check(val),
-                        datafusion_common::ScalarValue::Time32Millisecond(Some(val)) => {
-                            sbbf.check(val)
-                        }
-                        datafusion_common::ScalarValue::Time64Microsecond(Some(val)) => {
-                            sbbf.check(val)
-                        }
-                        datafusion_common::ScalarValue::Time64Nanosecond(Some(val)) => {
-                            sbbf.check(val)
-                        }
-                        datafusion_common::ScalarValue::TimestampSecond(Some(val), _) => {
-                            sbbf.check(val)
-                        }
-                        datafusion_common::ScalarValue::TimestampMillisecond(Some(val), _) => {
-                            sbbf.check(val)
-                        }
-                        datafusion_common::ScalarValue::TimestampMicrosecond(Some(val), _) => {
-                            sbbf.check(val)
-                        }
-                        datafusion_common::ScalarValue::TimestampNanosecond(Some(val), _) => {
-                            sbbf.check(val)
-                        }
-                        _ => {
-                            return Err(Error::invalid_input_source(
-                                format!("Unsupported data type in bloom filter query: {:?}", value)
-                                    .into(),
-                            ));
-                        }
+                macro_rules! check_primitive {
+                    ($ty:ty) => {
+                        values
+                            .as_primitive::<$ty>()
+                            .iter()
+                            .any(|value| value.map_or(block.has_null, |v| sbbf.check(&v)))
                     };
-
-                    if found {
-                        return Ok(true);
-                    }
                 }
-                Ok(false) // None of the values were found
+
+                Ok(match values.data_type() {
+                    DataType::Int8 => check_primitive!(types::Int8Type),
+                    DataType::Int16 => check_primitive!(types::Int16Type),
+                    DataType::Int32 => check_primitive!(types::Int32Type),
+                    DataType::Int64 => check_primitive!(types::Int64Type),
+                    DataType::UInt8 => check_primitive!(types::UInt8Type),
+                    DataType::UInt16 => check_primitive!(types::UInt16Type),
+                    DataType::UInt32 => check_primitive!(types::UInt32Type),
+                    DataType::UInt64 => check_primitive!(types::UInt64Type),
+                    DataType::Float32 => check_primitive!(types::Float32Type),
+                    DataType::Float64 => check_primitive!(types::Float64Type),
+                    DataType::Date32 => check_primitive!(types::Date32Type),
+                    DataType::Date64 => check_primitive!(types::Date64Type),
+                    DataType::Time32(TimeUnit::Second) => check_primitive!(types::Time32SecondType),
+                    DataType::Time32(TimeUnit::Millisecond) => {
+                        check_primitive!(types::Time32MillisecondType)
+                    }
+                    DataType::Time64(TimeUnit::Microsecond) => {
+                        check_primitive!(types::Time64MicrosecondType)
+                    }
+                    DataType::Time64(TimeUnit::Nanosecond) => {
+                        check_primitive!(types::Time64NanosecondType)
+                    }
+                    DataType::Timestamp(TimeUnit::Second, _) => {
+                        check_primitive!(types::TimestampSecondType)
+                    }
+                    DataType::Timestamp(TimeUnit::Millisecond, _) => {
+                        check_primitive!(types::TimestampMillisecondType)
+                    }
+                    DataType::Timestamp(TimeUnit::Microsecond, _) => {
+                        check_primitive!(types::TimestampMicrosecondType)
+                    }
+                    DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+                        check_primitive!(types::TimestampNanosecondType)
+                    }
+                    DataType::Utf8 => values
+                        .as_string::<i32>()
+                        .iter()
+                        .any(|value| value.map_or(block.has_null, |v| sbbf.check(v))),
+                    DataType::LargeUtf8 => values
+                        .as_string::<i64>()
+                        .iter()
+                        .any(|value| value.map_or(block.has_null, |v| sbbf.check(v))),
+                    DataType::Binary => values
+                        .as_binary::<i32>()
+                        .iter()
+                        .any(|value| value.map_or(block.has_null, |v| sbbf.check(v))),
+                    DataType::LargeBinary => values
+                        .as_binary::<i64>()
+                        .iter()
+                        .any(|value| value.map_or(block.has_null, |v| sbbf.check(v))),
+                    DataType::Null => block.has_null && !values.is_empty(),
+                    data_type => {
+                        // A matching NULL short-circuits the list, but only if it
+                        // occurs before the first unsupported non-null value.
+                        let nulls = values.logical_nulls();
+                        for i in 0..values.len() {
+                            if nulls.as_ref().is_none_or(|n| n.is_valid(i)) {
+                                return Err(Error::invalid_input(format!(
+                                    "Unsupported data type in bloom filter query: {data_type}"
+                                )));
+                            }
+                            if block.has_null {
+                                return Ok(true);
+                            }
+                        }
+                        false
+                    }
+                })
             }
         }
     }
@@ -635,6 +642,30 @@ impl ScalarIndex for BloomFilterIndex {
             SearchResult::AtMost(_) => SearchResult::at_most(selected).with_nulls(nulls),
             SearchResult::AtLeast(_) => SearchResult::at_least(selected).with_nulls(nulls),
         })
+    }
+
+    async fn candidate_fragment_ids(
+        &self,
+        query: &dyn AnyQuery,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<Option<RoaringBitmap>> {
+        let Some(typed_query) = query.as_any().downcast_ref::<BloomFilterQuery>() else {
+            return Ok(None);
+        };
+        // Translating a matching zone through a row remapper can enumerate every
+        // row in the zone. Keep the segment's coverage for the worker to filter.
+        if self.frag_reuse_index.is_some() || self.batch_remapper.is_some() {
+            return Ok(None);
+        }
+        if matches!(typed_query, BloomFilterQuery::IsNull())
+            && let Some(null_rows) = &self.null_rows
+        {
+            return Ok(Some(null_rows.iter().map(|(&id, _)| id).collect()));
+        }
+        matching_zone_fragments(&self.zones, metrics, |zone| {
+            self.evaluate_block_against_query(zone, typed_query)
+        })
+        .map(Some)
     }
 
     fn results_are_row_addresses(&self) -> bool {
@@ -813,6 +844,54 @@ pub async fn read_bloomfilter_file_info(store: &dyn IndexStore) -> Result<BloomF
     Ok(BloomFilterFileInfo {
         params: BloomFilterIndexBuilderParams::from_file_metadata(metadata),
         has_null_rows: metadata.contains_key(NULL_BITMAP_META_KEY),
+    })
+}
+
+/// Physical Bloom filter block count and the build parameters recorded in its footer.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct BloomFilterScanSummary {
+    pub num_blocks: u64,
+    pub expected_items_per_block: Option<u64>,
+    pub target_false_positive_probability: Option<f64>,
+}
+
+/// Inspect the Bloom filter footer without loading filter blocks or null membership.
+pub async fn read_bloomfilter_scan_summary(
+    store: &dyn IndexStore,
+) -> Result<BloomFilterScanSummary> {
+    let reader = store.open_index_file(BLOOMFILTER_FILENAME).await?;
+    let metadata = &reader.schema().metadata;
+    let expected_items_per_block = metadata
+        .get(BLOOMFILTER_ITEM_META_KEY)
+        .map(|value| {
+            value.parse::<u64>().map_err(|error| {
+                Error::corrupt_file_named(
+                    BLOOMFILTER_FILENAME,
+                    format!("invalid {BLOOMFILTER_ITEM_META_KEY}: {error}"),
+                )
+            })
+        })
+        .transpose()?;
+    let target_false_positive_probability = metadata
+        .get(BLOOMFILTER_PROBABILITY_META_KEY)
+        .map(|value| {
+            value
+                .parse::<f64>()
+                .ok()
+                .filter(|value| (0.0..1.0).contains(value) && *value > 0.0)
+                .ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        BLOOMFILTER_FILENAME,
+                        format!("invalid {BLOOMFILTER_PROBABILITY_META_KEY}: {value}"),
+                    )
+                })
+        })
+        .transpose()?;
+    Ok(BloomFilterScanSummary {
+        num_blocks: reader.num_rows() as u64,
+        expected_items_per_block,
+        target_false_positive_probability,
     })
 }
 
@@ -1792,6 +1871,10 @@ impl ScalarIndexPlugin for BloomFilterIndexPlugin {
         "BloomFilter"
     }
 
+    fn supports_fragment_pruning(&self) -> bool {
+        true
+    }
+
     fn query_domain_recovery_support(&self, _index_details: &prost_types::Any) -> Option<bool> {
         Some(false)
     }
@@ -2227,11 +2310,11 @@ mod tests {
         assert_eq!(result, SearchResult::at_most(RowAddrTreeMap::new()));
 
         // Test IsIn query with NaN and finite values
-        let query = BloomFilterQuery::IsIn(vec![
-            ScalarValue::Float32(Some(f32::NAN)),
-            ScalarValue::Float32(Some(5.0)),
-            ScalarValue::Float32(Some(150.0)), // This value exists in the second block
-        ]);
+        let query = BloomFilterQuery::IsIn(Arc::new(arrow_array::Float32Array::from(vec![
+            f32::NAN,
+            5.0,
+            150.0, // This value exists in the second block
+        ])));
         let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
 
         // Should match all blocks since they all contain NaN values
@@ -2309,12 +2392,12 @@ mod tests {
         assert_eq!(result, SearchResult::at_most(RowAddrTreeMap::new()));
 
         // Test IsIn query with values from different zones
-        let query = BloomFilterQuery::IsIn(vec![
-            ScalarValue::Int64(Some(500)),   // Zone 0 (0-999)
-            ScalarValue::Int64(Some(2500)),  // Zone 2 (2000-2999)
-            ScalarValue::Int64(Some(7500)),  // Zone 7 (7000-7999)
-            ScalarValue::Int64(Some(50000)), // Not in any zone
-        ]);
+        let query = BloomFilterQuery::IsIn(Arc::new(arrow_array::Int64Array::from(vec![
+            500,   // Zone 0 (0-999)
+            2500,  // Zone 2 (2000-2999)
+            7500,  // Zone 7 (7000-7999)
+            50000, // Not in any zone
+        ])));
         let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
 
         // Should match zones 0, 2, and 7
@@ -2399,11 +2482,11 @@ mod tests {
         assert_eq!(result, SearchResult::at_most(RowAddrTreeMap::new()));
 
         // Test IsIn query with string values
-        let query = BloomFilterQuery::IsIn(vec![
-            ScalarValue::Utf8(Some("value_025".to_string())), // First zone
-            ScalarValue::Utf8(Some("value_175".to_string())), // Second zone
-            ScalarValue::Utf8(Some("nonexistent".to_string())), // Not present
-        ]);
+        let query = BloomFilterQuery::IsIn(Arc::new(arrow_array::StringArray::from(vec![
+            "value_025",   // First zone
+            "value_175",   // Second zone
+            "nonexistent", // Not present
+        ])));
         let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
 
         // Should match both zones
@@ -2674,11 +2757,12 @@ mod tests {
         assert_eq!(result, SearchResult::at_most(RowAddrTreeMap::new()));
 
         // Test IsIn query with multiple timestamp values
-        let query = BloomFilterQuery::IsIn(vec![
-            ScalarValue::TimestampNanosecond(Some(timestamp_values[10]), None), // First zone
-            ScalarValue::TimestampNanosecond(Some(timestamp_values[85]), None), // Second zone
-            ScalarValue::TimestampNanosecond(Some(999_999_999i64), None),       // Not present
-        ]);
+        let query =
+            BloomFilterQuery::IsIn(Arc::new(arrow_array::TimestampNanosecondArray::from(vec![
+                timestamp_values[10], // First zone
+                timestamp_values[85], // Second zone
+                999_999_999i64,       // Not present
+            ])));
         let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
         let mut expected = RowAddrTreeMap::new();
         expected.insert_range(0..100); // Should match both zones
@@ -2794,10 +2878,7 @@ mod tests {
         assert_eq!(result, SearchResult::exact(RowAddrTreeMap::new()));
 
         // Test IsIn query
-        let query = BloomFilterQuery::IsIn(vec![
-            ScalarValue::Int32(Some(100)),
-            ScalarValue::Int32(Some(600)),
-        ]);
+        let query = BloomFilterQuery::IsIn(Arc::new(arrow_array::Int32Array::from(vec![100, 600])));
         let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
         let mut expected = RowAddrTreeMap::new();
         expected.insert_range(0..250); // Zone containing 100
@@ -2866,10 +2947,7 @@ mod tests {
         }
 
         // Test 2: IsIn query - should also return all rows
-        let query = BloomFilterQuery::IsIn(vec![
-            ScalarValue::Int64(Some(0)),
-            ScalarValue::Int64(Some(10)),
-        ]);
+        let query = BloomFilterQuery::IsIn(Arc::new(arrow_array::Int64Array::from(vec![0, 10])));
         let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
 
         match result {
@@ -2888,6 +2966,28 @@ mod tests {
             }
             _ => panic!("Expected AtMost search result from bloomfilter"),
         }
+        let block = &index.zones[0];
+        let empty = BloomFilterQuery::IsIn(arrow_array::new_empty_array(&DataType::Int64));
+        assert!(!index.evaluate_block_against_query(block, &empty).unwrap());
+        let only_null = BloomFilterQuery::IsIn(arrow_array::new_null_array(&DataType::Null, 1));
+        assert!(
+            index
+                .evaluate_block_against_query(block, &only_null)
+                .unwrap()
+        );
+
+        let unsupported =
+            |values| BloomFilterQuery::IsIn(Arc::new(arrow_array::BooleanArray::from(values)));
+        let error = index
+            .evaluate_block_against_query(block, &unsupported(vec![Some(true), None]))
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("Boolean"));
+        assert!(
+            index
+                .evaluate_block_against_query(block, &unsupported(vec![None, Some(true)]))
+                .unwrap()
+        );
     }
 
     #[test]
@@ -3078,6 +3178,10 @@ mod tests {
             BLOOMFILTER_FILENAME, BLOOMFILTER_ITEM_META_KEY, BLOOMFILTER_PROBABILITY_META_KEY,
         };
         use arrow_array::BooleanArray;
+        // Even a legacy index stores a real SBBF payload; only the null bitmap
+        // global buffer is absent. One 32-byte block is the minimum valid filter.
+        let bloom_filter_data = Sbbf::with_log2_num_bytes(5).to_bytes();
+        assert_eq!(bloom_filter_data.len(), 32);
         let schema = Arc::new(Schema::new(vec![
             Field::new("fragment_id", DataType::UInt64, false),
             Field::new("zone_start", DataType::UInt64, false),
@@ -3092,7 +3196,9 @@ mod tests {
                 Arc::new(UInt64Array::from(vec![0u64])) as _,
                 Arc::new(UInt64Array::from(vec![3u64])) as _,
                 Arc::new(BooleanArray::from(vec![has_null])) as _,
-                Arc::new(arrow_array::BinaryArray::from_vec(vec![b"".as_ref()])) as _,
+                Arc::new(arrow_array::BinaryArray::from_vec(vec![
+                    bloom_filter_data.as_slice(),
+                ])) as _,
             ],
         )
         .unwrap();

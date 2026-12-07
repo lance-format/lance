@@ -324,11 +324,6 @@ impl HNSW {
             return Ok(Vec::new());
         }
 
-        let mut prefilter_generator = self
-            .inner
-            .visited_generator_queue
-            .pop()
-            .unwrap_or_else(|| VisitedGenerator::new(storage.len()));
         let rerank_query = query.clone();
         // A reranking search keeps `ef` candidates on every path for `VectorStore::rerank`.
         let (top_k, k) = (k, if params.reranks() { params.ef } else { k });
@@ -342,45 +337,53 @@ impl HNSW {
             (results, 0)
         } else if prefilter.is_empty() {
             self.search_basic(query, k, &params, None, storage)?
-        } else if let Some(prefilter_bitset) =
-            build_prefilter_bitset(storage, prefilter.as_ref(), &mut prefilter_generator)
-        {
-            let remained = prefilter_bitset.count_ones();
-            // Upper layers visit neighborhoods on descent. At level zero,
-            // neighboring nodes often share edges, especially within a tenant
-            // cluster. Charge once per beam slot plus the descent estimate.
-            let upper_levels = self.max_level().saturating_sub(1) as usize;
-            let graph_work = params
-                .ef
-                .saturating_add(upper_levels.saturating_mul(self.inner.params.m));
-            // A dispersed mask with pass rate p also takes about ef / p graph
-            // visits to fill the beam. Basic scores rejected nodes and ACORN
-            // examines their neighborhoods. The flat scan scores each set bit
-            // once in storage order. Compare without dividing by a tiny p.
-            let scan_cheaper_than_filling_beam =
-                (remained as u128).pow(2) <= params.ef as u128 * storage.len() as u128;
-            // Basic traversal can score an entire rejected cluster before it
-            // reaches the passing rows. Keep its sparse-mask scan safeguard
-            // even when the dispersed-mask estimate favors traversal.
-            let sparse_basic_mask = !params.use_acorn && remained < storage.len() / 10;
-            if remained <= graph_work
-                || scan_cheaper_than_filling_beam
-                || sparse_basic_mask
-                || self.len() < storage.len()
-            {
-                // Only a storage scan can see matching rows beyond the graph.
-                self.flat_search(storage, query, k, prefilter_bitset, &params)
-            } else if params.use_acorn {
-                self.search_acorn(query, k, &params, &prefilter_bitset, storage)?
-            } else {
-                self.search_basic(query, k, &params, Some(prefilter_bitset), storage)?
-            }
         } else {
-            self.search_basic(query, k, &params, None, storage)?
+            let mut prefilter_generator = self
+                .inner
+                .visited_generator_queue
+                .pop()
+                .unwrap_or_else(|| VisitedGenerator::new(storage.len()));
+            let filtered_results = if let Some(prefilter_bitset) =
+                build_prefilter_bitset(storage, prefilter.as_ref(), &mut prefilter_generator)
+            {
+                let remained = prefilter_bitset.count_ones();
+                // Upper layers visit neighborhoods on descent. At level zero,
+                // neighboring nodes often share edges, especially within a tenant
+                // cluster. Charge once per beam slot plus the descent estimate.
+                let upper_levels = self.max_level().saturating_sub(1) as usize;
+                let graph_work = params
+                    .ef
+                    .saturating_add(upper_levels.saturating_mul(self.inner.params.m));
+                // A dispersed mask with pass rate p also takes about ef / p graph
+                // visits to fill the beam. Basic scores rejected nodes and ACORN
+                // examines their neighborhoods. The flat scan scores each set bit
+                // once in storage order. Compare without dividing by a tiny p.
+                let scan_cheaper_than_filling_beam =
+                    (remained as u128).pow(2) <= params.ef as u128 * storage.len() as u128;
+                // Basic traversal can score an entire rejected cluster before it
+                // reaches the passing rows. Keep its sparse-mask scan safeguard
+                // even when the dispersed-mask estimate favors traversal.
+                let sparse_basic_mask = !params.use_acorn && remained < storage.len() / 10;
+                if remained <= graph_work
+                    || scan_cheaper_than_filling_beam
+                    || sparse_basic_mask
+                    || self.len() < storage.len()
+                {
+                    // Only a storage scan can see matching rows beyond the graph.
+                    self.flat_search(storage, query, k, prefilter_bitset, &params)
+                } else if params.use_acorn {
+                    self.search_acorn(query, k, &params, &prefilter_bitset, storage)?
+                } else {
+                    self.search_basic(query, k, &params, Some(prefilter_bitset), storage)?
+                }
+            } else {
+                self.search_basic(query, k, &params, None, storage)?
+            };
+            // Another search can already have returned a generator to the queue.
+            let _ = self.inner.visited_generator_queue.push(prefilter_generator);
+            filtered_results
         };
         metrics.record_comparisons(deletion_comparisons + comparisons);
-        // if the queue is full, we just don't push it back, so ignore the error here
-        let _ = self.inner.visited_generator_queue.push(prefilter_generator);
         if params.reranks() && storage.rerank(rerank_query, params.dist_q_c, &mut results) {
             // The search applied the bounds to the scores rerank replaced.
             let lower = params.lower_bound.unwrap_or(f32::MIN);
@@ -4215,17 +4218,36 @@ mod tests {
         let share = sample_blocked_share(&filter.mask(), TOTAL, 64, |id| store.row_id(id));
         assert_eq!(share, 0.0);
 
-        let batch = hnsw
+        let (_, speculative_comparisons) = hnsw
+            .search_past_deletions(&query, 10, &params, &store, filter.as_ref())
+            .unwrap();
+        assert!(speculative_comparisons > 0);
+        let fallback_metrics = LocalMetricsCollector::default();
+        let fallback = masked_prefilter(
+            (0..TOTAL as u64)
+                .filter(|id| !deleted.contains(id))
+                .collect(),
+        );
+        let expected = hnsw
             .search(
-                query,
+                query.clone(),
                 10,
                 params,
                 &store,
-                filter.clone(),
-                &NoOpMetricsCollector,
+                fallback,
+                &fallback_metrics,
             )
             .unwrap();
+        let metrics = LocalMetricsCollector::default();
+        let batch = hnsw
+            .search(query, 10, params, &store, filter.clone(), &metrics)
+            .unwrap();
         assert_eq!(batch.num_rows(), 10);
+        assert_eq!(batch, expected);
+        assert_eq!(
+            metrics.comparisons.load(Ordering::Relaxed),
+            speculative_comparisons + fallback_metrics.comparisons.load(Ordering::Relaxed)
+        );
         let row_ids = batch[lance_core::ROW_ID]
             .as_primitive::<arrow_array::types::UInt64Type>()
             .values();

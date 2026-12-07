@@ -6,6 +6,7 @@ use crate::block_on;
 use crate::error::Result;
 use crate::ffi::JNIEnvExt;
 use crate::traits::{FromJObjectWithEnv, FromJString, IntoJava, import_vec};
+use crate::transaction::CommitMetadata;
 use crate::utils::{extract_storage_options, to_rust_map};
 use arrow::datatypes::Schema;
 use arrow::ffi::FFI_ArrowSchema;
@@ -25,6 +26,7 @@ impl BlockingDataset {
     pub fn commit_transaction(
         &mut self,
         transaction: Transaction,
+        commit_metadata: CommitMetadata,
         store_params: ObjectStoreParams,
         detached: bool,
         enable_v2_manifest_paths: bool,
@@ -55,6 +57,7 @@ impl BlockingDataset {
         if let Some(handler) = commit_handler {
             builder = builder.with_commit_handler(handler);
         }
+        let builder = commit_metadata.configure_builder(builder);
         let new_dataset = block_on(builder.execute(transaction))?;
         Ok(BlockingDataset { inner: new_dataset })
     }

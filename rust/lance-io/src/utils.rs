@@ -31,17 +31,36 @@ pub const METADATA_READ_CHUNK_SIZE: usize = 16 * 1024 * 1024;
 /// [`Reader::io_parallelism`], clamped to at least 1: a `buffered(0)` window
 /// never polls its input, so an unvalidated reader value (e.g.
 /// `LANCE_URING_IO_PARALLELISM=0`) would hang the read.
+#[deprecated(note = "Use `read_range_in_chunks_u64` for 64-bit file positions")]
 pub fn read_range_in_chunks(
     reader: &dyn Reader,
     range: Range<usize>,
     chunk_size: usize,
 ) -> impl Stream<Item = object_store::Result<Bytes>> + '_ {
+    read_range_in_chunks_u64(reader, range.start as u64..range.end as u64, chunk_size)
+}
+
+/// Read a 64-bit file range in bounded concurrent chunks, yielding them in file order.
+pub fn read_range_in_chunks_u64(
+    reader: &dyn Reader,
+    range: Range<u64>,
+    chunk_size: usize,
+) -> impl Stream<Item = object_store::Result<Bytes>> + '_ {
+    if chunk_size == 0 || range.start > range.end {
+        let error = Error::invalid_input(format!(
+            "invalid chunked read: range={range:?}, chunk_size={chunk_size}"
+        ));
+        return futures::future::Either::Left(futures::stream::once(futures::future::ready(Err(
+            error.into(),
+        ))));
+    }
     let end = range.end;
-    let chunk_ranges = range
-        .step_by(chunk_size)
-        .map(move |start| start..min(start + chunk_size, end));
-    futures::stream::iter(chunk_ranges.map(|chunk| reader.get_range(chunk)))
-        .buffered(reader.io_parallelism().max(1))
+    let chunks = range.step_by(chunk_size).map(move |start| {
+        reader.get_range_u64(start..start.saturating_add(chunk_size as u64).min(end))
+    });
+    futures::future::Either::Right(
+        futures::stream::iter(chunks).buffered(reader.io_parallelism().max(1)),
+    )
 }
 
 /// A [`Buf`] over a sequence of [`Bytes`] chunks in file order.
@@ -163,28 +182,35 @@ impl Buf for ChunkedBuf {
 /// We write protobuf by first writing the length of the message as a u32,
 /// followed by the message itself.
 pub async fn read_message<M: Message + Default>(reader: &dyn Reader, pos: usize) -> Result<M> {
-    let file_size = reader.size().await?;
-    // A message is a u32 length prefix followed by its body; both must lie before
-    // the end. A `pos` too close to the end means the reader size is too small
-    // (e.g. a stale cached size). Reject it rather than slice a short buffer and
-    // panic.
-    if pos + 4 > file_size {
-        return Err(Error::io("file size is too small".to_string()));
+    let pos = pos as u64;
+    let file_size = reader.size_u64().await?;
+    let body_start = pos
+        .checked_add(4)
+        .filter(|end| *end <= file_size)
+        .ok_or_else(|| Error::io("file size is too small"))?;
+    let end = pos
+        .saturating_add(reader.block_size().max(4) as u64)
+        .min(file_size);
+    let buf = reader.get_range_u64(pos..end).await?;
+    if buf.len() < 4 {
+        return Err(Error::io("file size is too small"));
     }
-
-    let range = pos..min(pos + reader.block_size(), file_size);
-    let buf = reader.get_range(range.clone()).await?;
     let msg_len = LittleEndian::read_u32(&buf) as usize;
+    let body_end = body_start
+        .checked_add(msg_len as u64)
+        .filter(|end| *end <= file_size)
+        .ok_or_else(|| Error::io("file size is too small"))?;
 
-    if msg_len + 4 > buf.len() {
-        let remaining_range = range.end..min(4 + pos + msg_len, file_size);
+    if msg_len > buf.len() - 4 {
+        let remaining_range = pos + buf.len() as u64..body_end;
         // Fetching the remainder as concurrent chunks lifts the
         // single-connection throughput cap on large messages (e.g. manifests of
         // datasets with many fragments); decoding straight from the chunks
         // avoids re-copying the whole message into one buffer.
         let mut full = ChunkedBuf::default();
         full.push(buf.slice(4..));
-        let mut chunks = read_range_in_chunks(reader, remaining_range, METADATA_READ_CHUNK_SIZE);
+        let mut chunks =
+            read_range_in_chunks_u64(reader, remaining_range, METADATA_READ_CHUNK_SIZE);
         while let Some(chunk) = chunks.try_next().await? {
             full.push(chunk);
         }
@@ -212,10 +238,10 @@ pub async fn read_struct<
 }
 
 pub async fn read_last_block(reader: &dyn Reader) -> object_store::Result<Bytes> {
-    let file_size = reader.size().await?;
-    let block_size = reader.block_size();
+    let file_size = reader.size_u64().await?;
+    let block_size = reader.block_size() as u64;
     let begin = file_size.saturating_sub(block_size);
-    reader.get_range(begin..file_size).await
+    reader.get_range_u64(begin..file_size).await
 }
 
 pub fn read_metadata_offset(bytes: &Bytes) -> Result<usize> {
@@ -227,7 +253,9 @@ pub fn read_metadata_offset(bytes: &Bytes) -> Result<usize> {
         )));
     }
     let offset_bytes = bytes.slice(len - 16..len - 8);
-    Ok(LittleEndian::read_u64(offset_bytes.as_ref()) as usize)
+    let offset = LittleEndian::read_u64(offset_bytes.as_ref());
+    usize::try_from(offset)
+        .map_err(|_| Error::io(format!("metadata offset {offset} exceeds usize::MAX")))
 }
 
 /// Read the version from the footer bytes
@@ -373,6 +401,8 @@ mod tests {
     use prost::Message;
 
     use super::{ChunkedBuf, read_message};
+    #[cfg(unix)]
+    use std::os::unix::fs::FileExt;
 
     use crate::{
         Error, Result,
@@ -381,7 +411,7 @@ mod tests {
         object_writer::ObjectWriter,
         traits::{ProtoStruct, WriteExt, Writer},
         utils::{
-            METADATA_READ_CHUNK_SIZE, read_message_from_buf, read_range_in_chunks, read_struct,
+            METADATA_READ_CHUNK_SIZE, read_message_from_buf, read_range_in_chunks_u64, read_struct,
         },
     };
 
@@ -440,11 +470,21 @@ mod tests {
 
         let range = 5..data.len() - 3;
         let mut assembled = BytesMut::new();
-        let mut chunks = read_range_in_chunks(reader.as_ref(), range.clone(), 1024);
+        #[expect(
+            deprecated,
+            reason = "Exercise the pointer-sized compatibility adapter"
+        )]
+        let mut chunks = super::read_range_in_chunks(reader.as_ref(), range.clone(), 1024);
         while let Some(chunk) = chunks.try_next().await.unwrap() {
             assembled.extend_from_slice(&chunk);
         }
         assert_eq!(assembled.as_ref(), &data[range]);
+        let error = read_range_in_chunks_u64(reader.as_ref(), 0..1, 0)
+            .try_next()
+            .await
+            .unwrap_err();
+        assert!(matches!(error, object_store::Error::Generic { .. }));
+        assert!(error.to_string().contains("chunk_size=0"), "{error}");
     }
 
     #[tokio::test]
@@ -462,7 +502,7 @@ mod tests {
 
         let assembled = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let mut buf = BytesMut::new();
-            let mut chunks = read_range_in_chunks(&reader, 0..data.len(), 1024);
+            let mut chunks = read_range_in_chunks_u64(&reader, 0..data.len() as u64, 1024);
             while let Some(chunk) = chunks.try_next().await.unwrap() {
                 buf.extend_from_slice(&chunk);
             }
@@ -471,6 +511,33 @@ mod tests {
         .await
         .expect("chunked read with a zero-parallelism reader must not hang");
         assert_eq!(assembled.as_ref(), &data[..]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_message_across_4gib() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let position = (1u64 << 32) - 6;
+        let message = Bytes::from_static(b"message crossing the boundary");
+        let encoded = message.encode_to_vec();
+        file.as_file()
+            .write_all_at(&(encoded.len() as u32).to_le_bytes(), position)
+            .unwrap();
+        file.as_file().write_all_at(&encoded, position + 4).unwrap();
+        let (store, path) = ObjectStore::from_uri(file.path().to_str().unwrap())
+            .await
+            .unwrap();
+        let reader = store
+            .as_ref()
+            .clone()
+            .with_block_size(5)
+            .open(&path)
+            .await
+            .unwrap();
+        let actual: Bytes = read_message(reader.as_ref(), position as usize)
+            .await
+            .unwrap();
+        assert_eq!(actual, message);
     }
 
     #[tokio::test]
@@ -521,7 +588,7 @@ mod tests {
         let reader = store.open(&src).await.unwrap();
         let mut writer = store.create(&dst).await.unwrap();
         let copied = writer
-            .copy_range_from_reader(reader.as_ref(), 2..5)
+            .copy_range_from_reader_u64(reader.as_ref(), 2..5)
             .await
             .unwrap();
         writer.shutdown().await.unwrap();

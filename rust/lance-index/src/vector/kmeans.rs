@@ -54,10 +54,12 @@ use crate::vector::utils::SimpleIndex;
 use lance_core::{Error, Result};
 
 pub mod emeans;
+mod membership_owner_index;
 pub mod profile;
 
-use emeans::assign::NearestCentroid;
-use emeans::{EMeansParams, train_emeans};
+use emeans::assign::{CenteredCentroids, DotCentroids, NearestCentroid, assign_rows_dot};
+use emeans::{BatchSize, EMeansParams, train_emeans};
+use membership_owner_index::MembershipOwnerIndex;
 use profile::{Phase, Work};
 
 /// The clustering algorithm a k-means trainer runs.
@@ -549,9 +551,7 @@ fn gemm_membership_and_dist(
 ) -> (Vec<Option<u32>>, Vec<Option<f32>>) {
     let prepared = f32::prepare_centroids(centroids, dimension);
     let num_rows = data.len() / dimension;
-    let chunk_rows = (MEMBERSHIP_CHUNK_BYTES / (dimension * size_of::<f32>()))
-        .min(num_rows.div_ceil(MEMBERSHIP_MIN_TASKS))
-        .max(MEMBERSHIP_MIN_TASK_ROWS);
+    let chunk_rows = membership_task_rows(num_rows, dimension);
     data[..num_rows * dimension]
         .par_chunks(chunk_rows * dimension)
         .flat_map_iter(|vectors| {
@@ -571,8 +571,49 @@ fn gemm_membership_and_dist(
         .unzip()
 }
 
-/// [`KMeansAlgo::membership_of_rows`] for `f32` vectors under L2: every task
-/// scores its rows against all centroids with the tiled GEMM of e-means
+/// [`gemm_membership_and_dist`] under Dot distance, `1 - x.c`: the centroid of
+/// every `f32` vector of `data` that minimizes that distance plus its entry of
+/// `biases` (none when unbalanced), and the unbiased distance to it.
+fn gemm_dot_membership_and_dist(
+    centroids: &[f32],
+    data: &[f32],
+    dimension: usize,
+    biases: Option<Vec<f32>>,
+) -> (Vec<Option<u32>>, Vec<Option<f32>>) {
+    let prepared = DotCentroids::new(centroids, dimension, biases);
+    let num_rows = data.len() / dimension;
+    let chunk_rows = membership_task_rows(num_rows, dimension);
+    data[..num_rows * dimension]
+        .par_chunks(chunk_rows * dimension)
+        // Lloyd iterations of a hierarchy node trained on this thread take
+        // this path too, so it must stay inline there.
+        .with_min_len(job_min_len(1))
+        .flat_map_iter(|vectors| {
+            let _busy = profile::work(Work::Assign);
+            let rows: Vec<usize> = (0..vectors.len() / dimension).collect();
+            let mut assignments = Vec::with_capacity(rows.len());
+            assign_rows_dot(
+                vectors,
+                dimension,
+                centroids,
+                &prepared,
+                &rows,
+                &mut assignments,
+            );
+            assignments.into_iter().map(Option::unzip)
+        })
+        .unzip()
+}
+
+/// Rows per GEMM membership task over `num_rows` rows.
+fn membership_task_rows(num_rows: usize, dimension: usize) -> usize {
+    (MEMBERSHIP_CHUNK_BYTES / (dimension * size_of::<f32>()))
+        .min(num_rows.div_ceil(MEMBERSHIP_MIN_TASKS))
+        .max(MEMBERSHIP_MIN_TASK_ROWS)
+}
+
+/// [`KMeansAlgo::membership_of_rows`] for `f32` vectors under L2 or Dot: every
+/// task scores its rows against all centroids with the tiled GEMM of e-means
 /// assignment, reading the rows in place. Tasks are sequential inside, so the
 /// parallelism comes from the many chunks of a large node and from sibling
 /// nodes, never from rayon jobs per vector.
@@ -581,24 +622,31 @@ fn gemm_membership_of_rows(
     data: &[f32],
     dimension: usize,
     indices: &[usize],
+    is_dot: bool,
 ) -> Vec<Option<u32>> {
-    let prepared = f32::prepare_centroids(centroids, dimension);
-    let chunk_rows = (MEMBERSHIP_CHUNK_BYTES / (dimension * size_of::<f32>()))
-        .min(indices.len().div_ceil(MEMBERSHIP_MIN_TASKS))
-        .max(MEMBERSHIP_MIN_TASK_ROWS);
+    enum Prepared {
+        L2(CenteredCentroids),
+        Dot(DotCentroids),
+    }
+    let prepared = if is_dot {
+        Prepared::Dot(DotCentroids::new(centroids, dimension, None))
+    } else {
+        Prepared::L2(f32::prepare_centroids(centroids, dimension))
+    };
+    let chunk_rows = membership_task_rows(indices.len(), dimension);
     indices
         .par_chunks(chunk_rows)
         .flat_map_iter(|rows| {
             let _busy = profile::work(Work::Assign);
             let mut assignments = Vec::with_capacity(rows.len());
-            f32::assign_rows(
-                data,
-                dimension,
-                centroids,
-                &prepared,
-                rows,
-                &mut assignments,
-            );
+            match &prepared {
+                Prepared::L2(prepared) => {
+                    f32::assign_rows(data, dimension, centroids, prepared, rows, &mut assignments)
+                }
+                Prepared::Dot(prepared) => {
+                    assign_rows_dot(data, dimension, centroids, prepared, rows, &mut assignments)
+                }
+            }
             assignments
                 .into_iter()
                 .map(|assignment| assignment.map(|(centroid, _)| centroid))
@@ -737,27 +785,51 @@ fn sum_members_single_pass<N: Float + Send + Sync>(
         .unwrap_or_else(|| vec![0.0; k * dimension])
 }
 
-/// Sums the members of each centroid with the centroids split across workers,
-/// each scanning all of `data` for its own slice of the table.
+/// Sums the members of each centroid with the centroids split across workers.
+/// Each owner scans the memberships or uses a stable row index when indexing
+/// can amortize the repeated scans. Both visit a centroid's rows in input order.
 fn sum_members_centroid_split<N: Float + Send + Sync>(
     data: &[N],
     dimension: usize,
     k: usize,
     membership: &[Option<u32>],
+    num_cpus: usize,
 ) -> Vec<f64> {
     let mut centroids = vec![0.0; k * dimension];
 
-    let mut num_cpus = get_num_compute_intensive_cpus();
-    if k < num_cpus || k < 16 {
-        num_cpus = 1;
-    }
+    let num_cpus = if k < num_cpus || k < 16 { 1 } else { num_cpus };
     let chunk_size = k / num_cpus;
-
-    centroids
+    let centroid_chunks = centroids
         .par_chunks_mut(dimension * chunk_size)
         .enumerate()
-        .with_max_len(1)
-        .for_each(|(i, centroids)| {
+        .with_max_len(1);
+
+    // The rescan also handles a trailing partial vector. Only index whole rows.
+    if data.len().is_multiple_of(dimension)
+        && !TRAINS_ON_THIS_THREAD.get()
+        && let Some(owner_index) = MembershipOwnerIndex::for_workload::<N>(
+            &membership[..membership.len().min(data.len() / dimension)],
+            dimension,
+            k,
+            chunk_size,
+            num_cpus.min(rayon::current_num_threads()),
+        )
+    {
+        centroid_chunks.for_each(|(owner, centroids)| {
+            let _busy = profile::work(Work::Update);
+            let first_cluster = owner * chunk_size;
+            for row in owner_index.rows_for_owner(owner) {
+                let cluster_id = membership[row].expect("indexed row has a cluster") as usize;
+                let local_id = cluster_id - first_cluster;
+                let centroid = &mut centroids[local_id * dimension..][..dimension];
+                let vector = &data[row * dimension..][..dimension];
+                centroid.iter_mut().zip(vector).for_each(|(c, v)| {
+                    *c += v.to_f64().expect("Arrow floats can be represented as f64")
+                });
+            }
+        });
+    } else {
+        centroid_chunks.for_each(|(i, centroids)| {
             let _busy = profile::work(Work::Update);
             let start = i * chunk_size;
             let end = ((i + 1) * chunk_size).min(k);
@@ -777,6 +849,7 @@ fn sum_members_centroid_split<N: Float + Send + Sync>(
                     }
                 });
         });
+    }
     centroids
 }
 
@@ -914,6 +987,23 @@ where
         {
             return gemm_membership_and_dist(centroids, data, dimension);
         }
+        // Dot assignment of `f32` vectors, balanced or not, as in Lloyd
+        // training and the IVF shuffle. PQ-sized tables keep the per-vector
+        // kernel, as under L2, and `f16` keeps the AMX path below.
+        if index.is_none()
+            && distance_type == DistanceType::Dot
+            && let (Some(centroids), Some(data)) =
+                (T::as_f32_slice(centroids), T::as_f32_slice(data))
+            && !fits_l2_prepared(centroids.len(), dimension)
+        {
+            let biases = cluster_sizes.map(|sizes| {
+                sizes
+                    .iter()
+                    .map(|size| balance_factor * *size as f32)
+                    .collect()
+            });
+            return gemm_dot_membership_and_dist(centroids, data, dimension, biases);
+        }
         let cluster_and_dists = match index {
             Some(index) => data
                 .par_chunks(dimension)
@@ -1018,8 +1108,16 @@ where
         distance_type: DistanceType,
     ) -> Vec<Option<u32>> {
         match (T::as_f32_slice(centroids), T::as_f32_slice(data)) {
-            (Some(centroids), Some(data)) if distance_type == DistanceType::L2 => {
-                gemm_membership_of_rows(centroids, data, dimension, indices)
+            (Some(centroids), Some(data))
+                if matches!(distance_type, DistanceType::L2 | DistanceType::Dot) =>
+            {
+                gemm_membership_of_rows(
+                    centroids,
+                    data,
+                    dimension,
+                    indices,
+                    distance_type == DistanceType::Dot,
+                )
             }
             _ => gathered_membership_of_rows::<T::Native, Self>(
                 centroids,
@@ -1044,7 +1142,13 @@ where
             let rows_per_chunk = membership.len().div_ceil(SINGLE_PASS_MAX_CHUNKS).max(1);
             sum_members_single_pass(data, dimension, k, membership, rows_per_chunk)
         } else {
-            sum_members_centroid_split(data, dimension, k, membership)
+            sum_members_centroid_split(
+                data,
+                dimension,
+                k,
+                membership,
+                get_num_compute_intensive_cpus(),
+            )
         };
 
         centroids
@@ -1798,8 +1902,16 @@ impl KMeans {
         let train = || match &params.hierarchical_node_algorithm {
             KMeansAlgorithm::Lloyd => Self::train_kmeans::<T, Algo>(&training, k, &node_params),
             KMeansAlgorithm::EMeans(emeans_params) => {
+                // Nodes shrink down the hierarchy, so a fixed batch larger
+                // than a node's training rows uses all of them, as documented
+                // on `BatchSize::Fixed`.
+                let batch_size = match emeans_params.batch_size {
+                    BatchSize::Fixed(rows) => BatchSize::Fixed(rows.min(training_indices.len())),
+                    law => law,
+                };
                 let emeans_params = EMeansParams {
                     seed: node_params.seed,
+                    batch_size,
                     ..emeans_params.clone()
                 };
                 train_emeans(&training, k, &emeans_params)
@@ -2195,6 +2307,26 @@ pub fn kmeans_find_partitions_arrow_array(
     }
 }
 
+#[inline]
+fn f32_to_total_order_u32(v: f32) -> u32 {
+    let bits = v.to_bits();
+    if bits & 0x8000_0000 != 0 {
+        !bits
+    } else {
+        bits ^ 0x8000_0000
+    }
+}
+
+#[inline]
+fn total_order_u32_to_f32(bits: u32) -> f32 {
+    let raw = if bits & 0x8000_0000 != 0 {
+        bits ^ 0x8000_0000
+    } else {
+        !bits
+    };
+    f32::from_bits(raw)
+}
+
 /// KMeans finds N nearest partitions.
 ///
 /// Parameters:
@@ -2203,13 +2335,63 @@ fn smallest_nprobes(
     dists: Vec<f32>,
     nprobes: usize,
 ) -> arrow::error::Result<(UInt32Array, Float32Array)> {
-    // TODO: use heap to just keep nprobes smallest values.
-    let dists_arr = Float32Array::from(dists);
-    let indices = sort_to_indices(&dists_arr, None, Some(nprobes))?;
-    let dists = arrow::compute::take(&dists_arr, &indices, None)?
-        .as_primitive::<Float32Type>()
-        .clone();
-    Ok((indices, dists))
+    let n = dists.len();
+    let k = nprobes.min(n);
+    if k == 0 {
+        return Ok((
+            UInt32Array::from(Vec::<u32>::new()),
+            Float32Array::from(Vec::<f32>::new()),
+        ));
+    }
+    let pack = |d: f32, idx: usize| -> u64 {
+        ((f32_to_total_order_u32(d) as u64) << 32) | (idx as u32 as u64)
+    };
+    let sorted_keys: Vec<u64> = if k <= 64 && k.saturating_mul(8) < n {
+        // Bounded max-heap scan: avoids allocating an O(n) pair buffer and
+        // rejects ~98% of centroids with a single raw f32 comparison before
+        // packing or touching the heap.
+        let mut heap = std::collections::BinaryHeap::with_capacity(k);
+        for (idx, &d) in dists[..k].iter().enumerate() {
+            heap.push(pack(d, idx));
+        }
+        let mut worst = *heap.peek().expect("k > 0");
+        let mut worst_f32 = total_order_u32_to_f32((worst >> 32) as u32);
+        let mut worst_is_nan = worst_f32.is_nan();
+        for (offset, &d) in dists[k..].iter().enumerate() {
+            if d <= worst_f32 || worst_is_nan || d.is_nan() {
+                let key = pack(d, k + offset);
+                if key < worst {
+                    if let Some(mut top) = heap.peek_mut() {
+                        *top = key;
+                    }
+                    worst = *heap.peek().expect("k > 0");
+                    worst_f32 = total_order_u32_to_f32((worst >> 32) as u32);
+                    worst_is_nan = worst_f32.is_nan();
+                }
+            }
+        }
+        heap.into_sorted_vec()
+    } else {
+        let mut keys: Vec<u64> = dists
+            .into_iter()
+            .enumerate()
+            .map(|(idx, d)| pack(d, idx))
+            .collect();
+        if k < n {
+            keys.select_nth_unstable(k - 1);
+            keys.truncate(k);
+        }
+        keys.sort_unstable();
+        keys
+    };
+
+    let mut indices = Vec::with_capacity(k);
+    let mut sorted_dists = Vec::with_capacity(k);
+    for key in sorted_keys {
+        indices.push(key as u32);
+        sorted_dists.push(total_order_u32_to_f32((key >> 32) as u32));
+    }
+    Ok((UInt32Array::from(indices), Float32Array::from(sorted_dists)))
 }
 
 /// `Dot` distances from `query` to every centroid, through the AMX-FP16 kernel,
@@ -2840,17 +3022,20 @@ mod tests {
         assert!(err.to_string().contains("empty query"), "{err}");
     }
 
-    /// Unbiased flat L2 assignment against a large centroid table, as the IVF
-    /// shuffle runs it, picks the centroid pairwise L2 picks up to rounding on
-    /// exact ties, reports the same distance, and leaves NaN rows unassigned.
+    /// Unbiased flat L2 and Dot assignment against a large centroid table, as
+    /// the IVF shuffle runs it, picks the centroid the pairwise distance picks
+    /// up to rounding on exact ties, reports the same distance, and leaves NaN
+    /// rows unassigned.
     #[rstest]
     #[case::ivf_partitions(2_000, 366, 128)]
     #[case::high_dimension(300, 40, 1024)]
     #[case::large_low_dimension_table(1_000, 4_096, 16)]
-    fn test_flat_l2_gemm_assignment_matches_pairwise(
+    #[case::odd_dimension(777, 129, 33)]
+    fn test_flat_gemm_assignment_matches_pairwise(
         #[case] num_rows: usize,
         #[case] k: usize,
         #[case] dimension: usize,
+        #[values(DistanceType::L2, DistanceType::Dot)] distance_type: DistanceType,
     ) {
         let mut rng = SmallRng::seed_from_u64(5);
         let mut data: Vec<f32> = (0..num_rows * dimension)
@@ -2865,12 +3050,13 @@ mod tests {
             &centroids,
             &data,
             dimension,
-            DistanceType::L2,
+            distance_type,
             0.0,
             None,
             None,
         );
 
+        let distance = distance_type.try_func::<f32>().unwrap();
         assert_eq!(membership.len(), num_rows);
         assert_eq!((membership[1], distances[1]), (None, None));
         for (row, vector) in data
@@ -2880,12 +3066,12 @@ mod tests {
         {
             let pairwise: Vec<f32> = centroids
                 .chunks_exact(dimension)
-                .map(|centroid| l2::l2(vector, centroid))
+                .map(|centroid| distance(vector, centroid))
                 .collect();
             let expected = argmin(pairwise.iter().copied()).unwrap();
             let best = pairwise[expected as usize];
             let chosen = membership[row].unwrap();
-            let tolerance = 1e-4 * best.max(1.0);
+            let tolerance = 1e-4 * best.abs().max(1.0);
             assert!(
                 (pairwise[chosen as usize] - best).abs() <= tolerance,
                 "row {row}: centroid {chosen} at {} is not tied with {expected} at {best}",
@@ -3001,6 +3187,50 @@ mod tests {
         assert_eq!(first_components.len(), NUM_GROUPS);
     }
 
+    /// Balanced Dot assignment, as Lloyd training runs it with a balance
+    /// factor, picks the centroid that minimizes
+    /// `1 - x.c + balance_factor * size` as the per-vector path does, and
+    /// reports the unbiased distance.
+    #[test]
+    fn test_balanced_dot_gemm_assignment_matches_pairwise() {
+        let (num_rows, k, dimension) = (1_500, 100, 48);
+        let mut rng = SmallRng::seed_from_u64(13);
+        let data: Vec<f32> = (0..num_rows * dimension)
+            .map(|_| rng.random_range(-1.0..1.0))
+            .collect();
+        let centroids: Vec<f32> = (0..k * dimension)
+            .map(|_| rng.random_range(-1.0..1.0))
+            .collect();
+        let cluster_sizes: Vec<usize> = (0..k).map(|_| rng.random_range(0..40)).collect();
+        let balance_factor = 0.02;
+
+        let (membership, distances) = KMeansAlgoFloat::<Float32Type>::compute_membership_and_dist(
+            &centroids,
+            &data,
+            dimension,
+            DistanceType::Dot,
+            balance_factor,
+            Some(&cluster_sizes),
+            None,
+        );
+
+        let mut pairwise = vec![0.0; k];
+        for (row, vector) in data.chunks_exact(dimension).enumerate() {
+            dot_distance_batch_into(vector, &centroids, dimension, &mut pairwise);
+            let (expected, expected_distance) = argmin_value_float_with_bias(
+                pairwise.iter().copied(),
+                Some(
+                    cluster_sizes
+                        .iter()
+                        .map(|size| balance_factor * *size as f32),
+                ),
+            )
+            .unwrap();
+            assert_eq!(membership[row], Some(expected), "row {row}");
+            assert!((distances[row].unwrap() - expected_distance).abs() <= 1e-5);
+        }
+    }
+
     /// With no centroids, flat L2 assignment of vectors too wide for
     /// `L2Prepared`, as a partition split can request, leaves every row
     /// unassigned instead of panicking in the GEMM path.
@@ -3032,12 +3262,14 @@ mod tests {
     // A deep node: rows within 0.001 of each other at 1000 from the origin,
     // where an uncentered expansion rounds by more than their gaps.
     #[case::far_from_origin(3_000, 16, 128, 1000.0, 0.001)]
+    #[case::odd_dimension(1_001, 17, 47, 0.0, 1.0)]
     fn test_gemm_membership_matches_gathered_path(
         #[case] num_rows: usize,
         #[case] k: usize,
         #[case] dimension: usize,
         #[case] offset: f32,
         #[case] spread: f32,
+        #[values(DistanceType::L2, DistanceType::Dot)] distance_type: DistanceType,
     ) {
         let mut rng = SmallRng::seed_from_u64(11);
         let mut data: Vec<f32> = (0..2 * num_rows * dimension)
@@ -3059,30 +3291,36 @@ mod tests {
             &data,
             dimension,
             &indices,
-            DistanceType::L2,
+            distance_type,
         );
         let gathered = gathered_membership_of_rows::<f32, KMeansAlgoFloat<Float32Type>>(
             &centroids,
             &data,
             dimension,
             &indices,
-            DistanceType::L2,
+            distance_type,
         );
 
         assert_eq!(gemm.len(), indices.len());
         assert_eq!(gemm[num_rows - 1], None);
         assert_eq!(gemm, gathered);
         // The gathered path shares the GEMM for wide vectors, so check against
-        // direct L2 as well.
+        // the direct kernel as well.
+        let mut distances = vec![0.0; k];
         let direct: Vec<Option<u32>> = indices
             .iter()
             .map(|&row| {
                 let vector = &data[row * dimension..(row + 1) * dimension];
-                argmin(
-                    centroids
-                        .chunks_exact(dimension)
-                        .map(|centroid| l2::l2(vector, centroid)),
-                )
+                match distance_type {
+                    DistanceType::Dot => {
+                        compute_partition(&centroids, vector, distance_type, &mut distances)
+                    }
+                    _ => argmin(
+                        centroids
+                            .chunks_exact(dimension)
+                            .map(|centroid| l2::l2(vector, centroid)),
+                    ),
+                }
             })
             .collect();
         assert_eq!(gemm, direct);
@@ -3209,7 +3447,7 @@ mod tests {
         let expected = sum_members_sequential(data.values(), dim, k, &membership);
         // 50 rows in chunks of 4: 13 partial tables to merge.
         let single_pass = sum_members_single_pass(data.values(), dim, k, &membership, 4);
-        let split = sum_members_centroid_split(data.values(), dim, k, &membership);
+        let split = sum_members_centroid_split(data.values(), dim, k, &membership, 2);
         for (actual, name) in [(&single_pass, "single pass"), (&split, "centroid split")] {
             for (value, reference) in actual.iter().zip(&expected) {
                 assert!(
@@ -3218,6 +3456,57 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_indexed_member_sums_preserve_input_order() {
+        let (k, dim, rows, workers) = (71, 2, 2049, 12);
+        let membership: Vec<_> = (0..rows)
+            .map(|row| match row % 17 {
+                0 => None,
+                1 => Some(k as u32),
+                _ => Some((row % k) as u32),
+            })
+            .collect();
+        // These terms make summation order observable even with f64 sums.
+        let data: Vec<f64> = (0..rows)
+            .flat_map(|row| {
+                let value = match (row / k) % 3 {
+                    0 => 1e20,
+                    1 => 1.0,
+                    _ => -1e20,
+                };
+                [value, value + (row % k) as f64]
+            })
+            .collect();
+        let mut expected = vec![0.0_f64; k * dim];
+        for (row, member) in membership.iter().enumerate() {
+            if let Some(cluster_id) = member.filter(|&id| (id as usize) < k) {
+                let start = cluster_id as usize * dim;
+                expected[start] += data[row * dim];
+                expected[start + 1] += data[row * dim + 1];
+            }
+        }
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            assert!(
+                MembershipOwnerIndex::for_workload::<f64>(
+                    &membership,
+                    dim,
+                    k,
+                    k / workers,
+                    workers
+                )
+                .is_some(),
+                "fixture must select indexing"
+            );
+            let actual = sum_members_centroid_split(&data, dim, k, &membership, workers);
+            assert_eq!(actual, expected);
+        });
     }
 
     #[rstest]
@@ -3232,7 +3521,7 @@ mod tests {
         // Exercise both summation strategies without a large centroid table.
         for sums in [
             sum_members_single_pass(&data, 2, 1, &membership, rows.div_ceil(4)),
-            sum_members_centroid_split(&data, 2, 1, &membership),
+            sum_members_centroid_split(&data, 2, 1, &membership, 1),
         ] {
             for sum in sums {
                 assert_eq!(num_traits::ToPrimitive::to_f64(&sum).unwrap(), expected_sum);
@@ -4262,6 +4551,24 @@ mod tests {
         );
     }
 
+    /// A fixed batch larger than the deepest nodes' training rows must not
+    /// abort hierarchical training.
+    #[test]
+    fn test_hierarchical_emeans_fixed_batch_larger_than_node() {
+        const K: usize = 300;
+        let data = skewed_training_data(K * 32, 8);
+        let params = KMeansParams {
+            hierarchical_node_algorithm: KMeansAlgorithm::EMeans(EMeansParams {
+                batch_size: BatchSize::Fixed(K * 32),
+                ..Default::default()
+            }),
+            seed: Some(42),
+            ..Default::default()
+        };
+        let kmeans = KMeans::new_with_params(&data, K, &params).unwrap();
+        assert_eq!(kmeans.centroids.len(), K * 8);
+    }
+
     #[test]
     fn test_hierarchical_emeans_rejects_dot() {
         let data = skewed_training_data(300 * 4, 4);
@@ -4293,5 +4600,38 @@ mod tests {
             first.centroids.as_primitive::<Float32Type>().values(),
             second.centroids.as_primitive::<Float32Type>().values()
         );
+    }
+
+    #[test]
+    fn test_smallest_nprobes_matches_total_cmp_across_paths() {
+        let mut dists: Vec<f32> = (0..1024)
+            .map(|i| ((i * 7919) % 1024) as f32 * 0.25 - 50.0)
+            .collect();
+        dists[10] = -0.0;
+        dists[11] = 0.0;
+        dists[12] = -0.0;
+        dists[13] = f32::NEG_INFINITY;
+        dists[14] = f32::INFINITY;
+        dists[15] = f32::NAN;
+        dists[16] = dists[100]; // tie
+
+        let mut expected: Vec<(f32, u32)> = dists
+            .iter()
+            .enumerate()
+            .map(|(i, &d)| (d, i as u32))
+            .collect();
+        expected.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        // Exercises bounded max-heap (k=1, 20, 64), select_nth (k=200), and full sort (k=1024).
+        for k in [0, 1, 20, 64, 200, 1024, 2000] {
+            let (ids, vals) = smallest_nprobes(dists.clone(), k).unwrap();
+            let want = k.min(dists.len());
+            assert_eq!(ids.len(), want);
+            assert_eq!(vals.len(), want);
+            for (i, &(exp_dist, exp_id)) in expected.iter().enumerate().take(want) {
+                assert_eq!(ids.value(i), exp_id, "k={k} pos={i}");
+                assert_eq!(vals.value(i).to_bits(), exp_dist.to_bits(), "k={k} pos={i}");
+            }
+        }
     }
 }

@@ -10,12 +10,18 @@ use super::field_dependencies::input_field_ids;
 
 use std::sync::Arc;
 
+use arrow_array::RecordBatch;
+use datafusion::error::DataFusionError;
+use datafusion_physical_plan::SendableRecordBatchStream;
+use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
+use lance_core::ROW_ADDR;
 use lance_core::utils::address::RowAddress;
-use lance_index::scalar::RowAddrTranslator;
-use lance_index::scalar::inverted::InvertedIndexPlugin;
+use lance_core::utils::row_addr_remap::RowAddrRemap;
+use lance_index::scalar::index_files_to_table;
+use lance_index::scalar::inverted::{INVERTED_ROW_ADDR_DOMAIN_VERSION, InvertedIndexPlugin};
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::{TrainingCriteria, TrainingOrdering};
-use lance_index::scalar::{CreatedIndex, index_files_to_table, table_files_to_index};
+use lance_index::scalar::{RowAddrTranslator, materialize_remap};
 use lance_index::{IndexType, metrics::NoOpMetricsCollector, progress::NoopIndexBuildProgress};
 use roaring::RoaringBitmap;
 use uuid::Uuid;
@@ -31,6 +37,51 @@ use crate::index::scalar::{
 use crate::index::vector::details::vector_index_details_default;
 use crate::index::vector::remap_vector_index;
 use crate::{Dataset, Error, Result};
+
+/// Rewrite a training scan's `_rowaddr` column through `mapping`, dropping the
+/// rows it deletes.
+///
+/// A rebuild during a rewrite scans the dataset as it stands *before* the
+/// commit, so its addresses are the ones the rewrite is about to retire.
+/// Training on them directly would publish an index whose postings point at
+/// fragments the commit removes -- queries would find nothing and report no
+/// error. `mapping` is the same old-to-new address map the in-place remap
+/// path applies, so running the scan through it puts the rebuilt segment in
+/// the committed snapshot's address space.
+fn remap_training_stream(
+    stream: SendableRecordBatchStream,
+    mapping: Arc<RowAddrRemap>,
+) -> SendableRecordBatchStream {
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::UInt64Type;
+    use arrow_array::{BooleanArray, UInt64Array};
+    use futures::StreamExt;
+
+    let schema = stream.schema();
+    let mapped = stream.map(move |batch| {
+        let batch = batch?;
+        let Some(column) = batch.column_by_name(ROW_ADDR) else {
+            return Err(DataFusionError::Execution(format!(
+                "a rebuild during a rewrite needs `{ROW_ADDR}` to translate its scan, but the \
+                 training data does not carry it"
+            )));
+        };
+        let mut addrs = column
+            .as_primitive_opt::<UInt64Type>()
+            .ok_or_else(|| DataFusionError::Execution(format!("`{ROW_ADDR}` is not a u64 column")))?
+            .iter()
+            .collect::<Vec<_>>();
+        mapping.remap_in_place(&mut addrs);
+        let keep = BooleanArray::from_iter(addrs.iter().map(|addr| Some(addr.is_some())));
+        let translated: UInt64Array = addrs.into_iter().flatten().collect();
+        let batch = arrow::compute::filter_record_batch(&batch, &keep)?;
+        let index = batch.schema().index_of(ROW_ADDR)?;
+        let mut columns = batch.columns().to_vec();
+        columns[index] = Arc::new(translated);
+        Ok(RecordBatch::try_new(batch.schema(), columns)?)
+    });
+    Box::pin(RecordBatchStreamAdapter::new(schema, mapped))
+}
 
 /// Addresses checked per translation while deciding whether a remap deletes
 /// every indexed row; the check stops at the first surviving row.
@@ -195,7 +246,7 @@ pub(crate) async fn remap_index(
                 return Ok(RemapResult::Drop);
             }
 
-            match scalar_index.index_type() {
+            let created = match scalar_index.index_type() {
                 IndexType::Inverted => {
                     let inverted_index = scalar_index
                         .as_any()
@@ -208,22 +259,57 @@ pub(crate) async fn remap_index(
                             index_id,
                             field_path
                         );
+                        // An FTS segment trains from row addresses whatever
+                        // domain it is committed in, so the scan has to carry
+                        // them -- without this the rebuilt segment would have
+                        // no identity column at all. The version follows the
+                        // dataset the same way `build_scalar_index` picks it:
+                        // row-address domain under stable row ids, and
+                        // otherwise the pre-migration version, where a row id
+                        // and a row address are the same value.
+                        let index_version = if dataset.manifest.uses_stable_row_ids() {
+                            INVERTED_ROW_ADDR_DOMAIN_VERSION
+                        } else {
+                            InvertedIndexPlugin::legacy_index_version(inverted_index.params())
+                        };
                         let training_data = load_training_data(
                             dataset,
                             &field_path,
-                            &TrainingCriteria::new(TrainingOrdering::None),
+                            &TrainingCriteria::new(TrainingOrdering::None).with_row_addr(),
                             None,
                             true, // Legacy reindexing should always train
                             None,
                             TrainingScanOptions::default(),
                         )
                         .await?;
-                        InvertedIndexPlugin::train_inverted_index(
+                        // The scan above reads the dataset this rewrite is
+                        // about to replace, so its addresses have to be moved
+                        // into the committed snapshot's space before they are
+                        // indexed (see `remap_training_stream`).
+                        let mapping = match row_id_map {
+                            RowAddrTranslator::Sync(mapping) => mapping.clone(),
+                            RowAddrTranslator::Batch(remapper) => Arc::new(
+                                materialize_remap(
+                                    remapper.as_ref(),
+                                    scalar_index.stored_fragments().as_ref(),
+                                )
+                                .await?,
+                            ),
+                            other => {
+                                return Err(Error::index(format!(
+                                    "rebuilding a legacy full-text index during a rewrite does \
+                                     not support the {other:?} translator; rebuild the index"
+                                )));
+                            }
+                        };
+                        let training_data = remap_training_stream(training_data, mapping);
+                        InvertedIndexPlugin::train_inverted_index_at_version(
                             training_data,
                             &new_store,
                             inverted_index.params().clone(),
                             None,
                             Arc::new(NoopIndexBuildProgress),
+                            index_version,
                         )
                         .await?
                     } else {
@@ -231,7 +317,12 @@ pub(crate) async fn remap_index(
                     }
                 }
                 _ => scalar_index.remap_streaming(row_id_map, &new_store).await?,
-            }
+            };
+            (
+                created.index_details,
+                created.index_version,
+                index_files_to_table(created.files),
+            )
         }
         it if it.is_vector() => {
             let index_version = u32::try_from(matched.index_version).map_err(|_| {
@@ -251,17 +342,17 @@ pub(crate) async fn remap_index(
             )
             .await?;
 
-            CreatedIndex {
+            (
                 // A remap keeps the IVF model, quantizer and sub-index; only row
                 // addresses change, so the details carry over.
-                index_details: matched
+                matched
                     .index_details
                     .as_deref()
                     .cloned()
                     .unwrap_or_else(vector_index_details_default),
                 index_version,
-                files: table_files_to_index(files),
-            }
+                files,
+            )
         }
         _ => {
             return Err(Error::index(format!(
@@ -271,12 +362,13 @@ pub(crate) async fn remap_index(
         }
     };
 
+    let (index_details, index_version, files) = created_index;
     Ok(RemapResult::Remapped(RemappedIndex {
         old_id: *index_id,
         new_id,
-        index_details: created_index.index_details,
-        index_version: created_index.index_version,
-        files: Some(index_files_to_table(created_index.files)),
+        index_details,
+        index_version,
+        files: Some(files),
     }))
 }
 

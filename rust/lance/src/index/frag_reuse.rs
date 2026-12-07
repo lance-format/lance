@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use crate::Dataset;
-use crate::index::frag_reuse_reader::{CoverageMembership, SegmentPlanParts};
+use crate::index::frag_reuse_reader::{CoverageMembership, SegmentOwnership, SegmentPlanParts};
 use crate::index::frag_reuse_v0_cache::{
     V0HistoryDigests, V0HistoryDigestsKey, v0_segment_cache_id,
 };
@@ -168,6 +168,10 @@ pub(crate) enum SegmentRemappingPlan {
     Translate {
         coverage: RoaringBitmap,
         excluded_fragments: RoaringBitmap,
+        /// Which stored rows the segment may translate, from its manifest
+        /// bitmap; `None` without one (a staged segment), which admits every
+        /// resolved row.
+        ownership: Option<SegmentOwnership>,
         fingerprint: [u8; 32],
     },
     /// Committed metadata exists but the reader derives no query coverage
@@ -260,10 +264,15 @@ impl DeepSizeOf for FriQueryPlan {
                 SegmentRemappingPlan::Translate {
                     coverage,
                     excluded_fragments,
+                    ownership,
                     fingerprint,
                 } => {
                     coverage.serialized_size()
                         + excluded_fragments.serialized_size()
+                        + ownership.as_ref().map_or(0, |ownership| {
+                            ownership.stored.serialized_size()
+                                + ownership.descendants.serialized_size()
+                        })
                         + fingerprint.len()
                 }
                 _ => 0,
@@ -314,12 +323,15 @@ async fn fri_query_plan(
     mapping: &Arc<super::frag_reuse_reader::FragmentReuseIndex>,
 ) -> lance_core::Result<Arc<FriQueryPlan>> {
     let cache = dataset
-        .index_cache
-        .with_key_prefix(dataset.table_state.manifest_location.path.as_ref());
+        .table_state
+        .index_listing_cache(&dataset.manifest, &dataset.index_cache)
+        .map(|cache| cache.with_key_prefix(dataset.table_state.manifest_location.path.as_ref()));
     let key = FriQueryPlanKey {
         fri_uuid: &fri.uuid,
     };
-    if let Some(cached) = cache.get_with_key(&key).await {
+    if let Some(cache) = &cache
+        && let Some(cached) = cache.get_with_key(&key).await
+    {
         return Ok(cached);
     }
     // The listing's own `unverifiable` set, not a guess from the plan's
@@ -392,11 +404,20 @@ async fn fri_query_plan(
                     // mappings can merge them with this segment's
                     // contribution.
                     let parts = parts_by_uuid.remove(&source.uuid).unwrap_or_default();
-                    let fingerprint =
-                        mapping.translation_fingerprint(&coverage, &parts.excluded, &parts.path);
+                    let ownership = source
+                        .fragment_bitmap
+                        .as_ref()
+                        .map(|stored| mapping.segment_ownership(stored));
+                    let fingerprint = mapping.translation_fingerprint_with_ownership(
+                        &coverage,
+                        &parts.excluded,
+                        ownership.as_ref(),
+                        &parts.path,
+                    );
                     SegmentRemappingPlan::Translate {
                         coverage,
                         excluded_fragments: parts.excluded,
+                        ownership,
                         fingerprint,
                     }
                 } else if unverifiable.contains(&source.name) {
@@ -423,7 +444,8 @@ async fn fri_query_plan(
     // unreadable marker, holds for this call alone: caching the plan would
     // keep the segment unverifiable for the whole snapshot. Return it
     // uncached so the next call re-probes.
-    if unverifiable.is_empty()
+    if let Some(cache) = cache
+        && unverifiable.is_empty()
         && !plan.segments.values().any(|plan| {
             matches!(
                 plan,
@@ -539,6 +561,111 @@ pub(crate) async fn segment_coverage_reason(
     })
 }
 
+/// What an optimize pass that merges committed segments may commit for them
+/// under a tagged history.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum MergeClaim {
+    /// The live fragments the selected segments answer for (their derived
+    /// coverage, without the unindexed fragments): the merged file is written
+    /// for exactly these plus the unindexed fragments.
+    Admitted(RoaringBitmap),
+    /// The selected set cannot be merged as a whole; its segments stay as
+    /// they are.
+    Declined,
+}
+
+/// Whether optimize may merge the committed segments `selected` of index
+/// `index_name` with the `unindexed` fragments into one segment whose bitmap
+/// is the live coverage its file is written for.
+///
+/// Coverage is the one the snapshot's [`FriQueryPlan`] derives per segment of
+/// the logical index. The set is admitted only if:
+/// (i) every selected segment is registered in the plan; one it derives
+///     coverage (or identity) for has a stored bitmap, one the reader
+///     derives nothing for (withdrawn, superseded, or missing contributors)
+///     contributes no coverage and is replaced as before, and one this build
+///     cannot translate or interpret declines the set (the merge entry point
+///     has already opened every old segment, so such a segment fails there
+///     first);
+/// (ii) no unselected segment of the index derives coverage of a fragment a
+///      selected segment covers, so merging neither takes coverage from nor
+///      leaves a hole for a segment that stays;
+/// (iii) no unindexed fragment is covered by a selected segment.
+/// An unverifiable segment of the index declines too: its coverage, and so
+/// (ii), is unknown. The decision is for the whole set: members are never
+/// dropped or added to make it pass.
+///
+/// `None` on a table without a tagged history, where the merge commits what
+/// it did before.
+pub(crate) async fn tagged_merge_claim(
+    dataset: &Dataset,
+    index_name: &str,
+    selected: &[Uuid],
+    unindexed: &RoaringBitmap,
+) -> lance_core::Result<Option<MergeClaim>> {
+    let stored = super::loading::load_all_indices(dataset).await?;
+    let Some(fri) = stored
+        .iter()
+        .find(|entry| entry.name == FRAG_REUSE_INDEX_NAME)
+        .filter(|entry| entry.index_version != 0)
+    else {
+        return Ok(None);
+    };
+    if fri.index_version != 1 {
+        return Err(Error::not_supported(format!(
+            "FRI index_version {} is unsupported. Please upgrade to a newer version",
+            fri.index_version
+        )));
+    }
+    let mapping = super::frag_reuse_reader::FragmentReuseIndex::open(dataset, fri).await?;
+    let plan = fri_query_plan(dataset, fri, &stored, &mapping).await?;
+    let mut claim = RoaringBitmap::new();
+    let mut retained = RoaringBitmap::new();
+    let mut found = 0;
+    for entry in stored.iter().filter(|entry| entry.name == index_name) {
+        let is_selected = selected.contains(&entry.uuid);
+        let mut dormant = false;
+        let coverage = match plan.segments.get(&entry.uuid) {
+            Some(SegmentRemappingPlan::Identity) => entry
+                .fragment_bitmap
+                .as_ref()
+                .map(|bitmap| bitmap & dataset.table_state.fragment_bitmap.as_ref()),
+            Some(SegmentRemappingPlan::Translate { coverage, .. }) => Some(coverage.clone()),
+            Some(SegmentRemappingPlan::MissingCoverage(MissingCoverageReason::Unverifiable)) => {
+                return Ok(Some(MergeClaim::Declined));
+            }
+            Some(SegmentRemappingPlan::MissingCoverage(
+                MissingCoverageReason::Withdrawn | MissingCoverageReason::NoDerivedCoverage,
+            )) => {
+                dormant = true;
+                None
+            }
+            Some(SegmentRemappingPlan::MissingCoverage(_)) => None,
+            None => None,
+        };
+        match (is_selected, coverage) {
+            (true, Some(coverage)) if entry.fragment_bitmap.is_some() => {
+                found += 1;
+                claim |= coverage;
+            }
+            // An empty translation: the merge reads nothing from it and
+            // replaces it.
+            (true, None) if dormant => found += 1,
+            (true, _) => return Ok(Some(MergeClaim::Declined)),
+            (false, Some(coverage)) => retained |= coverage,
+            // The reader derives nothing for it, so it covers nothing.
+            (false, None) => {}
+        }
+    }
+    let admitted =
+        found == selected.len() && claim.is_disjoint(&retained) && claim.is_disjoint(unindexed);
+    Ok(Some(if admitted {
+        MergeClaim::Admitted(claim)
+    } else {
+        MergeClaim::Declined
+    }))
+}
+
 /// Why the reader derives no coverage for `source`, from what it can see of
 /// the segment without opening its files.
 async fn missing_coverage_reason(
@@ -590,7 +717,8 @@ pub(crate) type StagedRemappingPlans = HashMap<Uuid, SegmentRemappingPlan>;
 ///
 /// Every step is the one `fri_query_plan` runs per committed group
 /// (`may_need_translation`, `segment_plans`, `translation_fingerprint`), so a
-/// staged segment translates exactly as it would once committed: its
+/// staged segment translates as it would once committed, except for the
+/// ownership only a manifest bitmap establishes: its
 /// provenance is its stored bitmap, its siblings for direct coverage and
 /// exclusions are the other staged segments, and a destination the group only
 /// partly covers is simply absent from its coverage (the caller shrinks what it
@@ -615,16 +743,32 @@ pub(crate) async fn plan_staged_segments(
         })
         .collect::<lance_core::Result<_>>()?;
     let parts = mapping.segment_plans(&provenance);
+    let stored = super::loading::load_all_indices(dataset).await?;
+    let manifest_bitmaps: HashMap<Uuid, &RoaringBitmap> = stored
+        .iter()
+        .filter_map(|entry| Some((entry.uuid, entry.fragment_bitmap.as_ref()?)))
+        .collect();
     let mut plans = HashMap::with_capacity(segments.len());
     for (segment, parts) in segments.iter().zip(parts) {
         let plan = if !mapping.may_need_translation(segment.fragment_bitmap.as_ref()) {
             SegmentRemappingPlan::Identity
         } else {
-            let fingerprint =
-                mapping.translation_fingerprint(&parts.coverage, &parts.excluded, &parts.path);
+            // A committed source owns what its manifest bitmap says, whichever
+            // bitmap the caller holds. A staged source keeps admitting every
+            // resolved row: its admission is not decided here.
+            let ownership = manifest_bitmaps
+                .get(&segment.uuid)
+                .map(|stored| mapping.segment_ownership(stored));
+            let fingerprint = mapping.translation_fingerprint_with_ownership(
+                &parts.coverage,
+                &parts.excluded,
+                ownership.as_ref(),
+                &parts.path,
+            );
             SegmentRemappingPlan::Translate {
                 coverage: parts.coverage,
                 excluded_fragments: parts.excluded,
+                ownership,
                 fingerprint,
             }
         };
@@ -961,6 +1105,7 @@ pub(super) async fn open_row_id_remapping_with_plan(
                         mapping,
                         RoaringBitmap::new(),
                         RoaringBitmap::new(),
+                        None,
                     )),
                     fingerprint,
                 },
@@ -969,6 +1114,7 @@ pub(super) async fn open_row_id_remapping_with_plan(
         SegmentRemappingPlan::Translate {
             coverage,
             excluded_fragments,
+            ownership,
             fingerprint,
         } => Ok(Some((
             fri.uuid,
@@ -977,6 +1123,7 @@ pub(super) async fn open_row_id_remapping_with_plan(
                     mapping,
                     coverage.clone(),
                     excluded_fragments.clone(),
+                    ownership.clone(),
                 )),
                 fingerprint: *fingerprint,
             },
@@ -5663,13 +5810,16 @@ mod tests {
                 .all(|idx| idx.name != FRAG_REUSE_INDEX_NAME)
         );
         let trim_version = dataset.manifest.version;
+        let transaction_key = crate::session::caches::ManifestTransactionKey::new(
+            &dataset.table_state.object_store,
+            dataset.manifest_location(),
+        )
+        .unwrap();
         dataset
             .table_state
             .metadata_cache
             .insert_with_key(
-                &crate::session::caches::TransactionKey {
-                    version: trim_version,
-                },
+                &transaction_key,
                 Arc::new(Transaction::new(
                     trim_version - 1,
                     Operation::ReserveFragments { num_fragments: 0 },

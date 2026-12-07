@@ -134,6 +134,11 @@ async fn test_describe_table_snapshot_selectors(#[case] manifest_enabled: bool) 
             request(Some("missing"), None, None),
             ErrorCode::TableTagNotFound,
         ),
+        (
+            request(Some("%C3%A9"), None, None),
+            ErrorCode::TableTagNotFound,
+        ),
+        (request(Some("%FF"), None, None), ErrorCode::InvalidInput),
     ] {
         selected.id = declared_id.clone();
         let error = namespace.describe_table(selected).await.unwrap_err();
@@ -1771,6 +1776,134 @@ async fn test_managed_branch_tags() {
     assert!(err.is_err(), "a missing tag must error");
 }
 
+#[derive(Debug)]
+struct PausedVersionLookup {
+    inner: Arc<dyn LanceNamespace>,
+    barrier: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
+}
+
+#[async_trait]
+impl LanceNamespace for PausedVersionLookup {
+    fn namespace_id(&self) -> String {
+        self.inner.namespace_id()
+    }
+
+    async fn describe_table(&self, request: DescribeTableRequest) -> Result<DescribeTableResponse> {
+        self.inner.describe_table(request).await
+    }
+
+    async fn describe_table_version(
+        &self,
+        request: DescribeTableVersionRequest,
+    ) -> Result<DescribeTableVersionResponse> {
+        let barrier = self.barrier.lock().unwrap().take();
+        if let Some(barrier) = barrier {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
+        self.inner.describe_table_version(request).await
+    }
+}
+
+#[rstest]
+#[case::recreated_branch(true)]
+#[case::republished_version(false)]
+#[tokio::test]
+async fn test_managed_tag_checkout_branch_replacement(#[case] recreate_branch: bool) {
+    use lance::dataset::builder::DatasetBuilder;
+    use lance_namespace::models::{BatchDeleteTableVersionsRequest, VersionRange};
+
+    let temp = TempStdDir::default();
+    let ns = create_managed_namespace(temp.to_str().unwrap()).await;
+    let id = vec!["t".to_string()];
+    let main = create_managed_table(&ns, &id).await;
+    let fork = |version| CreateTableBranchRequest {
+        id: Some(id.clone()),
+        name: "dev".into(),
+        from_version: Some(version),
+        ..Default::default()
+    };
+    ns.create_table_branch(fork(1)).await.unwrap();
+    let mut dev = main.checkout_version(("dev", None)).await.unwrap();
+    dev.append(
+        RecordBatchIterator::new(vec![Ok(single_int_batch(23))], single_int_schema()),
+        None,
+    )
+    .await
+    .unwrap();
+    dev.tags().create("pin", 2).await.unwrap();
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let reader = DatasetBuilder::from_namespace(
+        Arc::new(PausedVersionLookup {
+            inner: ns.clone(),
+            barrier: std::sync::Mutex::new(Some(barrier.clone())),
+        }),
+        id.clone(),
+    )
+    .await
+    .unwrap()
+    .with_tag("pin");
+    let replace = async {
+        barrier.wait().await;
+        main.tags().update("pin", 1).await.unwrap();
+        if recreate_branch {
+            ns.delete_table_branch(DeleteTableBranchRequest {
+                id: Some(id.clone()),
+                name: "dev".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            ns.create_table_branch(fork(2)).await.unwrap();
+        } else {
+            let deleted = ns
+                .batch_delete_table_versions(BatchDeleteTableVersionsRequest {
+                    id: Some(id.clone()),
+                    branch: Some("dev".to_owned()),
+                    ranges: vec![VersionRange::new(2, 3)],
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(deleted.deleted_count, Some(1));
+            let mut base = main.checkout_version(("dev", 1)).await.unwrap();
+            base.append(
+                RecordBatchIterator::new(vec![Ok(single_int_batch(99))], single_int_schema()),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(base.version().version, 2);
+        }
+        barrier.wait().await;
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(reader.load(), replace)
+    })
+    .await
+    .unwrap();
+    match result {
+        Ok(dataset) => {
+            let ids = scan_id_column(&dataset).await;
+            assert!(ids == [1] || ids == [1, 23], "pin never selected {ids:?}");
+        }
+        Err(lance_core::Error::RefNotFound { message }) => {
+            assert!(
+                recreate_branch && message.contains("branch dev was deleted and recreated"),
+                "{message}"
+            );
+        }
+        Err(lance_core::Error::RefConflict { message }) => {
+            assert!(
+                message.contains("tag pin changed during checkout"),
+                "{message}"
+            );
+        }
+        Err(other) => panic!("unexpected checkout error: {other}"),
+    }
+}
+
 /// Cross-branch checkout on a managed table, including version numbers that
 /// exist on both chains (branch numbering continues from the fork point, so
 /// overlap is the common case). Every checkout must land on the requested
@@ -2543,24 +2676,41 @@ async fn test_create_branch_nonexistent_from_version() {
 
 #[tokio::test]
 async fn test_create_and_list_tags() {
-    let (namespace, _temp_dir, table_id) = create_tagged_test_table(3).await;
+    let (namespace, _temp_dir, table_id) = create_tagged_test_table(2).await;
 
-    let mut req = CreateTableTagRequest::new("v1".to_string(), 1);
+    let mut req = CreateTableTagRequest::new("release".to_string(), 1);
     req.id = Some(table_id.clone());
     namespace.create_table_tag(req).await.unwrap();
 
-    let mut req = CreateTableTagRequest::new("v2".to_string(), 2);
+    let mut req = CreateTableTagRequest::new("é".to_string(), 2);
     req.id = Some(table_id.clone());
     namespace.create_table_tag(req).await.unwrap();
 
     let mut list_req = ListTableTagsRequest::new();
-    list_req.id = Some(table_id);
-    let resp = namespace.list_table_tags(list_req).await.unwrap();
+    list_req.id = Some(table_id.clone());
+    let resp = namespace.list_table_tags(list_req.clone()).await.unwrap();
 
     assert_eq!(resp.tags.len(), 2, "expected 2 tags, got: {:?}", resp.tags);
-    assert_eq!(resp.tags.get("v1").unwrap().version, 1);
-    assert_eq!(resp.tags.get("v2").unwrap().version, 2);
+    assert_eq!(resp.tags["release"].version, 1);
+    assert_eq!(resp.tags["é"].version, 2);
     assert!(resp.page_token.is_none());
+
+    let mut delete_req = DeleteTableTagRequest::new("é".to_string());
+    delete_req.id = Some(table_id.clone());
+    namespace.delete_table_tag(delete_req).await.unwrap();
+    let remaining = namespace.list_table_tags(list_req).await.unwrap().tags;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining["release"].version, 1);
+    let mut get_req = GetTableTagVersionRequest::new("release".to_string());
+    get_req.id = Some(table_id);
+    assert_eq!(
+        namespace
+            .get_table_tag_version(get_req)
+            .await
+            .unwrap()
+            .version,
+        1
+    );
 }
 
 #[tokio::test]
@@ -2574,10 +2724,59 @@ async fn test_create_existing_tag_conflict() {
     let mut req = CreateTableTagRequest::new("v1".to_string(), 2);
     req.id = Some(table_id);
     let err = namespace.create_table_tag(req).await.unwrap_err();
+    assert_eq!(namespace_code(&err), Some(ErrorCode::TableTagAlreadyExists));
     assert!(
         err.to_string().to_lowercase().contains("already exists"),
         "expected already-exists error, got: {}",
         err
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_tag_mutation_conflict() {
+    let (namespace, _temp_dir, table_id) = create_tagged_test_table(2).await;
+    let id = Some(table_id);
+    let mut create = CreateTableTagRequest::new("rolling".into(), 1);
+    create.id = id.clone();
+    namespace.create_table_tag(create).await.unwrap();
+
+    let location = namespace.resolve_table_location(&id).await.unwrap();
+    let (store, base) = lance_io::object_store::ObjectStore::from_uri(&location)
+        .await
+        .unwrap();
+    let tag_path = base.join("_refs").join("tags").join("rolling.json");
+    if store
+        .open_local_mutation(&tag_path)
+        .await
+        .unwrap()
+        .is_none()
+    {
+        return;
+    }
+    let table = uri_to_url(&location).unwrap().to_file_path().unwrap();
+    let tag = std::fs::File::open(table.join("_refs/tags/rolling.json")).unwrap();
+    tag.try_lock().unwrap();
+
+    let mut update = UpdateTableTagRequest::new("rolling".into(), 2);
+    update.id = id.clone();
+    let mut delete = DeleteTableTagRequest::new("rolling".into());
+    delete.id = id.clone();
+    for error in [
+        namespace.update_table_tag(update).await.unwrap_err(),
+        namespace.delete_table_tag(delete).await.unwrap_err(),
+    ] {
+        assert_eq!(
+            namespace_code(&error),
+            Some(ErrorCode::ConcurrentModification)
+        );
+        assert!(error.to_string().contains("rolling"), "{error}");
+    }
+    let mut get = GetTableTagVersionRequest::new("rolling".into());
+    get.id = id;
+    assert_eq!(
+        namespace.get_table_tag_version(get).await.unwrap().version,
+        1
     );
 }
 
@@ -2603,10 +2802,11 @@ async fn test_get_unknown_tag() {
     let mut get_req = GetTableTagVersionRequest::new("does-not-exist".to_string());
     get_req.id = Some(table_id);
     let err = namespace.get_table_tag_version(get_req).await.unwrap_err();
+    assert_eq!(namespace_code(&err), Some(ErrorCode::TableTagNotFound));
     assert!(
-        err.to_string().to_lowercase().contains("not found"),
-        "expected not-found error, got: {}",
-        err
+        err.to_string()
+            .contains("tag does-not-exist does not exist"),
+        "{err}"
     );
 }
 

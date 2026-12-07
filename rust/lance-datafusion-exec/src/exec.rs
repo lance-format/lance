@@ -453,8 +453,12 @@ impl LanceExecutionOptions {
     /// must be sized for that effective partition count, not for a single
     /// partition, or sort-heavy plans exhaust the pool.
     fn effective_target_partition(&self) -> u64 {
-        self.target_partition
-            .unwrap_or_else(get_available_parallelism) as u64
+        // DataFusion treats zero as "use the default", so the pool must use the
+        // same effective partition count instead of sizing itself to zero bytes.
+        match self.target_partition {
+            Some(partitions) if partitions > 0 => partitions as u64,
+            _ => get_available_parallelism() as u64,
+        }
     }
 
     pub fn mem_pool_size(&self) -> u64 {
@@ -934,6 +938,30 @@ pub fn execute_plan(
     execute_plan_with_context(plan, options, task_context)
 }
 
+/// Merge the output partitions of an optimized plan, preserving its declared ordering.
+///
+/// An ordered scan can still have several partitions after optimization. A plain
+/// coalesce would interleave their rows in scheduling order.
+///
+/// ```
+/// # use std::sync::Arc;
+/// # use datafusion_physical_plan::ExecutionPlan;
+/// # use lance_datafusion_exec::exec::into_single_partition;
+/// # fn example(plan: Arc<dyn ExecutionPlan>) {
+/// let output = into_single_partition(plan);
+/// assert_eq!(output.properties().partitioning.partition_count(), 1);
+/// # }
+/// ```
+pub fn into_single_partition(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+    if plan.properties().partitioning.partition_count() == 1 {
+        plan
+    } else if let Some(ordering) = plan.output_ordering() {
+        Arc::new(SortPreservingMergeExec::new(ordering.clone(), plan))
+    } else {
+        Arc::new(CoalescePartitionsExec::new(plan))
+    }
+}
+
 /// Executes a plan under `task_context`, reporting its metrics through `options`
 /// once the stream finishes. The report has the peak memory reservation of the
 /// execution when [`track_execution_memory`] prepared `task_context`.
@@ -951,23 +979,7 @@ pub fn execute_plan_with_context(
         );
     }
 
-    // Coalesce to a single partition if the optimizer left more than one.
-    // EnforceDistribution may remove RepartitionExec(1) nodes when the parent
-    // declares UnspecifiedDistribution, leaving multi-partition plans here.
-    //
-    // If the plan carries an output ordering (e.g. a top-k `SortExec` whose
-    // result was later repartitioned to parallelize downstream operators),
-    // a plain `CoalescePartitionsExec` would scramble that order because it
-    // merges partitions in scheduling-dependent order. Use an order-preserving
-    // merge in that case instead, mirroring what `EnforceDistribution` itself
-    // does when it needs to merge an ordered, multi-partition plan.
-    let plan: Arc<dyn ExecutionPlan> = if plan.properties().partitioning.partition_count() == 1 {
-        plan
-    } else if let Some(ordering) = plan.output_ordering() {
-        Arc::new(SortPreservingMergeExec::new(ordering.clone(), plan))
-    } else {
-        Arc::new(CoalescePartitionsExec::new(plan))
-    };
+    let plan = into_single_partition(plan);
 
     let memory_pool = Arc::clone(task_context.memory_pool());
     let stream = plan.execute(0, task_context)?;
@@ -1440,6 +1452,21 @@ mod tests {
             Some(default_config.target_partitions())
         );
 
+        let zero_target_partition = LanceExecutionOptions {
+            use_spilling: true,
+            target_partition: Some(0),
+            ..Default::default()
+        };
+        let task_ctx = new_task_context(&zero_target_partition).unwrap();
+        assert_eq!(
+            task_ctx.session_config().target_partitions(),
+            get_available_parallelism()
+        );
+        assert!(matches!(
+            task_ctx.memory_pool().memory_limit(),
+            MemoryLimit::Finite(limit) if limit > 0
+        ));
+
         let zero_batch_size = LanceExecutionOptions {
             batch_size: Some(0),
             ..Default::default()
@@ -1484,8 +1511,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_forced_sort_spill_is_collected() {
-        let batch = record_batch!(("x", Int32, (0..128).rev().collect::<Vec<i32>>())).unwrap();
-        let batches: Vec<_> = (0..128).map(|_| Ok(batch.clone())).collect();
+        // Each batch owns its buffer: the sorter reserves a shared buffer only
+        // once, which would understate what sorting the clones needs.
+        let new_batch =
+            || record_batch!(("x", Int32, (0..128).rev().collect::<Vec<i32>>())).unwrap();
+        let batch = new_batch();
+        let batches: Vec<_> = (0..128).map(|_| Ok(new_batch())).collect();
         let input = OneShotExec::new(Box::pin(RecordBatchStreamAdapter::new(
             batch.schema(),
             stream::iter(batches),

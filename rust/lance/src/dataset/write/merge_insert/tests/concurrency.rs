@@ -175,16 +175,24 @@ async fn test_staged_merge_row_conflicts_standalone_json_key() {
         TransactionRebase::try_new(&latest, binary.transaction, binary.affected_rows.as_ref())
             .await
             .unwrap();
-    rebase
+    // Both merges inserted the same document, one as the text `" 90 "` and one
+    // as JSONB. A merge converts its source to the stored form before the join,
+    // so the two key filters describe it the same way and checking the committed
+    // transaction finds the conflict.
+    let checked = rebase
         .check_txn(
             &latest.read_transaction().await.unwrap().unwrap(),
             latest.version_id(),
         )
-        .unwrap();
-    assert!(matches!(
-        rebase.finish(&latest).await,
-        Err(Error::RetryableCommitConflict { .. })
-    ));
+        .map(|()| rebase);
+    let result = match checked {
+        Ok(rebase) => rebase.finish(&latest).await.map(|_| ()),
+        Err(error) => Err(error),
+    };
+    assert!(
+        matches!(result, Err(Error::RetryableCommitConflict { .. })),
+        "{result:?}"
+    );
     assert_eq!(latest.count_rows(None).await.unwrap(), 2);
 }
 
@@ -1078,14 +1086,12 @@ async fn test_transaction_inserted_rows_filter_roundtrip(
 async fn test_inserted_rows_filter_bloom_conflict_detection_concurrent() {
     // Create schema with unenforced primary key on "id" column
     let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::UInt32, false).with_metadata(
-            vec![(
+        Field::new("id", DataType::UInt32, false).with_metadata(std::collections::HashMap::from([
+            (
                 "lance-schema:unenforced-primary-key".to_string(),
                 "true".to_string(),
-            )]
-            .into_iter()
-            .collect(),
-        ),
+            ),
+        ])),
         Field::new("value", DataType::UInt32, false),
     ]));
     let initial = RecordBatch::try_new(
@@ -1784,14 +1790,12 @@ async fn test_merge_insert_conflict_with_update_without_filter() {
 
     // Create schema with unenforced primary key on "id" column
     let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::UInt32, false).with_metadata(
-            vec![(
+        Field::new("id", DataType::UInt32, false).with_metadata(std::collections::HashMap::from([
+            (
                 "lance-schema:unenforced-primary-key".to_string(),
                 "true".to_string(),
-            )]
-            .into_iter()
-            .collect(),
-        ),
+            ),
+        ])),
         Field::new("value", DataType::UInt32, false),
     ]));
     let initial = RecordBatch::try_new(
@@ -1865,14 +1869,12 @@ async fn test_merge_insert_conflict_with_update_without_filter() {
 async fn test_merge_insert_conflict_with_append() {
     // Create schema with unenforced primary key on "id" column
     let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::UInt32, false).with_metadata(
-            vec![(
+        Field::new("id", DataType::UInt32, false).with_metadata(std::collections::HashMap::from([
+            (
                 "lance-schema:unenforced-primary-key".to_string(),
                 "true".to_string(),
-            )]
-            .into_iter()
-            .collect(),
-        ),
+            ),
+        ])),
         Field::new("value", DataType::UInt32, false),
     ]));
     let initial = RecordBatch::try_new(
