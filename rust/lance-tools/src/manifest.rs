@@ -1008,6 +1008,45 @@ fn write_transaction_operation(
                 &format_optional(update.mem_wal_dir_id.as_ref()),
             )
         }
+        pb::transaction::Operation::MixedUpdate(mixed) => {
+            write_kv(f, indent, "operation", "mixed_update")?;
+            if let Some(rows) = &mixed.rewritten_rows {
+                write_kv(
+                    f,
+                    indent,
+                    "removed_fragment_ids",
+                    &format!("{:?}", rows.removed_fragment_ids),
+                )?;
+                write_pb_fragments(f, indent, "updated_fragments", &rows.updated_fragments)?;
+                write_pb_fragments(f, indent, "new_fragments", &rows.new_fragments)?;
+            } else {
+                write_kv(f, indent, "rewritten_rows", "absent")?;
+            }
+            write_kv(
+                f,
+                indent,
+                "column_patches",
+                &mixed.column_patches.len().to_string(),
+            )?;
+            for patch in &mixed.column_patches {
+                write_pb_fragments(f, indent + 2, "fragment", patch.fragment.as_slice())?;
+                write_kv(
+                    f,
+                    indent + 4,
+                    "rewritten_field_ids",
+                    &format!("{:?}", patch.rewritten_field_ids),
+                )?;
+                if let Some(offsets) = &patch.updated_row_offsets {
+                    write_kv(
+                        f,
+                        indent + 4,
+                        "updated_row_offsets",
+                        &format!("{} bytes", offsets.len()),
+                    )?;
+                }
+            }
+            Ok(())
+        }
         pb::transaction::Operation::Project(project) => {
             write_kv(f, indent, "operation", "project")?;
             write_kv(
@@ -1741,6 +1780,51 @@ mod tests {
             rendered.contains("updated_fragment_offset_bitmaps: 7=3 bytes"),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn test_render_mixed_update() {
+        let transaction = pb::Transaction {
+            operation: Some(pb::transaction::Operation::MixedUpdate(
+                pb::transaction::MixedUpdate {
+                    rewritten_rows: Some(pb::transaction::Update {
+                        removed_fragment_ids: vec![3],
+                        ..Default::default()
+                    }),
+                    column_patches: vec![pb::transaction::mixed_update::ColumnPatch {
+                        fragment: Some(pb::DataFragment {
+                            id: 7,
+                            ..Default::default()
+                        }),
+                        rewritten_field_ids: vec![4, 9],
+                        updated_row_offsets: None,
+                    }],
+                },
+            )),
+            ..Default::default()
+        };
+        let rendered = LanceToolManifest {
+            path: Path::from("dataset/_versions/2.manifest"),
+            dataset_base: Some(Path::from("dataset")),
+            has_timestamp: false,
+            has_data_format: true,
+            manifest: empty_manifest(),
+            indices: OptionalSection::NotPresent,
+            transaction: OptionalSection::Loaded(TransactionView {
+                source: TransactionSource::Inline { position: 1 },
+                transaction,
+            }),
+        }
+        .to_string();
+        for detail in [
+            "operation: mixed_update",
+            "removed_fragment_ids: [3]",
+            "column_patches: 1",
+            "- id: 7",
+            "rewritten_field_ids: [4, 9]",
+        ] {
+            assert!(rendered.contains(detail), "{rendered}");
+        }
     }
 
     #[tokio::test]
