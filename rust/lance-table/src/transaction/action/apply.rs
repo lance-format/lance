@@ -379,7 +379,7 @@ impl<'a> ApplyState<'a> {
         self.take_fragment_id_reservation()?;
 
         let ApplyState {
-            schema,
+            mut schema,
             mut fragments,
             mut indices,
             touched_index_names,
@@ -458,7 +458,7 @@ impl<'a> ApplyState<'a> {
             }
         }
 
-        // Compared before assembly, which may promote a blob to v2 on its own,
+        // Compared before blob promotion, which changes a promoted field on its own,
         // and raised after the blob nesting check, which has the more specific
         // error. Against the current manifest, so a field that was empty when
         // the edit began but that a concurrent append filled is still covered.
@@ -467,20 +467,15 @@ impl<'a> ApplyState<'a> {
         } else {
             Ok(())
         };
-        // Assembly reads every data file's version to promote legacy blobs. A
-        // version this Lance does not know is a capability gap, as it is for
-        // DropField, not a set that misfits the table.
-        if schema
-            .fields_pre_order()
-            .any(|field| field.is_blob() && !field.is_blob_v2())
-        {
-            for file in fragments.iter().flat_map(Fragment::referenced_lance_files) {
-                file.file_version().map_err(ApplyError::Unsupported)?;
-            }
-        }
-        // With the committed flags and file versions checked above, what is
-        // left to fail is the schema and fragment list the set produced,
-        // promoting its blobs and deriving the feature flags it implies.
+        // A data file version this Lance does not know is a capability gap, as
+        // it is for DropField, not a set that misfits the table.
+        let blob_v2_fields = Transaction::legacy_blobs_written_as_v2(&schema, &fragments)
+            .map_err(ApplyError::Unsupported)?;
+        Transaction::promote_blobs_to_v2(&mut schema, blob_v2_fields, Some(current_manifest))
+            .map_err(ApplyError::Internal)?;
+        // With the committed flags checked above and blobs promoted, what is
+        // left to fail is the schema and fragment list the set produced and
+        // the feature flags it implies.
         let mut manifest = transaction
             .assemble_manifest(
                 Some(current_manifest),

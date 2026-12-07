@@ -975,7 +975,7 @@ impl Transaction {
         }
 
         // Get the schema and the final fragment list
-        let schema = match self.operation {
+        let mut schema = match self.operation {
             Operation::Overwrite { ref schema, .. } => schema.clone(),
             Operation::Merge { ref schema, .. } => schema.clone(),
             Operation::Project { ref schema, .. } => schema.clone(),
@@ -1947,6 +1947,8 @@ impl Transaction {
             )?;
         }
 
+        let blob_v2_fields = Self::legacy_blobs_written_as_v2(&schema, &final_fragments)?;
+        Self::promote_blobs_to_v2(&mut schema, blob_v2_fields, current_manifest)?;
         let mut manifest = self.assemble_manifest(
             current_manifest,
             schema,
@@ -2328,6 +2330,70 @@ impl Transaction {
         }
         Ok(())
     }
+    /// The legacy blob fields that a 2.2+ data file stores, which the commit
+    /// publishes as blob v2. Blob is one logical column across file versions,
+    /// so the first 2.2+ file publishes the v2 view without rewriting older
+    /// files.
+    ///
+    /// Fails only on a data file whose version this Lance does not know.
+    pub(super) fn legacy_blobs_written_as_v2(
+        schema: &lance_core::datatypes::Schema,
+        fragments: &[Fragment],
+    ) -> Result<std::collections::BTreeSet<i32>> {
+        let legacy_blob_ids = schema
+            .fields_pre_order()
+            .filter(|field| field.is_blob() && !field.is_blob_v2())
+            .map(|field| field.id)
+            .collect::<HashSet<_>>();
+        let mut blob_v2_fields = std::collections::BTreeSet::new();
+        if legacy_blob_ids.is_empty() {
+            return Ok(blob_v2_fields);
+        }
+        for file in fragments
+            .iter()
+            .flat_map(|fragment| fragment.referenced_lance_files())
+        {
+            if matches!(
+                file.file_version()?,
+                ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3
+            ) {
+                blob_v2_fields.extend(
+                    file.fields
+                        .iter()
+                        .copied()
+                        .filter(|id| legacy_blob_ids.contains(id)),
+                );
+            }
+        }
+        Ok(blob_v2_fields)
+    }
+
+    /// Promotes each field to blob v2. Blob children are not independent
+    /// physical columns, so the root keeps its id and the logical children get
+    /// fresh ids above every id the current manifest has used.
+    ///
+    /// Fails only on converting the static blob v2 field definitions.
+    pub(super) fn promote_blobs_to_v2(
+        schema: &mut lance_core::datatypes::Schema,
+        field_ids: std::collections::BTreeSet<i32>,
+        current_manifest: Option<&Manifest>,
+    ) -> Result<()> {
+        if field_ids.is_empty() {
+            return Ok(());
+        }
+        let mut next_field_id = current_manifest
+            .map(|manifest| manifest.max_field_id())
+            .unwrap_or(-1)
+            .max(schema.max_field_id().unwrap_or(-1))
+            + 1;
+        for id in field_ids {
+            if let Some(field) = schema.mut_field_by_id(id) {
+                field.promote_blob_v2()?;
+                field.set_id(field.parent_id, &mut next_field_id);
+            }
+        }
+        Ok(())
+    }
 
     /// Build the manifest itself from an already-decided schema and fragment
     /// list, and apply the settings that every operation shares: blob v2
@@ -2351,7 +2417,7 @@ impl Transaction {
     pub(super) fn assemble_manifest(
         &self,
         current_manifest: Option<&Manifest>,
-        mut schema: lance_core::datatypes::Schema,
+        schema: lance_core::datatypes::Schema,
         fragments: Vec<Fragment>,
         indices: &[IndexMetadata],
         reference_paths: HashMap<u32, crate::format::BasePath>,
@@ -2362,46 +2428,6 @@ impl Transaction {
         let user_requested_version = config
             .storage_format()
             .map(DataStorageFormat::lance_file_format);
-
-        // Blob is one logical column across file versions. Publishing its first
-        // 2.2+ file also publishes the logical v2 view, without replacing older files.
-        // Blob children are not independent physical columns; retain the root ID
-        // and allocate logical child IDs against the current manifest on commit.
-        let legacy_blob_ids = schema
-            .fields_pre_order()
-            .filter(|field| field.is_blob() && !field.is_blob_v2())
-            .map(|field| field.id)
-            .collect::<HashSet<_>>();
-        if !legacy_blob_ids.is_empty() {
-            let mut blob_v2_fields = std::collections::BTreeSet::new();
-            for file in fragments
-                .iter()
-                .flat_map(|fragment| fragment.referenced_lance_files())
-            {
-                if matches!(
-                    file.file_version()?,
-                    ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3
-                ) {
-                    blob_v2_fields.extend(
-                        file.fields
-                            .iter()
-                            .copied()
-                            .filter(|id| legacy_blob_ids.contains(id)),
-                    );
-                }
-            }
-            let mut next_field_id = current_manifest
-                .map(|manifest| manifest.max_field_id())
-                .unwrap_or(-1)
-                .max(schema.max_field_id().unwrap_or(-1))
-                + 1;
-            for id in blob_v2_fields {
-                if let Some(field) = schema.mut_field_by_id(id) {
-                    field.promote_blob_v2()?;
-                    field.set_id(field.parent_id, &mut next_field_id);
-                }
-            }
-        }
 
         let mut manifest = if let Some(current_manifest) = current_manifest {
             // OVERWRITE with initial_bases on existing dataset is not allowed (caught by validation)
