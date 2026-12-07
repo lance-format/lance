@@ -391,6 +391,7 @@ impl<'a> ApplyState<'a> {
             auto_cleanup_interval_written,
             zone_write_seeds_version_written,
             updates_field_metadata,
+            added_index_segments,
             ..
         } = self;
 
@@ -426,15 +427,34 @@ impl<'a> ApplyState<'a> {
         // indices this commit publishes rather than what any one action
         // intended. Same position as on the legacy path: after the index list
         // has been pruned, before the manifest is assembled.
-        if let Some(segments_before) = mem_wal_segments_before {
-            Transaction::apply_mem_wal_index_coverage(
-                &mut indices,
-                segments_before,
-                read_version_state,
-                new_version,
-            )
-            // It fails only decoding the committed MemWAL details.
-            .map_err(ApplyError::Internal)?;
+        if let Some(segments_before) = mem_wal_segments_before
+            && let Some(pos) = indices
+                .iter()
+                .position(|index| index.name == MEM_WAL_INDEX_NAME)
+        {
+            let details = load_mem_wal_details(&indices[pos], &added_index_segments)?;
+            if details.tracks_coverage() {
+                let read_details = read_version_state
+                    .and_then(|read| {
+                        read.indices
+                            .iter()
+                            .find(|index| index.name == MEM_WAL_INDEX_NAME)
+                    })
+                    .map(|index| load_mem_wal_index_details(index.clone()))
+                    .transpose()
+                    .map_err(ApplyError::Internal)?;
+                Transaction::rederive_mem_wal_coverage(
+                    &mut indices,
+                    pos,
+                    details,
+                    segments_before,
+                    read_version_state.map(|read| read.manifest),
+                    read_details,
+                    new_version,
+                )
+                // Encoding details that just decoded cannot fail on valid input.
+                .map_err(ApplyError::Internal)?;
+            }
         }
 
         // Compared before assembly, which may promote a blob to v2 on its own,
@@ -634,25 +654,14 @@ impl<'a> ApplyState<'a> {
         check_distinct_compacted_shards(&compacted_sstables).map_err(ApplyError::Rejected)?;
         let position =
             mem_wal_index_position_for_progress(&self.indices).map_err(ApplyError::Rejected)?;
-        let mut details = self.load_mem_wal_details(&self.indices[position])?;
+        let mut details =
+            load_mem_wal_details(&self.indices[position], &self.added_index_segments)?;
         advance_compacted_sstables(&mut details, compacted_sstables)
             .map_err(ApplyError::Rejected)?;
         // Encoding details that just decoded cannot fail on valid input.
         self.indices[position] =
             new_mem_wal_index_meta(self.new_version(), details).map_err(ApplyError::Internal)?;
         Ok(())
-    }
-
-    /// Decode a MemWAL segment's details, blaming the set only for a segment
-    /// it supplied itself.
-    fn load_mem_wal_details(&self, segment: &IndexMetadata) -> ApplyResult<MemWalIndexDetails> {
-        load_mem_wal_index_details(segment.clone()).map_err(|error| {
-            if self.added_index_segments.contains(&segment.uuid) {
-                ApplyError::Rejected(error)
-            } else {
-                ApplyError::Internal(error)
-            }
-        })
     }
 
     /// Where the segment `uuid` lives, checking on the way that it really
@@ -1676,6 +1685,21 @@ fn duplicate_token_err(space: &str, token: u32) -> ApplyError {
         "local {space} token {token} is minted more than once in this operation; tokens must be \
          distinct within an operation"
     ))
+}
+
+/// Decode a MemWAL segment's details, blaming the set only for a segment it
+/// supplied itself.
+fn load_mem_wal_details(
+    segment: &IndexMetadata,
+    added_index_segments: &HashSet<Uuid>,
+) -> ApplyResult<MemWalIndexDetails> {
+    load_mem_wal_index_details(segment.clone()).map_err(|error| {
+        if added_index_segments.contains(&segment.uuid) {
+            ApplyError::Rejected(error)
+        } else {
+            ApplyError::Internal(error)
+        }
+    })
 }
 
 #[cfg(test)]

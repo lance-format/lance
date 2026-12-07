@@ -47,8 +47,9 @@ use crate::system_index::frag_reuse::metadata::{is_tagged, validate_flags};
 use crate::system_index::frag_reuse::{FRAG_REUSE_INDEX_NAME, is_frag_reuse_index_entry};
 use crate::system_index::is_system_index;
 use crate::system_index::mem_wal::{
-    CompactedSsTable, IndexCatchupProgress, MEM_WAL_INDEX_NAME, check_mem_wal_dir_id,
-    load_mem_wal_index_details, new_mem_wal_index_meta, update_mem_wal_index_compacted_sstables,
+    CompactedSsTable, IndexCatchupProgress, MEM_WAL_INDEX_NAME, MemWalIndexDetails,
+    check_mem_wal_dir_id, load_mem_wal_index_details, new_mem_wal_index_meta,
+    update_mem_wal_index_compacted_sstables,
 };
 use crate::transaction::UpdateMode::{RewriteColumns, RewriteRows};
 use crate::transaction::prepare::{FragReuseUpdate, PreparedIndices};
@@ -464,22 +465,10 @@ impl Transaction {
             return Ok(());
         };
 
-        let mut details = load_mem_wal_index_details(final_indices[pos].clone())?;
-
-        // Nothing has ever been compacted, so no index can be behind and there
-        // is no coverage to invalidate.
-        if details.compacted_sstables.is_empty() && details.index_catchup.is_empty() {
+        let details = load_mem_wal_index_details(final_indices[pos].clone())?;
+        if !details.tracks_coverage() {
             return Ok(());
         }
-
-        let segments_after = Self::logical_index_segments(final_indices);
-        let catchup_before = std::mem::take(&mut details.index_catchup);
-
-        // Per shard: what this commit records as compacted, and the most the
-        // read version may credit. Generations compacted after that read landed
-        // in fragments no index under consideration has seen; the committed
-        // value caps it in turn, so a read version since rolled back cannot
-        // retire SSTables no live commit copied in.
         let read_details = read_version_state
             .map(|state| {
                 state
@@ -491,9 +480,41 @@ impl Transaction {
                     .transpose()
             })
             .transpose()?
-            .flatten()
-            // A re-initialized MemWAL can reuse shard ids and generations.
-            .filter(|read| read.dir_id == details.dir_id);
+            .flatten();
+        Self::rederive_mem_wal_coverage(
+            final_indices,
+            pos,
+            details,
+            segments_before,
+            read_version_state.map(|state| state.manifest),
+            read_details,
+            new_version,
+        )
+    }
+
+    /// [`Self::apply_mem_wal_index_coverage`] once the MemWAL details at `pos`,
+    /// and at the read version if there is one, are decoded and
+    /// [`tracking coverage`](MemWalIndexDetails::tracks_coverage). Fails only
+    /// encoding the rewritten details.
+    pub(super) fn rederive_mem_wal_coverage(
+        final_indices: &mut [IndexMetadata],
+        pos: usize,
+        mut details: MemWalIndexDetails,
+        segments_before: &LogicalIndexSegments,
+        read_manifest: Option<&Manifest>,
+        read_details: Option<MemWalIndexDetails>,
+        new_version: u64,
+    ) -> Result<()> {
+        let segments_after = Self::logical_index_segments(final_indices);
+        let catchup_before = std::mem::take(&mut details.index_catchup);
+
+        // Per shard: what this commit records as compacted, and the most the
+        // read version may credit. Generations compacted after that read landed
+        // in fragments no index under consideration has seen; the committed
+        // value caps it in turn, so a read version since rolled back cannot
+        // retire SSTables no live commit copied in.
+        // A re-initialized MemWAL can reuse shard ids and generations.
+        let read_details = read_details.filter(|read| read.dir_id == details.dir_id);
         let shards: Vec<(Uuid, u64, u64)> = details
             .compacted_sstables
             .iter()
@@ -517,9 +538,8 @@ impl Transaction {
         // Every fragment live when the transaction read the table. An index
         // spanning all of them holds every row compacted by then. An empty
         // table is trivially covered: every compacted row has been deleted.
-        let read_fragments: Option<RoaringBitmap> = read_version_state.map(|state| {
-            state
-                .manifest
+        let read_fragments: Option<RoaringBitmap> = read_manifest.map(|manifest| {
+            manifest
                 .fragments
                 .iter()
                 .map(|fragment| fragment.id as u32)

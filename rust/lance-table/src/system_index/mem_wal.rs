@@ -469,6 +469,14 @@ pub struct MemWalIndexDetails {
     pub dir_id: String,
 }
 
+impl MemWalIndexDetails {
+    /// Whether anything has been compacted. Until then no index can be behind,
+    /// so there is no coverage to derive or invalidate.
+    pub fn tracks_coverage(&self) -> bool {
+        !self.compacted_sstables.is_empty() || !self.index_catchup.is_empty()
+    }
+}
+
 impl From<&MemWalIndexDetails> for pb::MemWalIndexDetails {
     fn from(details: &MemWalIndexDetails) -> Self {
         Self {
