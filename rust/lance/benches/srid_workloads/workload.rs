@@ -14,7 +14,7 @@ use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::optimize::compact_files;
 use lance::dataset::rowids::get_row_id_index;
 use lance::dataset::{Dataset, ProjectionRequest, scanner::Scanner};
-use lance::index::DatasetIndexExt;
+use lance::index::{DatasetIndexExt, DatasetIndexInternalExt};
 use lance_core::ROW_ID;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::query::{MatchQuery, Operator};
@@ -268,18 +268,26 @@ fn ground_truth(snapshot: &Snapshot, selectivity: i64) -> HashSet<i64> {
     nearest.into_iter().map(|(id, _)| id).collect()
 }
 
+struct FtsOracle {
+    scores: [f32; TEXT_SHAPES as usize],
+    cutoff: f32,
+    ordered_ids: Option<Vec<i64>>,
+}
+
 fn expected_bm25(
     snapshot: &Snapshot,
     selectivity: i64,
     require_both: bool,
-) -> ([f32; TEXT_SHAPES as usize], f32) {
+    check_exact_order: bool,
+) -> FtsOracle {
     // The generated corpus repeats every lcm(100, TEXT_SHAPES) rows. The scalar
     // filter constrains candidates only, so the corpus counts all live docs.
+    const PERIOD: i64 = 1200;
     let mut corpus = [0_u64; TEXT_SHAPES as usize];
     let mut candidates = [0_u64; TEXT_SHAPES as usize];
-    for id in 0..1200.min(snapshot.rows) {
+    for id in 0..PERIOD.min(snapshot.rows) {
         if snapshot.is_live(id) {
-            let repetitions = (snapshot.rows - 1 - id) / 1200 + 1;
+            let repetitions = (snapshot.rows - 1 - id) / PERIOD + 1;
             corpus[(id % TEXT_SHAPES) as usize] += repetitions as u64;
             if id % 100 < selectivity {
                 candidates[(id % TEXT_SHAPES) as usize] += repetitions as u64;
@@ -317,8 +325,33 @@ fn expected_bm25(
     let mut remaining = K as u64;
     for shape in ranked {
         if candidates[shape] >= remaining {
-            assert!(scores[shape] > 0.0);
-            return (scores, scores[shape]);
+            let cutoff = scores[shape];
+            assert!(cutoff > 0.0);
+            let ordered_ids = check_exact_order.then(|| {
+                // In this indexed fixture the insertion order gives stable ID
+                // equal to application ID. The first K periods contain the K
+                // lowest IDs of every eligible score and filter residue.
+                let mut ids: Vec<_> = (0..snapshot.rows.min(PERIOD * K as i64))
+                    .filter(|&id| {
+                        snapshot.is_live(id)
+                            && id % 100 < selectivity
+                            && scores[(id % TEXT_SHAPES) as usize] >= cutoff
+                    })
+                    .collect();
+                ids.sort_unstable_by(|&a, &b| {
+                    scores[(b % TEXT_SHAPES) as usize]
+                        .total_cmp(&scores[(a % TEXT_SHAPES) as usize])
+                        .then(a.cmp(&b))
+                });
+                assert!(ids.len() >= K);
+                ids.truncate(K);
+                ids
+            });
+            return FtsOracle {
+                scores,
+                cutoff,
+                ordered_ids,
+            };
         }
         remaining -= candidates[shape];
     }
@@ -333,7 +366,7 @@ pub struct Workload {
     targets: Vec<(i64, u64)>,
     take_ids: Vec<u64>,
     exact: HashSet<i64>,
-    bm25: Option<([f32; TEXT_SHAPES as usize], f32)>,
+    bm25: Option<FtsOracle>,
     seed: Option<Dataset>,
     plan: Option<String>,
     index_segments: Vec<Value>,
@@ -368,13 +401,18 @@ impl Workload {
         } else {
             HashSet::new()
         };
-        let bm25 = matches!(shape.operation, Operation::Fts | Operation::FtsAnd).then(|| {
-            expected_bm25(
+        let bm25 = if matches!(shape.operation, Operation::Fts | Operation::FtsAnd) {
+            let check_exact_order =
+                snapshot.stable_ids && observed.unindexed_fragments("texts").await?.is_empty();
+            Some(expected_bm25(
                 &snapshot,
                 shape.selectivity,
                 matches!(shape.operation, Operation::FtsAnd),
-            )
-        });
+                check_exact_order,
+            ))
+        } else {
+            None
+        };
         let query = !shape.is_write() && !shape.after_append() && !shape.uses_take();
         let plan = if query {
             Some(
@@ -463,10 +501,13 @@ impl Workload {
         };
         let (elapsed_ns, peak_rss_bytes) = started.finish()?;
         let recall = self.validate_read(&batch);
-        Ok(
-            json!({"elapsed_ns": elapsed_ns, "open_ns": open_ns, "rows": batch.num_rows(),
-                   "recall": recall, "operation_peak_rss_bytes": peak_rss_bytes}),
-        )
+        let mut result = json!({"elapsed_ns": elapsed_ns, "open_ns": open_ns, "rows": batch.num_rows(),
+                   "recall": recall, "operation_peak_rss_bytes": peak_rss_bytes});
+        if let Some(oracle) = &self.bm25 {
+            result["fts_top_k"] = json!(batch["id"].as_primitive::<Int64Type>().values().as_ref());
+            result["fts_checked_exact_order"] = json!(oracle.ordered_ids.is_some());
+        }
+        Ok(result)
     }
 
     async fn take(&self, dataset: &Dataset) -> Result<RecordBatch> {
@@ -507,14 +548,22 @@ impl Workload {
                     assert!(seen.insert(id));
                     assert_eq!(values.value(i), payload(id));
                 }
-                if let Some((scores, cutoff)) = &self.bm25 {
+                if let Some(oracle) = &self.bm25 {
+                    if let Some(expected_ids) = &oracle.ordered_ids {
+                        assert_eq!(
+                            ids.values().as_ref(),
+                            expected_ids.as_slice(),
+                            "FTS top-k order"
+                        );
+                    }
                     let scores_column = batch["_score"].as_primitive::<Float32Type>();
                     let mut previous = f32::INFINITY;
                     for (&id, &score) in ids.values().iter().zip(scores_column.values()) {
-                        let expected = scores[(id % TEXT_SHAPES) as usize];
+                        let expected = oracle.scores[(id % TEXT_SHAPES) as usize];
                         assert!(
-                            (expected - score).abs() < 1e-5 && expected + 1e-5 >= *cutoff,
-                            "BM25 score {score} for {id}, expected {expected}, cutoff {cutoff}"
+                            (expected - score).abs() < 1e-5 && expected + 1e-5 >= oracle.cutoff,
+                            "BM25 score {score} for {id}, expected {expected}, cutoff {}",
+                            oracle.cutoff
                         );
                         assert!(score <= previous + 1e-6);
                         previous = score;

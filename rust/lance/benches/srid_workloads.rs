@@ -5,6 +5,7 @@
 //! cargo build -p lance --bench srid_workloads --profile release-with-debug.
 //! Use prepare to materialize matching immutable fixtures. Serve one operation
 //! per process so the caller can isolate memory, cache state, and run order.
+//! See srid_workloads/README.md for a small end-to-end run.
 
 #![allow(clippy::print_stdout)]
 
@@ -95,8 +96,14 @@ async fn serve(mut workload: Workload, ready: PathBuf) -> Result<()> {
 async fn main() -> Result<()> {
     // cargo bench/test pass runner arguments to harness=false targets.
     // This benchmark needs an explicit fixture and operation.
-    let args: Vec<_> = std::env::args_os().collect();
-    if args.len() == 1 || args.get(1).is_some_and(|arg| arg == "--bench") {
+    let mut args: Vec<_> = std::env::args_os().collect();
+    if args.last().is_some_and(|arg| arg == "--bench") {
+        args.pop();
+    }
+    if args.get(1).is_some_and(|arg| arg == "--bench") {
+        args.remove(1);
+    }
+    if args.len() == 1 {
         return Ok(());
     }
     match Args::parse_from(args).command {

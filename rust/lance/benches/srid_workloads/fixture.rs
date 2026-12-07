@@ -20,9 +20,9 @@ use lance_arrow::FixedSizeListArrayExt;
 use lance_index::scalar::ScalarIndexParams;
 use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
 use lance_index::vector::bq::builder::RabitQuantizer;
+use lance_index::vector::bq::storage::{RabitQuantizationMetadata, RabitQueryEstimator};
 use lance_index::vector::bq::{RQBuildParams, RQRotationType};
 use lance_index::vector::ivf::IvfBuildParams;
-use lance_index::vector::quantizer::Quantization;
 use lance_index::{IndexType, metrics::NoOpMetricsCollector};
 use lance_linalg::distance::MetricType;
 use serde::{Deserialize, Serialize};
@@ -304,10 +304,23 @@ fn vector_params() -> Result<VectorIndexParams> {
     )?;
     let ivf = IvfBuildParams::try_with_centroids(PARTITIONS, Arc::new(centroids))?;
     let mut rq = RQBuildParams::with_rotation_type(5, RQRotationType::Fast);
-    rq.rotation = Some(
-        RabitQuantizer::new_with_rotation::<Float32Type>(rq.num_bits, DIM as i32, rq.rotation_type)
-            .metadata(None),
-    );
+    // Four rounds of 32 sign bits. Keep the same rotation across machines and
+    // fixture builds, including builds made with different versions of rand.
+    let rotation = RabitQuantizationMetadata {
+        rotate_mat: None,
+        rotate_mat_position: None,
+        fast_rotation_signs: Some(vec![
+            0xc0, 0x56, 0x0f, 0x45, 0xf2, 0x6a, 0x3a, 0x7c, 0xb5, 0x2b, 0x18, 0x89, 0x9e, 0xe6,
+            0x34, 0xd7,
+        ]),
+        rotation_type: rq.rotation_type,
+        code_dim: DIM as u32,
+        num_bits: rq.num_bits,
+        packed: false,
+        query_estimator: RabitQueryEstimator::RawQuery,
+    };
+    rotation.validate_for_build()?;
+    rq.rotation = Some(rotation);
     Ok(VectorIndexParams::with_ivf_rq_params(
         MetricType::L2,
         ivf,
