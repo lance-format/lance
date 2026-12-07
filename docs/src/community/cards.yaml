@@ -24,24 +24,39 @@
 # ---- PMC
 bubblecal:
   chibi: cards/bubblecal.jpg
+  card: cards/bubblecal-card.png
 calvinqi:
+  logo: cards/harvey.svg
   chibi: cards/calvinqi.jpg
+  card: cards/calvinqi-card.png
 changhiskhan:
   chibi: cards/changhiskhan.jpg
+  card: cards/changhiskhan-card.png
 chebbychefneq:
   chibi: cards/chebbychefneq.jpg
+  card: cards/chebbychefneq-card.png
 dennyglee:
+  logo: cards/databricks.svg
   chibi: cards/dennyglee.jpg
+  card: cards/dennyglee-card.png
 dowjones226:
+  logo: cards/netflix.svg
   chibi: cards/dowjones226.jpg
+  card: cards/dowjones226-card.png
 eddyxu:
   chibi: cards/eddyxu.jpg
+  card: cards/eddyxu-card.png
 ethanrosenthal:
+  logo: cards/runway.svg
   chibi: cards/ethanrosenthal.jpg
+  card: cards/ethanrosenthal-card.png
 jackye1995:
   chibi: cards/jackye1995.jpg
+  card: cards/jackye1995-card.png
 kafonek:
+  logo: cards/runway.svg
   chibi: cards/kafonek.jpg
+  card: cards/kafonek-card.png
 luciferyang:
   name: Jie Yang
   company: Baidu AI Cloud Group
@@ -58,26 +73,39 @@ majin1102:
   card: cards/majin1102-card.png
 onigiriisabunny:
   chibi: cards/onigiriisabunny.jpg
+  card: cards/onigiriisabunny-card.png
 pablete:
+  logo: cards/netflix.svg
   chibi: cards/pablete.jpg
+  card: cards/pablete-card.png
 prrao87:
   logo: cards/hdc-labs.png
   chibi: cards/prrao87.jpg
+  card: cards/prrao87-card.png
 saintbacchus:
+  logo: cards/alibaba.svg
   chibi: cards/saintbacchus.jpg
+  card: cards/saintbacchus-card.png
 timsaucer:
+  logo: cards/rerun.svg
   chibi: cards/timsaucer.jpg
+  card: cards/timsaucer-card.png
 westonpace:
   chibi: cards/westonpace.jpg
+  card: cards/westonpace-card.png
 wjones127:
   chibi: cards/wjones127.jpg
+  card: cards/wjones127-card.png
 wkalt:
   chibi: cards/wkalt.jpg
   card: cards/wkalt-card.png
 xuanwo:
   chibi: cards/xuanwo.jpg
+  card: cards/xuanwo-card.png
 yanghua:
+  logo: cards/bytedance.png
   chibi: cards/yanghua.jpg
+  card: cards/yanghua-card.png
 zhangyue19921010:
   name: Yue Zhang
   company: ByteDance Volcano Engine
