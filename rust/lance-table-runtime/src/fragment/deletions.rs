@@ -3,8 +3,10 @@
 
 use lance_core::{Error, Result, utils::deletion::DeletionVector};
 use lance_table::io::deletion::write_deletion_file;
+use std::sync::Arc;
 
 use crate::FileFragment;
+use crate::caches::DeletionFileKey;
 use crate::io::deletion::inline_deletions_max_bytes;
 
 impl FileFragment {
@@ -67,6 +69,23 @@ impl FileFragment {
             inline_deletions_max_bytes(self.table().manifest())?,
         )
         .await?;
+        // The new file is immutable. Commit validation and subsequent readers
+        // can reuse the vector we just wrote instead of fetching it again.
+        if let Some(file) = &deletion_file
+            && file.inline.is_none()
+        {
+            self.table()
+                .state
+                .metadata_cache
+                .insert_with_key(
+                    &DeletionFileKey {
+                        fragment_id: self.metadata().id,
+                        deletion_file: file,
+                    },
+                    Arc::new(deletion_vector),
+                )
+                .await;
+        }
         self.metadata_mut().deletion_file = deletion_file;
 
         Ok(Some(self))

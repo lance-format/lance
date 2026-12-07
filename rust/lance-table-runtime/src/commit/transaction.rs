@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use chrono::DateTime;
 use futures::TryStreamExt;
 use lance_core::utils::backoff::SlotBackoff;
+use lance_core::utils::deletion::DeletionVector;
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
 use lance_select::RowAddrTreeMap;
@@ -60,7 +61,6 @@ pub(super) async fn validate_attempt_operation(table: &Table, operation: &Operat
         return Ok(());
     };
     let view = &table.view();
-    // Known counts avoid reading a first deletion file solely to establish growth.
     // Deleted rows cannot be patched, or revived by replacing a row-move mask.
     futures::stream::iter(updated_fragments.iter().map(Ok))
         .try_for_each_concurrent(
@@ -88,9 +88,6 @@ pub(super) async fn validate_attempt_operation(table: &Table, operation: &Operat
                             "MixedUpdate moved source {id} has no deletion file"
                         ))
                     })?;
-                    if old.is_none() && new.num_deleted_rows.is_some_and(|n| n > 0) {
-                        return Ok(());
-                    }
                     let (before, after) = futures::try_join!(
                         async {
                             match old {
@@ -100,12 +97,36 @@ pub(super) async fn validate_attempt_operation(table: &Table, operation: &Operat
                         },
                         read_table_deletion_file(table, id, new),
                     )?;
-                    if fragment
-                        .physical_rows
-                        .is_some_and(|rows| after.iter().any(|offset| offset as usize >= rows))
-                        || before.len() >= after.len()
-                        || before.iter().any(|offset| !after.contains(offset))
+                    if let Some(declared) = new.num_deleted_rows
+                        && declared != after.len()
                     {
+                        return Err(Error::invalid_input(format!(
+                            "MixedUpdate moved source {id} declares {declared} deleted rows, but the deletion vector contains {}",
+                            after.len()
+                        )));
+                    }
+                    let physical_rows = if table.manifest.writer_version.is_some()
+                        && let Some(rows) = fragment.physical_rows
+                    {
+                        rows
+                    } else {
+                        crate::FileFragment::new(Arc::new(table.clone()), fragment.clone())
+                            .physical_rows()
+                            .await?
+                    };
+                    let max_offset = match after.as_ref() {
+                        DeletionVector::NoDeletions => None,
+                        DeletionVector::Set(set) => set.iter().max().copied(),
+                        DeletionVector::Bitmap(bitmap) => bitmap.max(),
+                    };
+                    if let Some(offset) = max_offset
+                        && offset as usize >= physical_rows
+                    {
+                        return Err(Error::invalid_input(format!(
+                            "MixedUpdate moved source {id} deletes offset {offset} outside its {physical_rows} physical rows"
+                        )));
+                    }
+                    if before.len() >= after.len() || before.iter().any(|offset| !after.contains(offset)) {
                         return Err(Error::invalid_input(format!(
                             "MixedUpdate moved source {id} must extend the previous deletion mask"
                         )));

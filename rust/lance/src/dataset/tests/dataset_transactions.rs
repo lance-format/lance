@@ -2000,7 +2000,10 @@ async fn test_staged_merge_row_conflicts_retry_after_publication_race(
     assert_eq!(sorted_id_values(&committed).await, expected);
 }
 
-async fn stage_mixed_merge(dir: &TempStrDir) -> (Dataset, RecordBatch, UncommittedMergeInsert) {
+async fn stage_mixed_merge(
+    dir: &TempStrDir,
+    inline_deletions: bool,
+) -> (Dataset, RecordBatch, UncommittedMergeInsert) {
     let target = lance_datagen::gen_batch()
         .with_seed(lance_datagen::Seed::from(42))
         .col("id", array::step::<Int32Type>())
@@ -2008,7 +2011,7 @@ async fn stage_mixed_merge(dir: &TempStrDir) -> (Dataset, RecordBatch, Uncommitt
         .col("payload", array::rand_utf8(1024.into(), false))
         .into_batch_rows(RowCount::from(128))
         .unwrap();
-    let dataset = InsertBuilder::new(dir.as_str())
+    let mut dataset = InsertBuilder::new(dir.as_str())
         .with_params(&WriteParams {
             max_rows_per_file: 64,
             enable_stable_row_ids: true,
@@ -2017,6 +2020,13 @@ async fn stage_mixed_merge(dir: &TempStrDir) -> (Dataset, RecordBatch, Uncommitt
         .execute(vec![target.clone()])
         .await
         .unwrap();
+    if inline_deletions {
+        let key = lance_table_runtime::io::deletion::INLINE_DELETIONS_MAX_BYTES_CONFIG_KEY;
+        dataset
+            .update_config([(key.to_string(), "4096".to_string())])
+            .await
+            .unwrap();
+    }
     let source = target.project(&[0, 1]).unwrap().slice(0, 65);
     let source = RecordBatch::try_new(
         source.schema(),
@@ -2046,13 +2056,35 @@ async fn stage_mixed_merge(dir: &TempStrDir) -> (Dataset, RecordBatch, Uncommitt
     (dataset, target, staged)
 }
 
+#[rstest::rstest]
 #[tokio::test]
-async fn staged_mixed_merge_accepts_unknown_deletion_count() {
+async fn staged_mixed_merge_validates_deletion_vector(
+    #[values(false, true)] inline: bool,
+    #[values(None, Some(1))] valid_count: Option<usize>,
+) {
     let dir = TempStrDir::default();
-    let (dataset, _, staged) = stage_mixed_merge(&dir).await;
+    let (dataset, _, staged) = stage_mixed_merge(&dir, inline).await;
     let read = Arc::new(dataset);
-    let mut transaction = staged.transaction;
-    for count in [Some(65), Some(0), None] {
+    let bad_offsets = [64].into_iter().collect();
+    let out_of_bounds = lance_table::io::deletion::write_deletion_file(
+        &read.table_state.base,
+        1,
+        read.version_id(),
+        &bad_offsets,
+        &read.table_state.object_store,
+        if inline { 4096 } else { 0 },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    for (count, bad_offset) in [
+        (Some(65), false),
+        (Some(0), false),
+        (Some(2), false),
+        (Some(1), true),
+        (valid_count, false),
+    ] {
+        let mut transaction = staged.transaction.clone();
         let Operation::Update {
             updated_fragments, ..
         } = &mut transaction.operation
@@ -2060,17 +2092,35 @@ async fn staged_mixed_merge_accepts_unknown_deletion_count() {
             unreachable!()
         };
         let moved = updated_fragments.iter_mut().find(|f| f.id == 1).unwrap();
-        moved.deletion_file.as_mut().unwrap().num_deleted_rows = count;
-        let result = CommitBuilder::new(read.clone())
-            .execute(transaction.clone())
-            .await;
-        if count.is_some() {
-            assert!(result.unwrap_err().to_string().contains("moved source"));
-            assert_eq!(Dataset::open(dir.as_str()).await.unwrap().version_id(), 1);
+        let file = moved.deletion_file.as_mut().unwrap();
+        assert_eq!(file.inline.is_some(), inline);
+        if bad_offset {
+            *file = out_of_bounds.clone();
+        }
+        file.num_deleted_rows = count;
+        let result = CommitBuilder::new(read.clone()).execute(transaction).await;
+        if bad_offset || count.is_some_and(|n| n != 1) {
+            let error = result.unwrap_err().to_string();
+            let expected = if bad_offset {
+                "deletes offset 64 outside its 64 physical rows"
+            } else if count == Some(2) {
+                "declares 2 deleted rows, but the deletion vector contains 1"
+            } else {
+                "moved source"
+            };
+            assert!(error.contains(expected), "{error}");
+            assert_eq!(
+                Dataset::open(dir.as_str()).await.unwrap().version_id(),
+                read.version_id()
+            );
         } else {
             result.unwrap();
             let reopened = Dataset::open(dir.as_str()).await.unwrap();
             assert_eq!(reopened.count_rows(None).await.unwrap(), 128);
+            assert_eq!(
+                reopened.scan().try_into_batch().await.unwrap().num_rows(),
+                128
+            );
             assert_eq!(reopened.fragments()[1].num_rows(), Some(63));
         }
     }
@@ -2079,7 +2129,7 @@ async fn staged_mixed_merge_accepts_unknown_deletion_count() {
 #[tokio::test]
 async fn staged_mixed_merge_restores_partial_source_after_losing_publication() {
     let dir = TempStrDir::default();
-    let (mut dataset, target, staged) = stage_mixed_merge(&dir).await;
+    let (mut dataset, target, staged) = stage_mixed_merge(&dir, false).await;
     let read = Arc::new(dataset.clone());
     let original = read.fragments()[1].clone();
     // With only row 64 still live, the first attempt would retire fragment 1.
