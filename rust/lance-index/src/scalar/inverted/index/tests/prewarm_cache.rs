@@ -1385,3 +1385,343 @@ async fn test_strict_modern_prewarm_fails_when_index_cache_cannot_hold_all_parti
         "best-effort should not suppress posting validation failures"
     );
 }
+
+#[derive(Default, Debug)]
+struct ScopedIoCounters {
+    token_opens: std::sync::atomic::AtomicUsize,
+    posting_opens: std::sync::atomic::AtomicUsize,
+    doc_opens: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Clone, Debug)]
+struct ScopedCountingStore {
+    inner: Arc<dyn IndexStore>,
+    counters: Arc<ScopedIoCounters>,
+    binding_id: usize,
+}
+
+impl lance_core::deepsize::DeepSizeOf for ScopedCountingStore {
+    fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+        self.inner.deep_size_of_children(context)
+    }
+}
+
+#[async_trait]
+impl IndexStore for ScopedCountingStore {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn clone_arc(&self) -> Arc<dyn IndexStore> {
+        Arc::new(self.clone())
+    }
+
+    fn is_same_storage_binding(&self, other: &dyn IndexStore) -> bool {
+        other
+            .as_any()
+            .downcast_ref::<Self>()
+            .is_some_and(|other| self.binding_id == other.binding_id)
+    }
+
+    fn io_parallelism(&self) -> usize {
+        self.inner.io_parallelism()
+    }
+
+    fn with_io_priority(&self, io_priority: u64) -> Arc<dyn IndexStore> {
+        Arc::new(Self {
+            inner: self.inner.with_io_priority(io_priority),
+            counters: self.counters.clone(),
+            binding_id: self.binding_id,
+        })
+    }
+
+    fn with_io_buffer_size(&self, bytes: u64) -> Arc<dyn IndexStore> {
+        Arc::new(Self {
+            inner: self.inner.with_io_buffer_size(bytes),
+            counters: self.counters.clone(),
+            binding_id: self.binding_id,
+        })
+    }
+
+    async fn new_index_file(
+        &self,
+        name: &str,
+        schema: Arc<arrow_schema::Schema>,
+    ) -> Result<Box<dyn crate::scalar::IndexWriter>> {
+        self.inner.new_index_file(name, schema).await
+    }
+
+    async fn open_index_file(&self, name: &str) -> Result<Arc<dyn IndexReader>> {
+        if name.ends_with("_tokens.lance") {
+            self.counters.token_opens.fetch_add(1, Ordering::Relaxed);
+        } else if name.ends_with("_invert.lance") {
+            self.counters.posting_opens.fetch_add(1, Ordering::Relaxed);
+        } else if name.ends_with("_docs.lance") {
+            self.counters.doc_opens.fetch_add(1, Ordering::Relaxed);
+        }
+        self.inner.open_index_file(name).await
+    }
+
+    async fn copy_index_file(
+        &self,
+        name: &str,
+        dest_store: &dyn IndexStore,
+    ) -> Result<crate::scalar::IndexFile> {
+        self.inner.copy_index_file(name, dest_store).await
+    }
+
+    async fn copy_index_file_to(
+        &self,
+        name: &str,
+        new_name: &str,
+        dest_store: &dyn IndexStore,
+    ) -> Result<crate::scalar::IndexFile> {
+        self.inner
+            .copy_index_file_to(name, new_name, dest_store)
+            .await
+    }
+
+    async fn rename_index_file(
+        &self,
+        name: &str,
+        new_name: &str,
+    ) -> Result<crate::scalar::IndexFile> {
+        self.inner.rename_index_file(name, new_name).await
+    }
+
+    async fn delete_index_file(&self, name: &str) -> Result<()> {
+        self.inner.delete_index_file(name).await
+    }
+
+    async fn list_files_with_sizes(&self) -> Result<Vec<crate::scalar::IndexFile>> {
+        self.inner.list_files_with_sizes().await
+    }
+}
+
+#[tokio::test]
+async fn test_partition_scoped_load_validation_and_persistent_ids() {
+    let tmpdir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        tmpdir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let params = InvertedIndexParams::default().format_version(InvertedListFormatVersion::V2);
+    let format_version = params.resolved_format_version();
+
+    for partition_id in [2_u64, 5_u64, 9_u64] {
+        let mut builder = InnerBuilder::new_with_format_version_and_block_size(
+            partition_id,
+            false,
+            TokenSetFormat::default(),
+            format_version,
+            params.posting_block_size(),
+        );
+        builder.tokens.get_or_add("alpha");
+        let mut posting = PostingListBuilder::new_with_posting_tail_codec_and_block_size(
+            false,
+            format_version.posting_tail_codec(),
+            params.posting_block_size(),
+        );
+        for doc_id in 0..8_u32 {
+            posting.add(doc_id, PositionRecorder::Count(1));
+            builder.docs.append(partition_id * 100 + doc_id as u64, 1);
+        }
+        builder.posting_lists.push(posting);
+        builder.write(store.as_ref()).await.unwrap();
+    }
+    write_test_metadata(&store, vec![2, 5, 9], params).await;
+
+    let cache = LanceCache::with_capacity(16 * 1024 * 1024);
+    // Deduplicates, sorts ascending, and preserves persistent partition IDs (5, 9 — not 0, 1).
+    let scoped = InvertedIndex::load(store.clone(), None, &cache)
+        .with_partition_ids(vec![9, 5, 9])
+        .await
+        .unwrap();
+    assert_eq!(scoped.partition_ids(), vec![5, 9]);
+    assert_eq!(scoped.partition_count(), 2);
+
+    // Rejects empty partition scope.
+    let err = InvertedIndex::load(store.clone(), None, &cache)
+        .with_partition_ids(Vec::<u64>::new())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("at least one partition ID"),
+        "unexpected error: {err}"
+    );
+
+    // Rejects unknown partition ID rather than silently widening.
+    let err = InvertedIndex::load(store.clone(), None, &cache)
+        .with_partition_ids(vec![5, 42])
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("partition 42 does not exist"),
+        "unexpected error: {err}"
+    );
+
+    // Rejects unpartitioned store without metadata.lance.
+    let empty_dir = TempObjDir::default();
+    let empty_store = Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        empty_dir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let err = InvertedIndex::load(empty_store, None, &cache)
+        .with_partition_ids(vec![0])
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("metadata.lance"),
+        "unexpected error: {err}"
+    );
+}
+
+#[tokio::test]
+async fn test_with_store_and_cache_rebinds_across_session_turnover_and_overlapping_scopes() {
+    use lance_core::cache::QuickCacheBackend;
+
+    let tmpdir = TempObjDir::default();
+    let lance_store = Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        tmpdir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let base_store: Arc<dyn IndexStore> = lance_store.clone();
+    let params = InvertedIndexParams::default().format_version(InvertedListFormatVersion::V2);
+    let format_version = params.resolved_format_version();
+
+    for partition_id in [0_u64, 1_u64, 2_u64] {
+        let mut builder = InnerBuilder::new_with_format_version_and_block_size(
+            partition_id,
+            false,
+            TokenSetFormat::default(),
+            format_version,
+            params.posting_block_size(),
+        );
+        builder.tokens.get_or_add("alpha");
+        let mut posting = PostingListBuilder::new_with_posting_tail_codec_and_block_size(
+            false,
+            format_version.posting_tail_codec(),
+            params.posting_block_size(),
+        );
+        for doc_id in 0..16_u32 {
+            posting.add(doc_id, PositionRecorder::Count(1));
+            builder.docs.append(partition_id * 100 + doc_id as u64, 2);
+        }
+        builder.posting_lists.push(posting);
+        builder.write(base_store.as_ref()).await.unwrap();
+    }
+    write_test_metadata(&lance_store, vec![0, 1, 2], params).await;
+
+    let shared_backend = Arc::new(QuickCacheBackend::with_capacity(32 * 1024 * 1024));
+
+    // Session 1: prewarm exact scope [0, 1], snapshot it, then DROP Session 1's LanceCache.
+    let snapshot = {
+        let session1_cache = LanceCache::with_backend(shared_backend.clone());
+        let counters1 = Arc::new(ScopedIoCounters::default());
+        let store1: Arc<dyn IndexStore> = Arc::new(ScopedCountingStore {
+            inner: base_store.clone(),
+            counters: counters1,
+            binding_id: 1,
+        });
+        let index1 = InvertedIndex::load(store1, None, &session1_cache)
+            .with_partition_ids(vec![0, 1])
+            .await
+            .unwrap();
+        let prewarm = index1
+            .prewarm_with_options_result(&FtsPrewarmOptions::default())
+            .await
+            .unwrap();
+        assert!(prewarm.fully_resident);
+        index1.cache_snapshot().unwrap().unwrap()
+    };
+
+    // Session 2 (new LanceCache over the SAME shared backend + new store binding_id simulating
+    // session turnover & credential rotation): rebind snapshot with live Session 2 cache.
+    let session2_cache = LanceCache::with_backend(shared_backend.clone());
+    let counters2 = Arc::new(ScopedIoCounters::default());
+    let store2: Arc<dyn IndexStore> = Arc::new(ScopedCountingStore {
+        inner: base_store.clone(),
+        counters: counters2.clone(),
+        binding_id: 2,
+    });
+    let rebound = Arc::new(
+        snapshot
+            .with_store_and_cache(store2.clone(), None, Some(&session2_cache))
+            .unwrap()
+            .unwrap(),
+    );
+    let tokens = Arc::new(Tokens::new(
+        vec!["alpha".to_string()],
+        crate::scalar::inverted::document_tokenizer::DocType::Text,
+    ));
+    let search_params = Arc::new(FtsSearchParams::default().with_limit(Some(64)));
+    let scorer = crate::scalar::inverted::build_global_bm25_scorer(
+        &[rebound.clone()],
+        &tokens,
+        &search_params,
+        None,
+    )
+    .await
+    .unwrap();
+    let docs = rebound
+        .bm25_search_documents(
+            tokens.clone(),
+            search_params.clone(),
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            Some(&scorer),
+        )
+        .await
+        .unwrap();
+    assert_eq!(docs.len(), 32);
+    // Exact-scope reuse across session turnover + credential rotation incurs 0 origin opens.
+    assert_eq!(counters2.token_opens.load(Ordering::Relaxed), 0);
+    assert_eq!(counters2.posting_opens.load(Ordering::Relaxed), 0);
+    assert_eq!(counters2.doc_opens.load(Ordering::Relaxed), 0);
+
+    // Overlapping different scope [0]: opens partition 0's token & doc metadata into the new
+    // container handle while hitting the shared `part-0` posting cache on search.
+    let counters3 = Arc::new(ScopedIoCounters::default());
+    let store3: Arc<dyn IndexStore> = Arc::new(ScopedCountingStore {
+        inner: base_store.clone(),
+        counters: counters3.clone(),
+        binding_id: 3,
+    });
+    let overlap = InvertedIndex::load(store3, None, &session2_cache)
+        .with_partition_ids(vec![0])
+        .await
+        .unwrap();
+    let post_load_token_opens = counters3.token_opens.load(Ordering::Relaxed);
+    let post_load_posting_opens = counters3.posting_opens.load(Ordering::Relaxed);
+    let post_load_doc_opens = counters3.doc_opens.load(Ordering::Relaxed);
+    assert_eq!(post_load_token_opens, 1);
+    assert_eq!(post_load_posting_opens, 1);
+    assert_eq!(post_load_doc_opens, 1);
+
+    let overlap_docs = overlap
+        .bm25_search_documents(
+            tokens,
+            search_params,
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            Some(&scorer),
+        )
+        .await
+        .unwrap();
+    assert_eq!(overlap_docs.len(), 16);
+    // Posting list reads hit shared `part-0` cache (no additional posting file opens during search);
+    // doc lengths (`NUM_TOKEN_COL`) load once into the fresh `[0]` handle.
+    assert_eq!(
+        counters3.posting_opens.load(Ordering::Relaxed),
+        post_load_posting_opens
+    );
+    assert_eq!(
+        counters3.token_opens.load(Ordering::Relaxed),
+        post_load_token_opens
+    );
+}
