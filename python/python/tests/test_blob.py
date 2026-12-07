@@ -3603,6 +3603,31 @@ def test_scanner_to_pandas_blob_empty_result(dataset_for_pandas_blob_tests):
     assert df.empty
 
 
+@pytest.mark.parametrize(
+    "index",
+    [
+        pd.Index([71, 93], name="docid"),
+        pd.MultiIndex.from_arrays([["a", "b"], [71, 93]], names=["group", "docid"]),
+    ],
+    ids=["index", "multi_index"],
+)
+@pytest.mark.parametrize("ignore_metadata", [False, True])
+def test_to_pandas_lazy_blob_with_stored_index(tmp_path, index, ignore_metadata):
+    frame = pd.DataFrame({"score": [11, 22]}, index=index)
+    table = pa.Table.from_pandas(frame).append_column(
+        lance.blob_field("attachment"), lance.blob_array([b"x", b"y"])
+    )
+    table = table.append_column("tail", pa.array(["a", "b"]))
+    ds = lance.write_dataset(
+        table, tmp_path, data_storage_version="2.2", max_rows_per_file=1
+    )
+
+    expected = ds.to_pandas(blob_mode="bytes", ignore_metadata=ignore_metadata)
+    actual = ds.to_pandas(blob_mode="lazy", ignore_metadata=ignore_metadata)
+    actual["attachment"] = [blob.readall() for blob in actual["attachment"]]
+    pd.testing.assert_frame_equal(actual, expected)
+
+
 def test_fragment_to_pandas_blob(dataset_for_pandas_blob_tests):
     fragment = dataset_for_pandas_blob_tests.get_fragments()[0]
     df = fragment.to_pandas(columns=["id", "blob"], batch_size=1, blob_mode="bytes")
