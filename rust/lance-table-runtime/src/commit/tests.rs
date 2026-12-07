@@ -1185,6 +1185,12 @@ fn declare_primary_key(field: i32) -> Action {
     ))
 }
 
+#[derive(Debug)]
+enum RejectedBy {
+    EmptiedStruct,
+    NullableKeyParent,
+}
+
 /// An action set that applies to the version it read but not to the latest is
 /// a retryable conflict, whatever error the latest raised: the schema it
 /// publishes fails the shape check (`InvalidInput`) or the primary key check
@@ -1296,12 +1302,6 @@ async fn standalone_action_set_is_replayed_at_its_read_version_past_two_commits(
             .contains("applies to the version it read, 1, but not to the latest, 3"),
         "{error}"
     );
-}
-
-#[derive(Debug)]
-enum RejectedBy {
-    EmptiedStruct,
-    NullableKeyParent,
 }
 
 /// A set that fails at the version it read too was malformed to begin with: a
