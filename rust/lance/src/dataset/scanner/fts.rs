@@ -2434,7 +2434,10 @@ impl Scanner {
     /// **Holds** for a single-column `Match`/`Phrase` over a fully indexed
     /// dataset: [`Self::combine_fts_leaf_plans`] returns the indexed plan
     /// unwrapped, so no sort sits above the leaf and the limit node slices the
-    /// order the index emitted.
+    /// order the index emitted. Both segment searches merge through one shared
+    /// `merge_segment_hits`, so neither shape can drift onto a score-only cut,
+    /// and the shared cross-partition floor admits scores equal to a sibling's
+    /// floor so a tied winner is never pruned before the merge can rank it.
     ///
     /// **Does not hold**, today, in two places:
     ///

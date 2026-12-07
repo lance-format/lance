@@ -555,6 +555,29 @@ impl PartialOrd for RankedSegmentDoc {
     }
 }
 
+/// Merge one segment's hits into a bounded best-`limit` heap on
+/// [`RankedSegmentDoc`]'s order.
+///
+/// Both segment searches route through this. They had separate copies of the
+/// loop before, and only one of them was given a tie key -- which left the
+/// Phrase path deciding ties by whichever segment finished first.
+fn merge_segment_hits(
+    candidates: &mut std::collections::BinaryHeap<std::cmp::Reverse<RankedSegmentDoc>>,
+    limit: usize,
+    segment_ordinal: usize,
+    documents: Vec<ScoredDoc>,
+) {
+    for (rank, document) in documents.into_iter().enumerate() {
+        let document = RankedSegmentDoc::new(segment_ordinal, rank, document);
+        if candidates.len() < limit {
+            candidates.push(std::cmp::Reverse(document));
+        } else if candidates.peek().is_some_and(|worst| worst.0 < document) {
+            candidates.pop();
+            candidates.push(std::cmp::Reverse(document));
+        }
+    }
+}
+
 pub(super) async fn search_prepared_segments(
     indices: &[Arc<InvertedIndex>],
     prepared: Arc<PreparedMatch>,
@@ -634,15 +657,7 @@ pub(super) async fn search_prepared_segments(
     let mut searches = searches;
 
     while let Some((segment_ordinal, documents)) = searches.try_next().await? {
-        for (rank, document) in documents.into_iter().enumerate() {
-            let document = RankedSegmentDoc::new(segment_ordinal, rank, document);
-            if candidates.len() < limit {
-                candidates.push(std::cmp::Reverse(document));
-            } else if candidates.peek().is_some_and(|worst| worst.0 < document) {
-                candidates.pop();
-                candidates.push(std::cmp::Reverse(document));
-            }
-        }
+        merge_segment_hits(&mut candidates, limit, segment_ordinal, documents);
     }
 
     let documents = if unordered_results {
@@ -703,7 +718,8 @@ pub(super) async fn search_segments(
     let mut candidates = std::collections::BinaryHeap::new();
     let searches = indices
         .iter()
-        .map(|index| {
+        .enumerate()
+        .map(|(segment_ordinal, index)| {
             let index = Arc::clone(index);
             let tokens = tokens.clone();
             let params = params.clone();
@@ -711,7 +727,7 @@ pub(super) async fn search_segments(
             let metrics = metrics.clone();
             let base_scorer = base_scorer.clone();
             async move {
-                if let Some(initial_score_floor) = initial_score_floor {
+                let documents = if let Some(initial_score_floor) = initial_score_floor {
                     index
                         .bm25_search_documents_with_score_floor(
                             tokens,
@@ -734,28 +750,22 @@ pub(super) async fn search_segments(
                             Some(base_scorer.as_ref()),
                         )
                         .await
-                }
+                }?;
+                Result::Ok((segment_ordinal, documents))
             }
         })
         .collect::<Vec<_>>();
     let searches = stream::iter(searches).buffer_unordered(get_num_compute_intensive_cpus());
     let mut searches = searches;
 
-    while let Some(documents) = searches.try_next().await? {
-        for document in documents {
-            if candidates.len() < limit {
-                candidates.push(std::cmp::Reverse(document));
-            } else if candidates.peek().unwrap().0.score < document.score {
-                candidates.pop();
-                candidates.push(std::cmp::Reverse(document));
-            }
-        }
+    while let Some((segment_ordinal, documents)) = searches.try_next().await? {
+        merge_segment_hits(&mut candidates, limit, segment_ordinal, documents);
     }
 
     Ok(candidates
         .into_sorted_vec()
         .into_iter()
-        .map(|std::cmp::Reverse(document)| document)
+        .map(|std::cmp::Reverse(document)| document.document)
         .collect())
 }
 
