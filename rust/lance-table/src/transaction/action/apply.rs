@@ -3266,6 +3266,42 @@ mod tests {
         },
         "Internal"
     )]
+    // Changing the fragment does not change which carrier it lost.
+    #[case::deletion_on_a_committed_fragment_missing_its_lineage_carrier(
+        || {
+            let mut manifest = backed_manifest();
+            Arc::make_mut(&mut manifest.fragments)[0].row_id_meta = Some(RowIdMeta::Column);
+            try_apply_onto(
+                &manifest,
+                Vec::new(),
+                vec![Action::SetDeletionFile(
+                    SetDeletionFile::try_new_unchecked(
+                        Ref::Committed(0),
+                        any_deletion_file(),
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                )],
+            )
+        },
+        "Internal"
+    )]
+    #[case::added_fragment_missing_its_lineage_carrier(
+        || try_apply_onto(
+            &backed_manifest(),
+            Vec::new(),
+            vec![Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+                id: Ref::Local(0),
+                physical_rows: 4,
+                row_id_meta: Some(RowIdMeta::Column),
+                last_updated_at_version_meta: None,
+                created_at_version_meta: None,
+                data_change: true,
+            }))],
+        ),
+        "Rejected"
+    )]
     #[case::committed_manifest_with_a_half_set_sticky_flag(
         || {
             let mut manifest = backed_manifest();
