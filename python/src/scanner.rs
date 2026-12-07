@@ -189,6 +189,16 @@ impl Scanner {
             .map_err(|err| PyValueError::new_err(err.to_string()))
     }
 
+    /// Clone this scan without limit, offset, and ordering.
+    ///
+    /// The clone reads the dataset version this scanner captured.
+    fn without_pagination_and_ordering(&self) -> PyResult<Self> {
+        let mut scanner = self.scanner.as_ref().clone();
+        scanner.limit(None, None).infer_error()?;
+        scanner.order_by(None).infer_error()?;
+        Ok(Self::new(Arc::new(scanner)))
+    }
+
     fn take_sorted_positions(
         self_: PyRef<'_, Self>,
         positions: Vec<u64>,
@@ -227,13 +237,18 @@ impl Scanner {
         Ok((scanner, name))
     }
 
+    #[pyo3(signature = (output_limit=None))]
     fn to_pyarrow(
         self_: PyRef<'_, Self>,
+        output_limit: Option<usize>,
     ) -> PyResult<PyArrowType<Box<dyn RecordBatchReader + Send>>> {
         let scanner = self_.scanner.clone();
         let reader = rt()
             .spawn(Some(self_.py()), async move {
-                LanceReader::try_new(scanner).await
+                scanner
+                    .try_into_stream_with_output_limit(output_limit)
+                    .await
+                    .map(LanceReader::from_stream)
             })?
             .map_err(|err| PyValueError::new_err(err.to_string()))?;
 
@@ -675,16 +690,18 @@ pub(crate) fn vector_query_params_from_dict(
 #[derive(Debug, Clone)]
 pub struct PySearchFilter {
     pub(crate) inner: QueryFilter,
+    pub(crate) index_name: Option<String>,
 }
 
 #[pymethods]
 impl PySearchFilter {
     /// Create a search filter from a full text query.
     #[staticmethod]
-    #[pyo3(signature = (query))]
-    fn from_full_text_query(query: PyFullTextQuery) -> PyResult<Self> {
+    #[pyo3(signature = (query, index_name=None))]
+    fn from_full_text_query(query: PyFullTextQuery, index_name: Option<String>) -> PyResult<Self> {
         Ok(Self {
             inner: QueryFilter::Fts(FullTextSearchQuery::new_query(query.inner.clone())),
+            index_name,
         })
     }
 
@@ -745,6 +762,7 @@ impl PySearchFilter {
 
         Ok(Self {
             inner: QueryFilter::Vector(vector_query),
+            index_name: None,
         })
     }
 }

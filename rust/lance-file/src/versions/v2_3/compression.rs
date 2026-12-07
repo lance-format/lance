@@ -3,20 +3,22 @@
 
 use std::sync::Arc;
 
+use arrow_schema::DataType;
 use lance_core::{Error, Result, datatypes::Field};
 use lance_encoding::compression::PerValueGeneralCompression;
 use lance_encoding::compression::try_packed_struct_per_value;
-use lance_encoding::constants::PCODEC_COMPRESSION;
+use lance_encoding::constants::{AXIS_DELTA_META_KEY, PCODEC_COMPRESSION};
 use lance_encoding::{
     compression::{
         BlockCompressor, CompressionStrategy, field_metadata_params, finalize_miniblock_compressor,
         try_alp_miniblock, try_bitpacking_miniblock, try_byte_stream_split_miniblock,
         try_child_rle_miniblock, try_fixed_packed_struct_miniblock, try_fixed_size_list_block,
-        try_fixed_u8_rle_miniblock, try_general_block, try_pcodec_miniblock, try_raw_block,
-        try_raw_fixed_size_list_miniblock, try_raw_fixed_width_miniblock, try_raw_per_value,
-        try_uncompressed_fixed_width_miniblock, try_variable_rle_block,
+        try_fixed_u8_rle_miniblock, try_general_block, try_pcodec_miniblock,
+        try_planar_fixed_size_list_miniblock, try_raw_block, try_raw_fixed_width_miniblock,
+        try_raw_per_value, try_uncompressed_fixed_width_miniblock, try_variable_rle_block,
         try_variable_width_miniblock_with_generic_offsets, try_variable_width_per_value,
         try_wide_bitpacking_block, try_wide_bitpacking_miniblock_with_target,
+        with_integer_bitpacking_miniblock,
     },
     compression_config::{CompressionFieldParams, CompressionParams},
     data::DataBlock,
@@ -59,6 +61,36 @@ impl CompressionStrategy for Strategy {
         self.params.minichunk_size(field, None)
     }
 
+    fn default_integer_fsl_bitpacking(&self, field: &Field) -> bool {
+        let data_type = field.data_type();
+        let DataType::FixedSizeList(child, _) = &data_type else {
+            return false;
+        };
+        let mut leaf = child.data_type();
+        while let DataType::FixedSizeList(child, _) = leaf {
+            leaf = child.data_type();
+        }
+        if !leaf.is_integer() {
+            return false;
+        }
+        let params = self.field_params(field);
+        params.compression.is_none()
+            && params.axis_delta.is_none()
+            && !field.metadata.contains_key(AXIS_DELTA_META_KEY)
+    }
+
+    fn fixed_size_list_miniblock_params(&self, field: &Field) -> Option<CompressionFieldParams> {
+        if !matches!(field.data_type(), DataType::FixedSizeList(_, _))
+            || field.metadata.contains_key(AXIS_DELTA_META_KEY)
+        {
+            return None;
+        }
+        let params = self.field_params(field);
+        (params.axis_delta.is_none()
+            && matches!(params.compression.as_deref(), None | Some("lz4" | "zstd")))
+        .then_some(params)
+    }
+
     fn allows_byte_wide_fsl_booleans(&self) -> bool {
         true
     }
@@ -89,37 +121,36 @@ impl CompressionStrategy for Strategy {
         if let Some(compressor) = try_pcodec_miniblock(field, data, &params)? {
             return Ok(compressor);
         }
-        let compressor = if let Some(compressor) =
-            try_uncompressed_fixed_width_miniblock(data, &params)
-        {
-            compressor
-        } else if let Some(compressor) = try_alp_miniblock(field, data, &params) {
-            compressor
-        } else if let Some(compressor) = try_byte_stream_split_miniblock(data, &params) {
-            compressor
-        } else if let Some(compressor) = try_child_rle_miniblock(data, &params) {
-            compressor
-        } else if let Some(compressor) = try_wide_bitpacking_miniblock_with_target(data, &params) {
-            compressor
-        } else if let Some(compressor) = try_raw_fixed_width_miniblock(data) {
-            compressor
-        } else if let Some(compressor) =
-            try_variable_width_miniblock_with_generic_offsets(field, data, &params)?
-        {
-            compressor
-        } else if let Some(compressor) = try_fixed_packed_struct_miniblock(data)? {
-            compressor
-        } else if let Some(compressor) = try_raw_fixed_size_list_miniblock(data) {
-            compressor
-        } else {
-            return Err(Error::not_supported_source(
-                format!(
-                    "Mini-block compression not yet supported for block type {}",
-                    data.name()
-                )
-                .into(),
-            ));
-        };
+        let compressor =
+            if let Some(compressor) = try_uncompressed_fixed_width_miniblock(data, &params) {
+                compressor
+            } else if let Some(compressor) = try_alp_miniblock(field, data, &params) {
+                compressor
+            } else if let Some(compressor) = try_byte_stream_split_miniblock(data, &params) {
+                compressor
+            } else if let Some(compressor) = try_child_rle_miniblock(data, &params) {
+                compressor
+            } else if let Some(fallback) = try_wide_bitpacking_miniblock_with_target(data, &params)
+                .or_else(|| try_raw_fixed_width_miniblock(data))
+            {
+                with_integer_bitpacking_miniblock(field, data, &params, fallback)
+            } else if let Some(compressor) =
+                try_variable_width_miniblock_with_generic_offsets(field, data, &params)?
+            {
+                compressor
+            } else if let Some(compressor) = try_fixed_packed_struct_miniblock(data)? {
+                compressor
+            } else if let Some(compressor) = try_planar_fixed_size_list_miniblock(data) {
+                compressor
+            } else {
+                return Err(Error::not_supported_source(
+                    format!(
+                        "Mini-block compression not yet supported for block type {}",
+                        data.name()
+                    )
+                    .into(),
+                ));
+            };
         finalize_miniblock_compressor(data, compressor, &params)
     }
 
@@ -190,7 +221,7 @@ impl CompressionStrategy for Strategy {
 mod tests {
     use super::*;
 
-    use arrow_schema::{DataType, Field as ArrowField};
+    use arrow_schema::Field as ArrowField;
     use lance_encoding::buffer::LanceBuffer;
     use lance_encoding::data::{BlockInfo, DataBlock, FixedWidthDataBlock};
     use lance_encoding::statistics::ComputeStat;

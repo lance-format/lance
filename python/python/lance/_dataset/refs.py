@@ -74,7 +74,8 @@ class Tags:
         Parameters
         ----------
         tag: str
-            The name of the tag to retrieve.
+            A tag name or an escaped key from :meth:`list` for a historical
+            record written through a different S3 adapter.
 
         Returns
         -------
@@ -110,7 +111,8 @@ class Tags:
         dict[str, Tag]
             A dictionary mapping tag names to tag metadata, including the
             referenced branch, version, timestamps, manifest size, and any
-            attached metadata.
+            attached metadata. If two historical S3 records have the same name,
+            the other record has an escaped key accepted by :meth:`get`.
         """
         return self._ds.tags()
 
@@ -121,7 +123,7 @@ class Tags:
         Parameters
         ----------
         tag: str
-            The name of the tag to retrieve.
+            A tag name or an escaped key accepted by :meth:`get`.
 
         Returns
         -------

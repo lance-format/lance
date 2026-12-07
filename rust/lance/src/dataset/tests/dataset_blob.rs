@@ -15,6 +15,7 @@ use crate::{
     dataset::{
         CommitBuilder, ExternalBlobMode, WriteMode, WriteParams,
         builder::DatasetBuilder,
+        fragment::FileFragment,
         transaction::{DataReplacementGroup, Operation, Transaction},
     },
 };
@@ -488,6 +489,22 @@ async fn take_blobs_reports_resolved_managed_base(#[case] file_base: Option<u32>
     assert_eq!(inherited.data_path(), explicit.data_path());
     assert_eq!(inherited.base_id(), file_base);
     assert_eq!(explicit.base_id(), Some(7));
+
+    let payload_dir = std::path::Path::new(dir.as_ref()).join("_blobs");
+    std::fs::create_dir_all(&payload_dir).unwrap();
+    std::fs::write(payload_dir.join("shared.blob"), b"shared").unwrap();
+    let probe = Arc::new(HeadProbe::default());
+    let dataset = DatasetBuilder::from_uri(&dir)
+        .with_store_params(ObjectStoreParams {
+            object_store_wrapper: Some(probe.clone()),
+            ..Default::default()
+        })
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(dataset.referenced_blob_object_bytes().await.unwrap(), 6);
+    assert_eq!(probe.blob_heads.load(Ordering::SeqCst), 1);
+    assert_eq!(probe.blob_reads.load(Ordering::SeqCst), 0);
 }
 
 #[rstest]
@@ -2183,6 +2200,7 @@ async fn test_released_legacy_blob_fragment_reads_after_promotion() {
     // A commit that keeps the 2.2 file promotes the column.
     dataset.delete("id = 1").await.unwrap();
     assert!(dataset.schema().field("blob").unwrap().is_blob_v2());
+    assert_eq!(dataset.referenced_blob_object_bytes().await.unwrap(), 0);
     let expected = [
         Some(b"legacy bytes".as_slice()),
         Some(b"".as_slice()),
@@ -2236,6 +2254,7 @@ async fn test_released_legacy_blob_fragment_reads_after_promotion() {
     // The released version keeps its legacy schema.
     let released = Arc::new(dataset.checkout_version(released_version).await.unwrap());
     assert!(!released.schema().field("blob").unwrap().is_blob_v2());
+    assert_eq!(released.referenced_blob_object_bytes().await.unwrap(), 0);
     let handles = released.take_blobs_by_indices(&[3], "blob").await.unwrap();
     assert_eq!(
         handles[0].as_ref().unwrap().read().await.unwrap().as_ref(),
@@ -2910,6 +2929,54 @@ async fn test_write_and_scan_struct_nested_list_blob_v2(
     assert!(values.is_null(1));
 }
 
+fn blob_list_batch(payload: &[u8], item: Field) -> RecordBatch {
+    fn list<O: OffsetSizeTrait>(item: Arc<Field>, values: ArrayRef) -> ArrayRef {
+        Arc::new(GenericListArray::<O>::new(
+            item,
+            OffsetBuffer::from_lengths([3, 0, 0]),
+            values,
+            Some(NullBuffer::from(vec![true, false, true])),
+        ))
+    }
+
+    let values: ArrayRef = if item.data_type() == &DataType::LargeBinary {
+        Arc::new(LargeBinaryArray::from(vec![
+            Some(payload),
+            None,
+            Some(b"".as_slice()),
+        ]))
+    } else {
+        let mut builder = BlobArrayBuilder::new(3);
+        builder.push_bytes(payload).unwrap();
+        builder.push_null().unwrap();
+        builder.push_empty().unwrap();
+        builder.finish().unwrap()
+    };
+    let item = Arc::new(item);
+    RecordBatch::try_from_iter([
+        ("list_blobs", list::<i32>(item.clone(), values.clone())),
+        ("large_list_blobs", list::<i64>(item, values)),
+    ])
+    .unwrap()
+}
+
+fn check_blob_lists<O: OffsetSizeTrait>(column: &dyn Array, expected: &[&[u8]]) {
+    let lists = column.as_list::<O>();
+    assert_eq!(lists.len(), expected.len() * 3);
+    for (group, payload) in expected.iter().enumerate() {
+        let row = group * 3;
+        assert!(lists.is_valid(row));
+        let items = lists.value(row);
+        assert_eq!(
+            items.as_binary::<i64>().iter().collect::<Vec<_>>(),
+            [Some(*payload), None, Some(b"".as_slice())]
+        );
+        assert!(lists.is_null(row + 1));
+        assert!(lists.is_valid(row + 2));
+        assert!(lists.value(row + 2).is_empty());
+    }
+}
+
 #[rstest]
 #[case::native_table(false, LanceFileVersion::V2_2, true)]
 #[case::promoted_by_release(true, LanceFileVersion::V2_2, true)]
@@ -2921,56 +2988,16 @@ async fn test_append_legacy_blob_lists(
     #[case] initial_version: LanceFileVersion,
     #[case] legacy_upgrade_input: bool,
 ) {
-    fn list<O: OffsetSizeTrait>(item: Arc<Field>, values: ArrayRef) -> ArrayRef {
-        Arc::new(GenericListArray::<O>::new(
-            item,
-            OffsetBuffer::from_lengths([3, 0, 0]),
-            values,
-            Some(NullBuffer::from(vec![true, false, true])),
-        ))
-    }
-
-    fn check_lists<O: OffsetSizeTrait>(column: &dyn Array, expected: &[&[u8]]) {
-        let lists = column.as_list::<O>();
-        assert_eq!(lists.len(), expected.len() * 3);
-        for (group, payload) in expected.iter().enumerate() {
-            let row = group * 3;
-            assert!(lists.is_valid(row));
-            let items = lists.value(row);
-            assert_eq!(
-                items.as_binary::<i64>().iter().collect::<Vec<_>>(),
-                [Some(*payload), None, Some(b"".as_slice())]
-            );
-            assert!(lists.is_null(row + 1));
-            assert!(lists.is_valid(row + 2));
-            assert!(lists.value(row + 2).is_empty());
-        }
-    }
-
     let batch = |payload: &[u8], legacy: bool| {
-        let (item, values) = if legacy {
-            let item = Field::new("item", DataType::LargeBinary, true).with_metadata(
-                HashMap::from([(BLOB_META_KEY.to_string(), "true".to_string())]),
-            );
-            let values: ArrayRef = Arc::new(LargeBinaryArray::from(vec![
-                Some(payload),
-                None,
-                Some(b"".as_slice()),
-            ]));
-            (item, values)
+        let item = if legacy {
+            Field::new("item", DataType::LargeBinary, true).with_metadata(HashMap::from([(
+                BLOB_META_KEY.to_string(),
+                "true".to_string(),
+            )]))
         } else {
-            let mut builder = BlobArrayBuilder::new(3);
-            builder.push_bytes(payload).unwrap();
-            builder.push_null().unwrap();
-            builder.push_empty().unwrap();
-            (blob_field("item", true), builder.finish().unwrap())
+            blob_field("item", true)
         };
-        let item = Arc::new(item);
-        RecordBatch::try_from_iter([
-            ("list_blobs", list::<i32>(item.clone(), values.clone())),
-            ("large_list_blobs", list::<i64>(item, values)),
-        ])
-        .unwrap()
+        blob_list_batch(payload, item)
     };
 
     let test_dir = if promoted_by_release {
@@ -3078,8 +3105,136 @@ async fn test_append_legacy_blob_lists(
     let mut scanner = dataset.scan();
     scanner.blob_handling(BlobHandling::AllBinary);
     let result = scanner.try_into_batch().await.unwrap();
-    check_lists::<i32>(result["list_blobs"].as_ref(), &expected);
-    check_lists::<i64>(result["large_list_blobs"].as_ref(), &expected);
+    check_blob_lists::<i32>(result["list_blobs"].as_ref(), &expected);
+    check_blob_lists::<i64>(result["large_list_blobs"].as_ref(), &expected);
+}
+
+#[rstest]
+#[case::single(false)]
+#[case::multiple(true)]
+#[tokio::test]
+async fn test_fragment_append_accepts_promoted_blob_lists(#[case] multiple: bool) {
+    let test_dir =
+        crate::utils::test::copy_test_data_to_tmp("v14.0.3/blobs/promoted_lists.lance").unwrap();
+    let uri = test_dir.path_str();
+    let dataset = Dataset::open(&uri).await.unwrap();
+    let original_schema = dataset.schema().clone();
+    let original_fragment = dataset.manifest.fragments[0].clone();
+    let read_version = dataset.version_id();
+
+    let native = blob_list_batch(b"fragment", blob_field("item", true));
+    let table_arrow_schema = Schema::from(&original_schema);
+    assert_eq!(native.schema().as_ref(), &table_arrow_schema);
+    let legacy_item = Field::new("item", DataType::LargeBinary, true).with_metadata(HashMap::from(
+        [(BLOB_META_KEY.to_string(), "true".to_string())],
+    ));
+    let legacy = blob_list_batch(b"fragment", legacy_item);
+    let input = RecordBatch::try_from_iter([
+        ("list_blobs", legacy["list_blobs"].clone()),
+        ("large_list_blobs", native["large_list_blobs"].clone()),
+    ])
+    .unwrap();
+    let input_schema = input.schema();
+    let round_tripped = lance_core::datatypes::Schema::try_from(input_schema.as_ref()).unwrap();
+    let input_large_list = round_tripped.field("large_list_blobs").unwrap();
+    let target_large_list = original_schema.field("large_list_blobs").unwrap();
+    assert_ne!(
+        input_large_list.logical_type,
+        target_large_list.logical_type
+    );
+    // The preceding legacy list has fewer fields, so the round-trip IDs differ.
+    assert_ne!(input_large_list.id, target_large_list.id);
+    assert_ne!(
+        input_large_list.children[0].id,
+        target_large_list.children[0].id
+    );
+
+    let params = WriteParams {
+        mode: WriteMode::Append,
+        data_storage_version: Some(LanceFileVersion::V2_2),
+        max_rows_per_file: 2,
+        ..Default::default()
+    };
+    let source = RecordBatchIterator::new([Ok(input)], input_schema);
+    let fragments = if multiple {
+        FileFragment::create_fragments(&uri, source, Some(params))
+            .await
+            .unwrap()
+    } else {
+        vec![
+            FileFragment::create(&uri, 1, source, Some(params))
+                .await
+                .unwrap(),
+        ]
+    };
+    assert_eq!(fragments.len(), if multiple { 2 } else { 1 });
+    for fragment in &fragments {
+        let file_schema =
+            crate::utils::test::data_file_schema(&dataset, &fragment.files[0].path).await;
+        for target in &original_schema.fields {
+            let written = file_schema.field(&target.name).unwrap();
+            assert_eq!(written.logical_type, target.logical_type, "{}", target.name);
+            assert_eq!(written.id, target.id);
+            assert_eq!(written.children[0].id, target.children[0].id);
+        }
+    }
+    CommitBuilder::new(Arc::new(dataset))
+        .execute(Transaction::new(
+            read_version,
+            Operation::Append { fragments },
+            None,
+        ))
+        .await
+        .unwrap();
+    let dataset = Dataset::open(&uri).await.unwrap();
+    assert_eq!(dataset.schema(), &original_schema);
+    assert_eq!(dataset.manifest.fragments[0], original_fragment);
+    let mut scanner = dataset.scan();
+    scanner.blob_handling(BlobHandling::AllBinary);
+    let result = scanner.try_into_batch().await.unwrap();
+    let expected: &[&[u8]] = &[b"before", b"fragment"];
+    check_blob_lists::<i32>(result["list_blobs"].as_ref(), expected);
+    check_blob_lists::<i64>(result["large_list_blobs"].as_ref(), expected);
+}
+
+#[tokio::test]
+async fn test_fragment_append_rejects_unmarked_struct_as_legacy_blob() {
+    let legacy_item = Field::new("item", DataType::LargeBinary, true).with_metadata(HashMap::from(
+        [(BLOB_META_KEY.to_string(), "true".to_string())],
+    ));
+    let expected = Schema::new(vec![
+        Field::new(
+            "list_blobs",
+            DataType::List(Arc::new(legacy_item.clone())),
+            true,
+        ),
+        legacy_item.with_name("blob"),
+    ]);
+    let expected = lance_core::datatypes::Schema::try_from(&expected).unwrap();
+
+    let native = blob_list_batch(b"after", blob_field("item", true));
+    let plain_struct = native["list_blobs"].as_list::<i32>().values().clone();
+    let input = RecordBatch::try_from_iter_with_nullable([
+        ("list_blobs", native["list_blobs"].clone(), true),
+        ("blob", plain_struct, true),
+    ])
+    .unwrap();
+    let params = WriteParams {
+        mode: WriteMode::Append,
+        data_storage_version: Some(LanceFileVersion::V2_2),
+        ..Default::default()
+    };
+    let test_dir = TempStrDir::default();
+    let builder = crate::dataset::fragment::write::FragmentCreateBuilder::new(&test_dir)
+        .schema(&expected)
+        .write_params(&params);
+    let schema = input.schema();
+    let source = RecordBatchIterator::new([Ok(input)], schema);
+    let error = builder.write(source, None).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::SchemaMismatch { difference, .. } if difference.contains("`blob`")),
+        "{error}"
+    );
 }
 
 #[tokio::test]
@@ -3987,9 +4142,11 @@ async fn test_blob_v2_external_outside_base_denied_by_default() {
 /// Counts HEAD requests and the peak number in flight, and holds each one open
 /// so that concurrent lookups overlap. `ThrottledStore` cannot be used: it does
 /// not support the local file store's `GetResultPayload::File`.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct HeadProbe {
     heads: Arc<AtomicUsize>,
+    blob_heads: Arc<AtomicUsize>,
+    blob_reads: Arc<AtomicUsize>,
     in_flight: Arc<AtomicUsize>,
     peak_in_flight: Arc<AtomicUsize>,
 }
@@ -4002,11 +4159,7 @@ impl WrappingObjectStore for HeadProbe {
     ) -> Arc<dyn object_store::ObjectStore> {
         Arc::new(HeadProbeStore {
             target: original,
-            probe: Self {
-                heads: self.heads.clone(),
-                in_flight: self.in_flight.clone(),
-                peak_in_flight: self.peak_in_flight.clone(),
-            },
+            probe: self.clone(),
         })
     }
 
@@ -4055,6 +4208,14 @@ impl object_store::ObjectStore for HeadProbeStore {
         location: &object_store::path::Path,
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
+        if location.extension() == Some("blob") {
+            let requests = if options.head {
+                &self.probe.blob_heads
+            } else {
+                &self.probe.blob_reads
+            };
+            requests.fetch_add(1, Ordering::SeqCst);
+        }
         if !options.head {
             return self.target.get_opts(location, options).await;
         }
@@ -4110,6 +4271,33 @@ impl object_store::ObjectStore for HeadProbeStore {
     ) -> object_store::Result<()> {
         self.target.rename_opts(from, to, opts).await
     }
+}
+
+#[tokio::test]
+async fn blob_object_stats_respect_registered_store_parallelism() {
+    let fixture = create_multi_base_blob_v2_fixture(vec![1; 4096], Some(1024), true).await;
+    let base = &fixture.dataset.manifest.base_paths[&1].path;
+    let probe = Arc::new(HeadProbe::default());
+    let dataset = DatasetBuilder::from_uri(fixture.dataset.uri())
+        .with_store_params(ObjectStoreParams {
+            io_parallelism: Some(8),
+            ..Default::default()
+        })
+        .with_base_store_params(
+            base,
+            ObjectStoreParams {
+                io_parallelism: Some(1),
+                object_store_wrapper: Some(probe.clone()),
+                ..Default::default()
+            },
+        )
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(dataset.referenced_blob_object_bytes().await.unwrap(), 8192);
+    assert_eq!(probe.blob_heads.load(Ordering::SeqCst), 2);
+    assert_eq!(probe.blob_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(probe.peak_in_flight.load(Ordering::SeqCst), 1);
 }
 
 /// External blobs written without a range have no stored size. Reading a batch
@@ -4340,9 +4528,10 @@ async fn test_blob_v2_external_ingest_inline_slice() {
     std::fs::write(&external_path, b"prefix-inline-suffix").unwrap();
     let external_uri = format!("file://{}", external_path.display());
 
-    let metadata = [(ARROW_EXT_NAME_KEY.to_string(), BLOB_V2_EXT_NAME.to_string())]
-        .into_iter()
-        .collect();
+    let metadata: std::collections::HashMap<String, String> =
+        [(ARROW_EXT_NAME_KEY.to_string(), BLOB_V2_EXT_NAME.to_string())]
+            .into_iter()
+            .collect();
     let blob_field = Field::new(
         "blob",
         DataType::Struct(
@@ -5462,4 +5651,122 @@ async fn test_blob_v2_metadata_update_rejects_binary_in_map() {
     let value = reopened.schema().field("attrs.entries.value").unwrap();
     assert!(!value.is_blob_v2());
     assert!(!value.metadata.contains_key(ARROW_EXT_NAME_KEY));
+}
+
+/// Compaction copies inline blob payloads into the new data files, with or
+/// without Managed Blobs. It must read them with planned, coalesced reads, not
+/// one storage request per row, and keep each payload on its own row when
+/// packed and dedicated blobs sit between them.
+#[rstest]
+#[case::managed(true)]
+#[case::unmanaged(false)]
+#[tokio::test]
+async fn test_compaction_reads_inline_blob_payloads_in_batches(#[case] managed: bool) {
+    const FRAGMENTS: usize = 2;
+    const ROWS_PER_FRAGMENT: usize = 64;
+    const INLINE_SIZE: usize = 16;
+    const PACKED_SIZE: usize = 1024;
+    const DEDICATED_SIZE: usize = 8 * 1024;
+    const INLINE_THRESHOLD: usize = 64;
+    const DEDICATED_THRESHOLD: usize = 4 * 1024;
+
+    let dataset_dir = TempStrDir::default();
+    let kind = |row: usize| match row % 16 {
+        15 => BlobKind::Dedicated,
+        row if row % 4 == 1 => BlobKind::Packed,
+        _ => BlobKind::Inline,
+    };
+    let payload = |row: usize| {
+        let size = match kind(row) {
+            BlobKind::Dedicated => DEDICATED_SIZE,
+            BlobKind::Packed => PACKED_SIZE,
+            _ => INLINE_SIZE,
+        };
+        vec![row as u8; size]
+    };
+    let inline_rows = (0..FRAGMENTS * ROWS_PER_FRAGMENT)
+        .filter(|row| kind(*row) == BlobKind::Inline)
+        .count();
+    let metadata = if managed {
+        HashMap::from([(MANAGED_BLOBS_META_KEY.to_string(), "true".to_string())])
+    } else {
+        HashMap::new()
+    };
+    let field = blob_field("blob", true);
+    let mut field_metadata = field.metadata().clone();
+    field_metadata.extend([
+        (
+            BLOB_INLINE_SIZE_THRESHOLD_META_KEY.to_string(),
+            INLINE_THRESHOLD.to_string(),
+        ),
+        (
+            BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY.to_string(),
+            DEDICATED_THRESHOLD.to_string(),
+        ),
+    ]);
+    let schema = Arc::new(Schema::new_with_metadata(
+        vec![field.with_metadata(field_metadata)],
+        metadata,
+    ));
+    for fragment in 0..FRAGMENTS {
+        let mut blobs = BlobArrayBuilder::new(ROWS_PER_FRAGMENT);
+        for row in 0..ROWS_PER_FRAGMENT {
+            blobs
+                .push_bytes(payload(fragment * ROWS_PER_FRAGMENT + row))
+                .unwrap();
+        }
+        let batch = RecordBatch::try_new(schema.clone(), vec![blobs.finish().unwrap()]).unwrap();
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema.clone()),
+            &dataset_dir,
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                mode: if fragment == 0 {
+                    WriteMode::Create
+                } else {
+                    WriteMode::Append
+                },
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    }
+    let mut dataset = Dataset::open(&dataset_dir).await.unwrap();
+    assert_eq!(dataset.manifest.fragments.len(), FRAGMENTS);
+    let all_rows = (0..(FRAGMENTS * ROWS_PER_FRAGMENT) as u64).collect::<Vec<_>>();
+    let blobs = Arc::new(dataset.clone())
+        .take_blobs_by_indices(&all_rows, "blob")
+        .await
+        .unwrap();
+    for (row, blob) in blobs.iter().enumerate() {
+        let expected = match kind(row) {
+            BlobKind::Inline => BlobKind::Inline,
+            _ if managed => BlobKind::Managed,
+            sidecar => sidecar,
+        };
+        assert_eq!(blob.as_ref().unwrap().kind(), expected, "row {row}");
+    }
+
+    let _ = dataset.table_state.object_store.io_stats_incremental();
+    crate::dataset::optimize::compact_files(&mut dataset, Default::default(), None)
+        .await
+        .unwrap();
+    let stats = dataset.table_state.object_store.io_stats_incremental();
+    assert_eq!(dataset.manifest.fragments.len(), 1);
+    assert!(
+        stats.read_iops < inline_rows as u64,
+        "expected coalesced inline payload reads, got {} read requests for {} inline rows",
+        stats.read_iops,
+        inline_rows
+    );
+
+    let mut scanner = dataset.scan();
+    scanner.blob_handling(BlobHandling::AllBinary);
+    let batch = scanner.try_into_batch().await.unwrap();
+    let values = batch["blob"].as_binary::<i64>();
+    assert_eq!(values.len(), FRAGMENTS * ROWS_PER_FRAGMENT);
+    for (row, value) in values.iter().enumerate() {
+        assert_eq!(value.unwrap(), payload(row).as_slice());
+    }
 }

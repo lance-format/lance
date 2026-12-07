@@ -71,7 +71,7 @@ impl MiniBlockScheduler {
             return None;
         }
         let words = Words::from_bytes(metadata, layout.has_large_chunk).ok()?;
-        let index = build_chunk_index(&words, page.num_rows, 0, data_len, None, 0).ok()?;
+        let index = build_chunk_index(&words, page.num_rows, 0, data_len, None).ok()?;
         let data = LanceBuffer::from_bytes(data, 1);
         for chunk in 0..index.num_chunks() {
             let range = index.byte_range(chunk);
@@ -124,7 +124,7 @@ impl MiniBlockScheduler {
             return Err(Error::invalid_input("invalid binary row"));
         }
         let page_layout = match &page.encoding {
-            PageEncoding::Structural(layout) => Cow::Borrowed(layout),
+            PageEncoding::Structural(layout) => Cow::Borrowed(layout.as_ref()),
             PageEncoding::Planar(layout) => {
                 if !matches!(
                     layout
@@ -184,10 +184,12 @@ impl MiniBlockScheduler {
                 "invalid metadata word length",
             ));
         }
+        // The binary slice path never carries a repetition index, so it declares no
+        // Planar row count for one.
         let mut scheduler = Self::try_new(
             &page.buffer_offsets_and_sizes,
             page.priority,
-            page.num_rows,
+            None,
             layout,
             &DefaultDecompressionStrategy {},
         )?;
@@ -444,7 +446,7 @@ mod tests {
             num_rows: 2,
             priority: 7,
             buffer_offsets_and_sizes: Arc::from([(32, metadata_len), (128, chunk.len() as u64)]),
-            encoding: PageEncoding::Structural(metadata::PageLayout {
+            encoding: PageEncoding::from(metadata::PageLayout {
                 layout: Some(Layout::MiniBlockLayout(metadata::MiniBlockLayout {
                     value_compression: Some(encoding),
                     num_buffers: encoded.data.len() as u64,
@@ -468,10 +470,10 @@ mod tests {
     #[rstest]
     fn observed_binary_widths_validate_captured_chunks(#[values(false, true)] wide: bool) {
         let (mut page, file, values) = page_fixture(32, wide, false, 12);
-        let PageEncoding::Structural(metadata::PageLayout {
-            layout: Some(Layout::MiniBlockLayout(layout)),
-        }) = &mut page.encoding
-        else {
+        let PageEncoding::Structural(layout) = &mut page.encoding else {
+            unreachable!()
+        };
+        let Some(Layout::MiniBlockLayout(layout)) = &mut layout.layout else {
             unreachable!()
         };
         layout.layers = vec![RepDefLayer::RepdefAllValidItem as i32];
@@ -705,10 +707,10 @@ mod tests {
                     Arc::from([(32, MAX_METADATA_BYTES + 2), (128, 16416)]);
             }
             "nonflat" | "codec" => {
-                let PageEncoding::Structural(metadata::PageLayout {
-                    layout: Some(Layout::MiniBlockLayout(layout)),
-                }) = &mut page.encoding
-                else {
+                let PageEncoding::Structural(layout) = &mut page.encoding else {
+                    unreachable!()
+                };
+                let Some(Layout::MiniBlockLayout(layout)) = &mut layout.layout else {
                     unreachable!()
                 };
                 if unsupported == "nonflat" {

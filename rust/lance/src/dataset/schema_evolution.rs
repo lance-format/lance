@@ -24,14 +24,24 @@ use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::Expr;
 use futures::stream::{StreamExt, TryStreamExt};
-use lance_arrow::SchemaExt;
+use lance_arrow::{
+    ARROW_EXT_META_KEY, ARROW_EXT_NAME_KEY, BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY,
+    BLOB_INLINE_SIZE_THRESHOLD_META_KEY, BLOB_META_KEY, BLOB_PACK_FILE_SIZE_THRESHOLD_META_KEY,
+    SchemaExt,
+};
 use lance_core::datatypes::{
-    Field, LANCE_UNENFORCED_CLUSTERING_KEY_POSITION, LANCE_UNENFORCED_PRIMARY_KEY,
-    LANCE_UNENFORCED_PRIMARY_KEY_POSITION, Schema,
+    Field, LANCE_FIELD_ID_KEY, LANCE_UNENFORCED_CLUSTERING_KEY_POSITION,
+    LANCE_UNENFORCED_PRIMARY_KEY, LANCE_UNENFORCED_PRIMARY_KEY_POSITION, Schema,
 };
 use lance_core::utils::parse::str_is_truthy;
 use lance_datafusion::utils::StreamingWriteSource;
-use lance_encoding::constants::{PACKED_STRUCT_LEGACY_META_KEY, PACKED_STRUCT_META_KEY};
+use lance_encoding::constants::{
+    ALP_META_KEY, AXIS_DELTA_META_KEY, BSS_META_KEY, COMPRESSION_LEVEL_META_KEY,
+    COMPRESSION_META_KEY, DICT_DIVISOR_META_KEY, DICT_MAX_SIZE_META_KEY, DICT_SIZE_RATIO_META_KEY,
+    DICT_VALUES_COMPRESSION_LEVEL_META_KEY, DICT_VALUES_COMPRESSION_META_KEY, GENERAL_META_KEY,
+    MINICHUNK_SIZE_META_KEY, PACKED_STRUCT_LEGACY_META_KEY, PACKED_STRUCT_META_KEY,
+    RLE_THRESHOLD_META_KEY, STRUCTURAL_ENCODING_META_KEY,
+};
 #[cfg(test)]
 use lance_file::version::ConcreteFileVersion;
 use lance_table::format::{Fragment, overlay::TOMBSTONE_FIELD_ID};
@@ -47,6 +57,125 @@ const KEY_METADATA: [&str; 3] = [
     LANCE_UNENFORCED_PRIMARY_KEY_POSITION,
     LANCE_UNENFORCED_CLUSTERING_KEY_POSITION,
 ];
+
+// Casts assign new field IDs and write replacement files, so field IDs and
+// writer-only encoding options are reset instead of copied.
+const RESET_ON_CAST_METADATA: [&str; 20] = [
+    LANCE_FIELD_ID_KEY,
+    COMPRESSION_META_KEY,
+    COMPRESSION_LEVEL_META_KEY,
+    GENERAL_META_KEY,
+    AXIS_DELTA_META_KEY,
+    RLE_THRESHOLD_META_KEY,
+    MINICHUNK_SIZE_META_KEY,
+    DICT_DIVISOR_META_KEY,
+    DICT_SIZE_RATIO_META_KEY,
+    DICT_MAX_SIZE_META_KEY,
+    DICT_VALUES_COMPRESSION_META_KEY,
+    DICT_VALUES_COMPRESSION_LEVEL_META_KEY,
+    PACKED_STRUCT_LEGACY_META_KEY,
+    PACKED_STRUCT_META_KEY,
+    STRUCTURAL_ENCODING_META_KEY,
+    BSS_META_KEY,
+    ALP_META_KEY,
+    BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY,
+    BLOB_INLINE_SIZE_THRESHOLD_META_KEY,
+    BLOB_PACK_FILE_SIZE_THRESHOLD_META_KEY,
+];
+const RESERVED_METADATA_PREFIXES: [&str; 4] =
+    ["lance:", "lance-schema:", "lance-encoding:", "ARROW:"];
+
+fn validate_cast_decoding_metadata(field: &Field, path: &str) -> Result<()> {
+    if let Some(key) = field.metadata.keys().find(|key| {
+        matches!(
+            key.as_str(),
+            BLOB_META_KEY | ARROW_EXT_NAME_KEY | ARROW_EXT_META_KEY
+        )
+    }) {
+        return Err(Error::invalid_input(format!(
+            "Cannot cast column \"{path}\" because field \"{}\" has metadata key \"{key}\": \
+             casts cannot preserve logical or decoding metadata",
+            field.name
+        )));
+    }
+    Ok(())
+}
+
+fn cast_own_field_metadata(field: &Field, path: &str) -> Result<HashMap<String, String>> {
+    validate_cast_decoding_metadata(field, path)?;
+
+    let mut metadata = HashMap::with_capacity(field.metadata.len());
+    for (key, value) in &field.metadata {
+        if RESET_ON_CAST_METADATA.contains(&key.as_str()) {
+            continue;
+        }
+        if !KEY_METADATA.contains(&key.as_str())
+            && RESERVED_METADATA_PREFIXES
+                .iter()
+                .any(|prefix| key.starts_with(prefix))
+        {
+            return Err(Error::invalid_input(format!(
+                "Cannot cast column \"{path}\" because metadata key \"{key}\" is reserved \
+                 and its cast behavior is unknown"
+            )));
+        }
+        metadata.insert(key.clone(), value.clone());
+    }
+    Ok(metadata)
+}
+
+fn cast_field_metadata(
+    schema: &Schema,
+    field: &Field,
+    path: &str,
+) -> Result<HashMap<String, String>> {
+    let ancestry = schema.field_ancestry_by_id(field.id).ok_or_else(|| {
+        Error::invalid_input(format!("Column \"{path}\" does not exist in the dataset"))
+    })?;
+    for ancestor in ancestry {
+        validate_cast_decoding_metadata(ancestor, path)?;
+    }
+
+    cast_own_field_metadata(field, path)
+}
+
+fn validate_unpaired_source_cast_metadata(field: &Field, path: &str) -> Result<()> {
+    let metadata = cast_own_field_metadata(field, path)?;
+    if !metadata.is_empty() {
+        let mut keys = metadata.keys().map(String::as_str).collect::<Vec<_>>();
+        keys.sort_unstable();
+        return Err(Error::invalid_input(format!(
+            "Cannot cast column \"{path}\" because source field \"{}\" has metadata keys {:?} \
+             but no corresponding target field",
+            field.name, keys
+        )));
+    }
+    for child in &field.children {
+        validate_unpaired_source_cast_metadata(child, path)?;
+    }
+    Ok(())
+}
+
+fn apply_cast_metadata_to_children(source: &Field, target: &mut Field, path: &str) -> Result<()> {
+    for (source_child, target_child) in source.children.iter().zip(&mut target.children) {
+        let mut metadata = cast_own_field_metadata(source_child, path)?;
+        for (key, value) in std::mem::take(&mut target_child.metadata) {
+            if !RESET_ON_CAST_METADATA.contains(&key.as_str()) {
+                metadata.insert(key, value);
+            }
+        }
+        target_child.metadata = metadata;
+        apply_cast_metadata_to_children(source_child, target_child, path)?;
+    }
+
+    // Primitive fixed-size lists have no Lance child, so supported list-like
+    // casts can leave source fields unpaired. Only writer-only metadata, which
+    // the cast resets anyway, may disappear with those fields.
+    for source_child in source.children.iter().skip(target.children.len()) {
+        validate_unpaired_source_cast_metadata(source_child, path)?;
+    }
+    Ok(())
+}
 
 async fn validate_no_nulls_before_making_non_nullable(dataset: &Dataset, path: &str) -> Result<()> {
     let field = dataset.schema().field(path).ok_or_else(|| {
@@ -1214,15 +1343,14 @@ pub(super) async fn alter_columns(
                 data_type.clone(),
                 field_dest.nullable,
             )
-            .with_metadata(
-                field_src
-                    .metadata
-                    .iter()
-                    .filter(|(key, _)| KEY_METADATA.contains(&key.as_str()))
-                    .map(|(key, value)| (key.clone(), value.clone()))
-                    .collect(),
-            );
-            *field_dest = Field::try_from(&arrow_field)?;
+            .with_metadata(cast_field_metadata(
+                dataset.schema(),
+                field_src,
+                &alteration.path,
+            )?);
+            let mut cast_field = Field::try_from(&arrow_field)?;
+            apply_cast_metadata_to_children(field_src, &mut cast_field, &alteration.path)?;
+            *field_dest = cast_field;
             field_dest.try_set_id(field_src.parent_id, &mut next_field_id)?;
             if let Some(position) = field_src.unenforced_primary_key_position {
                 field_dest.unenforced_primary_key_position = Some(position);
@@ -2648,12 +2776,11 @@ mod test {
         let documents = (0..3)
             .map(|i| format!(r#"{{"n": {i}}}"#))
             .collect::<Vec<_>>();
-        let json_field = ArrowField::new("j", DataType::Utf8, false).with_metadata(
-            std::collections::HashMap::from([(
+        let json_field =
+            ArrowField::new("j", DataType::Utf8, false).with_metadata(HashMap::from([(
                 lance_arrow::ARROW_EXT_NAME_KEY.to_string(),
                 lance_arrow::json::ARROW_JSON_EXT_NAME.to_string(),
-            )]),
-        );
+            )]));
         let new_schema = Arc::new(ArrowSchema::new(vec![json_field]));
         let new_batch = RecordBatch::try_new(
             new_schema.clone(),
@@ -3229,12 +3356,10 @@ mod test {
         .await?;
 
         let output_schema = Arc::new(ArrowSchema::new(vec![
-            ArrowField::new("blob", DataType::LargeBinary, true).with_metadata(
-                std::collections::HashMap::from([(
-                    lance_arrow::BLOB_META_KEY.to_string(),
-                    "true".to_string(),
-                )]),
-            ),
+            ArrowField::new("blob", DataType::LargeBinary, true).with_metadata(HashMap::from([(
+                lance_arrow::BLOB_META_KEY.to_string(),
+                "true".to_string(),
+            )])),
         ]));
         let mapper_schema = output_schema.clone();
         let mapper = move |batch: &RecordBatch| {
@@ -6390,8 +6515,16 @@ mod test {
         use arrow_array::Int64Array;
 
         let schema = Arc::new(ArrowSchema::new(vec![
-            ArrowField::new("a", DataType::Int32, false),
-            ArrowField::new("b", DataType::Int32, false),
+            ArrowField::new("a", DataType::Int32, false).with_metadata(HashMap::from([
+                ("comment".to_string(), "identifier".to_string()),
+                ("owner".to_string(), "analytics".to_string()),
+                ("vendor:annotation".to_string(), "retain".to_string()),
+            ])),
+            ArrowField::new("b", DataType::Int32, false).with_metadata(HashMap::from([
+                ("comment".to_string(), "measurement".to_string()),
+                ("owner".to_string(), "analytics".to_string()),
+                ("vendor:annotation".to_string(), "retain".to_string()),
+            ])),
         ]));
         let batch = RecordBatch::try_new(
             schema.clone(),
@@ -6422,10 +6555,155 @@ mod test {
             .await?;
         dataset.validate().await?;
 
+        let dataset = Dataset::open(&test_dir).await?;
+        for (name, comment) in [("a", "identifier"), ("b", "measurement")] {
+            let field = dataset.schema().field(name).unwrap();
+            assert_eq!(
+                field.metadata.get("comment").map(String::as_str),
+                Some(comment),
+                "ordinary field metadata missing after cast"
+            );
+            assert_eq!(
+                field.metadata.get("owner").map(String::as_str),
+                Some("analytics"),
+                "ordinary field metadata missing after cast"
+            );
+            assert_eq!(
+                field.metadata.get("vendor:annotation").map(String::as_str),
+                Some("retain"),
+                "ordinary field metadata missing after cast"
+            );
+        }
+
         let data = dataset.scan().try_into_batch().await?;
         assert_eq!(data["a"].as_ref(), &Int64Array::from(vec![1, 2]));
         assert_eq!(data["b"].as_ref(), &Int64Array::from(vec![10, 20]));
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_cast_column_resets_write_only_metadata() -> Result<()> {
+        let batch = record_batch!(("a", Int32, [1, 2]))?;
+        let test_dir = TempStrDir::default();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            &test_dir,
+            Some(WriteParams {
+                max_rows_per_file: 1,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        assert_eq!(dataset.fragments().len(), 2);
+
+        let original_field_id = {
+            let field = &mut Arc::make_mut(&mut dataset.manifest).schema.fields[0];
+            let original_field_id = field.id;
+            for key in RESET_ON_CAST_METADATA {
+                let value = if key == LANCE_FIELD_ID_KEY {
+                    original_field_id.to_string()
+                } else if key == GENERAL_META_KEY {
+                    "on".to_string()
+                } else {
+                    "reset".to_string()
+                };
+                field.metadata.insert(key.to_string(), value);
+            }
+            original_field_id
+        };
+
+        dataset
+            .alter_columns(&[ColumnAlteration::new("a".into()).cast_to(DataType::Int64)])
+            .await?;
+        dataset.validate().await?;
+
+        let dataset = Dataset::open(&test_dir).await?;
+        let field = dataset.schema().field("a").unwrap();
+        assert_eq!(field.data_type(), DataType::Int64);
+        assert_ne!(field.id, original_field_id);
+        for key in RESET_ON_CAST_METADATA {
+            assert!(
+                !field.metadata.contains_key(key),
+                "{key} must be reset by a cast"
+            );
+        }
+        let data = dataset.scan().try_into_batch().await?;
+        assert_eq!(data["a"].as_ref(), &Int64Array::from(vec![1, 2]));
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::legacy_blob_on_field(BLOB_META_KEY, "true", false)]
+    #[case::legacy_blob_on_ancestor(BLOB_META_KEY, "true", true)]
+    #[case::arrow_extension_on_field(ARROW_EXT_NAME_KEY, "vendor.extension", false)]
+    #[case::arrow_extension_on_ancestor(ARROW_EXT_NAME_KEY, "vendor.extension", true)]
+    #[case::arrow_extension_metadata(ARROW_EXT_META_KEY, "{}", false)]
+    #[case::blob_v2(ARROW_EXT_NAME_KEY, lance_arrow::BLOB_V2_EXT_NAME, false)]
+    #[case::unknown_lance("lance:future", "value", false)]
+    #[case::unknown_lance_schema("lance-schema:future", "value", false)]
+    #[case::unknown_lance_encoding("lance-encoding:future", "value", false)]
+    #[case::unknown_arrow("ARROW:future", "value", false)]
+    #[tokio::test]
+    async fn test_cast_column_rejects_unsafe_reserved_metadata(
+        #[case] key: &str,
+        #[case] value: &str,
+        #[case] on_ancestor: bool,
+    ) -> Result<()> {
+        let child_field = Arc::new(ArrowField::new("c", DataType::Int32, false));
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "b",
+            DataType::Struct(ArrowFields::from(vec![child_field.clone()])),
+            false,
+        )]));
+        let struct_array = StructArray::try_new(
+            ArrowFields::from(vec![child_field]),
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
+            None,
+        )?;
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(struct_array)])?;
+        let test_dir = TempStrDir::default();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], schema),
+            &test_dir,
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        assert_eq!(dataset.fragments().len(), 2);
+
+        let parent = &mut Arc::make_mut(&mut dataset.manifest).schema.fields[0];
+        if on_ancestor {
+            parent.metadata.insert(key.to_string(), value.to_string());
+        } else {
+            parent.children[0]
+                .metadata
+                .insert(key.to_string(), value.to_string());
+        }
+        let original_schema = dataset.schema().clone();
+        let original_fragments = dataset.fragments().to_vec();
+        let original_version = dataset.version().version;
+
+        let error = dataset
+            .alter_columns(&[ColumnAlteration::new("b.c".into()).cast_to(DataType::Int64)])
+            .await
+            .expect_err("unsafe reserved metadata must reject the cast");
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        let message = error.to_string();
+        assert!(
+            message.contains("Cannot cast column \"b.c\""),
+            "unexpected error: {message}"
+        );
+        assert!(message.contains(key), "unexpected error: {message}");
+        assert_eq!(dataset.schema(), &original_schema);
+        assert_eq!(dataset.fragments().as_ref(), &original_fragments);
+        assert_eq!(dataset.version().version, original_version);
+
+        let reopened = Dataset::open(&test_dir).await?;
+        assert_eq!(reopened.version().version, original_version);
+        assert_eq!(reopened.scan().try_into_batch().await?, batch);
         Ok(())
     }
 
@@ -6914,7 +7192,13 @@ mod test {
     ) -> Result<()> {
         use arrow_array::{Int64Array, cast::AsArray};
 
-        let child_field = Arc::new(ArrowField::new("c", DataType::Int32, false));
+        let child_metadata = HashMap::from([
+            ("comment".to_string(), "nested identifier".to_string()),
+            ("vendor:annotation".to_string(), "retain".to_string()),
+        ]);
+        let child_field = Arc::new(
+            ArrowField::new("c", DataType::Int32, false).with_metadata(child_metadata.clone()),
+        );
         let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
             "b",
             DataType::Struct(ArrowFields::from(vec![child_field.clone()])),
@@ -6947,11 +7231,9 @@ mod test {
 
         let expected_schema = ArrowSchema::new(vec![ArrowField::new(
             "b",
-            DataType::Struct(ArrowFields::from(vec![ArrowField::new(
-                "c",
-                DataType::Int64,
-                false,
-            )])),
+            DataType::Struct(ArrowFields::from(vec![
+                ArrowField::new("c", DataType::Int64, false).with_metadata(child_metadata),
+            ])),
             false,
         )]);
         assert_eq!(&ArrowSchema::from(dataset.schema()), &expected_schema);
@@ -8228,13 +8510,10 @@ mod test {
     /// reached the same state without passing that check.
     #[tokio::test]
     async fn test_alter_columns_cannot_make_a_primary_key_nullable() -> Result<()> {
-        let pk = ArrowField::new("id", DataType::Int32, false).with_metadata(
-            [(
-                "lance-schema:unenforced-primary-key:position".to_string(),
-                "1".to_string(),
-            )]
-            .into(),
-        );
+        let pk = ArrowField::new("id", DataType::Int32, false).with_metadata(HashMap::from([(
+            "lance-schema:unenforced-primary-key:position".to_string(),
+            "1".to_string(),
+        )]));
         let schema = Arc::new(ArrowSchema::new(vec![
             pk,
             ArrowField::new("value", DataType::Int32, true),

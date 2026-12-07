@@ -47,16 +47,18 @@ use super::statistics::empty_fragment_bitmap_has_unknown_coverage;
 use super::vector::details::{
     decode_vector_details, decoded_vector_index_type, recorded_vector_metric, vector_details_value,
 };
+use super::vector::hnsw_statistics::{IndexScanHnswStatistics, inspect_hnsw};
 use super::vector::ivf::IVFIndex;
 use super::vector::utils::infer_vector_element_type;
 use crate::{Dataset, Error, Result};
 
+mod coverage_gaps;
 mod physical;
 
 use physical::collect_physical_statistics;
 pub use physical::{
-    IndexScanEntryCount, IndexScanEntryUnit, IndexScanFtsStatistics, IndexScanScalarStatistics,
-    IndexTermStatistics,
+    IndexLabelStatistics, IndexNGramStatistics, IndexScanEntryCount, IndexScanEntryUnit,
+    IndexScanFtsStatistics, IndexScanScalarStatistics, IndexTermStatistics,
 };
 
 /// Controls how much storage inspection is allowed when collecting index scan statistics.
@@ -65,9 +67,12 @@ pub use physical::{
 #[derive(Debug, Clone, Copy, Default)]
 pub struct IndexScanStatisticsOptions {
     include_segment_stats: bool,
+    include_partition_bytes: bool,
     resolve_data_file_sizes: bool,
     include_scalar_stats: bool,
     include_fts_stats: bool,
+    include_hnsw_stats: bool,
+    include_coverage_gaps: bool,
 }
 
 impl IndexScanStatisticsOptions {
@@ -81,6 +86,15 @@ impl IndexScanStatisticsOptions {
         self
     }
 
+    /// Include exact IVF partition payload bytes where the file layout permits.
+    ///
+    /// Requires [Self::with_segment_stats] to be enabled. Only metadata is
+    /// used to determine the encoded byte ranges.
+    pub fn with_partition_bytes(mut self, include_partition_bytes: bool) -> Self {
+        self.include_partition_bytes = include_partition_bytes;
+        self
+    }
+
     /// Resolve file sizes missing from the manifest using object metadata requests.
     /// Each distinct file is resolved at most once per call.
     pub fn with_data_file_size_resolution(mut self, resolve_data_file_sizes: bool) -> Self {
@@ -88,8 +102,9 @@ impl IndexScanStatisticsOptions {
         self
     }
 
-    /// Inspect native scalar lookups, summaries, and file footers for stored
-    /// structure and exact entry counts where supported.
+    /// Inspect scalar lookups, summaries, file footers, and projected key
+    /// dictionaries for stored structure and exact entry counts where supported.
+    /// Use the keyed lookup methods to read individual posting values.
     pub fn with_scalar_stats(mut self, include_scalar_stats: bool) -> Self {
         self.include_scalar_stats = include_scalar_stats;
         self
@@ -99,6 +114,24 @@ impl IndexScanStatisticsOptions {
     /// length metadata for physical corpus statistics.
     pub fn with_fts_stats(mut self, include_fts_stats: bool) -> Self {
         self.include_fts_stats = include_fts_stats;
+        self
+    }
+
+    /// Read graph metadata from the root file of supported IVF-HNSW segments.
+    ///
+    /// This reads file and partition metadata without opening graph partitions
+    /// or resolving query coverage.
+    pub fn with_hnsw_stats(mut self, include_hnsw_stats: bool) -> Self {
+        self.include_hnsw_stats = include_hnsw_stats;
+        self
+    }
+
+    /// Count live eligible rows missing from supported IVF indices.
+    ///
+    /// This scans the vector column of covered fragments and the index row-ID
+    /// columns. It can also read deletion and row-ID mapping metadata.
+    pub fn with_coverage_gaps(mut self, include_coverage_gaps: bool) -> Self {
+        self.include_coverage_gaps = include_coverage_gaps;
         self
     }
 }
@@ -167,6 +200,10 @@ pub struct IndexScanCoverage {
     pub covered_live_row_ratio: Option<f64>,
     /// Distinct physical slots requiring overlay replay in covered fragments, including deleted slots.
     pub overlay_stale_row_slots: u64,
+    /// Eligible live rows in covered fragments absent from every covering
+    /// segment. Overlay replay rows are counted separately. Absent unless
+    /// requested and all required row memberships can be verified.
+    pub missing_live_rows: Option<u64>,
 }
 
 /// Statistics for one registered segment of a logical index.
@@ -208,6 +245,8 @@ pub struct IndexScanSegmentStatistics {
     pub fts: Option<IndexScanFtsStatistics>,
     /// Physical IVF layout, when requested and available.
     pub ivf: Option<IndexScanIvfStatistics>,
+    /// Physical HNSW graph summaries, when requested and available.
+    pub hnsw: Option<IndexScanHnswStatistics>,
 }
 
 /// Physical entry counts from a materialized IVF segment.
@@ -222,6 +261,10 @@ pub struct IndexScanIvfStatistics {
     pub num_partitions: u64,
     /// Stored vector entries per partition in partition-ID order.
     pub partition_entry_counts: Vec<u64>,
+    /// Encoded payload bytes per partition, in the same order as
+    /// [Self::partition_entry_counts]. Absent unless requested and every
+    /// required payload range can be attributed. File-wide metadata is excluded.
+    pub partition_bytes: Option<Vec<u64>>,
 }
 
 impl Dataset {
@@ -234,11 +277,17 @@ impl Dataset {
     /// that store stable row IDs also remains unavailable in detailed mode.
     /// [IndexScanStatisticsOptions::with_segment_stats] permits additional
     /// query-visible metadata and index reads, including partition reads to
-    /// verify legacy vector coverage. Both modes are read-only. Each data
-    /// byte total counts a file once by storage base and path.
+    /// verify legacy vector coverage. Inspection is read-only. Each data byte
+    /// total counts a file once by storage base and path.
     /// [IndexScanStatisticsOptions::with_data_file_size_resolution] permits HEAD
     /// requests for missing sizes. Scalar and FTS inspection read only the
     /// auxiliary files described by their options and preserve coverage semantics.
+    /// [IndexScanStatisticsOptions::with_hnsw_stats] independently permits
+    /// reading the root graph index file's metadata.
+    /// Use [IndexScanStatisticsOptions::with_partition_bytes] with segment
+    /// statistics to include exact IVF payload sizes where available.
+    /// [IndexScanStatisticsOptions::with_coverage_gaps] scans live vectors and
+    /// stored row IDs for supported IVF indices.
     /// JSON details include `target_index_type` and, when recorded,
     /// `target_index_version` for each resolved wrapper.
     ///
@@ -250,7 +299,12 @@ impl Dataset {
     ///
     /// async fn inspect(dataset: &Dataset, name: &str) -> Result<IndexScanStatistics> {
     ///     dataset
-    ///         .index_scan_statistics(name, IndexScanStatisticsOptions::default())
+    ///         .index_scan_statistics(
+    ///             name,
+    ///             IndexScanStatisticsOptions::default()
+    ///                 .with_segment_stats(true)
+    ///                 .with_partition_bytes(true),
+    ///         )
     ///         .await
     /// }
     /// ```
@@ -294,6 +348,11 @@ impl Dataset {
         names: &[&str],
         options: IndexScanStatisticsOptions,
     ) -> Result<Vec<IndexScanStatistics>> {
+        if options.include_partition_bytes && !options.include_segment_stats {
+            return Err(Error::invalid_input(
+                "include_partition_bytes requires include_segment_stats",
+            ));
+        }
         if names.is_empty() {
             return Ok(Vec::new());
         }
@@ -303,14 +362,15 @@ impl Dataset {
         let has_reuse = registered
             .iter()
             .any(|segment| segment.name == FRAG_REUSE_INDEX_NAME);
-        let listing = if options.include_segment_stats && has_reuse {
-            let hook = crate::io::commit::LanceCommitHook::new(self.session.clone());
-            let indices =
-                load_all_indices_from_metadata(&table, registered.clone(), Some(&hook)).await?;
-            Some(self.derive_index_listing(indices).await?)
-        } else {
-            None
-        };
+        let listing =
+            if (options.include_segment_stats || options.include_coverage_gaps) && has_reuse {
+                let hook = crate::io::commit::LanceCommitHook::new(self.session.clone());
+                let indices =
+                    load_all_indices_from_metadata(&table, registered.clone(), Some(&hook)).await?;
+                Some(self.derive_index_listing(indices).await?)
+            } else {
+                None
+            };
         let query_groups = listing
             .as_ref()
             .map(|listing| group_indices(&listing.indices, names));
@@ -409,6 +469,7 @@ impl Dataset {
                         .map(|query| (*stored, *query))
                 }),
                 &mut legacy_vector_coverage,
+                options.include_partition_bytes,
             )
             .await?
         } else {
@@ -420,12 +481,27 @@ impl Dataset {
             snapshot,
             reuse_coverage,
             &legacy_vector_coverage,
-            options.include_segment_stats,
+            options,
             &context,
         )
         .await?;
-        for segment in &mut stats.segments {
+        for (stored, segment) in segments.iter().copied().zip(&mut stats.segments) {
             segment.ivf = layouts.remove(&segment.uuid);
+            if options.include_hnsw_stats
+                && matches!(
+                    segment.index_type.as_deref(),
+                    Some("IVF_HNSW_FLAT" | "IVF_HNSW_PQ" | "IVF_HNSW_SQ" | "IVF_HNSW_RQ")
+                )
+                && index_is_usable(stored)
+                && !is_definition_only_segment(stored)
+            {
+                segment.hnsw = inspect_hnsw(self, stored).await.map_err(|error| {
+                    Error::index(format!(
+                        "{context}, segment {}, {INDEX_FILE_NAME}: {error}",
+                        stored.uuid
+                    ))
+                })?;
+            }
         }
         if options.include_scalar_stats || options.include_fts_stats {
             collect_physical_statistics(self, segments, options, &mut stats, &context).await?;
@@ -542,7 +618,7 @@ async fn collect_manifest_statistics(
     snapshot: &SnapshotFacts<'_>,
     reuse_coverage: Option<ReuseCoverage<'_>>,
     legacy_vector_coverage: &HashMap<Uuid, Option<RoaringBitmap>>,
-    include_segment_stats: bool,
+    options: IndexScanStatisticsOptions,
     context: &str,
 ) -> Result<IndexScanStatistics> {
     let version = dataset.manifest().version;
@@ -599,7 +675,7 @@ async fn collect_manifest_statistics(
             registered.as_ref().is_some_and(|bitmap| !bitmap.is_empty());
         let needs_type_recovery =
             is_json && json_domain.is_none() && participates_in_domain_agreement;
-        if include_segment_stats
+        if options.include_segment_stats
             && needs_type_recovery
             && let Some(details) = &stored.index_details
         {
@@ -625,7 +701,7 @@ async fn collect_manifest_statistics(
             && stored.legacy_json_coverage_requires_verification()
             && participates_in_domain_agreement
         {
-            if include_segment_stats && reuse_coverage.is_none() {
+            if options.include_segment_stats && reuse_coverage.is_none() {
                 dataset.verified_legacy_json_query_fragments(stored).await
             } else {
                 None
@@ -696,6 +772,7 @@ async fn collect_manifest_statistics(
             scalar: None,
             fts: None,
             ivf: None,
+            hnsw: None,
         });
     }
 
@@ -712,6 +789,27 @@ async fn collect_manifest_statistics(
     {
         let uncovered = current.as_ref() - &covered;
         let covered_live = fragments.sum_live(&covered, context)?;
+        let missing_live_rows = if options.include_coverage_gaps {
+            let contributors =
+                segments
+                    .iter()
+                    .zip(&result_segments)
+                    .filter_map(|(&stored, result)| {
+                        let bitmap = result
+                            .covered_fragment_ids
+                            .as_ref()
+                            .filter(|bitmap| !bitmap.is_empty())?;
+                        let metadata = reuse_coverage.as_ref().map_or(Some(stored), |reuse| {
+                            reuse.segments.get(&stored.uuid).copied()
+                        })?;
+                        Some((metadata, result, bitmap))
+                    });
+            coverage_gaps::count_missing_live_rows(dataset, first, contributors, &covered, &stale)
+                .await
+                .map_err(|error| Error::index(format!("{context}, coverage gaps: {error}")))?
+        } else {
+            None
+        };
         Some(IndexScanCoverage {
             covered_fragment_count: covered.len(),
             covered_fragment_live_rows: covered_live,
@@ -740,6 +838,7 @@ async fn collect_manifest_statistics(
                 "stale row slots",
             )?
             .unwrap_or_default(),
+            missing_live_rows,
         })
     } else {
         None
@@ -993,6 +1092,7 @@ async fn inspect_ivf<'a>(
     name: &str,
     metadata: impl Iterator<Item = (&'a IndexMetadata, &'a IndexMetadata)>,
     legacy_vector_coverage: &mut HashMap<Uuid, Option<RoaringBitmap>>,
+    include_partition_bytes: bool,
 ) -> Result<HashMap<Uuid, IndexScanIvfStatistics>> {
     let mut layouts = HashMap::with_capacity(metadata.size_hint().0);
     for (stored, query) in metadata {
@@ -1052,12 +1152,23 @@ async fn inspect_ivf<'a>(
                         ))
                     })
                 })?;
+        let partition_bytes = if include_partition_bytes {
+            handle.ivf_partition_payload_bytes().map_err(|error| {
+                Error::index(format!(
+                    "snapshot {}, index '{name}', segment {}: {error}",
+                    dataset.manifest.version, stored.uuid
+                ))
+            })?
+        } else {
+            None
+        };
         layouts.insert(
             stored.uuid,
             IndexScanIvfStatistics {
                 indexed_vector_entries,
                 num_partitions: partition_entry_counts.len() as u64,
                 partition_entry_counts,
+                partition_bytes,
             },
         );
     }

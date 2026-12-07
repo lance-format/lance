@@ -430,6 +430,26 @@ generic storage option first, then its uppercase environment variable, then its 
 | Max retries          | `lance_aimd_max_retries`    | `LANCE_AIMD_MAX_RETRIES`    | 3       |
 | Min backoff (ms)     | `lance_aimd_min_backoff_ms` | `LANCE_AIMD_MIN_BACKOFF_MS` | 100     |
 | Max backoff (ms)     | `lance_aimd_max_backoff_ms` | `LANCE_AIMD_MAX_BACKOFF_MS` | 300     |
+| Backoff multiplier | `lance_aimd_backoff_multiplier` | `LANCE_AIMD_BACKOFF_MULTIPLIER` | 1.0 |
+
+The default multiplier of `1.0` samples each retry delay uniformly between the
+minimum and maximum. A multiplier greater than `1.0` grows the upper bound as
+`min(max_backoff_ms, min_backoff_ms * multiplier^attempt)`, where the first retry
+has attempt `0`. The delay is sampled between the minimum and that upper bound.
+For example, a minimum of 100 ms and multiplier of 2 give upper bounds of 100,
+200, 400 ms and so on, up to the configured maximum. A zero minimum keeps
+exponential backoff at zero. The multiplier must be finite and at least `1.0`.
+
+```python
+dataset = lance.dataset(
+    "az://my-container/my-dataset.lance",
+    storage_options={
+        "lance_aimd_min_backoff_ms": "100",
+        "lance_aimd_max_backoff_ms": "10000",
+        "lance_aimd_backoff_multiplier": "2.0",
+    },
+)
+```
 
 Rates are in requests per second. The controller adds the increment after each
 one-second success window. Setting the max rate to `0` removes the client-side

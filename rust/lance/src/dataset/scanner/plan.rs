@@ -13,6 +13,7 @@
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use arrow_array::{Array, Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema, SchemaRef, SortOptions};
@@ -20,10 +21,15 @@ use arrow_select::concat::concat_batches;
 use datafusion::catalog::Session;
 use datafusion::common::{ScalarValue, exec_datafusion_err};
 use datafusion::config::ConfigOptions;
-use datafusion::logical_expr::{Expr, Operator};
+use datafusion::logical_expr::{
+    Expr, Operator, lit,
+    utils::{conjunction, split_conjunction_owned},
+};
 use datafusion::physical_expr::PhysicalSortExpr;
 use datafusion::physical_optimizer::output_requirements::OutputRequirementExec;
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
+use datafusion::physical_plan::empty::EmptyExec;
+use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::projection::ProjectionExec as DFProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream, expressions};
@@ -31,15 +37,16 @@ use datafusion_physical_expr::expressions::{BinaryExpr, Column, Literal};
 use datafusion_physical_expr::{Distribution, LexOrdering, PhysicalExpr};
 use futures::future::BoxFuture;
 use futures::stream::StreamExt;
-use futures::{FutureExt, TryStreamExt};
+use futures::{FutureExt, TryFutureExt, TryStreamExt};
 use lance_arrow::DataTypeExt;
-use lance_core::datatypes::{Field, OnMissing, Projection};
+use lance_core::datatypes::{BlobHandling, Field, OnMissing, Projection};
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::{ROW_ADDR, ROW_ID, ROW_OFFSET};
 use lance_datafusion::exec::{
-    LanceExecutionOptions, StrictBatchSizeExec, analyze_plan, execute_plan,
+    LanceExecutionOptions, StrictBatchSizeExec, analyze_plan, execute_plan, into_single_partition,
 };
+use lance_datafusion::projection::inlinable_derived_columns;
 use lance_index::scalar::expression::create_filter_plan;
 use lance_index::scalar::inverted::{
     DOC_INDEX_COL, DOC_INDEX_FIELD, DocumentGranularity, SCORE_COL,
@@ -59,9 +66,27 @@ use crate::{Error, Result};
 use super::aggregate::AggregateExpr;
 use super::source::TakeOperation;
 use super::{
-    ColumnOrdering, DatasetRecordBatchStream, FilterPlan, MaterializationStyle, QueryFilter,
-    ScanRangePlan, Scanner, validate_batch_size,
+    ColumnOrdering, DatasetRecordBatchStream, FilterPlan, MaterializationStyle,
+    OrderedIndexDecline, OrderedIndexMode, QueryFilter, ScanRangePlan, Scanner,
+    validate_batch_size,
 };
+
+type PlanWithDecline = (Arc<dyn ExecutionPlan>, Option<OrderedIndexDecline>);
+
+/// The workload range evaluated for the ordered selector.
+const ORDERED_ANN_BLOCK_K: std::ops::RangeInclusive<usize> = 100_001..=1_000_000;
+
+static DISTANCE_AUTOPROJECTION_WARNED: AtomicBool = AtomicBool::new(false);
+static SCORE_AUTOPROJECTION_WARNED: AtomicBool = AtomicBool::new(false);
+
+fn claim_autoprojection_warning(warned: &AtomicBool) -> bool {
+    // Leave the warning available if the logger filters out this target.
+    !warned.load(Ordering::Relaxed)
+        && log::log_enabled!(log::Level::Warn)
+        && warned
+            .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+}
 
 impl Scanner {
     /// The Arrow schema of the output, including projections and vector / _distance
@@ -79,9 +104,14 @@ impl Scanner {
     pub fn get_expr_filter(&self) -> Result<Option<Expr>> {
         if let Some(filter) = &self.filter.expr_filter {
             let filter_schema = self.filterable_schema()?;
-            Ok(Some(filter.to_datafusion(
+            let derived_columns = inlinable_derived_columns(
+                &self.projection_plan,
+                &ArrowSchema::from(filter_schema.as_ref()),
+            )?;
+            Ok(Some(filter.to_datafusion_with_derived_columns(
                 self.dataset.schema(),
                 filter_schema.as_ref(),
+                &derived_columns,
             )?))
         } else {
             Ok(None)
@@ -175,7 +205,9 @@ impl Scanner {
             if (self.nearest.is_some() || self.minhash_query.is_some())
                 && output_expr.iter().all(|(_, name)| name != DIST_COL)
             {
-                if self.explicit_projection {
+                if self.explicit_projection
+                    && claim_autoprojection_warning(&DISTANCE_AUTOPROJECTION_WARNED)
+                {
                     log::warn!(
                         "Deprecation warning, this behavior will change in the future. This search specified output columns but did not include `_distance`.  Currently the `_distance` column will be included.  In the future it will not.  Call `disable_scoring_autoprojection` to adopt the future behavior and avoid this warning"
                     );
@@ -186,7 +218,9 @@ impl Scanner {
             if self.full_text_query.is_some()
                 && output_expr.iter().all(|(_, name)| name != SCORE_COL)
             {
-                if self.explicit_projection {
+                if self.explicit_projection
+                    && claim_autoprojection_warning(&SCORE_AUTOPROJECTION_WARNED)
+                {
                     log::warn!(
                         "Deprecation warning, this behavior will change in the future. This search specified output columns but did not include `_score`.  Currently the `_score` column will be included.  In the future it will not.  Call `disable_scoring_autoprojection` to adopt the future behavior and avoid this warning"
                     );
@@ -285,19 +319,43 @@ impl Scanner {
     }
 
     /// Create a stream from the Scanner.
-    #[instrument(skip_all)]
     pub fn try_into_stream(&self) -> BoxFuture<'_, Result<DatasetRecordBatchStream>> {
+        self.try_into_stream_with_output_limit(None)
+    }
+
+    /// Stream at most `output_limit` rows of the configured scan result.
+    ///
+    /// The cap applies after search, aggregation and the scan's own offset and limit.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # async fn example(dataset: &Dataset) -> Result<()> {
+    /// let first_ten = dataset.scan().try_into_stream_with_output_limit(Some(10)).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[instrument(name = "try_into_stream", skip_all)]
+    pub fn try_into_stream_with_output_limit(
+        &self,
+        output_limit: Option<usize>,
+    ) -> BoxFuture<'_, Result<DatasetRecordBatchStream>> {
         // Future intentionally boxed here to avoid large futures on the stack
         async move {
-            let plan = self.create_plan().await?;
-
+            let plan = self.create_native_plan().await?;
+            // The scanner's optimized plan already owns its offsets and search limits.
+            // Cap the merged output so a limit pushed into a source cannot replace them.
+            let plan: Arc<dyn ExecutionPlan> = match output_limit {
+                None => plan,
+                Some(0) => Arc::new(EmptyExec::new(plan.schema())),
+                Some(cap) => Arc::new(GlobalLimitExec::new(
+                    into_single_partition(plan),
+                    0,
+                    Some(cap),
+                )),
+            };
             Ok(DatasetRecordBatchStream::new(execute_plan(
                 plan,
-                LanceExecutionOptions {
-                    batch_size: self.batch_size,
-                    execution_stats_callback: self.scan_stats_callback.clone(),
-                    ..Default::default()
-                },
+                self.execution_options(),
             )?))
         }
         .boxed()
@@ -307,7 +365,7 @@ impl Scanner {
         &self,
         mut options: LanceExecutionOptions,
     ) -> Result<SendableRecordBatchStream> {
-        let plan = self.create_plan().await?;
+        let plan = self.create_native_plan().await?;
 
         // Use the scan stats callback if the user didn't set an execution stats callback
         if options.execution_stats_callback.is_none() {
@@ -439,14 +497,174 @@ impl Scanner {
             self.collect_late_field_ids(field, false, &mut late_ids);
         }
 
-        // Start with the desired fields
-        Ok(desired_projection
+        let filter_projection = requested_filter.union_projection(&refine);
+        let projection = desired_projection
             .clone()
-            // Subtract columns that are expensive
             .subtract_predicate(|f| late_ids.contains(&f.id))
-            // Add back columns that we need for filtering
-            .union_projection(&requested_filter)
-            .union_projection(&refine))
+            .union_projection(&filter_projection);
+        Ok(self.with_filter_blob_descriptors(projection, &filter_projection))
+    }
+
+    pub(super) fn with_filter_blob_descriptors(
+        &self,
+        projection: Projection,
+        filter_projection: &Projection,
+    ) -> Projection {
+        let descriptor_ids = filter_projection
+            .to_bare_schema()
+            .fields_pre_order()
+            .filter(|field| field.is_blob_v2())
+            .map(|field| field.id)
+            .collect();
+        // Filters use descriptors. Keep the requested representation of other fields.
+        let handling =
+            self.blob_handling_with_descriptors(&projection.blob_handling, &descriptor_ids);
+        projection.with_blob_handling(handling)
+    }
+
+    fn blob_handling_with_descriptors(
+        &self,
+        handling: &BlobHandling,
+        descriptor_ids: &HashSet<i32>,
+    ) -> BlobHandling {
+        if descriptor_ids.is_empty() {
+            return handling.clone();
+        }
+        let binary_ids = self
+            .dataset
+            .schema()
+            .fields_pre_order()
+            .filter(|field| {
+                !handling.returns_description(field) && !descriptor_ids.contains(&field.id)
+            })
+            .map(|field| field.id as u32)
+            .collect();
+        BlobHandling::SomeBinary(binary_ids)
+    }
+
+    pub(super) fn ordering_descriptor_schema(&self) -> Schema {
+        // Descriptor children such as `size` may be absent from the stored schema.
+        self.dataset
+            .full_projection()
+            .with_blob_handling(BlobHandling::AllDescriptions)
+            .into_schema()
+    }
+
+    fn sort_key_blob_id(schema: &Schema, column: &str) -> Option<i32> {
+        schema
+            .resolve(column)?
+            .into_iter()
+            .rev()
+            .skip(1)
+            .find(|field| field.is_blob_v2())
+            .map(|field| field.id)
+    }
+
+    pub(super) fn ordering_projections(
+        &self,
+        ordering: &[ColumnOrdering],
+    ) -> Result<(Projection, Projection)> {
+        let descriptor_schema = self.ordering_descriptor_schema();
+        let mut descriptor_ids = HashSet::new();
+        let mut content = self
+            .dataset
+            .empty_projection()
+            .with_blob_handling(self.blob_handling.clone());
+        for column in ordering {
+            if let Some(blob_id) = Self::sort_key_blob_id(&descriptor_schema, &column.column_name) {
+                descriptor_ids.insert(blob_id);
+            } else {
+                content = content.union_column(&column.column_name, OnMissing::Error)?;
+            }
+        }
+        let handling = self.blob_handling_with_descriptors(&self.blob_handling, &descriptor_ids);
+        let projection = self
+            .dataset
+            .empty_projection()
+            .with_blob_handling(handling)
+            .union_columns(
+                ordering.iter().map(|col| &col.column_name),
+                OnMissing::Error,
+            )?;
+        Ok((projection, content))
+    }
+
+    fn sort_plan(
+        &self,
+        input: Arc<dyn ExecutionPlan>,
+        ordering: &[ColumnOrdering],
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let (ordering_projection, content_projection) = self.ordering_projections(ordering)?;
+        let ordering_schema = ordering_projection.to_bare_schema();
+        let needs_both_representations = self.dataset.schema().fields_pre_order().any(|field| {
+            field.is_blob_v2()
+                && content_projection.contains_field_id(field.id)
+                && !content_projection.blob_handling.returns_description(field)
+                && ordering_projection.blob_handling.returns_description(field)
+        });
+        let mut plan = self.take(input, ordering_projection)?;
+        let mut metadata_aliases = vec![None; ordering.len()];
+        if needs_both_representations {
+            // Keep the descriptor keys as separate columns before fetching the same blob as bytes.
+            let input_schema = plan.schema();
+            let mut projection_exprs = input_schema
+                .fields()
+                .iter()
+                .map(|field| {
+                    Ok((
+                        expressions::col(field.name(), input_schema.as_ref())?,
+                        field.name().clone(),
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            for (index, (column, metadata_alias)) in
+                ordering.iter().zip(&mut metadata_aliases).enumerate()
+            {
+                if Self::sort_key_blob_id(&ordering_schema, &column.column_name).is_none() {
+                    continue;
+                }
+                let mut alias = format!("__lance_blob_sort_{index}");
+                while projection_exprs.iter().any(|(_, name)| name == &alias) {
+                    alias.push('_');
+                }
+                projection_exprs.push((
+                    Self::create_column_expr(
+                        &column.column_name,
+                        &ordering_schema,
+                        input_schema.as_ref(),
+                    )?,
+                    alias.clone(),
+                ));
+                *metadata_alias = Some(alias);
+            }
+            plan = Arc::new(DFProjectionExec::try_new(projection_exprs, plan)?);
+            plan = self.take(plan, content_projection)?;
+        }
+
+        let input_schema = plan.schema();
+        let col_exprs = ordering
+            .iter()
+            .zip(metadata_aliases)
+            .map(|(column, metadata_alias)| {
+                Ok(PhysicalSortExpr {
+                    expr: match metadata_alias {
+                        Some(alias) => expressions::col(&alias, input_schema.as_ref())?,
+                        None => Self::create_column_expr(
+                            &column.column_name,
+                            &ordering_schema,
+                            input_schema.as_ref(),
+                        )?,
+                    },
+                    options: SortOptions {
+                        descending: !column.ascending,
+                        nulls_first: column.nulls_first,
+                    },
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let ordering = LexOrdering::new(col_exprs)
+            .ok_or(exec_datafusion_err!("Unexpected empty sort expressions"))?;
+        Ok(Arc::new(SortExec::new(ordering, plan)))
     }
 
     // Collects the ids of the fields that should be materialized late (see calc_eager_projection).
@@ -465,6 +683,14 @@ impl Scanner {
     }
 
     fn validate_options(&self) -> Result<()> {
+        if let Some(index_name) = self.fts_index_name()
+            && self.full_text_query.is_none()
+            && !matches!(self.filter.query_filter, Some(QueryFilter::Fts(_)))
+        {
+            return Err(Error::invalid_input(format!(
+                "FTS index_name '{index_name}' requires a full-text query"
+            )));
+        }
         if let Some(query) = &self.nearest {
             query.validate_search_effort()?;
         }
@@ -571,6 +797,34 @@ impl Scanner {
         Ok(())
     }
 
+    fn split_row_offset_predicate(&self, expr: Expr) -> (Expr, Option<Expr>) {
+        if !Planner::column_names_in_expr(&expr)
+            .iter()
+            .any(|name| name == ROW_OFFSET)
+        {
+            return (expr, None);
+        }
+        let mut early = Vec::new();
+        let mut late = Vec::new();
+        for conjunct in split_conjunction_owned(expr.clone()) {
+            let references_row_offset = Planner::column_names_in_expr(&conjunct)
+                .iter()
+                .any(|name| name == ROW_OFFSET);
+            let fully_lowerable =
+                matches!(TakeOperation::try_from_expr(&conjunct), Some((_, None)));
+            if references_row_offset && !fully_lowerable {
+                late.push(conjunct);
+            } else {
+                early.push(conjunct);
+            }
+        }
+        let Some(late_expr) = conjunction(late) else {
+            return (expr, None);
+        };
+        let early_expr = conjunction(early).unwrap_or_else(|| lit(true));
+        (early_expr, Some(late_expr))
+    }
+
     async fn create_filter_plan(
         &self,
         use_scalar_index: bool,
@@ -583,13 +837,20 @@ impl Scanner {
 
         // Check expr filter
         let filter_plan = if let Some(filter) = self.filter.expr_filter.as_ref() {
-            let expr = planner.optimize_expr(
-                filter.to_datafusion(self.dataset.schema(), filter_schema.as_ref())?,
+            let derived_columns = inlinable_derived_columns(
+                &self.projection_plan,
+                &ArrowSchema::from(filter_schema.as_ref()),
             )?;
+            let expr = planner.optimize_expr(filter.to_datafusion_with_derived_columns(
+                self.dataset.schema(),
+                filter_schema.as_ref(),
+                &derived_columns,
+            )?)?;
+            let (early_expr, late_expr) = self.split_row_offset_predicate(expr);
             let index_info = self
                 .dataset
                 .scalar_index_info_for_filter(
-                    &expr,
+                    &early_expr,
                     self.scalar_index_selection
                         .as_ref()
                         .map(|selection| selection.segments.as_slice()),
@@ -597,11 +858,12 @@ impl Scanner {
                     use_scalar_index,
                 )
                 .await?;
-            let filter_plan = create_filter_plan(expr.clone(), &index_info, use_scalar_index)?;
+            let filter_plan =
+                create_filter_plan(early_expr.clone(), &index_info, use_scalar_index)?;
 
             // This tests if any of the fragments are missing the physical_rows property (old style)
             // If they are then we cannot use scalar indices
-            if filter_plan.index_query.is_some() {
+            let filter_plan = if filter_plan.index_query.is_some() {
                 let fragments = if let Some(fragments) = self.fragments.as_ref() {
                     fragments
                 } else {
@@ -617,14 +879,14 @@ impl Scanner {
                 if has_missing_row_count {
                     // We need row counts to use scalar indices.  If we don't have them then
                     // fallback to a non-indexed filter
-                    let filter_plan = create_filter_plan(expr.clone(), &index_info, false)?;
-                    FilterPlan::new(query_filter.clone(), filter_plan)
+                    create_filter_plan(early_expr.clone(), &index_info, false)?
                 } else {
-                    FilterPlan::new(query_filter.clone(), filter_plan)
+                    filter_plan
                 }
             } else {
-                FilterPlan::new(query_filter.clone(), filter_plan)
-            }
+                filter_plan
+            };
+            FilterPlan::new(query_filter.clone(), filter_plan).with_post_materialization(late_expr)
         } else {
             FilterPlan::new(query_filter, ExprFilterPlan::default())
         };
@@ -823,21 +1085,36 @@ impl Scanner {
     /// 4. Limit / Offset
     /// 5. Take remaining columns / Projection
     pub fn create_plan(&self) -> BoxFuture<'_, Result<Arc<dyn ExecutionPlan>>> {
-        Box::pin(self.create_plan_impl(None))
+        Box::pin(self.create_plan_impl(None, false).map_ok(|(plan, _)| plan))
+    }
+
+    fn create_native_plan(&self) -> BoxFuture<'_, Result<Arc<dyn ExecutionPlan>>> {
+        Box::pin(self.create_plan_impl(None, true).map_ok(|(plan, _)| plan))
     }
 
     pub(crate) fn create_plan_with_session<'a>(
         &'a self,
         session: &'a dyn Session,
     ) -> BoxFuture<'a, Result<Arc<dyn ExecutionPlan>>> {
-        Box::pin(self.create_plan_impl(Some(session)))
+        Box::pin(
+            self.create_plan_impl(Some(session), false)
+                .map_ok(|(plan, _)| plan),
+        )
+    }
+
+    // A boxed `dyn Future`: awaiting the `create_plan_impl` future inline in
+    // `explain_plan` exceeds rustc's depth limit, and its `Send` check overflows
+    // the trait solver in downstream crates (E0275).
+    fn create_plan_with_decline(&self) -> BoxFuture<'_, Result<PlanWithDecline>> {
+        Box::pin(self.create_plan_impl(None, true))
     }
 
     #[instrument(level = "debug", skip_all)]
     async fn create_plan_impl(
         &self,
         session: Option<&dyn Session>,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
+        native_execution: bool,
+    ) -> Result<PlanWithDecline> {
         log::trace!("creating scanner plan");
         self.validate_options()?;
         if let Some(rows) = &self.physical_row_addr_prefilter {
@@ -866,7 +1143,27 @@ impl Scanner {
             .create_filter_plan(use_scalar_index, query_filter, fts_document_granularity)
             .await?;
 
+        let has_deferred_filter = filter_plan.post_materialization_expr().is_some();
+        if has_deferred_filter
+            && (self.nearest.is_some() || full_text_query.is_some() || self.minhash_query.is_some())
+        {
+            return Err(Error::invalid_input_source(
+                "Post-materialization _rowoffset predicates cannot be combined with vector, full text, or MinHash search".into(),
+            ));
+        }
+
+        let (ordered_read, ordered_index_decline) = match self.ordering.as_deref() {
+            Some(ordering) => match self.try_ordered_read(ordering, &mut filter_plan).await {
+                Ok(ordered_read) => (Some(ordered_read), None),
+                Err(decline) if self.ordered_index == OrderedIndexMode::Required => {
+                    return Err(Error::invalid_input_source(decline.into()));
+                }
+                Err(decline) => (None, Some(decline)),
+            },
+            None => (None, None),
+        };
         let mut use_limit_node = true;
+        let mut is_index_ordered = false;
         // Source: either a (K|A)NN search, full text search, or a (full|indexed) scan
         let mut plan: Arc<dyn ExecutionPlan> = match (
             &self.nearest,
@@ -907,12 +1204,20 @@ impl Scanner {
                     filter_plan.expr_filter_plan = remainder
                         .map(ExprFilterPlan::new_refine_only)
                         .unwrap_or(ExprFilterPlan::default());
-                    self.take_source(take_op).await?
+                    self.take_source(take_op, &filter_plan.expr_filter_plan)
+                        .await?
+                } else if let Some(ordered_read) = ordered_read {
+                    is_index_ordered = true;
+                    ordered_read
                 } else {
                     let planned_read = self
-                        .filtered_read_source(&mut filter_plan.expr_filter_plan, session)
+                        .filtered_read_source(
+                            &mut filter_plan.expr_filter_plan,
+                            has_deferred_filter,
+                            session,
+                        )
                         .await?;
-                    if planned_read.limit_pushed_down {
+                    if planned_read.limit_pushed_down && !has_deferred_filter {
                         use_limit_node = false;
                     }
                     if planned_read.filter_pushed_down {
@@ -958,38 +1263,67 @@ impl Scanner {
                 && let Some(sort) = plan.downcast_ref::<SortExec>()
                 && let Some(k) = sort.fetch()
                 && self.limit.is_none_or(|limit| k <= limit as usize)
-                && let Some(selection) = crate::io::exec::knn::UnorderedAnnTopK::from_sort(sort, k)
+                && let Some(selection) = crate::io::exec::knn::AnnTopK::from_sort(sort, k)
             {
                 plan = Arc::new(selection);
                 unordered_ranked_page = true;
             }
         }
 
-        // Load columns needed for filter and ordering
-        let mut pre_filter_projection = self.dataset.empty_projection();
-
-        // We may need to take filter columns if we are going to refine
-        // an indexed scan.
-        if filter_plan.has_refine() {
-            // It's ok for some filter columns to be missing (e.g. _rowid)
-            pre_filter_projection = pre_filter_projection.union_columns(
-                filter_plan.refine_columns(&self.dataset).await?,
-                OnMissing::Ignore,
-            )?;
+        // Limit block selection to a terminal row-ID/distance page. Raw
+        // reranking and merging an unindexed tail each introduce another
+        // operator above the ANN sort and keep their existing plans.
+        // External planners can use the ordered ANN sort as a rewrite boundary.
+        let physical_projection = &self.projection_plan.physical_projection;
+        if native_execution
+            && self.ordered_results
+            && self.prefilter
+            && !self.is_batch_nearest
+            && self.nearest_refine.is_none()
+            && self.quantized_refine_factor.is_none()
+            && self.ordering.is_none()
+            && self.aggregate.is_none()
+            && self.offset.unwrap_or(0) == 0
+            && self.filter.query_filter.is_none()
+            && !filter_plan.has_refine()
+            && physical_projection.field_ids.is_empty()
+            && !physical_projection.with_row_addr
+            && !physical_projection.with_row_last_updated_at_version
+            && !physical_projection.with_row_created_at_version
+            && self.nearest.as_ref().is_some_and(|query| {
+                ORDERED_ANN_BLOCK_K.contains(&query.k)
+                    && query.refine_factor.is_none()
+                    && self.limit.is_none_or(|limit| query.k <= limit as usize)
+            })
+            && let Some(sort) = plan.downcast_ref::<SortExec>()
+            && sort
+                .input()
+                .downcast_ref::<crate::io::exec::ANNIvfSubIndexExec>()
+                .is_some_and(crate::io::exec::ANNIvfSubIndexExec::is_filtered_ivf_rq)
+            && let Some(selection) = crate::io::exec::knn::AnnTopK::ordered_from_sort(sort)
+        {
+            plan = Arc::new(selection);
         }
 
-        // TODO: Does it always make sense to take the ordering columns here?  If there is a filter then
-        // maybe we wait until after the filter to take the ordering columns?  Maybe it would be better to
-        // grab the ordering column in the initial scan (if it is eager) and if it isn't then we should
-        // take it after the filtering phase, if any (we already have a take there).
-        if let Some(ordering) = &self.ordering {
-            pre_filter_projection = pre_filter_projection.union_columns(
-                ordering.iter().map(|col| &col.column_name),
-                OnMissing::Error,
-            )?;
+        // Refine against the descriptor view before fetching content sort keys.
+        if filter_plan.has_refine() || has_deferred_filter {
+            let mut pre_filter_projection = self.dataset.empty_projection();
+            if filter_plan.has_refine() {
+                pre_filter_projection = pre_filter_projection.union_columns(
+                    filter_plan.refine_columns(&self.dataset).await?,
+                    OnMissing::Ignore,
+                )?;
+            }
+            if has_deferred_filter {
+                pre_filter_projection =
+                    pre_filter_projection.union_columns([ROW_ADDR], OnMissing::Ignore)?;
+            }
+            plan = self.take(plan, pre_filter_projection)?;
         }
 
-        plan = self.take(plan, pre_filter_projection)?;
+        if has_deferred_filter {
+            plan = Arc::new(AddRowOffsetExec::try_new(plan, self.dataset.clone()).await?);
+        }
 
         // Filter
         plan = filter_plan.refine_filter(plan, self, session).await?;
@@ -1018,39 +1352,13 @@ impl Scanner {
                 plan = rule.optimize(plan, &options)?;
             }
 
-            return Ok(plan);
+            return Ok((plan, ordered_index_decline));
         }
 
-        // Sort
-        if let Some(ordering) = &self.ordering {
-            let ordering_columns = ordering.iter().map(|col| &col.column_name);
-            let projection_with_ordering = self
-                .dataset
-                .empty_projection()
-                .union_columns(ordering_columns, OnMissing::Error)?;
-            // We haven't loaded the sort column yet so take it now
-            plan = self.take(plan, projection_with_ordering)?;
-            let col_exprs = ordering
-                .iter()
-                .map(|col| {
-                    Ok(PhysicalSortExpr {
-                        expr: Self::create_column_expr(
-                            &col.column_name,
-                            &self.dataset,
-                            plan.schema().as_ref(),
-                        )?,
-                        options: SortOptions {
-                            descending: !col.ascending,
-                            nulls_first: col.nulls_first,
-                        },
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            plan = Arc::new(SortExec::new(
-                LexOrdering::new(col_exprs)
-                    .ok_or(exec_datafusion_err!("Unexpected empty sort expressions"))?,
-                plan,
-            ));
+        if let Some(ordering) = &self.ordering
+            && !is_index_ordered
+        {
+            plan = self.sort_plan(plan, ordering)?;
         }
 
         // Limit / offset
@@ -1085,7 +1393,7 @@ impl Scanner {
         }
 
         // Add system columns, if requested
-        if self.projection_plan.must_add_row_offset {
+        if self.projection_plan.must_add_row_offset && !has_deferred_filter {
             plan = Arc::new(AddRowOffsetExec::try_new(plan, self.dataset.clone()).await?);
         }
 
@@ -1149,7 +1457,7 @@ impl Scanner {
             plan = rule.optimize(plan, &options)?;
         }
 
-        Ok(plan)
+        Ok((plan, ordered_index_decline))
     }
 
     /// Replaces the Lance read nodes in `plan` with ones that know the widths
@@ -1226,7 +1534,7 @@ impl Scanner {
 
     #[instrument(level = "info", skip(self))]
     pub async fn analyze_plan(&self) -> Result<String> {
-        let plan = self.create_plan().await?;
+        let plan = self.create_native_plan().await?;
         analyze_plan(
             plan,
             LanceExecutionOptions {
@@ -1239,15 +1547,14 @@ impl Scanner {
 
     #[instrument(level = "info", skip(self))]
     pub async fn explain_plan(&self, verbose: bool) -> Result<String> {
-        // Box the plan-building future at the call site: `create_plan`'s inlined async
-        // layout otherwise exceeds rustc's depth limit here. It has to be boxed at the
-        // call site rather than inside `create_plan` — boxing internally turns the
-        // future's `Send` check into a `Box<Future>: Send` trait obligation that
-        // overflows the solver through the cache types (E0275 in downstream crates).
-        let plan = Box::pin(self.create_plan()).await?;
-        let display = DisplayableExecutionPlan::new(plan.as_ref());
-
-        Ok(format!("{}", display.indent(verbose)))
+        let (plan, ordered_index_decline) = self.create_plan_with_decline().await?;
+        let explained = DisplayableExecutionPlan::new(plan.as_ref())
+            .indent(verbose)
+            .to_string();
+        Ok(match ordered_index_decline {
+            Some(decline) if verbose => format!("{explained}{decline}\n"),
+            _ => explained,
+        })
     }
 
     /// Run [`Self::count_rows`]'s underlying plan and return it formatted with
@@ -1299,6 +1606,24 @@ mod tests {
     };
     use crate::index::DatasetIndexExt;
     use crate::io::exec::PreFilterSource;
+
+    #[tokio::test]
+    async fn test_output_limit_with_offset() -> Result<()> {
+        let test_ds = TestVectorDataset::new(LanceFileVersion::Stable, false).await?;
+        let mut scan = test_ds.dataset.scan();
+        scan.filter("i >= 0")?;
+        for inner in [None, Some(1)] {
+            scan.limit(inner, Some(1))?;
+            let expected = scan.try_into_batch().await?;
+            let batches: Vec<_> = scan
+                .try_into_stream_with_output_limit(Some(usize::MAX))
+                .await?
+                .try_collect()
+                .await?;
+            assert_eq!(concat_batches(&expected.schema(), &batches)?, expected);
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_stable_row_id_limit_pushdown_with_deletions() -> Result<()> {

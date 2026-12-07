@@ -63,10 +63,23 @@ impl PageTable {
                 max_field_id, min_field_id
             )));
         }
+        if num_batches < 0 {
+            return Err(Error::invalid_input(format!(
+                "num_batches must not be negative, got {num_batches}"
+            )));
+        }
 
         let field_ids = min_field_id..=max_field_id;
         let num_columns = field_ids.clone().count();
-        let length = num_columns * num_batches as usize * 2;
+        let num_batches = num_batches as usize;
+        let length = num_columns
+            .checked_mul(num_batches)
+            .and_then(|entries| entries.checked_mul(2))
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "page table size overflows: {num_columns} columns × {num_batches} batches"
+                ))
+            })?;
         let decoder = PlainDecoder::new(reader, &DataType::Int64, position, length)?;
         let raw_arr = decoder.decode().await?;
         let arr = raw_arr.as_any().downcast_ref::<Int64Array>().unwrap();
@@ -75,11 +88,11 @@ impl PageTable {
         for (field_pos, field_id) in field_ids.enumerate() {
             pages.insert(field_id, BTreeMap::default());
             for batch in 0..num_batches {
-                let idx = field_pos as i32 * num_batches + batch;
-                let batch_position = &arr.value((idx * 2) as usize);
-                let batch_length = &arr.value((idx * 2 + 1) as usize);
+                let idx = (field_pos * num_batches + batch) * 2;
+                let batch_position = &arr.value(idx);
+                let batch_length = &arr.value(idx + 1);
                 pages.get_mut(&field_id).unwrap().insert(
-                    batch,
+                    batch as i32,
                     PageInfo {
                         position: *batch_position as usize,
                         length: *batch_length as usize,
@@ -272,16 +285,25 @@ mod tests {
         );
 
         let mut writer = tokio::fs::File::create(&path).await.unwrap();
-        let res = page_table.write(&mut writer, 0).await.unwrap();
+        let pos = page_table.write(&mut writer, 0).await.unwrap();
 
         let reader = LocalObjectReader::open_local_path(&path, 1024, None)
             .await
             .unwrap();
 
         // Returns an error if max_field_id is less than min_field_id
-        let res = PageTable::load(reader.as_ref(), res, 1, 0, 1).await;
+        let res = PageTable::load(reader.as_ref(), pos, 1, 0, 1).await;
         assert!(res.is_err());
         assert!(matches!(res.unwrap_err(), Error::Internal { message, .. }
                 if message.contains("max_field_id 0 is less than min_field_id 1")));
+
+        // Returns an error if num_batches is negative instead of treating it as
+        // a huge allocation.
+        let res = PageTable::load(reader.as_ref(), pos, 0, 0, -1).await;
+        assert!(res.is_err());
+        assert!(
+            matches!(res.unwrap_err(), Error::InvalidInput { source, .. }
+                if source.to_string().contains("num_batches must not be negative"))
+        );
     }
 }
