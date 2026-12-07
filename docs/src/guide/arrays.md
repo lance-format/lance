@@ -116,7 +116,7 @@ It can be created by calling `lance.arrow.ImageURIArray.read_uris` on an existin
 `lance.arrow.ImageURIArray`. This will read the referenced images into memory.
 It can also be created by calling `lance.arrow.ImageArray.from_array` and passing
 it an array of encoded images already read into `pyarrow.BinaryArray` or by
-calling `lance.arrow.ImageTensorArray.to_encoded`.
+calling `lance.arrow.FixedShapeImageTensorArray.to_encoded`.
 
 A `lance.arrow.EncodedImageArray.to_tensor` method is provided to decode
 encoded images and return them as `lance.arrow.FixedShapeImageTensorArray`, from
@@ -139,7 +139,7 @@ def pillow_decoder(images):
     from PIL import Image
 
     return np.stack(
-        np.asarray(Image.open(io.BytesIO(img.as_py()))) for img in images.storage
+        [np.asarray(Image.open(io.BytesIO(img.as_py()))) for img in images]
     )
 
 print(encoded_images.to_tensor(pillow_decoder))
