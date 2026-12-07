@@ -2607,6 +2607,57 @@ async fn test_index_scan_statistics_tagged_empty_segment(
             assert!(first_stats.covered_fragment_deleted_rows.is_none());
             assert!(stats.coverage.is_none());
         }
+
+        let options = IndexScanStatisticsOptions::default().with_segment_stats(detailed);
+        let query_uuids = |indices: Arc<Vec<IndexMetadata>>| {
+            indices.iter().map(|index| index.uuid).collect::<Vec<_>>()
+        };
+        let query_before = query_uuids(tracked.load_indices().await.unwrap());
+        tracked.table_view().to_table().index_cache().clear().await;
+        requests.lock().unwrap().clear();
+        let listed = tracked.list_index_scan_statistics(options).await.unwrap();
+        if !detailed {
+            assert_only_manifest_requests(&tracked, &requests);
+        }
+        let listed_names = listed
+            .iter()
+            .map(|stats| stats.index_name.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(listed_names, [name, "second"]);
+        assert!(
+            listed_names
+                .iter()
+                .all(|index_name| index_name != lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME)
+        );
+        let named = tracked
+            .index_scan_statistics_many(&listed_names, options)
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), named.len());
+        let segment_coverage = |stats: &IndexScanStatistics| {
+            stats
+                .segments
+                .iter()
+                .map(|segment| (segment.uuid, segment.covered_fragment_ids.clone()))
+                .collect::<Vec<_>>()
+        };
+        for (listed, named) in listed.iter().zip(&named) {
+            assert_eq!(listed.index_name, named.index_name);
+            assert_eq!(segment_coverage(listed), segment_coverage(named));
+        }
+        assert!(listed[0].segments.iter().any(|s| s.uuid == first));
+        if detailed && !unsupported {
+            let listed_first = listed[0].segments.iter().find(|s| s.uuid == first).unwrap();
+            assert_eq!(
+                listed_first.covered_fragment_ids,
+                Some(RoaringBitmap::new())
+            );
+        }
+        assert_eq!(
+            query_uuids(tracked.load_indices().await.unwrap()),
+            query_before
+        );
+
         let mut latest = dataset.clone();
         latest.checkout_latest().await.unwrap();
         assert_eq!(latest.manifest().version, version);
@@ -3890,6 +3941,23 @@ async fn test_index_scan_statistics_batch_pinned_listing() {
     }
     assert_eq!(requests.lock().unwrap().len(), 2);
 
+    historic.table_view().to_table().index_cache().clear().await;
+    requests.lock().unwrap().clear();
+    let listed = historic.list_index_scan_statistics(options).await.unwrap();
+    assert_only_manifest_requests(&historic, &requests);
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    let registered = ["first".to_owned(), "second".to_owned()];
+    let named = historic
+        .index_scan_statistics_many(&registered, options)
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), registered.len());
+    for ((name, listed), named) in registered.iter().zip(&listed).zip(&named) {
+        assert_eq!(listed.index_name, *name);
+        assert_eq!(listed.index_name, named.index_name);
+        assert_eq!(listed.segments[0].uuid, named.segments[0].uuid);
+    }
+
     let missing = [
         "second".to_owned(),
         "missing_first".to_owned(),
@@ -3901,6 +3969,31 @@ async fn test_index_scan_statistics_batch_pinned_listing() {
         .unwrap_err();
     assert!(matches!(error, Error::IndexNotFound { .. }));
     assert!(error.to_string().contains("missing_first"));
+}
+
+#[tokio::test]
+async fn test_list_index_scan_statistics_without_indices() {
+    let batch = arrow_array::record_batch!(("id", Int32, [0, 1, 2, 3])).unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    let options = IndexScanStatisticsOptions::default();
+    assert!(
+        dataset
+            .list_index_scan_statistics(options)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let error = dataset
+        .list_index_scan_statistics(options.with_partition_bytes(true))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
 }
 
 #[tokio::test]

@@ -425,6 +425,10 @@ pub trait DatasetIndexExt {
     /// manifest should say must not use this
     /// list - it would drop what it omits.
     ///
+    /// On a snapshot with a fragment-reuse history, a segment whose derived
+    /// coverage of live fragments is empty is also omitted. Use
+    /// `Dataset::list_index_scan_statistics` to enumerate every registered index.
+    ///
     /// The indices are lazy loaded and cached in memory within the `Dataset` instance.
     /// The cache is invalidated when the dataset version (Manifest) is changed.
     async fn load_indices(&self) -> Result<Arc<Vec<IndexMetadata>>>;

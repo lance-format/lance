@@ -665,6 +665,34 @@ class LanceDataset(pa.dataset.Dataset):
             include_coverage_gaps=include_coverage_gaps,
         )
 
+    def list_index_scan_statistics(
+        self,
+        *,
+        include_segment_stats: bool = False,
+        resolve_data_file_sizes: bool = False,
+        include_scalar_stats: bool = False,
+        include_fts_stats: bool = False,
+        include_hnsw_stats: bool = False,
+        include_partition_bytes: bool = False,
+        include_coverage_gaps: bool = False,
+    ) -> list[IndexScanStatistics]:
+        """Inspect every registered index at this version in registration order.
+
+        System indices are not included. This includes indices missing from
+        :meth:`list_indices` and :meth:`describe_indices` because they cover
+        no live fragment. The options have the same read costs as
+        :meth:`index_scan_statistics`.
+        """
+        return self._ds.list_index_scan_statistics(
+            include_segment_stats=include_segment_stats,
+            resolve_data_file_sizes=resolve_data_file_sizes,
+            include_scalar_stats=include_scalar_stats,
+            include_fts_stats=include_fts_stats,
+            include_hnsw_stats=include_hnsw_stats,
+            include_partition_bytes=include_partition_bytes,
+            include_coverage_gaps=include_coverage_gaps,
+        )
+
     def index_term_statistics(
         self, index_name: str, terms: Sequence[str]
     ) -> list[IndexTermStatistics]:

@@ -7846,6 +7846,29 @@ def test_index_scan_statistics_scalar_bounds_and_batch(tmp_path):
         )
 
 
+def test_list_index_scan_statistics(tmp_path):
+    ds = lance.write_dataset(
+        pa.table({"id": [0, 1, 2, 3], "amount": [4, 5, 6, 7]}),
+        tmp_path / "indexed",
+        max_rows_per_file=2,
+    )
+    ds.create_scalar_index("amount", "BTREE", name="amount_btree")
+    ds.create_scalar_index("amount", "BITMAP", name="amount_bitmap")
+
+    registered = ["amount_btree", "amount_bitmap"]
+    listed = ds.list_index_scan_statistics()
+    assert [stats.index_name for stats in listed] == registered
+    named = ds.index_scan_statistics_many(registered)
+    for listed_stats, named_stats in zip(listed, named):
+        assert listed_stats.index_name == named_stats.index_name
+        assert [segment.uuid for segment in listed_stats.segments] == [
+            segment.uuid for segment in named_stats.segments
+        ]
+
+    empty = lance.write_dataset(pa.table({"id": [0, 1]}), tmp_path / "empty")
+    assert empty.list_index_scan_statistics() == []
+
+
 def test_index_scan_statistics_fts_list_elements(tmp_path):
     ds = lance.write_dataset(
         pa.table(

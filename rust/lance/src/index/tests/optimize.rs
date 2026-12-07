@@ -1517,6 +1517,20 @@ async fn test_optimize_trains_vector_definition_under_tagged_history() {
         segment_coverage_reason(&dataset, &before[0]).await.unwrap(),
         Some(MissingCoverageReason::Withdrawn)
     );
+    assert!(
+        dataset
+            .load_indices_by_name("vec_idx")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let listed = dataset
+        .list_index_scan_statistics(crate::index::IndexScanStatisticsOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].index_name, "vec_idx");
+    assert_eq!(listed[0].segments[0].uuid, before[0].uuid);
     let plan = crate::index::optimize::plan_optimize_indices(&dataset, &OptimizeOptions::default())
         .await
         .unwrap();

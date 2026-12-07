@@ -535,6 +535,17 @@ class _Dataset:
         include_partition_bytes: bool = False,
         include_coverage_gaps: bool = False,
     ) -> list[IndexScanStatistics]: ...
+    def list_index_scan_statistics(
+        self,
+        *,
+        include_segment_stats: bool = False,
+        resolve_data_file_sizes: bool = False,
+        include_scalar_stats: bool = False,
+        include_fts_stats: bool = False,
+        include_hnsw_stats: bool = False,
+        include_partition_bytes: bool = False,
+        include_coverage_gaps: bool = False,
+    ) -> list[IndexScanStatistics]: ...
     def index_term_statistics(
         self, index_name: str, terms: Sequence[str]
     ) -> list[IndexTermStatistics]: ...
