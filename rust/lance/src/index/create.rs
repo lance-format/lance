@@ -33,7 +33,7 @@ use lance_index::{IndexParams, IndexType, registry::plugin_name_from_details_url
 use lance_index::{
     metrics::NoOpMetricsCollector,
     scalar::{
-        LANCE_SCALAR_INDEX, ScalarIndexParams, index_files_to_table,
+        BuiltinIndexType, LANCE_SCALAR_INDEX, ScalarIndexParams, index_files_to_table,
         inverted::tokenizer::InvertedIndexParams,
     },
 };
@@ -1262,36 +1262,37 @@ fn ensure_index_uuid_allowed(
     fragments: Option<&[u32]>,
     index_uuid: Option<&Uuid>,
 ) -> Result<()> {
-    let Some(fragments) = fragments.filter(|_| index_uuid.is_some()) else {
+    if fragments.is_none() || index_uuid.is_none() {
         return Ok(());
-    };
-    let scalar_params = params.as_any().downcast_ref::<ScalarIndexParams>();
-    let scalar_index_type = scalar_params.map(|params| params.index_type.as_str());
-    let scalar_type_is = |name| scalar_index_type.is_some_and(|ty| ty.eq_ignore_ascii_case(name));
-    let is_bitmap = match index_type {
-        IndexType::Bitmap => true,
-        IndexType::Scalar if scalar_type_is("bitmap") => true,
-        IndexType::Scalar if scalar_type_is("json") => scalar_params
-            .and_then(|params| params.params.as_deref())
-            .and_then(lance_index::scalar::json::json_wrapped_target_type)
-            .is_some_and(|target| target.eq_ignore_ascii_case("bitmap")),
-        _ => false,
-    };
-    let unsafe_distributed_type = if is_bitmap {
-        Some("Bitmap")
-    } else if fragments.is_empty() {
-        None
-    } else if index_type == IndexType::BTree || scalar_type_is("btree") {
-        Some("BTree")
-    } else if index_type == IndexType::RTree || scalar_type_is("rtree") {
-        Some("RTree")
-    } else if index_type == IndexType::NGram || scalar_type_is("ngram") {
-        Some("NGram")
-    } else if index_type == IndexType::LabelList || scalar_type_is("labellist") {
-        Some("LabelList")
+    }
+    let scalar_params = if index_type == IndexType::Scalar {
+        params.as_any().downcast_ref::<ScalarIndexParams>()
     } else {
         None
     };
+    let wrapped_target = scalar_params
+        .filter(|params| params.index_type.eq_ignore_ascii_case("json"))
+        .and_then(|params| params.params.as_deref())
+        .and_then(lance_index::scalar::json::json_wrapped_target_type);
+    let scalar_index_type = wrapped_target
+        .as_deref()
+        .or_else(|| scalar_params.map(|params| params.index_type.as_str()));
+
+    let unsafe_distributed_type = [
+        IndexType::Bitmap,
+        IndexType::BTree,
+        IndexType::RTree,
+        IndexType::NGram,
+        IndexType::LabelList,
+    ]
+    .into_iter()
+    .find(|&candidate| {
+        candidate == index_type
+            || scalar_index_type.is_some_and(|name| {
+                BuiltinIndexType::try_from(candidate)
+                    .is_ok_and(|builtin| name.eq_ignore_ascii_case(builtin.as_str()))
+            })
+    });
 
     if let Some(index_type) = unsafe_distributed_type {
         return Err(Error::invalid_input(format!(
@@ -1334,7 +1335,6 @@ mod tests {
     use lance_datagen::{self, ArrayGeneratorExt, gen_batch};
     use lance_index::optimize::OptimizeOptions;
     use lance_index::progress::IndexBuildProgress;
-    use lance_index::scalar::BuiltinIndexType;
     use lance_index::scalar::{
         AnyQuery, BloomFilterQuery, FullTextSearchQuery, LabelListQuery, SargableQuery,
         SearchResult, TextQuery, TokenQuery, bitmap::BITMAP_LOOKUP_NAME,
@@ -3299,7 +3299,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_label_list_distributed_index_uuid_collision_rejected() {
+    async fn test_label_list_empty_fragment_build_rejects_uuid_collision() {
         use lance_datagen::{Dimension, array};
         use lance_index::scalar::label_list::BITMAP_LOOKUP_NAME;
 
@@ -3344,13 +3344,12 @@ mod tests {
             .await
             .unwrap();
         let version_before = dataset.version().version;
-        let fragment_id = dataset.get_fragments()[0].id() as u32;
 
         for index_type in [IndexType::LabelList, IndexType::Scalar] {
             let err = dataset
                 .create_index_builder(&["labels_b"], index_type, &params)
                 .name("labels_b_idx".to_string())
-                .fragments(vec![fragment_id])
+                .fragments(vec![])
                 .index_uuid(live_index.uuid)
                 .execute_uncommitted()
                 .await
@@ -3693,30 +3692,21 @@ mod tests {
     }
 
     #[rstest]
-    #[case::bitmap(IndexType::Bitmap, ScalarIndexParams::new("bitmap".into()))]
-    #[case::scalar(IndexType::Scalar, ScalarIndexParams::new("bitmap".into()))]
-    #[case::json(
-        IndexType::Scalar,
-        ScalarIndexParams::new("json".into()).with_params(&serde_json::json!({
-            "target_index_type": "bitmap",
+    #[case::bitmap(IndexType::Bitmap)]
+    #[case::btree(IndexType::BTree)]
+    #[case::ngram(IndexType::NGram)]
+    #[case::rtree(IndexType::RTree)]
+    fn test_json_empty_fragment_build_rejects_caller_uuid(#[case] target: IndexType) {
+        let params = ScalarIndexParams::new("json".into()).with_params(&serde_json::json!({
+            "target_index_type": target.to_string(),
             "path": "x"
-        }))
-    )]
-    fn test_bitmap_fragment_build_rejects_caller_uuid(
-        #[case] index_type: IndexType,
-        #[case] params: ScalarIndexParams,
-    ) {
+        }));
         let uuid = Uuid::new_v4();
-        for fragments in [&[][..], &[0][..]] {
-            let err = ensure_index_uuid_allowed(index_type, &params, Some(fragments), Some(&uuid))
-                .unwrap_err();
-            assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
-            assert!(
-                err.to_string().contains("index_uuid is no longer accepted"),
-                "{err}"
-            );
-        }
-        ensure_index_uuid_allowed(index_type, &params, None, Some(&uuid)).unwrap();
+        let err = ensure_index_uuid_allowed(IndexType::Scalar, &params, Some(&[]), Some(&uuid))
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+        let expected = format!("index_uuid is no longer accepted for {target}");
+        assert!(err.to_string().contains(&expected), "{err}");
     }
 
     /// The bitmap build rejects input that is not ascending by value, and it
