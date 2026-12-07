@@ -212,7 +212,9 @@ impl DataFile {
             mapped_columns: &HashSet<i32>,
             is_v2_0: bool,
         ) -> Option<lance_core::datatypes::Field> {
-            if field.is_blob() || field.is_packed_struct() {
+            // Older writers ignored some truthy packed values and stored the
+            // children separately. Their mapped children still belong to this file.
+            if field.is_blob() || (field.is_packed_struct() && mapped_columns.contains(&field.id)) {
                 return mapped_columns.contains(&field.id).then(|| field.clone());
             }
 
