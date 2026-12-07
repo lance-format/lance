@@ -2776,12 +2776,11 @@ mod test {
         let documents = (0..3)
             .map(|i| format!(r#"{{"n": {i}}}"#))
             .collect::<Vec<_>>();
-        let json_field = ArrowField::new("j", DataType::Utf8, false).with_metadata(
-            std::collections::HashMap::from([(
+        let json_field =
+            ArrowField::new("j", DataType::Utf8, false).with_metadata(HashMap::from([(
                 lance_arrow::ARROW_EXT_NAME_KEY.to_string(),
                 lance_arrow::json::ARROW_JSON_EXT_NAME.to_string(),
-            )]),
-        );
+            )]));
         let new_schema = Arc::new(ArrowSchema::new(vec![json_field]));
         let new_batch = RecordBatch::try_new(
             new_schema.clone(),
@@ -3357,12 +3356,10 @@ mod test {
         .await?;
 
         let output_schema = Arc::new(ArrowSchema::new(vec![
-            ArrowField::new("blob", DataType::LargeBinary, true).with_metadata(
-                std::collections::HashMap::from([(
-                    lance_arrow::BLOB_META_KEY.to_string(),
-                    "true".to_string(),
-                )]),
-            ),
+            ArrowField::new("blob", DataType::LargeBinary, true).with_metadata(HashMap::from([(
+                lance_arrow::BLOB_META_KEY.to_string(),
+                "true".to_string(),
+            )])),
         ]));
         let mapper_schema = output_schema.clone();
         let mapper = move |batch: &RecordBatch| {
@@ -8513,13 +8510,10 @@ mod test {
     /// reached the same state without passing that check.
     #[tokio::test]
     async fn test_alter_columns_cannot_make_a_primary_key_nullable() -> Result<()> {
-        let pk = ArrowField::new("id", DataType::Int32, false).with_metadata(
-            [(
-                "lance-schema:unenforced-primary-key:position".to_string(),
-                "1".to_string(),
-            )]
-            .into(),
-        );
+        let pk = ArrowField::new("id", DataType::Int32, false).with_metadata(HashMap::from([(
+            "lance-schema:unenforced-primary-key:position".to_string(),
+            "1".to_string(),
+        )]));
         let schema = Arc::new(ArrowSchema::new(vec![
             pk,
             ArrowField::new("value", DataType::Int32, true),

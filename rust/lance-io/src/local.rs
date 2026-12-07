@@ -388,6 +388,59 @@ impl LocalObjectReader {
         })
         .await?
     }
+
+    fn get_range_u64_inner(
+        &self,
+        range: Range<u64>,
+        #[allow(unused_variables)] probe_cache: bool,
+    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+        let file = self.file.clone();
+        let io_tracker = self.io_tracker.clone();
+        let path = self.path.clone();
+        let offset = range.start;
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        let nowait_unsupported = self.nowait_unsupported.clone();
+
+        Box::pin(async move {
+            let len = buffer_length(&range)?;
+            let metrics = io_tracker.begin_io("get");
+            // Serve cache hits inline to avoid the blocking-pool handoff unless
+            // the caller already probed `try_get_range_sync` and observed a miss.
+            #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+            let cached = if probe_cache {
+                read_cached(&file, offset, len, &nowait_unsupported)
+            } else {
+                None
+            };
+            #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+            let cached = None;
+            let result = match cached {
+                Some(bytes) => Ok(bytes),
+                None => {
+                    join_local_io(tokio::task::spawn_blocking(move || {
+                        let mut buf = BytesMut::with_capacity(len);
+                        // Safety: `buf` is set with appropriate capacity above. It is
+                        // written to below and we check all data is initialized at that point.
+                        unsafe { buf.set_len(len) };
+                        #[cfg(unix)]
+                        file.read_exact_at(buf.as_mut(), offset)?;
+                        #[cfg(windows)]
+                        read_exact_at(file, buf.as_mut(), offset)?;
+
+                        Ok(buf.freeze())
+                    }))
+                    .await
+                }
+            };
+
+            metrics.record(&result, len as u64);
+            if result.is_ok() {
+                io_tracker.record_read_ref("get_range", &path, len as u64, Some(range));
+            }
+
+            result
+        })
+    }
 }
 
 impl Reader for LocalObjectReader {
@@ -426,6 +479,21 @@ impl Reader for LocalObjectReader {
         })
     }
 
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn try_get_range_sync(&self, range: Range<u64>) -> Option<object_store::Result<Bytes>> {
+        let len = match buffer_length(&range) {
+            Ok(len) => len,
+            Err(err) => return Some(Err(err)),
+        };
+        let metrics = self.io_tracker.begin_io("get");
+        let bytes = read_cached(&self.file, range.start, len, &self.nowait_unsupported)?;
+        let result = Ok(bytes);
+        metrics.record(&result, len as u64);
+        self.io_tracker
+            .record_read_ref("get_range", &self.path, len as u64, Some(range));
+        Some(result)
+    }
+
     /// Reads a range of data.
     fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, object_store::Result<Bytes>> {
         self.get_range_u64(range.start as u64..range.end as u64)
@@ -433,47 +501,24 @@ impl Reader for LocalObjectReader {
 
     #[instrument(level = "debug", skip(self))]
     fn get_range_u64(&self, range: Range<u64>) -> BoxFuture<'static, object_store::Result<Bytes>> {
-        let file = self.file.clone();
-        let io_tracker = self.io_tracker.clone();
-        let path = self.path.clone();
-        let offset = range.start;
-        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-        let nowait_unsupported = self.nowait_unsupported.clone();
+        self.get_range_u64_inner(range, true)
+    }
 
-        Box::pin(async move {
-            let len = buffer_length(&range)?;
-            let metrics = io_tracker.begin_io("get");
-            // Serve cache hits inline to avoid the blocking-pool handoff.
-            #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-            let cached = read_cached(&file, offset, len, &nowait_unsupported);
-            #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
-            let cached = None;
-            let result = match cached {
-                Some(bytes) => Ok(bytes),
-                None => {
-                    join_local_io(tokio::task::spawn_blocking(move || {
-                        let mut buf = BytesMut::with_capacity(len);
-                        // Safety: `buf` is set with appropriate capacity above. It is
-                        // written to below and we check all data is initialized at that point.
-                        unsafe { buf.set_len(len) };
-                        #[cfg(unix)]
-                        file.read_exact_at(buf.as_mut(), offset)?;
-                        #[cfg(windows)]
-                        read_exact_at(file, buf.as_mut(), offset)?;
+    #[instrument(level = "debug", skip(self))]
+    fn get_range_after_sync_miss_u64(
+        &self,
+        range: Range<u64>,
+    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+        self.get_range_u64_inner(range, false)
+    }
 
-                        Ok(buf.freeze())
-                    }))
-                    .await
-                }
-            };
-
-            metrics.record(&result, len as u64);
-            if result.is_ok() {
-                io_tracker.record_read("get_range", path, len as u64, Some(range));
-            }
-
-            result
-        })
+    #[instrument(level = "debug", skip(self))]
+    fn get_range_with_stats_after_sync_miss_u64(
+        &self,
+        range: Range<u64>,
+        _stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+        self.get_range_u64_inner(range, false)
     }
 
     /// Reads the entire file.

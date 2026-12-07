@@ -26,7 +26,9 @@ use datafusion_physical_expr::{PhysicalExpr, create_physical_expr};
 use datafusion_physical_plan::projection::ProjectionExec;
 use futures::FutureExt;
 use lance_arrow::floats::{FloatType, coerce_float_vector};
-use lance_core::datatypes::{BlobHandling, escape_field_path_for_project};
+use lance_core::datatypes::{
+    BlobHandling, Schema, escape_field_path_for_project, format_field_path_minimal,
+};
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_datafusion::exec::ExecutionStatsCallback;
 use lance_datafusion::projection::ProjectionPlan;
@@ -1429,21 +1431,25 @@ impl Scanner {
     /// This may increase the latency of the first result since all data must be read before
     /// the first batch can be returned, unless a B-tree index serves the ordering (see
     /// [Self::ordered_index]).
-    pub fn order_by(&mut self, ordering: Option<Vec<ColumnOrdering>>) -> Result<&mut Self> {
-        if let Some(ordering) = &ordering {
+    pub fn order_by(&mut self, mut ordering: Option<Vec<ColumnOrdering>>) -> Result<&mut Self> {
+        if let Some(ordering) = &mut ordering {
             if ordering.is_empty() {
                 self.ordering = None;
                 return Ok(self);
             }
-            // Verify early that the fields exist
+            let descriptor_schema = self.ordering_descriptor_schema();
             for column in ordering {
-                self.dataset
-                    .schema()
-                    .field(&column.column_name)
-                    .ok_or(Error::invalid_input(format!(
-                        "Column {} not found",
-                        column.column_name
-                    )))?;
+                let fields = descriptor_schema
+                    .resolve_case_insensitive(&column.column_name)
+                    .ok_or_else(|| {
+                        Error::invalid_input(format!("Column {} not found", column.column_name))
+                    })?;
+                column.column_name = format_field_path_minimal(
+                    &fields
+                        .iter()
+                        .map(|field| field.name.as_str())
+                        .collect::<Vec<_>>(),
+                );
             }
         }
         self.ordering = ordering;
@@ -1701,10 +1707,9 @@ impl Scanner {
     /// Create a physical expression for a column that may be nested
     pub(super) fn create_column_expr(
         column_name: &str,
-        dataset: &Dataset,
+        lance_schema: &Schema,
         arrow_schema: &ArrowSchema,
     ) -> Result<Arc<dyn PhysicalExpr>> {
-        let lance_schema = dataset.schema();
         let field_path = lance_schema
             .resolve_case_insensitive(column_name)
             .ok_or_else(|| {
@@ -1775,7 +1780,7 @@ impl Scanner {
             ));
         }
         projection_exprs.push((
-            Self::create_column_expr(column_name, self.dataset.as_ref(), input_schema.as_ref())?,
+            Self::create_column_expr(column_name, self.dataset.schema(), input_schema.as_ref())?,
             column_name.to_string(),
         ));
 
@@ -1874,14 +1879,13 @@ mod tests {
         const ROWS: usize = 272;
         let wide = "x".repeat(180_000);
         let field = ArrowField::new("wide", DataType::LargeUtf8, false).with_metadata(
-            [
+            std::collections::HashMap::from([
                 (
-                    STRUCTURAL_ENCODING_META_KEY.into(),
-                    STRUCTURAL_ENCODING_FULLZIP.into(),
+                    STRUCTURAL_ENCODING_META_KEY.to_string(),
+                    STRUCTURAL_ENCODING_FULLZIP.to_string(),
                 ),
-                (COMPRESSION_META_KEY.into(), "zstd".into()),
-            ]
-            .into(),
+                (COMPRESSION_META_KEY.to_string(), "zstd".to_string()),
+            ]),
         );
         let schema = Arc::new(ArrowSchema::new(vec![
             field,

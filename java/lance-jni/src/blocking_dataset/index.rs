@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::{BlockingDataset, NATIVE_DATASET, clone_dataset};
+use crate::arrow_compat::reject_java_narrow_decimals;
 use crate::blocking_scanner::build_full_text_search_query;
 use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
@@ -208,6 +209,7 @@ fn inner_create_index<'local>(
     let batch_reader = if let Some(arrow_stream_addr) = arrow_stream_addr_opt {
         let stream_ptr = arrow_stream_addr as *mut FFI_ArrowArrayStream;
         let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
+        reject_java_narrow_decimals(&arrow::record_batch::RecordBatchReader::schema(&reader))?;
         Some(reader)
     } else {
         None

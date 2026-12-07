@@ -993,10 +993,14 @@ impl MinHashLshIndexBuilder {
                 MINHASH_LSH_INDEX_VERSION.to_string(),
             ),
         ]);
-        let (signatures_file, runs) = futures::try_join!(
+        // A spill failure must not cancel publication of the signatures file:
+        // the caller can reclaim the output directory once this build returns.
+        let (signatures_file, runs) = futures::join!(
             signatures_writer.finish_with_metadata(metadata),
             sorter.finish()
-        )?;
+        );
+        let signatures_file = signatures_file?;
+        let runs = runs?;
         progress.stage_complete("compute_signatures").await?;
 
         progress.stage_start("write_bands", None, "files").await?;

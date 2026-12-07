@@ -1103,11 +1103,15 @@ async fn test_distributed_compact_concurrent_delete_no_resurrection() {
     );
 }
 /// Once `commit_compaction` reaches the Rewrite commit, its input may be a
-/// replay of a result whose earlier commit landed ambiguously. A failure on
-/// this call must therefore leave data files for GC instead of deleting
-/// files that an existing version may reference.
+/// replay of a result whose earlier commit landed ambiguously, so a failure
+/// must leave data files for GC instead of deleting files that an existing
+/// version may reference. `compact_files` produced its own files, so a commit
+/// verified not to have landed reclaims them.
+#[rstest]
+#[case::in_process(true)]
+#[case::replayed(false)]
 #[tokio::test]
-async fn test_commit_compaction_leaves_data_for_gc_on_commit_failure() {
+async fn test_compaction_data_files_after_commit_failure(#[case] in_process: bool) {
     use crate::dataset::builder::DatasetBuilder;
     use crate::utils::test::FailingProxyStore;
     use lance_io::object_store::ObjectStoreParams;
@@ -1165,28 +1169,151 @@ async fn test_commit_compaction_leaves_data_for_gc_on_commit_failure() {
         target_rows_per_fragment: 1000,
         ..Default::default()
     };
-    let result = compact_files(&mut dataset, options, None).await;
+    let result = if in_process {
+        compact_files(&mut dataset, options, None).await
+    } else {
+        let results = execute_compaction_plan(&dataset, &options).await;
+        commit_compaction(
+            &mut dataset,
+            results,
+            Arc::new(DatasetIndexRemapperOptions::default()),
+            &options,
+        )
+        .await
+    };
     assert!(
         result.is_err(),
         "Compaction should fail when transaction commit fails"
     );
 
-    assert!(
-        count_data_files_in(test_uri) > baseline_files,
-        "Compaction data files should be retained for GC after the Rewrite commit fails"
-    );
+    if in_process {
+        assert_eq!(
+            count_data_files_in(test_uri),
+            baseline_files,
+            "Files written by the failed in-process compaction should be reclaimed"
+        );
+    } else {
+        assert!(
+            count_data_files_in(test_uri) > baseline_files,
+            "Replayable data files should be retained for GC after the Rewrite commit fails"
+        );
+    }
 }
-#[tokio::test]
-async fn test_commit_compaction_leaves_blob_v2_sidecars_for_gc_on_commit_failure() {
-    use crate::BlobArrayBuilder;
+/// Relative paths of every object under the data/ and _blobs/ directories.
+fn payload_paths(uri: &str) -> std::collections::BTreeSet<String> {
+    ["data", "_blobs"]
+        .into_iter()
+        .flat_map(|dir| {
+            std::fs::read_dir(std::path::Path::new(uri).join(dir))
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| entry.ok())
+                .map(move |entry| format!("{dir}/{}", entry.file_name().to_string_lossy()))
+        })
+        .collect()
+}
+
+/// Fail the Rewrite commit of a compaction over the blob column of the table at
+/// uri, then check what the failure leaves behind.
+///
+/// A compaction that produced its own results reclaims every object it created
+/// and the source payloads still read back. A replayed result keeps its
+/// objects, so the saved results still commit and read back the same bytes.
+/// created_prefix is where the compaction writes its new payloads: a fixture
+/// that creates none fails instead of passing vacuously.
+async fn assert_blob_compaction_after_commit_failure(
+    uri: &str,
+    options: CompactionOptions,
+    in_process: bool,
+    created_prefix: &str,
+) {
     use crate::dataset::builder::DatasetBuilder;
     use crate::utils::test::FailingProxyStore;
     use lance_io::object_store::ObjectStoreParams;
 
+    let source = Arc::new(Dataset::open(uri).await.unwrap());
+    let expected = read_blob_bytes_by_index(&source, "blob").await;
+    assert!(expected.iter().all(|(_, bytes)| bytes.is_some()));
+    let before = payload_paths(uri);
+
+    let path_prefix = if uri.starts_with('/') { "" } else { "/" };
+    let failing = Arc::new(FailingProxyStore::new());
+    // The first transaction write reserves fragment ids; fail the Rewrite
+    // commit that follows it.
+    failing.fail_after_n("put", "_transactions", 1, "injected commit failure");
+    failing.fail_after_n(
+        "put_multipart",
+        "_transactions",
+        1,
+        "injected commit failure",
+    );
+    let mut dataset = DatasetBuilder::from_uri(format!("file-object-store://{path_prefix}{uri}"))
+        .with_read_params(crate::dataset::ReadParams {
+            store_options: Some(ObjectStoreParams {
+                object_store_wrapper: Some(failing),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .load()
+        .await
+        .unwrap();
+
+    let remapper = Arc::new(DatasetIndexRemapperOptions::default());
+    let results = if in_process {
+        None
+    } else {
+        Some(execute_compaction_plan(&dataset, &options).await)
+    };
+    let result = match &results {
+        None => compact_files(&mut dataset, options.clone(), None).await,
+        Some(results) => {
+            commit_compaction(&mut dataset, results.clone(), remapper.clone(), &options).await
+        }
+    };
+    assert!(
+        result.is_err(),
+        "Compaction should fail when transaction commit fails"
+    );
+
+    let after = payload_paths(uri);
+    if in_process {
+        assert_eq!(
+            after, before,
+            "The failed in-process compaction should reclaim every object it created"
+        );
+    } else {
+        assert!(
+            after.is_superset(&before)
+                && after
+                    .difference(&before)
+                    .any(|path| path.starts_with(created_prefix)),
+            "Replayable payloads should be retained for GC after the Rewrite commit fails"
+        );
+    }
+    assert_eq!(read_blob_bytes_by_index(&source, "blob").await, expected);
+
+    if let Some(results) = results {
+        let mut healthy = Dataset::open(uri).await.unwrap();
+        commit_compaction(&mut healthy, results, remapper, &options)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_blob_bytes_by_index(&Arc::new(healthy), "blob").await,
+            expected
+        );
+    }
+}
+
+#[rstest]
+#[case::in_process(true)]
+#[case::replayed(false)]
+#[tokio::test]
+async fn test_compaction_blob_v2_sidecars_after_commit_failure(#[case] in_process: bool) {
+    use crate::BlobArrayBuilder;
+
     let test_dir = TempStrDir::default();
     let test_uri = test_dir.as_str();
-    let path_prefix = if test_uri.starts_with('/') { "" } else { "/" };
-    let routed_uri = format!("file-object-store://{path_prefix}{test_uri}");
 
     let id_array = Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef;
     // Use one packed blob and one dedicated blob to verify both sidecar layouts.
@@ -1206,7 +1333,7 @@ async fn test_commit_compaction_leaves_blob_v2_sidecars_for_gc_on_commit_failure
 
     Dataset::write(
         reader,
-        &routed_uri,
+        test_uri,
         Some(WriteParams {
             max_rows_per_file: 1, // Create 2 fragments
             enable_stable_row_ids: true,
@@ -1217,43 +1344,60 @@ async fn test_commit_compaction_leaves_blob_v2_sidecars_for_gc_on_commit_failure
     .await
     .unwrap();
 
-    let baseline_files = count_data_files_in(test_uri);
+    let options = CompactionOptions {
+        target_rows_per_fragment: 1000,
+        ..Default::default()
+    };
+    assert_blob_compaction_after_commit_failure(test_uri, options, in_process, "data/").await;
+}
 
-    let failing = Arc::new(FailingProxyStore::new());
-    failing.fail_after_n("put", "_transactions", 1, "injected commit failure");
-    failing.fail_after_n(
-        "put_multipart",
-        "_transactions",
-        1,
-        "injected commit failure",
-    );
+#[rstest]
+#[case::in_process(true)]
+#[case::replayed(false)]
+#[tokio::test]
+async fn test_compaction_managed_blob_payloads_after_commit_failure(#[case] in_process: bool) {
+    let test_dir = TempStrDir::default();
+    let test_uri = test_dir.as_str();
 
-    let mut dataset = DatasetBuilder::from_uri(&routed_uri)
-        .with_read_params(crate::dataset::ReadParams {
-            store_options: Some(ObjectStoreParams {
-                object_store_wrapper: Some(failing.clone()),
-                ..Default::default()
-            }),
+    // Blob v1 bytes carry no payload objects, so compacting them into a
+    // managed 2.2 table makes the compaction create the managed payloads.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("blob", DataType::LargeBinary, false).with_metadata(
+            std::collections::HashMap::from([(BLOB_META_KEY.to_string(), "true".to_string())]),
+        ),
+    ]));
+    let payloads = [vec![1u8; 100_000], vec![2u8; 100_000]];
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef,
+            Arc::new(LargeBinaryArray::from_iter_values(&payloads)) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        test_uri,
+        Some(WriteParams {
+            max_rows_per_file: 1, // Create 2 fragments
+            data_storage_version: Some(LanceFileVersion::V2_1),
             ..Default::default()
-        })
-        .load()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .update_schema_metadata([(lance_table::feature_flags::MANAGED_BLOBS_META_KEY, "true")])
         .await
         .unwrap();
 
     let options = CompactionOptions {
         target_rows_per_fragment: 1000,
+        data_storage_version: Some(LanceFileVersion::V2_2),
         ..Default::default()
     };
-    let result = compact_files(&mut dataset, options, None).await;
-    assert!(
-        result.is_err(),
-        "Compaction should fail when transaction commit fails"
-    );
-
-    assert!(
-        count_data_files_in(test_uri) > baseline_files,
-        "Blob v2 sidecars should be retained for GC after the Rewrite commit fails"
-    );
+    assert_blob_compaction_after_commit_failure(test_uri, options, in_process, "_blobs/").await;
 }
 
 /// A small dataset with one BTree index and four fragments, so that an eager
@@ -1332,6 +1476,7 @@ async fn test_delete_conflict_reclaims_remapped_index_dir() {
     let mut dataset = reclaim_fixture(uri, handler.clone()).await;
     let before = index_dir_names(&dataset).await;
     assert_eq!(before.len(), 1);
+    let files_before = list_data_files(uri);
 
     handler.arm(&dataset, vec![Race::Delete]);
     let error = compact_files(&mut dataset, reclaim_options(), None)
@@ -1353,6 +1498,11 @@ async fn test_delete_conflict_reclaims_remapped_index_dir() {
         before,
         "the remapped directory of the rejected rewrite must be reclaimed, \
          and the original index directory must survive"
+    );
+    assert_eq!(
+        list_data_files(uri),
+        files_before,
+        "the data files of the rejected rewrite must be reclaimed"
     );
     assert_indexed_query_matches(uri, "i >= 20 AND i < 40").await;
 }
@@ -1969,6 +2119,7 @@ async fn test_foreign_rewrite_retry_preserves_dirs_after_absent_conflict() {
     let handler = Arc::new(RaceBeforeRewrite::default());
     let mut dataset = reclaim_fixture(uri, handler.clone()).await;
     let before = index_dir_names(&dataset).await;
+    let files_before = list_data_files(uri);
 
     handler.arm(&dataset, vec![Race::ConflictWithoutWrite, Race::Delete]);
     let error = compact_files(&mut dataset, reclaim_options(), None)
@@ -1985,5 +2136,9 @@ async fn test_foreign_rewrite_retry_preserves_dirs_after_absent_conflict() {
     assert!(
         after.is_superset(&before) && after.len() == before.len() + 1,
         "the unresolved first attempt must keep its index directory"
+    );
+    assert!(
+        list_data_files(uri).len() > files_before.len(),
+        "the unresolved first attempt must keep its data files"
     );
 }

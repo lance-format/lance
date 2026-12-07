@@ -344,6 +344,16 @@ pub trait CacheBackend: Send + Sync + std::fmt::Debug {
     /// Remove all entries.
     async fn clear(&self);
 
+    /// Monotonic epoch incremented whenever [`clear`](Self::clear) removes entries.
+    ///
+    /// Built-in backends return `Some(epoch)` so callers sharing a backend
+    /// across cache wrappers can observe clears triggered from another handle.
+    /// Custom backends that do not track a shared clear epoch keep the default
+    /// `None`.
+    fn clear_epoch(&self) -> Option<u64> {
+        None
+    }
+
     /// Number of entries currently stored (may flush pending operations).
     async fn num_entries(&self) -> usize;
 

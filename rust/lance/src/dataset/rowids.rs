@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+pub(crate) mod bitmap_builder;
 pub(crate) mod cache;
 pub(crate) mod group;
 pub(crate) mod resolve;
@@ -12,13 +13,16 @@ use super::Dataset;
 use crate::{Error, Result};
 use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt};
 use lance_core::utils::address::RowAddress;
+use lance_core::utils::deletion::DeletionVector;
+use lance_core::utils::tokio::spawn_cpu;
 use lance_select::{
     NullableRowAddrMask, NullableRowAddrSet, RowAddrMask, RowAddrSelection, RowAddrTreeMap,
-    RowSetOps,
 };
 use lance_table::{
     format::{Fragment, RowDatasetVersionSequence, RowIdMeta},
-    rowids::{RowIdIndex, RowIdSequence, read_row_ids, version::SpilledRowLineage},
+    rowids::{
+        RowIdIndex, RowIdSequence, read_row_ids, segment::U64Segment, version::SpilledRowLineage,
+    },
 };
 use std::sync::Arc;
 
@@ -200,58 +204,311 @@ pub(crate) async fn row_id_index_for_translation(
 /// filter index supports remap), so its results outlive the fragments they address.
 /// The replacement fragments are absent from the index's fragment bitmap, so the
 /// scanner routes them to a full scan and no match is lost.
+/// Work threshold (selected offsets or full-fragment rows) above which
+/// [`translate_addr_treemap_to_row_ids`] offloads CPU work via [`spawn_cpu`].
+const TRANSLATE_SPAWN_CPU_MIN_ROWS: u64 = 4096;
+
+/// Maximum number of fragments whose decoded [`RowIdSequence`] and
+/// [`DeletionVector`] are held in memory simultaneously during
+/// [`translate_addr_treemap_to_row_ids`].
+const MAX_TRANSLATE_BATCH_FRAGMENTS: usize = 32;
+
+struct LoadedFragmentTranslation {
+    fragment_id: u32,
+    selection: RowAddrSelection,
+    sequence: Arc<RowIdSequence>,
+    deletion_vector: Option<Arc<DeletionVector>>,
+}
+
+fn translate_single_zero_based_range(
+    fragment_id: u32,
+    offsets: &roaring::RoaringBitmap,
+    sequence: &RowIdSequence,
+    dv: Option<&DeletionVector>,
+) -> Result<RowAddrTreeMap> {
+    let live = bitmap_builder::remove_deletions_from_offsets(offsets, dv);
+    if live.is_empty() {
+        return Ok(RowAddrTreeMap::new());
+    }
+    let seq_len = sequence.len();
+    if let Some(max_off) = live.max()
+        && u64::from(max_off) >= seq_len
+    {
+        let first_oob = live.range((seq_len as u32)..).next().unwrap_or(max_off);
+        return Err(Error::internal(format!(
+            "fragment_id={fragment_id} row-id sequence has no entry at \
+             physical_offset={first_oob} (sequence len={seq_len})"
+        )));
+    }
+    let mut out = RowAddrTreeMap::new();
+    out.insert_bitmap(0, live.into_owned());
+    Ok(out)
+}
+
+fn translate_loaded_fragment_into(
+    builder: &mut bitmap_builder::RowIdMapBuilder,
+    scratch: &mut Vec<u8>,
+    fragment_id: u32,
+    selection: &RowAddrSelection,
+    sequence: &RowIdSequence,
+    deletion_vector: Option<&DeletionVector>,
+) -> Result<()> {
+    match selection {
+        RowAddrSelection::Full => {
+            builder.add_full_sequence_excluding_deletions(sequence, deletion_vector, scratch);
+        }
+        RowAddrSelection::Partial(offsets) => {
+            let live = bitmap_builder::remove_deletions_from_offsets(offsets, deletion_vector);
+            if live.is_empty() {
+                return Ok(());
+            }
+            let seq_len = sequence.len();
+            if let Some(max_off) = live.max()
+                && u64::from(max_off) >= seq_len
+            {
+                let first_oob = live.range((seq_len as u32)..).next().unwrap_or(max_off);
+                return Err(Error::internal(format!(
+                    "fragment_id={fragment_id} row-id sequence has no entry at \
+                     physical_offset={first_oob} (sequence len={seq_len})"
+                )));
+            }
+
+            // Serialize `live` at most once per fragment, lazily only when
+            // the sequence contains at least one `U64Segment::Range`.
+            let has_range = sequence
+                .segments()
+                .iter()
+                .any(|segment| matches!(segment, U64Segment::Range(_)));
+            let portable =
+                has_range.then(|| bitmap_builder::PortableRoaring::parse(live.as_ref(), scratch));
+            let mut seg_start: u64 = 0;
+
+            for segment in sequence.segments() {
+                let seg_len = segment.len() as u64;
+                if seg_len == 0 {
+                    continue;
+                }
+                let seg_end = seg_start + seg_len;
+                match segment {
+                    U64Segment::Range(range) => {
+                        if let Some(portable) = portable.as_ref() {
+                            builder.add_shifted_portable(
+                                portable,
+                                live.as_ref(),
+                                seg_start,
+                                seg_end,
+                                range.start,
+                            );
+                        }
+                    }
+                    other => {
+                        let lo_u32 = seg_start as u32;
+                        let hi_u32 = (seg_end - 1) as u32;
+                        let mut cursor = other.cursor();
+                        for phys_off in live.range(lo_u32..=hi_u32) {
+                            let local_idx = (u64::from(phys_off) - seg_start) as usize;
+                            let id = cursor.get(local_idx).ok_or_else(|| {
+                                Error::internal(format!(
+                                    "fragment_id={fragment_id} row-id sequence has no entry at \
+                                     physical_offset={phys_off} (sequence len={seq_len})"
+                                ))
+                            })?;
+                            builder.push_id(id);
+                        }
+                    }
+                }
+                seg_start = seg_end;
+            }
+        }
+    }
+    Ok(())
+}
+
+type LoadedFragmentFutureResult = Result<(Arc<RowIdSequence>, Option<Arc<DeletionVector>>)>;
+
+async fn translate_addr_treemap_with_loader<F, Fut>(
+    addrs: &RowAddrTreeMap,
+    max_batch_fragments: usize,
+    load_fragment: F,
+) -> Result<RowAddrTreeMap>
+where
+    F: Fn(u32) -> Option<Fut>,
+    Fut: std::future::Future<Output = LoadedFragmentFutureResult>,
+{
+    let batch_limit = max_batch_fragments.max(1);
+    let mut iter = addrs.iter().peekable();
+    let mut builder = bitmap_builder::RowIdMapBuilder::new();
+    let mut scratch = Vec::new();
+    let mut is_first_batch = true;
+    let mut offloaded_any = false;
+
+    loop {
+        // Bound in-flight fragment futures and avoid upfront cloning of all
+        // `RowAddrSelection`s across the entire map. Keep borrowed selections
+        // outside the `Stream` combinator so the returned future stays `Send`.
+        let mut wave_meta: Vec<(u32, &RowAddrSelection)> = Vec::with_capacity(batch_limit);
+        let mut wave_futs: Vec<(usize, Fut)> = Vec::with_capacity(batch_limit);
+        while wave_meta.len() < batch_limit {
+            let Some((&fragment_id, selection)) = iter.next() else {
+                break;
+            };
+            if let Some(fut) = load_fragment(fragment_id) {
+                let idx = wave_meta.len();
+                wave_meta.push((fragment_id, selection));
+                wave_futs.push((idx, fut));
+            }
+        }
+        if wave_meta.is_empty() {
+            break;
+        }
+        let is_last_batch = iter.peek().is_none();
+        let is_only_fragment = is_first_batch && wave_meta.len() == 1 && is_last_batch;
+        is_first_batch = false;
+
+        let mut loaded: Vec<(usize, Arc<RowIdSequence>, Option<Arc<DeletionVector>>)> =
+            futures::stream::iter(wave_futs)
+                .map(|(idx, fut)| async move {
+                    let (sequence, deletion_vector) = fut.await?;
+                    Result::Ok((idx, sequence, deletion_vector))
+                })
+                .buffer_unordered(batch_limit)
+                .try_collect()
+                .await?;
+
+        // Preserve deterministic fragment order within each bounded batch (for
+        // error reporting and ascending sparse container pushes).
+        loaded.sort_unstable_by_key(|(idx, _, _)| *idx);
+
+        // Fast path: single-fragment, single contiguous `Range(0..len)` partial
+        // selection needs zero bit-shifting once deletions are removed and bounds
+        // verified.
+        if is_only_fragment
+            && let [(idx, sequence, dv)] = loaded.as_slice()
+            && let (fragment_id, RowAddrSelection::Partial(offsets)) = wave_meta[*idx]
+            && let [U64Segment::Range(range)] = sequence.segments()
+            && range.start == 0
+        {
+            if offsets.len() > TRANSLATE_SPAWN_CPU_MIN_ROWS {
+                let offsets = offsets.clone();
+                let sequence = sequence.clone();
+                let dv = dv.clone();
+                return spawn_cpu(move || {
+                    translate_single_zero_based_range(
+                        fragment_id,
+                        &offsets,
+                        sequence.as_ref(),
+                        dv.as_deref(),
+                    )
+                })
+                .await;
+            }
+            return translate_single_zero_based_range(
+                fragment_id,
+                offsets,
+                sequence.as_ref(),
+                dv.as_deref(),
+            );
+        }
+
+        let estimated_work: u64 = loaded
+            .iter()
+            .map(|(idx, sequence, _)| match wave_meta[*idx].1 {
+                RowAddrSelection::Full => sequence.len(),
+                RowAddrSelection::Partial(offsets) => offsets.len(),
+            })
+            .fold(0u64, u64::saturating_add);
+
+        if estimated_work > TRANSLATE_SPAWN_CPU_MIN_ROWS {
+            offloaded_any = true;
+            // Clone ONLY this bounded wave's selections when moving to `spawn_cpu`.
+            let owned_batch: Vec<LoadedFragmentTranslation> = loaded
+                .into_iter()
+                .map(|(idx, sequence, deletion_vector)| {
+                    let (fragment_id, selection) = wave_meta[idx];
+                    LoadedFragmentTranslation {
+                        fragment_id,
+                        selection: selection.clone(),
+                        sequence,
+                        deletion_vector,
+                    }
+                })
+                .collect();
+            if is_last_batch {
+                return spawn_cpu(move || {
+                    for item in owned_batch {
+                        translate_loaded_fragment_into(
+                            &mut builder,
+                            &mut scratch,
+                            item.fragment_id,
+                            &item.selection,
+                            item.sequence.as_ref(),
+                            item.deletion_vector.as_deref(),
+                        )?;
+                    }
+                    Result::Ok(builder.finish(&mut scratch))
+                })
+                .await;
+            }
+            let (returned_builder, returned_scratch) = spawn_cpu(move || {
+                for item in owned_batch {
+                    translate_loaded_fragment_into(
+                        &mut builder,
+                        &mut scratch,
+                        item.fragment_id,
+                        &item.selection,
+                        item.sequence.as_ref(),
+                        item.deletion_vector.as_deref(),
+                    )?;
+                }
+                Result::Ok((builder, scratch))
+            })
+            .await?;
+            builder = returned_builder;
+            scratch = returned_scratch;
+        } else {
+            // Inline path: zero selection clones; each fragment's `Arc<RowIdSequence>`
+            // and `DeletionVector` are dropped immediately after translation.
+            for (idx, sequence, deletion_vector) in loaded {
+                let (fragment_id, selection) = wave_meta[idx];
+                translate_loaded_fragment_into(
+                    &mut builder,
+                    &mut scratch,
+                    fragment_id,
+                    selection,
+                    sequence.as_ref(),
+                    deletion_vector.as_deref(),
+                )?;
+            }
+        }
+    }
+
+    if offloaded_any {
+        spawn_cpu(move || Result::Ok(builder.finish(&mut scratch))).await
+    } else {
+        Ok(builder.finish(&mut scratch))
+    }
+}
+
 pub(crate) async fn translate_addr_treemap_to_row_ids(
     dataset: &Dataset,
     addrs: &RowAddrTreeMap,
 ) -> Result<RowAddrTreeMap> {
-    let mut row_ids = RowAddrTreeMap::new();
-    for (fragment_id, selection) in addrs.iter() {
-        let Some(file_fragment) = dataset.get_fragment(*fragment_id as usize) else {
-            continue;
-        };
-        let sequence = load_row_id_sequence(dataset, file_fragment.metadata()).await?;
-
-        let deletion_vector = file_fragment.get_deletion_vector().await?;
-        match selection {
-            RowAddrSelection::Full => {
-                let mut fragment_ids = RowAddrTreeMap::from(sequence.as_ref());
-                if let Some(deletions) = deletion_vector {
-                    let offsets = deletions.to_sorted_iter().map(|offset| offset as usize);
-                    for deleted_id in sequence.select(offsets) {
-                        fragment_ids.remove(deleted_id);
-                    }
-                }
-                row_ids |= fragment_ids;
-            }
-            RowAddrSelection::Partial(offsets) => {
-                for physical_offset in offsets.iter() {
-                    // A deletion does not compact the row id sequence; the deleted row keeps
-                    // its slot (the deletion vector tracks it separately). So a physical offset
-                    // is a direct index into the sequence, regardless of any deletions below it.
-                    // A stale offset that points at a deleted row has no live counterpart and is
-                    // not part of any answer, so it contributes no id to the block/take set.
-                    let deleted = deletion_vector
-                        .as_ref()
-                        .is_some_and(|dv| dv.contains(physical_offset));
-                    if deleted {
-                        continue;
-                    }
-                    // A selected offset with no sequence entry points past the fragment's rows.
-                    // Silently dropping it would let a stale index result escape masking, so
-                    // treat the mismatch as corruption.
-                    let id = sequence.get(physical_offset as usize).ok_or_else(|| {
-                        Error::internal(format!(
-                            "fragment_id={fragment_id} row-id sequence has no entry at \
-                             physical_offset={physical_offset} (sequence len={})",
-                            sequence.len()
-                        ))
-                    })?;
-                    row_ids.insert(id);
-                }
-            }
-        }
-    }
-    Ok(row_ids)
+    let max_batch_fragments = dataset
+        .table_state
+        .object_store
+        .io_parallelism()
+        .clamp(1, MAX_TRANSLATE_BATCH_FRAGMENTS);
+    translate_addr_treemap_with_loader(addrs, max_batch_fragments, |fragment_id| {
+        dataset
+            .get_fragment(fragment_id as usize)
+            .map(|file_fragment| async move {
+                let sequence_fut = load_row_id_sequence(dataset, file_fragment.metadata());
+                let deletion_fut = file_fragment.get_deletion_vector();
+                let (sequence, deletion_vector) = tokio::join!(sequence_fut, deletion_fut);
+                Ok((sequence?, deletion_vector?))
+            })
+    })
+    .await
 }
 
 /// Translate stable row ids into their current physical row addresses using
@@ -1782,6 +2039,159 @@ mod test {
             if i.value(idx) >= 15 {
                 assert_eq!(category.value(idx), 999);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_translate_addr_treemap_empty_oob_bitmap_and_update_semantics() {
+        use lance_select::RowSetOps;
+        use roaring::RoaringBitmap;
+
+        // Create a stable-row-id dataset large enough to trigger both DeletionVector::Set
+        // and DeletionVector::Bitmap (> 5,000 deletions) and spawn_cpu (> 4,096 rows).
+        let num_rows = 12_000i32;
+        let batch = sequence_batch(0..num_rows);
+        let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        let write_params = WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: 12_000,
+            ..Default::default()
+        };
+        let mut dataset = Dataset::write(reader, "memory://", Some(write_params))
+            .await
+            .unwrap();
+        // Delete 6,000 even rows -> promotes DeletionVector to Bitmap (> 5,000 threshold).
+        dataset.delete("id % 2 = 0").await.unwrap();
+
+        // 1. Fast path `r.start == 0`: selecting ONLY deleted rows must return an
+        //    empty RowAddrTreeMap (`is_empty() == true`), never an empty Partial bitmap.
+        let mut only_deleted = RowAddrTreeMap::new();
+        only_deleted.insert_bitmap(0, RoaringBitmap::from_iter((0..100u32).step_by(2)));
+        let translated_empty = translate_addr_treemap_to_row_ids(&dataset, &only_deleted)
+            .await
+            .unwrap();
+        assert!(translated_empty.is_empty());
+        assert_eq!(translated_empty.len(), Some(0));
+
+        // 2. Fast path `r.start == 0`: undeleted OOB offset must report Error::internal
+        //    naming the first out-of-bounds offset.
+        let mut oob = RowAddrTreeMap::new();
+        oob.insert_bitmap(0, RoaringBitmap::from_iter([1u32, 12_000, 12_005]));
+        let err = translate_addr_treemap_to_row_ids(&dataset, &oob)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("physical_offset=12000"),
+            "unexpected error: {err}"
+        );
+
+        // 3. Large Bitmap deletion vector + spawn_cpu (> 4096 offsets).
+        let mut all_partial = RowAddrTreeMap::new();
+        all_partial.insert_bitmap(0, RoaringBitmap::from_iter(0..12_000u32));
+        let translated_partial = translate_addr_treemap_to_row_ids(&dataset, &all_partial)
+            .await
+            .unwrap();
+        let expected_odd: RowAddrTreeMap = (0..12_000u64).filter(|x| x % 2 == 1).collect();
+        assert_eq!(translated_partial, expected_odd);
+
+        // 4. Full fragment marker with Bitmap deletions.
+        let mut full = RowAddrTreeMap::new();
+        full.insert_fragment(0);
+        let translated_full = translate_addr_treemap_to_row_ids(&dataset, &full)
+            .await
+            .unwrap();
+        assert_eq!(translated_full, expected_odd);
+
+        // 5. Update rows -> same stable row IDs exist as deleted in frag 0 and live in frag 1.
+        let updated = UpdateBuilder::new(Arc::new(dataset))
+            .update_where("id IN (1, 3, 5, 7, 9)")
+            .unwrap()
+            .set("id", "id + 100000")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset;
+        let mut both_frags = RowAddrTreeMap::new();
+        for frag in updated.get_fragments() {
+            both_frags.insert_fragment(frag.id() as u32);
+        }
+        let translated_updated = translate_addr_treemap_to_row_ids(&updated, &both_frags)
+            .await
+            .unwrap();
+        assert_eq!(translated_updated, expected_odd);
+    }
+
+    #[tokio::test]
+    async fn test_translate_addr_treemap_bounds_concurrent_live_sequences() {
+        use roaring::RoaringBitmap;
+        use std::sync::{Mutex, Weak};
+
+        // 24 fragments with sparse 1-row hits each, batch cap = 4.
+        // Verifies prior batches drop their `Arc<RowIdSequence>` before later
+        // batches load, for both inline sparse hits and `spawn_cpu` batches.
+        let num_fragments = 24u32;
+        let max_batch_fragments = 4usize;
+
+        for (case_name, hits_per_fragment) in
+            [("sparse_inline", 1u32), ("spawn_cpu_batch", 1500u32)]
+        {
+            let mut addrs = RowAddrTreeMap::new();
+            let mut expected = RowAddrTreeMap::new();
+            for frag_id in 0..num_fragments {
+                let base_id = u64::from(frag_id) * 10_000;
+                let mut bm = RoaringBitmap::new();
+                for off in 0..hits_per_fragment {
+                    let phys_off = off * 2 + 1;
+                    bm.insert(phys_off);
+                    expected.insert(base_id + u64::from(phys_off));
+                }
+                addrs.insert_bitmap(frag_id, bm);
+            }
+
+            let tracked: Arc<Mutex<Vec<Weak<RowIdSequence>>>> = Arc::new(Mutex::new(Vec::new()));
+            let peak_live: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+
+            let actual = translate_addr_treemap_with_loader(&addrs, max_batch_fragments, |fid| {
+                let tracked = tracked.clone();
+                let peak_live = peak_live.clone();
+                Some(async move {
+                    let base_id = u64::from(fid) * 10_000;
+                    let seq = Arc::new(RowIdSequence::from(base_id..base_id + 10_000));
+                    {
+                        let mut guard = tracked.lock().unwrap();
+                        guard.push(Arc::downgrade(&seq));
+                        let live_now = guard.iter().filter(|w| w.strong_count() > 0).count();
+                        let mut peak = peak_live.lock().unwrap();
+                        if live_now > *peak {
+                            *peak = live_now;
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                    Ok((seq, None))
+                })
+            })
+            .await
+            .unwrap();
+
+            assert_eq!(actual, expected, "case={case_name}");
+            let observed_peak = *peak_live.lock().unwrap();
+            assert!(
+                observed_peak <= max_batch_fragments,
+                "case={case_name}: peak simultaneously live sequences {observed_peak} exceeded batch cap {max_batch_fragments}"
+            );
+            let remaining_live = tracked
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|w| w.strong_count() > 0)
+                .count();
+            assert_eq!(
+                remaining_live, 0,
+                "case={case_name}: sequences still alive after translation finished"
+            );
         }
     }
 }

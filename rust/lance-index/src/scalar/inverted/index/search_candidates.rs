@@ -264,11 +264,38 @@ pub(super) fn rescore_partition_candidates<C>(
         grouped_expansions,
         candidates,
     } = partition;
+    let mut position_scores = smallvec::SmallVec::<[f32; 16]>::new();
+    position_scores.resize(idf_by_position.len(), 0.0);
+    if grouped_expansions.is_empty() {
+        return candidates
+            .into_iter()
+            .map(
+                |DocCandidate {
+                     document,
+                     freqs,
+                     doc_length,
+                     ..
+                 }| {
+                    position_scores.fill(0.0);
+                    for (term_index, freq) in freqs {
+                        debug_assert!((term_index as usize) < idf_by_position.len());
+                        position_scores[term_index as usize] += idf_by_position
+                            [term_index as usize]
+                            * scorer.doc_weight(freq, doc_length);
+                    }
+                    let score = position_scores
+                        .iter()
+                        .fold(0.0_f32, |sum, score| sum + *score);
+                    (document, score)
+                },
+            )
+            .collect();
+    }
+
     let grouped_positions = grouped_expansions
         .iter()
         .map(|group| group.position)
         .collect::<HashSet<_>>();
-    let mut position_scores = vec![0.0_f32; idf_by_position.len()];
 
     candidates
         .into_iter()
@@ -301,6 +328,9 @@ pub(super) fn rescore_partition_candidates<C>(
                         .fold(0.0_f32, |sum, score| sum + score);
                     position_scores[group.position as usize] += grouped_score;
                 }
+                // Fold in term-index order, the same left-to-right order WAND
+                // used to admit this document. Scoring a different order here
+                // could publish a score the admission threshold never saw.
                 let score = position_scores
                     .iter()
                     .fold(0.0_f32, |sum, score| sum + *score);

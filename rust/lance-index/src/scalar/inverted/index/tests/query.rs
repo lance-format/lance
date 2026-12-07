@@ -2053,6 +2053,195 @@ async fn test_fuzzy_and_scores_grouped_expansions_by_matched_token() {
     );
 }
 
+#[tokio::test]
+async fn test_fuzzy_or_expansion_scores_match_grouped_and() {
+    let tmpdir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        tmpdir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+
+    // Both query positions expand to two terms, and every document matches
+    // both positions, so OR and AND return the same rows. OR scores each
+    // expansion as its own posting while AND merges them per position; both
+    // must sum the same matched terms.
+    let mut builder = InnerBuilder::new(0, false, TokenSetFormat::default());
+    for token in ["alpha", "alphi", "beta", "betb"] {
+        builder.tokens.get_or_add(token);
+        builder.posting_lists.push(PostingListBuilder::new(false));
+    }
+    let documents = [
+        (100u64, 7u32, vec![(0usize, 2u32), (1, 1), (2, 1), (3, 3)]),
+        (101, 3, vec![(0, 1), (2, 2)]),
+        (102, 11, vec![(1, 3), (3, 1)]),
+    ];
+    for (row_id, num_tokens, terms) in documents {
+        let doc_id = builder.docs.append(row_id, num_tokens);
+        for (term, freq) in terms {
+            builder.posting_lists[term].add(doc_id, PositionRecorder::Count(freq));
+        }
+    }
+    builder.write(store.as_ref()).await.unwrap();
+
+    write_test_metadata(&store, vec![0], InvertedIndexParams::default()).await;
+    let cache = Arc::new(LanceCache::with_capacity(4096));
+    let index = InvertedIndex::load(store.clone(), None, cache.as_ref())
+        .await
+        .unwrap();
+
+    let run = |operator| {
+        let index = index.clone();
+        async move {
+            let tokens = Arc::new(Tokens::new(
+                vec!["alphx".to_owned(), "betx".to_owned()],
+                DocType::Text,
+            ));
+            let params = Arc::new(
+                FtsSearchParams::new()
+                    .with_limit(Some(3))
+                    .with_fuzziness(Some(1)),
+            );
+            index
+                .bm25_search(
+                    tokens,
+                    params,
+                    operator,
+                    Arc::new(NoFilter),
+                    Arc::new(NoOpMetricsCollector),
+                    None,
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let (or_rows, or_scores) = run(Operator::Or).await;
+    let (and_rows, and_scores) = run(Operator::And).await;
+    assert_eq!(
+        or_rows, and_rows,
+        "OR and AND must rank the same rows when every document matches both positions"
+    );
+    // OR folds the split expansions left to right, while AND still sums each
+    // merged position first, so the two orders may differ in the last bits.
+    // They must agree up to f32 summation error, which is far below one basis
+    // point here.
+    for (or_score, and_score) in or_scores.iter().zip(&and_scores) {
+        assert!(
+            (or_score - and_score).abs() <= and_score.abs() * 1e-5,
+            "split OR expansions must score like merged AND positions: or={or_score} and={and_score}"
+        );
+    }
+    assert_eq!(or_rows.len(), 3, "every document matches both positions");
+}
+
+#[tokio::test]
+async fn test_fuzzy_or_split_expansions_keep_pruned_top_k_exact() {
+    let tmpdir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        tmpdir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+
+    // Each partition has a long tail of short `beta`-only documents and a few
+    // longer documents that also match rare expansions. Only the expansion
+    // scores lift the long documents above the tail, so a wrong split
+    // expansion bound would prune them. A small limit lifts the shared
+    // threshold above the tail, and pruning must not change the published
+    // top-k rows or score bits.
+    let num_docs = BLOCK_SIZE * 2 + 4;
+    let num_strong_docs = 12;
+    for partition_id in 0..2u64 {
+        let mut builder = InnerBuilder::new(partition_id, false, TokenSetFormat::default());
+        for token in ["alpha", "alphi", "beta", "betb"] {
+            builder.tokens.get_or_add(token);
+            builder.posting_lists.push(PostingListBuilder::new(false));
+        }
+        for doc in 0..num_docs {
+            let row_id = partition_id * 10_000 + doc as u64;
+            let strong = doc % (num_docs / num_strong_docs) == 0;
+            let num_tokens = if strong { 20 + doc as u32 / 16 } else { 10 };
+            let doc_id = builder.docs.append(row_id, num_tokens);
+            builder.posting_lists[2].add(doc_id, PositionRecorder::Count(1));
+            if strong {
+                builder.posting_lists[0].add(doc_id, PositionRecorder::Count(1 + doc as u32 % 3));
+                if doc % 2 == 0 {
+                    builder.posting_lists[1].add(doc_id, PositionRecorder::Count(2));
+                }
+                if partition_id == 1 {
+                    builder.posting_lists[3].add(doc_id, PositionRecorder::Count(1));
+                }
+            }
+        }
+        builder.write(store.as_ref()).await.unwrap();
+    }
+
+    write_test_metadata(&store, vec![0, 1], InvertedIndexParams::default()).await;
+    let cache = Arc::new(LanceCache::with_capacity(4096));
+    let index = InvertedIndex::load(store.clone(), None, cache.as_ref())
+        .await
+        .unwrap();
+
+    let run = |limit| {
+        let index = index.clone();
+        async move {
+            let tokens = Arc::new(Tokens::new(
+                vec!["alphx".to_owned(), "betx".to_owned()],
+                DocType::Text,
+            ));
+            let params = Arc::new(
+                FtsSearchParams::new()
+                    .with_limit(Some(limit))
+                    .with_fuzziness(Some(1)),
+            );
+            let metrics = Arc::new(LocalMetricsCollector::default());
+            let (row_ids, scores) = index
+                .bm25_search(
+                    tokens,
+                    params,
+                    Operator::Or,
+                    Arc::new(NoFilter),
+                    metrics.clone(),
+                    None,
+                )
+                .await
+                .unwrap();
+            let mut hits = row_ids
+                .into_iter()
+                .zip(scores.into_iter().map(f32::to_bits))
+                .collect::<Vec<_>>();
+            hits.sort_unstable_by(|lhs, rhs| {
+                f32::from_bits(rhs.1)
+                    .total_cmp(&f32::from_bits(lhs.1))
+                    .then(lhs.0.cmp(&rhs.0))
+            });
+            (hits, metrics.comparisons.load(Ordering::Relaxed))
+        }
+    };
+
+    let limit = 5;
+    let (exhaustive, exhaustive_comparisons) = run(2 * num_docs).await;
+    let (pruned, pruned_comparisons) = run(limit).await;
+    assert_eq!(
+        exhaustive.len(),
+        2 * num_docs,
+        "every document matches beta"
+    );
+    assert!(
+        f32::from_bits(exhaustive[limit - 1].1) > f32::from_bits(exhaustive[limit].1),
+        "fixture must have a strict top-{limit} boundary: {exhaustive:?}"
+    );
+    assert_eq!(
+        pruned,
+        exhaustive[..limit],
+        "pruned fuzzy OR must publish the exhaustive top-k rows and score bits"
+    );
+    assert!(
+        pruned_comparisons < exhaustive_comparisons,
+        "a small limit must prune the weak tail; pruned={pruned_comparisons}, exhaustive={exhaustive_comparisons}"
+    );
+}
+
 #[rstest::rstest]
 #[case::and(Operator::And)]
 #[case::or(Operator::Or)]

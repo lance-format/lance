@@ -364,6 +364,24 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn block_labels_rejects_blocks_on_an_empty_row_map() {
+        let (store, directory) = ObjectStore::from_uri("memory://").await.unwrap();
+        let path = directory.join(MAPPING_FILE);
+        let size = write_labels(&store, &path, vec![], 8).await;
+        let cache = LanceCache::with_capacity(1024 * 1024);
+        let file = open_file(store, &path, &CachedFileSize::new(size), &cache)
+            .await
+            .unwrap();
+        let reader = RowMapReader::open(Arc::new(file)).await.unwrap();
+
+        // An empty row map has zero blocks; `block_labels` used to underflow
+        // `num_blocks() - 1` instead of reporting the boundary.
+        let error = reader.block_labels(0).await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains("0 blocks"), "{error}");
+    }
+
     /// Counts the label reads the row-map reader performs and the rows they
     /// asked for.
     struct CountingReader {

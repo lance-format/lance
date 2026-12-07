@@ -154,6 +154,11 @@ For approximately sorted data, a zone map can provide cheap range pruning:
             .build());
     ```
 
+A table can set `lance.zone_write_seeds.enabled` (see [Table Configuration](../format/table/table_config.md)) so that writers store zone statistics with each new data file. A zone map created or updated later is built from those statistics instead of rescanning the new data.
+
+!!! warning
+    If a table has a nested column with the same name as a top-level column (for example `st.val` and `val`), and the nested column has a zone map index, every client that runs `optimize_indices` on the table must be version 14.0.0 or later before this setting is enabled. Older clients can store wrong zone bounds for the nested column, and queries can then miss rows.
+
 For tag arrays, use a label-list index:
 
 === "Python"

@@ -14,7 +14,7 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use itertools::Itertools;
 use lance_core::Result;
-use lance_core::cache::{Context, DeepSizeOf, LanceCache};
+use lance_core::cache::{Context, DeepSizeOf, LanceCache, WeakLanceCache};
 use lance_core::error::Error;
 
 use crate::EncodingsIo;
@@ -170,7 +170,7 @@ pub struct FullZipScheduler {
     /// Whether repetition index metadata should be cached during initialize.
     pub(super) enable_cache: bool,
     pub(super) structural_projection: Option<StructuralProjection>,
-    structural_cache: Option<Arc<LanceCache>>,
+    structural_cache: Option<WeakLanceCache>,
 }
 
 impl FullZipScheduler {
@@ -680,8 +680,21 @@ impl CachedPageData for FullZipCacheableState {
 }
 
 impl StructuralPageScheduler for FullZipScheduler {
-    fn set_cache(&mut self, cache: Arc<LanceCache>) {
-        self.structural_cache = self.structural_projection.is_some().then_some(cache);
+    fn set_cache(&mut self, cache: &Arc<LanceCache>) {
+        self.structural_cache = (self.structural_projection.is_some()
+            && cache.capacity_bytes() != Some(0))
+        .then(|| WeakLanceCache::from(cache.as_ref()));
+    }
+
+    fn estimated_size_bytes(&self) -> usize {
+        let decompressor_bytes = match &self.details.value_decompressor {
+            PerValueDecompressor::Fixed(d) => d.estimated_size_bytes(),
+            PerValueDecompressor::Variable(d) => d.estimated_size_bytes(),
+        };
+        std::mem::size_of::<Self>()
+            + std::mem::size_of::<FullZipDecodeDetails>()
+            + self.details.def_meaning.len() * std::mem::size_of::<DefinitionInterpretation>()
+            + decompressor_bytes
     }
     fn needs_initialization(&self) -> bool {
         self.enable_cache && self.rep_index.is_some()

@@ -3303,13 +3303,11 @@ async fn test_indexed_merge_insert_overlaid_keys(
 #[case::nested(true)]
 #[tokio::test]
 async fn test_indexed_merge_insert_update_if_primary_key(#[case] is_nested: bool) {
-    let id_field = Field::new("id", DataType::Utf8, false).with_metadata(
-        [(
+    let id_field =
+        Field::new("id", DataType::Utf8, false).with_metadata(std::collections::HashMap::from([(
             lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY.to_string(),
             "true".to_string(),
-        )]
-        .into(),
-    );
+        )]));
     let info_fields = arrow_schema::Fields::from(vec![id_field.clone()]);
     // The nested case joins on a separate top-level column; nested join keys
     // are not supported by merge_insert.

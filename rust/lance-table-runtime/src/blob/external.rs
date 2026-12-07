@@ -319,8 +319,36 @@ pub async fn validate_external_blob_references(
     batch: &RecordBatch,
     selected_rows: &[bool],
 ) -> Result<()> {
+    let updated_rows = vec![selected_rows; batch.num_columns()];
+    validate_updated_external_blob_references(resolver, batch, &updated_rows).await
+}
+
+/// Like [`validate_external_blob_references`], but selects the rows to validate per column.
+///
+/// `updated_rows` holds one row selection per column of `batch`. Update paths use it to skip the
+/// rows that keep an existing reference because the incoming value is null: that reference was
+/// admitted by an earlier write and must not be validated as a replacement.
+#[doc(hidden)]
+pub async fn validate_updated_external_blob_references(
+    resolver: &ExternalBaseResolver,
+    batch: &RecordBatch,
+    updated_rows: &[&[bool]],
+) -> Result<()> {
+    if updated_rows.len() != batch.num_columns() {
+        return Err(Error::internal(format!(
+            "Blob validation got {} column row selections for {} columns",
+            updated_rows.len(),
+            batch.num_columns()
+        )));
+    }
     let mut external_uris = Vec::new();
-    for (field, array) in batch.schema().fields().iter().zip(batch.columns()) {
+    for ((field, array), selected_rows) in batch
+        .schema()
+        .fields()
+        .iter()
+        .zip(batch.columns())
+        .zip(updated_rows)
+    {
         collect_external_blob_uris(
             field,
             array,
