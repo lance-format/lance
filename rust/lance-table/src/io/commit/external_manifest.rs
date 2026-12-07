@@ -23,8 +23,9 @@ use object_store::{Error as ObjectStoreError, ObjectStore as OSObjectStore, path
 use tracing::info;
 
 use super::{
-    MANIFEST_EXTENSION, ManifestLocation, ManifestNamingScheme, current_manifest_path,
-    default_resolve_version, make_staging_manifest_path, write_version_hint,
+    MANIFEST_EXTENSION, ManifestLocation, ManifestNamingScheme, ManifestSuffixRead,
+    PrefetchedManifestTail, current_manifest_path, default_resolve_version,
+    make_staging_manifest_path, read_manifest_suffix, write_version_hint,
 };
 use crate::format::{IndexMetadata, Manifest, Transaction};
 use crate::io::commit::{
@@ -171,17 +172,7 @@ pub trait ExternalManifestStore: std::fmt::Debug + Send + Sync {
         version: u64,
     ) -> Result<ManifestLocation> {
         let path = self.get(base_uri, version).await?;
-        let path = Path::parse(&path).map_err(|e| Error::invalid_input(e.to_string()))?;
-        let naming_scheme = detect_naming_scheme_from_path(&path)?;
-        Ok(ManifestLocation {
-            version,
-            path,
-            size: None,
-            naming_scheme,
-            e_tag: None,
-            identity: None,
-            last_modified: None,
-        })
+        ManifestLocation::from_external_path(version, &path)
     }
 
     /// Get the latest version of a dataset at the base_uri, and the path to the manifest.
@@ -198,22 +189,10 @@ pub trait ExternalManifestStore: std::fmt::Debug + Send + Sync {
         &self,
         base_uri: &str,
     ) -> Result<Option<ManifestLocation>> {
-        self.get_latest_version(base_uri).await.and_then(|res| {
-            res.map(|(version, uri)| {
-                let path = Path::parse(&uri).map_err(|e| Error::invalid_input(e.to_string()))?;
-                let naming_scheme = detect_naming_scheme_from_path(&path)?;
-                Ok(ManifestLocation {
-                    version,
-                    path,
-                    size: None,
-                    naming_scheme,
-                    e_tag: None,
-                    identity: None,
-                    last_modified: None,
-                })
-            })
+        self.get_latest_version(base_uri)
+            .await?
+            .map(|(version, path)| ManifestLocation::from_external_path(version, &path))
             .transpose()
-        })
     }
 
     /// Put the manifest to the external store.
@@ -568,61 +547,146 @@ pub struct ExternalManifestCommitHandler {
 }
 
 impl ExternalManifestCommitHandler {
+    fn check_manifest_size(location: &ManifestLocation, expected: u64, actual: u64) -> Result<()> {
+        if actual != expected {
+            return Err(Error::corrupt_file(
+                location.path.clone(),
+                format!(
+                    "Manifest size mismatch for version {}: external store expected {expected}, object store returned {actual}",
+                    location.version
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     async fn verify_finalized_manifest_location(
         &self,
         base_path: &Path,
         location: ManifestLocation,
         object_store: &dyn OSObjectStore,
-    ) -> std::result::Result<ManifestLocation, Error> {
-        match object_store.head(&location.path).await {
-            Ok(ObjectMeta { size, e_tag, .. }) => {
-                let ManifestLocation {
-                    version,
-                    path,
-                    size: expected_size,
-                    naming_scheme,
-                    e_tag: _,
-                    identity,
-                    ..
-                } = location;
-
-                let size = match expected_size {
-                    Some(expected_size) if expected_size != size => {
-                        return Err(Error::corrupt_file(
-                            path,
-                            format!(
-                                "Manifest size mismatch for version {}: external store expected {}, object store returned {}",
-                                version, expected_size, size
-                            ),
-                        ));
-                    }
-                    Some(expected_size) => Some(expected_size),
-                    None => Some(size),
-                };
-
-                // Ignore any ETag returned by the external index. It may be a
-                // legacy value published after a later equivalent COPY and is
-                // therefore neither a safe generation fence nor content proof.
-                // The HEAD result is the canonical object's current generation
-                // and is returned only as an ephemeral cache discriminator.
-
-                Ok(ManifestLocation {
-                    version,
-                    path,
-                    size,
-                    naming_scheme,
-                    e_tag,
-                    identity,
-                    last_modified: None,
-                })
-            }
+    ) -> Result<ManifestLocation> {
+        let expected_size = location.size;
+        let observed = match object_store.head(&location.path).await {
+            // A registry ETag can predate an equivalent COPY. Only the live
+            // object's generation is useful for separating cache entries.
+            Ok(meta) => ManifestLocation {
+                size: Some(meta.size),
+                e_tag: meta.e_tag,
+                last_modified: None,
+                ..location
+            },
             Err(ObjectStoreError::NotFound { .. }) => {
-                // The external store may hold a stale finalized V2 path while
-                // the object store still has the manifest at the V1 location.
-                default_resolve_version(base_path, location.version, object_store).await
+                default_resolve_version(base_path, location.version, object_store).await?
             }
-            Err(e) => Err(e.into()),
+            Err(e) => return Err(e.into()),
+        };
+        if let Some(expected) = expected_size {
+            // V1 fallback can return a path without size or generation. Probe it
+            // for validation, retaining its uncached read semantics.
+            let actual = match observed.size {
+                Some(size) => size,
+                None => match object_store.head(&observed.path).await {
+                    Ok(meta) => meta.size,
+                    // The registry still claims this version. Existence probes
+                    // use the location, and opening its bytes reports the loss.
+                    Err(ObjectStoreError::NotFound { .. }) => return Ok(observed),
+                    Err(e) => return Err(e.into()),
+                },
+            };
+            Self::check_manifest_size(&observed, expected, actual)?;
         }
+        Ok(observed)
+    }
+
+    async fn verify_finalized_manifest_location_with_tail(
+        &self,
+        base_path: &Path,
+        location: ManifestLocation,
+        object_store: &ObjectStore,
+    ) -> Result<(ManifestLocation, Option<PrefetchedManifestTail>)> {
+        let expected_size = location.size;
+        match read_manifest_suffix(object_store, &location.path).await? {
+            ManifestSuffixRead::Ok { meta, bytes } => {
+                let observed = ManifestLocation {
+                    size: Some(meta.size),
+                    e_tag: meta.e_tag,
+                    last_modified: None,
+                    ..location
+                };
+                if let Some(expected) = expected_size {
+                    Self::check_manifest_size(&observed, expected, meta.size)?;
+                }
+                Ok((
+                    observed,
+                    Some(PrefetchedManifestTail {
+                        bytes,
+                        expected_size,
+                    }),
+                ))
+            }
+            ManifestSuffixRead::NotFound { .. } => {
+                let observed = default_resolve_version(
+                    base_path,
+                    location.version,
+                    object_store.inner.as_ref(),
+                )
+                .await?;
+                if let Some(expected) = expected_size {
+                    let actual = match observed.size {
+                        Some(size) => size,
+                        None => match object_store.inner.head(&observed.path).await {
+                            Ok(meta) => meta.size,
+                            Err(ObjectStoreError::NotFound { .. }) => {
+                                return Ok((observed, None));
+                            }
+                            Err(e) => return Err(e.into()),
+                        },
+                    };
+                    Self::check_manifest_size(&observed, expected, actual)?;
+                }
+                Ok((observed, None))
+            }
+            ManifestSuffixRead::Fallback => {
+                let observed = self
+                    .verify_finalized_manifest_location(
+                        base_path,
+                        location,
+                        object_store.inner.as_ref(),
+                    )
+                    .await?;
+                Ok((observed, None))
+            }
+        }
+    }
+
+    /// Another finalizer may have removed the staged path after the list.
+    /// Use the exact key now registered for that version.
+    async fn refresh_staged_location(
+        &self,
+        base: &Path,
+        version: u64,
+        object_store: &dyn OSObjectStore,
+    ) -> Result<ManifestLocation> {
+        let mut location = self
+            .external_manifest_store
+            .get_manifest_location(base.as_ref(), version)
+            .await?;
+        if location.identity.is_none()
+            && location.path.extension() == Some(MANIFEST_EXTENSION)
+            && let Some(expected) = location.size
+        {
+            match object_store.head(&location.path).await {
+                Ok(meta) => Self::check_manifest_size(&location, expected, meta.size)?,
+                Err(ObjectStoreError::NotFound { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+            // The cache key omits the physical path. Even a live ETag may match
+            // an object at a different key, so read the refreshed path afresh.
+            location.size = None;
+            location.e_tag = None;
+        }
+        Ok(location)
     }
 
     /// Recording the staging path in the external store reserves the version
@@ -708,6 +772,45 @@ impl ExternalManifestCommitHandler {
 
         Ok(location)
     }
+
+    async fn fallback_unboarded_version(
+        &self,
+        base_path: &Path,
+        version: u64,
+        object_store: &dyn OSObjectStore,
+    ) -> Result<ManifestLocation> {
+        let path = default_resolve_version(base_path, version, object_store)
+            .await
+            .map_err(|_| Error::not_found(format!("{}@{}", base_path, version)))?
+            .path;
+        match object_store.head(&path).await {
+            Ok(ObjectMeta { size, e_tag, .. }) => {
+                let res = self
+                    .external_manifest_store
+                    .put_if_not_exists(base_path.as_ref(), version, path.as_ref(), size, None)
+                    .await;
+                if let Err(e) = res {
+                    warn!(
+                        "could not update external manifest store during load, with error: {}",
+                        e
+                    );
+                }
+                let naming_scheme =
+                    ManifestNamingScheme::detect_scheme_staging(path.filename().unwrap());
+                Ok(ManifestLocation {
+                    version,
+                    path,
+                    size: Some(size),
+                    naming_scheme,
+                    e_tag,
+                    identity: None,
+                    last_modified: None,
+                })
+            }
+            Err(ObjectStoreError::NotFound { .. }) => Err(Error::not_found(path.to_string())),
+            Err(e) => Err(e.into()),
+        }
+    }
 }
 
 #[async_trait]
@@ -760,6 +863,17 @@ impl CommitHandler for ExternalManifestCommitHandler {
         base_path: &Path,
         object_store: &ObjectStore,
     ) -> std::result::Result<ManifestLocation, Error> {
+        self.resolve_latest_location_with_tail(base_path, object_store, &|_| false)
+            .await
+            .map(|(location, _)| location)
+    }
+
+    async fn resolve_latest_location_with_tail(
+        &self,
+        base_path: &Path,
+        object_store: &ObjectStore,
+        should_fetch_tail: &(dyn Fn(u64) -> bool + Sync),
+    ) -> Result<(ManifestLocation, Option<PrefetchedManifestTail>)> {
         let location = self
             .external_manifest_store
             .get_latest_manifest_location(base_path.as_ref())
@@ -768,16 +882,28 @@ impl CommitHandler for ExternalManifestCommitHandler {
         match location {
             Some(location) => {
                 if location.identity.is_some() {
-                    return recorded_as_final(location, object_store.inner.as_ref()).await;
+                    return recorded_as_final(location, object_store.inner.as_ref())
+                        .await
+                        .map(|loc| (loc, None));
                 }
                 if location.path.extension() == Some(MANIFEST_EXTENSION) {
+                    if should_fetch_tail(location.version) {
+                        return self
+                            .verify_finalized_manifest_location_with_tail(
+                                base_path,
+                                location,
+                                object_store,
+                            )
+                            .await;
+                    }
                     return self
                         .verify_finalized_manifest_location(
                             base_path,
                             location,
                             object_store.inner.as_ref(),
                         )
-                        .await;
+                        .await
+                        .map(|loc| (loc, None));
                 }
 
                 let ManifestLocation {
@@ -796,12 +922,14 @@ impl CommitHandler for ExternalManifestCommitHandler {
                     match object_store.stat(&path).await {
                         Ok(meta) => meta.size,
                         Err(ObjectStoreError::NotFound { .. }) => {
-                            // there may be other threads that have finished executing finalize_manifest.
-                            let new_location = self
-                                .external_manifest_store
-                                .get_manifest_location(base_path.as_ref(), version)
-                                .await?;
-                            return Ok(new_location);
+                            return self
+                                .refresh_staged_location(
+                                    base_path,
+                                    version,
+                                    object_store.inner.as_ref(),
+                                )
+                                .await
+                                .map(|loc| (loc, None));
                         }
                         Err(e) => return Err(e.into()),
                     }
@@ -818,11 +946,13 @@ impl CommitHandler for ExternalManifestCommitHandler {
                     )
                     .await?;
                 final_location.identity = identity;
-                Ok(final_location)
+                Ok((final_location, None))
             }
             // Dataset not found in the external store, this could be because the dataset did not
             // use external store for commit before. In this case, we search for the latest manifest
-            None => current_manifest_path(object_store, base_path).await,
+            None => current_manifest_path(object_store, base_path)
+                .await
+                .map(|loc| (loc, None)),
         }
     }
 
@@ -841,45 +971,9 @@ impl CommitHandler for ExternalManifestCommitHandler {
             Ok(p) => p,
             // not board external manifest yet, direct to object store
             Err(Error::NotFound { .. }) => {
-                let path = default_resolve_version(base_path, version, object_store)
-                    .await
-                    .map_err(|_| Error::not_found(format!("{}@{}", base_path, version)))?
-                    .path;
-                match object_store.head(&path).await {
-                    Ok(ObjectMeta { size, e_tag, .. }) => {
-                        let res = self
-                            .external_manifest_store
-                            .put_if_not_exists(
-                                base_path.as_ref(),
-                                version,
-                                path.as_ref(),
-                                size,
-                                None,
-                            )
-                            .await;
-                        if let Err(e) = res {
-                            warn!(
-                                "could not update external manifest store during load, with error: {}",
-                                e
-                            );
-                        }
-                        let naming_scheme =
-                            ManifestNamingScheme::detect_scheme_staging(path.filename().unwrap());
-                        return Ok(ManifestLocation {
-                            version,
-                            path,
-                            size: Some(size),
-                            naming_scheme,
-                            e_tag,
-                            identity: None,
-                            last_modified: None,
-                        });
-                    }
-                    Err(ObjectStoreError::NotFound { .. }) => {
-                        return Err(Error::not_found(path.to_string()));
-                    }
-                    Err(e) => return Err(e.into()),
-                }
+                return self
+                    .fallback_unboarded_version(base_path, version, object_store)
+                    .await;
             }
             Err(e) => return Err(e),
         };
@@ -915,6 +1009,71 @@ impl CommitHandler for ExternalManifestCommitHandler {
             .await?;
         final_location.identity = location.identity;
         Ok(final_location)
+    }
+
+    async fn resolve_version_location_with_tail(
+        &self,
+        base_path: &Path,
+        version: u64,
+        object_store: &ObjectStore,
+        fetch_tail: bool,
+    ) -> Result<(ManifestLocation, Option<PrefetchedManifestTail>)> {
+        if !fetch_tail {
+            let location = self
+                .resolve_version_location(base_path, version, &object_store.inner)
+                .await?;
+            return Ok((location, None));
+        }
+
+        let location_res = self
+            .external_manifest_store
+            .get_manifest_location(base_path.as_ref(), version)
+            .await;
+
+        let location = match location_res {
+            Ok(p) => p,
+            Err(Error::NotFound { .. }) => {
+                let location = self
+                    .fallback_unboarded_version(base_path, version, &object_store.inner)
+                    .await?;
+                return Ok((location, None));
+            }
+            Err(e) => return Err(e),
+        };
+
+        if location.identity.is_some() {
+            return recorded_as_final(location, object_store.inner.as_ref())
+                .await
+                .map(|loc| (loc, None));
+        }
+        if location.path.extension() == Some(MANIFEST_EXTENSION) {
+            return self
+                .verify_finalized_manifest_location_with_tail(base_path, location, object_store)
+                .await;
+        }
+
+        let naming_scheme =
+            ManifestNamingScheme::detect_scheme_staging(location.path.filename().unwrap());
+
+        let size = if let Some(size) = location.size {
+            size
+        } else {
+            let meta = object_store.inner.head(&location.path).await?;
+            meta.size
+        };
+
+        let mut final_location = self
+            .finalize_manifest(
+                base_path,
+                &location.path,
+                version,
+                size,
+                &object_store.inner,
+                naming_scheme,
+            )
+            .await?;
+        final_location.identity = location.identity;
+        Ok((final_location, None))
     }
 
     async fn resolve_identity(

@@ -80,6 +80,28 @@ fn test_json_path() {
     }
 }
 
+#[test]
+fn test_json_path_display_round_trip() {
+    // A name or string literal that contains a raw-name delimiter must render
+    // in the quoted form; written verbatim it parses to a different path, or
+    // fails to parse.
+    let cases = [
+        r#"$."a.b""#,
+        r#"$."st\"ore"."b""#,
+        r#"$["a\"b"]"#,
+        r#"$.x?(@.y == "a\"b")"#,
+    ];
+    for case in cases {
+        let json_path = parse_json_path(case.as_bytes()).unwrap();
+        let text = json_path.to_string();
+        assert_eq!(
+            parse_json_path(text.as_bytes()),
+            Ok(json_path),
+            "{case} rendered as {text}"
+        );
+    }
+}
+
 #[rstest]
 #[case::decimal("0.9", Number::Float64(0.9))]
 #[case::large_decimal("1234.5", Number::Float64(1234.5))]
@@ -151,4 +173,32 @@ fn test_json_path_error() {
         let res = parse_json_path(case.as_bytes());
         assert_eq!(res, Err(Error::InvalidJsonPath), "{case}");
     }
+}
+
+/// A braced escape has no fixed width. Scanning it to its `}` keeps the walk
+/// from stepping over the closing quote of the literal, which used to slice
+/// past the end of the input.
+#[test]
+fn test_braced_escape_in_a_quoted_name() {
+    let json_path = parse_json_path(br#"$."\u{41}".x"#).unwrap();
+    assert_eq!(json_path.paths.len(), 3);
+    assert_eq!(json_path.paths[0], Path::Root);
+    assert_eq!(
+        json_path.paths[1],
+        Path::DotField(std::borrow::Cow::Borrowed("A"))
+    );
+    assert_eq!(
+        json_path.paths[2],
+        Path::DotField(std::borrow::Cow::Borrowed("x"))
+    );
+
+    // The same escape at the end of the input, and one with no closing quote
+    // at all: neither may panic.
+    assert!(parse_json_path(br#"$."\u{41}""#).is_ok());
+    assert_eq!(
+        parse_json_path(br#"$."\u{41}"#),
+        Err(Error::InvalidJsonPath)
+    );
+    // An unquoted name with no closing quote takes the same guard.
+    assert_eq!(parse_json_path(br#"$."abc"#), Err(Error::InvalidJsonPath));
 }

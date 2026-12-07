@@ -3,7 +3,8 @@
 
 use arrow_schema::Schema as ArrowSchema;
 use futures::StreamExt;
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{Field, Schema};
+use lance_core::memory::{ObservedOperation, OperationScope};
 use lance_core::{Error, Result};
 use lance_file::version::{ConcreteFileVersion, stable_file_version};
 use lance_file::versions::v1::writer::FileWriter as V1FileWriter;
@@ -16,11 +17,13 @@ use std::borrow::Cow;
 use uuid::Uuid;
 
 use crate::paths::DATA_DIR;
-use crate::write::schema::promote_legacy_blob_schema;
+use crate::write::representation::TableRepresentation;
+use crate::write::schema::validate_decimal32_and_decimal64;
 use crate::write::{
     SeedCollector, WriteMode, WriteParams, WriterOptions, blob_v2_external_base_resolver,
-    open_writer, validate_and_resolve_target_bases_with_primary, validate_row_limits,
-    write_fragments_direct, writes_blob_v2,
+    blob_write_comparison_schemas, open_writer, promote_legacy_blob_schema,
+    validate_and_resolve_target_bases_with_primary, validate_row_limits, write_fragments_direct,
+    writes_blob_v2,
 };
 use crate::{Table, TableBuilder};
 
@@ -76,6 +79,25 @@ fn promote_legacy_blobs(version: ConcreteFileVersion, schema: Schema) -> Result<
     }
 }
 
+// Blob promotion replaces a field's type with a struct. Require a Blob on
+// both sides before accepting that change, even when another field legitimately
+// needs Blob list normalization.
+fn can_promote_matched_blobs(actual: &Field, expected: &Field) -> bool {
+    let actual_is_blob = actual.is_blob();
+    let expected_is_blob = expected.is_blob();
+    if actual_is_blob && expected_is_blob {
+        return true;
+    }
+    if (actual_is_blob && !actual.is_blob_v2()) || (expected_is_blob && !expected.is_blob_v2()) {
+        return false;
+    }
+    actual
+        .children
+        .iter()
+        .zip(&expected.children)
+        .all(|(actual, expected)| can_promote_matched_blobs(actual, expected))
+}
+
 /// Builder for writing a new fragment.
 ///
 /// This builder can be re-used to write multiple fragments.
@@ -118,6 +140,8 @@ impl<'a> FragmentCreateBuilder<'a> {
         source: impl StreamingWriteSource,
         id: Option<u64>,
     ) -> Result<Fragment> {
+        let scope = OperationScope::start(ObservedOperation::Write, || None)?;
+        let stage = scope.stages().start("write_fragments");
         let (stream, schema) = self.get_stream_and_schema(source).await?;
         let version = self
             .write_params
@@ -127,11 +151,16 @@ impl<'a> FragmentCreateBuilder<'a> {
             validate_row_limits(version, params)?;
         }
         let id = id.unwrap_or_default();
-        if version == ConcreteFileVersion::V1 {
+        // The legacy writer below is opened directly, not through `open_writer`.
+        validate_decimal32_and_decimal64(&schema, version)?;
+        let fragment = if version == ConcreteFileVersion::V1 {
             self.write_v1_impl(stream, schema, id).await
         } else {
             Box::pin(self.write_current_impl(version, stream, schema, id)).await
-        }
+        }?;
+        stage.complete();
+        scope.finish();
+        Ok(fragment)
     }
 
     /// Write multi fragment which separated by max_rows_per_file.
@@ -139,8 +168,13 @@ impl<'a> FragmentCreateBuilder<'a> {
         &self,
         source: impl StreamingWriteSource,
     ) -> Result<Vec<Fragment>> {
+        let scope = OperationScope::start(ObservedOperation::Write, || None)?;
+        let stage = scope.stages().start("write_fragments");
         let (stream, schema) = self.get_stream_and_schema(source).await?;
-        self.write_fragments_v2_impl(stream, schema).await
+        let fragments = self.write_fragments_v2_impl(stream, schema).await?;
+        stage.complete();
+        scope.finish();
+        Ok(fragments)
     }
 
     async fn write_current_impl(
@@ -153,7 +187,7 @@ impl<'a> FragmentCreateBuilder<'a> {
         let params = self.write_params.map(Cow::Borrowed).unwrap_or_default();
         let progress = params.progress.as_ref();
 
-        Self::validate_schema(&schema, stream.schema().as_ref())?;
+        Self::validate_schema(&schema, stream.schema().as_ref(), version)?;
         let schema = promote_legacy_blobs(version, schema)?;
 
         let (object_store, base_path) = ObjectStore::from_uri_and_params(
@@ -212,9 +246,8 @@ impl<'a> FragmentCreateBuilder<'a> {
     ) -> Result<Vec<Fragment>> {
         let mut params = self.write_params.cloned().unwrap_or_default();
 
-        Self::validate_schema(&schema, stream.schema().as_ref())?;
-
         let version = params.storage_version_or_default();
+        Self::validate_schema(&schema, stream.schema().as_ref(), version)?;
         let schema = promote_legacy_blobs(version, schema)?;
         let needs_existing_dataset = params.target_base_names_or_paths.is_some()
             || params.target_bases.is_some()
@@ -274,7 +307,7 @@ impl<'a> FragmentCreateBuilder<'a> {
         let params = self.write_params.map(Cow::Borrowed).unwrap_or_default();
         let progress = params.progress.as_ref();
 
-        Self::validate_schema(&schema, stream.schema().as_ref())?;
+        Self::validate_schema(&schema, stream.schema().as_ref(), ConcreteFileVersion::V1)?;
 
         let (object_store, base_path) = ObjectStore::from_uri_and_params(
             params.store_registry(),
@@ -324,10 +357,30 @@ impl<'a> FragmentCreateBuilder<'a> {
             None
         };
         let (stream, schema) = match schema {
-            Some(schema) => (source.into_stream(), schema),
+            Some(schema) => (
+                self.convert_to_table_representation(source.into_stream(), &schema),
+                schema,
+            ),
             None => source.into_stream_and_schema().await?,
         };
         Ok((stream, schema))
+    }
+
+    /// Convert string and binary columns to the representations of the
+    /// table schema the fragment is written with, as dataset appends do.
+    fn convert_to_table_representation(
+        &self,
+        stream: SendableRecordBatchStream,
+        schema: &Schema,
+    ) -> SendableRecordBatchStream {
+        let version = self
+            .write_params
+            .map(|params| params.storage_version_or_default())
+            .unwrap_or_else(stable_file_version);
+        match TableRepresentation::try_new(stream.schema().as_ref(), schema, version) {
+            Some(representation) => representation.convert_stream(stream),
+            None => stream,
+        }
     }
 
     async fn existing_dataset_schema(&self) -> Result<Option<Schema>> {
@@ -370,13 +423,30 @@ impl<'a> FragmentCreateBuilder<'a> {
         builder.load().await
     }
 
-    fn validate_schema(expected: &Schema, actual: &ArrowSchema) -> Result<()> {
+    fn validate_schema(
+        expected: &Schema,
+        actual: &ArrowSchema,
+        version: ConcreteFileVersion,
+    ) -> Result<()> {
         if actual.fields().is_empty() {
             return Err(Error::invalid_input("Cannot write with an empty schema."));
         }
         let actual_lance = Schema::try_from(actual)?;
-        actual_lance.check_compatible(expected, &Default::default())?;
-
-        Ok(())
+        actual_lance
+            .check_compatible(expected, &Default::default())
+            .or_else(|error| {
+                if !writes_blob_v2(version)
+                    || !actual_lance
+                        .fields
+                        .iter()
+                        .zip(&expected.fields)
+                        .all(|(actual, expected)| can_promote_matched_blobs(actual, expected))
+                {
+                    return Err(error);
+                }
+                let (actual, expected) =
+                    blob_write_comparison_schemas(&actual_lance, expected, version)?;
+                actual.check_compatible(&expected, &Default::default())
+            })
     }
 }

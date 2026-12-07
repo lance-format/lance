@@ -3,7 +3,7 @@
 
 use super::{BlockingDataset, NATIVE_DATASET, clone_dataset};
 use crate::block_on;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
 use crate::traits::{FromJString, IntoJava};
 use crate::utils::{to_java_map, to_rust_map};
@@ -182,6 +182,34 @@ fn inner_restore(env: &mut JNIEnv, java_dataset: JObject) -> Result<()> {
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeRestoreFrom(
+    mut env: JNIEnv,
+    java_dataset: JObject,
+    expected_latest_version: jlong,
+) {
+    ok_or_throw_without_return!(
+        env,
+        inner_restore_from(&mut env, java_dataset, expected_latest_version)
+    )
+}
+
+fn inner_restore_from(
+    env: &mut JNIEnv,
+    java_dataset: JObject,
+    expected_latest_version: jlong,
+) -> Result<()> {
+    let expected_latest_version = u64::try_from(expected_latest_version).map_err(|_| {
+        Error::input_error(format!(
+            "expected_latest_version must be non-negative, got {expected_latest_version}"
+        ))
+    })?;
+    let mut dataset_guard =
+        unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
+    block_on(dataset_guard.inner.restore_from(expected_latest_version))?;
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_lance_Dataset_nativeShallowClone<'local>(
     mut env: JNIEnv<'local>,
     java_dataset: JObject,
@@ -220,6 +248,46 @@ fn inner_shallow_clone<'local>(
             storage_opts,
         ))?
     };
+
+    BlockingDataset { inner: new_ds }.into_java(env)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeDeepClone<'local>(
+    mut env: JNIEnv<'local>,
+    java_dataset: JObject,
+    target_path: JString,
+    reference: JObject,
+    storage_options: JObject,
+) -> JObject<'local> {
+    ok_or_throw!(
+        env,
+        inner_deep_clone(
+            &mut env,
+            java_dataset,
+            target_path,
+            reference,
+            storage_options
+        )
+    )
+}
+
+fn inner_deep_clone<'local>(
+    env: &mut JNIEnv<'local>,
+    java_dataset: JObject,
+    target_path: JString,
+    jref: JObject,
+    storage_options: JObject,
+) -> Result<JObject<'local>> {
+    let target_path_str = target_path.extract(env)?;
+    let reference = transform_jref_to_ref(jref, env)?;
+    let storage_opts = transform_jstorage_options(storage_options, env)?;
+    let mut dataset = clone_dataset(env, &java_dataset)?;
+    let new_ds = block_on(
+        dataset
+            .inner
+            .deep_clone(&target_path_str, reference, storage_opts),
+    )?;
 
     BlockingDataset { inner: new_ds }.into_java(env)
 }

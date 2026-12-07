@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
-from typing import Literal, Optional, TypedDict
+from typing import Literal, NamedTuple, Optional, TypedDict
 
 # Re-exported from native module. See src/dataset/optimize.rs and
 # src/dataset/optimize_indices.rs for implementation.
@@ -16,7 +16,37 @@ from .lance import OptimizeIndices as OptimizeIndices
 from .lance import OptimizeIndicesPlan as OptimizeIndicesPlan
 from .lance import RewriteResult as RewriteResult
 
-# from .lance import CompactionPlan as CompactionPlan
+
+class CompactionPhaseOutcome(NamedTuple):
+    """Publication evidence for one data phase of this commit invocation."""
+
+    status: Literal["not_published", "unknown", "published"]
+    version: Optional[int]
+    metrics: Optional[CompactionMetrics]
+
+
+class CompactionCommitError(OSError):
+    """A distributed commit failed. Published phases carry a version and metrics.
+
+    Inspect ``rewrite`` and ``repack`` to report completed work. An unknown phase
+    may have published even if the caller's dataset has not advanced. Reopen
+    the dataset and plan fresh work after a conflict. The original exception
+    is available as ``__cause__``.
+    """
+
+    def __init__(
+        self,
+        cause: OSError,
+        rewrite: CompactionPhaseOutcome,
+        repack: CompactionPhaseOutcome,
+    ) -> None:
+        super().__init__(str(cause))
+        self.__cause__ = cause
+        self.rewrite = rewrite
+        self.repack = repack
+
+    def __reduce__(self):
+        return type(self), (self.__cause__, self.rewrite, self.repack)
 
 
 class CompactionOptions(TypedDict, total=False):
@@ -82,8 +112,10 @@ class CompactionOptions(TypedDict, total=False):
     io_buffer_size: Optional[int]
     """
     The number of bytes to allow to queue up in the I/O buffer when scanning
-    input fragments.  Increasing this can avoid a deadlock that occurs when a
-    single batch of data is larger than the I/O buffer size.
+    input fragments.  Column repacks read with it too; binary-copy rewrites do
+    not (see ``binary_copy_read_batch_bytes``).  Increasing this can avoid a
+    deadlock that occurs when a single batch of data is larger than the I/O
+    buffer size.
 
     The default will use the same default from ``scanner``.
     """

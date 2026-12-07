@@ -24,6 +24,7 @@ class IndexFile:
 
     path: str
     size_bytes: int
+    file_metadata_size_bytes: Optional[int] = None
 
 
 @dataclass

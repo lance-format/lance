@@ -99,6 +99,17 @@ pub trait IvfSubIndex: Send + Sync + Debug + DeepSizeOf {
         query_params_from_processed(query, query_key, dist_q_c)
     }
 
+    /// Resolve search parameters against the loaded partition. Sub-indices with
+    /// partition-independent settings share the ordinary query conversion.
+    fn partition_query_params(
+        &self,
+        query: &Query,
+        query_key: &ArrayRef,
+        dist_q_c: f32,
+    ) -> Self::QueryParams {
+        Self::query_params(query, query_key, dist_q_c)
+    }
+
     /// Search the sub index for nearest neighbors.
     /// # Arguments:
     /// * `query` - The query vector
@@ -132,8 +143,9 @@ pub trait IvfSubIndex: Send + Sync + Debug + DeepSizeOf {
     }
 
     /// Search the sub-index while preserving each result's partition-local
-    /// storage offset. Implementations that cannot expose stable offsets return
-    /// [`Error::NotSupported`].
+    /// offset in the supplied storage, after any graph realignment. Use the
+    /// same partition view when scoring the offsets. Implementations without
+    /// candidate identities return [`Error::NotSupported`].
     #[allow(clippy::too_many_arguments)]
     fn search_with_candidates_with_scratch(
         &self,
@@ -155,6 +167,15 @@ pub trait IvfSubIndex: Send + Sync + Debug + DeepSizeOf {
     /// Return true if this sub-index can accumulate candidates into a caller-owned heap.
     fn supports_global_topk_heap() -> bool {
         false
+    }
+
+    /// Construct an empty sub-index directly without reading or materializing a
+    /// sub-index batch when the sub-index carries no per-partition state (e.g. `FlatIndex`).
+    fn try_load_empty() -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
     }
 
     /// Search this partition and accumulate candidates into a caller-owned top-k heap.
@@ -287,6 +308,7 @@ mod tests {
             query_parallelism: 0,
             dist_q_c: 0.0,
             approx_mode: ApproxMode::Normal,
+            segment_ef: Default::default(),
             rq_graph_scoring: Default::default(),
         };
 

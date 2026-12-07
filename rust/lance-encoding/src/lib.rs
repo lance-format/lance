@@ -32,6 +32,18 @@ pub mod utils;
 #[cfg(not(target_endian = "little"))]
 compile_error!("Lance encodings only support little-endian systems.");
 
+/// Result of attempting to fulfill an I/O request synchronously via
+/// [`EncodingsIo::submit_request_or_sync`].
+pub enum SubmittedIoRequest {
+    /// Every range was served synchronously. The optional guard holds any
+    /// scheduler backpressure reservation and must stay alive until the
+    /// returned bytes are consumed or cancelled.
+    Ready(Result<Vec<Bytes>>, Option<Arc<dyn Send + Sync>>),
+    /// At least one range could not be served synchronously (or backpressure
+    /// prevented synchronous admission).
+    Pending(BoxFuture<'static, Result<Vec<Bytes>>>),
+}
+
 /// A trait for an I/O service
 ///
 /// This represents the I/O API that the encoders and decoders need in order to operate.
@@ -62,6 +74,14 @@ pub trait EncodingsIo: std::fmt::Debug + Send + Sync {
         range: Vec<Range<u64>>,
         priority: u64,
     ) -> BoxFuture<'static, Result<Vec<Bytes>>>;
+
+    /// Attempt to fulfill an I/O request synchronously without entering the
+    /// async scheduler or allocating a future, falling back to asynchronous
+    /// submission when any range misses or backpressure prevents synchronous
+    /// admission.
+    fn submit_request_or_sync(&self, ranges: Vec<Range<u64>>, priority: u64) -> SubmittedIoRequest {
+        SubmittedIoRequest::Pending(self.submit_request(ranges, priority))
+    }
 
     /// Submit an I/O request with a single range
     ///
@@ -117,6 +137,21 @@ pub trait EncodingsIo: std::fmt::Debug + Send + Sync {
         None
     }
 
+    /// Returns a version of this I/O service that turns the ranges of each
+    /// request into the reads `planner` plans, in place of its own coalescing
+    /// rule. Every range still receives exactly its bytes, so decoded data is
+    /// unchanged; only the number and size of the reads differ.
+    ///
+    /// Returns `None` if this implementation does not coalesce requests (e.g.
+    /// in-memory or test schedulers), in which case the caller should fall
+    /// back to using self.
+    fn with_request_planner(
+        &self,
+        _planner: Arc<lance_core::utils::request_planner::RequestPlanner>,
+    ) -> Option<Arc<dyn EncodingsIo>> {
+        None
+    }
+
     /// How many bytes the scan behind this I/O service reads ahead of the
     /// decoder before it waits for the decoder to consume them (the scan's
     /// `io_buffer_size`): `Some(0)` if it never waits, and `None` if this
@@ -145,6 +180,20 @@ impl BufferScheduler {
 }
 
 impl EncodingsIo for BufferScheduler {
+    fn submit_request_or_sync(
+        &self,
+        ranges: Vec<Range<u64>>,
+        _priority: u64,
+    ) -> SubmittedIoRequest {
+        SubmittedIoRequest::Ready(
+            Ok(ranges
+                .into_iter()
+                .map(|range| self.satisfy_request(range))
+                .collect()),
+            None,
+        )
+    }
+
     fn submit_request(
         &self,
         ranges: Vec<Range<u64>>,

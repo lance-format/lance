@@ -11,12 +11,14 @@
 //! metadata it stamps, the validation that runs before it.
 
 use crate::feature_flags::{
-    FLAG_COVERED_INDEX_METADATA, FLAG_FRAGMENT_REUSE_INDEX, FLAG_INDEPENDENT_COVERING_FIELDS,
-    FLAG_MANAGED_BLOBS, FLAG_NON_REUSABLE_FIELD_IDS, FLAG_STABLE_ROW_IDS,
-    ZONE_WRITE_SEEDS_VERSION_KEY, apply_feature_flags, apply_index_object_metadata_flag,
-    apply_row_addr_index_feature_flag, apply_zone_write_seeds_version_config,
-    ensure_can_read_manifest, ensure_can_write_manifest, inherit_sticky_feature_flags,
-    managed_blobs_enabled, validate_auto_cleanup_config, validate_non_reusable_field_id_flags,
+    AUTO_CLEANUP_INTERVAL_KEY, FLAG_COVERED_INDEX_METADATA, FLAG_FRAGMENT_REUSE_INDEX,
+    FLAG_INDEPENDENT_COVERING_FIELDS, FLAG_MANAGED_BLOBS, FLAG_NON_REUSABLE_FIELD_IDS,
+    FLAG_STABLE_ROW_IDS, ZONE_WRITE_SEEDS_CONFIG_PREFIX, ZONE_WRITE_SEEDS_VERSION_KEY,
+    apply_feature_flags, apply_index_object_metadata_flag, apply_row_addr_index_feature_flag,
+    apply_zone_write_seeds_version_config, ensure_can_read_manifest, ensure_can_write_manifest,
+    inherit_sticky_feature_flags, managed_blobs_enabled, settings_with_prefix,
+    validate_auto_cleanup_config, validate_non_reusable_field_id_flags,
+    validate_written_auto_cleanup_interval, validate_zone_write_seeds_config,
 };
 use crate::format::clustering::{ChangedReferences, validate_clustering_of};
 
@@ -52,7 +54,9 @@ use crate::transaction::UpdateMode::{RewriteColumns, RewriteRows};
 use crate::transaction::prepare::{FragReuseUpdate, PreparedIndices};
 use crate::transaction::row_version::resolve_update_version_metadata;
 use crate::transaction::update_map::apply_update_map;
-use crate::transaction::validate::merge_fragment_physically_rewritten;
+use crate::transaction::validate::{
+    check_field_decoding_unchanged, merge_fragment_physically_rewritten,
+};
 use crate::transaction::{
     CoverageIdentity, DataReplacementGroup, LogicalIndexSegments, Operation, ReadVersionState,
     RewriteGroup, Transaction, UpdatedFragmentOffsets,
@@ -316,7 +320,7 @@ impl Transaction {
         ensure_can_read_manifest(&manifest)?;
         ensure_can_write_manifest(&manifest)?;
         manifest.set_timestamp(config.timestamp_nanos().unwrap_or(0));
-        manifest.transaction_file = Some(tx_path.to_string());
+        manifest.transaction_file = (!tx_path.is_empty()).then(|| tx_path.to_string());
         let indices = read_manifest_indexes(object_store, &location, &manifest).await?;
         validate_flags(&manifest, &indices)?;
         Self::refuse_mem_wal_restore(
@@ -1935,11 +1939,16 @@ impl Transaction {
             inherit_sticky_feature_flags(&mut manifest, current_manifest)?;
         }
 
+        // Refusing a field metadata update that changes how a field decodes
+        // waits for the blob nesting check, which has the more specific error.
+        let mut decoding_check = Ok(());
+        let mut auto_cleanup_interval_written = false;
         match &self.operation {
             Operation::Overwrite {
                 config_upsert_values: Some(tm),
                 ..
             } => {
+                auto_cleanup_interval_written = tm.contains_key(AUTO_CLEANUP_INTERVAL_KEY);
                 manifest.config_mut().extend(tm.clone());
             }
             Operation::UpdateConfig {
@@ -1980,6 +1989,10 @@ impl Transaction {
                     }
                 }
                 if let Some(config_updates) = config_updates {
+                    auto_cleanup_interval_written = config_updates
+                        .update_entries
+                        .iter()
+                        .any(|entry| entry.key == AUTO_CLEANUP_INTERVAL_KEY);
                     let mut config = manifest.config.clone();
                     apply_update_map(&mut config, config_updates);
                     manifest.config = config;
@@ -2026,6 +2039,8 @@ impl Transaction {
                         .iter()
                         .any(|entry| entry.key == LANCE_UNENFORCED_CLUSTERING_KEY_POSITION)
                 });
+                let schema_before_field_updates =
+                    (!field_metadata_updates.is_empty()).then(|| manifest.schema.clone());
                 for (field_id, field_metadata_update) in field_metadata_updates {
                     if let Some(field) = manifest.schema.field_by_id_mut(*field_id) {
                         apply_update_map(&mut field.metadata, field_metadata_update);
@@ -2052,6 +2067,9 @@ impl Transaction {
                             format!("Field with id {} does not exist", field_id).into(),
                         ));
                     }
+                }
+                if let Some(before) = &schema_before_field_updates {
+                    decoding_check = check_field_decoding_unchanged(before, &manifest.schema);
                 }
                 let primary_key_after: Vec<i32> = manifest
                     .schema
@@ -2113,10 +2131,20 @@ impl Transaction {
             &manifest,
             current_manifest.filter(|_| !matches!(self.operation, Operation::Overwrite { .. })),
         )?;
+        decoding_check?;
 
         if changes_auto_cleanup_config(&self.operation) {
             validate_auto_cleanup_config(&manifest)?;
         }
+        let previous_zone_write_seeds = current_manifest
+            .map(|m| settings_with_prefix(&m.config, ZONE_WRITE_SEEDS_CONFIG_PREFIX))
+            .unwrap_or_default();
+        if previous_zone_write_seeds
+            != settings_with_prefix(&manifest.config, ZONE_WRITE_SEEDS_CONFIG_PREFIX)
+        {
+            validate_zone_write_seeds_config(&manifest)?;
+        }
+        validate_written_auto_cleanup_interval(&manifest, auto_cleanup_interval_written)?;
 
         apply_range_segments(&mut manifest, current_manifest)?;
 
@@ -2163,7 +2191,8 @@ impl Transaction {
             manifest.max_fragment_id = Some(manifest.max_fragment_id.unwrap_or(0) + num_fragments);
         }
 
-        manifest.transaction_file = Some(transaction_file_path.to_string());
+        manifest.transaction_file =
+            (!transaction_file_path.is_empty()).then(|| transaction_file_path.to_string());
 
         if let Some(next_row_id) = next_row_id {
             manifest.next_row_id = next_row_id;
@@ -4296,6 +4325,131 @@ mod tests {
             activated.writer_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS,
             0
         );
+    }
+
+    #[test]
+    fn zone_write_seeds_settings_invalid_before_the_commit_do_not_block_it() {
+        let mut manifest = sample_manifest();
+        manifest.config.insert(
+            crate::feature_flags::ZONE_WRITE_SEEDS_ENABLED_KEY.into(),
+            "yes".into(),
+        );
+        assert!(validate_zone_write_seeds_config(&manifest).is_err());
+        let transaction = Transaction::new(
+            manifest.version,
+            Operation::UpdateConfig {
+                config_updates: Some(crate::transaction::UpdateMap {
+                    update_entries: vec![crate::transaction::update_map::UpdateMapEntry {
+                        key: "unrelated".into(),
+                        value: Some("1".into()),
+                    }],
+                    replace: false,
+                }),
+                table_metadata_updates: None,
+                schema_metadata_updates: None,
+                field_metadata_updates: HashMap::new(),
+            },
+            None,
+        );
+
+        transaction
+            .build_manifest(Some(&manifest), vec![], "txn", &default_build_config())
+            .unwrap();
+    }
+
+    #[test]
+    fn zone_write_seeds_settings_rewritten_unchanged_do_not_block_the_commit() {
+        let mut manifest = sample_manifest();
+        manifest.config.insert(
+            crate::feature_flags::ZONE_WRITE_SEEDS_ENABLED_KEY.into(),
+            "yes".into(),
+        );
+        let make_update = |key: &str, value: &str| {
+            Transaction::new(
+                manifest.version,
+                Operation::UpdateConfig {
+                    config_updates: Some(crate::transaction::UpdateMap {
+                        update_entries: vec![crate::transaction::update_map::UpdateMapEntry {
+                            key: key.into(),
+                            value: Some(value.into()),
+                        }],
+                        replace: false,
+                    }),
+                    table_metadata_updates: None,
+                    schema_metadata_updates: None,
+                    field_metadata_updates: HashMap::new(),
+                },
+                None,
+            )
+        };
+
+        make_update(crate::feature_flags::ZONE_WRITE_SEEDS_ENABLED_KEY, "yes")
+            .build_manifest(Some(&manifest), vec![], "txn", &default_build_config())
+            .unwrap();
+
+        let error = make_update(
+            crate::feature_flags::ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY,
+            "8",
+        )
+        .build_manifest(Some(&manifest), vec![], "txn", &default_build_config())
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(crate::feature_flags::ZONE_WRITE_SEEDS_ENABLED_KEY),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn zone_write_seeds_enabled_config_does_not_activate_flag() {
+        let manifest = sample_manifest();
+        let transaction = Transaction::new(
+            manifest.version,
+            Operation::UpdateConfig {
+                config_updates: Some(crate::transaction::UpdateMap {
+                    update_entries: vec![crate::transaction::update_map::UpdateMapEntry {
+                        key: crate::feature_flags::ZONE_WRITE_SEEDS_ENABLED_KEY.into(),
+                        value: Some("true".into()),
+                    }],
+                    replace: false,
+                }),
+                table_metadata_updates: None,
+                schema_metadata_updates: None,
+                field_metadata_updates: HashMap::new(),
+            },
+            None,
+        );
+
+        let (enabled, _) = transaction
+            .build_manifest(Some(&manifest), vec![], "txn", &default_build_config())
+            .unwrap();
+        assert!(!enabled.has_zone_write_seeds());
+        assert_eq!(enabled.reader_feature_flags & FLAG_ZONE_WRITE_SEEDS, 0);
+        assert_eq!(enabled.writer_feature_flags & FLAG_ZONE_WRITE_SEEDS, 0);
+    }
+
+    #[test]
+    fn overwrite_rejects_an_invalid_auto_cleanup_interval_upsert() {
+        let manifest = sample_manifest();
+        let transaction = Transaction::new(
+            manifest.version,
+            Operation::Overwrite {
+                fragments: vec![Fragment::new(0)],
+                schema: manifest.schema.clone(),
+                config_upsert_values: Some(HashMap::from([(
+                    AUTO_CLEANUP_INTERVAL_KEY.into(),
+                    "invalid".into(),
+                )])),
+                initial_bases: None,
+            },
+            None,
+        );
+        let error = transaction
+            .build_manifest(Some(&manifest), vec![], "txn", &default_build_config())
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains(AUTO_CLEANUP_INTERVAL_KEY));
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use lance_core::Result;
-use lance_select::{RowAddrMask, RowAddrTreeMap};
+use lance_select::{PreparedRowAddrMask, RowAddrMask, RowAddrTreeMap};
 
 /// A trait to be implemented by anything supplying a prefilter row addr mask
 ///
@@ -73,6 +73,45 @@ pub trait PreFilter: Send + Sync {
         false
     }
 
+    /// Optional exact membership view of this query's immutable final mask.
+    /// Call after [`Self::wait_for_ready`]. Custom filters retain the original path.
+    ///
+    /// ```
+    /// # use lance_index::prefilter::PreFilter;
+    /// # async fn example(filter: &dyn PreFilter) -> lance_core::Result<()> {
+    /// filter.wait_for_ready().await?;
+    /// if let Some(view) = filter.prepared_mask() { let _ = view.selected(1); }
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn prepared_mask(&self) -> Option<Arc<PreparedRowAddrMask>> {
+        None
+    }
+
+    /// Whether [`Self::filter_row_ids`] and [`Self::filter_row_offsets_into`]
+    /// both select exactly the members of [`Self::mask`].
+    ///
+    /// Call after [`Self::wait_for_ready`]. Both methods must preserve the input
+    /// order and duplicate rows without applying additional restrictions.
+    /// The default keeps the existing selection methods for custom filters and
+    /// ownership wrappers that have not established this equivalence.
+    ///
+    /// ```
+    /// # use lance_index::prefilter::PreFilter;
+    /// # async fn example(filter: &dyn PreFilter) -> lance_core::Result<()> {
+    /// filter.wait_for_ready().await?;
+    /// if filter.is_mask_equivalent() {
+    ///     let rows = [1_u64, 1, 5];
+    ///     assert_eq!(filter.mask().selected_indices(rows.iter()),
+    ///         filter.filter_row_ids(Box::new(rows.iter())));
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn is_mask_equivalent(&self) -> bool {
+        false
+    }
+
     /// Whether the mask carries no query filter, only deleted rows and index
     /// coverage. Such a mask passes nearly every row, so a search can check it
     /// on its candidates instead of on every row of a partition.
@@ -87,6 +126,14 @@ pub trait PreFilter: Send + Sync {
     ///
     /// This method must be called after `wait_for_ready`
     fn filter_row_ids<'a>(&self, row_ids: Box<dyn Iterator<Item = &'a u64> + 'a>) -> Vec<u64>;
+
+    /// Fill `out` with selected offsets, clearing its previous contents.
+    ///
+    /// Call after [`Self::wait_for_ready`] with fewer than `u32::MAX` rows.
+    /// Implementations can reuse query-local lookup state across partitions.
+    fn filter_row_offsets_into(&self, row_ids: &[u64], out: &mut Vec<u32>) {
+        self.mask().selected_offsets_into(row_ids.iter(), out);
+    }
 }
 
 /// Estimates the share of a partition's `len` rows that `mask` blocks from
