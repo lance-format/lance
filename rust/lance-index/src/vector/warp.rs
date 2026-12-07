@@ -13,12 +13,13 @@
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
-use std::ops::{Bound, RangeBounds};
+use std::ops::{Bound, Range, RangeBounds};
 use std::sync::Arc;
 
 use arrow::compute::cast;
 use arrow_array::{Array, FixedSizeListArray, cast::AsArray, types::Float32Type};
 use arrow_schema::DataType;
+use hashbrown::HashMap;
 use lance_core::{Error, Result};
 use lance_linalg::distance::dot_f32;
 
@@ -496,6 +497,490 @@ pub fn merge_top_k(tops: impl IntoIterator<Item = Vec<(u64, f32)>>, k: usize) ->
     merged
 }
 
+/// Bit width of each cache-resident document-ID bucket (`W = 16,384` rows).
+///
+/// With a 12-byte [`ReductionSlot`], one bucket's state array is `192 KiB`,
+/// fitting inside a core's private L2 cache on both x86-64 and ARM64 CPUs.
+const BUCKET_BITS: u32 = 14;
+const BUCKET_WIDTH: usize = 1 << BUCKET_BITS;
+const BUCKET_MASK: u64 = (BUCKET_WIDTH as u64) - 1;
+/// Sentinel `last_token` marking an untouched slot in the current bucket.
+const UNTOUCHED_TOKEN: u32 = u32::MAX;
+/// Require at least this many scored entries per 16-byte slice descriptor on
+/// average before using partitioned reduction; sparser strides fall back to
+/// sorted-list merging.
+const MIN_ENTRIES_PER_DESCRIPTOR: usize = 4;
+/// Base cap on distinct buckets tracked during streaming discovery before
+/// scaling with `total_entries / 8`.
+const MAX_BASE_BUCKETS: usize = 65_536;
+
+/// One contiguous slice of a query token's stride belonging to a single
+/// `row_id >> BUCKET_BITS` bucket.
+#[derive(Debug, Clone, Copy)]
+struct BucketSlice {
+    token: u32,
+    stride_idx: u32,
+    start: u32,
+    end: u32,
+}
+
+/// Per-document state inside one cache-resident bucket (`12` bytes).
+#[derive(Clone, Copy)]
+struct ReductionSlot {
+    /// Most recent query token that observed this row, or [`UNTOUCHED_TOKEN`].
+    last_token: u32,
+    /// Highest similarity observed for `last_token`.
+    max_sim: f32,
+    /// Exact left-to-right `f32` sum of query tokens `0..last_token`.
+    sum: f32,
+}
+
+/// Validate per-token stride lists and `missing_similarities` before reduction.
+pub fn validate_warp_strides(strides: &[Vec<Stride>], missing_similarities: &[f32]) -> Result<()> {
+    if strides.len() != missing_similarities.len() {
+        return Err(Error::invalid_input(format!(
+            "WARP got scores for {} query tokens but {} missing similarities",
+            strides.len(),
+            missing_similarities.len()
+        )));
+    }
+    for token_strides in strides {
+        for stride in token_strides {
+            stride.check()?;
+        }
+    }
+    Ok(())
+}
+
+/// Outcome of planning cache-resident partitioned reduction over raw WARP strides.
+#[derive(Debug)]
+pub enum PartitionPlan {
+    /// Strides passed density and descriptor budgets and are ready for
+    /// per-bucket reduction via [`PartitionedStrides::reduce_buckets`].
+    Partitioned(PartitionedStrides),
+    /// Strides were too sparse for bucketed reduction or exceeded budgets;
+    /// validated inputs are returned untouched for the sorted-merge fallback.
+    Fallback {
+        strides: Vec<Vec<Stride>>,
+        missing_similarities: Vec<f32>,
+    },
+}
+
+/// Self-contained partitioned WARP reduction plan retaining its validated
+/// `strides`, `missing_similarities`, and bucketed slice layout.
+///
+/// Reduces raw per-partition [`Stride`]s directly into per-bucket,
+/// L2-cache-resident flat arrays (MARS partitioned document-score reduction),
+/// avoiding [`merge_strides`]'s intermediate allocations and [`top_k_documents`]'s
+/// k-way frontier heap while reproducing the exact bit-for-bit `f32` ascending
+/// token-order score of [`merge_strides`] + [`top_k_documents`].
+#[derive(Debug)]
+pub struct PartitionedStrides {
+    strides: Vec<Vec<Stride>>,
+    missing_similarities: Vec<f32>,
+    /// `missing_prefix[t]` is the exact left-to-right `f32` fold of
+    /// `missing_similarities[0..t]`.
+    missing_prefix: Vec<f32>,
+    /// `row_id >> BUCKET_BITS` key for each dense bucket index.
+    bucket_keys: Vec<u64>,
+    /// CSR offsets into `slices` (`bucket_keys.len() + 1` elements).
+    bucket_offsets: Vec<usize>,
+    /// Exact entry count per bucket (for balanced parallel work splitting).
+    bucket_entries: Vec<usize>,
+    /// Flat CSR array of slices; within each bucket, slices are in ascending
+    /// `token` order.
+    slices: Vec<BucketSlice>,
+    total_entries: usize,
+}
+
+impl PartitionedStrides {
+    /// Validate inputs and build a partitioned reduction plan, or return
+    /// [`PartitionPlan::Fallback`] as soon as streaming split discovery would
+    /// exceed descriptor or bucket budgets.
+    pub fn plan(
+        strides: Vec<Vec<Stride>>,
+        missing_similarities: Vec<f32>,
+    ) -> Result<PartitionPlan> {
+        let (plan, _) = Self::plan_inner(strides, missing_similarities)?;
+        Ok(plan)
+    }
+
+    fn plan_inner(
+        strides: Vec<Vec<Stride>>,
+        missing_similarities: Vec<f32>,
+    ) -> Result<(PartitionPlan, usize)> {
+        validate_warp_strides(&strides, &missing_similarities)?;
+
+        let num_tokens = strides.len();
+        if num_tokens == 0 {
+            return Ok((
+                PartitionPlan::Partitioned(Self::empty(strides, missing_similarities)),
+                0,
+            ));
+        }
+
+        // Pass 1 (O(num_strides), zero split allocations): deduplicate shared
+        // `Arc<[u64]>` row-id buffers by `(ptr, len)` and compute exact budgets.
+        struct UniqueBuffer {
+            sample_token: usize,
+            sample_stride: usize,
+            ref_count: usize,
+            splits: Vec<(u32, u32, u32)>,
+        }
+
+        let mut total_entries = 0usize;
+        let mut unique_index: HashMap<(usize, usize), usize> = HashMap::new();
+        let mut unique_buffers: Vec<UniqueBuffer> = Vec::new();
+        let mut exceeds_u32_limits = num_tokens >= UNTOUCHED_TOKEN as usize;
+
+        for (token, token_strides) in strides.iter().enumerate() {
+            if token_strides.len() > u32::MAX as usize {
+                exceeds_u32_limits = true;
+                break;
+            }
+            for (s_idx, stride) in token_strides.iter().enumerate() {
+                let len = stride.row_ids.len();
+                if len == 0 {
+                    continue;
+                }
+                if len > u32::MAX as usize {
+                    exceeds_u32_limits = true;
+                    break;
+                }
+                total_entries = total_entries.saturating_add(len);
+                let key = (stride.row_ids.as_ptr() as usize, len);
+                match unique_index.get(&key) {
+                    Some(&u_idx) => unique_buffers[u_idx].ref_count += 1,
+                    None => {
+                        let u_idx = unique_buffers.len();
+                        unique_index.insert(key, u_idx);
+                        unique_buffers.push(UniqueBuffer {
+                            sample_token: token,
+                            sample_stride: s_idx,
+                            ref_count: 1,
+                            splits: Vec::new(),
+                        });
+                    }
+                }
+            }
+            if exceeds_u32_limits {
+                break;
+            }
+        }
+
+        if total_entries == 0 {
+            return Ok((
+                PartitionPlan::Partitioned(Self::empty(strides, missing_similarities)),
+                0,
+            ));
+        }
+
+        let max_descriptors = total_entries / MIN_ENTRIES_PER_DESCRIPTOR;
+        let max_buckets = MAX_BASE_BUCKETS.max(total_entries / 8);
+        if exceeds_u32_limits || max_descriptors == 0 {
+            return Ok((
+                PartitionPlan::Fallback {
+                    strides,
+                    missing_similarities,
+                },
+                0,
+            ));
+        }
+
+        // Pass 2 (streaming discovery with early abort before storing any
+        // over-budget split): split each unique sorted `row_ids` buffer into
+        // contiguous `row_id >> BUCKET_BITS` ranges via galloping search.
+        let mut running_descriptors = 0usize;
+        let mut stored_splits = 0usize;
+        let mut bucket_map: HashMap<u64, u32> = HashMap::new();
+        let mut bucket_keys: Vec<u64> = Vec::new();
+        let mut bucket_slice_counts: Vec<usize> = Vec::new();
+        let mut bucket_entries: Vec<usize> = Vec::new();
+
+        for u in &mut unique_buffers {
+            let ids = &strides[u.sample_token][u.sample_stride].row_ids;
+            let mut i = 0usize;
+            while i < ids.len() {
+                let bkey = ids[i] >> BUCKET_BITS;
+                let mut step = 1usize;
+                let mut hi = i + 1;
+                while hi < ids.len() && (ids[hi] >> BUCKET_BITS) == bkey {
+                    step <<= 1;
+                    hi = (i + step).min(ids.len());
+                }
+                let lo = i + (step >> 1);
+                let end = lo + ids[lo..hi].partition_point(|&id| (id >> BUCKET_BITS) == bkey);
+
+                running_descriptors = running_descriptors.saturating_add(u.ref_count);
+                if running_descriptors > max_descriptors {
+                    return Ok((
+                        PartitionPlan::Fallback {
+                            strides,
+                            missing_similarities,
+                        },
+                        stored_splits,
+                    ));
+                }
+
+                let bidx = match bucket_map.get(&bkey) {
+                    Some(&bidx) => bidx,
+                    None => {
+                        if bucket_keys.len() >= max_buckets
+                            || bucket_keys.len() >= u32::MAX as usize
+                        {
+                            return Ok((
+                                PartitionPlan::Fallback {
+                                    strides,
+                                    missing_similarities,
+                                },
+                                stored_splits,
+                            ));
+                        }
+                        let bidx = bucket_keys.len() as u32;
+                        bucket_map.insert(bkey, bidx);
+                        bucket_keys.push(bkey);
+                        bucket_slice_counts.push(0);
+                        bucket_entries.push(0);
+                        bidx
+                    }
+                };
+                bucket_slice_counts[bidx as usize] += u.ref_count;
+                bucket_entries[bidx as usize] += (end - i) * u.ref_count;
+                u.splits.push((bidx, i as u32, end as u32));
+                stored_splits += 1;
+                i = end;
+            }
+        }
+
+        // Pass 3: build exact-sized CSR bucket layout in ascending token order.
+        let num_buckets = bucket_keys.len();
+        let mut bucket_offsets = Vec::with_capacity(num_buckets + 1);
+        let mut offset = 0usize;
+        bucket_offsets.push(0);
+        for &count in &bucket_slice_counts {
+            offset += count;
+            bucket_offsets.push(offset);
+        }
+        debug_assert_eq!(offset, running_descriptors);
+
+        let mut write_pos = bucket_offsets[..num_buckets].to_vec();
+        let mut slices = vec![
+            BucketSlice {
+                token: 0,
+                stride_idx: 0,
+                start: 0,
+                end: 0,
+            };
+            running_descriptors
+        ];
+
+        for (token, token_strides) in strides.iter().enumerate() {
+            for (s_idx, stride) in token_strides.iter().enumerate() {
+                let len = stride.row_ids.len();
+                if len == 0 {
+                    continue;
+                }
+                let u_idx = unique_index[&(stride.row_ids.as_ptr() as usize, len)];
+                for &(bidx, start, end) in &unique_buffers[u_idx].splits {
+                    let pos = write_pos[bidx as usize];
+                    write_pos[bidx as usize] = pos + 1;
+                    slices[pos] = BucketSlice {
+                        token: token as u32,
+                        stride_idx: s_idx as u32,
+                        start,
+                        end,
+                    };
+                }
+            }
+        }
+
+        // Precompute exact left-to-right f32 fold of `missing_similarities[0..t]`.
+        let mut missing_prefix = Vec::with_capacity(num_tokens + 1);
+        let mut acc = 0.0_f32;
+        missing_prefix.push(acc);
+        for &m in &missing_similarities {
+            acc += m;
+            missing_prefix.push(acc);
+        }
+
+        Ok((
+            PartitionPlan::Partitioned(Self {
+                strides,
+                missing_similarities,
+                missing_prefix,
+                bucket_keys,
+                bucket_offsets,
+                bucket_entries,
+                slices,
+                total_entries,
+            }),
+            stored_splits,
+        ))
+    }
+
+    fn empty(strides: Vec<Vec<Stride>>, missing_similarities: Vec<f32>) -> Self {
+        Self {
+            strides,
+            missing_similarities,
+            missing_prefix: Vec::new(),
+            bucket_keys: Vec::new(),
+            bucket_offsets: vec![0],
+            bucket_entries: Vec::new(),
+            slices: Vec::new(),
+            total_entries: 0,
+        }
+    }
+
+    /// Number of distinct document-ID buckets in this plan.
+    pub fn num_buckets(&self) -> usize {
+        self.bucket_keys.len()
+    }
+
+    /// Total number of `(row_id, similarity)` observations across all strides.
+    pub fn total_entries(&self) -> usize {
+        self.total_entries
+    }
+
+    /// Total number of expanded [`BucketSlice`] descriptors stored in this plan.
+    pub fn num_descriptors(&self) -> usize {
+        self.slices.len()
+    }
+
+    /// Number of query tokens in this plan.
+    pub fn num_query_tokens(&self) -> usize {
+        self.missing_similarities.len()
+    }
+
+    /// Partition `0..self.num_buckets()` into at most `max_ranges` contiguous
+    /// ranges with balanced observation counts for parallel reduction.
+    pub fn split_bucket_ranges(&self, max_ranges: usize) -> Vec<Range<usize>> {
+        let num_buckets = self.bucket_keys.len();
+        if num_buckets == 0 {
+            return Vec::new();
+        }
+        let target_ranges = max_ranges.clamp(1, num_buckets);
+        if target_ranges == 1 {
+            return vec![0..num_buckets];
+        }
+        let target_per_range = self.total_entries.div_ceil(target_ranges).max(1);
+        let mut ranges = Vec::with_capacity(target_ranges);
+        let mut start = 0usize;
+        let mut acc = 0usize;
+        for bidx in 0..num_buckets {
+            acc += self.bucket_entries[bidx];
+            let remaining_buckets = num_buckets - (bidx + 1);
+            let remaining_ranges = target_ranges - ranges.len();
+            if remaining_ranges > 1
+                && (acc >= target_per_range || remaining_buckets < remaining_ranges)
+            {
+                ranges.push(start..bidx + 1);
+                start = bidx + 1;
+                acc = 0;
+            }
+        }
+        if start < num_buckets {
+            ranges.push(start..num_buckets);
+        }
+        ranges
+    }
+
+    /// Reduce the buckets in `bucket_range` to their top `k` eligible documents,
+    /// best first, with the exact `f32` ascending token-order sum and
+    /// tie-breaking of [`merge_strides`] + [`top_k_documents`].
+    pub fn reduce_buckets(
+        &self,
+        bucket_range: Range<usize>,
+        is_eligible: impl Fn(f32) -> bool,
+        k: usize,
+    ) -> Vec<(u64, f32)> {
+        let start_b = bucket_range.start.min(self.bucket_keys.len());
+        let end_b = bucket_range.end.min(self.bucket_keys.len());
+        if k == 0 || start_b >= end_b {
+            return Vec::new();
+        }
+
+        let mut slots = vec![
+            ReductionSlot {
+                last_token: UNTOUCHED_TOKEN,
+                max_sim: 0.0,
+                sum: 0.0,
+            };
+            BUCKET_WIDTH
+        ];
+        let mut touched: Vec<u16> = Vec::with_capacity(1024);
+        let mut top: BinaryHeap<Reverse<Candidate>> = BinaryHeap::with_capacity(k + 1);
+
+        for bidx in start_b..end_b {
+            let base_id = self.bucket_keys[bidx] << BUCKET_BITS;
+            let slice_start = self.bucket_offsets[bidx];
+            let slice_end = self.bucket_offsets[bidx + 1];
+
+            for slice in &self.slices[slice_start..slice_end] {
+                let token = slice.token;
+                let stride = &self.strides[token as usize][slice.stride_idx as usize];
+                let row_ids = &stride.row_ids[slice.start as usize..slice.end as usize];
+                let sims = &stride.similarities[slice.start as usize..slice.end as usize];
+
+                for (&row_id, &sim) in row_ids.iter().zip(sims.iter()) {
+                    let idx = (row_id & BUCKET_MASK) as usize;
+                    // SAFETY: `BUCKET_MASK == BUCKET_WIDTH - 1` and `slots.len() == BUCKET_WIDTH`.
+                    let slot = unsafe { slots.get_unchecked_mut(idx) };
+                    if slot.last_token == token {
+                        slot.max_sim = slot.max_sim.max(sim);
+                    } else {
+                        if slot.last_token == UNTOUCHED_TOKEN {
+                            touched.push(idx as u16);
+                            slot.sum = self.missing_prefix[token as usize];
+                        } else {
+                            let mut s = slot.sum + slot.max_sim;
+                            for &m in &self.missing_similarities
+                                [(slot.last_token as usize + 1)..(token as usize)]
+                            {
+                                s += m;
+                            }
+                            slot.sum = s;
+                        }
+                        slot.max_sim = sim;
+                        slot.last_token = token;
+                    }
+                }
+            }
+
+            for &idx in &touched {
+                // SAFETY: `idx` was pushed from `row_id & BUCKET_MASK < BUCKET_WIDTH`.
+                let slot = unsafe { slots.get_unchecked_mut(idx as usize) };
+                let mut score = slot.sum + slot.max_sim;
+                for &m in &self.missing_similarities[(slot.last_token as usize + 1)..] {
+                    score += m;
+                }
+                slot.last_token = UNTOUCHED_TOKEN;
+
+                if !is_eligible(score) {
+                    continue;
+                }
+                let candidate = Candidate {
+                    score,
+                    row_id: base_id | (idx as u64),
+                };
+                if top.len() < k {
+                    top.push(Reverse(candidate));
+                } else if let Some(&Reverse(worst)) = top.peek()
+                    && candidate > worst
+                {
+                    top.pop();
+                    top.push(Reverse(candidate));
+                }
+            }
+            touched.clear();
+        }
+
+        top.into_sorted_vec()
+            .into_iter()
+            .map(|Reverse(candidate)| (candidate.row_id, candidate.score))
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -827,5 +1312,286 @@ mod tests {
     fn test_merge_strides_rejects_ragged_stride() {
         let err = merge_strides(&[stride(vec![1, 2], vec![0.5])]).unwrap_err();
         assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    }
+
+    fn sorted_merge_oracle(
+        strides: &[Vec<Stride>],
+        missing: &[f32],
+        is_eligible: impl Fn(f32) -> bool,
+        k: usize,
+    ) -> Vec<(u64, f32)> {
+        let token_scores = strides
+            .iter()
+            .map(|token_strides| merge_strides(token_strides).unwrap())
+            .collect::<Vec<_>>();
+        top_k_documents(&token_scores, missing, .., is_eligible, k).unwrap()
+    }
+
+    fn assert_bit_exact(actual: &[(u64, f32)], expected: &[(u64, f32)], ctx: &str) {
+        assert_eq!(actual.len(), expected.len(), "{ctx}: length mismatch");
+        for (idx, (&(ar, ascore), &(er, escore))) in actual.iter().zip(expected).enumerate() {
+            assert_eq!(
+                (ar, ascore.to_bits()),
+                (er, escore.to_bits()),
+                "{ctx}: mismatch at rank {idx}: got ({ar}, {ascore:?}) expected ({er}, {escore:?})"
+            );
+        }
+    }
+
+    /// Order-sensitive f32 accumulation: `(0.1 + 0.4) + 0.4 != (0.4 + 0.4) + 0.1`
+    /// in IEEE-754 f32; partitioned reduction must match left-to-right token order
+    /// bit-for-bit, including exact-match zero distance and exclusive range bounds.
+    #[test]
+    fn test_partitioned_f32_order_and_non_cancellation_bit_exact() {
+        // Dense pad rows ensure the plan passes the >=4 entries/descriptor density gate.
+        let mut rids: Vec<u64> = (1..=8).collect();
+        let make_token = |s1: f32, s2: f32| {
+            let mut sims = vec![0.0_f32; rids.len()];
+            sims[0] = s1;
+            sims[1] = s2;
+            vec![stride(rids.clone(), sims)]
+        };
+        let strides = vec![
+            make_token(0.1, 0.4),
+            make_token(0.4, 0.4),
+            make_token(0.4, 0.1),
+        ];
+        let missing = vec![0.0_f32; 3];
+        let expected = sorted_merge_oracle(&strides, &missing, |_| true, 2);
+        assert_eq!(expected[0].0, 2); // row 2 wins under left-to-right f32 fold
+
+        let PartitionPlan::Partitioned(plan) = PartitionedStrides::plan(strides, missing).unwrap()
+        else {
+            panic!("expected partitioned plan");
+        };
+        let actual = plan.reduce_buckets(0..plan.num_buckets(), |_| true, 2);
+        assert_bit_exact(&actual, &expected, "order_sensitive_f32");
+
+        // 32-token non-cancellation + exclusive DistanceRange upper bound on row 8.
+        let num_tokens = 32usize;
+        rids = (0..16).collect();
+        let strides = (0..num_tokens)
+            .map(|token| {
+                if token + 1 < num_tokens {
+                    let mut sims = vec![0.1_f32; 16];
+                    sims[7] = 1.0;
+                    sims[8] = 0.9;
+                    vec![stride(rids.clone(), sims)]
+                } else {
+                    let row_ids: Vec<u64> = (0..16).filter(|&r| r != 8).collect();
+                    let mut sims = vec![0.1_f32; row_ids.len()];
+                    sims[7] = 1.0;
+                    vec![stride(row_ids, sims)]
+                }
+            })
+            .collect::<Vec<_>>();
+        let missing = vec![0.3_f32; num_tokens];
+        let expected = sorted_merge_oracle(&strides, &missing, |_| true, 4);
+        assert_eq!(expected[0], (7, num_tokens as f32));
+        // Exclusive upper bound between f32-fold distance (3.80000877) and f64 distance (3.80000114)
+        let eligible = |score: f32| (num_tokens as f32 - score) < 3.800005;
+        let expected_filtered = sorted_merge_oracle(&strides, &missing, eligible, 4);
+
+        let PartitionPlan::Partitioned(plan) = PartitionedStrides::plan(strides, missing).unwrap()
+        else {
+            panic!("expected partitioned plan");
+        };
+        assert_bit_exact(
+            &plan.reduce_buckets(0..plan.num_buckets(), |_| true, 4),
+            &expected,
+            "32tok_unfiltered",
+        );
+        assert_bit_exact(
+            &plan.reduce_buckets(0..plan.num_buckets(), eligible, 4),
+            &expected_filtered,
+            "32tok_range_filtered",
+        );
+    }
+
+    /// Observed tokens must not be polluted by NaN/Inf missing similarities,
+    /// and same-token NaN strides must recover finite similarities via `f32::max`.
+    #[test]
+    fn test_partitioned_nan_inf_and_u64_max_boundary() {
+        let near_max = vec![
+            u64::MAX - 7,
+            u64::MAX - 6,
+            u64::MAX - 5,
+            u64::MAX - 4,
+            u64::MAX - 3,
+            u64::MAX - 2,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        // Token 0 has a NaN stride followed by a finite stride; missing[0] is NaN, missing[1] is +Inf.
+        let strides = vec![
+            vec![
+                stride(near_max.clone(), vec![f32::NAN; 8]),
+                stride(
+                    near_max.clone(),
+                    vec![0.2, 0.4, 0.6, 0.8, 0.1, 0.3, 0.5, 0.9],
+                ),
+            ],
+            vec![stride(
+                near_max,
+                vec![0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+            )],
+        ];
+        let missing = vec![f32::NAN, f32::INFINITY];
+        let expected = sorted_merge_oracle(&strides, &missing, |_| true, 8);
+        assert!(expected.iter().all(|(_, s)| s.is_finite()));
+
+        let PartitionPlan::Partitioned(plan) = PartitionedStrides::plan(strides, missing).unwrap()
+        else {
+            panic!("expected partitioned plan");
+        };
+        let actual = plan.reduce_buckets(0..plan.num_buckets(), |_| true, 8);
+        assert_bit_exact(&actual, &expected, "nan_inf_u64_max");
+    }
+
+    /// Multi-bucket reduction across multiple fragments with missing tokens and
+    /// `split_bucket_ranges` merged via `merge_top_k` matches baseline bit-for-bit.
+    #[test]
+    fn test_partitioned_multi_bucket_ranges_bit_exact() {
+        let mut strides = Vec::new();
+        let num_tokens = 12usize;
+        let frags = [0_u64, 1, 5, 17];
+        for token in 0..num_tokens {
+            let mut token_strides = Vec::new();
+            for part in 0..4usize {
+                let mut row_ids = Vec::new();
+                let mut sims = Vec::new();
+                for &frag in &frags {
+                    // Span two 16K buckets per fragment
+                    for bucket_off in [0_u64, 20_000] {
+                        for local in 0..64_u64 {
+                            if (local + token as u64 * 3 + part as u64 * 5 + frag).is_multiple_of(3)
+                            {
+                                let rid = (frag << 32) | (bucket_off + local);
+                                row_ids.push(rid);
+                                sims.push(
+                                    ((rid.wrapping_mul(17) ^ (token as u64 * 131 + part as u64))
+                                        % 1000) as f32
+                                        * 0.001,
+                                );
+                            }
+                        }
+                    }
+                }
+                token_strides.push(stride(row_ids, sims));
+            }
+            strides.push(token_strides);
+        }
+        let missing: Vec<f32> = (0..num_tokens).map(|t| 0.13 + t as f32 * 0.023).collect();
+        let eligible = |score: f32| score <= (num_tokens as f32) * 0.75;
+        let expected = sorted_merge_oracle(&strides, &missing, eligible, 25);
+
+        let PartitionPlan::Partitioned(plan) = PartitionedStrides::plan(strides, missing).unwrap()
+        else {
+            panic!("expected partitioned plan");
+        };
+        assert!(plan.num_buckets() >= 8);
+        assert!(plan.num_descriptors() * MIN_ENTRIES_PER_DESCRIPTOR <= plan.total_entries());
+
+        for max_ranges in [1, 2, 3, 4, 8, 32] {
+            let ranges = plan.split_bucket_ranges(max_ranges);
+            assert!(!ranges.is_empty() && ranges.len() <= max_ranges.min(plan.num_buckets()));
+            let tops = ranges
+                .into_iter()
+                .map(|r| plan.reduce_buckets(r, eligible, 25))
+                .collect::<Vec<_>>();
+            let actual = merge_top_k(tops, 25);
+            assert_bit_exact(&actual, &expected, &format!("max_ranges={max_ranges}"));
+        }
+    }
+
+    /// Both shared-buffer sparse strides (1,024 buckets × 1 row × 32 shared tokens)
+    /// and unshared sparse strides must abort during streaming discovery and return
+    /// original validated inputs via `PartitionPlan::Fallback`.
+    #[test]
+    fn test_partitioned_sparse_fallback_shared_and_unshared() {
+        // 1. Shared-buffer sparse: 1,024 distant buckets, 1 row each, shared across 32 tokens.
+        let shared_ids: Arc<[u64]> = (0..1024_u64)
+            .map(|b| b << BUCKET_BITS)
+            .collect::<Vec<_>>()
+            .into();
+        let shared_strides: Vec<Vec<Stride>> = (0..32)
+            .map(|t| {
+                vec![Stride {
+                    row_ids: shared_ids.clone(),
+                    similarities: vec![0.5 + t as f32 * 0.001; 1024],
+                }]
+            })
+            .collect();
+        let missing = vec![0.1_f32; 32];
+        let (plan, stored_splits) =
+            PartitionedStrides::plan_inner(shared_strides, missing).unwrap();
+        let max_desc = (32 * 1024) / MIN_ENTRIES_PER_DESCRIPTOR;
+        assert!(
+            stored_splits * 32 <= max_desc,
+            "streaming abort must stop before storing over-budget shared splits: stored={stored_splits}, max_desc={max_desc}"
+        );
+        match plan {
+            PartitionPlan::Fallback {
+                strides,
+                missing_similarities,
+            } => {
+                assert_eq!(strides.len(), 32);
+                assert_eq!(missing_similarities.len(), 32);
+                assert!(Arc::ptr_eq(&strides[0][0].row_ids, &shared_ids));
+            }
+            PartitionPlan::Partitioned(_) => panic!("shared sparse strides must trigger fallback"),
+        }
+
+        // 2. Unshared sparse: 16 tokens × 8 distinct strides, each with 32 rows in 32 distant buckets.
+        let unshared_strides: Vec<Vec<Stride>> = (0..16)
+            .map(|t| {
+                (0..8)
+                    .map(|s| {
+                        let base = ((t * 8 + s) * 32) as u64;
+                        let ids: Vec<u64> =
+                            (0..32_u64).map(|i| (base + i) << BUCKET_BITS).collect();
+                        stride(ids, vec![0.4; 32])
+                    })
+                    .collect()
+            })
+            .collect();
+        let missing = vec![0.2_f32; 16];
+        let (plan, stored_splits) =
+            PartitionedStrides::plan_inner(unshared_strides, missing).unwrap();
+        let max_desc = (16 * 8 * 32) / MIN_ENTRIES_PER_DESCRIPTOR;
+        assert_eq!(
+            stored_splits, max_desc,
+            "streaming abort must stop immediately before storing split #{}+1",
+            max_desc
+        );
+        match plan {
+            PartitionPlan::Fallback {
+                strides,
+                missing_similarities,
+            } => {
+                assert_eq!(strides.len(), 16);
+                assert_eq!(missing_similarities.len(), 16);
+            }
+            PartitionPlan::Partitioned(_) => {
+                panic!("unshared sparse strides must trigger fallback")
+            }
+        }
+    }
+
+    #[test]
+    fn test_partitioned_validation_rejects_invalid_inputs() {
+        let err = PartitionedStrides::plan(vec![vec![]], vec![0.1, 0.2]).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+
+        let err = PartitionedStrides::plan(vec![vec![stride(vec![1, 2], vec![0.5])]], vec![0.1])
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+
+        let PartitionPlan::Partitioned(empty) = PartitionedStrides::plan(vec![], vec![]).unwrap()
+        else {
+            panic!("empty should not fallback");
+        };
+        assert_eq!(empty.num_buckets(), 0);
+        assert!(empty.reduce_buckets(0..1, |_| true, 10).is_empty());
     }
 }
