@@ -204,7 +204,13 @@ impl JsonParser for CombinedFieldsQuery {
             .transpose()?
             .unwrap_or_default();
 
-        Ok(query.with_operator(operator))
+        let query = query.with_operator(operator);
+        match value.get("query_boost") {
+            Some(value) => query.try_with_boost(value.as_f64().ok_or_else(|| {
+                Error::invalid_input("query_boost must be a number in combined_fields query")
+            })? as f32),
+            None => Ok(query),
+        }
     }
 }
 
@@ -524,6 +530,7 @@ mod tests {
                 "query": "hello world",
                 "columns": ["title", "body"],
                 "boost": [2.0, 1.0],
+                "query_boost": 3.0,
                 "operator": "and"
             }
         }"#;
@@ -534,6 +541,8 @@ mod tests {
         )
         .unwrap()
         .try_with_boosts(vec![2.0, 1.0])
+        .unwrap()
+        .try_with_boost(3.0)
         .unwrap()
         .with_operator(Operator::And);
         assert_eq!(fts_query, FtsQuery::CombinedFields(expected));
@@ -551,6 +560,14 @@ mod tests {
             vec![("a", 1.0), ("b", 1.0)]
         );
         assert_eq!(query.operator(), Operator::Or);
+
+        for boost in ["-1", "1e100", "null", r#""high""#] {
+            let json = format!(
+                r#"{{"combined_fields": {{"query":"hi","columns":["a"],"query_boost":{boost}}}}}"#
+            );
+            assert!(from_json(&json).unwrap_err().to_string().contains("boost"));
+            assert!(serde_json::from_str::<FtsQuery>(&json).is_err());
+        }
 
         // A weight below 1 is rejected.
         let json = r#"{ "combined_fields": { "query": "hi", "columns": ["a", "b"], "boost": [0.5, 1.0] } }"#;

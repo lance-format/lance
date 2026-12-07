@@ -21,6 +21,7 @@ ignored = ["tracing-chrome"]
 
 [dependencies]
 arc-swap = { workspace = true }
+async-channel.workspace = true
 lance-arrow = { workspace = true }
 lance-core = { workspace = true }
 lance-datafusion = { workspace = true }
@@ -231,6 +232,10 @@ name = "scan"
 harness = false
 
 [[bench]]
+name = "deletion_scan"
+harness = false
+
+[[bench]]
 name = "cdf"
 harness = false
 
@@ -397,6 +402,10 @@ harness = false
 
 [[bench]]
 name = "cleanup"
+harness = false
+
+[[bench]]
+name = "stable_row_ids"
 harness = false
 
 [lints]

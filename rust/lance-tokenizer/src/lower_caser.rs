@@ -53,10 +53,25 @@ fn to_lowercase_unicode(text: &str, output: &mut String) {
     }
 }
 
+// Every char in these ranges is its own lowercase (checked by a test), so CJK tokens,
+// which never take the ASCII path, skip the per-char case-mapping lookup. Full-width
+// Latin letters start at `U+FF21` and are deliberately outside the ranges.
+fn is_caseless_cjk(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3000}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7A3}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FF01}'..='\u{FF20}'
+    )
+}
+
 fn is_lowercase_stable(text: &str) -> bool {
     text.chars().all(|ch| {
-        let mut lower = ch.to_lowercase();
-        lower.next() == Some(ch) && lower.next().is_none()
+        is_caseless_cjk(ch) || {
+            let mut lower = ch.to_lowercase();
+            lower.next() == Some(ch) && lower.next().is_none()
+        }
     })
 }
 
@@ -86,6 +101,7 @@ impl<T: TokenStream> TokenStream for LowerCaserTokenStream<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    use super::is_caseless_cjk;
     use crate::{LowerCaser, RawTokenizer, TextAnalyzer, Token};
 
     fn collect_tokens(text: &str) -> Vec<Token> {
@@ -108,5 +124,43 @@ mod tests {
     fn test_lower_caser_unicode_unchanged() {
         let tokens = collect_tokens("こんにちは世界");
         assert_eq!(tokens[0].text, "こんにちは世界");
+    }
+
+    #[test]
+    fn test_cjk_fast_path_ranges_are_caseless() {
+        for (start, end) in [
+            (0x3000, 0x9FFF),
+            (0xAC00, 0xD7A3),
+            (0xF900, 0xFAFF),
+            (0xFF01, 0xFF20),
+        ] {
+            for code in start..=end {
+                let Some(ch) = char::from_u32(code) else {
+                    continue;
+                };
+                assert!(is_caseless_cjk(ch), "{ch:?} must take the fast path");
+                let mut lower = ch.to_lowercase();
+                assert_eq!(
+                    lower.next(),
+                    Some(ch),
+                    "{ch:?} lowercases to a different char"
+                );
+                assert_eq!(lower.next(), None, "{ch:?} lowercases to several chars");
+            }
+        }
+    }
+
+    #[test]
+    fn test_lower_caser_fullwidth_latin_is_not_caseless() {
+        assert!(!is_caseless_cjk('Ａ'));
+        assert_eq!(collect_tokens("ＡＢＣ")[0].text, "ａｂｃ");
+    }
+
+    #[rstest::rstest]
+    #[case::cjk_ascii_upper("中文ABC", "中文abc")]
+    #[case::cjk_ascii_lower("中文abc", "中文abc")]
+    #[case::cjk_latin_upper("中文É", "中文é")]
+    fn test_lower_caser_mixed_cjk_and_cased_chars(#[case] input: &str, #[case] expected: &str) {
+        assert_eq!(collect_tokens(input)[0].text, expected);
     }
 }

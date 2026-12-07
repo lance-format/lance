@@ -64,7 +64,9 @@ def _casting_recordbatch_iter(
         if batch.schema != schema:
             try:
                 # RecordBatch doesn't have a cast method, but table does.
-                batch = pa.Table.from_batches([batch]).cast(schema).to_batches()[0]
+                cast = pa.Table.from_batches([batch]).cast(schema).to_batches()
+                # An empty batch can come back as no batches at all.
+                batch = cast[0] if cast else pa.RecordBatch.from_pylist([], schema)
             except pa.lib.ArrowInvalid:
                 raise ValueError(
                     f"Input RecordBatch iterator yielded a batch with schema that "
@@ -164,6 +166,15 @@ def _coerce_source(data_obj, schema: Optional[pa.Schema] = None) -> _WriteSource
     if _check_for_hugging_face(data_obj):
         _coerce_source.register(type(data_obj), _hugging_face_source)
         return _hugging_face_source(data_obj, schema)
+    if hasattr(data_obj, "__arrow_c_stream__"):
+        if not hasattr(pa.RecordBatchReader, "from_stream"):
+            raise TypeError(
+                "Arrow PyCapsule stream input requires pyarrow>=15.0, "
+                f"got {pa.__version__}"
+            )
+        # The schema is a request that the producer may ignore.
+        reader = pa.RecordBatchReader.from_stream(data_obj, schema=schema)
+        return _cast_source(_WriteSource.from_reader(reader), schema)
     return _iterable_source(data_obj, schema)
 
 
@@ -172,19 +183,35 @@ def _write_source(data_obj: _WriteSource, schema=None) -> _WriteSource:
     return data_obj
 
 
+def _cast_source(source: _WriteSource, schema: Optional[pa.Schema]) -> _WriteSource:
+    """Cast an Arrow source to ``schema``, as iterables of batches already are."""
+    if schema is None or source.schema.equals(schema, check_metadata=True):
+        return source
+    open_source_reader = source.open_reader
+
+    def open_reader() -> pa.RecordBatchReader:
+        reader = open_source_reader()
+        return pa.RecordBatchReader.from_batches(
+            schema, _casting_recordbatch_iter(reader, schema)
+        )
+
+    return _WriteSource(schema, open_reader, source.mode)
+
+
 @_coerce_source.register(pa.Table)
 def _table_source(data_obj: pa.Table, schema=None) -> _WriteSource:
-    return _WriteSource(data_obj.schema, data_obj.to_reader, "materialized")
+    source = _WriteSource(data_obj.schema, data_obj.to_reader, "materialized")
+    return _cast_source(source, schema)
 
 
 @_coerce_source.register(pa.RecordBatch)
 def _batch_source(data_obj: pa.RecordBatch, schema=None) -> _WriteSource:
-    return _coerce_source(pa.Table.from_batches([data_obj]))
+    return _coerce_source(pa.Table.from_batches([data_obj]), schema)
 
 
 @_coerce_source.register(pa.RecordBatchReader)
 def _reader_source(data_obj: pa.RecordBatchReader, schema=None) -> _WriteSource:
-    return _WriteSource.from_reader(data_obj)
+    return _cast_source(_WriteSource.from_reader(data_obj), schema)
 
 
 def _arrow_dataset_replayable(data_obj: pa.dataset.Dataset) -> bool:
@@ -208,17 +235,18 @@ def _arrow_dataset_replayable(data_obj: pa.dataset.Dataset) -> bool:
 @_coerce_source.register(pa.dataset.Dataset)
 def _arrow_dataset_source(data_obj: pa.dataset.Dataset, schema=None) -> _WriteSource:
     scanner = pa.dataset.Scanner.from_dataset(data_obj)
-    return _WriteSource(
+    source = _WriteSource(
         scanner.projected_schema,
         scanner.to_reader,
         "replayable" if _arrow_dataset_replayable(data_obj) else "streaming",
     )
+    return _cast_source(source, schema)
 
 
 @_coerce_source.register(pa.dataset.Scanner)
 def _arrow_scanner_source(data_obj: pa.dataset.Scanner, schema=None) -> _WriteSource:
     # Scanner.from_batches is one-shot. Arrow exposes no public capability query.
-    return _WriteSource.from_reader(data_obj.to_reader())
+    return _cast_source(_WriteSource.from_reader(data_obj.to_reader()), schema)
 
 
 @_coerce_source.register(dict)

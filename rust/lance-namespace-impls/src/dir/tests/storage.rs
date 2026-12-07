@@ -4,6 +4,172 @@
 use super::*;
 use lance_table::io::commit::ManifestNamingScheme::{V1, V2};
 
+#[cfg(feature = "dir-aws")]
+#[rstest]
+#[case::success(None, 2, 0)]
+#[case::key_failure(Some(200), 1, 2)]
+#[case::request_failure(Some(404), 1, 1_001)]
+#[tokio::test]
+async fn test_batch_delete_table_versions_s3(
+    #[case] failure_status: Option<u16>,
+    #[case] expected_requests: usize,
+    #[case] expected_retry_count: i64,
+) {
+    use std::collections::BTreeSet;
+    use std::sync::Mutex;
+
+    use lance_namespace::models::VersionRange;
+    use wiremock::matchers::{method, query_param};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    let table = Path::from("test/events.lance");
+    let version_keys: BTreeSet<_> = (1..=1_001)
+        .map(|version| {
+            let scheme = if version % 2 == 0 { V1 } else { V2 };
+            scheme.manifest_path(&table, version).to_string()
+        })
+        .collect();
+    let version_dir = table.clone().join(VERSIONS_DIR);
+    let retained_keys = BTreeSet::from([
+        V2.manifest_path(&table, 1_002).to_string(),
+        version_dir
+            .clone()
+            .join("staging")
+            .join("1.manifest")
+            .to_string(),
+        version_dir.join("1.manifest-staging").to_string(),
+    ]);
+    let keys = Arc::new(Mutex::new(
+        version_keys
+            .union(&retained_keys)
+            .cloned()
+            .collect::<BTreeSet<_>>(),
+    ));
+    let server = MockServer::start().await;
+    let listed_keys = Arc::clone(&keys);
+    Mock::given(method("GET"))
+        .and(query_param("list-type", "2"))
+        .respond_with(move |request: &Request| {
+            let query: std::collections::HashMap<_, _> = request.url.query_pairs().collect();
+            if query.contains_key("delimiter") {
+                return ResponseTemplate::new(200).set_body_raw(
+                    "<ListBucketResult><IsTruncated>false</IsTruncated><CommonPrefixes><Prefix>test/events.lance/_versions/</Prefix></CommonPrefixes></ListBucketResult>",
+                    "application/xml",
+                );
+            }
+            let offset = usize::from(query.contains_key("continuation-token")) * 1_000;
+            let keys = listed_keys.lock().unwrap();
+            let truncated = keys.len() > offset + 1_000;
+            let next_token = if truncated {
+                "<NextContinuationToken>next-page</NextContinuationToken>"
+            } else {
+                ""
+            };
+            let mut body = format!(
+                "<ListBucketResult><IsTruncated>{truncated}</IsTruncated>{next_token}"
+            );
+            for key in keys.iter().skip(offset).take(1_000) {
+                body.push_str(&format!(
+                    "<Contents><Key>{key}</Key><LastModified>2026-01-01T00:00:00Z</LastModified><ETag>\"test\"</ETag><Size>1</Size></Contents>"
+                ));
+            }
+            body.push_str("</ListBucketResult>");
+            ResponseTemplate::new(200).set_body_raw(body, "application/xml")
+        })
+        .mount(&server)
+        .await;
+
+    let request_keys = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let received = Arc::clone(&request_keys);
+    let stored_keys = Arc::clone(&keys);
+    Mock::given(method("POST"))
+        .respond_with(move |request: &Request| {
+            assert_eq!(request.url.query(), Some("delete"));
+            let body = std::str::from_utf8(&request.body).unwrap();
+            let batch: Vec<_> = body
+                .split("<Key>")
+                .skip(1)
+                .map(|part| part.split_once("</Key>").unwrap().0.to_string())
+                .collect();
+            let mut requests = received.lock().unwrap();
+            let fail = if requests.is_empty() { failure_status } else { None };
+            requests.push(batch.clone());
+            if fail == Some(404) {
+                return ResponseTemplate::new(404).set_body_raw(
+                    "<Error><Code>NoSuchBucket</Code><Message>Missing bucket</Message></Error>",
+                    "application/xml",
+                );
+            }
+
+            let mut keys = stored_keys.lock().unwrap();
+            let mut response = String::from("<DeleteResult>");
+            for (index, key) in batch.iter().enumerate() {
+                if index == 0 && fail == Some(200) {
+                    response.push_str(&format!(
+                        "<Error><Key>{key}</Key><Code>AccessDenied</Code><Message>Denied</Message></Error>"
+                    ));
+                } else {
+                    keys.remove(key);
+                    response.push_str(&format!("<Deleted><Key>{key}</Key></Deleted>"));
+                }
+            }
+            response.push_str("</DeleteResult>");
+            ResponseTemplate::new(200).set_body_raw(response, "application/xml")
+        })
+        .mount(&server)
+        .await;
+
+    let namespace = DirectoryNamespaceBuilder::new("s3://version-delete-tests/test")
+        .manifest_enabled(false)
+        .storage_option("aws_endpoint", server.uri())
+        .storage_option("aws_region", "us-east-1")
+        .storage_option("aws_allow_http", "true")
+        .storage_option("aws_access_key_id", "test")
+        .storage_option("aws_secret_access_key", "test")
+        .storage_option("aws_virtual_hosted_style_request", "false")
+        .storage_option("aws_disable_bulk_delete", "false")
+        .storage_option("client_max_retries", "0")
+        .build()
+        .await
+        .unwrap();
+    let request = BatchDeleteTableVersionsRequest {
+        id: Some(vec!["events".into()]),
+        ranges: vec![VersionRange::new(1, 1_002), VersionRange::new(400, 600)],
+        ..Default::default()
+    };
+    let result = namespace.batch_delete_table_versions(request.clone()).await;
+    if let Some(status) = failure_status {
+        let error = result.unwrap_err();
+        let detail = error.to_string();
+        assert!(detail.contains("events.lance"), "{detail}");
+        assert!(
+            detail.contains(if status == 200 { "AccessDenied" } else { "404" }),
+            "{detail}"
+        );
+        assert!(matches!(mutation_error_code(error), ErrorCode::Internal));
+    } else {
+        assert_eq!(result.unwrap().deleted_count, Some(1_001));
+    }
+    {
+        let requests = request_keys.lock().unwrap();
+        assert_eq!(requests.len(), expected_requests);
+        assert_eq!(requests[0].len(), 1_000);
+        let sent: BTreeSet<_> = requests.iter().flatten().cloned().collect();
+        assert!(sent.is_subset(&version_keys));
+        if failure_status.is_none() {
+            assert_eq!(requests[1].len(), 1);
+            assert_eq!(sent, version_keys);
+        }
+    }
+
+    let retry = namespace
+        .batch_delete_table_versions(request)
+        .await
+        .unwrap();
+    assert_eq!(retry.deleted_count, Some(expected_retry_count));
+    assert_eq!(*keys.lock().unwrap(), retained_keys);
+}
+
 /// The early-stop path (ordered stores) and the collect-then-sort path
 /// must return the same results for every descending/limit combination.
 #[tokio::test]

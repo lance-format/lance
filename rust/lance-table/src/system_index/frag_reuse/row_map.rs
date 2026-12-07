@@ -396,6 +396,12 @@ impl RowMapReader {
         last_block: usize,
         held: &mut Option<HeldLabels>,
     ) -> Result<UInt16Array> {
+        let num_blocks = self.counts.num_blocks();
+        if block >= num_blocks {
+            return Err(Error::invalid_input(format!(
+                "block {block} is out of bounds for a row map with {num_blocks} blocks"
+            )));
+        }
         let span = match held {
             Some(span) if span.blocks.contains(&block) => span,
             _ => {

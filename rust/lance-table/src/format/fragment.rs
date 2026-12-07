@@ -212,7 +212,9 @@ impl DataFile {
             mapped_columns: &HashSet<i32>,
             is_v2_0: bool,
         ) -> Option<lance_core::datatypes::Field> {
-            if field.is_blob() || field.is_packed_struct() {
+            // Older writers ignored some truthy packed values and stored the
+            // children separately. Their mapped children still belong to this file.
+            if field.is_blob() || (field.is_packed_struct() && mapped_columns.contains(&field.id)) {
                 return mapped_columns.contains(&field.id).then(|| field.clone());
             }
 
@@ -801,13 +803,16 @@ impl Fragment {
             // Known fragment length, no deletion file.
             (Some(len), None) => Some(len),
             // Known fragment length, but don't know deletion file size.
+            //
+            // A deletion count larger than the physical row count is corrupt
+            // metadata; report the row count as unknown instead of underflowing.
             (
                 Some(len),
                 Some(DeletionFile {
                     num_deleted_rows: Some(num_deleted_rows),
                     ..
                 }),
-            ) => Some(len - num_deleted_rows),
+            ) => len.checked_sub(*num_deleted_rows),
             _ => None,
         }
     }
@@ -1804,5 +1809,29 @@ mod tests {
         data_file
             .validate(&base_path)
             .expect("validation should allow extra columns without field ids");
+    }
+
+    #[test]
+    fn test_num_rows_with_corrupt_deletion_count() {
+        let deletion_file = DeletionFile {
+            read_version: 1,
+            id: 0,
+            file_type: DeletionFileType::Array,
+            num_deleted_rows: Some(2),
+            base_id: None,
+            path: None,
+            inline: None,
+        };
+        let mut fragment = Fragment {
+            physical_rows: Some(3),
+            deletion_file: Some(deletion_file),
+            ..Fragment::new(0)
+        };
+        assert_eq!(fragment.num_rows(), Some(1));
+
+        // More deleted rows than physical rows cannot happen in valid metadata.
+        // Report the count as unknown instead of underflowing.
+        fragment.deletion_file.as_mut().unwrap().num_deleted_rows = Some(4);
+        assert_eq!(fragment.num_rows(), None);
     }
 }

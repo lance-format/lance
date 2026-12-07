@@ -76,6 +76,21 @@ These options apply to all object stores.
 | `scheduler_error_mode`       | Scheduler error handling. `best_effort` preserves the default behavior. `fail_fast` returns the first observed error and cancels the remaining physical reads in the same logical request. Other requests are not cancelled.                                                                            |
 | `object_store_cache_prune_threshold` | Smallest number of cached object stores at which a session's object store cache sweeps out entries for stores that are no longer in use. Default, `64`; `0` disables the sweep. The cache is shared by every dataset opened with the same session, and the last value seen applies to all of them. Mainly relevant when a shared session opens many tables with distinct storage options, such as tables opened through a namespace that vends per-table credentials. |
 
+The native S3, Azure and GCS clients also accept these retry backoff settings.
+Each storage option takes precedence over its environment variable and then the default.
+These settings do not configure OpenDAL's retry layer.
+
+| Storage option | Environment variable | Default | Description |
+| --- | --- | --- | --- |
+| `client_backoff_init_ms` | `LANCE_CLIENT_BACKOFF_INIT_MS` | `100` | Initial retry delay in milliseconds. Must be positive and no greater than the maximum. |
+| `client_backoff_max_ms` | `LANCE_CLIENT_BACKOFF_MAX_MS` | `15000` | Maximum retry delay in milliseconds. |
+| `client_backoff_base` | `LANCE_CLIENT_BACKOFF_BASE` | `2.0` | Decorrelated jitter multiplier. Must be finite and greater than 1; multiplying the maximum delay in seconds by this value must remain finite. |
+
+The first retry waits for the initial delay. Subsequent delays are sampled between
+the initial delay and the previous delay multiplied by the base, then capped at
+the maximum. These client settings are independent of
+[AIMD retry backoff](performance.md#cloud-store-throttling).
+
 Streaming downloads resume from the first undelivered byte using the original
 ETag or object version, including when copying a whole object or a byte range.
 Body errors propagate if no identifier can be used with a conditional request
@@ -100,6 +115,10 @@ For example, a Lance Spark catalog named `lance` forwards settings below its
 ```bash
 spark-sql --conf "spark.sql.catalog.lance.storage.scheduler_error_mode=fail_fast"
 ```
+
+### Local tag coordination
+
+Local tag writers that use an external lock can set `local_tag_external_coordination` to `"true"` to bypass Lance's tag lock. All writers of the same tag must participate in that coordination. See [Tags and branches](tags_and_branches.md).
 
 ### Local filesystem durability
 
@@ -297,6 +316,7 @@ The following keys can be used as both environment variables or keys in the
 | `aws_secret_access_key` / `secret_access_key`                       | The AWS secret access key to use.                                                                                                                |
 | `aws_session_token` / `session_token`                               | The AWS session token to use.                                                                                                                    |
 | `aws_endpoint` / `endpoint`                                         | The endpoint to use for S3-compatible stores.                                                                                                    |
+| `aws_conditional_put` / `conditional_put`                           | Set to `etag` (default) to require `If-Match` for tag retargets and metadata replacements, or `disabled` for unconditional updates. The native S3 client also applies this setting to conditional creates. |
 | `aws_virtual_hosted_style_request` / `virtual_hosted_style_request` | Whether to use virtual hosted-style requests, where bucket name is part of the endpoint. Meant to be used with `aws_endpoint`. Default, `False`. |
 | `aws_s3_express` / `s3_express`                                     | Whether to use S3 Express One Zone endpoints. Default, `False`. See more details below.                                                          |
 | `aws_server_side_encryption`                                        | The server-side encryption algorithm to use. Must be one of `"AES256"`, `"aws:kms"`, or `"aws:kms:dsse"`. Default, `None`.                       |
@@ -859,7 +879,7 @@ versioned manifests.
 
     ```rust
     use std::collections::HashMap;
-    use lance::dataset::DatasetBuilder;
+    use lance::dataset::builder::DatasetBuilder;
 
     let mut storage_options = HashMap::new();
     storage_options.insert("goosefs_master_addr".to_string(), "10.0.0.1:9200".to_string());

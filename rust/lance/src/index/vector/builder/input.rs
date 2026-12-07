@@ -1,0 +1,743 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! Replay authoritative input values without retaining the vector stream in memory.
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use arrow_array::{Array, ListArray, RecordBatch, cast::AsArray};
+use arrow_schema::DataType;
+use futures::{StreamExt, TryStreamExt, stream};
+use lance_arrow::RecordBatchExt;
+use lance_arrow::ipc::{read_ipc_stream_single, write_ipc_stream};
+use lance_core::utils::tokio::spawn_cpu;
+use lance_core::{Error, Result};
+use lance_io::spill::{Spill, SpillStore};
+use lance_io::stream::BatchStream;
+use lance_io::traits::Writer;
+use tokio::io::AsyncWriteExt;
+
+use super::{RAW_VECTOR_FETCH_BYTES, slice_evenly, split_multivector_rows};
+use crate::index::vector::utils::{get_column_from_batch, multivector_row_bytes};
+
+/// Expose the selected vector as the literal column expected by IVF transforms.
+/// Prepared assignments/codes are excluded, and nested parent nulls stay null.
+pub(super) fn raw_vector_batch(batch: &RecordBatch, column: &str) -> Result<RecordBatch> {
+    let schema = batch.schema();
+    let (field, vectors) = if let Some((index, field)) = schema.column_with_name(column) {
+        (field.clone(), batch.column(index).clone())
+    } else {
+        let path = lance_core::datatypes::parse_field_path(column)?;
+        let (root, nested) = path
+            .split_first()
+            .ok_or_else(|| Error::invalid_input("empty vector field path"))?;
+        let (index, root_field) = schema
+            .column_with_name(root)
+            .ok_or_else(|| Error::invalid_input(format!("missing vector column {column}")))?;
+        let mut field = root_field.clone();
+        let mut vectors = batch.column(index).clone();
+        let mut validity = None;
+        let mut nullable = field.is_nullable();
+        for name in nested {
+            let parent = vectors.as_struct_opt().ok_or_else(|| {
+                Error::invalid_input(format!("non-struct parent for vector column {column}"))
+            })?;
+            validity = arrow_buffer::NullBuffer::union(validity.as_ref(), parent.nulls());
+            let index = parent
+                .fields()
+                .iter()
+                .position(|field| field.name() == name)
+                .ok_or_else(|| {
+                    Error::invalid_input(format!("missing vector field {name} in {column}"))
+                })?;
+            field = parent.fields()[index].as_ref().clone();
+            nullable |= field.is_nullable();
+            vectors = parent.column(index).clone();
+        }
+        if validity.is_some() {
+            let nulls = arrow_buffer::NullBuffer::union(validity.as_ref(), vectors.nulls());
+            vectors =
+                arrow_array::make_array(vectors.to_data().into_builder().nulls(nulls).build()?);
+        }
+        (field.with_name(column).with_nullable(nullable), vectors)
+    };
+    let (id_index, id_field) = schema
+        .column_with_name(lance_core::ROW_ID)
+        .ok_or_else(|| Error::invalid_input("IVF raw input is missing _rowid"))?;
+    let schema = arrow_schema::Schema::new_with_metadata(
+        vec![id_field.clone(), field],
+        schema.metadata().clone(),
+    );
+    Ok(RecordBatch::try_new(
+        Arc::new(schema),
+        vec![batch.column(id_index).clone(), vectors],
+    )?)
+}
+
+/// Limit the decoded values passed to serialization and assignment. Slices can
+/// still retain the caller's original buffers until its batch is exhausted.
+pub(super) fn bound_raw_input(input: BatchStream, column: &str) -> BatchStream {
+    let column = column.to_owned();
+    input
+        .map(move |batch| {
+            let batch = raw_vector_batch(&batch?, &column)?;
+            bound_raw_batch(batch, &column, RAW_VECTOR_FETCH_BYTES)
+                .map(|batches| stream::iter(batches.into_iter().map(Ok)))
+        })
+        .try_flatten()
+        .boxed()
+}
+
+fn bound_raw_batch(batch: RecordBatch, column: &str, budget: usize) -> Result<Vec<RecordBatch>> {
+    let vectors = get_column_from_batch(&batch, column)?;
+    let vector_bytes = match vectors.data_type() {
+        DataType::List(_) => multivector_row_bytes(vectors.data_type(), 1)?,
+        DataType::FixedSizeList(field, dimension) => {
+            let width = field.data_type().primitive_width().ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "unsupported vector element type {}",
+                    field.data_type()
+                ))
+            })?;
+            usize::try_from(*dimension)
+                .ok()
+                .and_then(|dim| dim.checked_mul(width))
+                .ok_or_else(|| {
+                    Error::invalid_input(format!("invalid vector dimension {dimension}"))
+                })?
+        }
+        data_type => {
+            return Err(Error::invalid_input(format!(
+                "unsupported vector type {data_type}"
+            )));
+        }
+    };
+    let max_vectors = (budget / vector_bytes.saturating_add(8).max(1)).max(1);
+    if batch.num_rows() == 0 {
+        return Ok(vec![batch]);
+    }
+    let Some(lists) = vectors.as_list_opt::<i32>() else {
+        let slices = batch.num_rows().div_ceil(max_vectors);
+        return Ok(slice_evenly(batch, slices).collect());
+    };
+    let DataType::List(item) = lists.data_type() else {
+        return Err(Error::internal("list vectors have a non-list data type"));
+    };
+    let mut bounded = Vec::new();
+    let mut start = 0;
+    let mut count = 0usize;
+    for row in 0..batch.num_rows() {
+        let len = lists.value_length(row) as usize;
+        let hidden = lists.is_null(row) && len > 0;
+        if hidden || len > max_vectors {
+            if row > start {
+                bounded.push(batch.slice(start, row - start));
+            }
+            let source_row = batch.slice(row, 1);
+            if hidden {
+                // IPC includes child buffers even for null list parents. Drop
+                // invisible children without allocating a mask over those values.
+                let empty = ListArray::new(
+                    item.clone(),
+                    arrow_buffer::OffsetBuffer::new(vec![0, 0].into()),
+                    lists.values().slice(0, 0),
+                    Some(arrow_buffer::NullBuffer::new_null(1)),
+                );
+                bounded.push(source_row.replace_column_by_name(column, Arc::new(empty))?);
+            } else {
+                bounded.extend(split_multivector_rows(&source_row, column, max_vectors)?);
+            }
+            start = row + 1;
+            count = 0;
+        } else {
+            let len = len.max(1);
+            if row > start && count + len > max_vectors {
+                bounded.push(batch.slice(start, row - start));
+                start = row;
+                count = 0;
+            }
+            count += len;
+        }
+    }
+    if start < batch.num_rows() {
+        bounded.push(batch.slice(start, batch.num_rows() - start));
+    }
+    Ok(bounded)
+}
+
+/// A snapshot scan or an immutable copy of an explicit input stream.
+#[derive(Clone)]
+pub(in crate::index::vector) enum RawVectorSource {
+    Empty,
+    Dataset {
+        dataset: Arc<crate::Dataset>,
+        column: String,
+        fragments: Option<Vec<u32>>,
+        replay: Arc<tokio::sync::OnceCell<RawReplay>>,
+    },
+    Replay(RawReplay),
+}
+
+impl RawVectorSource {
+    pub(super) async fn open(&self) -> Result<BatchStream> {
+        match self {
+            Self::Empty => Ok(stream::empty().boxed()),
+            Self::Dataset {
+                dataset,
+                column,
+                fragments,
+                replay,
+            } => {
+                // Multivector scans sample row widths to choose batch sizes.
+                // Fix boundaries across assignment passes as well as values,
+                // while retaining dataset origin for setter invalidation.
+                replay
+                    .get_or_try_init(|| async {
+                        let input = super::pipeline::scan_dataset_vectors(
+                            dataset,
+                            column,
+                            fragments.as_deref(),
+                        )
+                        .await?;
+                        RecordingInput::new(bound_raw_input(input, column))
+                            .finish(dataset.session().spill_store())
+                            .await
+                    })
+                    .await?
+                    .open()
+                    .await
+            }
+            Self::Replay(replay) => replay.open().await,
+        }
+    }
+}
+
+/// A completed spill can be opened independently for planning and final shuffle.
+/// The range table has one entry per batch, never one entry per vector.
+#[derive(Clone)]
+pub(in crate::index::vector) struct RawReplay {
+    spill: Option<Arc<dyn Spill>>,
+    ranges: Arc<[Range<usize>]>,
+}
+
+impl RawReplay {
+    pub(super) fn select(&self, indices: &[usize]) -> Result<Self> {
+        let ranges = indices
+            .iter()
+            .map(|index| {
+                self.ranges.get(*index).cloned().ok_or_else(|| {
+                    Error::internal(format!("IVF sample batch {index} is missing from replay"))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            spill: self.spill.clone(),
+            ranges: ranges.into(),
+        })
+    }
+
+    pub(super) async fn open(&self) -> Result<BatchStream> {
+        let Some(spill) = &self.spill else {
+            return Ok(stream::empty().boxed());
+        };
+        let reader = spill.reader().await?;
+        let ranges = self.ranges.clone();
+        Ok(
+            stream::try_unfold((reader, ranges, 0), |(reader, ranges, next)| async move {
+                let Some(range) = ranges.get(next) else {
+                    return Ok(None);
+                };
+                let bytes = reader
+                    .get_range_u64(range.start as u64..range.end as u64)
+                    .await?;
+                let batch = spawn_cpu(move || read_ipc_stream_single(&bytes)).await?;
+                Ok(Some((batch, (reader, ranges, next + 1))))
+            })
+            .boxed(),
+        )
+    }
+}
+
+/// Own every consumed batch until its complete bytes have reached the spill.
+/// Cancellation can interrupt serialization, a partial write, or shutdown; none
+/// of those operations may silently replace the caller's values with a scan.
+pub(in crate::index::vector) struct RecordingInput {
+    input: BatchStream,
+    writer: Option<Box<dyn Writer>>,
+    spill: Option<Arc<dyn Spill>>,
+    ranges: Vec<Range<usize>>,
+    pending_batch: Option<RecordBatch>,
+    pending_bytes: Vec<u8>,
+    written: usize,
+    position: usize,
+    exhausted: bool,
+    failure: Option<String>,
+}
+
+impl RecordingInput {
+    pub(super) fn new(input: BatchStream) -> Self {
+        Self {
+            input,
+            writer: None,
+            spill: None,
+            ranges: Vec::new(),
+            pending_batch: None,
+            pending_bytes: Vec::new(),
+            written: 0,
+            position: 0,
+            exhausted: false,
+            failure: None,
+        }
+    }
+
+    pub(super) async fn finish(&mut self, store: &dyn SpillStore) -> Result<RawReplay> {
+        if let Some(error) = &self.failure {
+            return Err(Error::invalid_input(format!(
+                "IVF input replay failed; supply a new input stream before retrying: {error}"
+            )));
+        }
+        let result = self.finish_inner(store).await;
+        if let Err(error) = &result {
+            self.failure = Some(error.to_string());
+        }
+        result
+    }
+
+    async fn finish_inner(&mut self, store: &dyn SpillStore) -> Result<RawReplay> {
+        loop {
+            if self.pending_batch.is_none() && !self.exhausted {
+                self.pending_batch = self.input.try_next().await?;
+                self.exhausted = self.pending_batch.is_none();
+            }
+            let Some(batch) = &self.pending_batch else {
+                break;
+            };
+            if self.writer.is_none() {
+                let (writer, spill) = store.new_spill().await?;
+                self.writer = Some(writer);
+                self.spill = Some(spill.into());
+            }
+            if self.pending_bytes.is_empty() {
+                let batch = batch.clone();
+                self.pending_bytes = spawn_cpu(move || -> Result<Vec<u8>> {
+                    let mut bytes = Vec::new();
+                    write_ipc_stream(&batch, &mut bytes)?;
+                    Ok(bytes)
+                })
+                .await?;
+            }
+            let writer = self.writer.as_mut().ok_or_else(|| {
+                Error::internal("IVF replay writer missing for a pending input batch")
+            })?;
+            while self.written < self.pending_bytes.len() {
+                let count = writer.write(&self.pending_bytes[self.written..]).await?;
+                if count == 0 {
+                    return Err(Error::io("IVF input replay write returned zero bytes"));
+                }
+                self.written = self
+                    .written
+                    .checked_add(count)
+                    .ok_or_else(|| Error::invalid_input("IVF input replay batch size overflow"))?;
+            }
+            let end = self
+                .position
+                .checked_add(self.written)
+                .ok_or_else(|| Error::invalid_input("IVF input replay file size overflow"))?;
+            self.ranges.push(self.position..end);
+            self.position = end;
+            self.pending_batch = None;
+            self.pending_bytes.clear();
+            self.written = 0;
+        }
+        if let Some(writer) = self.writer.as_mut() {
+            Writer::shutdown(writer).await?;
+        }
+        Ok(RawReplay {
+            spill: self.spill.clone(),
+            ranges: self.ranges.clone().into(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{ArrayRef, StructArray, record_batch};
+    use lance_arrow::FixedSizeListArrayExt;
+    use lance_io::spill::LocalSpillStore;
+    use tokio::sync::Notify;
+
+    #[test]
+    fn raw_nested_vectors_keep_parent_nulls_and_discard_codes() -> Result<()> {
+        let values: ArrayRef = Arc::new(arrow_array::FixedSizeListArray::try_new_from_values(
+            arrow_array::Float32Array::from(vec![1., 2.]),
+            1,
+        )?);
+        let nested = StructArray::new(
+            vec![arrow_schema::Field::new(
+                "v.with.dots",
+                values.data_type().clone(),
+                false,
+            )]
+            .into(),
+            vec![values.clone()],
+            Some(arrow_buffer::NullBuffer::from(vec![true, false])),
+        );
+        let batch = RecordBatch::try_from_iter([
+            ("data", Arc::new(nested) as ArrayRef),
+            (
+                lance_core::ROW_ID,
+                Arc::new(arrow_array::UInt64Array::from(vec![1, 2])) as ArrayRef,
+            ),
+            (lance_index::vector::flat::storage::FLAT_COLUMN, values),
+        ])?;
+        let raw = raw_vector_batch(&batch, "data.`v.with.dots`")?;
+        assert_eq!(raw.num_columns(), 2);
+        let vectors = &raw["data.`v.with.dots`"];
+        assert!(vectors.is_valid(0));
+        assert!(vectors.is_null(1));
+        assert!(
+            raw.schema()
+                .field_with_name("data.`v.with.dots`")?
+                .is_nullable()
+        );
+        assert_eq!(&raw[lance_core::ROW_ID], &batch[lance_core::ROW_ID]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_recording_replays_the_prefix_and_remaining_input() -> Result<()> {
+        let first = record_batch!(("id", UInt64, [1, 1]), ("value", Int32, [Some(5), None]))?;
+        let second = record_batch!(("id", UInt64, [2]), ("value", Int32, [Some(8)]))?;
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let ready = entered.clone();
+        let released = release.clone();
+        let next = second.clone();
+        let input = stream::iter([Ok(first.clone())])
+            .chain(stream::once(async move {
+                ready.notify_one();
+                released.notified().await;
+                Ok(next)
+            }))
+            .boxed();
+        let store = LocalSpillStore::new()?;
+        let mut recording = RecordingInput::new(input);
+        {
+            let finish = recording.finish(&store);
+            tokio::pin!(finish);
+            tokio::select! {
+                result = &mut finish => panic!("recording should suspend: {:?}", result.err()),
+                _ = entered.notified() => {}
+            }
+        }
+        release.notify_one();
+        let replay = recording.finish(&store).await?;
+        drop(recording);
+        for _ in 0..2 {
+            let batches = replay.open().await?.try_collect::<Vec<_>>().await?;
+            assert_eq!(batches, vec![first.clone(), second.clone()]);
+        }
+        let selected = replay.select(&[1])?;
+        drop(replay);
+        assert_eq!(
+            selected.open().await?.try_collect::<Vec<_>>().await?,
+            vec![second]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_input_cannot_be_retried_as_a_successful_prefix() -> Result<()> {
+        let batch = record_batch!(("id", UInt64, [1]))?;
+        let input =
+            stream::iter([Ok(batch), Err(Error::invalid_input("failed input suffix"))]).boxed();
+        let mut recording = RecordingInput::new(input);
+        let store = LocalSpillStore::new()?;
+        let error = recording.finish(&store).await.err().unwrap();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("failed input suffix"));
+        let error = recording.finish(&store).await.err().unwrap();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("supply a new input stream"));
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::top_level(false)]
+    #[case::nested(true)]
+    fn bounded_fixed_vectors_preserve_nested_schema(#[case] nested: bool) -> Result<()> {
+        let values: ArrayRef = Arc::new(arrow_array::FixedSizeListArray::try_new_from_values(
+            arrow_array::Float32Array::from(vec![0., 1., 2., 3., 4., 5.]),
+            1,
+        )?);
+        let (name, column, values) = if nested {
+            let field = Arc::new(arrow_schema::Field::new(
+                "v.with.dots",
+                values.data_type().clone(),
+                true,
+            ));
+            (
+                "data",
+                "data.`v.with.dots`",
+                Arc::new(StructArray::from(vec![(field, values)])) as ArrayRef,
+            )
+        } else {
+            ("vec", "vec", values)
+        };
+        let batch = RecordBatch::try_from_iter([
+            (name, values),
+            (
+                lance_core::ROW_ID,
+                Arc::new(arrow_array::UInt64Array::from(vec![0, 1, 2, 3, 4, 5])) as ArrayRef,
+            ),
+        ])?;
+        let batch = raw_vector_batch(&batch, column)?;
+        let bounded = bound_raw_batch(batch.clone(), column, 24)?;
+        assert!(bounded.iter().all(|batch| batch.num_rows() <= 2));
+        assert_eq!(
+            arrow::compute::concat_batches(&batch.schema(), &bounded)?,
+            batch
+        );
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::top_level(false)]
+    #[case::nested(true)]
+    #[tokio::test]
+    async fn bounded_multivectors_preserve_nulls_and_repeated_ids(
+        #[case] nested: bool,
+    ) -> Result<()> {
+        let values = arrow_array::FixedSizeListArray::try_new_from_values(
+            arrow_array::Float32Array::from((0..19).map(|value| value as f32).collect::<Vec<_>>()),
+            1,
+        )?;
+        let item = Arc::new(arrow_schema::Field::new(
+            "custom_item",
+            values.data_type().clone(),
+            false,
+        ));
+        let lists: ArrayRef = Arc::new(ListArray::new(
+            item,
+            arrow_buffer::OffsetBuffer::new(vec![0, 3, 15, 15, 19].into()),
+            Arc::new(values),
+            Some(arrow_buffer::NullBuffer::from(vec![
+                true, false, true, true,
+            ])),
+        ));
+        let (name, column, lists) = if nested {
+            let field = Arc::new(arrow_schema::Field::new(
+                "vectors",
+                lists.data_type().clone(),
+                true,
+            ));
+            (
+                "data",
+                "data.vectors",
+                Arc::new(StructArray::from(vec![(field, lists)])) as ArrayRef,
+            )
+        } else {
+            ("vec", "vec", lists)
+        };
+        let batch = RecordBatch::try_from_iter([
+            (name, lists),
+            (
+                lance_core::ROW_ID,
+                Arc::new(arrow_array::UInt64Array::from(vec![10, 11, 12, 13])) as ArrayRef,
+            ),
+        ])?;
+        let batch = raw_vector_batch(&batch, column)?;
+        let bounded = bound_raw_batch(batch.clone(), column, 24)?;
+        let store = LocalSpillStore::new()?;
+        let replay = RecordingInput::new(stream::iter(bounded.into_iter().map(Ok)).boxed())
+            .finish(&store)
+            .await?;
+        let mut batches = replay.open().await?;
+        let mut ids = Vec::<u64>::new();
+        let mut vectors = Vec::<f32>::new();
+        let mut nulls = 0;
+        let mut empty = 0;
+        while let Some(piece) = batches.try_next().await? {
+            assert_eq!(piece.schema(), batch.schema());
+            let values = get_column_from_batch(&piece, column)?;
+            let lists = values.as_list::<i32>();
+            assert!(lists.value_offsets().last().unwrap() - lists.value_offsets()[0] <= 2);
+            ids.extend(
+                piece[lance_core::ROW_ID]
+                    .as_primitive::<arrow_array::types::UInt64Type>()
+                    .values(),
+            );
+            for row in 0..lists.len() {
+                if lists.is_null(row) {
+                    nulls += 1;
+                    assert_eq!(
+                        lists.value_length(row),
+                        0,
+                        "hidden children must not reach IPC"
+                    );
+                } else {
+                    empty += usize::from(lists.value_length(row) == 0);
+                    vectors.extend(
+                        lists
+                            .value(row)
+                            .as_fixed_size_list()
+                            .values()
+                            .as_primitive::<arrow_array::types::Float32Type>()
+                            .values(),
+                    );
+                }
+            }
+        }
+        assert_eq!(ids, vec![10, 10, 11, 12, 13, 13]);
+        assert_eq!(vectors, vec![0., 1., 2., 15., 16., 17., 18.]);
+        assert_eq!(nulls, 1);
+        assert_eq!(empty, 1);
+        Ok(())
+    }
+
+    #[derive(Clone, Copy)]
+    enum PauseAt {
+        PartialWrite,
+        Shutdown,
+    }
+
+    struct SpillGate {
+        entered: Notify,
+        released: std::sync::atomic::AtomicBool,
+    }
+
+    struct GatedStore {
+        inner: LocalSpillStore,
+        pause: PauseAt,
+        gate: Arc<SpillGate>,
+    }
+
+    struct GatedWriter {
+        inner: Box<dyn Writer>,
+        pause: PauseAt,
+        gate: Arc<SpillGate>,
+        accepted: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl SpillStore for GatedStore {
+        async fn new_spill(&self) -> Result<(Box<dyn Writer>, Box<dyn Spill>)> {
+            let (inner, spill) = self.inner.new_spill().await?;
+            Ok((
+                Box::new(GatedWriter {
+                    inner,
+                    pause: self.pause,
+                    gate: self.gate.clone(),
+                    accepted: 0,
+                }),
+                spill,
+            ))
+        }
+    }
+
+    impl tokio::io::AsyncWrite for GatedWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            data: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if matches!(self.pause, PauseAt::PartialWrite)
+                && !self.gate.released.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                if self.accepted > 0 {
+                    self.gate.entered.notify_one();
+                    return std::task::Poll::Pending;
+                }
+                let count = std::task::ready!(
+                    std::pin::Pin::new(&mut self.inner).poll_write(cx, &data[..data.len().min(7)])
+                )?;
+                self.accepted += count;
+                return std::task::Poll::Ready(Ok(count));
+            }
+            std::pin::Pin::new(&mut self.inner).poll_write(cx, data)
+        }
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Writer for GatedWriter {
+        async fn tell(&mut self) -> Result<usize> {
+            self.inner.tell().await
+        }
+        async fn shutdown(&mut self) -> Result<lance_io::object_writer::WriteResult> {
+            if matches!(self.pause, PauseAt::Shutdown)
+                && !self.gate.released.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                self.gate.entered.notify_one();
+                futures::future::pending::<()>().await;
+            }
+            Writer::shutdown(&mut self.inner).await
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::partial_write(PauseAt::PartialWrite)]
+    #[case::shutdown(PauseAt::Shutdown)]
+    #[tokio::test]
+    async fn cancelled_spill_write_resumes_without_losing_bytes(
+        #[case] pause: PauseAt,
+    ) -> Result<()> {
+        let batch = record_batch!(("id", UInt64, [1, 2]))?;
+        let gate = Arc::new(SpillGate {
+            entered: Notify::new(),
+            released: std::sync::atomic::AtomicBool::new(false),
+        });
+        let store = GatedStore {
+            inner: LocalSpillStore::new()?,
+            pause,
+            gate: gate.clone(),
+        };
+        let mut recording = RecordingInput::new(stream::iter([Ok(batch.clone())]).boxed());
+        {
+            let finish = recording.finish(&store);
+            tokio::pin!(finish);
+            tokio::select! {
+                _ = gate.entered.notified() => {}
+                result = &mut finish => panic!("spill should suspend: {:?}", result.err()),
+            }
+        }
+        match pause {
+            PauseAt::PartialWrite => assert_eq!(recording.written, 7),
+            PauseAt::Shutdown => assert!(recording.exhausted),
+        }
+        assert!(recording.spill.as_ref().unwrap().reader().await.is_err());
+        gate.released
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let replay = recording.finish(&store).await?;
+        drop(recording);
+        drop(store);
+        assert_eq!(
+            replay.open().await?.try_collect::<Vec<_>>().await?,
+            vec![batch]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn empty_input_needs_no_spill_quota() -> Result<()> {
+        let store = LocalSpillStore::with_cap(0)?;
+        let replay = RecordingInput::new(stream::empty().boxed())
+            .finish(&store)
+            .await?;
+        assert!(replay.open().await?.try_next().await?.is_none());
+        Ok(())
+    }
+}

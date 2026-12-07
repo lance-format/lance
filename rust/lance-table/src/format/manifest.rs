@@ -949,7 +949,8 @@ impl ManifestBuildConfig {
     }
 
     /// Recompute the manifest's feature flags from the fragments and settings.
-    /// Passing `false` leaves whatever flags the previous manifest carried.
+    /// Passing `false` leaves whatever flags the previous manifest carried; the
+    /// commit still sets the Decimal32/Decimal64 bits its schema requires.
     ///
     /// Default is `true`.
     pub fn with_auto_set_feature_flags(mut self, enabled: bool) -> Self {

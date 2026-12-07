@@ -44,7 +44,8 @@ class Version(TypedDict):
 def _convert_version_timestamp(version: Version) -> Version:
     # TODO: python datetime supports only microsecond precision. When a
     # separate Version object is implemented, expose the precise timestamp
-    # (ns) to python.
+    # (ns) to python. delta() treats this floored value as the microsecond
+    # boundary, so passing it back still names this version.
     ts_nanos = version["timestamp"]
     # replace() keeps the fold that marks the second pass through a repeated
     # local hour, which adding a timedelta would reset.
@@ -73,7 +74,8 @@ class Tags:
         Parameters
         ----------
         tag: str
-            The name of the tag to retrieve.
+            A tag name or an escaped key from :meth:`list` for a historical
+            record written through a different S3 adapter.
 
         Returns
         -------
@@ -109,7 +111,8 @@ class Tags:
         dict[str, Tag]
             A dictionary mapping tag names to tag metadata, including the
             referenced branch, version, timestamps, manifest size, and any
-            attached metadata.
+            attached metadata. If two historical S3 records have the same name,
+            the other record has an escaped key accepted by :meth:`get`.
         """
         return self._ds.tags()
 
@@ -120,7 +123,7 @@ class Tags:
         Parameters
         ----------
         tag: str
-            The name of the tag to retrieve.
+            A tag name or an escaped key accepted by :meth:`get`.
 
         Returns
         -------

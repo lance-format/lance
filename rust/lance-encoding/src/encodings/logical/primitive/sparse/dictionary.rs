@@ -5,12 +5,16 @@
 
 use super::*;
 use crate::compression::{
-    BlockDecompressor, create_fixed_width_block_decompressor, field_metadata_params,
+    BlockDecompressor, VariableWidthOffsets, create_fixed_width_block_decompressor,
+    field_metadata_params,
 };
 use crate::data::DictionaryDataBlock;
+use crate::decoder::VariablePageDecodePlan;
 use crate::encodings::physical::checked_fixed_values;
 use crate::encodings::physical::sequence::{BlockCost, select_block_codec};
+use lance_core::cache::WeakLanceCache;
 use lance_core::utils::tokio::spawn_cpu;
+use std::sync::OnceLock;
 
 pub(in crate::encodings::logical::primitive) fn validate(
     layout: &pb23::IndexedValues,
@@ -91,7 +95,7 @@ pub(super) fn encode(
             "Dictionary item encoder returned non-structural metadata",
         ));
     };
-    let planar = crate::format::planar::from_dense_execution(layout)?;
+    let planar = crate::format::planar::from_dense_execution(*layout)?;
     let Some(pb23::ValuePlane {
         codec: Some(pb23::value_plane::Codec::Zipped(mut items)),
     }) = planar.values
@@ -134,7 +138,7 @@ pub(super) struct IndexedScheduler {
     num_items: u64,
     items: FullZipScheduler,
     state: Option<Arc<CachedDictionary>>,
-    cache: Option<Arc<LanceCache>>,
+    cache: Option<(WeakLanceCache, Option<usize>)>,
 }
 impl std::fmt::Debug for IndexedScheduler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -199,8 +203,15 @@ impl IndexedScheduler {
     }
 }
 impl StructuralPageScheduler for IndexedScheduler {
-    fn set_cache(&mut self, cache: Arc<LanceCache>) {
-        self.cache = (cache.capacity_bytes() != Some(0)).then_some(cache);
+    fn set_cache(&mut self, cache: &Arc<LanceCache>) {
+        let cap = cache.capacity_bytes();
+        self.cache = (cap != Some(0)).then(|| (WeakLanceCache::from(cache.as_ref()), cap));
+    }
+
+    fn estimated_size_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + std::mem::size_of_val(self.indices.as_ref())
+            + self.items.estimated_size_bytes()
     }
 
     fn init_layout(&self) -> Result<PageInitialization> {
@@ -337,10 +348,11 @@ impl StructuralPageScheduler for IndexedScheduler {
         // Reuse zipped range coalescing; duplicate requested items are loaded once.
         let cached_io;
         let item_io = if ranges != [0..self.slots] {
-            if let Some(cache) = &self.cache {
+            if let Some((cache, capacity_bytes)) = &self.cache {
                 cached_io = Arc::new(DictionaryItemsIo {
                     inner: io.clone(),
                     cache: cache.clone(),
+                    capacity_bytes: *capacity_bytes,
                 }) as Arc<dyn EncodingsIo>;
                 &cached_io
             } else {
@@ -358,7 +370,20 @@ impl StructuralPageScheduler for IndexedScheduler {
                     decoders.push((task.decoder_fut.await?, task.num_rows));
                 }
                 let items = spawn_cpu(move || -> Result<DataBlock> {
-                    let mut builder = DataBlockBuilder::with_capacity_estimate(0);
+                    let mut decoders = decoders.into_iter();
+                    let Some((mut first_decoder, first_count)) = decoders.next() else {
+                        return Ok(DataBlock::AllNull(crate::data::AllNullDataBlock {
+                            num_values: 0,
+                        }));
+                    };
+                    let first = first_decoder.drain(first_count)?.decode()?.data;
+                    if decoders.len() == 0 {
+                        return Ok(first);
+                    }
+                    let estimated_bytes =
+                        first.data_size().saturating_mul(decoders.len() as u64 + 1);
+                    let mut builder = DataBlockBuilder::with_capacity_estimate(estimated_bytes);
+                    builder.append(&first, 0..first.num_values())?;
                     for (mut decoder, count) in decoders {
                         let data = decoder.drain(count)?.decode()?.data;
                         builder.append(&data, 0..data.num_values())?;
@@ -370,6 +395,7 @@ impl StructuralPageScheduler for IndexedScheduler {
                     indices,
                     offset: 0,
                     items: Arc::new(items),
+                    max_value_length: OnceLock::new(),
                 }) as Box<dyn StructuralPageDecoder>)
             }
             .boxed(),
@@ -382,40 +408,78 @@ struct IndexedDecoder {
     indices: Arc<[u32]>,
     offset: usize,
     items: Arc<DataBlock>,
+    max_value_length: OnceLock<Option<u64>>,
 }
 impl StructuralPageDecoder for IndexedDecoder {
     fn num_rows(&self) -> u64 {
         self.indices.len() as u64
     }
+
+    fn decoded_expanded_bytes(&self, count: u64) -> Result<u64> {
+        if count > (self.indices.len() - self.offset) as u64 {
+            return Err(Error::invalid_input(
+                "Dictionary byte planning exceeds selected rows",
+            ));
+        }
+        if count == 0 {
+            return Ok(0);
+        }
+        let DataBlock::VariableWidth(items) = self.items.as_ref() else {
+            return Err(Error::not_supported(
+                "Indexed dictionary byte planning requires variable-width values",
+            ));
+        };
+        // The loaded dictionary is immutable, including after a partial drain.
+        let max_length = self
+            .max_value_length
+            .get_or_init(|| items.max_value_length())
+            .ok_or_else(|| Error::not_supported("Cannot bound indexed dictionary value lengths"))?;
+        let offsets = count
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(u64::from(items.bits_per_offset / 8)));
+        count
+            .checked_mul(max_length)
+            .and_then(|bytes| bytes.checked_add(offsets?))
+            .ok_or_else(|| Error::not_supported("Indexed dictionary byte count overflowed u64"))
+    }
+
     fn drain(&mut self, count: u64) -> Result<Box<dyn DecodePageTask>> {
         let end = self
             .offset
             .checked_add(usize_from_u64(count, "Dictionary drain")?)
             .filter(|&end| end <= self.indices.len())
             .ok_or_else(|| Error::invalid_input("Dictionary drain exceeds selected rows"))?;
-        let indices = LanceBuffer::reinterpret_vec(self.indices[self.offset..end].to_vec());
+        let range = self.offset..end;
         self.offset = end;
         Ok(Box::new(IndexedTask {
-            indices,
-            count,
+            indices: self.indices.clone(),
+            range,
             items: self.items.clone(),
         }))
     }
 }
 #[derive(Debug)]
 struct IndexedTask {
-    indices: LanceBuffer,
-    count: u64,
+    indices: Arc<[u32]>,
+    range: Range<usize>,
     items: Arc<DataBlock>,
+}
+impl IndexedTask {
+    fn selected_indices(&self) -> &[u32] {
+        &self.indices[self.range.clone()]
+    }
 }
 impl DecodePageTask for IndexedTask {
     fn decode(self: Box<Self>) -> Result<DecodedPage> {
+        let selected = self.selected_indices();
+        let count = selected.len() as u64;
+        let indices = LanceBuffer::reinterpret_vec(selected.to_vec());
         Ok(DecodedPage {
             data: DataBlock::Dictionary(DictionaryDataBlock::from_parts(
                 FixedWidthDataBlock {
-                    data: self.indices,
+                    data: indices,
                     bits_per_value: 32,
-                    num_values: self.count,
+                    num_values: count,
                     block_info: BlockInfo::new(),
                 },
                 self.items.as_ref().clone(),
@@ -424,9 +488,42 @@ impl DecodePageTask for IndexedTask {
                 None,
                 None,
                 Arc::new([DefinitionInterpretation::AllValidItem]),
-                self.count,
+                count,
             ),
         })
+    }
+
+    fn variable_decode_plan(&self) -> Option<VariablePageDecodePlan> {
+        let DataBlock::VariableWidth(dictionary) = self.items.as_ref() else {
+            return None;
+        };
+        let selected = self.selected_indices();
+        let decompressed_bytes = dictionary.selected_data_len(selected)?;
+        Some(VariablePageDecodePlan {
+            num_values: selected.len() as u64,
+            decompressed_bytes,
+            bits_per_offset: dictionary.bits_per_offset,
+        })
+    }
+
+    fn decode_variable_into(
+        self: Box<Self>,
+        out_data: &mut Vec<u8>,
+        out_offsets: &mut VariableWidthOffsets,
+    ) -> Result<RepDefUnraveler> {
+        let DataBlock::VariableWidth(dictionary) = self.items.as_ref() else {
+            return Err(Error::internal(
+                "Cannot bridge non-variable-width indexed dictionary values",
+            ));
+        };
+        let selected = self.selected_indices();
+        dictionary.append_selected_variable(selected, out_data, out_offsets)?;
+        Ok(RepDefUnraveler::new(
+            None,
+            None,
+            Arc::new([DefinitionInterpretation::AllValidItem]),
+            selected.len() as u64,
+        ))
     }
 }
 
@@ -435,7 +532,8 @@ impl DecodePageTask for IndexedTask {
 #[derive(Debug)]
 struct DictionaryItemsIo {
     inner: Arc<dyn EncodingsIo>,
-    cache: Arc<LanceCache>,
+    cache: WeakLanceCache,
+    capacity_bytes: Option<usize>,
 }
 
 struct DictionaryItemBytes(Bytes);
@@ -476,6 +574,7 @@ impl EncodingsIo for DictionaryItemsIo {
         priority: u64,
     ) -> BoxFuture<'static, Result<Vec<Bytes>>> {
         let cache = self.cache.clone();
+        let capacity_bytes = self.capacity_bytes;
         let io = self.inner.clone();
         // Cache lookup is asynchronous, but reads must start during scheduling.
         // Waiting for a decoder to poll this future serializes sibling pages.
@@ -499,10 +598,7 @@ impl EncodingsIo for DictionaryItemsIo {
                 for ((position, key), bytes) in misses.into_iter().zip(loaded) {
                     // Coalesced reads may share a much larger allocation. Cache
                     // an owned item so its accounted size matches retained memory.
-                    if cache
-                        .capacity_bytes()
-                        .is_none_or(|capacity| bytes.len() < capacity)
-                    {
+                    if capacity_bytes.is_none_or(|capacity| bytes.len() < capacity) {
                         let value = Arc::new(DictionaryItemBytes(Bytes::copy_from_slice(&bytes)));
                         cache.insert_with_key(&key, value).await;
                     }
@@ -516,5 +612,89 @@ impl EncodingsIo for DictionaryItemsIo {
         })
         .map(|result| result.map_err(Error::from).and_then(|result| result))
         .boxed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::StringArray;
+
+    #[rstest::rstest]
+    #[case::utf8(DataType::Utf8, 4)]
+    #[case::large_utf8(DataType::LargeUtf8, 8)]
+    fn expanded_bytes_do_not_consume_indices(#[case] data_type: DataType, #[case] width: u64) {
+        let array =
+            arrow_cast::cast(&StringArray::from(vec!["", "abc", "longest"]), &data_type).unwrap();
+        let mut decoder = IndexedDecoder {
+            indices: Arc::from([2, 0, 1, 2]),
+            offset: 0,
+            items: Arc::new(DataBlock::from_decoded_array(array)),
+            max_value_length: OnceLock::new(),
+        };
+        assert_eq!(decoder.decoded_expanded_bytes(0).unwrap(), 0);
+        assert!(decoder.max_value_length.get().is_none());
+        for _ in 0..2 {
+            assert_eq!(decoder.decoded_expanded_bytes(1).unwrap(), 7 + 2 * width);
+            assert_eq!(
+                decoder.decoded_expanded_bytes(4).unwrap(),
+                4 * 7 + 5 * width
+            );
+        }
+        assert_eq!(decoder.max_value_length.get(), Some(&Some(7)));
+        assert!(matches!(
+            decoder.decoded_bytes(1),
+            Err(Error::NotSupported { .. })
+        ));
+        for expected in [["longest", ""], ["abc", "longest"]] {
+            assert_eq!(
+                decoder.decoded_expanded_bytes(2).unwrap(),
+                2 * 7 + 3 * width
+            );
+            let decoded = decoder.drain(2).unwrap().decode().unwrap();
+            let actual = make_array(decoded.data.into_arrow(data_type.clone(), true).unwrap());
+            let expected =
+                arrow_cast::cast(&StringArray::from(expected.to_vec()), &data_type).unwrap();
+            assert_eq!(actual.as_ref(), expected.as_ref());
+        }
+        assert_eq!(decoder.decoded_expanded_bytes(0).unwrap(), 0);
+        for rows in [1, u64::MAX] {
+            assert!(matches!(
+                decoder.decoded_expanded_bytes(rows),
+                Err(Error::InvalidInput { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn expanded_bytes_decline_invalid_dictionary_offsets() {
+        let mut items = DataBlock::from_decoded_array(Arc::new(StringArray::from(vec!["value"])));
+        let DataBlock::VariableWidth(values) = &mut items else {
+            unreachable!()
+        };
+        values.offsets = LanceBuffer::reinterpret_vec(vec![0_u32, 6]);
+        let decoder = IndexedDecoder {
+            indices: Arc::from([0]),
+            offset: 0,
+            items: Arc::new(items),
+            max_value_length: OnceLock::new(),
+        };
+        for _ in 0..2 {
+            assert!(matches!(
+                decoder.decoded_expanded_bytes(1),
+                Err(Error::NotSupported { .. })
+            ));
+        }
+        assert_eq!(decoder.max_value_length.get(), Some(&None));
+        let unsupported = IndexedDecoder {
+            items: Arc::new(DataBlock::AllNull(crate::data::AllNullDataBlock {
+                num_values: 1,
+            })),
+            ..decoder
+        };
+        assert!(matches!(
+            unsupported.decoded_expanded_bytes(1),
+            Err(Error::NotSupported { .. })
+        ));
     }
 }

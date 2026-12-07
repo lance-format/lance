@@ -1681,12 +1681,13 @@ CoalesceBatchesExec: target_batch_size=8192
       KNNVectorDistance: metric=l2
         CoalescePartitionsExec
           UnionExec
-            ProjectionExec: expr=[_distance@3 as _distance, _rowid@2 as _rowid, vec@0 as vec]
+            ProjectionExec: expr=[_distance@2 as _distance, _rowid@0 as _rowid, vec@1 as vec]
               FilterExec: _distance@... IS NOT NULL
                 SortExec: TopK(fetch=11), expr=...
                   KNNVectorDistance: metric=l2
-                    FilterExec: i@1 > 10
-                      LanceScan: uri=..., projection=[vec, i], row_id=true, row_addr=false, ordered=false, range=None
+                    Take: columns=\"_rowid, (vec)\"
+                      CoalesceBatchesExec: target_batch_size=8192
+                        MaterializeIndex: query=[i > 10]@i_idx(BTree)
             Take: columns=\"_distance, _rowid, (vec)\"
               CoalesceBatchesExec: target_batch_size=8192
                 SortExec: TopK(fetch=11), expr=...
@@ -1701,12 +1702,12 @@ FilterExec: _distance@... IS NOT NULL
     KNNVectorDistance: metric=l2
       CoalescePartitionsExec
         UnionExec
-          ProjectionExec: expr=[_distance@3 as _distance, _rowid@2 as _rowid, vec@0 as vec]
+          ProjectionExec: expr=[_distance@2 as _distance, _rowid@1 as _rowid, vec@0 as vec]
             FilterExec: _distance@... IS NOT NULL
               SortExec: TopK(fetch=11), expr=...
                 KNNVectorDistance: metric=l2
-                  FilterExec: i@1 > 10
-                    LanceScan: uri=..., projection=[vec, i], row_id=true, row_addr=false, ordered=false, range=None
+                  LanceRead: uri=..., projection=[vec], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=false, full_filter=i > Int32(10), refine_filter=--
+                    ScalarIndexQuery: query=[i > 10]@i_idx(BTree)
           LanceRead: uri=..., projection=[vec], source=stream(_rowid)
             SortExec: TopK(fetch=11), expr=...
               ANNSubIndex: name=..., k=11, deltas=1, metric=L2
@@ -2429,6 +2430,17 @@ async fn test_fts_tail_decode_byte_target(
             ..Default::default()
         })
     });
+    let cold_ordinary = dataset.scan().create_plan().await.unwrap();
+    assert_eq!(
+        find_filtered_read(cold_ordinary.as_ref())
+            .unwrap()
+            .options()
+            .file_reader_options
+            .as_ref()
+            .and_then(|opts| opts.batch_size_bytes),
+        dataset_bytes.or(Some(16 * 1024 * 1024))
+    );
+    assert_eq!(dataset.scan().try_into_batch().await.unwrap().num_rows(), 6);
     let ordinary = dataset.scan().create_plan().await.unwrap();
     assert_eq!(
         find_filtered_read(ordinary.as_ref())

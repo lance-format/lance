@@ -121,10 +121,17 @@ fn first_field_index_by_id(
     None
 }
 
+fn push_field_protos(field: &Field, out: &mut Vec<pb::Field>) {
+    out.push(pb::Field::from(field));
+    for child in &field.children {
+        push_field_protos(child, out);
+    }
+}
+
 impl From<&Field> for Fields {
     fn from(field: &Field) -> Self {
-        let mut protos = vec![pb::Field::from(field)];
-        protos.extend(field.children.iter().flat_map(|val| Self::from(val).0));
+        let mut protos = Vec::with_capacity(1 + field.children.len());
+        push_field_protos(field, &mut protos);
         Self(protos)
     }
 }
@@ -349,10 +356,10 @@ impl TryFrom<FieldsWithMeta> for Schema {
 /// Convert a Schema to a list of protobuf Field.
 impl From<&Schema> for Fields {
     fn from(schema: &Schema) -> Self {
-        let mut protos = vec![];
-        schema.fields.iter().for_each(|f| {
-            protos.extend(Self::from(f).0);
-        });
+        let mut protos = Vec::with_capacity(schema.fields.len());
+        for field in &schema.fields {
+            push_field_protos(field, &mut protos);
+        }
         Self(protos)
     }
 }

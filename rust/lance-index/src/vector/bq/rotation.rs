@@ -24,7 +24,7 @@ use rand::RngCore;
 const FAST_ROTATION_ROUNDS: usize = 4;
 
 #[inline]
-fn fwht_in_place(values: &mut [f32]) {
+fn fwht_in_place_scalar(values: &mut [f32]) {
     // In-place FWHT butterfly network.
     // For each stage, pair entries (x, y) and map to (x + y, x - y).
     // Complexity: O(n log n) operations, no extra heap allocation.
@@ -45,6 +45,19 @@ fn fwht_in_place(values: &mut [f32]) {
     }
 }
 
+#[inline]
+fn fwht_in_place(values: &mut [f32]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if values.len() >= 8 {
+            // SAFETY: NEON is part of the aarch64 baseline.
+            unsafe { aarch64::fwht_in_place_neon(values) };
+            return;
+        }
+    }
+    fwht_in_place_scalar(values);
+}
+
 /// Applies a random diagonal matrix with +/-1 entries by toggling the f32
 /// sign bit: bit `i` of `signs` (LSB first) flips `values[i]`.
 type FlipSignsFn = unsafe fn(&mut [f32], &[u8]);
@@ -55,7 +68,11 @@ lance_core::dispatch! {
         {
             &[x86::FLIP_SIGNS_AVX2, FLIP_SIGNS_SCALAR]
         }
-        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        #[cfg(target_arch = "aarch64")]
+        {
+            &[aarch64::FLIP_SIGNS_NEON, FLIP_SIGNS_SCALAR]
+        }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
         {
             &[FLIP_SIGNS_SCALAR]
         }
@@ -120,6 +137,160 @@ mod x86 {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+mod aarch64 {
+    use std::arch::aarch64::*;
+
+    use super::{FlipSignsFn, flip_signs_scalar};
+
+    lance_core::target_kernel! {
+        #[target_features("neon")]
+        #[candidate(pub(super) FLIP_SIGNS_NEON: FlipSignsFn)]
+        pub(super) fn flip_signs_neon(values: &mut [f32], signs: &[u8]) {
+            let full_chunks = values.len() / 8;
+            let bit_select_lo = unsafe { vld1q_u32([0x01u32, 0x02, 0x04, 0x08].as_ptr()) };
+            let bit_select_hi = unsafe { vld1q_u32([0x10u32, 0x20, 0x40, 0x80].as_ptr()) };
+            let sign_flip = vdupq_n_u32(0x8000_0000);
+
+            for (chunk_idx, &mask) in signs.iter().take(full_chunks).enumerate() {
+                let mask_vec = vdupq_n_u32(mask as u32);
+                let flip_lo = vandq_u32(vtstq_u32(mask_vec, bit_select_lo), sign_flip);
+                let flip_hi = vandq_u32(vtstq_u32(mask_vec, bit_select_hi), sign_flip);
+
+                let ptr = unsafe { values.as_mut_ptr().add(chunk_idx * 8) as *mut u32 };
+                let v0 = unsafe { vld1q_u32(ptr) };
+                let v1 = unsafe { vld1q_u32(ptr.add(4)) };
+                unsafe {
+                    vst1q_u32(ptr, veorq_u32(v0, flip_lo));
+                    vst1q_u32(ptr.add(4), veorq_u32(v1, flip_hi));
+                }
+            }
+
+            if full_chunks * 8 < values.len() {
+                flip_signs_scalar(&mut values[full_chunks * 8..], &signs[full_chunks..]);
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn fwht_in_place_neon(values: &mut [f32]) {
+        let len = values.len();
+        debug_assert!(len.is_power_of_two() && len >= 8);
+        let ptr = values.as_mut_ptr();
+
+        // Stage half = 1: pair (2k, 2k+1) across 8 floats per iteration.
+        let mut i = 0;
+        while i < len {
+            let v0 = unsafe { vld1q_f32(ptr.add(i)) };
+            let v1 = unsafe { vld1q_f32(ptr.add(i + 4)) };
+            let evens = vuzp1q_f32(v0, v1);
+            let odds = vuzp2q_f32(v0, v1);
+            let sums = vaddq_f32(evens, odds);
+            let diffs = vsubq_f32(evens, odds);
+            unsafe {
+                vst1q_f32(ptr.add(i), vzip1q_f32(sums, diffs));
+                vst1q_f32(ptr.add(i + 4), vzip2q_f32(sums, diffs));
+            }
+            i += 8;
+        }
+
+        // Stage half = 2: pair (4k..4k+2, 4k+2..4k+4) across 8 floats per iteration.
+        let mut i = 0;
+        while i < len {
+            let v0 = unsafe { vld1q_f32(ptr.add(i)) };
+            let v1 = unsafe { vld1q_f32(ptr.add(i + 4)) };
+            let left = vcombine_f32(vget_low_f32(v0), vget_low_f32(v1));
+            let right = vcombine_f32(vget_high_f32(v0), vget_high_f32(v1));
+            let sums = vaddq_f32(left, right);
+            let diffs = vsubq_f32(left, right);
+            unsafe {
+                vst1q_f32(
+                    ptr.add(i),
+                    vcombine_f32(vget_low_f32(sums), vget_low_f32(diffs)),
+                );
+                vst1q_f32(
+                    ptr.add(i + 4),
+                    vcombine_f32(vget_high_f32(sums), vget_high_f32(diffs)),
+                );
+            }
+            i += 8;
+        }
+
+        // Stages half >= 4: direct 4-wide NEON butterflies.
+        let mut half = 4usize;
+        while half < len {
+            let step = half * 2;
+            let mut base = 0;
+            while base < len {
+                let mut j = 0;
+                while j < half {
+                    let l_ptr = unsafe { ptr.add(base + j) };
+                    let r_ptr = unsafe { ptr.add(base + half + j) };
+                    let lv = unsafe { vld1q_f32(l_ptr) };
+                    let rv = unsafe { vld1q_f32(r_ptr) };
+                    unsafe {
+                        vst1q_f32(l_ptr, vaddq_f32(lv, rv));
+                        vst1q_f32(r_ptr, vsubq_f32(lv, rv));
+                    }
+                    j += 4;
+                }
+                base += step;
+            }
+            half = step;
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn kacs_walk_neon(values: &mut [f32]) {
+        let half = values.len() / 2;
+        let ptr = values.as_mut_ptr();
+        let simd_len = half & !3;
+        let mut i = 0;
+        while i < simd_len {
+            let lv = unsafe { vld1q_f32(ptr.add(i)) };
+            let rv = unsafe { vld1q_f32(ptr.add(half + i)) };
+            unsafe {
+                vst1q_f32(ptr.add(i), vaddq_f32(lv, rv));
+                vst1q_f32(ptr.add(half + i), vsubq_f32(lv, rv));
+            }
+            i += 4;
+        }
+        while i < half {
+            unsafe {
+                let lx = *ptr.add(i);
+                let ry = *ptr.add(half + i);
+                *ptr.add(i) = lx + ry;
+                *ptr.add(half + i) = lx - ry;
+            }
+            i += 1;
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn rescale_neon(values: &mut [f32], factor: f32) {
+        let len = values.len();
+        let ptr = values.as_mut_ptr();
+        let fvec = vdupq_n_f32(factor);
+        let simd_len = len & !7;
+        let mut i = 0;
+        while i < simd_len {
+            let v0 = unsafe { vld1q_f32(ptr.add(i)) };
+            let v1 = unsafe { vld1q_f32(ptr.add(i + 4)) };
+            unsafe {
+                vst1q_f32(ptr.add(i), vmulq_f32(v0, fvec));
+                vst1q_f32(ptr.add(i + 4), vmulq_f32(v1, fvec));
+            }
+            i += 8;
+        }
+        while i < len {
+            unsafe {
+                *ptr.add(i) *= factor;
+            }
+            i += 1;
+        }
+    }
+}
+
 #[inline]
 fn flip_signs(values: &mut [f32], signs: &[u8]) {
     debug_assert!(signs.len() * 8 >= values.len());
@@ -136,24 +307,42 @@ fn flip_signs(values: &mut [f32], signs: &[u8]) {
 
 #[inline]
 fn kacs_walk(values: &mut [f32]) {
-    // A fixed-angle (pi/4) plane-rotation-like sweep over paired coordinates:
-    // (x, y) -> (x + y, x - y). Up to normalization, this is a 2x2 Hadamard block
-    // and corresponds to one Kac-style mixing step.
-    let half = values.len() / 2;
-    let (left, right) = values.split_at_mut(half);
-    for (x, y) in left.iter_mut().zip(right.iter_mut()) {
-        let lx = *x;
-        let ry = *y;
-        *x = lx + ry;
-        *y = lx - ry;
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is part of the aarch64 baseline.
+        unsafe { aarch64::kacs_walk_neon(values) };
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        // A fixed-angle (pi/4) plane-rotation-like sweep over paired coordinates:
+        // (x, y) -> (x + y, x - y). Up to normalization, this is a 2x2 Hadamard block
+        // and corresponds to one Kac-style mixing step.
+        let half = values.len() / 2;
+        let (left, right) = values.split_at_mut(half);
+        for (x, y) in left.iter_mut().zip(right.iter_mut()) {
+            let lx = *x;
+            let ry = *y;
+            *x = lx + ry;
+            *y = lx - ry;
+        }
     }
 }
 
 #[inline]
 fn rescale(values: &mut [f32], factor: f32) {
-    // Keep the transform numerically stable and approximately orthonormal.
-    for value in values.iter_mut() {
-        *value *= factor;
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is part of the aarch64 baseline.
+        unsafe { aarch64::rescale_neon(values, factor) };
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        // Keep the transform numerically stable and approximately orthonormal.
+        for value in values.iter_mut() {
+            *value *= factor;
+        }
     }
 }
 
@@ -363,5 +552,89 @@ mod tests {
                 "dim={dim}: input norm {in_sq}, output norm {out_sq}"
             );
         }
+    }
+
+    #[rstest]
+    #[case(0)]
+    #[case(1)]
+    #[case(7)]
+    #[case(8)]
+    #[case(9)]
+    #[case(15)]
+    #[case(16)]
+    #[case(17)]
+    #[case(24)]
+    #[case(64)]
+    #[case(128)]
+    #[case(129)]
+    #[case(200)]
+    #[case(1024)]
+    #[case(1536)]
+    fn test_fast_rotation_in_place_matches_scalar_reference_bit_for_bit(#[case] dim: usize) {
+        fn scalar_kacs_walk(values: &mut [f32]) {
+            let half = values.len() / 2;
+            let (left, right) = values.split_at_mut(half);
+            for (x, y) in left.iter_mut().zip(right.iter_mut()) {
+                let lx = *x;
+                let ry = *y;
+                *x = lx + ry;
+                *y = lx - ry;
+            }
+        }
+        fn scalar_rescale(values: &mut [f32], factor: f32) {
+            for value in values.iter_mut() {
+                *value *= factor;
+            }
+        }
+        fn scalar_reference(output: &mut [f32], signs: &[u8]) {
+            let dim = output.len();
+            if dim == 0 {
+                return;
+            }
+            let bytes_per_round = sign_bytes_per_round(dim);
+            let trunc_dim = 1usize << dim.ilog2();
+            let scale = 1.0f32 / (trunc_dim as f32).sqrt();
+            if trunc_dim == dim {
+                for round in 0..FAST_ROTATION_ROUNDS {
+                    let offset = round * bytes_per_round;
+                    flip_signs_scalar(output, &signs[offset..offset + bytes_per_round]);
+                    fwht_in_place_scalar(output);
+                    scalar_rescale(output, scale);
+                }
+                return;
+            }
+            let start = dim - trunc_dim;
+            for round in 0..FAST_ROTATION_ROUNDS {
+                let offset = round * bytes_per_round;
+                flip_signs_scalar(output, &signs[offset..offset + bytes_per_round]);
+                if round % 2 == 0 {
+                    let head = &mut output[..trunc_dim];
+                    fwht_in_place_scalar(head);
+                    scalar_rescale(head, scale);
+                } else {
+                    let tail = &mut output[start..];
+                    fwht_in_place_scalar(tail);
+                    scalar_rescale(tail, scale);
+                }
+                scalar_kacs_walk(output);
+            }
+            scalar_rescale(output, 0.25);
+        }
+
+        let mut rng = SmallRng::seed_from_u64(0x9e37_79b9 ^ dim as u64);
+        let input: Vec<f32> = (0..dim)
+            .map(|_| rng.random_range(-2.0f32..2.0f32))
+            .collect();
+        let signs = deterministic_signs(dim);
+
+        let mut expected = input.clone();
+        scalar_reference(&mut expected, &signs);
+
+        let mut actual = input;
+        apply_fast_rotation_in_place(&mut actual, &signs);
+
+        let expected_bits: Vec<u32> = expected.iter().map(|v| v.to_bits()).collect();
+        let actual_bits: Vec<u32> = actual.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(actual_bits, expected_bits, "dim={dim}");
     }
 }

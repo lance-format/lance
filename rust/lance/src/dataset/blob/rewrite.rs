@@ -18,8 +18,9 @@ pub struct BlobV2BatchRewritePlan(RuntimeRewritePlan);
 impl BlobV2BatchRewritePlan {
     /// Build a plan from the dataset schema and scanned batch schema.
     ///
-    /// Input must include `_rowaddr`; Struct children must be complete and in
-    /// dataset order. Scan legacy blobs as binary and Blob v2 as descriptors.
+    /// Input must include `_rowaddr`. Structs containing Blob v2 fields must
+    /// include all children. Children are matched by name and retain their input order.
+    /// Scan legacy blobs as binary and Blob v2 as descriptors.
     /// `keep_row_addr` retains `_rowaddr` in the output.
     ///
     /// `preserve_managed` keeps payload references instead of materializing bytes.

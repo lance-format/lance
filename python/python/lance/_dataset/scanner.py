@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import operator
+import sys
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -157,16 +158,19 @@ def _snapshot_scanner_builder(builder: "ScannerBuilder") -> Dict[str, Any]:
     handling modes or injects `_rowaddr` for lazy blob export.
     """
 
-    def snapshot_value(value: Any) -> Any:
+    def snapshot_value(key: str, value: Any) -> Any:
+        if key == "_scan_stats_callback":
+            # A bound callback must still notify the caller's original object.
+            return value
+        if key == "_fragments" and value is not None:
+            return tuple(value)
         try:
             return copy.deepcopy(value)
         except (TypeError, AttributeError):
             return value
 
     return {
-        key: tuple(value)
-        if key == "_fragments" and value is not None
-        else snapshot_value(value)
+        key: snapshot_value(key, value)
         for key, value in vars(builder).items()
         if key != "ds"
     }
@@ -188,6 +192,36 @@ def _scanner_from_snapshot(
         else:
             setattr(builder, key, value)
     return builder.to_scanner()
+
+
+def _without_pagination_and_ordering(scanner: Any) -> Any:
+    """Drop limit, offset, and ordering from an ordinary scan before counting.
+
+    They shape the output without changing which rows match, and the count
+    aggregate rejects them. Search scans keep them because limit can decide
+    how many results are ranked.
+    """
+    if type(scanner) is not LanceScanner or scanner._snapshot is None:
+        return scanner
+    snapshot = scanner._snapshot
+    output_options = ("_limit", "_offset", "_orderings")
+    search_options = (
+        "_nearest",
+        "_minhash_query",
+        "_full_text_query",
+        "_search_filter",
+    )
+    if all(snapshot.get(key) is None for key in output_options) or any(
+        snapshot.get(key) is not None for key in search_options
+    ):
+        return scanner
+    # Clone the native scan to keep the dataset version it captured; the
+    # Python dataset handle may have moved to another version since.
+    return LanceScanner(
+        scanner._scanner.without_pagination_and_ordering(),
+        scanner._ds,
+        {**snapshot, **dict.fromkeys(output_options)},
+    )
 
 
 def _is_null_blob_description(description: Any) -> bool:
@@ -290,7 +324,7 @@ def _fetch_blob_files_for_paths(
 def _place_blob_files(
     dataframe: "pd.DataFrame",
     blob_files: dict[str, list[Optional[BlobFile]]],
-    schema: pa.Schema,
+    column_names: list[str],
 ) -> None:
     top_level: dict[str, list[Optional[BlobFile]]] = {}
     nested: dict[str, list[Optional[BlobFile]]] = {}
@@ -301,9 +335,9 @@ def _place_blob_files(
         else:
             nested[path] = values
 
-    for index, field in enumerate(schema):
-        if field.name in top_level:
-            dataframe.insert(index, field.name, top_level[field.name])
+    for index, name in enumerate(column_names):
+        if name in top_level:
+            dataframe.insert(index, name, top_level[name])
 
     for path, values in nested.items():
         _replace_in_struct_column(dataframe, path, values)
@@ -608,7 +642,7 @@ def _build_vector_search_query(
         0.1, 0.25 and 0.5 target 80%, 90% and 95% mean partition-routing recall,
         respectively. Intermediate budgets interpolate geometrically between
         these anchors. These empirical targets do not guarantee end-to-end
-        Recall@k. Hamming and larger k retain uncalibrated interpolation.
+        Recall@k. Larger k extrapolates the float-metric probe budgets.
         Later expansion to find enough candidates is unchanged. This is
         independent of approx_mode, ef and refinement, and is not a recall
         guarantee. When supplied, effort ignores nprobes, including an explicit
@@ -779,6 +813,16 @@ def _build_vector_search_query(
     }
 
 
+def _check_positive(name: str, value: Optional[int]) -> None:
+    if value is not None and int(value) <= 0:
+        raise ValueError(f"{name} must be greater than 0")
+
+
+def _check_non_negative(name: str, value: Optional[int]) -> None:
+    if value is not None and int(value) < 0:
+        raise ValueError(f"{name} must be non-negative")
+
+
 class ScannerBuilder:
     def __init__(self, ds: LanceDataset):
         self.ds = ds
@@ -811,9 +855,11 @@ class ScannerBuilder:
         self._full_text_query = None
         self._use_scalar_index = None
         self._ignored_scalar_indices = None
+        self._ordered_index = None
         self._include_deleted_rows = None
         self._scan_stats_callback: Optional[Callable[[ScanStatistics], None]] = None
         self._strict_batch_size = False
+        self._ordered_results = True
         self._orderings = None
         self._disable_scoring_autoprojection = False
         self._substrait_aggregate = None
@@ -837,6 +883,13 @@ class ScannerBuilder:
             setter = getattr(self, key, None)
             if setter is None:
                 raise ValueError(f"Unknown option {key}")
+            if (
+                key == "filter"
+                and isinstance(value, dict)
+                and ("expr_filter" in value or "search_filter" in value)
+            ):
+                setter(value)
+                continue
             if isinstance(value, dict):
                 setter(**value)
             else:
@@ -849,6 +902,7 @@ class ScannerBuilder:
         If a byte limit is also configured, both limits apply and the one
         reached first determines the batch size.
         """
+        _check_positive("batch_size", batch_size)
         self._batch_size = batch_size
         return self
 
@@ -863,6 +917,7 @@ class ScannerBuilder:
         ``FileReaderOptions``.  A scanner-level setting takes precedence
         over the dataset-level default.
         """
+        _check_non_negative("batch_size_bytes", batch_size_bytes)
         self._batch_size_bytes = batch_size_bytes
         return self
 
@@ -885,6 +940,7 @@ class ScannerBuilder:
 
         This parameter is only used when reading v2 files
         """
+        _check_non_negative("io_buffer_size", io_buffer_size)
         self._io_buffer_size = io_buffer_size
         return self
 
@@ -950,19 +1006,29 @@ class ScannerBuilder:
     def filter(
         self,
         filter: Union[
-            str, pa.compute.Expression, FullTextQuery, VectorSearchQuery, dict
+            str, pa.compute.Expression, FullTextQuery, VectorSearchQuery, dict[str, Any]
         ],
+        *,
+        index_name: Optional[str] = None,
     ) -> ScannerBuilder:
         """
         Add a filter to the scanner.
 
         :param filter: The filter to apply.  This can be a string, a pyarrow compute
             expression, a FullTextQuery, a VectorSearchQuery, or a dictionary.
+        :param index_name: Logical FTS index to use for a FullTextQuery filter.
+            A dictionary can supply this alongside ``search_filter``. The named
+            index must match every query field and its document granularity.
+            Omitting the name uses the default FTS index.
 
         :return: The scanner builder.
         """
+        if index_name is not None and not isinstance(filter, (FullTextQuery, dict)):
+            raise ValueError("index_name is only supported for a full-text filter")
         if isinstance(filter, FullTextQuery):
-            self._search_filter = PySearchFilter.from_full_text_query(filter.inner)
+            self._search_filter = PySearchFilter.from_full_text_query(
+                filter.inner, index_name=index_name
+            )
         elif isinstance(filter, VectorSearchQuery):
             self._search_filter = PySearchFilter.from_vector_search_query(
                 filter.inner()
@@ -972,13 +1038,18 @@ class ScannerBuilder:
         elif isinstance(filter, pa.compute.Expression):
             self._substrait_filter = _serialize_expression(filter, self.ds._ds.schema)
         else:
+            if index_name is not None and filter.get("index_name") is not None:
+                raise ValueError("index_name must be supplied only once")
+            index_name = filter.get("index_name", index_name)
+            search_filter = filter.get("search_filter")
+            if index_name is not None and not isinstance(search_filter, FullTextQuery):
+                raise ValueError("index_name is only supported for a full-text filter")
             expr_filter = filter.get("expr_filter")
             if expr_filter is not None:
                 self.filter(expr_filter)
 
-            search_filter = filter.get("search_filter")
             if search_filter is not None:
-                self.filter(search_filter)
+                self.filter(search_filter, index_name=index_name)
 
         return self
 
@@ -1071,12 +1142,16 @@ class ScannerBuilder:
         return self
 
     def ignored_scalar_indices(self, index_names: Iterable[str]) -> ScannerBuilder:
-        """Ignore named scalar indices from expression-filter planning.
+        """Ignore named scalar indices from expression-filter planning and ordered
+        reads.
 
         Other scalar indices remain eligible, and the original filter is still
         evaluated. Names that do not identify an available scalar index have no
         effect. This option is ignored when scalar indices are disabled with
         :meth:`use_scalar_index`.
+
+        An ignored index never serves an ordered read for :meth:`order_by`. See
+        :meth:`ordered_index`.
 
         Inverted index names are also honored for expression filters such as
         ``contains_tokens``, which fall back to evaluating the function without
@@ -1093,6 +1168,28 @@ class ScannerBuilder:
         if any(not isinstance(name, str) or not name for name in index_names):
             raise ValueError("ignored_scalar_indices must contain non-empty strings")
         self._ignored_scalar_indices = index_names
+        return self
+
+    def ordered_index(self, mode: str) -> ScannerBuilder:
+        """
+        Set whether a B-tree index may be read in key order to serve ``order_by``
+
+        With ``"auto"``, the default, a scan with a limit that orders by one column
+        with a B-tree index reads that index in key order and stops after
+        ``offset + limit`` live rows, instead of sorting every row.  This applies
+        when the scan has no filter or a filter that the same index answers
+        exactly.  An index named in :meth:`ignored_scalar_indices` never serves
+        the read.  ``"off"`` always sorts.  ``"required"`` plans as ``"auto"``
+        does, but when the scan cannot serve ``order_by`` from an index, it raises
+        ``ValueError`` instead of sorting.  The message says why, for example that
+        the scan has no limit.  Under ``"auto"`` and ``"off"``,
+        ``explain_plan(verbose=True)`` prints the same reason after the plan.
+        Under ``"required"``, ``explain_plan`` raises the same ``ValueError`` that
+        planning does.  A scan without ``order_by`` is not affected.
+        Names are case-insensitive, and the scanner rejects any other name with a
+        ``ValueError``.  Other uses of scalar indices are not affected.
+        """
+        self._ordered_index = mode
         return self
 
     def with_fragments(
@@ -1201,7 +1298,7 @@ class ScannerBuilder:
             0.1, 0.25 and 0.5 target 80%, 90% and 95% mean partition-routing recall,
             respectively. Intermediate budgets interpolate geometrically between
             these anchors. These empirical targets do not guarantee end-to-end
-            Recall@k. Hamming and larger k retain uncalibrated interpolation.
+            Recall@k. Larger k extrapolates the float-metric probe budgets.
             Later expansion to find enough candidates is unchanged. This is
             independent of approx_mode, ef and refinement, and is not a recall
             guarantee. When supplied, effort ignores nprobes, including an explicit
@@ -1337,6 +1434,8 @@ class ScannerBuilder:
         self,
         query: str | FullTextQuery,
         columns: Optional[List[str]] = None,
+        *,
+        index_name: Optional[str] = None,
     ) -> ScannerBuilder:
         """
         Filter rows by full text searching. *Experimental API*,
@@ -1351,14 +1450,32 @@ class ScannerBuilder:
             If Query, the query object to search for,
             and the `columns` parameter will be ignored.
         columns : list of str, optional
-            The columns to search in. If None, search in all indexed columns.
+            The columns to search in. If None, search in all indexed columns,
+            or the named index's field when ``index_name`` is supplied.
+        index_name : str, optional
+            Select a logical FTS index. All query leaves must target its field
+            and use compatible document granularity. A missing or incompatible
+            name raises an error. For ordinary FTS retrieval, unindexed rows
+            use the selected index's analyzer unless ``fast_search`` is enabled.
+            When reranking vector candidates, FTS scans all candidates with
+            that analyzer regardless of FTS index coverage or ``fast_search``.
+            Omitting the name preserves default selection: the first compatible
+            index in snapshot metadata order, including indices with empty
+            coverage. Calling this method again replaces the query and name.
+
+        Examples
+        --------
+        .. code-block:: python
+
+            builder.full_text_search("hello", index_name="text_raw")
         """
-        if isinstance(query, FullTextQuery):
+        if isinstance(query, FullTextQuery) and index_name is None:
             self._full_text_query = query.inner
         else:
             self._full_text_query = {
-                "query": query,
-                "columns": columns,
+                "query": query.inner if isinstance(query, FullTextQuery) else query,
+                "columns": None if isinstance(query, FullTextQuery) else columns,
+                "index_name": index_name,
             }
         return self
 
@@ -1437,6 +1554,11 @@ class ScannerBuilder:
         self._orderings = normalized_orderings
         return self
 
+    def ordered_results(self, ordered: bool) -> ScannerBuilder:
+        """Require score-ordered results for vector or full-text searches."""
+        self._ordered_results = ordered
+        return self
+
     def disable_scoring_autoprojection(self, disable: bool = True) -> ScannerBuilder:
         self._disable_scoring_autoprojection = disable
         return self
@@ -1502,6 +1624,8 @@ class ScannerBuilder:
             self._row_addr_allowlist,
             self._row_addr_blocklist,
             self._minhash_query,
+            self._ordered_results,
+            self._ordered_index,
         )
         return LanceScanner(scanner, dataset, _snapshot_scanner_builder(self))
 
@@ -1581,12 +1705,23 @@ class LanceScanner(pa.dataset.Scanner):
         non_blob_table = (
             table.drop_columns(columns_to_drop) if columns_to_drop else table
         )
-        if non_blob_table.num_columns == 0:
+        non_blob_schema = non_blob_table.schema
+        if len(non_blob_schema) == 0:
             dataframe = pd.DataFrame(index=range(table.num_rows))
         else:
             dataframe = non_blob_table.to_pandas(**kwargs)
 
-        _place_blob_files(dataframe, blob_files, schema)
+        column_names = schema.names
+        if len(dataframe.columns) < len(non_blob_schema):
+            # Arrow moved stored index fields out of the DataFrame's data columns.
+            metadata = non_blob_schema.pandas_metadata or {}
+            index_fields = {
+                name
+                for name in metadata.get("index_columns", [])
+                if isinstance(name, str) and non_blob_schema.get_field_index(name) >= 0
+            }
+            column_names = [name for name in column_names if name not in index_fields]
+        _place_blob_files(dataframe, blob_files, column_names)
         return dataframe
 
     @property
@@ -1771,7 +1906,17 @@ class LanceScanner(pa.dataset.Scanner):
         -------
         Table
         """
-        return self.to_table()[:num_rows]
+        if type(self) is not LanceScanner:
+            # Subclasses can customize the table or reader used by head.
+            return self.to_table()[:num_rows]
+        if num_rows is None:
+            return self.to_table()
+        stop = operator.index(num_rows)
+        if stop < 0:
+            return self.to_table()[:stop]
+        if stop >= sys.maxsize:
+            return self.to_table()
+        return self._scanner.to_pyarrow(stop).read_all()
 
     def count_rows(self) -> int:
         """Count rows matching the scanner filter.

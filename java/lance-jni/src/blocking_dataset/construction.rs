@@ -4,11 +4,12 @@
 use super::conversions::extract_namespace_info;
 use super::refs::transform_jref_to_ref;
 use super::{BlockingDataset, NATIVE_DATASET};
+use crate::arrow_compat::reject_java_narrow_decimals;
 use crate::block_on;
 use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
 use crate::session::session_from_handle;
-use crate::traits::{FromJString, IntoJava};
+use crate::traits::{FromJObjectWithEnv, FromJString, IntoJava, import_vec_to_rust};
 use crate::utils::{
     extract_base_store_params, extract_storage_options, extract_write_params, to_rust_map,
 };
@@ -350,6 +351,39 @@ fn inner_native_migrate_manifest_paths_v2(env: &mut JNIEnv, java_dataset: JObjec
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeAddBases(
+    mut env: JNIEnv,
+    java_dataset: JObject,
+    new_bases: JObject,              // List<BasePath>
+    transaction_properties: JObject, // Optional<Map<String, String>>
+) {
+    ok_or_throw_without_return!(
+        env,
+        inner_native_add_bases(&mut env, java_dataset, new_bases, transaction_properties)
+    )
+}
+
+fn inner_native_add_bases(
+    env: &mut JNIEnv,
+    java_dataset: JObject,
+    new_bases: JObject,
+    transaction_properties: JObject,
+) -> Result<()> {
+    let new_bases = import_vec_to_rust(env, &new_bases, |env, base| base.extract_object(env))?;
+    let transaction_properties = env.get_optional(&transaction_properties, |env, map_obj| {
+        let jmap = JMap::from_env(env, &map_obj)?;
+        to_rust_map(env, &jmap)
+    })?;
+    let mut dataset_guard =
+        unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
+    let new_dataset = block_on(
+        Arc::new(dataset_guard.inner.clone()).add_bases(new_bases, transaction_properties),
+    )?;
+    dataset_guard.inner = new_dataset;
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_lance_Dataset_nativeMigrateToStableRowIds(
     mut env: JNIEnv,
     java_dataset: JObject,
@@ -364,6 +398,27 @@ fn inner_native_migrate_to_stable_row_ids(env: &mut JNIEnv, java_dataset: JObjec
     let mut dataset_guard =
         unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
     block_on(dataset_guard.inner.migrate_to_stable_row_ids())?;
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeMigrateToNonReusableFieldIds(
+    mut env: JNIEnv,
+    java_dataset: JObject,
+) {
+    ok_or_throw_without_return!(
+        env,
+        inner_native_migrate_to_non_reusable_field_ids(&mut env, java_dataset)
+    )
+}
+
+fn inner_native_migrate_to_non_reusable_field_ids(
+    env: &mut JNIEnv,
+    java_dataset: JObject,
+) -> Result<()> {
+    let mut dataset_guard =
+        unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
+    block_on(dataset_guard.inner.migrate_to_non_reusable_field_ids())?;
     Ok(())
 }
 
@@ -444,6 +499,7 @@ fn inner_create_with_ffi_stream<'local>(
 ) -> Result<JObject<'local>> {
     let stream_ptr = arrow_array_stream_addr as *mut FFI_ArrowArrayStream;
     let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
+    reject_java_narrow_decimals(&arrow::record_batch::RecordBatchReader::schema(&reader))?;
 
     // Create the namespace wrapper for commit handling (if provided)
     let namespace_info = extract_namespace_info(env, &namespace_obj, &table_id_obj)?;

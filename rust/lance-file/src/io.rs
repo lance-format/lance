@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 use futures::{FutureExt, future::BoxFuture};
+use lance_core::utils::request_planner::RequestPlanner;
 use lance_core::utils::tokio::spawn;
 use lance_encoding::EncodingsIo;
 use lance_io::scheduler::FileScheduler;
@@ -60,27 +61,42 @@ async fn concat_chunks(chunks: Vec<Bytes>) -> lance_core::Result<Bytes> {
 #[derive(Debug)]
 pub struct LanceEncodingsIo {
     scheduler: FileScheduler,
-    /// Size of chunks when reading large pages
-    read_chunk_size: u64,
+    /// Optional explicit chunk-size override for splitting large ranges.
+    /// When `None`, defaults to `DEFAULT_READ_CHUNK_SIZE.max(scheduler.max_iop_size())`
+    /// so buffered stores do not split ranges that `FileScheduler` immediately
+    /// re-coalesces and `concat_chunks` then copies.
+    read_chunk_size: Option<u64>,
 }
 
 impl LanceEncodingsIo {
     pub fn new(scheduler: FileScheduler) -> Self {
         Self {
             scheduler,
-            read_chunk_size: DEFAULT_READ_CHUNK_SIZE,
+            read_chunk_size: None,
         }
     }
 
     pub fn with_read_chunk_size(mut self, read_chunk_size: u64) -> Self {
-        self.read_chunk_size = read_chunk_size;
+        self.read_chunk_size = Some(read_chunk_size);
         self
+    }
+
+    fn effective_read_chunk_size(&self) -> u64 {
+        match self.read_chunk_size {
+            Some(size) if self.scheduler.is_direct_io() => size.max(self.scheduler.max_iop_size()),
+            Some(size) => size,
+            None => DEFAULT_READ_CHUNK_SIZE.max(self.scheduler.max_iop_size()),
+        }
     }
 }
 
 impl EncodingsIo for LanceEncodingsIo {
     fn io_buffer_size(&self) -> Option<u64> {
         Some(self.scheduler.io_buffer_size())
+    }
+
+    fn coalesce_gap(&self) -> u64 {
+        self.scheduler.block_size()
     }
 
     fn with_bypass_backpressure(&self) -> Option<Arc<dyn EncodingsIo>> {
@@ -107,6 +123,49 @@ impl EncodingsIo for LanceEncodingsIo {
         }))
     }
 
+    fn with_request_planner(&self, planner: Arc<RequestPlanner>) -> Option<Arc<dyn EncodingsIo>> {
+        Some(Arc::new(Self {
+            scheduler: self.scheduler.with_request_planner(planner),
+            read_chunk_size: self.read_chunk_size,
+        }))
+    }
+
+    fn submit_request_or_sync(
+        &self,
+        ranges: Vec<std::ops::Range<u64>>,
+        priority: u64,
+    ) -> lance_encoding::SubmittedIoRequest {
+        let read_chunk_size = self.effective_read_chunk_size();
+        for range in &ranges {
+            if range.start > range.end {
+                return lance_encoding::SubmittedIoRequest::Ready(
+                    Err(lance_core::Error::invalid_input(format!(
+                        "Invalid read range {}..{}: start is after end",
+                        range.start, range.end
+                    ))),
+                    None,
+                );
+            }
+            // Empty ranges skip the I/O layer in submit_request (avoiding
+            // coalescing across out-of-bounds empty ranges like [99..100, 101..101]),
+            // and oversized ranges require chunk splitting + reassembly.
+            if range.is_empty() || range.end - range.start > read_chunk_size {
+                return lance_encoding::SubmittedIoRequest::Pending(
+                    self.submit_request(ranges, priority),
+                );
+            }
+        }
+        match self.scheduler.submit_request_or_sync(ranges, priority) {
+            lance_io::scheduler::SubmittedRequest::Ready(res, reservation) => {
+                let guard: Option<Arc<dyn Send + Sync>> = Some(Arc::new(reservation));
+                lance_encoding::SubmittedIoRequest::Ready(res, guard)
+            }
+            lance_io::scheduler::SubmittedRequest::Pending(fut) => {
+                lance_encoding::SubmittedIoRequest::Pending(fut)
+            }
+        }
+    }
+
     fn submit_request(
         &self,
         ranges: Vec<std::ops::Range<u64>>,
@@ -127,6 +186,8 @@ impl EncodingsIo for LanceEncodingsIo {
         // reassemble our results, inserting empties and merging parts
         let mut needs_reassembly = false;
 
+        let read_chunk_size = self.effective_read_chunk_size();
+
         // Split large ranges into smaller chunks
         //
         // TODO: consider read_chunk_size before submitting requests.
@@ -140,9 +201,9 @@ impl EncodingsIo for LanceEncodingsIo {
             }
             let range_size = range.end - range.start;
 
-            if range_size > self.read_chunk_size {
+            if range_size > read_chunk_size {
                 needs_reassembly = true;
-                let num_chunks = range_size.div_ceil(self.read_chunk_size);
+                let num_chunks = range_size.div_ceil(read_chunk_size);
                 let chunk_size = range_size / num_chunks;
 
                 for i in 0..num_chunks {
@@ -214,6 +275,19 @@ mod tests {
 
     use super::*;
     use crate::testing::FsFixture;
+    use rstest::rstest;
+
+    /// A registry with the opt-in `file+direct` scheme registered (Linux only).
+    /// `file+direct` is deliberately absent from the default registry.
+    fn direct_registry() -> Arc<lance_io::object_store::ObjectStoreRegistry> {
+        let registry = Arc::new(lance_io::object_store::ObjectStoreRegistry::default());
+        #[cfg(target_os = "linux")]
+        registry.insert(
+            "file+direct",
+            Arc::new(lance_io::object_store::providers::local::FileStoreProvider),
+        );
+        registry
+    }
 
     #[tokio::test]
     async fn test_split_range_reassembles() {
@@ -239,6 +313,315 @@ mod tests {
                 &data[range.start as usize..range.end as usize],
                 "range {range:?}"
             );
+        }
+    }
+
+    // A 32 MiB read (a Lance 2.0 page) is split into 8 MiB chunks, then 16 MiB
+    // IOPs, on a buffered store, and read as one IOP on a direct-I/O store.
+    #[rstest]
+    #[case::buffered("file", 2)]
+    #[cfg_attr(target_os = "linux", case::direct_io("file+direct", 1))]
+    #[tokio::test]
+    async fn test_large_read_iops(#[case] scheme: &str, #[case] expected_iops: u64) {
+        const PAGE: usize = 32 * 1024 * 1024;
+        let dir = lance_core::utils::tempfile::TempStdDir::default();
+        let file_path = dir.join("data.bin");
+        let data: Vec<u8> = (0..PAGE + 4096).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&file_path, &data).unwrap();
+
+        let uri = format!("{scheme}://{}", file_path.display());
+        let (store, path) = lance_io::object_store::ObjectStore::from_uri_and_params(
+            direct_registry(),
+            &uri,
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        let scheduler = lance_io::scheduler::ScanScheduler::new(
+            store,
+            lance_io::scheduler::SchedulerConfig::default_for_testing(),
+        );
+        let file_scheduler = scheduler
+            .open_file(&path, &CachedFileSize::unknown())
+            .await
+            .unwrap();
+        let io = LanceEncodingsIo::new(file_scheduler);
+
+        let range = 100..(100 + PAGE as u64);
+        let bytes = io.submit_request(vec![range.clone()], 0).await.unwrap();
+        assert_eq!(bytes.len(), 1);
+        assert_eq!(
+            bytes[0].as_ref(),
+            &data[range.start as usize..range.end as usize]
+        );
+        assert_eq!(scheduler.stats().iops, expected_iops);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn cpu_seconds() -> f64 {
+        // SAFETY: `usage` is a plain-old-data out-parameter that getrusage fills.
+        let usage = unsafe {
+            let mut usage: libc::rusage = std::mem::zeroed();
+            libc::getrusage(libc::RUSAGE_SELF, &mut usage);
+            usage
+        };
+        let secs = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 * 1e-6;
+        secs(usage.ru_utime) + secs(usage.ru_stime)
+    }
+
+    // Scan benchmark: reads `LANCE_BENCH_FILE` in `LANCE_BENCH_PAGE`-byte
+    // pages through `LanceEncodingsIo`, as a decoder does (many requests in
+    // flight, results consumed in order), and prints throughput, IOPs and CPU
+    // seconds per GB. Run one configuration per process, for example:
+    //
+    //   LANCE_BENCH_FILE=/data/big.bin LANCE_BENCH_SCHEME=file+direct \
+    //     cargo test --release -p lance-file bench_scan_pages -- --ignored --nocapture
+    //
+    // Other knobs: LANCE_BENCH_PAGE (bytes, default 32 MiB), LANCE_BENCH_IO
+    // (scheduler I/O parallelism, default 32), LANCE_BENCH_WINDOW (requests in
+    // flight, default 4 * IO), LANCE_BENCH_BUFFER (scheduler byte budget,
+    // default 1 GiB), LANCE_BENCH_CHUNK (read_chunk_size override, bytes). The
+    // file's cached pages are dropped first with posix_fadvise(DONTNEED) so
+    // every run starts cold.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "benchmark; needs LANCE_BENCH_FILE"]
+    #[allow(clippy::print_stdout)]
+    async fn bench_scan_pages() {
+        use futures::stream::{FuturesOrdered, StreamExt};
+        use std::os::unix::io::AsRawFd;
+
+        let file_path = std::env::var("LANCE_BENCH_FILE").expect("set LANCE_BENCH_FILE");
+        let scheme: String = env_or("LANCE_BENCH_SCHEME", "file".to_string());
+        let page: u64 = env_or("LANCE_BENCH_PAGE", 32 * 1024 * 1024);
+        let io: u32 = env_or("LANCE_BENCH_IO", 32);
+        let window: usize = env_or("LANCE_BENCH_WINDOW", 4 * io as usize);
+        let buffer: u64 = env_or("LANCE_BENCH_BUFFER", 1024 * 1024 * 1024);
+        let chunk: Option<u64> = std::env::var("LANCE_BENCH_CHUNK")
+            .ok()
+            .and_then(|v| v.parse().ok());
+
+        let file = std::fs::File::open(&file_path).unwrap();
+        let size = file.metadata().unwrap().len();
+        // SAFETY: plain syscall on an open descriptor.
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        drop(file);
+
+        let uri = format!("{scheme}://{file_path}");
+        let (store, path) = lance_io::object_store::ObjectStore::from_uri_and_params(
+            direct_registry(),
+            &uri,
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        let scheduler = lance_io::scheduler::ScanScheduler::new_with_io_parallelism(
+            store,
+            lance_io::scheduler::SchedulerConfig {
+                io_buffer_size_bytes: buffer,
+                use_lite_scheduler: Some(false),
+            },
+            std::num::NonZeroU32::new(io).unwrap(),
+        );
+        let file_scheduler = scheduler
+            .open_file(&path, &CachedFileSize::unknown())
+            .await
+            .unwrap();
+        let mut enc = LanceEncodingsIo::new(file_scheduler);
+        if let Some(chunk) = chunk {
+            enc = enc.with_read_chunk_size(chunk);
+        }
+        let enc = Arc::new(enc);
+
+        let pages = size.div_ceil(page);
+        let cpu_start = cpu_seconds();
+        let start = std::time::Instant::now();
+        let mut inflight = FuturesOrdered::new();
+        let mut next = 0;
+        let mut total = 0u64;
+        let mut checksum = 0u8;
+        while next < pages || !inflight.is_empty() {
+            while next < pages && inflight.len() < window {
+                let range = next * page..((next + 1) * page).min(size);
+                inflight.push_back(enc.submit_request(vec![range], next));
+                next += 1;
+            }
+            let bytes = inflight.next().await.unwrap().unwrap();
+            total += bytes[0].len() as u64;
+            checksum ^= bytes[0][0];
+        }
+        let wall = start.elapsed().as_secs_f64();
+        let cpu = cpu_seconds() - cpu_start;
+        assert_eq!(total, size);
+        let gb = total as f64 / 1e9;
+        println!(
+            "BENCH scheme={scheme} page={page} io={io} window={window} gb={gb:.1} wall={wall:.2}s \
+             gbps={:.2} reqs={} iops={} cpu={cpu:.2}s cpu_per_gb={:.3}s chk={checksum}",
+            gb / wall,
+            scheduler.stats().requests,
+            scheduler.stats().iops,
+            cpu / gb,
+        );
+    }
+
+    #[tokio::test]
+    async fn test_submit_request_or_sync_mixed_empty_range_at_eof() {
+        use bytes::Bytes;
+        use lance_io::object_store::ObjectStore;
+        use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+        use lance_io::utils::CachedFileSize;
+        use object_store::path::Path;
+
+        let store = Arc::new(ObjectStore::memory());
+        let path = Path::from("hundred_bytes");
+        let payload: Vec<u8> = (0u8..100).collect();
+        store.put(&path, &payload).await.unwrap();
+
+        let scheduler = ScanScheduler::new(store, SchedulerConfig::new(64 * 1024));
+        let file = scheduler
+            .open_file(&path, &CachedFileSize::new(100))
+            .await
+            .unwrap()
+            .with_block_size(16);
+        let io = LanceEncodingsIo::new(file);
+
+        // [99..100, 101..101] on a 100-byte file with coalesce gap >= 1 must
+        // skip the empty range rather than coalescing into 99..101 past EOF.
+        let res = match io.submit_request_or_sync(vec![99..100, 101..101], 0) {
+            lance_encoding::SubmittedIoRequest::Ready(res, _guard) => res.unwrap(),
+            lance_encoding::SubmittedIoRequest::Pending(fut) => fut.await.unwrap(),
+        };
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0], Bytes::from_static(&[99]));
+        assert!(res[1].is_empty());
+    }
+
+    // The sync fast path falls back to async if the I/O loop holds the queue lock.
+    // Use one runtime thread so these assertions depend only on the byte budget.
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_submit_request_or_sync_enforces_backpressure_when_consumer_paused() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::Duration;
+
+        use bytes::Bytes;
+        use futures::future::BoxFuture;
+        use lance_io::object_store::ObjectStore;
+        use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+        use lance_io::traits::Reader;
+        use object_store::path::Path;
+
+        #[derive(Debug)]
+        struct AlwaysHitSyncReader {
+            data: Bytes,
+            path: Path,
+            async_reads: Arc<AtomicU64>,
+        }
+
+        impl lance_core::deepsize::DeepSizeOf for AlwaysHitSyncReader {
+            fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
+                self.data.len()
+            }
+        }
+
+        impl Reader for AlwaysHitSyncReader {
+            fn path(&self) -> &Path {
+                &self.path
+            }
+            fn block_size(&self) -> usize {
+                1
+            }
+            fn io_parallelism(&self) -> usize {
+                4
+            }
+            fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+                let len = self.data.len();
+                Box::pin(async move { Ok(len) })
+            }
+            fn try_get_range_sync(
+                &self,
+                range: std::ops::Range<u64>,
+            ) -> Option<object_store::Result<Bytes>> {
+                Some(Ok(self
+                    .data
+                    .slice(range.start as usize..range.end as usize)))
+            }
+            fn get_range(
+                &self,
+                range: std::ops::Range<usize>,
+            ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+                self.async_reads.fetch_add(1, Ordering::AcqRel);
+                let bytes = self.data.slice(range);
+                Box::pin(async move { Ok(bytes) })
+            }
+            fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
+                let data = self.data.clone();
+                Box::pin(async move { Ok(data) })
+            }
+        }
+
+        let async_reads = Arc::new(AtomicU64::new(0));
+        let reader = Arc::new(AlwaysHitSyncReader {
+            data: Bytes::from(vec![7u8; 4096]),
+            path: Path::from("bp_enc_io"),
+            async_reads: async_reads.clone(),
+        });
+        let store = Arc::new(ObjectStore::memory());
+        let scheduler = ScanScheduler::new(store, SchedulerConfig::new(1024));
+        let file = scheduler.open_reader(reader).with_block_size(1);
+        let io = LanceEncodingsIo::new(file);
+
+        // Two 512-byte sync cache hits saturate the 1024-byte scan I/O budget.
+        let g1 = match io.submit_request_or_sync(vec![0..512], 0) {
+            lance_encoding::SubmittedIoRequest::Ready(Ok(bufs), guard) => {
+                assert_eq!(bufs[0].len(), 512);
+                guard
+            }
+            _ => panic!("expected first sync hit"),
+        };
+        let g2 = match io.submit_request_or_sync(vec![512..1024], 1) {
+            lance_encoding::SubmittedIoRequest::Ready(Ok(bufs), guard) => {
+                assert_eq!(bufs[0].len(), 512);
+                guard
+            }
+            _ => panic!("expected second sync hit"),
+        };
+        // While the consumer is paused (guards held), a third lower-priority
+        // request must fall back to the async queue and pause rather than
+        // buffering beyond io_buffer_size.
+        let fut3 = match io.submit_request_or_sync(vec![1024..1536], 2) {
+            lance_encoding::SubmittedIoRequest::Pending(fut) => fut,
+            lance_encoding::SubmittedIoRequest::Ready(_, _) => {
+                panic!("sync hit bypassed scan io_buffer_size backpressure")
+            }
+        };
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(async_reads.load(Ordering::Acquire), 0);
+
+        // Consuming/dropping the first guard refunds budget and unblocks fut3.
+        drop(g1);
+        let bufs3 = tokio::time::timeout(Duration::from_secs(2), fut3)
+            .await
+            .expect("third read must resume after backpressure refund")
+            .unwrap();
+        assert_eq!(bufs3[0].len(), 512);
+        assert_eq!(async_reads.load(Ordering::Acquire), 1);
+
+        // Dropping the remaining guard refunds the full 1024-byte budget so a
+        // full-budget sync read succeeds immediately.
+        drop(g2);
+        match io.submit_request_or_sync(vec![0..1024], 3) {
+            lance_encoding::SubmittedIoRequest::Ready(Ok(bufs), _guard) => {
+                assert_eq!(bufs[0].len(), 1024);
+            }
+            _ => panic!("expected full-budget sync hit after releasing all guards"),
         }
     }
 }
