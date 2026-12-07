@@ -256,17 +256,8 @@ impl StructuralFieldDecoder for StructuralListDecoder {
         &self.data_type
     }
 
-    fn plan_decoded_bytes(&self, rows_remaining: u64) -> Result<[u64; 8]> {
-        let mut estimates = [0; 8];
-        for (bytes, candidate) in estimates
-            .iter_mut()
-            .zip(crate::decoder::CANDIDATE_BATCH_SIZES)
-        {
-            *bytes = self
-                .decoded_repeated_bytes(u64::from(candidate).min(rows_remaining))?
-                .bytes;
-        }
-        Ok(estimates)
+    fn decoded_bytes(&self, num_rows: u64) -> Result<u64> {
+        Ok(self.decoded_repeated_bytes(num_rows)?.bytes)
     }
 
     fn decoded_repeated_bytes(
