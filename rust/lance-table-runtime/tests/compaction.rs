@@ -1,18 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::collections::{BTreeMap, HashMap};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use arrow_array::types::{Int32Type, UInt64Type};
-use arrow_array::{RecordBatch, RecordBatchIterator, cast::AsArray, record_batch};
+use arrow_array::{
+    Int64Array, RecordBatch, RecordBatchIterator, StringArray, cast::AsArray, record_batch,
+};
+use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use futures::stream;
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERSION};
 use lance_file::reader::FileReader;
 use lance_file::version::LanceFileVersion;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
-use lance_table::format::IndexMetadata;
-use lance_table::transaction::{Operation, Transaction};
+use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
+use lance_table::format::clustering::{
+    ENFORCED_CLUSTERING_KEY, IDENTITY_CLUSTERING_CONFIG_KEY, IDENTITY_VALUE_KEY,
+    IdentityClusteringProvider,
+};
+use lance_table::format::{BasePath, IndexMetadata};
+use lance_table::transaction::{Operation, Transaction, UpdateMap, UpdateMapEntry};
+use lance_table_runtime::blob::{BlobArrayBuilder, BlobFieldOptions, blob_field_with_options};
 use lance_table_runtime::optimize::{
     CompactionMode, CompactionOptions, CompactionPlan, CompactionScope, CompactionTask,
     CompactionTaskKind, RewriteResult, TaskData, commit_compaction, compact_files, plan_compaction,
@@ -462,4 +473,319 @@ async fn eager_compaction_without_bindings_preserves_opaque_index(#[case] stable
     assert_eq!(table.fragments()[0], protected);
     let stored = table.load_index_metadata().await.unwrap();
     assert_eq!(*stored, vec![index]);
+}
+
+async fn activate_identity_clustering(
+    table: Table,
+    key: &str,
+    routes: BTreeMap<String, u32>,
+) -> Table {
+    let field_id = table.schema().field(key).unwrap().id;
+    let (definition, config) =
+        IdentityClusteringProvider::prepare_registration(&table.manifest, field_id, routes, true)
+            .unwrap();
+    let active_ids = format!("[{}]", definition.id);
+    let version = table.version_id();
+    CommitBuilder::new(Arc::new(table))
+        .with_clustering_definitions(vec![definition])
+        .execute(Transaction::new(
+            version,
+            Operation::UpdateConfig {
+                config_updates: None,
+                table_metadata_updates: Some(UpdateMap {
+                    update_entries: vec![
+                        UpdateMapEntry::from((ENFORCED_CLUSTERING_KEY, active_ids.as_str())),
+                        UpdateMapEntry::from((IDENTITY_CLUSTERING_CONFIG_KEY, config.as_str())),
+                    ],
+                    replace: false,
+                }),
+                schema_metadata_updates: None,
+                field_metadata_updates: HashMap::new(),
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn identity_clustering_write_grouping_dynamic_routes_and_compaction() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root_uri = format!("file://{}", tmp.path().join("root").display());
+    let manuals_uri = format!("file://{}", tmp.path().join("base_manuals").display());
+    let tickets_uri = format!("file://{}", tmp.path().join("base_tickets").display());
+    let faqs_uri = format!("file://{}", tmp.path().join("base_faqs").display());
+
+    let arrow_schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("doc_id", DataType::Int64, false),
+        ArrowField::new("collection", DataType::Utf8, false),
+    ]));
+    let empty =
+        RecordBatchIterator::new(Vec::<Result<RecordBatch, _>>::new(), arrow_schema.clone());
+    let table = InsertBuilder::new(root_uri.as_str())
+        .with_params(&WriteParams {
+            initial_bases: Some(vec![
+                BasePath::new(1, manuals_uri, Some("manuals".into()), true),
+                BasePath::new(2, tickets_uri, Some("tickets".into()), true),
+                BasePath::new(3, faqs_uri, Some("faqs".into()), true),
+            ]),
+            ..Default::default()
+        })
+        .execute_stream(empty)
+        .await
+        .unwrap();
+
+    let table = activate_identity_clustering(
+        table,
+        "collection",
+        BTreeMap::from([("manuals".into(), 1), ("tickets".into(), 2)]),
+    )
+    .await;
+
+    // Append mixed batches twice (including unrouted "notes").
+    let append_batch = |table: Arc<Table>, ids: Vec<i64>, cols: Vec<&'static str>| {
+        let schema = arrow_schema.clone();
+        async move {
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(ids)),
+                    Arc::new(StringArray::from(cols)),
+                ],
+            )
+            .unwrap();
+            let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+            InsertBuilder::new(table)
+                .with_params(&WriteParams {
+                    mode: WriteMode::Append,
+                    ..Default::default()
+                })
+                .execute_stream(reader)
+                .await
+                .unwrap()
+        }
+    };
+
+    let table = append_batch(
+        Arc::new(table),
+        vec![1, 2, 3],
+        vec!["manuals", "tickets", "notes"],
+    )
+    .await;
+    let table = append_batch(
+        Arc::new(table),
+        vec![4, 5, 6],
+        vec!["tickets", "notes", "manuals"],
+    )
+    .await;
+    assert_eq!(table.fragments().len(), 6);
+
+    // Dynamically add a route for "faqs" -> base 3 and append twice.
+    let updated_cfg = IdentityClusteringProvider::prepare_route_additions(
+        &table.manifest,
+        BTreeMap::from([("faqs".into(), 3)]),
+    )
+    .unwrap();
+    let ver = table.version_id();
+    let table = CommitBuilder::new(Arc::new(table))
+        .execute(Transaction::new(
+            ver,
+            Operation::UpdateConfig {
+                config_updates: None,
+                table_metadata_updates: Some(UpdateMap {
+                    update_entries: vec![UpdateMapEntry::from((
+                        IDENTITY_CLUSTERING_CONFIG_KEY.into(),
+                        Some(updated_cfg),
+                    ))],
+                    replace: false,
+                }),
+                schema_metadata_updates: None,
+                field_metadata_updates: HashMap::new(),
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    let table = append_batch(Arc::new(table), vec![7], vec!["faqs"]).await;
+    let mut table = append_batch(Arc::new(table), vec![8], vec!["faqs"]).await;
+    assert_eq!(table.fragments().len(), 8);
+
+    // Default compact_files() keeps partition boundaries and routed bases!
+    let metrics = compact_files(&mut table, CompactionOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(metrics.fragments_removed, 8);
+    assert_eq!(metrics.fragments_added, 4);
+    assert_eq!(table.fragments().len(), 4);
+
+    let mut by_key = BTreeMap::new();
+    for frag in table.fragments().iter() {
+        assert_eq!(frag.clustering_id, Some(1));
+        assert_eq!(frag.physical_rows, Some(2));
+        let key = frag.metadata.get(IDENTITY_VALUE_KEY).unwrap().clone();
+        let base_id = frag.files[0].base_id;
+        by_key.insert(key, base_id);
+    }
+    assert_eq!(
+        by_key,
+        BTreeMap::from([
+            ("faqs".to_string(), Some(3)),
+            ("manuals".to_string(), Some(1)),
+            ("notes".to_string(), None),
+            ("tickets".to_string(), Some(2)),
+        ])
+    );
+}
+
+#[tokio::test]
+async fn identity_clustering_allows_blob_v2_only_on_the_primary_route() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let manuals = tmp.path().join("manuals");
+    let uri = root.to_str().unwrap();
+    let schema = Arc::new(ArrowSchema::new_with_metadata(
+        vec![
+            ArrowField::new("collection", DataType::Utf8, false),
+            blob_field_with_options(
+                "payload",
+                false,
+                BlobFieldOptions::default()
+                    .with_inline_size_threshold(0)
+                    .with_dedicated_size_threshold(NonZeroUsize::new(4).unwrap()),
+            ),
+        ],
+        HashMap::from([(MANAGED_BLOBS_META_KEY.into(), "true".into())]),
+    ));
+    let table = InsertBuilder::new(uri)
+        .with_params(&WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            initial_bases: Some(vec![BasePath::new(
+                1,
+                format!("file://{}", manuals.display()),
+                Some("manuals".into()),
+                true,
+            )]),
+            ..Default::default()
+        })
+        .execute_stream(RecordBatchIterator::new([], schema.clone()))
+        .await
+        .unwrap();
+    let table =
+        activate_identity_clustering(table, "collection", BTreeMap::from([("manuals".into(), 1)]))
+            .await;
+
+    let batch = |collection| {
+        let mut payload = BlobArrayBuilder::new(1);
+        payload.push_bytes(b"payload").unwrap();
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec![collection])),
+                payload.finish().unwrap(),
+            ],
+        )
+        .unwrap()
+    };
+    let params = WriteParams {
+        mode: WriteMode::Append,
+        max_rows_per_file: 1,
+        ..Default::default()
+    };
+    let table = InsertBuilder::new(Arc::new(table))
+        .with_params(&params)
+        .execute_stream(RecordBatchIterator::new(
+            [Ok(batch("tickets"))],
+            schema.clone(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(table.fragments().len(), 1);
+    let fragment = &table.fragments()[0];
+    assert_eq!(fragment.metadata[IDENTITY_VALUE_KEY], "tickets");
+    assert_eq!(fragment.files[0].base_id, None);
+    let handles = table.take_blobs_by_indices(&[0], "payload").await.unwrap();
+    assert_eq!(
+        handles[0].as_ref().unwrap().read().await.unwrap().as_ref(),
+        b"payload"
+    );
+
+    let count_payloads = || std::fs::read_dir(root.join("_blobs")).unwrap().count();
+    assert_eq!(count_payloads(), 1);
+    // Also reject a routed batch after a primary fragment and its payload were written.
+    for keys in [&["manuals"][..], &["tickets", "manuals"][..]] {
+        let batches = keys.iter().map(|key| Ok(batch(*key))).collect::<Vec<_>>();
+        let err = InsertBuilder::new(&table)
+            .with_params(&params)
+            .execute_stream(RecordBatchIterator::new(batches, schema.clone()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }), "{err}");
+        assert!(err.to_string().contains("Blob v2 columns"), "{err}");
+        assert!(
+            err.to_string().contains("'manuals' targets base ID 1"),
+            "{err}"
+        );
+        let reopened = Table::open(uri).await.unwrap();
+        assert_eq!(reopened.version_id(), table.version_id());
+        assert_eq!(reopened.count_rows().await.unwrap(), 1);
+        assert_eq!(count_payloads(), 1);
+    }
+}
+
+#[tokio::test]
+async fn identity_clustering_int64_logical_only_write_and_compaction() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root_uri = format!("file://{}", tmp.path().join("int64_root").display());
+    let arrow_schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("doc_id", DataType::Int64, false),
+        ArrowField::new("tenant_id", DataType::Int64, false),
+    ]));
+    let empty =
+        RecordBatchIterator::new(Vec::<Result<RecordBatch, _>>::new(), arrow_schema.clone());
+    let table = InsertBuilder::new(root_uri.as_str())
+        .execute_stream(empty)
+        .await
+        .unwrap();
+
+    let mut table = activate_identity_clustering(table, "tenant_id", BTreeMap::new()).await;
+    for batch_idx in 0..2_i64 {
+        let batch = RecordBatch::try_new(
+            arrow_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![batch_idx * 2, batch_idx * 2 + 1])),
+                Arc::new(Int64Array::from(vec![-5, 10])),
+            ],
+        )
+        .unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch)], arrow_schema.clone());
+        table = InsertBuilder::new(Arc::new(table))
+            .with_params(&WriteParams {
+                mode: WriteMode::Append,
+                ..Default::default()
+            })
+            .execute_stream(reader)
+            .await
+            .unwrap();
+    }
+    assert_eq!(table.fragments().len(), 4);
+
+    let metrics = compact_files(&mut table, CompactionOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(metrics.fragments_removed, 4);
+    assert_eq!(metrics.fragments_added, 2);
+    let mut keys: Vec<_> = table
+        .fragments()
+        .iter()
+        .map(|f| {
+            (
+                f.metadata.get(IDENTITY_VALUE_KEY).unwrap().as_str(),
+                f.files[0].base_id,
+                f.physical_rows,
+            )
+        })
+        .collect();
+    // Rewrite tasks publish in completion order, which may vary across runs.
+    keys.sort_unstable();
+    assert_eq!(keys, vec![("-5", None, Some(2)), ("10", None, Some(2))]);
 }

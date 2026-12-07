@@ -38,7 +38,10 @@ pub type WriteParams = WriteParamsWithSession<crate::TableSession>;
 #[doc(hidden)]
 pub use bases::blob_v2_external_base_resolver;
 pub(crate) use file::{WriterOptions, open_update_writer_in_base_with_options, open_writer};
-pub(crate) use fragments::write_fragments_direct;
+pub(crate) use fragments::{
+    IdentityClusteringRouting, resolve_identity_clustering_routing, write_fragments_direct,
+    write_fragments_with_clustering,
+};
 pub use parts::{DataFilePart, DataFileTarget};
 pub use progress::{WriteProgressFn, WriteStats};
 #[doc(hidden)]

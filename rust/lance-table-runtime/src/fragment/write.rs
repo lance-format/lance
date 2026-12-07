@@ -20,8 +20,9 @@ use crate::paths::DATA_DIR;
 use crate::write::representation::TableRepresentation;
 use crate::write::schema::validate_decimal32_and_decimal64;
 use crate::write::{
-    SeedCollector, WriteMode, WriteParams, WriterOptions, blob_v2_external_base_resolver,
-    blob_write_comparison_schemas, open_writer, promote_legacy_blob_schema,
+    IdentityClusteringRouting, SeedCollector, WriteMode, WriteParams, WriterOptions,
+    blob_v2_external_base_resolver, blob_write_comparison_schemas, open_writer,
+    promote_legacy_blob_schema, resolve_identity_clustering_routing,
     validate_and_resolve_target_bases_with_primary, validate_row_limits, write_fragments_direct,
     writes_blob_v2,
 };
@@ -142,22 +143,54 @@ impl<'a> FragmentCreateBuilder<'a> {
     ) -> Result<Fragment> {
         let scope = OperationScope::start(ObservedOperation::Write, || None)?;
         let stage = scope.stages().start("write_fragments");
-        let (stream, schema) = self.get_stream_and_schema(source).await?;
-        let version = self
-            .write_params
-            .map(|params| params.storage_version_or_default())
-            .unwrap_or_else(stable_file_version);
-        if let Some(params) = self.write_params {
-            validate_row_limits(version, params)?;
-        }
-        let id = id.unwrap_or_default();
-        // The legacy writer below is opened directly, not through `open_writer`.
-        validate_decimal32_and_decimal64(&schema, version)?;
-        let fragment = if version == ConcreteFileVersion::V1 {
-            self.write_v1_impl(stream, schema, id).await
+        let mut params = self.write_params.cloned().unwrap_or_default();
+        let existing_dataset = if matches!(params.mode, WriteMode::Append) {
+            self.existing_dataset(&params).await?
         } else {
-            Box::pin(self.write_current_impl(version, stream, schema, id)).await
-        }?;
+            None
+        };
+        let clustering_routing =
+            resolve_identity_clustering_routing(existing_dataset.as_ref(), &mut params)?;
+        let mut version = params.storage_version_or_default();
+        if clustering_routing.is_some()
+            && params.data_storage_version.is_none()
+            && let Some(dataset) = &existing_dataset
+        {
+            version = dataset.manifest.data_storage_format.lance_file_format();
+        }
+        let (stream, schema) = self.get_stream_and_schema(source).await?;
+        let id = id.unwrap_or_default();
+        let fragment = if let Some(mut routing) = clustering_routing {
+            routing.require_single_fragment();
+            params.max_rows_per_file = u32::MAX as usize;
+            params.max_bytes_per_file = usize::MAX;
+            let mut fragments = self
+                .write_fragments_v2_impl_with_clustering(
+                    stream,
+                    schema,
+                    params,
+                    existing_dataset.as_ref(),
+                    version,
+                    Some(routing),
+                )
+                .await?;
+            let mut fragment = fragments
+                .pop()
+                .ok_or_else(|| Error::invalid_input("Input data was empty."))?;
+            fragment.id = id;
+            fragment
+        } else {
+            if let Some(params) = self.write_params {
+                validate_row_limits(version, params)?;
+            }
+            // The legacy writer below is opened directly, not through `open_writer`.
+            validate_decimal32_and_decimal64(&schema, version)?;
+            if version == ConcreteFileVersion::V1 {
+                self.write_v1_impl(stream, schema, id).await
+            } else {
+                Box::pin(self.write_current_impl(version, stream, schema, id)).await
+            }?
+        };
         stage.complete();
         scope.finish();
         Ok(fragment)
@@ -170,8 +203,37 @@ impl<'a> FragmentCreateBuilder<'a> {
     ) -> Result<Vec<Fragment>> {
         let scope = OperationScope::start(ObservedOperation::Write, || None)?;
         let stage = scope.stages().start("write_fragments");
+        let mut params = self.write_params.cloned().unwrap_or_default();
+        let needs_existing_dataset = matches!(params.mode, WriteMode::Append)
+            || params.target_base_names_or_paths.is_some()
+            || params.target_bases.is_some()
+            || params.target_all_bases.is_some()
+            || params.initial_bases.is_some();
+        let existing_dataset = if needs_existing_dataset {
+            self.existing_dataset(&params).await?
+        } else {
+            None
+        };
+        let clustering_routing =
+            resolve_identity_clustering_routing(existing_dataset.as_ref(), &mut params)?;
+        let mut version = params.storage_version_or_default();
+        if clustering_routing.is_some()
+            && params.data_storage_version.is_none()
+            && let Some(dataset) = &existing_dataset
+        {
+            version = dataset.manifest.data_storage_format.lance_file_format();
+        }
         let (stream, schema) = self.get_stream_and_schema(source).await?;
-        let fragments = self.write_fragments_v2_impl(stream, schema).await?;
+        let fragments = self
+            .write_fragments_v2_impl_with_clustering(
+                stream,
+                schema,
+                params,
+                existing_dataset.as_ref(),
+                version,
+                clustering_routing,
+            )
+            .await?;
         stage.complete();
         scope.finish();
         Ok(fragments)
@@ -239,35 +301,29 @@ impl<'a> FragmentCreateBuilder<'a> {
 
         Ok(fragment)
     }
-    async fn write_fragments_v2_impl(
+    async fn write_fragments_v2_impl_with_clustering(
         &self,
         stream: SendableRecordBatchStream,
         schema: Schema,
+        mut params: WriteParams,
+        existing_dataset: Option<&Table>,
+        version: ConcreteFileVersion,
+        clustering_routing: Option<IdentityClusteringRouting>,
     ) -> Result<Vec<Fragment>> {
-        let mut params = self.write_params.cloned().unwrap_or_default();
-
-        let version = params.storage_version_or_default();
         Self::validate_schema(&schema, stream.schema().as_ref(), version)?;
         let schema = promote_legacy_blobs(version, schema)?;
-        let needs_existing_dataset = params.target_base_names_or_paths.is_some()
-            || params.target_bases.is_some()
-            || params.target_all_bases.is_some()
-            || params.initial_bases.is_some();
-        let existing_dataset = if needs_existing_dataset {
-            self.existing_dataset(&params).await?
-        } else {
-            None
-        };
-        let existing_base_paths = existing_dataset
-            .as_ref()
-            .map(|dataset| &dataset.manifest.base_paths);
+        let existing_base_paths = existing_dataset.map(|dataset| &dataset.manifest.base_paths);
         let (object_store, base_path) = ObjectStore::from_uri_and_params(
             params.store_registry(),
             self.dataset_uri,
             &params.store_params.clone().unwrap_or_default(),
         )
         .await?;
-        let target_bases_info = if needs_existing_dataset {
+        let needs_target_bases = params.target_base_names_or_paths.is_some()
+            || params.target_bases.is_some()
+            || params.target_all_bases.is_some()
+            || params.initial_bases.is_some();
+        let target_bases_info = if needs_target_bases {
             validate_and_resolve_target_bases_with_primary(
                 &mut params,
                 existing_base_paths,
@@ -281,13 +337,14 @@ impl<'a> FragmentCreateBuilder<'a> {
         };
         write_fragments_direct(
             version,
-            existing_dataset.as_ref(),
+            existing_dataset,
             object_store,
             &base_path,
             &schema,
             stream,
             params,
             target_bases_info,
+            clustering_routing,
             SeedCollector::disabled(),
             None,
             None,

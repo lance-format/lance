@@ -34,7 +34,8 @@ use super::{
     WriteStats,
 };
 use super::{
-    cleanup_data_fragments, validate_and_resolve_target_bases_with_primary, write_fragments,
+    cleanup_data_fragments, resolve_identity_clustering_routing,
+    validate_and_resolve_target_bases_with_primary, write_fragments_with_clustering,
 };
 
 /// Insert or create a new dataset.
@@ -366,6 +367,8 @@ impl<'a> InsertBuilder<'a> {
             reject_staged_non_reusable_create(&context)?;
         }
 
+        let clustering_routing =
+            resolve_identity_clustering_routing(context.dest.table(), &mut context.params)?;
         let existing_base_paths = context.dest.table().map(|ds| &ds.manifest.base_paths);
         let target_base_info = validate_and_resolve_target_bases_with_primary(
             &mut context.params,
@@ -389,7 +392,7 @@ impl<'a> InsertBuilder<'a> {
         } else {
             Some(BlobPayloadInventory::default())
         };
-        let (written_fragments, written_schema) = Box::pin(write_fragments(
+        let written = Box::pin(write_fragments_with_clustering(
             context.storage_version,
             context.dest.table(),
             context.object_store.clone(),
@@ -406,8 +409,15 @@ impl<'a> InsertBuilder<'a> {
                 seed_hook: self.seed_hook.as_deref(),
                 ..Default::default()
             },
+            clustering_routing,
         ))
-        .await?;
+        .await;
+        if written.is_err()
+            && let Some(payloads) = &created_blob_payloads
+        {
+            payloads.delete_all().await;
+        }
+        let (written_fragments, written_schema) = written?;
 
         let transaction = Self::build_transaction(written_schema, written_fragments, &context)?;
 
