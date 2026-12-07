@@ -29,6 +29,7 @@ use crate::{Table, TableBuilder, TableSession, TableState, WriteMode};
 use super::conflict_resolver::AppendIdempotencyKey;
 use super::detached::commit_detached_transaction;
 use super::retry::default_commit_retry_timeout;
+use super::transaction::ensure_prepared_on_published;
 use super::{
     CommitHooks, CommitIndexHook, CommitLifecycleHook, CommitTransactionOptions,
     ManifestPublication, commit_transaction, ensure_clone_target_absent,
@@ -659,6 +660,7 @@ impl<'a> CommitBuilder<'a> {
         lifecycle: Option<&dyn CommitLifecycleHook>,
         publication: Option<&mut ManifestPublication>,
     ) -> Result<Table> {
+        ensure_prepared_on_published(&transaction)?;
         let hooks = CommitHooks {
             index: self.index_hook.as_deref(),
             lifecycle,
@@ -1095,6 +1097,10 @@ impl<'a> CommitBuilder<'a> {
             return Err(Error::not_supported_source(
                 "Only append transactions are supported in batch commits".into(),
             ));
+        }
+
+        for tx in &transactions {
+            ensure_prepared_on_published(tx)?;
         }
 
         let read_version = transactions.iter().map(|t| t.read_version).min().unwrap();

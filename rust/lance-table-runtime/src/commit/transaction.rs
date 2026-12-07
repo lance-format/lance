@@ -806,6 +806,16 @@ fn log_manifest_retry_exhausted(
     );
 }
 
+pub(super) fn ensure_prepared_on_published(transaction: &Transaction) -> Result<()> {
+    if transaction.read_version == u64::MAX {
+        return Err(Error::invalid_input(format!(
+            "Transaction {} was prepared on an uncommitted staged dataset. Prepare it on a committed dataset",
+            transaction.uuid
+        )));
+    }
+    Ok(())
+}
+
 async fn commit_transaction_inner(
     dataset: &Table,
     object_store: &ObjectStore,
@@ -831,11 +841,7 @@ async fn commit_transaction_inner(
     // The next attached version follows the one the transaction read. A
     // detached version has no place in the history to follow, so this is the
     // caller's mistake rather than an exhausted version space.
-    if transaction.read_version == u64::MAX {
-        return Err(Error::invalid_input(
-            "cannot commit a transaction prepared against an uncommitted staged dataset",
-        ));
-    }
+    ensure_prepared_on_published(transaction)?;
     if is_detached_version(transaction.read_version) {
         return Err(Error::invalid_input(format!(
             "cannot commit on top of detached version {}: detached versions are not part of \
