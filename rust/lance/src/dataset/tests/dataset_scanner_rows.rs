@@ -10,7 +10,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, UInt64Type};
 use arrow_array::{
     Array, ArrayRef, FixedSizeListArray, Float32Array, Int32Array, RecordBatch,
-    RecordBatchIterator, StringArray,
+    RecordBatchIterator, StringArray, record_batch,
 };
 use arrow_ord::sort::sort_to_indices;
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
@@ -19,7 +19,7 @@ use arrow_select::take;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::logical_expr::col;
 use futures::TryStreamExt;
-use lance_arrow::{FixedSizeListArrayExt, SchemaExt};
+use lance_arrow::{FixedSizeListArrayExt, RecordBatchExt, SchemaExt};
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
@@ -43,6 +43,7 @@ use rstest::rstest;
 mod mask_replay;
 
 use crate::Error;
+use crate::blob::{BlobArrayBuilder, blob_field};
 use crate::dataset::scanner::test_dataset::{TestVectorDataset, batch_row_ids};
 use crate::dataset::scanner::{
     ColumnOrdering, FragmentSlice, RowAddrMask, RowAddrTreeMap, Scanner,
@@ -54,6 +55,7 @@ use crate::dataset::{
 use crate::index::DatasetIndexExt;
 use crate::index::vector::VectorIndexParams;
 use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
+use lance_core::datatypes::BlobHandling;
 
 #[rstest]
 #[case::without_stable_row_ids(false)]
@@ -1128,6 +1130,100 @@ async fn test_scan_limit_offset_with_uncovered_first_fragment() {
     }
     let expected = std::iter::once(100).chain(1..20).collect::<Vec<i32>>();
     assert_eq!(values, expected);
+}
+
+#[rstest]
+#[case::legacy(LanceFileVersion::Legacy)]
+#[case::stable(LanceFileVersion::Stable)]
+#[tokio::test]
+async fn test_order_by_unprojected_column(#[case] data_storage_version: LanceFileVersion) {
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3]),
+        ("value", Int32, [20, 40, 10, 30])
+    )
+    .unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(data_storage_version),
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    for with_row_address in [false, true] {
+        let mut scan = dataset.scan();
+        scan.project(&["id"])
+            .unwrap()
+            .order_by(Some(vec![ColumnOrdering::asc_nulls_last("value".into())]))
+            .unwrap();
+        if with_row_address {
+            scan.with_row_address();
+        }
+        let result = scan.try_into_batch().await.unwrap();
+        let result_schema = result.schema();
+        let fields = result_schema
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>();
+        let expected_fields: &[_] = if with_row_address {
+            &["id", ROW_ADDR]
+        } else {
+            &["id"]
+        };
+        assert_eq!(fields, expected_fields);
+        assert_eq!(
+            result["id"].as_primitive::<Int32Type>().values(),
+            &[2, 0, 3, 1]
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_all_binary_order_by_unprojected_blob() {
+    let mut blobs = BlobArrayBuilder::new(4);
+    blobs.push_bytes(b"c").unwrap();
+    blobs.push_bytes(b"a").unwrap();
+    blobs.push_null().unwrap();
+    blobs.push_bytes(b"b").unwrap();
+    let batch = record_batch!(("id", Int32, [0, 1, 2, 3]))
+        .unwrap()
+        .try_with_column(blob_field("blob", true), blobs.finish().unwrap())
+        .unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::Stable),
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .project(&["id"])
+        .unwrap()
+        .order_by(Some(vec![ColumnOrdering::asc_nulls_last("blob".into())]))
+        .unwrap()
+        .blob_handling(BlobHandling::AllBinary)
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(result.num_columns(), 1);
+    assert_eq!(result.schema().field(0).name(), "id");
+    assert_eq!(
+        result["id"].as_primitive::<Int32Type>().values(),
+        &[1, 3, 0, 2]
+    );
 }
 
 #[rstest]
@@ -2206,4 +2302,98 @@ async fn test_scalar_indexed_filter_with_unprojected_sort(
         limited["id"].as_string::<i32>(),
         &StringArray::from(vec!["d", "b"])
     );
+}
+
+#[rstest]
+#[case::created("_row_created_at_version")]
+#[case::updated("_row_last_updated_at_version")]
+#[tokio::test]
+async fn test_take_filter_version_columns(
+    #[case] version_column: &str,
+    #[values(false, true)] shortcut: bool,
+) {
+    let data = gen_batch()
+        .col("i", array::step::<Int32Type>())
+        .into_reader_rows(RowCount::from(6), BatchCount::from(1));
+    let dataset = Dataset::write(
+        data,
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 3,
+            enable_stable_row_ids: true,
+            data_storage_version: Some(LanceFileVersion::Stable),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+    let selection = if shortcut { "_rowid" } else { "i" };
+    let mut scan = dataset.scan();
+    scan.project(&["i"]).unwrap();
+    scan.filter(&format!("{selection} IN (1, 4) AND {version_column} = 1"))
+        .unwrap();
+    let batch = scan.try_into_batch().await.unwrap();
+    assert_eq!(batch["i"].as_primitive::<Int32Type>().values(), &[1, 4]);
+}
+
+#[rstest]
+#[case::inline("b.kind = 0", &[1])]
+#[case::null("b.kind IS NULL", &[4])]
+#[case::with_version("b.kind = 0 AND _row_created_at_version = 1", &[1])]
+#[tokio::test]
+async fn test_take_filter_blob_description(
+    #[case] predicate: &str,
+    #[case] expected: &[i32],
+    #[values(false, true)] project_blob: bool,
+) {
+    let mut blobs = BlobArrayBuilder::new(6);
+    for i in 0..6 {
+        if i == 4 {
+            blobs.push_null().unwrap();
+        } else {
+            blobs.push_bytes(vec![i as u8]).unwrap();
+        }
+    }
+    let batch = arrow_array::record_batch!(("i", Int32, [0, 1, 2, 3, 4, 5]))
+        .unwrap()
+        .try_with_column(blob_field("b", true), blobs.finish().unwrap())
+        .unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 3,
+            enable_stable_row_ids: true,
+            data_storage_version: Some(LanceFileVersion::Stable),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+    let mut scan = dataset.scan();
+    let columns: &[_] = if project_blob { &["i", "b"] } else { &["i"] };
+    scan.project(columns)
+        .unwrap()
+        .blob_handling(BlobHandling::AllBinary)
+        .filter(&format!("_rowid IN (1, 4) AND {predicate}"))
+        .unwrap();
+    let batch = scan.try_into_batch().await.unwrap();
+    assert_eq!(batch.num_columns(), columns.len());
+    assert_eq!(
+        batch["i"].as_primitive::<Int32Type>().values().as_ref(),
+        expected
+    );
+    if project_blob {
+        assert_eq!(batch["b"].data_type(), &DataType::LargeBinary);
+        let blobs = batch["b"].as_binary::<i64>();
+        for (id, blob) in expected.iter().zip(blobs.iter()) {
+            if *id == 4 {
+                assert_eq!(blob, None);
+            } else {
+                assert_eq!(blob, Some([*id as u8].as_slice()));
+            }
+        }
+    }
 }

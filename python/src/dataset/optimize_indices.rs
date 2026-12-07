@@ -10,41 +10,98 @@ use lance::index::optimize::{
     commit_optimize_indices, plan_optimize_indices,
 };
 use lance_index::optimize::OptimizeOptions;
+use pyo3::exceptions::PyTypeError;
+use pyo3::types::PyString;
 use serde::{Serialize, de::DeserializeOwned};
+
+use crate::indices::parse_index_segment_ids;
 
 use super::optimize::unwrap_dataset;
 use super::*;
 
-/// The `OptimizeOptions` of the keyword options of `optimize_indices`, read
-/// as it always has: a key it does not know is ignored.
+/// The `OptimizeOptions` of the keyword options of `optimize_indices`, a
+/// `None` value leaving the option unset. A key it does not know is rejected:
+/// ignoring it would run the default optimize over every index instead.
 pub(crate) fn optimize_options(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<OptimizeOptions> {
     let mut options = OptimizeOptions::default();
     let Some(kwargs) = kwargs else {
         return Ok(options);
     };
-    if let Some(num_indices_to_merge) = kwargs.get_item("num_indices_to_merge")? {
-        options.num_indices_to_merge = num_indices_to_merge.extract()?;
-    }
-    if let Some(retrain) = kwargs.get_item("retrain")? {
-        options.retrain = retrain.extract()?;
-    }
-    if let Some(index_names) = kwargs.get_item("index_names")? {
-        options.index_names = Some(
-            index_names
-                .extract::<Vec<String>>()
-                .map_err(|err| PyValueError::new_err(err.to_string()))?,
-        );
-    }
-    if let Some(max_rows_per_task) = kwargs.get_item("max_rows_per_task")? {
-        options.max_rows_per_task = max_rows_per_task.extract()?;
-    }
-    if let Some(max_rows_per_segment) = kwargs.get_item("max_rows_per_segment")? {
-        options.max_rows_per_segment = max_rows_per_segment.extract()?;
-    }
-    if let Some(max_rows_to_consolidate) = kwargs.get_item("max_rows_to_consolidate")? {
-        options.max_rows_to_consolidate = max_rows_to_consolidate.extract()?;
+    for (key, value) in kwargs.iter() {
+        let key: String = key.extract()?;
+        match key.as_str() {
+            "num_indices_to_merge" => {
+                options.num_indices_to_merge = value.extract()?;
+            }
+            "enable_partition_rebalancing" => {
+                options.enable_partition_rebalancing =
+                    value.extract::<Option<bool>>()?.unwrap_or_default();
+            }
+            "retrain" => {
+                options.retrain = value.extract::<Option<bool>>()?.unwrap_or_default();
+            }
+            "index_names" => {
+                options.index_names = value
+                    .extract::<Option<Vec<String>>>()
+                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
+            }
+            "max_rows_per_task" => {
+                options.max_rows_per_task = value.extract()?;
+            }
+            "max_rows_per_segment" => {
+                options.max_rows_per_segment = value.extract()?;
+            }
+            "max_rows_to_consolidate" => {
+                options.max_rows_to_consolidate = value.extract()?;
+            }
+            "segments_to_consolidate" => {
+                options.segments_to_consolidate = parse_segments_to_consolidate(&value)?;
+            }
+            _ => {
+                return Err(PyValueError::new_err(format!(
+                    "Invalid optimize_indices option: {key}"
+                )));
+            }
+        }
     }
     Ok(options)
+}
+
+/// `None` leaves the selection unset. A lone id is refused: a string iterates
+/// as characters, and the scan APIs take an iterable of `str` or `uuid.UUID`.
+fn parse_segments_to_consolidate(segments: &Bound<'_, PyAny>) -> PyResult<Option<Vec<Uuid>>> {
+    if segments.is_none() {
+        return Ok(None);
+    }
+    let not_iterable = || {
+        PyTypeError::new_err(
+            "segments_to_consolidate must be an iterable of str or uuid.UUID, \
+             not a single value",
+        )
+    };
+    if segments.is_instance_of::<PyString>() {
+        return Err(not_iterable());
+    }
+    let ids = segments
+        .try_iter()
+        .map_err(|_| not_iterable())?
+        .map(|item| {
+            let item = item?;
+            // The scan APIs take str or uuid.UUID; refuse anything else
+            // rather than stringify it into an invalid uuid.
+            if !item.is_instance_of::<PyString>()
+                && !item.is_instance(&item.py().import("uuid")?.getattr("UUID")?)?
+            {
+                return Err(PyTypeError::new_err(format!(
+                    "segments_to_consolidate must be an iterable of str or uuid.UUID. \
+                     Got {} instead.",
+                    item.get_type().name()?
+                )));
+            }
+            Ok(item.str()?.to_string())
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    parse_index_segment_ids(Some(ids))
 }
 
 fn to_json<T: Serialize>(value: &T) -> PyResult<String> {
@@ -286,8 +343,9 @@ impl PyOptimizeIndices {
     /// ``options`` are the keyword options of
     /// :py:meth:`lance.dataset.DatasetOptimizer.optimize_indices` the plan was
     /// made with, for the ones that decide how the results are checked: a
-    /// consolidation (``max_rows_to_consolidate``) is checked against the
-    /// segments the dataset has now, so pass those options here as well.
+    /// consolidation (``max_rows_to_consolidate`` or
+    /// ``segments_to_consolidate``) is checked against the segments the
+    /// dataset has now, so pass those options here as well.
     /// Omitted, the commit uses the defaults, as it always has.
     #[staticmethod]
     #[pyo3(signature = (dataset, results, options = None))]

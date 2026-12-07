@@ -9,6 +9,7 @@ use std::task::Poll;
 use std::time::Instant;
 
 use crate::object_store::ObjectStore as LanceObjectStore;
+use crate::object_store::copy_diagnostics::{CopyDiagnostics, CopyOperation, Operation};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::FutureExt;
@@ -63,7 +64,14 @@ pub fn upload_memory_bound_bytes(total_bytes: u64, constant_upload_size: bool) -
 /// `EntityTooLarge`, so we clamp `LANCE_INITIAL_UPLOAD_SIZE` one byte
 /// below that threshold to keep the buffer-fills-to-clamp single-PUT
 /// path safe. See lance#6750 for the related txn-file write fix.
-const MAX_UPLOAD_PART_SIZE: usize = 1024 * 1024 * 1024 * 5 - 1;
+const MAX_UPLOAD_PART_SIZE: usize = {
+    let s3_max = 5_u64 * 1024 * 1024 * 1024 - 1;
+    if s3_max < isize::MAX as u64 {
+        s3_max as usize
+    } else {
+        isize::MAX as usize
+    }
+};
 
 /// Clamps a requested upload part size to the valid [5MB, 5GB] range.
 /// Returns the clamped value and whether clamping was necessary.
@@ -108,6 +116,7 @@ pub fn initial_upload_size() -> usize {
 /// This implements the `AsyncWrite` trait.
 pub struct ObjectWriter {
     state: UploadState,
+    pub(crate) diagnostics: CopyDiagnostics,
     path: Arc<Path>,
     cursor: usize,
     upload_parallelism: NonZeroUsize,
@@ -232,7 +241,7 @@ enum UploadState {
     InProgress {
         part_idx: u16,
         upload: Box<dyn MultipartUpload>,
-        futures: JoinSet<UploadResult<()>>,
+        futures: JoinSet<(Option<Operation>, UploadResult<()>)>,
     },
     /// The writer is in the process of uploading data in a single PUT request.
     /// This happens when shutdown is called before the buffer is full.
@@ -245,7 +254,12 @@ enum UploadState {
 
 /// Methods for state transitions.
 impl UploadState {
-    fn started_to_putting_single(&mut self, path: Arc<Path>, buffer: Vec<u8>) {
+    fn started_to_putting_single(
+        &mut self,
+        path: Arc<Path>,
+        buffer: Vec<u8>,
+        diagnostics: CopyDiagnostics,
+    ) {
         // To get owned self, we temporarily swap with Done.
         let this = std::mem::replace(self, Self::Done(WriteResult::default()));
         *self = match this {
@@ -254,16 +268,19 @@ impl UploadState {
                 let started_at = Instant::now();
                 let fut = async move {
                     let size = buffer.len();
-                    let res = store.put(&path, buffer.into()).await.map_err(|source| {
-                        UploadFailure::new(
-                            format!(
-                                "single PUT of {path} failed after {:?} ({size} bytes, {})",
-                                started_at.elapsed(),
-                                upload_settings()
-                            ),
-                            source,
-                        )
-                    })?;
+                    let res = diagnostics
+                        .run(CopyOperation::SinglePut, store.put(&path, buffer.into()))
+                        .await
+                        .map_err(|source| {
+                            UploadFailure::new(
+                                format!(
+                                    "single PUT of {path} failed after {:?} ({size} bytes, {})",
+                                    started_at.elapsed(),
+                                    upload_settings()
+                                ),
+                                source,
+                            )
+                        })?;
                     Ok(WriteResult {
                         size,
                         e_tag: res.e_tag,
@@ -275,7 +292,12 @@ impl UploadState {
         }
     }
 
-    fn in_progress_to_completing(&mut self, path: Arc<Path>, bytes_written: usize) {
+    fn in_progress_to_completing(
+        &mut self,
+        path: Arc<Path>,
+        bytes_written: usize,
+        diagnostics: CopyDiagnostics,
+    ) {
         // To get owned self, we temporarily swap with Done.
         let this = std::mem::replace(self, Self::Done(WriteResult::default()));
         *self = match this {
@@ -288,7 +310,10 @@ impl UploadState {
                 tracing::Span::current().record("part_count", part_idx as u64);
                 let started_at = Instant::now();
                 let fut = async move {
-                    let res = match upload.complete().await {
+                    let res = match diagnostics
+                        .run(CopyOperation::CompleteMultipart, upload.complete())
+                        .await
+                    {
                         Ok(result) => result,
                         Err(source) => {
                             let elapsed = started_at.elapsed();
@@ -341,6 +366,7 @@ impl ObjectWriter {
         })?;
         Ok(Self {
             state: UploadState::Started(object_store.inner.clone()),
+            diagnostics: CopyDiagnostics::default(),
             cursor: 0,
             upload_parallelism,
             path: Arc::new(path.clone()),
@@ -368,32 +394,41 @@ impl ObjectWriter {
         upload: &mut dyn MultipartUpload,
         buffer: Bytes,
         part: PartUpload,
-    ) -> BoxFuture<'static, UploadResult<()>> {
+        diagnostics: CopyDiagnostics,
+    ) -> BoxFuture<'static, (Option<Operation>, UploadResult<()>)> {
         let body_size = buffer.len();
         log::debug!("MultipartUpload submitting part with {} bytes", body_size);
         // Stamped before the future is spawned so the reported duration covers
         // any time the task spent waiting to be polled, not just the request.
         let queued_at = Instant::now();
-        let fut = upload.put_part(buffer.into());
+        let operation = diagnostics.submit(CopyOperation::UploadPart {
+            index: part.part_idx,
+            bytes: body_size,
+        });
+        let fut = diagnostics.in_scope(operation, || upload.put_part(buffer.into()));
         Box::pin(async move {
-            fut.await.map_err(|source| {
-                let PartUpload {
-                    path,
-                    part_idx,
-                    parts_in_flight,
-                    part_size,
-                } = part;
-                UploadFailure::new(
-                    format!(
-                        "multipart upload of part {part_idx} of {path} failed after {:?} \
+            let result = diagnostics
+                .run_submitted(operation, fut)
+                .await
+                .map_err(|source| {
+                    let PartUpload {
+                        path,
+                        part_idx,
+                        parts_in_flight,
+                        part_size,
+                    } = part;
+                    UploadFailure::new(
+                        format!(
+                            "multipart upload of part {part_idx} of {path} failed after {:?} \
                          ({body_size} bytes, part_size={part_size} bytes, \
                           parts_in_flight={parts_in_flight} at submission, {})",
-                        queued_at.elapsed(),
-                        upload_settings()
-                    ),
-                    source,
-                )
-            })
+                            queued_at.elapsed(),
+                            upload_settings()
+                        ),
+                        source,
+                    )
+                });
+            (operation, result)
         })
     }
 
@@ -426,6 +461,7 @@ impl ObjectWriter {
                                 parts_in_flight: 1,
                                 part_size,
                             },
+                            mut_self.diagnostics.clone(),
                         ));
 
                         mut_self.state = UploadState::InProgress {
@@ -440,7 +476,10 @@ impl ObjectWriter {
                 UploadState::InProgress { futures, .. } => {
                     while let Poll::Ready(Some(res)) = futures.poll_join_next(cx) {
                         match res {
-                            Ok(Ok(())) => {}
+                            Ok((operation, result)) => {
+                                mut_self.diagnostics.collected(operation);
+                                result.map_err(UploadFailure::into_io_error)?;
+                            }
                             Err(err) => {
                                 return Err(UploadFailure::from_task(
                                     format!(
@@ -451,7 +490,6 @@ impl ObjectWriter {
                                 )
                                 .into_io_error());
                             }
-                            Ok(Err(err)) => return Err(err.into_io_error()),
                         }
                     }
                     break;
@@ -509,12 +547,24 @@ impl AsyncWrite for ObjectWriter {
             if buf.is_empty() {
                 return Poll::Ready(Ok(0));
             }
+            if matches!(self.state, UploadState::Done(_)) {
+                return Poll::Ready(Err(io::Error::other(format!(
+                    "cannot write to ObjectWriter for {} after shutdown",
+                    self.path
+                ))));
+            }
 
             // Fill buffer up to remaining capacity.
             let remaining_capacity = self.buffer.capacity() - self.buffer.len();
             let bytes_to_write = std::cmp::min(remaining_capacity, buf.len());
+            let next = self.cursor.checked_add(bytes_to_write).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::FileTooLarge,
+                    format!("object size exceeds usize::MAX at offset {}", self.cursor),
+                )
+            })?;
             self.buffer.extend_from_slice(&buf[..bytes_to_write]);
-            self.cursor += bytes_to_write;
+            self.cursor = next;
 
             // Rust needs a little help to borrow self mutably and immutably at the same time
             // through a Pin.
@@ -527,8 +577,9 @@ impl AsyncWrite for ObjectWriter {
                         let path = mut_self.path.clone();
                         let store = store.clone();
                         let started_at = Instant::now();
+                        let diagnostics = mut_self.diagnostics.clone();
                         let fut = Box::pin(async move {
-                            store.put_multipart(path.as_ref()).await.map_err(|source| {
+                            diagnostics.run(CopyOperation::CreateMultipart, store.put_multipart(path.as_ref())).await.map_err(|source| {
                                     UploadFailure::new(
                                         format!(
                                             "failed to create multipart upload for {path} after {:?} ({})",
@@ -541,7 +592,6 @@ impl AsyncWrite for ObjectWriter {
                         });
                         self.state = UploadState::CreatingUpload(fut);
                     }
-                    // TODO: Make max concurrency configurable from storage options.
                     UploadState::InProgress {
                         upload,
                         part_idx,
@@ -564,8 +614,13 @@ impl AsyncWrite for ObjectWriter {
                             part_size,
                         };
                         futures.spawn(
-                            Self::put_part(upload.as_mut(), data, part)
-                                .instrument(tracing::Span::current()),
+                            Self::put_part(
+                                upload.as_mut(),
+                                data,
+                                part,
+                                mut_self.diagnostics.clone(),
+                            )
+                            .instrument(tracing::Span::current()),
                         );
                         *part_idx += 1;
                     }
@@ -635,7 +690,11 @@ impl AsyncWrite for ObjectWriter {
                     // If we didn't start a multipart upload, we can just do a single put.
                     let part = std::mem::take(&mut mut_self.buffer);
                     let path = mut_self.path.clone();
-                    self.state.started_to_putting_single(path, part);
+                    mut_self.state.started_to_putting_single(
+                        path,
+                        part,
+                        mut_self.diagnostics.clone(),
+                    );
                 }
                 UploadState::InProgress {
                     upload,
@@ -659,8 +718,13 @@ impl AsyncWrite for ObjectWriter {
                         // reported when completing the upload is accurate.
                         *part_idx += 1;
                         futures.spawn(
-                            Self::put_part(upload.as_mut(), data, part)
-                                .instrument(tracing::Span::current()),
+                            Self::put_part(
+                                upload.as_mut(),
+                                data,
+                                part,
+                                mut_self.diagnostics.clone(),
+                            )
+                            .instrument(tracing::Span::current()),
                         );
                         // We need to go back to beginning of loop to poll the
                         // new feature and get the waker registered on the ctx.
@@ -682,7 +746,11 @@ impl AsyncWrite for ObjectWriter {
                         }
                         let path = mut_self.path.clone();
                         let bytes_written = mut_self.cursor;
-                        self.state.in_progress_to_completing(path, bytes_written);
+                        mut_self.state.in_progress_to_completing(
+                            path,
+                            bytes_written,
+                            mut_self.diagnostics.clone(),
+                        );
                     } else {
                         return Poll::Pending;
                     }
@@ -721,7 +789,7 @@ pub struct LocalWriter {
 static INJECTED_CLOSE_FAILURE: std::sync::Mutex<Option<std::path::PathBuf>> =
     std::sync::Mutex::new(None);
 
-fn close_file(file: std::fs::File, path: &std::path::Path) -> io::Result<()> {
+pub(crate) fn close_file(file: std::fs::File, path: &std::path::Path) -> io::Result<()> {
     #[cfg(not(test))]
     let _ = path;
 
@@ -790,6 +858,10 @@ struct WritingState {
     metrics: IoMetricsGuard,
 }
 
+/// Buffer capacity for [`LocalWriter`] to coalesce small writes and 64-byte
+/// alignment padding into fewer `spawn_blocking` `write(2)` syscalls.
+const LOCAL_WRITER_BUFFER_CAPACITY: usize = 256 * 1024;
+
 impl LocalWriter {
     pub fn new(
         file: tokio::fs::File,
@@ -801,7 +873,7 @@ impl LocalWriter {
             path,
             fsync: false,
             state: LocalWriteState::Writing(Box::new(WritingState {
-                writer: tokio::io::BufWriter::new(file),
+                writer: tokio::io::BufWriter::with_capacity(LOCAL_WRITER_BUFFER_CAPACITY, file),
                 cursor: 0,
                 temp_path,
                 metrics: io_tracker.begin_io("put"),
@@ -907,6 +979,12 @@ impl AsyncWrite for LocalWriter {
         buf: &[u8],
     ) -> Poll<std::result::Result<usize, std::io::Error>> {
         if let LocalWriteState::Writing(state) = &mut self.state {
+            if buf.len() > usize::MAX - state.cursor {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::FileTooLarge,
+                    format!("file size exceeds usize::MAX at offset {}", state.cursor),
+                )));
+            }
             let poll = Pin::new(&mut state.writer).poll_write(cx, buf);
             if let Poll::Ready(Ok(n)) = &poll {
                 state.cursor += *n;
@@ -915,6 +993,35 @@ impl AsyncWrite for LocalWriter {
         } else {
             Poll::Ready(Err(Self::already_closed_err(&self.path)))
         }
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<std::result::Result<usize, std::io::Error>> {
+        if let LocalWriteState::Writing(state) = &mut self.state {
+            let total_len = bufs
+                .iter()
+                .try_fold(0usize, |acc, slice| acc.checked_add(slice.len()));
+            if total_len.is_none_or(|len| len > usize::MAX - state.cursor) {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::FileTooLarge,
+                    format!("file size exceeds usize::MAX at offset {}", state.cursor),
+                )));
+            }
+            let poll = Pin::new(&mut state.writer).poll_write_vectored(cx, bufs);
+            if let Poll::Ready(Ok(n)) = &poll {
+                state.cursor += *n;
+            }
+            poll
+        } else {
+            Poll::Ready(Err(Self::already_closed_err(&self.path)))
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        matches!(self.state, LocalWriteState::Writing(_))
     }
 
     fn poll_flush(
@@ -993,6 +1100,10 @@ impl Writer for LocalWriter {
         }
     }
 
+    fn needs_batch_flush(&self) -> bool {
+        false
+    }
+
     async fn shutdown(&mut self) -> Result<WriteResult> {
         AsyncWriteExt::shutdown(self).await.map_err(|e| {
             Error::io(format!(
@@ -1019,9 +1130,9 @@ pub fn get_etag(metadata: &std::fs::Metadata) -> String {
         .unwrap_or_default()
         .as_micros();
 
-    // Use an ETag scheme based on that used by many popular HTTP servers
-    // <https://httpd.apache.org/docs/2.2/mod/core.html#fileetag>
-    format!("{inode:x}-{mtime:x}-{size:x}")
+    // Use an ETag scheme matching `object_store::local::LocalFileSystem`
+    // (RFC 9110 quoted entity-tag, based on <https://httpd.apache.org/docs/2.2/mod/core.html#fileetag>).
+    format!("\"{inode:x}-{mtime:x}-{size:x}\"")
 }
 
 #[cfg(unix)]
@@ -1633,6 +1744,37 @@ mod tests {
         assert_eq!(persisted.as_ref(), payload.as_slice());
     }
 
+    #[rstest]
+    #[case::single_put(1)]
+    #[case::multipart_short_tail(initial_upload_size() + 1)]
+    #[case::multipart_exact_multiple(initial_upload_size())]
+    #[tokio::test]
+    async fn test_write_after_shutdown(#[case] size: usize) {
+        let store = LanceObjectStore::memory();
+        let path = Path::from("closed.lance");
+        let mut writer = ObjectWriter::new(&store, &path).await.unwrap();
+        let payload = vec![0x5a; size];
+        writer.write_all(&payload).await.unwrap();
+        let finalized = Writer::shutdown(&mut writer).await.unwrap();
+        assert_eq!(finalized.size, size);
+
+        let error = writer
+            .write(b"x")
+            .now_or_never()
+            .expect("a write after shutdown must resolve immediately")
+            .expect_err("a closed writer must reject bytes");
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert!(error.to_string().contains(path.as_ref()));
+        assert_eq!(writer.write(&[]).now_or_never().unwrap().unwrap(), 0);
+        assert_eq!(writer.tell().await.unwrap(), size);
+
+        let repeated = Writer::shutdown(&mut writer).await.unwrap();
+        assert_eq!(repeated.size, size);
+        assert_eq!(repeated.e_tag, finalized.e_tag);
+        let persisted = store.inner.get(&path).await.unwrap().bytes().await.unwrap();
+        assert_eq!(persisted.as_ref(), payload.as_slice());
+    }
+
     #[tokio::test]
     async fn test_shutdown_waits_for_tail_at_concurrency_one() {
         let (store, gate) = FailingUploadStore::gated(FailAt::Nothing);
@@ -1783,6 +1925,36 @@ mod tests {
         ));
         assert_eq!(writer.cursor, cursor);
         writer.abort().await;
+    }
+
+    #[tokio::test]
+    async fn writer_rejects_unrepresentable_destination_before_accepting_bytes() {
+        let store = LanceObjectStore::memory();
+        let mut writer = ObjectWriter::new(&store, &Path::from("too-large"))
+            .await
+            .unwrap();
+        writer.cursor = usize::MAX;
+        let error = writer.write_all(b"x").await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+        assert!(writer.buffer.is_empty());
+        assert_eq!(writer.cursor, usize::MAX);
+
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let path = Path::from_filesystem_path(temp.path()).unwrap();
+        let (file, temp_path) = temp.into_parts();
+        let mut writer = LocalWriter::new(
+            tokio::fs::File::from_std(file),
+            path,
+            temp_path,
+            Arc::default(),
+        );
+        let LocalWriteState::Writing(state) = &mut writer.state else {
+            unreachable!()
+        };
+        state.cursor = usize::MAX;
+        let error = writer.write_all(b"x").await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+        assert_eq!(writer.tell().await.unwrap(), usize::MAX);
     }
 
     #[tokio::test]
@@ -1971,6 +2143,7 @@ mod tests {
     /// (exactly 5 GiB, Pucheng's setting) caused a single-PUT of 5 GiB on
     /// shutdown — which S3 rejects with `EntityTooLarge`. After tightening
     /// `MAX_UPLOAD_PART_SIZE` to 5 GiB - 1, raw 5 GiB must clamp DOWN.
+    #[cfg(target_pointer_width = "64")]
     #[test]
     fn clamp_initial_upload_size_at_5gib_clamps_down() {
         let exactly_5_gib: usize = 5 * 1024 * 1024 * 1024;
@@ -1978,5 +2151,91 @@ mod tests {
             clamp_initial_upload_size(exactly_5_gib),
             (MAX_UPLOAD_PART_SIZE, true)
         );
+    }
+
+    #[tokio::test]
+    async fn get_etag_matches_local_object_store_if_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("manifest.bin");
+        std::fs::write(&file_path, b"hello lance").unwrap();
+
+        let metadata = std::fs::metadata(&file_path).unwrap();
+        let computed = get_etag(&metadata);
+
+        let store = object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap();
+        let path = Path::from("manifest.bin");
+        let meta = store.head(&path).await.unwrap();
+        assert_eq!(meta.e_tag.as_deref(), Some(computed.as_str()));
+
+        let res = store
+            .get_opts(
+                &path,
+                object_store::GetOptions {
+                    if_match: Some(computed),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.bytes().await.unwrap().as_ref(), b"hello lance");
+    }
+
+    #[tokio::test]
+    async fn test_local_writer_vectored_write_tell_and_contents() {
+        use std::io::IoSlice;
+
+        let tmp = lance_core::utils::tempfile::TempStdDir::default();
+        let file_path = tmp.join("vectored.bin");
+        let os_path = Path::from_absolute_path(&file_path).unwrap();
+        let io_tracker = Arc::new(IOTracker::default());
+
+        let named_temp = tempfile::NamedTempFile::new_in(&*tmp).unwrap();
+        let (std_file, temp_path) = named_temp.into_parts();
+        let file = tokio::fs::File::from_std(std_file);
+        let mut writer = LocalWriter::new(file, os_path, temp_path, io_tracker);
+
+        let part1 = vec![0x11u8; 4096];
+        let part2 = vec![0x22u8; 70_000]; // crosses internal 64 KiB BufWriter buffer
+        let part3 = vec![0x33u8; 1234];
+        let parts: [&[u8]; 3] = [&part1, &part2, &part3];
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&part1);
+        expected.extend_from_slice(&part2);
+        expected.extend_from_slice(&part3);
+
+        // Drain all slices via write_vectored, verifying tell() after every write.
+        let mut part_idx = 0usize;
+        let mut offset_in_part = 0usize;
+        let mut total_written = 0usize;
+        while part_idx < parts.len() {
+            let mut slices = Vec::with_capacity(parts.len() - part_idx);
+            slices.push(IoSlice::new(&parts[part_idx][offset_in_part..]));
+            for part in &parts[(part_idx + 1)..] {
+                slices.push(IoSlice::new(part));
+            }
+            let n = writer.write_vectored(&slices).await.unwrap();
+            assert!(n > 0);
+            total_written += n;
+            assert_eq!(writer.tell().await.unwrap(), total_written);
+            let mut advance = n;
+            while part_idx < parts.len() && advance > 0 {
+                let rem = parts[part_idx].len() - offset_in_part;
+                if advance >= rem {
+                    advance -= rem;
+                    part_idx += 1;
+                    offset_in_part = 0;
+                } else {
+                    offset_in_part += advance;
+                    advance = 0;
+                }
+            }
+        }
+
+        assert_eq!(total_written, expected.len());
+        Writer::shutdown(&mut writer).await.unwrap();
+
+        let on_disk = std::fs::read(&file_path).unwrap();
+        assert_eq!(on_disk.len(), expected.len());
+        assert_eq!(on_disk, expected);
     }
 }

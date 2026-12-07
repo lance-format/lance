@@ -20,7 +20,7 @@ use datafusion_physical_expr::{Distribution, PhysicalExpr};
 use datafusion_physical_plan::ExecutionPlanProperties;
 use lance_core::utils::futures::FinallyStreamExt;
 use lance_index::scalar::inverted::query::Operator;
-use lance_index::scalar::inverted::{CombinedFieldsBM25Scorer, MemBM25Scorer};
+use lance_index::scalar::inverted::{CombinedFieldsBM25Scorer, MemBM25Scorer, PreparedBm25Query};
 
 use super::{
     CombinedFieldsQueryExec, FlatCombinedFieldsExec, FlatMatchQueryExec, MatchQueryExec,
@@ -47,11 +47,13 @@ enum ScorerRole {
     Consumer,
 }
 
-type SharedScorerResult<S> = std::result::Result<Arc<S>, Arc<str>>;
+type SharedScorerPayload<S> = (Arc<S>, Option<Arc<PreparedBm25Query>>);
+type SharedScorerResult<S> = std::result::Result<SharedScorerPayload<S>, Arc<str>>;
 
-/// Coordinates BM25 corpus statistics between the indexed and flat branches
-/// of a mixed search. The flat branch extends the indexed statistics with the
-/// unindexed documents, then publishes the resulting corpus-wide scorer.
+/// Coordinates BM25 corpus statistics (and, for fuzzy queries, the canonical
+/// bounded vocabulary) between the indexed and flat branches of a mixed search.
+/// The flat branch extends the indexed statistics with the unindexed documents,
+/// then publishes the resulting corpus-wide scorer and optional prepared query.
 ///
 /// Generic over the scorer so the single-column path can share a
 /// [`MemBM25Scorer`] and `combined_fields` a [`CombinedFieldsBM25Scorer`]; the
@@ -68,7 +70,15 @@ impl<S: Send + Sync + 'static> SharedFtsScorer<S> {
     }
 
     pub(super) fn publish(&self, scorer: Arc<S>) {
-        self.sender.send_replace(Some(Ok(scorer)));
+        self.publish_with_prepared(scorer, None);
+    }
+
+    pub(super) fn publish_with_prepared(
+        &self,
+        scorer: Arc<S>,
+        prepared_query: Option<Arc<PreparedBm25Query>>,
+    ) {
+        self.sender.send_replace(Some(Ok((scorer, prepared_query))));
     }
 
     pub(super) fn publish_error(&self, error: &DataFusionError) {
@@ -77,6 +87,10 @@ impl<S: Send + Sync + 'static> SharedFtsScorer<S> {
     }
 
     pub(super) async fn wait(&self) -> DataFusionResult<Arc<S>> {
+        Ok(self.wait_with_prepared().await?.0)
+    }
+
+    pub(super) async fn wait_with_prepared(&self) -> DataFusionResult<SharedScorerPayload<S>> {
         let mut receiver = self.sender.subscribe();
         loop {
             let result = receiver.borrow_and_update().clone();
@@ -108,6 +122,15 @@ impl<S: Send + Sync + 'static> SharedFtsScorerProducer<S> {
 
     pub(super) fn publish(mut self, scorer: Arc<S>) {
         self.scorer.publish(scorer);
+        self.completed = true;
+    }
+
+    pub(super) fn publish_with_prepared(
+        mut self,
+        scorer: Arc<S>,
+        prepared_query: Option<Arc<PreparedBm25Query>>,
+    ) {
+        self.scorer.publish_with_prepared(scorer, prepared_query);
         self.completed = true;
     }
 
@@ -233,6 +256,7 @@ impl SharedFtsCorpus {
             consumer.downcast_ref::<MatchQueryExec>(),
         ) {
             require_same_snapshot(producer.dataset(), consumer.dataset())?;
+            require_compatible_index_names(producer.index_name(), consumer.index_name())?;
             if producer.query() != consumer.query()
                 || producer.document_granularity() != consumer.document_granularity()
             {
@@ -248,6 +272,7 @@ impl SharedFtsCorpus {
             consumer.downcast_ref::<PhraseQueryExec>(),
         ) {
             require_same_snapshot(producer.dataset(), consumer.dataset())?;
+            require_compatible_index_names(producer.index_name(), consumer.index_name())?;
             if producer.query().terms != consumer.query().terms
                 || producer.query().column != consumer.query().column
                 || producer.query().operator != Operator::And
@@ -267,6 +292,7 @@ impl SharedFtsCorpus {
             consumer.downcast_ref::<CombinedFieldsQueryExec>(),
         ) {
             require_same_snapshot(producer.dataset(), consumer.dataset())?;
+            require_compatible_index_names(producer.index_name(), consumer.index_name())?;
             if producer.query() != consumer.query() {
                 return Err(DataFusionError::Plan(
                     "FTS corpus branches must use the same combined_fields query".to_string(),
@@ -282,13 +308,31 @@ impl SharedFtsCorpus {
     }
 }
 
+fn require_compatible_index_names(
+    producer: Option<&str>,
+    consumer: Option<&str>,
+) -> DataFusionResult<()> {
+    if let (Some(producer), Some(consumer)) = (producer, consumer)
+        && producer != consumer
+    {
+        return Err(DataFusionError::Plan(format!(
+            "FTS corpus branches must select the same logical index; producer index_name \
+             '{producer}' differs from consumer index_name '{consumer}'"
+        )));
+    }
+    Ok(())
+}
+
 fn require_same_snapshot(producer: &Dataset, consumer: &Dataset) -> DataFusionResult<()> {
     // A URI/version pair does not distinguish in-memory manifest views or
     // different object-store contexts. A shallow Dataset clone preserves these
     // handles; a decoder resolves the pinned table once for the whole corpus.
     if producer.uri() != consumer.uri()
         || !Arc::ptr_eq(&producer.manifest, &consumer.manifest)
-        || !Arc::ptr_eq(&producer.object_store, &consumer.object_store)
+        || !Arc::ptr_eq(
+            &producer.table_state.object_store,
+            &consumer.table_state.object_store,
+        )
     {
         return Err(DataFusionError::Plan(format!(
             "FTS corpus branches must share an opened dataset snapshot (producer version {}, consumer version {})",
@@ -427,7 +471,8 @@ impl SharedFtsScorerExec {
     /// once and reuse it (or a shallow clone) for both leaves. Candidate filters
     /// and limits may differ; their separation from the statistics corpus is
     /// preserved.
-    /// Native segment/fragment scopes and scorer overrides remain authoritative.
+    /// Explicit index names must agree when both branches supply one. Native
+    /// segment/fragment scopes and scorer overrides remain authoritative.
     ///
     /// The two branches must be separate and cannot cross another corpus owner.
     /// Other shared-scorer leaves require their own nested owner. This creates

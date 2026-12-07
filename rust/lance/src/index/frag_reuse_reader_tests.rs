@@ -502,7 +502,7 @@ async fn destination_coverage_requires_every_contributing_segment(#[case] scenar
     for segment in &usable {
         assert_eq!(
             segment.fragment_bitmap.as_ref().unwrap(),
-            dataset.fragment_bitmap.as_ref()
+            dataset.table_state.fragment_bitmap.as_ref()
         );
     }
     for value in 0..8 {
@@ -617,12 +617,12 @@ async fn projected_coverage_does_not_skip_address_translation() {
         .iter_mut()
         .find(|index| index.name == "i_idx")
         .unwrap();
-    index.fragment_bitmap = Some(dataset.fragment_bitmap.as_ref().clone());
+    index.fragment_bitmap = Some(dataset.table_state.fragment_bitmap.as_ref().clone());
     dataset.index_cache.clear().await;
     let key = IndexMetadataKey {
         version: dataset.manifest.version,
-        store_identity: &dataset.object_store.store_prefix,
-        e_tag: dataset.manifest_location.e_tag.as_deref(),
+        store_identity: &dataset.table_state.object_store.store_prefix,
+        e_tag: dataset.table_state.manifest_location.e_tag.as_deref(),
     };
     dataset
         .index_cache
@@ -667,7 +667,7 @@ async fn scalar_queries_translate_deleted_sources_and_lazy_blocks(
     let index = dataset.load_index_by_name("i_idx").await.unwrap().unwrap();
     assert_eq!(
         index.fragment_bitmap.as_ref().unwrap(),
-        dataset.fragment_bitmap.as_ref()
+        dataset.table_state.fragment_bitmap.as_ref()
     );
 
     let plan = dataset
@@ -702,8 +702,12 @@ async fn scalar_queries_translate_deleted_sources_and_lazy_blocks(
     // by the manifest snapshot: a snapshot whose path differs but whose
     // coverage, exclusions and mapping path are unchanged is a cache hit.
     let mut other_snapshot = dataset.clone();
-    other_snapshot.manifest_location.path =
-        dataset.base.clone().join("_versions").join("999.manifest");
+    other_snapshot.table_state.manifest_location.path = dataset
+        .table_state
+        .base
+        .clone()
+        .join("_versions")
+        .join("999.manifest");
     crate::index::scalar::open_scalar_index(&other_snapshot, "i", &index, &metrics)
         .await
         .unwrap();
@@ -803,7 +807,7 @@ async fn text_indices_translate_through_the_shared_remapper(#[case] index_type: 
         .unwrap();
     assert_eq!(
         index.fragment_bitmap.as_ref().unwrap(),
-        dataset.fragment_bitmap.as_ref()
+        dataset.table_state.fragment_bitmap.as_ref()
     );
     for _ in 0..2 {
         let mut scan = dataset.scan();
@@ -1098,7 +1102,7 @@ async fn v0_history_keeps_remapped_segments_warm_through_trim() {
         let index = indices.iter().find(|index| index.name == name).unwrap();
         let metrics = lance_index::metrics::LocalMetricsCollector::default();
         if column == "vector" {
-            // The generic open's probe misses on a per-segment key.
+            // The generic open must also reuse portable state after a remap.
             dataset
                 .open_generic_index(column, &index.uuid, &metrics)
                 .await
@@ -1198,8 +1202,8 @@ async fn v0_history_keeps_remapped_segments_warm_through_trim() {
     for (column, name) in segments {
         assert_eq!(
             index_loads(&dataset, column, name).await,
-            1,
-            "{name} reloads"
+            usize::from(column != "vector"),
+            "portable vector state survives; scalar decoded content still reloads: {name}"
         );
         assert_eq!(
             index_loads(&dataset, column, name).await,
@@ -1313,7 +1317,12 @@ async fn externalize_legacy_history(dataset: &mut Dataset) {
     fri.uuid = Uuid::new_v4();
     let name = "legacy-external.binpb";
     let path = dataset.indices_dir().join(fri.uuid.to_string()).join(name);
-    let mut writer = dataset.object_store.create(&path).await.unwrap();
+    let mut writer = dataset
+        .table_state
+        .object_store
+        .create(&path)
+        .await
+        .unwrap();
     writer.write_all(&bytes).await.unwrap();
     writer.shutdown().await.unwrap();
     details.content = Some(pb::fragment_reuse_index_details::Content::External(
@@ -2062,8 +2071,8 @@ async fn unsupported_scalar_type_is_not_advertised_for_rewritten_fragments() {
     dataset.index_cache.clear().await;
     let key = IndexMetadataKey {
         version: dataset.manifest.version,
-        store_identity: &dataset.object_store.store_prefix,
-        e_tag: dataset.manifest_location.e_tag.as_deref(),
+        store_identity: &dataset.table_state.object_store.store_prefix,
+        e_tag: dataset.table_state.manifest_location.e_tag.as_deref(),
     };
     dataset
         .index_cache
@@ -2150,6 +2159,83 @@ async fn tagged_coverage_filtering_bypasses_system_indexes() {
 }
 
 #[tokio::test]
+async fn republished_tag_rebuilds_coverage_with_the_same_fragment_reuse_index() {
+    use crate::index::frag_reuse::resolve_query_segment_coverages;
+
+    let dir = lance_core::utils::tempfile::TempStrDir::default();
+    let mut root = lance_datagen::gen_batch()
+        .col("i", lance_datagen::array::step::<Int32Type>())
+        .into_dataset(&dir, FragmentCount::from(2), FragmentRowCount::from(4))
+        .await
+        .unwrap();
+    let mut dev = root
+        .create_branch("dev", root.manifest.version, None)
+        .await
+        .unwrap();
+    let (transition, destinations) = prepare(&dev).await;
+    let content = InlineContent {
+        legacy_versions: vec![],
+        transitions: vec![transition],
+    }
+    .encode_to_vec();
+    let fri = install(&mut dev, content, destinations, false).await;
+    let indices = crate::index::loading::load_all_indices(&dev).await.unwrap();
+    persist_fixture(&mut dev, indices.as_ref().clone()).await;
+    let parent = dev.clone();
+    let mut previous = None;
+    for name in ["first", "second"] {
+        let mut publication = parent.clone();
+        let index = publication
+            .create_index(
+                &["i"],
+                IndexType::BTree,
+                Some(name.into()),
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+        if previous.is_none() {
+            publication
+                .tags()
+                .create("pin", publication.manifest.version)
+                .await
+                .unwrap();
+        }
+        let tagged = root.checkout_version("pin").await.unwrap();
+        assert_eq!(
+            tagged.manifest_location().path,
+            publication.manifest_location().path
+        );
+        let listing = tagged.load_indices().await.unwrap();
+        assert!(listing.iter().any(|entry| entry.uuid == fri.uuid));
+        let selected = listing
+            .iter()
+            .find(|entry| entry.uuid == index.uuid)
+            .unwrap();
+        assert_eq!(
+            resolve_query_segment_coverages(&tagged, &[selected])
+                .await
+                .unwrap(),
+            vec![tagged.table_state.fragment_bitmap.as_ref().clone()]
+        );
+        if let Some((path, uuid)) = &previous {
+            assert_eq!(path, &tagged.manifest_location().path);
+            assert_ne!(*uuid, index.uuid);
+        } else {
+            let path = tagged.manifest_location().path.clone();
+            publication
+                .table_state
+                .object_store
+                .delete(&path)
+                .await
+                .unwrap();
+            previous = Some((path, index.uuid));
+        }
+    }
+}
+
+#[tokio::test]
 async fn tagged_remapping_plans_coverage_once_per_snapshot() {
     use crate::index::frag_reuse::{
         FriQueryPlanKey, OpenPurpose, ResolvedRemapping, open_row_id_remapping,
@@ -2202,7 +2288,7 @@ async fn tagged_remapping_plans_coverage_once_per_snapshot() {
 
     let plan_cache = dataset
         .index_cache
-        .with_key_prefix(dataset.manifest_location.path.as_ref());
+        .with_key_prefix(dataset.table_state.manifest_location.path.as_ref());
     let key = FriQueryPlanKey {
         fri_uuid: &fri.uuid,
     };
@@ -2314,8 +2400,8 @@ async fn tagged_remapping_plans_coverage_once_per_snapshot() {
     // sibling would fail. The open must still succeed from the cached plan.
     let metadata_key = IndexMetadataKey {
         version: dataset.manifest.version,
-        store_identity: &dataset.object_store.store_prefix,
-        e_tag: dataset.manifest_location.e_tag.as_deref(),
+        store_identity: &dataset.table_state.object_store.store_prefix,
+        e_tag: dataset.table_state.manifest_location.e_tag.as_deref(),
     };
     dataset
         .index_cache
@@ -2323,8 +2409,8 @@ async fn tagged_remapping_plans_coverage_once_per_snapshot() {
         .await;
     let query_key = QueryIndexListingKey(DerivedIndexListingKey {
         version: dataset.manifest.version,
-        store_identity: &dataset.object_store.store_prefix,
-        e_tag: dataset.manifest_location.e_tag.as_deref(),
+        store_identity: &dataset.table_state.object_store.store_prefix,
+        e_tag: dataset.table_state.manifest_location.e_tag.as_deref(),
     });
     dataset
         .index_cache
@@ -2342,6 +2428,106 @@ async fn tagged_remapping_plans_coverage_once_per_snapshot() {
     assert!(
         matches!(warm, Some((_, ResolvedRemapping::V1Translate { .. }))),
         "a warm open must resolve purely from the cached plan"
+    );
+}
+
+#[tokio::test]
+async fn committed_sources_own_their_manifest_bitmap_in_every_plan() {
+    use crate::index::frag_reuse::{
+        FriQueryPlanKey, SegmentRemappingPlan, open_row_id_remapping, plan_staged_segments,
+    };
+
+    let mut dataset = fixture().await;
+    let params = ScalarIndexParams::default();
+    let fragments: Vec<_> = dataset
+        .fragments()
+        .iter()
+        .map(|fragment| fragment.id as u32)
+        .collect();
+    let mut segments = Vec::new();
+    for fragment in &fragments {
+        segments.push(
+            CreateIndexBuilder::new(&mut dataset, &["i"], IndexType::BTree, &params)
+                .name("i_idx".into())
+                .replace(true)
+                .fragments(vec![*fragment])
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        );
+    }
+    dataset
+        .commit_existing_index_segments("i_idx", "i", segments)
+        .await
+        .unwrap();
+    let (transition, destinations) = prepare(&dataset).await;
+    let content = InlineContent {
+        legacy_versions: vec![],
+        transitions: vec![transition],
+    }
+    .encode_to_vec();
+    install(&mut dataset, content, destinations, false).await;
+
+    let manifest = crate::index::loading::load_all_indices(&dataset)
+        .await
+        .unwrap();
+    let fri = manifest
+        .iter()
+        .find(|index| index.name == FRAG_REUSE_INDEX_NAME)
+        .unwrap();
+    let committed = manifest
+        .iter()
+        .find(|index| index.name == "i_idx")
+        .unwrap()
+        .clone();
+    let stored = committed.fragment_bitmap.clone().unwrap();
+    // The caller holds the derived listing entry, whose bitmap is the
+    // rewritten coverage rather than the manifest's.
+    let derived = dataset
+        .load_indices()
+        .await
+        .unwrap()
+        .iter()
+        .find(|index| index.uuid == committed.uuid)
+        .unwrap()
+        .clone();
+    assert_ne!(derived.fragment_bitmap.as_ref(), Some(&stored));
+    let mut staged = derived.clone();
+    staged.uuid = Uuid::new_v4();
+
+    let ownership = |plan: &SegmentRemappingPlan| match plan {
+        SegmentRemappingPlan::Translate { ownership, .. } => ownership.clone(),
+        other => panic!("expected a translation, got {other:?}"),
+    };
+    let plans = plan_staged_segments(&dataset, &[derived.clone(), staged.clone()])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ownership(&plans[&committed.uuid]).map(|ownership| ownership.stored),
+        Some(stored.clone()),
+        "a committed source owns its manifest bitmap, not the caller's"
+    );
+    assert_eq!(
+        ownership(&plans[&staged.uuid]),
+        None,
+        "a staged source admits every resolved row"
+    );
+
+    open_row_id_remapping(&dataset, &committed, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let snapshot = dataset
+        .index_cache
+        .with_key_prefix(dataset.table_state.manifest_location.path.as_ref())
+        .get_with_key(&FriQueryPlanKey {
+            fri_uuid: &fri.uuid,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        ownership(&snapshot.segments[&committed.uuid]).map(|ownership| ownership.stored),
+        Some(stored)
     );
 }
 
@@ -2739,6 +2925,49 @@ async fn dropped_unknown_transition_forces_scalar_query_to_scan(#[case] external
     }
 }
 
+#[rstest::rstest]
+#[case::zonemap(IndexType::ZoneMap)]
+#[case::bloomfilter(IndexType::BloomFilter)]
+#[tokio::test]
+async fn test_fragment_pruning_retains_tagged_remapped_coverage(#[case] index_type: IndexType) {
+    let mut dataset = fixture_with_index(index_type).await;
+    let (transition, destinations) = prepare(&dataset).await;
+    let content = InlineContent {
+        legacy_versions: vec![],
+        transitions: vec![transition],
+    }
+    .encode_to_vec();
+    install(&mut dataset, content, destinations, false).await;
+
+    let metadata = dataset.load_indices_by_name("i_idx").await.unwrap();
+    assert_eq!(metadata.len(), 1);
+    let index = dataset
+        .open_scalar_index("i", &metadata[0].uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let value = datafusion::scalar::ScalarValue::Int32(Some(100));
+    let query: Box<dyn lance_index::scalar::AnyQuery> = match index_type {
+        IndexType::ZoneMap => Box::new(lance_index::scalar::SargableQuery::Equals(value)),
+        _ => Box::new(lance_index::scalar::BloomFilterQuery::Equals(value)),
+    };
+    // Opening a tagged index requires its remapping plan. Detect row-level
+    // translation specifically by guarding the query after the open.
+    let result = lance_index::scalar::LEGACY_TRAFFIC_ONLY
+        .scope(
+            (),
+            index.candidate_fragment_ids(query.as_ref(), &NoOpMetricsCollector),
+        )
+        .await
+        .unwrap();
+    assert!(result.is_none());
+
+    let candidates = dataset
+        .candidate_fragment_ids(crate::dataset::scanner::ExprFilter::Sql("i = 100".into()))
+        .await
+        .unwrap();
+    assert_eq!(candidates, RoaringBitmap::from_iter([10, 11]));
+}
+
 // Combination: FRI effective coverage x #9449 fragment-scope pruning.
 //
 // Two BTree segments each cover one source fragment (S1 -> F0, S2 -> F1). An FRI
@@ -2991,7 +3220,7 @@ async fn selected_segment_recluster_requires_every_contributor() {
         .unwrap();
     assert_eq!(
         selected.fragment_bitmap.as_ref(),
-        Some(dataset.fragment_bitmap.as_ref())
+        Some(dataset.table_state.fragment_bitmap.as_ref())
     );
 
     let message = dataset
@@ -3123,12 +3352,12 @@ async fn projected_bitmap_with_dropped_transition_scans_not_drops() {
         .iter_mut()
         .find(|index| index.name == "i_idx")
         .unwrap();
-    index.fragment_bitmap = Some(dataset.fragment_bitmap.as_ref().clone());
+    index.fragment_bitmap = Some(dataset.table_state.fragment_bitmap.as_ref().clone());
     dataset.index_cache.clear().await;
     let key = IndexMetadataKey {
         version: dataset.manifest.version,
-        store_identity: &dataset.object_store.store_prefix,
-        e_tag: dataset.manifest_location.e_tag.as_deref(),
+        store_identity: &dataset.table_state.object_store.store_prefix,
+        e_tag: dataset.table_state.manifest_location.e_tag.as_deref(),
     };
     dataset
         .index_cache
@@ -3342,7 +3571,7 @@ async fn fts_prefilter_scopes_to_subset_with_fri_translation() {
             .unwrap();
             let index_dir = dataset.indices_dir().join(direct.uuid.to_string());
             lance_index::scalar::inverted::builder::merge_index_files(
-                dataset.object_store.as_ref(),
+                dataset.table_state.object_store.as_ref(),
                 &index_dir,
                 Arc::new(store),
                 Arc::new(crate::index::NoopIndexBuildProgress),
@@ -3657,9 +3886,9 @@ async fn coverage_change_misses_without_new_fri() {
         .collect();
     persist_live(&mut dataset, live).await;
     assert!(
-        !dataset.fragment_bitmap.contains(10),
+        !dataset.table_state.fragment_bitmap.contains(10),
         "{:?}",
-        dataset.fragment_bitmap
+        dataset.table_state.fragment_bitmap
     );
     let fri_after = fri_entry(
         &crate::index::loading::load_all_indices(&dataset)
@@ -3879,10 +4108,21 @@ async fn legacy_layout_fts_on_tagged_table_is_excluded_and_scans() {
     for name in ["tokens.lance", "invert.lance", "docs.lance"] {
         let from = index_dir.clone().join(format!("part_0_{name}"));
         let to = index_dir.clone().join(name);
-        dataset.object_store.copy(&from, &to).await.unwrap();
-        dataset.object_store.delete(&from).await.unwrap();
+        dataset
+            .table_state
+            .object_store
+            .copy(&from, &to)
+            .await
+            .unwrap();
+        dataset
+            .table_state
+            .object_store
+            .delete(&from)
+            .await
+            .unwrap();
     }
     dataset
+        .table_state
         .object_store
         .delete(&index_dir.clone().join("metadata.lance"))
         .await
@@ -4083,7 +4323,10 @@ async fn vector_merge_keeps_translated_coverage_on_tagged_tables() {
         .filter(|index| index.name == "vector_idx")
         .filter_map(|index| index.fragment_bitmap.clone())
         .fold(RoaringBitmap::new(), |acc, b| acc | b);
-    assert_eq!(derived, dataset.fragment_bitmap.as_ref().clone());
+    assert_eq!(
+        derived,
+        dataset.table_state.fragment_bitmap.as_ref().clone()
+    );
     let (plan, found) = nearest(dataset.clone(), true).await;
     assert!(plan.contains("ANN"), "{plan}");
     assert_eq!(found, truth);
@@ -4211,7 +4454,7 @@ async fn vector_rebalance_keeps_translated_coverage_on_tagged_tables() {
         .unwrap();
     assert_eq!(
         derived(&dataset).await,
-        dataset.fragment_bitmap.as_ref().clone()
+        dataset.table_state.fragment_bitmap.as_ref().clone()
     );
     dataset
         .optimize_indices(&OptimizeOptions::default())
@@ -4219,7 +4462,7 @@ async fn vector_rebalance_keeps_translated_coverage_on_tagged_tables() {
         .unwrap();
     assert_eq!(
         derived(&dataset).await,
-        dataset.fragment_bitmap.as_ref().clone(),
+        dataset.table_state.fragment_bitmap.as_ref().clone(),
         "the rebalance keeps the translated coverage"
     );
     let (plan, found) = nearest(&dataset).await;
@@ -4228,11 +4471,11 @@ async fn vector_rebalance_keeps_translated_coverage_on_tagged_tables() {
 }
 
 // Inverted append then merge on a tagged table: the merged segment's old
-// data is the coverage the reader derives for the translated segment and it
-// keeps the stored provenance, so the full-text index still covers the
-// partition's destinations after both optimizations.
+// data is the coverage the reader derives for the translated segment and its
+// bitmap is that live coverage plus the appended fragment, so the full-text
+// index still covers the partition's destinations after both optimizations.
 #[tokio::test]
-async fn inverted_merge_keeps_translated_coverage_on_tagged_tables() {
+async fn inverted_merge_commits_live_coverage_on_tagged_tables() {
     use arrow_array::{ArrayRef, Int32Array, StringArray};
     use lance_index::optimize::OptimizeOptions;
 
@@ -4312,7 +4555,7 @@ async fn inverted_merge_keeps_translated_coverage_on_tagged_tables() {
         .unwrap();
     assert_eq!(
         derived(&dataset).await,
-        dataset.fragment_bitmap.as_ref().clone()
+        dataset.table_state.fragment_bitmap.as_ref().clone()
     );
     assert_eq!(hits(&dataset).await, 12);
     dataset
@@ -4327,14 +4570,14 @@ async fn inverted_merge_keeps_translated_coverage_on_tagged_tables() {
         .cloned()
         .collect();
     assert_eq!(stored.len(), 1, "{stored:?}");
-    let provenance = stored[0].fragment_bitmap.clone().unwrap();
-    assert!(
-        provenance.contains(0) && provenance.contains(1),
-        "the merge keeps the provenance: {provenance:?}"
+    assert_eq!(
+        stored[0].fragment_bitmap.clone().unwrap(),
+        dataset.table_state.fragment_bitmap.as_ref().clone(),
+        "the merge commits the live coverage its file is written for"
     );
     assert_eq!(
         derived(&dataset).await,
-        dataset.fragment_bitmap.as_ref().clone(),
+        dataset.table_state.fragment_bitmap.as_ref().clone(),
         "the merge keeps the translated coverage"
     );
     assert_eq!(hits(&dataset).await, 12);
@@ -4465,7 +4708,7 @@ async fn retrain_rebuilds_a_tagged_index_with_nothing_unindexed() {
     );
     assert!(before.iter().all(|segment| {
         segment
-            .effective_fragment_bitmap(&dataset.fragment_bitmap)
+            .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
             .is_some_and(|bitmap| bitmap.is_empty())
     }));
 
@@ -4726,6 +4969,16 @@ async fn legacy_vector_format_on_tagged_table_is_excluded_and_scans() {
         )
         .await
         .unwrap();
+    let uuid = dataset
+        .load_index_by_name("vector_idx")
+        .await
+        .unwrap()
+        .unwrap()
+        .uuid;
+    assert_eq!(
+        dataset.vector_index_types("vector", &[uuid]).await.unwrap(),
+        [IndexType::IvfPq]
+    );
     let original = dataset
         .scan()
         .filter("i = 6")
@@ -4746,6 +4999,10 @@ async fn legacy_vector_format_on_tagged_table_is_excluded_and_scans() {
     .encode_to_vec();
     install(&mut dataset, content, destinations, false).await;
 
+    assert!(matches!(
+        dataset.vector_index_types("vector", &[uuid]).await,
+        Err(Error::IndexNotFound { .. })
+    ));
     // Excluded from the query listing: no coverage the reader can honor.
     assert!(
         !dataset
@@ -4776,7 +5033,11 @@ async fn fri_read_cost(dataset: &Dataset, value: i32) -> (usize, u64) {
         .await
         .unwrap();
     assert!(plan.contains("ScalarIndexQuery"), "{plan}");
-    dataset.object_store.as_ref().io_stats_incremental();
+    dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
     let batch = dataset
         .scan()
         .filter(&filter)
@@ -4784,7 +5045,11 @@ async fn fri_read_cost(dataset: &Dataset, value: i32) -> (usize, u64) {
         .try_into_batch()
         .await
         .unwrap();
-    let stats = dataset.object_store.as_ref().io_stats_incremental();
+    let stats = dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
     assert_eq!(batch.num_rows(), 1, "{filter}");
     assert_eq!(
         batch

@@ -6,6 +6,7 @@
 //! prewarming, and the rebuilds that update, remap or merge segments.
 
 use super::*;
+use crate::progress::{IndexBuildProgress, noop_progress};
 use crate::scalar::RowAddrTranslatorRef;
 use lance_arrow::deepcopy::deep_copy_batch_sliced;
 use lance_core::cache::{
@@ -266,6 +267,104 @@ fn check_index_file(
     Ok(index_version)
 }
 
+struct ValidatedFiles {
+    bands: Arc<dyn IndexReader>,
+    signatures: Arc<dyn IndexReader>,
+    signatures_version: u32,
+    page_rows: usize,
+    page_table_buffer: u32,
+    num_docs: usize,
+    params: MinHashLshIndexParams,
+}
+
+async fn open_validated_files(
+    store: &dyn IndexStore,
+    details: &prost_types::Any,
+) -> Result<ValidatedFiles> {
+    let params = MinHashLshIndexParams::from_details_any(details)?;
+    let (bands, signatures) = futures::try_join!(
+        store.open_index_file(BANDS_FILENAME),
+        store.open_index_file(SIGNATURES_FILENAME)
+    )?;
+
+    let bands_version = check_index_file(
+        bands.as_ref(),
+        BANDS_FILENAME,
+        |_| BANDS_SCHEMA.clone(),
+        &params,
+    )?;
+    let signatures_version = check_index_file(
+        signatures.as_ref(),
+        SIGNATURES_FILENAME,
+        |row_addr_domain| signatures_schema(params.num_hashes as i32, row_addr_domain),
+        &params,
+    )?;
+    if bands_version != signatures_version {
+        return Err(Error::corrupt_file_named(
+            SIGNATURES_FILENAME,
+            format!(
+                "format version {signatures_version} does not match {BANDS_FILENAME}'s version {bands_version}"
+            ),
+        ));
+    }
+
+    let metadata = &bands.schema().metadata;
+    let corrupt = |message: String| Error::corrupt_file_named(BANDS_FILENAME, message);
+    let page_rows: usize = metadata_value(metadata, BANDS_FILENAME, PAGE_ROWS_META_KEY)?
+        .parse()
+        .map_err(|err| corrupt(format!("invalid {PAGE_ROWS_META_KEY}: {err}")))?;
+    if page_rows == 0 {
+        return Err(corrupt(format!("{PAGE_ROWS_META_KEY} must be positive")));
+    }
+    let num_docs: usize = metadata_value(metadata, BANDS_FILENAME, NUM_DOCS_META_KEY)?
+        .parse()
+        .map_err(|err| corrupt(format!("invalid {NUM_DOCS_META_KEY}: {err}")))?;
+    if num_docs != signatures.num_rows() {
+        return Err(corrupt(format!(
+            "bands file records {num_docs} documents but {SIGNATURES_FILENAME} has {} rows",
+            signatures.num_rows()
+        )));
+    }
+    let page_table_buffer: u32 =
+        metadata_value(metadata, BANDS_FILENAME, PAGE_TABLE_BUFFER_META_KEY)?
+            .parse()
+            .map_err(|err| corrupt(format!("invalid {PAGE_TABLE_BUFFER_META_KEY}: {err}")))?;
+    Ok(ValidatedFiles {
+        bands,
+        signatures,
+        signatures_version,
+        page_rows,
+        page_table_buffer,
+        num_docs,
+        params,
+    })
+}
+
+/// Stored settings and signature count of a native MinHash LSH segment.
+pub struct MinHashScanSummary {
+    pub num_hashes: u64,
+    pub num_bands: u64,
+    pub shingle_size: u64,
+    pub num_signatures: u64,
+}
+
+/// Inspect validated file metadata without opening the band page table.
+pub async fn read_minhash_scan_summary(
+    store: &dyn IndexStore,
+    details: &prost_types::Any,
+) -> Result<Option<MinHashScanSummary>> {
+    let files = match open_validated_files(store, details).await {
+        Err(Error::NotSupported { .. }) => return Ok(None),
+        result => result?,
+    };
+    Ok(Some(MinHashScanSummary {
+        num_hashes: u64::from(files.params.num_hashes),
+        num_bands: u64::from(files.params.num_bands),
+        shingle_size: u64::from(files.params.shingle_size),
+        num_signatures: files.num_docs as u64,
+    }))
+}
+
 impl MinHashLshIndex {
     pub async fn load(
         store: Arc<dyn IndexStore>,
@@ -273,55 +372,17 @@ impl MinHashLshIndex {
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         cache: &LanceCache,
     ) -> Result<Arc<Self>> {
-        let params = MinHashLshIndexParams::from_details_any(details)?;
-        let (bands, signatures) = futures::try_join!(
-            store.open_index_file(BANDS_FILENAME),
-            store.open_index_file(SIGNATURES_FILENAME)
-        )?;
-
-        let bands_version = check_index_file(
-            bands.as_ref(),
-            BANDS_FILENAME,
-            |_| BANDS_SCHEMA.clone(),
-            &params,
-        )?;
-        let signatures_version = check_index_file(
-            signatures.as_ref(),
-            SIGNATURES_FILENAME,
-            |row_addr_domain| signatures_schema(params.num_hashes as i32, row_addr_domain),
-            &params,
-        )?;
-        if bands_version != signatures_version {
-            return Err(Error::corrupt_file_named(
-                SIGNATURES_FILENAME,
-                format!(
-                    "format version {signatures_version} does not match {BANDS_FILENAME}'s version {bands_version}"
-                ),
-            ));
-        }
+        let ValidatedFiles {
+            bands,
+            signatures,
+            signatures_version,
+            page_rows,
+            page_table_buffer,
+            num_docs,
+            params,
+        } = open_validated_files(store.as_ref(), details).await?;
         let results_are_row_addresses = signatures_version >= MINHASH_LSH_ROW_ADDR_DOMAIN_VERSION;
-
-        let metadata = &bands.schema().metadata;
         let corrupt = |message: String| Error::corrupt_file_named(BANDS_FILENAME, message);
-        let page_rows: usize = metadata_value(metadata, BANDS_FILENAME, PAGE_ROWS_META_KEY)?
-            .parse()
-            .map_err(|err| corrupt(format!("invalid {PAGE_ROWS_META_KEY}: {err}")))?;
-        if page_rows == 0 {
-            return Err(corrupt(format!("{PAGE_ROWS_META_KEY} must be positive")));
-        }
-        let num_docs: usize = metadata_value(metadata, BANDS_FILENAME, NUM_DOCS_META_KEY)?
-            .parse()
-            .map_err(|err| corrupt(format!("invalid {NUM_DOCS_META_KEY}: {err}")))?;
-        if num_docs != signatures.num_rows() {
-            return Err(corrupt(format!(
-                "bands file records {num_docs} documents but {SIGNATURES_FILENAME} has {} rows",
-                signatures.num_rows()
-            )));
-        }
-        let page_table_buffer: u32 =
-            metadata_value(metadata, BANDS_FILENAME, PAGE_TABLE_BUFFER_META_KEY)?
-                .parse()
-                .map_err(|err| corrupt(format!("invalid {PAGE_TABLE_BUFFER_META_KEY}: {err}")))?;
         let page_table = bands.read_global_buffer(page_table_buffer).await?;
         if page_table.len() % 8 != 0 {
             return Err(corrupt(format!(
@@ -431,6 +492,84 @@ impl MinHashLshIndex {
             Ok(RecordBatch::try_new(filtered.schema(), columns)?)
         })
         .boxed()
+    }
+
+    /// Merge segments into one new segment in `dest_store`, keeping only the rows
+    /// each segment's filter selects. Every segment must have been built with the
+    /// same parameters. If `new_data` is provided, its text and physical row
+    /// addresses are indexed in the same segment.
+    ///
+    /// Like [`ScalarIndex::update`] and [`ScalarIndex::remap`], this always writes
+    /// the current (row-address-domain) format and copies each source's stored
+    /// identifiers as-is. A source persisted before
+    /// [`MINHASH_LSH_ROW_ADDR_DOMAIN_VERSION`] stores row ids, which equal row
+    /// addresses only on a dataset without stable row ids; on a dataset with
+    /// stable row ids the caller must rebuild such a segment instead of passing it
+    /// here, or its matches are silently lost.
+    ///
+    /// `progress` reports when the merge starts and when the output is ready.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use lance_core::Result;
+    /// use lance_index::progress::noop_progress;
+    /// use lance_index::scalar::{IndexStore, OldIndexDataFilter};
+    /// use lance_index::scalar::minhash_lsh::MinHashLshIndex;
+    ///
+    /// async fn consolidate(
+    ///     sources: &[(&MinHashLshIndex, Option<&OldIndexDataFilter>)],
+    ///     destination: &dyn IndexStore,
+    /// ) -> Result<()> {
+    ///     MinHashLshIndex::merge_segments(sources, None, destination, noop_progress()).await?;
+    ///     Ok(())
+    /// }
+    /// ```
+    pub async fn merge_segments(
+        sources: &[(&Self, Option<&OldIndexDataFilter>)],
+        new_data: Option<SendableRecordBatchStream>,
+        dest_store: &dyn IndexStore,
+        progress: Arc<dyn IndexBuildProgress>,
+    ) -> Result<CreatedIndex> {
+        let Some((first, _)) = sources.first() else {
+            return Err(Error::invalid_input(
+                "merging MinHash LSH segments requires at least one segment".to_string(),
+            ));
+        };
+        for (index, _) in sources {
+            if index.params != first.params {
+                return Err(Error::invalid_input(format!(
+                    "MinHash LSH segments were built with different parameters and cannot be merged: {:?} vs {:?}; rebuild the index with replace=true instead",
+                    first.params, index.params
+                )));
+            }
+        }
+        let total_docs: u64 = sources.iter().map(|(index, _)| index.num_docs as u64).sum();
+        if total_docs > u32::MAX as u64 + 1 {
+            return Err(Error::invalid_input(format!(
+                "merging these MinHash LSH segments would produce {total_docs} documents but a segment holds at most {}; keep the segments separate",
+                u32::MAX as u64 + 1
+            )));
+        }
+        let signature_sources = sources
+            .iter()
+            .map(|(index, filter)| {
+                index.signature_source(match filter {
+                    Some(filter) => RowIdTransform::Filter(filter),
+                    None => RowIdTransform::Keep,
+                })
+            })
+            .collect();
+        let builder = MinHashLshIndexBuilder::try_new(first.params.clone())?;
+        progress
+            .stage_start("merge_minhash_segments", None, "documents")
+            .await?;
+        let files = builder
+            .rebuild_from(signature_sources, new_data, dest_store)
+            .await?;
+        let created = first.created_index(files)?;
+        progress.stage_complete("merge_minhash_segments").await?;
+        Ok(created)
     }
 
     fn signature_source<'a>(&self, transform: RowIdTransform<'a>) -> SignatureSource<'a> {
@@ -1767,54 +1906,15 @@ impl ScalarIndex for MinHashLshIndex {
     }
 }
 
-/// Merge segments into one new segment in `dest_store`, keeping only the rows
-/// each segment's filter selects. Every segment must have been built with the
-/// same parameters.
+/// Merge existing MinHash LSH segments into one segment in `dest_store`.
 ///
-/// Like [`ScalarIndex::update`] and [`ScalarIndex::remap`], this always writes
-/// the current (row-address-domain) format and copies each source's stored
-/// identifiers as-is. A source persisted before
-/// [`MINHASH_LSH_ROW_ADDR_DOMAIN_VERSION`] stores row ids, which equal row
-/// addresses only on a dataset without stable row ids; on a dataset with
-/// stable row ids the caller must rebuild such a segment instead of passing it
-/// here, or its matches are silently lost.
+/// See [`MinHashLshIndex::merge_segments`] for the source requirements.
+#[deprecated(note = "use MinHashLshIndex::merge_segments with new_data = None")]
 pub async fn merge_minhash_indices(
     sources: &[(&MinHashLshIndex, Option<&OldIndexDataFilter>)],
     dest_store: &dyn IndexStore,
 ) -> Result<CreatedIndex> {
-    let Some((first, _)) = sources.first() else {
-        return Err(Error::invalid_input(
-            "merging MinHash LSH segments requires at least one segment".to_string(),
-        ));
-    };
-    for (index, _) in sources {
-        if index.params != first.params {
-            return Err(Error::invalid_input(format!(
-                "MinHash LSH segments were built with different parameters and cannot be merged: {:?} vs {:?}; rebuild the index with replace=true instead",
-                first.params, index.params
-            )));
-        }
-    }
-    let total_docs: u64 = sources.iter().map(|(index, _)| index.num_docs as u64).sum();
-    if total_docs > u32::MAX as u64 + 1 {
-        return Err(Error::invalid_input(format!(
-            "merging these MinHash LSH segments would produce {total_docs} documents but a segment holds at most {}; keep the segments separate",
-            u32::MAX as u64 + 1
-        )));
-    }
-    let signature_sources = sources
-        .iter()
-        .map(|(index, filter)| {
-            index.signature_source(match filter {
-                Some(filter) => RowIdTransform::Filter(filter),
-                None => RowIdTransform::Keep,
-            })
-        })
-        .collect();
-    let files = MinHashLshIndexBuilder::try_new(first.params.clone())?
-        .rebuild_from(signature_sources, None, dest_store)
-        .await?;
-    first.created_index(files)
+    MinHashLshIndex::merge_segments(sources, None, dest_store, noop_progress()).await
 }
 
 #[cfg(test)]

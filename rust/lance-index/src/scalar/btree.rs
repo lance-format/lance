@@ -28,16 +28,17 @@ use crate::{
     scalar::btree::flat::{FlatIndex, PageMatches},
 };
 use crate::{
-    progress::{IndexBuildProgress, noop_progress},
+    progress::{IndexBuildProgress, noop_progress, stage_until_first_batch},
     scalar::{
         CreatedIndex, RowIdRemapper, UpdateCriteria,
         expression::{SargableQueryParser, ScalarQueryParser},
         registry::{
-            BasicTrainer, IndexOrderingCapability, ScalarIndexLoad, ScalarIndexPlugin,
+            BasicTrainer, IndexOrderingCapability, QueryDomain, ScalarIndexLoad, ScalarIndexPlugin,
             TrainingOrdering, TrainingRequest, VALUE_COLUMN_NAME, single_flight_open,
         },
     },
 };
+use arrow::compute::cast;
 use arrow_arith::numeric::add;
 use arrow_array::{
     Array, ArrayAccessor, ArrayRef, ArrowNativeTypeOp, PrimitiveArray, RecordBatch, UInt32Array,
@@ -55,11 +56,7 @@ use async_trait::async_trait;
 use datafusion_common::hash_utils::{RandomState, with_hashes};
 use datafusion_common::utils::normalize_float_zero;
 use datafusion_common::{DFSchema, DataFusionError, ScalarValue};
-use datafusion_expr::execution_props::ExecutionProps;
-use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
-use datafusion_physical_expr::{
-    PhysicalExpr, PhysicalSortExpr, create_physical_expr, expressions::Column,
-};
+use datafusion_physical_expr::{PhysicalExpr, PhysicalSortExpr, expressions::Column};
 use datafusion_physical_plan::{
     ExecutionPlan, SendableRecordBatchStream,
     sorts::sort_preserving_merge::SortPreservingMergeExec, stream::RecordBatchStreamAdapter,
@@ -98,10 +95,17 @@ use tracing::{info, instrument};
 mod flat;
 mod lookup;
 mod ordered;
+mod result_cache;
 
 use lookup::LookupPage;
+use result_cache::{CachedResult, MIN_MATCHED_PAGES, QueryResultKey, ResultCacheState};
 
 pub const BTREE_LOOKUP_NAME: &str = "page_lookup.lance";
+/// The first column of [`BTREE_LOOKUP_NAME`]: each page's minimum key. Its type
+/// is the type every key in the index is stored as, which is what
+/// [`BTreeIndex::load`] and [`BTreeIndexPlugin::recover_query_domain`] both read
+/// the key type from.
+const BTREE_LOOKUP_MIN_COLUMN: &str = "min";
 const BTREE_PAGES_NAME: &str = "page_data.lance";
 
 /// Floor for a merge source's share: one storage page, so a source fetches a whole page
@@ -195,11 +199,17 @@ impl PartialOrd for OrderableScalarValue {
 // TODO: Consider upstreaming this
 impl Ord for OrderableScalarValue {
     fn cmp(&self, other: &Self) -> Ordering {
+        Self::cmp_values(&self.0, &other.0)
+    }
+}
+
+impl OrderableScalarValue {
+    pub(super) fn cmp_values(left: &ScalarValue, right: &ScalarValue) -> Ordering {
         use ScalarValue::*;
         // This purposely doesn't have a catch-all "(_, _)" so that
         // any newly added enum variant will require editing this list
         // or else face a compile error
-        match (&self.0, &other.0) {
+        match (left, right) {
             (Decimal32(v1, p1, s1), Decimal32(v2, p2, s2)) => {
                 if p1.eq(p2) && s1.eq(s2) {
                     v1.cmp(v2)
@@ -660,8 +670,8 @@ impl Ord for OrderableScalarValue {
                 }
             }
             (Struct(_arr), _) => panic!("Attempt to compare Struct with non-Struct"),
-            (Dictionary(_k1, v1), Dictionary(_k2, v2)) => Self(*v1.clone()).cmp(&Self(*v2.clone())),
-            (Dictionary(_, v1), Null) => Self(*v1.clone()).cmp(&Self(ScalarValue::Null)),
+            (Dictionary(_, v1), Dictionary(_, v2)) => Self::cmp_values(v1, v2),
+            (Dictionary(_, v1), Null) => Self::cmp_values(v1, &ScalarValue::Null),
             (Dictionary(_, _), _) => panic!("Attempt to compare Dictionary with non-Dictionary"),
             // What would a btree of unions even look like?  May not be possible.
             (Union(_, _, _), _) => todo!("Support for union scalars"),
@@ -734,6 +744,24 @@ fn reinterpret_primitive<K: ArrowPrimitiveType>(arr: &dyn Array) -> Result<Primi
             ))
         })?;
     Ok(PrimitiveArray::<K>::from(data))
+}
+
+/// Timezone labels and decimal precision do not change the number represented by
+/// a stored epoch count or unscaled integer, provided their unit or scale agrees.
+fn comparable_key_types(left: &DataType, right: &DataType) -> bool {
+    use DataType::*;
+    match (left, right) {
+        (Timestamp(a, _), Timestamp(b, _)) => a == b,
+        (Decimal32(_, a), Decimal32(_, b))
+        | (Decimal64(_, a), Decimal64(_, b))
+        | (Decimal128(_, a), Decimal128(_, b))
+        | (Decimal256(_, a), Decimal256(_, b)) => a == b,
+        (Dictionary(lk, lv), Dictionary(rk, rv)) => lk == rk && comparable_key_types(lv, rv),
+        (RunEndEncoded(lk, lv), RunEndEncoded(rk, rv)) => {
+            lk.data_type() == rk.data_type() && comparable_key_types(lv.data_type(), rv.data_type())
+        }
+        _ => left == right,
+    }
 }
 
 /// Like [`accessor_cmp`] but for primitive columns, comparing native values with
@@ -885,6 +913,24 @@ impl BTreeLookup {
         })
     }
 
+    fn value_bounds(&self) -> Result<(Option<ScalarValue>, Option<ScalarValue>)> {
+        let num_pages = self.batch.num_rows();
+        if self.search_start >= num_pages {
+            return Ok((None, None));
+        }
+        // Value pages are sorted by minimum, with all-null pages first.
+        Ok((
+            Some(ScalarValue::try_from_array(
+                self.batch.column(0),
+                self.search_start,
+            )?),
+            Some(ScalarValue::try_from_array(
+                self.batch.column(1),
+                num_pages - 1,
+            )?),
+        ))
+    }
+
     fn page_numbers(&self) -> Result<&UInt32Array> {
         self.batch
             .column(3)
@@ -905,43 +951,18 @@ impl BTreeLookup {
     }
 
     // All pages that could have a value equal to one of the values
-    fn pages_in(
-        &self,
-        values: impl IntoIterator<Item = OrderableScalarValue>,
-    ) -> Result<Vec<Matches>> {
-        // Equality lookups never produce a full-page (`Matches::All`) match because a
-        // single value cannot cover an entire page's range, so every candidate is
-        // `Matches::Some`. Refining this for low-cardinality data is the TODO in
-        // `pages_between`.
-        let values = values.into_iter();
-        let mut has_null = false;
-        let mut non_null = Vec::with_capacity(values.size_hint().0);
-        for val in values {
-            if val.0.is_null() {
-                has_null = true;
-            } else {
-                non_null.push(val.0);
-            }
+    fn pages_in(&self, values: &dyn Array) -> Result<Vec<Matches>> {
+        let mut pages = self.candidate_pages_for_values(values)?;
+        if values.logical_null_count() > 0 {
+            pages.extend(self.pages_null().into_iter().map(|page| page.page_id()));
+            pages.sort_unstable();
+            pages.dedup();
         }
-
-        // Build a single array holding every queried value so the comparators are
-        // constructed once and reused across all of them, rather than per value.
-        let mut all_pages = if non_null.is_empty() {
-            Vec::new()
-        } else {
-            let query_arr = ScalarValue::iter_to_array(non_null)?;
-            self.candidate_pages_for_values(query_arr.as_ref())?
-        };
-        if has_null {
-            all_pages.extend(self.pages_null().into_iter().map(|m| m.page_id()));
-        }
-        all_pages.sort_unstable();
-        all_pages.dedup();
-        Ok(all_pages.into_iter().map(Matches::Some).collect())
+        Ok(pages.into_iter().map(Matches::Some).collect())
     }
 
     /// Candidate page numbers (deduped, ascending) for an equality search against
-    /// every value in `query`. A page is a candidate when its `[min, max]` range
+    /// every non-null value in `query`. A page is a candidate when its `[min, max]` range
     /// could contain the value, i.e. `min <= value <= max`.
     ///
     /// The comparators are built once over the whole `query` array and reused for
@@ -949,12 +970,19 @@ impl BTreeLookup {
     /// of three per value.
     fn candidate_pages_for_values(&self, query: &dyn Array) -> Result<Vec<u32>> {
         let num_rows = self.batch.num_rows();
-        if self.search_start >= num_rows || query.is_empty() {
+        if self.search_start >= num_rows || query.logical_null_count() == query.len() {
             return Ok(vec![]);
         }
 
         let mins = self.batch.column(0).as_ref();
         let maxs = self.batch.column(1).as_ref();
+        if !comparable_key_types(query.data_type(), mins.data_type()) {
+            return Err(Error::invalid_input(format!(
+                "BTree query values have type {} but page bounds have type {}",
+                query.data_type(),
+                mins.data_type()
+            )));
+        }
         let page_ids = self.page_numbers()?.values();
 
         // Compare against the page columns with a native, monomorphized comparator
@@ -963,8 +991,7 @@ impl BTreeLookup {
         // storage type route to one path via a zero-copy reinterpret, so e.g. every
         // date/time/timestamp/duration type reuses the `i32`/`i64` path instead of
         // generating its own. Types with no native path (intervals with struct
-        // natives, booleans, ...) take the `make_comparator` fallback. The query
-        // array always matches the column type, so its type selects the branch.
+        // natives, booleans, ...) take the `make_comparator` fallback.
         use DataType::*;
         match query.data_type() {
             Int8 => self.scan_native::<Int8Type>(mins, maxs, query, page_ids),
@@ -1034,7 +1061,7 @@ impl BTreeLookup {
         let maxs = reinterpret_primitive::<K>(maxs)?;
         let query = reinterpret_primitive::<K>(query)?;
         Ok(self.scan_equality_pages(
-            query.len(),
+            &query,
             page_ids,
             |idx| maxs.is_null(idx),
             primitive_cmp(&mins, &query),
@@ -1056,7 +1083,7 @@ impl BTreeLookup {
         let maxs = reinterpret_primitive::<K>(maxs)?;
         let query = reinterpret_primitive::<K>(query)?;
         Ok(self.scan_equality_pages(
-            query.len(),
+            &query,
             page_ids,
             |idx| maxs.is_null(idx),
             primitive_float_cmp(&mins, &query),
@@ -1074,7 +1101,7 @@ impl BTreeLookup {
         A: ArrayAccessor<Item = T> + Copy,
     {
         self.scan_equality_pages(
-            query.len(),
+            &query,
             page_ids,
             |idx| maxs.is_null(idx),
             accessor_cmp(mins, query),
@@ -1102,7 +1129,7 @@ impl BTreeLookup {
         let cmp_max = make_comparator(maxs, query, opts)?;
         let cmp_min_min = make_comparator(mins, mins, opts)?;
         Ok(self.scan_equality_pages(
-            query.len(),
+            query,
             page_ids,
             |idx| maxs.is_null(idx),
             cmp_min,
@@ -1122,7 +1149,7 @@ impl BTreeLookup {
     ///   * `cmp_min_min(i, anchor)` — two page `min`s, to expand left onto a straddle
     fn scan_equality_pages(
         &self,
-        num_query: usize,
+        query: &dyn Array,
         page_ids: &[u32],
         max_is_null: impl Fn(usize) -> bool,
         cmp_min: impl Fn(usize, usize) -> Ordering,
@@ -1132,8 +1159,12 @@ impl BTreeLookup {
         let num_rows = self.batch.num_rows();
         // High-cardinality lookups hit ~one page per value; presize to avoid the
         // element-by-element `RawVec` growth that profiling flagged.
-        let mut pages = Vec::with_capacity(num_query);
-        for j in 0..num_query {
+        let mut pages = Vec::with_capacity(query.len());
+        let nulls = query.logical_nulls();
+        for j in 0..query.len() {
+            if nulls.as_ref().is_some_and(|nulls| nulls.is_null(j)) {
+                continue;
+            }
             // Start row: peek a little to the left of the value. A query for 7 must
             // still reach a page like [5, 10], so we include every page whose `min`
             // equals the largest `min` strictly less than the value.
@@ -1200,14 +1231,29 @@ impl BTreeLookup {
             nulls_first: true,
         };
         // Bounds become 1-row arrays of the column type so arrow's type-dispatched
-        // comparator can compare them against the `min`/`max` columns.
+        // comparator can compare them against the `min`/`max` columns. The bounds
+        // of a LIKE prefix on a dictionary column are plain values of the
+        // dictionary's value type, so only those are wrapped in the dictionary
+        // type of the statistics. Any other mismatched bound is left as is and
+        // the comparator rejects it.
+        let bound_array = |value: &OrderableScalarValue| -> Result<ArrayRef> {
+            let array = value.0.to_array_of_size(1)?;
+            match mins.data_type() {
+                DataType::Dictionary(_, value_type)
+                    if !value.0.is_null() && array.data_type() == value_type.as_ref() =>
+                {
+                    Ok(cast(&array, mins.data_type())?)
+                }
+                _ => Ok(array),
+            }
+        };
         let lower_arr = match range.0 {
             Bound::Unbounded => None,
-            Bound::Included(v) | Bound::Excluded(v) => Some(v.0.to_array_of_size(1)?),
+            Bound::Included(v) | Bound::Excluded(v) => Some(bound_array(v)?),
         };
         let upper_arr = match range.1 {
             Bound::Unbounded => None,
-            Bound::Included(v) | Bound::Excluded(v) => Some(v.0.to_array_of_size(1)?),
+            Bound::Included(v) | Bound::Excluded(v) => Some(bound_array(v)?),
         };
 
         // Start row: peek a little to the left of the lower bound. A query for 7
@@ -1605,12 +1651,13 @@ impl CacheKey for BTreePageKey {
 ///
 /// A `BTreeIndex` holds non-serializable infrastructure (an `IndexStore`, a
 /// cache handle, a fragment-reuse index). `BTreeIndexState` captures just the
-/// data needed to rebuild it: the `page_lookup.lance` batch (from which
-/// `BTreeIndex::try_from_serialized` reconstructs the in-memory lookup with
-/// no IO) plus the page batch size and range-partition map.
+/// data needed to rebuild it: the page lookup, built once per load so a cache
+/// hit does not re-walk the per-page lookup rows, plus the page batch size and
+/// range-partition map.
 #[derive(Debug, Clone)]
 struct BTreeIndexState {
-    lookup_batch: RecordBatch,
+    page_lookup: Arc<BTreeLookup>,
+    result_cache: Arc<ResultCacheState>,
     batch_size: u64,
     ranges_to_files: Option<Arc<RangeInclusiveMap<u32, (String, u32)>>>,
     results_are_row_addresses: bool,
@@ -1620,7 +1667,8 @@ impl DeepSizeOf for BTreeIndexState {
     fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
         // `ranges_to_files` is tiny and `RangeInclusiveMap` is not `DeepSizeOf`;
         // the lookup batch dominates, matching how `BTreeIndex` accounts for itself.
-        self.lookup_batch.deep_size_of_children(context)
+        self.page_lookup.deep_size_of_children(context)
+            + self.result_cache.deep_size_of_children(context)
     }
 }
 
@@ -1630,7 +1678,8 @@ impl BTreeIndexState {
             Error::internal("BTreeIndexState::from_index called with a non-BTree index")
         })?;
         Ok(Self {
-            lookup_batch: btree.page_lookup.batch.clone(),
+            page_lookup: btree.page_lookup.clone(),
+            result_cache: btree.result_cache.clone(),
             batch_size: btree.batch_size,
             ranges_to_files: btree.ranges_to_files.clone(),
             results_are_row_addresses: btree.results_are_row_addresses,
@@ -1643,15 +1692,18 @@ impl BTreeIndexState {
         index_cache: &LanceCache,
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
     ) -> Result<Arc<dyn ScalarIndex>> {
-        let index = BTreeIndex::try_from_serialized(
-            self.lookup_batch.clone(),
+        let data_type = self.page_lookup.batch.column(0).data_type().clone();
+        let index = BTreeIndex::new(
+            self.page_lookup.clone(),
             store,
-            index_cache,
+            data_type,
+            WeakLanceCache::from(index_cache),
             self.batch_size,
             self.ranges_to_files.clone(),
             frag_reuse_index,
             self.results_are_row_addresses,
-        )?;
+            self.result_cache.clone(),
+        );
         Ok(Arc::new(index) as Arc<dyn ScalarIndex>)
     }
 }
@@ -1685,7 +1737,7 @@ impl CacheCodecImpl for BTreeIndexState {
             results_are_row_addresses: self.results_are_row_addresses,
         };
         w.write_header(&header)?;
-        w.write_ipc(&self.lookup_batch)?;
+        w.write_ipc(&self.page_lookup.batch)?;
         Ok(())
     }
 
@@ -1704,9 +1756,10 @@ impl CacheCodecImpl for BTreeIndexState {
         } else {
             None
         };
-        let lookup_batch = r.read_ipc()?;
+        let page_lookup = Arc::new(BTreeLookup::try_new(r.read_ipc()?)?);
         Ok(Self {
-            lookup_batch,
+            page_lookup,
+            result_cache: Arc::default(),
             batch_size,
             ranges_to_files,
             results_are_row_addresses: header.results_are_row_addresses,
@@ -2000,6 +2053,8 @@ impl KeysByValue {
 #[derive(Clone, Debug)]
 pub struct BTreeIndex {
     page_lookup: Arc<BTreeLookup>,
+    /// Shared only by opens of one immutable index state in the same cache namespace.
+    result_cache: Arc<ResultCacheState>,
     regular_u64_pages: Option<lookup::RegularU64Pages>,
     /// Digests are populated on demand and never retain cached pages.
     page_keys: Arc<OnceLock<Box<[PageCacheKey]>>>,
@@ -2065,6 +2120,7 @@ impl DeepSizeOf for BTreeIndex {
             0
         };
         self.page_lookup.deep_size_of_children(context)
+            + self.result_cache.deep_size_of_children(context)
             + self.store.deep_size_of_children(context)
             + page_keys_size
     }
@@ -2090,6 +2146,7 @@ impl BTreeIndex {
         ranges_to_files: Option<Arc<RangeInclusiveMap<u32, (String, u32)>>>,
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         results_are_row_addresses: bool,
+        result_cache: Arc<ResultCacheState>,
     ) -> Self {
         let regular_u64_pages = if results_are_row_addresses {
             lookup::RegularU64Pages::try_new(&page_lookup.batch, page_lookup.search_start)
@@ -2098,6 +2155,7 @@ impl BTreeIndex {
         };
         Self {
             page_lookup,
+            result_cache,
             regular_u64_pages,
             page_keys: Arc::new(OnceLock::new()),
             store,
@@ -2146,16 +2204,8 @@ impl BTreeIndex {
                     self.page_lookup.page_numbers()?.values(),
                 )
             } else {
-                let non_null_keys = if lookup_keys.keys.null_count() > 0 {
-                    arrow_select::filter::filter(
-                        &lookup_keys.keys,
-                        &arrow::compute::is_not_null(&lookup_keys.keys)?,
-                    )?
-                } else {
-                    lookup_keys.keys.clone()
-                };
                 self.page_lookup
-                    .candidate_pages_for_values(non_null_keys.as_ref())?
+                    .candidate_pages_for_values(lookup_keys.keys.as_ref())?
                     .into_iter()
                     .map(|page_id| LookupPage {
                         page_id,
@@ -2217,9 +2267,15 @@ impl BTreeIndex {
             let index_reader = index_reader.clone();
             async move {
                 let page = self.lookup_page(page_number, index_reader, metrics).await?;
-                let needles: Vec<OrderableScalarValue> =
-                    entries.iter().map(|(_, ov)| ov.clone()).collect();
-                let present = page.contains_values(&needles)?;
+                // Encoding a dictionary position per probe can overflow narrow key types.
+                let needles = ScalarValue::iter_to_array(entries.iter().map(|(_, key)| {
+                    let mut value = &key.0;
+                    while let ScalarValue::Dictionary(_, inner) = value {
+                        value = inner;
+                    }
+                    value.clone()
+                }))?;
+                let present = page.contains_values(needles)?;
                 Result::Ok((entries, present))
             }
         });
@@ -2438,12 +2494,7 @@ impl BTreeIndex {
     /// a large IN-list is not re-materialized for every page.
     fn compile_predicate(&self, query: &SargableQuery) -> Result<Arc<dyn PhysicalExpr>> {
         let df_schema = DFSchema::try_from(self.page_schema())?;
-        Ok(create_physical_expr(
-            &query.to_expr(BTREE_VALUES_COLUMN.to_string()),
-            &df_schema,
-            &ExecutionProps::default(),
-            &PhysicalPlanningContext::default(),
-        )?)
+        flat::compile_page_predicate(query, &df_schema)
     }
 
     fn page_cache_key(&self, page_number: u32) -> Result<&PreparedCacheKey<BTreePageKey>> {
@@ -2589,6 +2640,7 @@ impl BTreeIndex {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[instrument(level = "debug", skip_all)]
     fn try_from_serialized(
         data: RecordBatch,
@@ -2598,6 +2650,7 @@ impl BTreeIndex {
         ranges_to_files: Option<Arc<RangeInclusiveMap<u32, (String, u32)>>>,
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         results_are_row_addresses: bool,
+        result_cache: Arc<ResultCacheState>,
     ) -> Result<Self> {
         checked_batch_size(batch_size)
             .map_err(|error| Error::corrupt_file_named("BTree index metadata", error))?;
@@ -2613,6 +2666,7 @@ impl BTreeIndex {
             ranges_to_files,
             frag_reuse_index,
             results_are_row_addresses,
+            result_cache,
         ))
     }
 
@@ -2640,22 +2694,10 @@ impl BTreeIndex {
         index_cache: &LanceCache,
         results_are_row_addresses: bool,
     ) -> Result<Arc<Self>> {
+        // The same file selection the type reader uses, so loading the index and
+        // reading its key type cannot disagree about where the metadata lives.
         let (page_lookup_file, standalone_partition_page_file) =
-            match store.open_index_file(BTREE_LOOKUP_NAME).await {
-                Ok(page_lookup_file) => (page_lookup_file, None),
-                Err(original_err) if is_missing_lookup_error(&original_err) => {
-                    let files = store.list_files_with_sizes().await?;
-                    let Some((lookup_file, page_file)) = find_single_partition_files(&files)?
-                    else {
-                        return Err(original_err);
-                    };
-                    (
-                        store.open_index_file(lookup_file).await?,
-                        Some(page_file.to_string()),
-                    )
-                }
-                Err(other_err) => return Err(other_err),
-            };
+            open_lookup(store.as_ref()).await?;
         let num_rows_in_lookup = page_lookup_file.num_rows();
         let serialized_lookup = page_lookup_file
             .read_range(0..num_rows_in_lookup, None)
@@ -2712,6 +2754,7 @@ impl BTreeIndex {
             ranges_to_files,
             frag_reuse_index,
             results_are_row_addresses,
+            Arc::default(),
         )?))
     }
 
@@ -2800,17 +2843,13 @@ impl BTreeIndex {
         // Every source stream below is built before any is consumed, and `data_stream`
         // schedules a whole-file read eagerly. Each segment carries its own store, so without
         // rescoping the merge holds one full byte budget per source, none of it visible to
-        // the memory pool. Count and parallelism come from the sources actually read:
-        // `segments[0]` may be one of the skipped ones, and segments under different base
-        // paths carry different parallelism.
-        let (num_sources, io_parallelism) = segments
+        // the memory pool. Divide one scheduler's budget among live sources.
+        let num_sources = old_data_filters
             .iter()
-            .zip(old_data_filters)
-            .filter(|(_, filter)| !filter_keeps_nothing(filter))
-            .fold((0_u64, 0_usize), |(count, parallelism), (segment, _)| {
-                (count + 1, parallelism.max(segment.store.io_parallelism()))
-            });
-        let source_io_buffer_size = merge_io_buffer_size(io_parallelism, num_sources);
+            .filter(|filter| !filter_keeps_nothing(filter))
+            .count() as u64;
+        let source_io_buffer_size =
+            merge_io_buffer_size(SchedulerConfig::default_io_buffer_bytes(), num_sources);
 
         let mut inputs: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(segments.len() + 1);
         for (segment, old_data_filter) in segments.iter().zip(old_data_filters) {
@@ -2899,11 +2938,8 @@ fn filter_row_ids(
 /// One merge source's share of the byte budget a single scan would have been given.
 ///
 /// The aggregate is `max(one scan's budget, num_sources * MERGE_MIN_BYTES_PER_SOURCE)`, so
-/// the division conserves one scan's budget only while `num_sources <= io_parallelism` — 8
-/// sources on local storage, 64 on cloud. Past that the floor binds, the aggregate grows
-/// with the source count, and a caller wanting a fixed total must merge in passes.
-fn merge_io_buffer_size(io_parallelism: usize, num_sources: u64) -> u64 {
-    let total = SchedulerConfig::max_bandwidth_bytes(io_parallelism);
+/// the division conserves one scan's budget until the per-source floor binds.
+fn merge_io_buffer_size(total: u64, num_sources: u64) -> u64 {
     (total / num_sources.max(1)).max(MERGE_MIN_BYTES_PER_SOURCE)
 }
 
@@ -3037,27 +3073,11 @@ impl Index for BTreeIndex {
     }
 
     fn statistics(&self) -> Result<serde_json::Value> {
-        let lookup = &self.page_lookup;
-        let batch = &lookup.batch;
-        let num_rows = batch.num_rows();
-        // The batch is sorted by `min`, so the smallest searchable value is the
-        // `min` of the first non-all-null page and the largest is the `max` of the
-        // last page.
-        let (min, max) = if lookup.search_start >= num_rows {
-            (None, None)
-        } else {
-            let min = OrderableScalarValue(ScalarValue::try_from_array(
-                batch.column(0),
-                lookup.search_start,
-            )?);
-            let max =
-                OrderableScalarValue(ScalarValue::try_from_array(batch.column(1), num_rows - 1)?);
-            (Some(min), Some(max))
-        };
+        let (min, max) = self.page_lookup.value_bounds()?;
         serde_json::to_value(&BTreeStatistics {
-            num_pages: num_rows as u32,
-            min,
-            max,
+            num_pages: self.page_lookup.batch.num_rows() as u32,
+            min: min.map(OrderableScalarValue),
+            max: max.map(OrderableScalarValue),
         })
         .map_err(|err| err.into())
     }
@@ -3193,24 +3213,12 @@ impl BTreeIndex {
     }
 }
 
-#[async_trait]
-impl ScalarIndex for BTreeIndex {
-    async fn search(
+impl BTreeIndex {
+    fn matching_pages(
         &self,
-        query: &dyn AnyQuery,
-        metrics: &dyn MetricsCollector,
-    ) -> Result<SearchResult> {
-        self.search_with_options(query, SearchOptions::default(), metrics)
-            .await
-    }
-
-    async fn search_with_options(
-        &self,
-        query: &dyn AnyQuery,
+        query: &SargableQuery,
         options: SearchOptions,
-        metrics: &dyn MetricsCollector,
-    ) -> Result<SearchResult> {
-        let query = query.as_any().downcast_ref::<SargableQuery>().unwrap();
+    ) -> Result<Vec<Matches>> {
         let mut pages = match query {
             SargableQuery::Equals(val) => self
                 .page_lookup
@@ -3218,9 +3226,7 @@ impl ScalarIndex for BTreeIndex {
             SargableQuery::Range(start, end) => self
                 .page_lookup
                 .pages_between((wrap_bound(start).as_ref(), wrap_bound(end).as_ref())),
-            SargableQuery::IsIn(values) => self
-                .page_lookup
-                .pages_in(values.iter().map(|val| OrderableScalarValue(val.clone()))),
+            SargableQuery::IsIn(values) => self.page_lookup.pages_in(values.as_ref()),
             SargableQuery::FullTextSearch(_) => {
                 return Err(Error::invalid_input(
                     "full text search is not supported for BTree index, build a inverted index for it",
@@ -3290,6 +3296,16 @@ impl ScalarIndex for BTreeIndex {
             }
         }
 
+        Ok(pages)
+    }
+
+    async fn search_pages(
+        &self,
+        query: &SargableQuery,
+        options: SearchOptions,
+        pages: Vec<Matches>,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<NullableRowAddrSet> {
         // Compile a large IsIn predicate once and reuse it across every page;
         // rebuilding the full IN-list per page is O(pages * values) and dominates
         // the lookup for sets with many values.
@@ -3329,9 +3345,70 @@ impl ScalarIndex for BTreeIndex {
             RowAddrTreeMap::new()
         };
 
-        Ok(SearchResult::Exact(NullableRowAddrSet::new(
-            selected, nulls,
-        )))
+        Ok(NullableRowAddrSet::new(selected, nulls))
+    }
+}
+
+#[async_trait]
+impl ScalarIndex for BTreeIndex {
+    async fn search(
+        &self,
+        query: &dyn AnyQuery,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<SearchResult> {
+        self.search_with_options(query, SearchOptions::default(), metrics)
+            .await
+    }
+
+    async fn search_with_options(
+        &self,
+        query: &dyn AnyQuery,
+        options: SearchOptions,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<SearchResult> {
+        let query = query
+            .as_any()
+            .downcast_ref::<SargableQuery>()
+            .ok_or_else(|| Error::invalid_input("BTree index requires a SargableQuery"))?;
+        let pages = self.matching_pages(query, options)?;
+        if pages.len() < MIN_MATCHED_PAGES
+            || !self.results_are_row_addresses
+            || self.frag_reuse_index.is_some()
+            || self.batch_remapper.is_some()
+        {
+            return self
+                .search_pages(query, options, pages, metrics)
+                .await
+                .map(SearchResult::Exact);
+        }
+
+        let capacity = self.index_cache.capacity_bytes().unwrap_or(0);
+        let selector = (capacity > 0)
+            .then(|| QueryResultKey::new(&self.result_cache.identity, query, options))
+            .flatten();
+        let key = selector.map(|key| self.index_cache.prepare_key(key));
+        if let Some(key) = &key {
+            if let Some(result) = self.index_cache.get_with_key(key).await
+                && Arc::ptr_eq(&result.identity, &self.result_cache.identity)
+            {
+                metrics.record_index_cache_hit();
+                return Ok(SearchResult::Exact(result.rows.clone()));
+            }
+            metrics.record_index_cache_miss();
+        }
+
+        let rows = self.search_pages(query, options, pages, metrics).await?;
+        if let (Some(key), Some(selector)) = (key, selector)
+            && self.result_cache.should_admit(&selector)
+            && CachedResult::fits(&rows, capacity)
+        {
+            let result = Arc::new(CachedResult {
+                rows: rows.clone(),
+                identity: self.result_cache.identity.clone(),
+            });
+            self.index_cache.insert_with_key(&key, result).await;
+        }
+        Ok(SearchResult::Exact(rows))
     }
 
     fn as_ordered(&self) -> Option<&dyn OrderedScalarIndex> {
@@ -3360,14 +3437,7 @@ impl ScalarIndex for BTreeIndex {
         if self.results_are_row_addresses && self.data_type == DataType::UInt64 {
             return self.lookup_u64(keys, metrics);
         }
-        let non_null_keys = if keys.null_count() > 0 {
-            arrow_select::filter::filter(&keys, &arrow::compute::is_not_null(&keys)?)?
-        } else {
-            keys.clone()
-        };
-        let pages = self
-            .page_lookup
-            .candidate_pages_for_values(non_null_keys.as_ref())?;
+        let pages = self.page_lookup.candidate_pages_for_values(keys.as_ref())?;
 
         // FlatIndex re-sorts each loaded page by row id (search builds row
         // masks from that order), so its values can't be binary searched and
@@ -3560,7 +3630,7 @@ fn btree_stats_as_batch(stats: Vec<EncodedBatch>, value_type: &DataType) -> Resu
 
     let schema = Arc::new(Schema::new(vec![
         // min and max can be null if the entire batch is null values
-        Field::new("min", mins.data_type().clone(), true),
+        Field::new(BTREE_LOOKUP_MIN_COLUMN, mins.data_type().clone(), true),
         Field::new("max", maxs.data_type().clone(), true),
         Field::new("null_count", null_counts.data_type().clone(), false),
         Field::new("page_idx", page_numbers.data_type().clone(), false),
@@ -3679,6 +3749,137 @@ pub async fn train_btree_index(
     Ok(vec![pages_file, lookup_file])
 }
 
+/// The key type a written lookup file declares: the type of its first column,
+/// the page minimum.
+///
+/// `BTreeIndex::load` takes the key type from column 0 of a batch read through
+/// this schema, and the lookup merger does the same, so a file whose first
+/// column is not `min` is not a layout this build understands. Requiring the
+/// name keeps the type reader from answering out of an unrelated column if the
+/// layout ever changes.
+fn lookup_key_type(lookup: &dyn IndexReader) -> Option<DataType> {
+    let schema = lookup.schema();
+    let field = schema.fields.first()?;
+    (field.name == BTREE_LOOKUP_MIN_COLUMN).then(|| field.data_type())
+}
+
+/// The lookup file [`BTreeIndex::load`] reads, with the page file of a
+/// single-partition build when that is the layout the segment was written with.
+///
+/// The second item is only meaningful to `load`, which needs the page file to
+/// resolve page numbers. A segment whose files do not match either layout keeps
+/// the original `NotFound` rather than resolving to an unrelated file.
+async fn open_lookup(store: &dyn IndexStore) -> Result<(Arc<dyn IndexReader>, Option<String>)> {
+    match store.open_index_file(BTREE_LOOKUP_NAME).await {
+        Ok(page_lookup_file) => Ok((page_lookup_file, None)),
+        Err(original_err) if is_missing_lookup_error(&original_err) => {
+            let files = store.list_files_with_sizes().await?;
+            let Some((lookup_file, page_file)) = find_single_partition_files(&files)? else {
+                return Err(original_err);
+            };
+            Ok((
+                store.open_index_file(lookup_file).await?,
+                Some(page_file.to_string()),
+            ))
+        }
+        Err(other_err) => Err(other_err),
+    }
+}
+
+/// Physical summary of a BTree segment read from the lookup and page footers.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct BTreeScanSummary {
+    pub num_pages: u64,
+    pub min: Option<ScalarValue>,
+    pub max: Option<ScalarValue>,
+    pub stored_rows: Option<u64>,
+}
+
+/// Read a BTree lookup and, for the current layout, the row count in each page file footer.
+pub async fn read_btree_scan_summary(
+    store: &dyn IndexStore,
+    index_version: u32,
+    key_type: &DataType,
+) -> Result<Option<BTreeScanSummary>> {
+    let (reader, standalone_page) = open_lookup(store).await?;
+    if lookup_key_type(reader.as_ref()).as_ref() != Some(key_type) {
+        return Ok(None);
+    }
+    let batch = reader.read_range(0..reader.num_rows(), None).await?;
+    if batch.num_columns() < 4 || batch.column(1).data_type() != key_type {
+        return Err(Error::corrupt_file_named(
+            BTREE_LOOKUP_NAME,
+            "invalid BTree lookup columns",
+        ));
+    }
+    let lookup = BTreeLookup::try_new(batch)?;
+    let (min, max) = lookup.value_bounds()?;
+    let num_pages = lookup.batch.num_rows() as u64;
+    // Tables with stable row IDs still write the row-ID domain version.
+    // The row key domain does not change how leaf rows are counted.
+    let stored_rows = if !matches!(
+        index_version,
+        BTREE_ROW_ID_DOMAIN_VERSION | BTREE_ROW_ADDR_DOMAIN_VERSION
+    ) {
+        None
+    } else {
+        let metadata = &reader.schema().metadata;
+        let range_partitioned = metadata
+            .get(RANGE_PARTITIONED_META_KEY)
+            .map(|value| value.parse::<bool>())
+            .transpose()
+            .map_err(|error| Error::corrupt_file_named(BTREE_LOOKUP_NAME, error.to_string()))?
+            .unwrap_or(DEFAULT_RANGE_PARTITIONED);
+        let page_files = if let Some(page) = standalone_page {
+            vec![page]
+        } else if range_partitioned {
+            let counts = metadata
+                .get(PAGE_NUM_PER_RANGE_PARTITION_META_KEY)
+                .ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        BTREE_LOOKUP_NAME,
+                        "missing range partition page counts",
+                    )
+                })?;
+            let counts: Vec<(u64, u32)> = serde_json::from_str(counts)?;
+            let mut ids = std::collections::HashSet::with_capacity(counts.len());
+            if !counts.iter().all(|(id, _)| ids.insert(*id))
+                || counts
+                    .iter()
+                    .map(|(_, count)| u64::from(*count))
+                    .sum::<u64>()
+                    != num_pages
+            {
+                return Err(Error::corrupt_file_named(
+                    BTREE_LOOKUP_NAME,
+                    "invalid range partition page counts",
+                ));
+            }
+            counts
+                .into_iter()
+                .map(|(id, _)| part_page_data_file_path(id))
+                .collect()
+        } else {
+            vec![BTREE_PAGES_NAME.to_owned()]
+        };
+        let mut rows = 0u64;
+        for path in page_files {
+            let reader = store.open_index_file(&path).await?;
+            rows = rows.checked_add(reader.num_rows() as u64).ok_or_else(|| {
+                Error::corrupt_file_named(&path, "BTree leaf row count overflows u64")
+            })?;
+        }
+        Some(rows)
+    };
+    Ok(Some(BTreeScanSummary {
+        num_pages,
+        min,
+        max,
+        stored_rows,
+    }))
+}
+
 fn find_single_partition_files(files: &[super::IndexFile]) -> Result<Option<(&str, &str)>> {
     let lookup_files = files
         .iter()
@@ -3788,7 +3989,7 @@ async fn merge_metadata_files(
     let mut metadata = HashMap::new();
     metadata.insert(BATCH_SIZE_META_KEY.to_string(), batch_size.to_string());
     let lookup_schema = Arc::new(Schema::new(vec![
-        Field::new("min", value_type.clone(), true),
+        Field::new(BTREE_LOOKUP_MIN_COLUMN, value_type.clone(), true),
         Field::new("max", value_type.clone(), true),
         Field::new("null_count", DataType::UInt32, false),
         Field::new("page_idx", DataType::UInt32, false),
@@ -4313,7 +4514,7 @@ impl BasicTrainer for BTreeIndexPlugin {
         index_store: &dyn IndexStore,
         request: Box<dyn TrainingRequest>,
         _fragment_ids: Option<Vec<u32>>,
-        _progress: Arc<dyn crate::progress::IndexBuildProgress>,
+        progress: Arc<dyn crate::progress::IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
         let request = request
             .as_any()
@@ -4333,6 +4534,10 @@ impl BasicTrainer for BTreeIndexPlugin {
                  The `range_id` field will be removed in a future release."
             );
         }
+        let data = stage_until_first_batch(progress.as_ref(), "sort_values", data).await?;
+        progress
+            .stage_start("write_btree_index", None, "files")
+            .await?;
         let files = train_btree_index(
             data,
             index_store,
@@ -4344,6 +4549,7 @@ impl BasicTrainer for BTreeIndexPlugin {
             None,
         )
         .await?;
+        progress.stage_complete("write_btree_index").await?;
         Ok(CreatedIndex {
             index_details: prost_types::Any::from_msg(&pbold::BTreeIndexDetails::default())
                 .unwrap(),
@@ -4388,6 +4594,35 @@ impl ScalarIndexPlugin for BTreeIndexPlugin {
             index_name,
             self.name().to_string(),
             false,
+        )))
+    }
+
+    fn query_domain_recovery_support(&self, _index_details: &prost_types::Any) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn recover_query_domain(
+        &self,
+        index_name: String,
+        index_details: &prost_types::Any,
+        _index_version: u32,
+        index_store: Arc<dyn IndexStore>,
+    ) -> Result<Option<(Box<dyn ScalarQueryParser>, QueryDomain)>> {
+        // The key type is in the lookup file's schema, so answering costs one
+        // file open and no row reads.
+        let (lookup, _) = open_lookup(index_store.as_ref()).await?;
+        let Some(data_type) = lookup_key_type(lookup.as_ref()) else {
+            return Ok(None);
+        };
+        let Some(parser) = self.new_query_parser(index_name, index_details) else {
+            return Ok(None);
+        };
+        Ok(Some((
+            parser,
+            QueryDomain {
+                data_type,
+                identity: None,
+            },
         )))
     }
 
@@ -4490,8 +4725,9 @@ mod tests {
 
     use arrow::datatypes::{Float32Type, Float64Type, Int32Type, UInt64Type};
     use arrow_array::{
-        Array, ArrayRef, FixedSizeListArray, Float64Array, Int64Array, UInt64Array,
-        new_empty_array, new_null_array, record_batch,
+        Array, ArrayRef, FixedSizeListArray, Float64Array, Int8DictionaryArray, Int32Array,
+        Int64Array, StringArray, UInt64Array, cast::AsArray, new_empty_array, new_null_array,
+        record_batch,
     };
     use arrow_schema::{DataType, Field, Schema};
     use datafusion_common::{DataFusionError, ScalarValue};
@@ -4511,16 +4747,22 @@ mod tests {
     use lance_io::object_store::ObjectStore;
     use lance_select::{RowAddrTreeMap, RowSetOps};
     use object_store::path::Path;
+    use roaring::RoaringTreemap;
+    use uuid::Uuid;
 
     use crate::Index;
+    use crate::frag_reuse::{
+        CompactFragReuseIndex, CompactFragReuseIndexHandle, FragDigest, FragReuseGroup,
+        FragReuseIndexDetails, FragReuseVersion,
+    };
     use crate::metrics::LocalMetricsCollector;
     use crate::progress::{IndexBuildProgress, noop_progress};
     use crate::{
         metrics::NoOpMetricsCollector,
         pbold,
         scalar::{
-            IndexStore, LOOKUP_BATCH_SIZE, OldIndexDataFilter, SargableQuery, ScalarIndex,
-            SearchOptions, SearchResult,
+            IndexStore, LOOKUP_BATCH_SIZE, OldIndexDataFilter, RowIdRemapper, SargableQuery,
+            ScalarIndex, SearchOptions, SearchResult,
             btree::{
                 BTREE_INDEX_VERSION, BTREE_PAGES_NAME, BTREE_ROW_ADDR_DOMAIN_VERSION, BTreeIndex,
             },
@@ -5840,6 +6082,129 @@ mod tests {
         }
     }
 
+    /// Trains a BTree index with two values per page over sorted dictionary values.
+    async fn train_dictionary_btree(values: ArrayRef) -> (TempObjDir, Arc<BTreeIndex>) {
+        let tmpdir = TempObjDir::default();
+        let test_store = Arc::new(LanceIndexStore::new(
+            Arc::new(ObjectStore::local()),
+            tmpdir.clone(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let num_rows = values.len();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("value", values.data_type().clone(), false),
+            Field::new("_rowaddr", DataType::UInt64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                values,
+                Arc::new(arrow_array::UInt64Array::from_iter_values(
+                    0..num_rows as u64,
+                )),
+            ],
+        )
+        .unwrap();
+        let batches = (0..num_rows)
+            .step_by(2)
+            .map(|offset| Ok(batch.slice(offset, 2.min(num_rows - offset))))
+            .collect::<Vec<_>>();
+        let stream: SendableRecordBatchStream =
+            Box::pin(RecordBatchStreamAdapter::new(schema, stream::iter(batches)));
+        train_btree_index(stream, test_store.as_ref(), 2, None, None)
+            .await
+            .unwrap();
+        let index = BTreeIndex::load(test_store, None, &LanceCache::no_cache(), true)
+            .await
+            .unwrap();
+        (tmpdir, index)
+    }
+
+    #[tokio::test]
+    async fn test_contains_keys_repeated_dictionary_key() {
+        let values: Int8DictionaryArray = ["apple"].into_iter().collect();
+        let key = ScalarValue::try_from_array(&values, 0).unwrap();
+        let (_tmpdir, index) = train_dictionary_btree(Arc::new(values)).await;
+
+        // An Int8 dictionary can address 128 values, but the probe count is unbounded.
+        let keys = vec![key; 129];
+        let present = index
+            .contains_keys(&keys, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        assert_eq!(present, vec![true; keys.len()]);
+    }
+
+    #[tokio::test]
+    async fn test_like_prefix_search_dictionary() {
+        use arrow_array::{DictionaryArray, types::Int16Type};
+
+        // Sorted, with two values per page, so the prefix prunes pages.
+        let values: DictionaryArray<Int16Type> = vec!["app", "apple", "application", "banana"]
+            .into_iter()
+            .collect();
+        let (_tmpdir, index) = train_dictionary_btree(Arc::new(values)).await;
+
+        // The planner passes the LIKE pattern of a dictionary column as a plain string.
+        let query = SargableQuery::LikePrefix(ScalarValue::Utf8(Some("appl".to_string())));
+        match index.search(&query, &NoOpMetricsCollector).await.unwrap() {
+            SearchResult::Exact(row_ids) => {
+                let ids: Vec<u64> = row_ids
+                    .true_rows()
+                    .row_addrs()
+                    .unwrap()
+                    .map(u64::from)
+                    .collect();
+                assert_eq!(ids, vec![1, 2]);
+            }
+            _ => panic!("Expected Exact result"),
+        }
+
+        // A range bound of another type is still rejected instead of being cast.
+        let query = SargableQuery::Range(
+            Bound::Included(ScalarValue::Int64(Some(5))),
+            Bound::Unbounded,
+        );
+        assert!(index.search(&query, &NoOpMetricsCollector).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_range_search_dictionary_rejects_unrepresentable_bound() {
+        use arrow_array::{DictionaryArray, types::Int16Type};
+
+        let values: DictionaryArray<Int16Type> = DictionaryArray::new(
+            arrow_array::Int16Array::from(vec![0, 1, 2, 3]),
+            Arc::new(arrow_array::Int32Array::from(vec![1, 2, 3, 4])),
+        );
+        let (_tmpdir, index) = train_dictionary_btree(Arc::new(values)).await;
+
+        // A matching bound type is wrapped in the dictionary type and searched.
+        let query = SargableQuery::Range(
+            Bound::Included(ScalarValue::Int32(Some(3))),
+            Bound::Unbounded,
+        );
+        match index.search(&query, &NoOpMetricsCollector).await.unwrap() {
+            SearchResult::Exact(row_ids) => {
+                let ids: Vec<u64> = row_ids
+                    .true_rows()
+                    .row_addrs()
+                    .unwrap()
+                    .map(u64::from)
+                    .collect();
+                assert_eq!(ids, vec![2, 3]);
+            }
+            _ => panic!("Expected Exact result"),
+        }
+
+        // i64::MAX does not fit in Int32. A cast would turn it into NULL, which
+        // sorts first and would match every page, so the bound must be rejected.
+        let query = SargableQuery::Range(
+            Bound::Included(ScalarValue::Int64(Some(i64::MAX))),
+            Bound::Unbounded,
+        );
+        assert!(index.search(&query, &NoOpMetricsCollector).await.is_err());
+    }
+
     #[tokio::test]
     async fn test_fragment_btree_index_consistency() {
         // Setup stores for both indexes
@@ -6657,10 +7022,7 @@ mod tests {
         }
 
         // Test 3: IsIn query [0, 5] - should return allow=[1, 2], null=[0]
-        let query = SargableQuery::IsIn(vec![
-            ScalarValue::Int32(Some(0)),
-            ScalarValue::Int32(Some(5)),
-        ]);
+        let query = SargableQuery::IsIn(Arc::new(arrow_array::Int32Array::from(vec![0, 5])));
         let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
 
         match result {
@@ -7645,12 +8007,9 @@ mod tests {
             ),
             (
                 // 50 is a NULL slot and 99_999 is absent; both must be ignored.
-                SargableQuery::IsIn(
-                    [7_u64, 100, 4999, 12_000, 50, 99_999]
-                        .into_iter()
-                        .map(int)
-                        .collect(),
-                ),
+                SargableQuery::IsIn(Arc::new(arrow_array::Int32Array::from(vec![
+                    7, 100, 4999, 12_000, 50, 99_999,
+                ]))),
                 expected_rows(&|i| [7, 100, 4999, 12_000].contains(&i)),
                 all_nulls.clone(),
             ),
@@ -8094,7 +8453,11 @@ mod tests {
 
                 // IN merges and dedups across values.
                 let mut in_pages: Vec<u32> = lookup
-                    .pages_in([5u16, 15].into_iter().map(|v| OrderableScalarValue(sv(v))))
+                    .pages_in(
+                        ScalarValue::iter_to_array([sv(5), sv(15)])
+                            .unwrap()
+                            .as_ref(),
+                    )
                     .unwrap()
                     .into_iter()
                     .map(|m| m.page_id())
@@ -8228,6 +8591,83 @@ mod tests {
             ])),
             &|v| ScalarValue::Date32(Some(v as i32)),
         );
+    }
+
+    #[rstest::rstest]
+    #[case::timestamp_timezone(
+        ScalarValue::TimestampMicrosecond(Some(42), Some("America/Los_Angeles".into())),
+        ScalarValue::TimestampMicrosecond(Some(42), Some("UTC".into())),
+        ScalarValue::TimestampMillisecond(Some(42), Some("UTC".into()))
+    )]
+    #[case::decimal_precision(
+        ScalarValue::Decimal128(Some(42), 12, 2),
+        ScalarValue::Decimal128(Some(42), 8, 2),
+        ScalarValue::Decimal128(Some(42), 8, 1)
+    )]
+    fn test_lookup_with_different_key_metadata(
+        #[case] stored: ScalarValue,
+        #[case] equivalent: ScalarValue,
+        #[case] incompatible: ScalarValue,
+        #[values(false, true)] dictionary: bool,
+    ) {
+        let key = |value| {
+            if dictionary {
+                ScalarValue::Dictionary(Box::new(DataType::Int16), Box::new(value))
+            } else {
+                value
+            }
+        };
+        let stored = key(stored).to_array().unwrap();
+        let equivalent = key(equivalent);
+        let in_list = equivalent.to_array().unwrap();
+        let incompatible = key(incompatible).to_array().unwrap();
+        let lookup = BTreeLookup::try_new(
+            RecordBatch::try_from_iter([
+                ("min", stored.clone()),
+                ("max", stored.clone()),
+                (
+                    "null_count",
+                    Arc::new(arrow_array::UInt32Array::from(vec![0])) as ArrayRef,
+                ),
+                (
+                    "page_idx",
+                    Arc::new(arrow_array::UInt32Array::from(vec![0])),
+                ),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            lookup.pages_eq(&OrderableScalarValue(equivalent)).unwrap(),
+            [Matches::Some(0)]
+        );
+        assert_eq!(
+            lookup.pages_in(in_list.as_ref()).unwrap(),
+            [Matches::Some(0)]
+        );
+        let error = lookup.pages_in(incompatible.as_ref()).unwrap_err();
+        assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
+        assert!(error.to_string().contains(&format!(
+            "type {} but page bounds have type {}",
+            incompatible.data_type(),
+            stored.data_type()
+        )));
+
+        let page = FlatIndex::try_new(
+            RecordBatch::try_from_iter([
+                (super::BTREE_VALUES_COLUMN, stored),
+                (
+                    super::BTREE_IDS_COLUMN,
+                    Arc::new(UInt64Array::from(vec![17])) as ArrayRef,
+                ),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        let matched = page
+            .search_matches(&SargableQuery::IsIn(in_list), true, &NoOpMetricsCollector)
+            .unwrap();
+        assert_eq!(matched.selected(), &[17]);
     }
 
     /// Exercises the remaining physical-type dispatch arms that the temporal and
@@ -8464,25 +8904,33 @@ mod tests {
             vec![Matches::Some(1), Matches::Some(2), Matches::All(0)]
         );
 
-        let in_ids = |vals: Vec<Option<i32>>| {
-            let mut p: Vec<u32> = lookup
-                .pages_in(
-                    vals.into_iter()
-                        .map(|v| OrderableScalarValue(ScalarValue::Int32(v))),
-                )
+        let in_ids = |values: &dyn Array| {
+            lookup
+                .pages_in(values)
                 .unwrap()
                 .into_iter()
                 .map(|m| m.page_id())
-                .collect();
-            p.sort_unstable();
-            p
+                .collect::<Vec<_>>()
         };
         // Baseline: a non-null value only -> just its value page.
-        assert_eq!(in_ids(vec![Some(45)]), vec![4]);
-        // A NULL in the list unions in every null page (0, 1, 2).
-        assert_eq!(in_ids(vec![Some(45), None]), vec![0, 1, 2, 4]);
+        assert_eq!(in_ids(&Int32Array::from(vec![45])), vec![4]);
+        // A sliced list with NULL unions in every null page, but its non-null
+        // candidates (used for ordered searches) exclude all three null pages.
+        let values = Int32Array::from(vec![Some(25), None, Some(45), Some(5)]).slice(1, 2);
+        assert_eq!(lookup.candidate_pages_for_values(&values).unwrap(), vec![4]);
+        assert_eq!(in_ids(&values), vec![0, 1, 2, 4]);
         // A NULL-only list (empty non-null set) returns exactly the null pages.
-        assert_eq!(in_ids(vec![None]), vec![0, 1, 2]);
+        assert_eq!(in_ids(&Int32Array::from(vec![None])), vec![0, 1, 2]);
+        assert_eq!(in_ids(&arrow_array::NullArray::new(1)), vec![0, 1, 2]);
+        assert!(in_ids(&Int32Array::from(Vec::<i32>::new())).is_empty());
+
+        let error = lookup.pages_in(&StringArray::from(vec!["45"])).unwrap_err();
+        assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("Utf8 but page bounds have type Int32")
+        );
     }
 
     /// A 0-row page_lookup batch (an index over an empty dataset) must yield no
@@ -8503,7 +8951,12 @@ mod tests {
         assert!(lookup.all_null_pages.is_empty());
 
         assert!(lookup.pages_eq(&osv(5)).unwrap().is_empty());
-        assert!(lookup.pages_in([osv(5)]).unwrap().is_empty());
+        assert!(
+            lookup
+                .pages_in(&Int32Array::from(vec![5]))
+                .unwrap()
+                .is_empty()
+        );
         assert!(
             lookup
                 .pages_between((
@@ -8568,9 +9021,123 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_btree_result_cache_reuses_warm_state_and_preserves_nulls() {
+        let values = (0..512_i32)
+            .map(|i| (i >= 32).then_some(i - 32))
+            .collect::<Vec<_>>();
+        let row_ids = (0..512_u32)
+            .map(|i| u64::from(RowAddress::new_from_parts(i % 16, i / 16)))
+            .collect::<Vec<_>>();
+        let data = record_batch!(
+            ("value", Int32, values),
+            ("_rowaddr", UInt64, row_ids.clone())
+        )
+        .unwrap();
+        let schema = data.schema();
+        let stream = Box::pin(RecordBatchStreamAdapter::new(
+            schema.clone(),
+            stream::once(async move { Ok(data) }),
+        )) as SendableRecordBatchStream;
+        let stream = break_stream(stream, 2).map_err(DataFusionError::from);
+        let stream = Box::pin(RecordBatchStreamAdapter::new(schema, stream));
+        let store = Arc::new(LanceIndexStore::new(
+            Arc::new(ObjectStore::memory()),
+            Path::default(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        // A small page size creates a broad-search fixture with only 512 rows.
+        train_btree_index(stream, store.as_ref(), 2, None, None)
+            .await
+            .unwrap();
+        let cache = LanceCache::with_capacity(32 * 1024 * 1024);
+        let index = BTreeIndex::load(store.clone(), None, &cache, true)
+            .await
+            .unwrap();
+        let plugin = BTreeIndexPlugin;
+        plugin
+            .put_in_cache(store.clone(), &cache, index.clone())
+            .await
+            .unwrap();
+        let reopened = plugin
+            .get_from_cache(store.clone(), None, &cache)
+            .await
+            .unwrap()
+            .unwrap();
+        let fresh = BTreeIndex::load(store, None, &cache, true).await.unwrap();
+        let query = SargableQuery::Range(
+            Bound::Included(ScalarValue::Int32(Some(0))),
+            Bound::Unbounded,
+        );
+        let expected_true: RowAddrTreeMap = row_ids[32..].iter().copied().collect();
+
+        for track_nulls in [false, true] {
+            let options = SearchOptions::default().with_track_nulls(track_nulls);
+            let key =
+                super::QueryResultKey::new(&index.result_cache.identity, &query, options).unwrap();
+            assert!(index.index_cache.get_with_key(&key).await.is_none());
+            let expected_nulls: RowAddrTreeMap = if track_nulls {
+                row_ids[..32].iter().copied().collect()
+            } else {
+                RowAddrTreeMap::new()
+            };
+            let SearchResult::Exact(rows) = index
+                .search_with_options(&query, options, &NoOpMetricsCollector)
+                .await
+                .unwrap()
+            else {
+                panic!("a BTree search must be exact");
+            };
+            assert_eq!(rows.true_rows(), expected_true);
+            assert_eq!(rows.null_rows(), &expected_nulls);
+            // The first observation stays outside the weighted cache. A warm
+            // reopen shares the observation and may admit on the second search.
+            assert!(index.index_cache.get_with_key(&key).await.is_none());
+            assert_eq!(
+                reopened
+                    .search_with_options(&query, options, &NoOpMetricsCollector)
+                    .await
+                    .unwrap(),
+                SearchResult::Exact(rows.clone()),
+            );
+            assert!(index.index_cache.get_with_key(&key).await.is_some());
+
+            let warm = LocalMetricsCollector::default();
+            assert_eq!(
+                reopened
+                    .search_with_options(&query, options, &warm)
+                    .await
+                    .unwrap(),
+                SearchResult::Exact(rows),
+            );
+            // A result hit replaces hundreds of per-page cache accesses.
+            assert_eq!(warm.index_cache_hits(), 1);
+            assert_eq!(warm.index_cache_misses(), 0);
+            let fresh_key =
+                super::QueryResultKey::new(&fresh.result_cache.identity, &query, options).unwrap();
+            assert!(fresh.index_cache.get_with_key(&fresh_key).await.is_none());
+        }
+
+        let point = SargableQuery::Equals(ScalarValue::Int32(Some(10)));
+        let options = SearchOptions::default().with_track_nulls(false);
+        assert_eq!(
+            index
+                .search_with_options(&point, options, &NoOpMetricsCollector)
+                .await
+                .unwrap()
+                .row_addrs()
+                .len(),
+            Some(1)
+        );
+        let point_key =
+            super::QueryResultKey::new(&index.result_cache.identity, &point, options).unwrap();
+        assert!(index.index_cache.get_with_key(&point_key).await.is_none());
+    }
+
     fn assert_state_roundtrips(state: &BTreeIndexState) {
         let restored = deserialize_state(serialize_state(state)).unwrap();
-        assert_eq!(restored.lookup_batch, state.lookup_batch);
+        assert_eq!(restored.page_lookup, state.page_lookup);
+        assert!(!Arc::ptr_eq(&restored.result_cache, &state.result_cache));
         assert_eq!(restored.batch_size, state.batch_size);
         assert_eq!(restored.ranges_to_files, state.ranges_to_files);
         // This flag decides whether search results are translated from row
@@ -8591,7 +9158,8 @@ mod tests {
     fn test_btree_index_state_roundtrip() {
         // Not range-partitioned.
         assert_state_roundtrips(&BTreeIndexState {
-            lookup_batch: sample_lookup_batch(),
+            page_lookup: Arc::new(BTreeLookup::try_new(sample_lookup_batch()).unwrap()),
+            result_cache: Arc::default(),
             batch_size: DEFAULT_BTREE_BATCH_SIZE,
             ranges_to_files: None,
             results_are_row_addresses: true,
@@ -8605,7 +9173,8 @@ mod tests {
         .into_iter()
         .collect();
         assert_state_roundtrips(&BTreeIndexState {
-            lookup_batch: sample_lookup_batch(),
+            page_lookup: Arc::new(BTreeLookup::try_new(sample_lookup_batch()).unwrap()),
+            result_cache: Arc::default(),
             batch_size: 8192,
             ranges_to_files: Some(Arc::new(ranges)),
             results_are_row_addresses: true,
@@ -8613,7 +9182,11 @@ mod tests {
 
         // Empty index.
         assert_state_roundtrips(&BTreeIndexState {
-            lookup_batch: RecordBatch::new_empty(sample_lookup_batch().schema()),
+            page_lookup: Arc::new(
+                BTreeLookup::try_new(RecordBatch::new_empty(sample_lookup_batch().schema()))
+                    .unwrap(),
+            ),
+            result_cache: Arc::default(),
             batch_size: DEFAULT_BTREE_BATCH_SIZE,
             ranges_to_files: None,
             results_are_row_addresses: true,
@@ -8621,7 +9194,8 @@ mod tests {
 
         // Legacy (row-id domain) segment.
         assert_state_roundtrips(&BTreeIndexState {
-            lookup_batch: sample_lookup_batch(),
+            page_lookup: Arc::new(BTreeLookup::try_new(sample_lookup_batch()).unwrap()),
+            result_cache: Arc::default(),
             batch_size: DEFAULT_BTREE_BATCH_SIZE,
             ranges_to_files: None,
             results_are_row_addresses: false,
@@ -8651,7 +9225,8 @@ mod tests {
 
         // Round-trip the state through the codec and reconstruct an index from it.
         let state = BTreeIndexState {
-            lookup_batch: index.page_lookup.batch.clone(),
+            page_lookup: index.page_lookup.clone(),
+            result_cache: Arc::default(),
             batch_size: index.batch_size,
             ranges_to_files: index.ranges_to_files.clone(),
             results_are_row_addresses: index.results_are_row_addresses,
@@ -8763,7 +9338,8 @@ mod tests {
                 .into_iter()
                 .collect();
         let state = BTreeIndexState {
-            lookup_batch: sample_lookup_batch(),
+            page_lookup: Arc::new(BTreeLookup::try_new(sample_lookup_batch()).unwrap()),
+            result_cache: Arc::default(),
             batch_size: 8192,
             ranges_to_files: Some(Arc::new(ranges)),
             results_are_row_addresses: true,
@@ -8784,7 +9360,7 @@ mod tests {
 
         let base = data.as_ptr() as usize;
         let end = base + data.len();
-        for col in restored.lookup_batch.columns() {
+        for col in restored.page_lookup.batch.columns() {
             for buffer in col.to_data().buffers() {
                 let ptr = buffer.as_ptr() as usize;
                 assert!(
@@ -8831,7 +9407,8 @@ mod tests {
             .await
             .unwrap();
         let state = BTreeIndexState {
-            lookup_batch: index.page_lookup.batch.clone(),
+            page_lookup: index.page_lookup.clone(),
+            result_cache: Arc::default(),
             batch_size: index.batch_size,
             ranges_to_files: index.ranges_to_files.clone(),
             results_are_row_addresses: index.results_are_row_addresses,
@@ -8875,6 +9452,174 @@ mod tests {
             vec![5000],
             "frag_reuse_index remap was not applied"
         );
+    }
+
+    /// A deferred compaction leaves B-tree pages as they were and remaps them
+    /// through the fragment reuse index at query time. A page with carried
+    /// columns after `values` and `ids` must answer like a scan of the
+    /// compacted table.
+    #[tokio::test]
+    async fn test_btree_search_remaps_page_with_carried_columns() {
+        const FRAGMENTS: u32 = 4;
+        const ROWS_PER_FRAGMENT: u32 = 10;
+        const PAGE_SIZE: u64 = 10;
+        const COMPACTED_FRAGMENT: u32 = 10;
+        let row_addr =
+            |fragment: u32, offset: u32| u64::from(RowAddress::new_from_parts(fragment, offset));
+        // Value `v` sits at offset `v / 4` of fragment `v % 4`, so every page
+        // holds rows of all four fragments.
+        let location = |value: u32| (value % FRAGMENTS, value / FRAGMENTS);
+        let num_rows = FRAGMENTS * ROWS_PER_FRAGMENT;
+
+        // Fragments 0 and 1, each with one deleted row, compact into one new
+        // fragment in read order. Fragments 2 and 3 are not compacted.
+        let deleted = [(0, 3), (1, 5)];
+        let compacted: Vec<(u32, u32)> = (0..2)
+            .flat_map(|fragment| (0..ROWS_PER_FRAGMENT).map(move |offset| (fragment, offset)))
+            .filter(|row| !deleted.contains(row))
+            .collect();
+        // The row address a scan of the compacted table reads for each value.
+        let scanned_addr = |value: u32| {
+            let (fragment, offset) = location(value);
+            if fragment >= 2 {
+                return Some(row_addr(fragment, offset));
+            }
+            compacted
+                .iter()
+                .position(|&row| row == (fragment, offset))
+                .map(|rank| row_addr(COMPACTED_FRAGMENT, rank as u32))
+        };
+
+        let mut changed_row_addrs = Vec::new();
+        RoaringTreemap::from_iter(
+            compacted
+                .iter()
+                .map(|&(fragment, offset)| row_addr(fragment, offset)),
+        )
+        .serialize_into(&mut changed_row_addrs)
+        .unwrap();
+        let digest = |id: u32, physical_rows: usize, num_deleted_rows: usize| FragDigest {
+            id: id.into(),
+            physical_rows,
+            num_deleted_rows,
+        };
+        let frag_reuse_index = CompactFragReuseIndex::try_new(
+            Uuid::new_v4(),
+            FragReuseIndexDetails {
+                versions: vec![FragReuseVersion {
+                    dataset_version: 2,
+                    groups: vec![FragReuseGroup {
+                        changed_row_addrs,
+                        old_frags: vec![
+                            digest(0, ROWS_PER_FRAGMENT as usize, 1),
+                            digest(1, ROWS_PER_FRAGMENT as usize, 1),
+                        ],
+                        new_frags: vec![digest(COMPACTED_FRAGMENT, compacted.len(), 0)],
+                    }],
+                }],
+            },
+        )
+        .unwrap();
+
+        let train_dir = TempObjDir::default();
+        let train_store = LanceIndexStore::new(
+            Arc::new(ObjectStore::local()),
+            train_dir.clone(),
+            Arc::new(LanceCache::no_cache()),
+        );
+        let stream = gen_batch()
+            .col("value", array::step::<Int32Type>())
+            .col(
+                "_rowaddr",
+                array::cycle::<UInt64Type>(
+                    (0..num_rows)
+                        .map(|value| {
+                            let (fragment, offset) = location(value);
+                            row_addr(fragment, offset)
+                        })
+                        .collect(),
+                ),
+            )
+            .into_df_stream(RowCount::from(num_rows as u64), BatchCount::from(1));
+        train_btree_index(stream, &train_store, PAGE_SIZE, None, None)
+            .await
+            .unwrap();
+
+        // Rewrite the page file with a nullable Int64 and a Utf8 column after
+        // `values` and `ids`, keeping the lookup file as trained.
+        let page_dir = TempObjDir::default();
+        let page_store = Arc::new(LanceIndexStore::new(
+            Arc::new(ObjectStore::local()),
+            page_dir.clone(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        train_store
+            .copy_index_file(BTREE_LOOKUP_NAME, page_store.as_ref())
+            .await
+            .unwrap();
+        let pages = train_store.open_index_file(BTREE_PAGES_NAME).await.unwrap();
+        let page = pages.read_range(0..pages.num_rows(), None).await.unwrap();
+        let keys = page["values"].as_primitive::<Int32Type>();
+        let carried_int: Int64Array = keys
+            .iter()
+            .map(|key| key.filter(|key| key % 3 != 0).map(i64::from))
+            .collect();
+        let carried_str: StringArray = keys
+            .iter()
+            .map(|key| key.filter(|key| key % 5 != 0).map(|key| format!("s{key}")))
+            .collect();
+        let mut fields: Vec<Field> = page
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.as_ref().clone())
+            .collect();
+        fields.push(Field::new("x", DataType::Int64, true));
+        fields.push(Field::new("s", DataType::Utf8, true));
+        let mut columns = page.columns().to_vec();
+        columns.push(Arc::new(carried_int));
+        columns.push(Arc::new(carried_str));
+        let carried_page = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+        let mut writer = page_store
+            .new_index_file(BTREE_PAGES_NAME, carried_page.schema())
+            .await
+            .unwrap();
+        writer.write_record_batch(carried_page).await.unwrap();
+        writer
+            .finish_with_metadata(pages.schema().metadata.clone())
+            .await
+            .unwrap();
+
+        let frag_reuse_index: Arc<dyn RowIdRemapper> =
+            Arc::new(CompactFragReuseIndexHandle(Arc::new(frag_reuse_index)));
+        let index = BTreeIndex::load(
+            page_store,
+            Some(frag_reuse_index),
+            &LanceCache::no_cache(),
+            true,
+        )
+        .await
+        .unwrap();
+
+        // Values 5 to 29 span three pages, both deleted rows, and all four fragments.
+        let query = SargableQuery::Range(
+            Bound::Included(ScalarValue::Int32(Some(5))),
+            Bound::Excluded(ScalarValue::Int32(Some(30))),
+        );
+        let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
+        let mut row_addrs: Vec<u64> = match &result {
+            SearchResult::Exact(rows) => rows
+                .true_rows()
+                .row_addrs()
+                .unwrap()
+                .map(u64::from)
+                .collect(),
+            other => panic!("expected an exact result, got {other:?}"),
+        };
+        row_addrs.sort_unstable();
+        let mut expected: Vec<u64> = (5..30).filter_map(scanned_addr).collect();
+        expected.sort_unstable();
+        assert_eq!(row_addrs, expected);
     }
 
     #[tokio::test]
@@ -9351,7 +10096,8 @@ mod tests {
         .await
         .unwrap();
 
-        let share = super::merge_io_buffer_size(ObjectStore::local().io_parallelism(), 2);
+        let share =
+            super::merge_io_buffer_size(super::SchedulerConfig::default_io_buffer_bytes(), 2);
         assert_eq!(
             [
                 recorders[0].seen(),
@@ -9366,35 +10112,74 @@ mod tests {
 
     #[test]
     fn test_merge_io_buffer_size_divides_one_scans_budget() {
-        use super::{MERGE_MIN_BYTES_PER_SOURCE as FLOOR, SchedulerConfig, merge_io_buffer_size};
+        use super::{MERGE_MIN_BYTES_PER_SOURCE as FLOOR, merge_io_buffer_size};
 
-        // One source gets what a single scan would have had.
-        let one_scan = SchedulerConfig::max_bandwidth_bytes(64);
-        assert_eq!(merge_io_buffer_size(64, 1), one_scan);
-
-        // Several sources divide that budget rather than each taking it whole.
-        for sources in [2, 4, 8, 16, 32, 64] {
-            assert_eq!(
-                merge_io_buffer_size(64, sources) * sources,
-                one_scan,
-                "{sources} sources should still total one scan's budget"
-            );
+        let one_scan = 8 * FLOOR;
+        assert_eq!(merge_io_buffer_size(one_scan, 1), one_scan);
+        assert_eq!(merge_io_buffer_size(one_scan, 0), one_scan);
+        for sources in [2, 4, 8] {
+            assert_eq!(merge_io_buffer_size(one_scan, sources) * sources, one_scan);
         }
-
-        // Conservation holds only while sources <= io_parallelism, and local storage has a
-        // parallelism of 8, so the floor binds there from the 9th source.
-        let one_local_scan = SchedulerConfig::max_bandwidth_bytes(8);
-        assert_eq!(merge_io_buffer_size(8, 8) * 8, one_local_scan);
-        assert_eq!(merge_io_buffer_size(8, 9), FLOOR);
-        assert_eq!(merge_io_buffer_size(8, 9) * 9, one_local_scan + FLOOR);
-
-        // Past that each source keeps one storage page and the aggregate grows.
-        assert_eq!(merge_io_buffer_size(64, 128), FLOOR);
-        assert_eq!(merge_io_buffer_size(64, 1024), FLOOR);
-
-        // Degenerate inputs neither divide by zero nor hand out a zero budget, which the
-        // scheduler reads as "no backpressure" rather than "the smallest budget".
+        assert_eq!(merge_io_buffer_size(one_scan, 9), FLOOR);
+        assert_eq!(merge_io_buffer_size(one_scan, 1024), FLOOR);
         assert_eq!(merge_io_buffer_size(0, 0), FLOOR);
-        assert_eq!(merge_io_buffer_size(8, 0), FLOOR * 8);
+    }
+
+    #[tokio::test]
+    async fn test_btree_index_state_reconstruct_reuses_cached_lookup() {
+        let tmpdir = TempObjDir::default();
+        let test_store = Arc::new(LanceIndexStore::new(
+            Arc::new(ObjectStore::local()),
+            tmpdir.clone(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let stream = gen_batch()
+            .col("value", array::step::<Int32Type>())
+            .col("_rowaddr", array::step::<UInt64Type>())
+            .into_df_stream(RowCount::from(1000), BatchCount::from(5));
+        train_btree_index(stream, test_store.as_ref(), 1000, None, None)
+            .await
+            .unwrap();
+        let index = BTreeIndex::load(test_store.clone(), None, &LanceCache::no_cache(), true)
+            .await
+            .unwrap();
+
+        let cache = LanceCache::with_capacity(64 * 1024 * 1024);
+        let plugin = BTreeIndexPlugin;
+        plugin
+            .put_in_cache(test_store.clone(), &cache, index.clone())
+            .await
+            .unwrap();
+        let from_cache = plugin
+            .get_from_cache(test_store.clone(), None, &cache)
+            .await
+            .unwrap()
+            .expect("index should be served from the cache");
+        let from_cache = from_cache.as_any().downcast_ref::<BTreeIndex>().unwrap();
+        assert!(Arc::ptr_eq(&from_cache.page_lookup, &index.page_lookup));
+        assert!(Arc::ptr_eq(&from_cache.result_cache, &index.result_cache));
+        assert_eq!(from_cache.data_type, arrow_schema::DataType::Int32);
+    }
+
+    #[test]
+    fn test_btree_index_state_roundtrip_all_null_page() {
+        // Page 0 is entirely null, page 1 is partially null.
+        let batch = record_batch!(
+            ("min", Int32, [None, Some(10), Some(20)]),
+            ("max", Int32, [None, Some(19), Some(29)]),
+            ("null_count", UInt32, [5, 2, 0]),
+            ("page_idx", UInt32, [0, 1, 2])
+        )
+        .unwrap();
+        let state = BTreeIndexState {
+            page_lookup: Arc::new(BTreeLookup::try_new(batch).unwrap()),
+            result_cache: Arc::default(),
+            batch_size: DEFAULT_BTREE_BATCH_SIZE,
+            ranges_to_files: None,
+            results_are_row_addresses: true,
+        };
+        assert_eq!(state.page_lookup.all_null_pages, vec![0]);
+        assert_eq!(state.page_lookup.null_pages, vec![1]);
+        assert_state_roundtrips(&state);
     }
 }

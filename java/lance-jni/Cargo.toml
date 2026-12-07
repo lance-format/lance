@@ -1,9 +1,9 @@
 [package]
 name = "lance-jni"
-version = "15.0.0-beta.23"
+version = "16.0.0-beta.10"
 edition = "2024"
 authors = ["Lance Devs <dev@lance.org>"]
-rust-version = "1.94"
+rust-version = "1.98.0"
 license = "Apache-2.0"
 repository = "https://github.com/lance-format/lance"
 readme = "../../README.md"
@@ -33,12 +33,14 @@ lance-namespace = { path = "../../rust/lance-namespace" }
 lance-namespace-impls = { path = "../../rust/lance-namespace-impls", features = ["rest", "rest-adapter", "dir-goosefs"] }
 lance-core = { path = "../../rust/lance-core", features = ["metrics"] }
 lance-file = { path = "../../rust/lance-file" }
+lance-select = { path = "../../rust/lance-select" }
 lance-table = { path = "../../rust/lance-table" }
 arrow = { version = "59.2.0", features = ["ffi"] }
 arrow-array = "59.2.0"
 arrow-schema = "59.2.0"
 datafusion = { version = "55.0.0", default-features = false }
 datafusion-common = "55.0.0"
+futures = "0.3"
 object_store = { version = "0.14.2" }
 tokio = { version = "1.23", features = [
     "rt-multi-thread",
@@ -60,6 +62,10 @@ prost = "0.14.1"
 roaring = "0.11.4"
 prost-types = "0.14.1"
 chrono = "0.4.41"
+
+[dev-dependencies]
+flatbuffers = "25.12.19"
+rstest = "0.26.1"
 
 [profile.dev]
 debug = "line-tables-only"

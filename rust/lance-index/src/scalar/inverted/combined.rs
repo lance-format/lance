@@ -37,9 +37,15 @@ use std::sync::Arc;
 use lance_core::{Error, Result};
 use lance_select::RowAddrTreeMap;
 
-pub use flat::flat_combined_fields_search_stream;
+pub use flat::{
+    collect_flat_combined_field_stats, flat_combined_fields_search_stream,
+    flat_combined_fields_search_with_scorer_stream,
+};
 pub use search::combined_fields_search;
-pub use stats::{CombinedCorpusStats, FlatFieldStats, build_combined_bm25_scorer};
+pub use stats::{
+    CombinedCorpusStats, FlatFieldStats, build_combined_bm25_scorer,
+    build_combined_bm25_scorer_from_totals,
+};
 
 use super::index::InvertedIndex;
 use super::query::Tokens;
@@ -53,7 +59,9 @@ pub struct CombinedFieldColumn {
     pub weight: f32,
     /// Opened inverted-index segments for this column.
     pub indices: Vec<Arc<InvertedIndex>>,
-    /// Rows an overlay made stale, in the row-id domain index results use.
+    /// Rows an overlay made stale, in the domain `indices` store their
+    /// identifiers in (row addresses from
+    /// `INVERTED_ROW_ADDR_DOMAIN_VERSION` onward, row ids before it).
     ///
     /// The flat scan folds their current values into the corpus, so their old
     /// values are subtracted from `indices` to avoid counting them twice.

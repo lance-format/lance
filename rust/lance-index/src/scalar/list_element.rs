@@ -51,7 +51,9 @@
 //! # Maintenance
 //!
 //! Update, remap and fragment coverage delegate to the B-tree. New rows are
-//! exploded and encoded the same way as at training.
+//! exploded and encoded the same way as at training. So does the fragment
+//! reuse index: the B-tree translates the row addresses it returns, whether
+//! the history is handed to it as a legacy remapper or a batch one.
 
 use std::{collections::HashSet, ops::Bound, sync::Arc};
 
@@ -77,7 +79,7 @@ use lance_core::{
 };
 use lance_datafusion::udf::{ANY_ELEMENT, any_element_predicate, plan_element_predicate};
 use lance_datafusion_exec::exec::{LanceExecutionOptions, OneShotExec, execute_plan};
-use lance_index_core::remapping::RowAddrTranslator;
+use lance_index_core::remapping::{BatchRowIdRemapper, RowAddrTranslator};
 use lance_select::{NullableRowAddrSet, RowAddrTreeMap, RowSetOps};
 use prost::Message;
 use roaring::RoaringBitmap;
@@ -90,7 +92,7 @@ use crate::{
     scalar::{
         AnyQuery, CreatedIndex, IndexStore, OldIndexDataFilter, RowIdRemapper, SargableQuery,
         ScalarIndex, ScalarIndexParams, SearchOptions, SearchResult, UpdateCriteria,
-        btree::BTreeIndexPlugin,
+        btree::{BTREE_ROW_ADDR_DOMAIN_VERSION, BTreeIndex, BTreeIndexPlugin},
         expression::{IndexedExpression, ScalarQueryParser},
         registry::{
             BasicTrainer, ScalarIndexPlugin, TrainingCriteria, TrainingOrdering, TrainingRequest,
@@ -111,6 +113,10 @@ const MAX_NULL_SEEKS: usize = 8192;
 /// The plugin's display name. The registry derives the name users pass to
 /// [`ScalarIndexParams`], `listelement`, from the details message instead.
 const INDEX_TYPE_NAME: &str = "ListElement";
+
+/// The namespace, within the index's cache, of the B-tree that holds its
+/// entries.
+const TARGET_CACHE_PREFIX: &str = "element_target";
 
 /// Training parameters, as JSON: `{"keys": ["label", "confidence"]}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -266,11 +272,14 @@ impl KeyCodec {
         self.fields.iter().map(|f| f.name().clone()).collect()
     }
 
+    fn key_types(&self) -> impl Iterator<Item = &DataType> {
+        self.fields.iter().map(|field| field.data_type())
+    }
+
     /// The Lance logical type of each key, as recorded in the details.
     fn logical_types(&self) -> Result<Vec<String>> {
-        self.fields
-            .iter()
-            .map(|f| Ok(LogicalType::try_from(f.data_type())?.to_string()))
+        self.key_types()
+            .map(|data_type| Ok(LogicalType::try_from(data_type)?.to_string()))
             .collect()
     }
 
@@ -900,6 +909,22 @@ impl DeepSizeOf for ListElementIndex {
 }
 
 impl ListElementIndex {
+    /// Wrap a loaded target B-tree. Its zone size is read back so that
+    /// [`ScalarIndex::derive_index_params`] reproduces the training parameters.
+    fn over_target(target: Arc<dyn ScalarIndex>, codec: KeyCodec) -> Self {
+        let zone_size = target
+            .derive_index_params()
+            .ok()
+            .and_then(|p| p.params)
+            .and_then(|p| serde_json::from_str::<serde_json::Value>(&p).ok())
+            .and_then(|p| p.get("zone_size").and_then(|z| z.as_u64()));
+        Self {
+            target,
+            codec,
+            zone_size,
+        }
+    }
+
     /// The names this index reads its keys by, in key order: the names the
     /// key fields had when the index was opened.
     pub fn key_names(&self) -> Vec<String> {
@@ -908,6 +933,56 @@ impl ListElementIndex {
 
     fn wrap_target(&self, target: CreatedIndex) -> Result<CreatedIndex> {
         wrap_target(&self.codec, target)
+    }
+
+    /// Merge the encoded B-trees of segments with the same recorded key field
+    /// IDs and types, in order. Key names may differ after a field rename.
+    pub async fn merge_segments(
+        segments: &[&Self],
+        dest_store: &dyn IndexStore,
+        filters: &[Option<OldIndexDataFilter>],
+    ) -> Result<CreatedIndex> {
+        let first = segments.first().ok_or_else(|| {
+            Error::invalid_input("cannot merge a list-element index without source segments")
+        })?;
+        let targets = segments
+            .iter()
+            .enumerate()
+            .map(|(i, segment)| {
+                let codec = &segment.codec;
+                if !codec.has_field_ids() {
+                    return Err(Error::invalid_input(format!(
+                        "cannot merge list-element segment {i} without recorded key field IDs"
+                    )));
+                }
+                if codec.field_ids != first.codec.field_ids
+                    || codec.key_types().ne(first.codec.key_types())
+                {
+                    return Err(Error::invalid_input(format!(
+                        "list-element segment {i} has incompatible key field IDs and types: \
+                         {:?} {:?}, expected {:?} {:?}",
+                        codec.field_ids,
+                        codec.key_types().collect::<Vec<_>>(),
+                        first.codec.field_ids,
+                        first.codec.key_types().collect::<Vec<_>>()
+                    )));
+                }
+                let target = segment
+                    .target
+                    .as_any()
+                    .downcast_ref::<BTreeIndex>()
+                    .ok_or_else(|| {
+                        Error::internal("expected a B-tree target for list-element merge")
+                    })?;
+                Ok(Arc::new(target.clone()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let new_data = Box::pin(RecordBatchStreamAdapter::new(
+            training_schema(),
+            futures::stream::empty(),
+        ));
+        let merged = BTreeIndex::merge_segments(&targets, new_data, dest_store, filters).await?;
+        first.wrap_target(merged)
     }
 
     /// TRUE rows of a B-tree search, ignoring the B-tree's own NULL tracking.
@@ -1231,6 +1306,62 @@ fn target_details(details: &ListElementIndexDetails) -> Result<&prost_types::Any
     Ok(target)
 }
 
+/// How the target B-tree translates row addresses when it is loaded.
+enum TargetRemapper {
+    /// v0 fragment reuse index, applied synchronously; None = no translation.
+    Legacy(Option<Arc<dyn RowIdRemapper>>),
+    /// v1 (tagged) translation, awaited as each page is read; None = no translation.
+    Batch(Option<Arc<dyn BatchRowIdRemapper>>),
+}
+
+/// Loads the target B-tree named by `index_details` and wraps it. Every load
+/// path goes through here, so each applies the same checks.
+async fn load_over_target(
+    index_store: Arc<dyn IndexStore>,
+    index_details: &prost_types::Any,
+    remapper: TargetRemapper,
+    cache: &LanceCache,
+) -> Result<Arc<dyn ScalarIndex>> {
+    let details = decode_details(index_details)?;
+    let codec = KeyCodec::from_details(&details)?;
+    // Entries are row addresses, which the target translates as addresses. A
+    // target in the row-ID domain would be translated wrongly.
+    if details.target_index_version < BTREE_ROW_ADDR_DOMAIN_VERSION {
+        return Err(corrupt_details(format!(
+            "list-element index target B-tree version {} stores row IDs, but version {} or \
+             later (row addresses) is required",
+            details.target_index_version, BTREE_ROW_ADDR_DOMAIN_VERSION
+        )));
+    }
+    let target_details = target_details(&details)?;
+    let cache = cache.with_key_prefix(TARGET_CACHE_PREFIX);
+    let target = match remapper {
+        TargetRemapper::Legacy(remapper) => {
+            BTreeIndexPlugin
+                .load_index(
+                    index_store,
+                    target_details,
+                    details.target_index_version,
+                    remapper,
+                    &cache,
+                )
+                .await?
+        }
+        TargetRemapper::Batch(remapper) => {
+            BTreeIndexPlugin
+                .load_index_with_remapping(
+                    index_store,
+                    target_details,
+                    details.target_index_version,
+                    remapper,
+                    &cache,
+                )
+                .await?
+        }
+    };
+    Ok(Arc::new(ListElementIndex::over_target(target, codec)))
+}
+
 #[async_trait]
 impl ScalarIndexPlugin for ListElementIndexPlugin {
     fn basic_trainer(&self) -> Option<&dyn BasicTrainer> {
@@ -1248,6 +1379,19 @@ impl ScalarIndexPlugin for ListElementIndexPlugin {
 
     fn version(&self) -> u32 {
         LIST_ELEMENT_INDEX_VERSION
+    }
+
+    fn additional_field_ids(&self, index_details: &prost_types::Any) -> Result<Vec<i32>> {
+        let details = decode_details(index_details)?;
+        if details.keys.is_empty() || details.key_field_ids.len() != details.keys.len() {
+            return Err(corrupt_details(format!(
+                "list-element index has {} key field IDs for {} keys; \
+                 every key must have a recorded field ID",
+                details.key_field_ids.len(),
+                details.keys.len(),
+            )));
+        }
+        Ok(details.key_field_ids)
     }
 
     fn can_remap(&self, _details: &prost_types::Any) -> Result<bool> {
@@ -1277,28 +1421,40 @@ impl ScalarIndexPlugin for ListElementIndexPlugin {
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         cache: &LanceCache,
     ) -> Result<Arc<dyn ScalarIndex>> {
-        let details = decode_details(index_details)?;
-        let codec = KeyCodec::from_details(&details)?;
-        let target = BTreeIndexPlugin
-            .load_index(
-                index_store,
-                target_details(&details)?,
-                details.target_index_version,
-                frag_reuse_index,
-                &cache.with_key_prefix("element_target"),
-            )
-            .await?;
-        let zone_size = target
-            .derive_index_params()
-            .ok()
-            .and_then(|p| p.params)
-            .and_then(|p| serde_json::from_str::<serde_json::Value>(&p).ok())
-            .and_then(|p| p.get("zone_size").and_then(|z| z.as_u64()));
-        Ok(Arc::new(ListElementIndex {
-            target,
-            codec,
-            zone_size,
-        }))
+        load_over_target(
+            index_store,
+            index_details,
+            TargetRemapper::Legacy(frag_reuse_index),
+            cache,
+        )
+        .await
+    }
+
+    /// The entries are row addresses in the target B-tree, which translates
+    /// them in batches.
+    fn supports_batch_row_id_remapping(&self) -> bool {
+        BTreeIndexPlugin.supports_batch_row_id_remapping()
+    }
+
+    /// Loads the target through the B-tree's own batch path. The snapshot and
+    /// rebind hooks keep their defaults, as the B-tree's do: the live index is
+    /// cached in a namespace the caller scopes to the segment's translation,
+    /// and a cache miss loads it again.
+    async fn load_index_with_remapping(
+        &self,
+        index_store: Arc<dyn IndexStore>,
+        index_details: &prost_types::Any,
+        _index_version: u32,
+        remapping: Option<Arc<dyn BatchRowIdRemapper>>,
+        cache: &LanceCache,
+    ) -> Result<Arc<dyn ScalarIndex>> {
+        load_over_target(
+            index_store,
+            index_details,
+            TargetRemapper::Batch(remapping),
+            cache,
+        )
+        .await
     }
 
     fn details_as_json(&self, details: &prost_types::Any) -> Result<serde_json::Value> {
@@ -1353,12 +1509,14 @@ mod tests {
     use crate::metrics::NoOpMetricsCollector;
     use crate::progress::noop_progress;
     use crate::scalar::lance_format::LanceIndexStore;
+    use crate::scalar::lookup_test_util::CompactedToFragmentOne;
     use arrow::buffer::{NullBuffer, OffsetBuffer};
     use arrow_array::{Float32Array, ListArray, StringArray};
     use futures::stream;
     use lance_core::utils::tempfile::TempObjDir;
     use lance_datafusion::planner::Planner;
     use lance_io::object_store::ObjectStore;
+    use rstest::rstest;
 
     /// label, confidence
     type Det = (Option<&'static str>, Option<f32>);
@@ -1455,6 +1613,31 @@ mod tests {
     }
 
     async fn trained_on(rows: Vec<Option<Vec<Option<Det>>>>) -> (Arc<dyn ScalarIndex>, TempObjDir) {
+        let (store, created, tmp) = train(rows).await;
+        let index = ListElementIndexPlugin
+            .load_index(
+                store,
+                &created.index_details,
+                created.index_version,
+                None,
+                &LanceCache::no_cache(),
+            )
+            .await
+            .unwrap();
+        (index, tmp)
+    }
+
+    /// Row i has row address i.
+    async fn train(
+        rows: Vec<Option<Vec<Option<Det>>>>,
+    ) -> (Arc<dyn IndexStore>, CreatedIndex, TempObjDir) {
+        train_with_keys(rows, ["label", "confidence"]).await
+    }
+
+    async fn train_with_keys(
+        rows: Vec<Option<Vec<Option<Det>>>>,
+        keys: [&str; 2],
+    ) -> (Arc<dyn IndexStore>, CreatedIndex, TempObjDir) {
         let tmp = TempObjDir::default();
         let store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
             Arc::new(ObjectStore::local()),
@@ -1464,7 +1647,7 @@ mod tests {
         let plugin = ListElementIndexPlugin;
         let request = plugin
             .new_training_request(
-                r#"{"keys": ["label", "confidence"], "zone_size": 4}"#,
+                &serde_json::json!({"keys": keys, "zone_size": 4}).to_string(),
                 &Field::new(VALUE_COLUMN_NAME, list_type(), true),
             )
             .unwrap();
@@ -1488,17 +1671,68 @@ mod tests {
             .train_index(data, store.as_ref(), request, None, noop_progress())
             .await
             .unwrap();
-        let index = plugin
-            .load_index(
-                store,
-                &created.index_details,
-                created.index_version,
-                None,
-                &LanceCache::no_cache(),
-            )
-            .await
-            .unwrap();
-        (index, tmp)
+        (store, created, tmp)
+    }
+
+    #[rstest]
+    #[case::reversed(["area", "confidence"], &[3, 2], Some("incompatible key field IDs and types"))]
+    #[case::different_type(["label", "area"], &[2, 3], Some("incompatible key field IDs and types"))]
+    #[case::missing_ids(["confidence", "area"], &[], Some("without recorded key field IDs"))]
+    #[case::renamed(["confidence", "area"], &[2, 3], None)]
+    #[tokio::test]
+    #[serial_test::serial(LANCE_DF_SPILL_POOL)]
+    async fn test_merge_segment_keys(
+        #[case] keys: [&str; 2],
+        #[case] ids: &[i32],
+        #[case] expected_error: Option<&str>,
+    ) {
+        async fn open_segment(
+            keys: [&str; 2],
+            ids: &[i32],
+            rename: bool,
+        ) -> (Arc<dyn ScalarIndex>, TempObjDir) {
+            let (store, created, tmp) = train_with_keys(vec![Some(vec![car(0.95)])], keys).await;
+            let mut details = decode_details(&created.index_details).unwrap();
+            details.key_field_ids = ids.to_vec();
+            if rename {
+                details.keys[0] = "score".into();
+            }
+            let index = ListElementIndexPlugin
+                .load_index(
+                    store,
+                    &prost_types::Any::from_msg(&details).unwrap(),
+                    created.index_version,
+                    None,
+                    &LanceCache::no_cache(),
+                )
+                .await
+                .unwrap();
+            (index, tmp)
+        }
+
+        let (first, _first_dir) = open_segment(["confidence", "area"], &[2, 3], false).await;
+        let (second, _second_dir) = open_segment(keys, ids, expected_error.is_none()).await;
+        let dest_dir = TempObjDir::default();
+        let dest = LanceIndexStore::new(
+            Arc::new(ObjectStore::local()),
+            dest_dir.clone(),
+            Arc::new(LanceCache::no_cache()),
+        );
+        let segments = [first, second];
+        let segments = segments
+            .each_ref()
+            .map(|s| s.as_any().downcast_ref::<ListElementIndex>().unwrap());
+        let merged = ListElementIndex::merge_segments(&segments, &dest, &[None, None]).await;
+        if let Some(expected_error) = expected_error {
+            let err = merged.err().expect("incompatible key definitions merged");
+            assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+            assert!(err.to_string().contains(expected_error), "{err}");
+            assert!(dest.list_files_with_sizes().await.unwrap().is_empty());
+        } else {
+            let details = decode_details(&merged.unwrap().index_details).unwrap();
+            assert_eq!(details.key_field_ids, [2, 3]);
+            assert_eq!(details.keys, ["confidence", "area"]);
+        }
     }
 
     fn parse(filter: &str) -> Option<ListElementQuery> {
@@ -1718,6 +1952,77 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_additional_field_ids_follow_selected_keys_through_rename() {
+        let mut details = ListElementIndexDetails {
+            key_field_ids: vec![4, 2],
+            keys: vec!["confidence".to_string(), "label".to_string()],
+            key_types: vec!["float".to_string(), "string".to_string()],
+            key_encoding: ListElementKeyEncoding::ArrowRowV1.into(),
+            target_details: None,
+            target_index_version: 0,
+        };
+        let plugin = ListElementIndexPlugin;
+        assert_eq!(
+            plugin
+                .additional_field_ids(&prost_types::Any::from_msg(&details).unwrap())
+                .unwrap(),
+            [4, 2],
+        );
+        // The unindexed area field is absent, and names do not identify dependencies.
+        details.keys = vec!["score".to_string(), "class".to_string()];
+        assert_eq!(
+            plugin
+                .additional_field_ids(&prost_types::Any::from_msg(&details).unwrap())
+                .unwrap(),
+            [4, 2],
+        );
+    }
+
+    #[rstest]
+    #[case::missing_ids(vec![])]
+    #[case::missing_second_id(vec![2])]
+    #[case::extra_id(vec![2, 3, 4])]
+    fn test_additional_field_ids_reject_incomplete_declaration(#[case] ids: Vec<i32>) {
+        let details = prost_types::Any::from_msg(&ListElementIndexDetails {
+            key_field_ids: ids,
+            keys: vec!["label".to_string(), "confidence".to_string()],
+            key_types: vec!["string".to_string(), "float".to_string()],
+            key_encoding: ListElementKeyEncoding::ArrowRowV1.into(),
+            target_details: None,
+            target_index_version: 0,
+        })
+        .unwrap();
+        let error = ListElementIndexPlugin
+            .additional_field_ids(&details)
+            .unwrap_err();
+        assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("every key must have a recorded field ID"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn test_additional_field_ids_reject_undecodable_details() {
+        let details = prost_types::Any {
+            type_url: "type.googleapis.com/lance.index.pb.ListElementIndexDetails".to_string(),
+            value: vec![0xff],
+        };
+        let error = ListElementIndexPlugin
+            .additional_field_ids(&details)
+            .unwrap_err();
+        assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot decode list-element index details"),
+            "{error}"
+        );
+    }
+
     /// The bytes the format specification gives as its example.
     #[test]
     fn test_key_encoding_matches_spec() {
@@ -1831,5 +2136,107 @@ mod tests {
         assert!(exact);
         assert!(t.is_empty(), "{t:?}");
         assert_eq!(n, vec![0, 1, 2]);
+    }
+
+    /// Loaded under a batch translation, the index answers with translated
+    /// addresses, NULL rows included, and reads its keys by the names in the
+    /// details it is given, which Lance binds to the current schema.
+    #[tokio::test]
+    #[serial_test::serial(LANCE_DF_SPILL_POOL)]
+    async fn test_load_with_batch_remapping() {
+        let plugin = ListElementIndexPlugin;
+        assert!(plugin.supports_batch_row_id_remapping());
+        let (store, created, _tmp) = train(rows()).await;
+        let query = parse(&q("label = 'car' AND confidence > 0.9")).unwrap();
+
+        let untranslated = plugin
+            .load_index_with_remapping(
+                store.clone(),
+                &created.index_details,
+                created.index_version,
+                None,
+                &LanceCache::no_cache(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            search(untranslated.as_ref(), &query, true).await,
+            (vec![1, 4, 10], vec![3, 5, 6, 9, 12], true)
+        );
+
+        let renamed = ListElementIndexDetails {
+            key_field_ids: vec![2, 3],
+            keys: vec!["class".to_string(), "score".to_string()],
+            ..decode_details(&created.index_details).unwrap()
+        };
+        let translated = plugin
+            .load_index_with_remapping(
+                store,
+                &prost_types::Any::from_msg(&renamed).unwrap(),
+                created.index_version,
+                Some(Arc::new(CompactedToFragmentOne {
+                    deleted: HashSet::from([4]),
+                })),
+                &LanceCache::no_cache(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            search(translated.as_ref(), &query, true).await,
+            (
+                [1, 10].map(CompactedToFragmentOne::moved).to_vec(),
+                [3, 5, 6, 9, 12].map(CompactedToFragmentOne::moved).to_vec(),
+                true
+            )
+        );
+        let translated = translated
+            .as_any()
+            .downcast_ref::<ListElementIndex>()
+            .unwrap();
+        assert_eq!(translated.key_names(), ["class", "score"]);
+        assert_eq!(
+            translated.derive_index_params().unwrap().params.as_deref(),
+            Some(r#"{"keys":["class","score"],"zone_size":4}"#)
+        );
+    }
+
+    /// A target B-tree that stores row IDs would be translated as addresses,
+    /// so both load paths refuse it.
+    #[tokio::test]
+    #[serial_test::serial(LANCE_DF_SPILL_POOL)]
+    async fn test_load_rejects_row_id_domain_target() {
+        let plugin = ListElementIndexPlugin;
+        let (store, created, _tmp) = train(rows()).await;
+        let old_target = ListElementIndexDetails {
+            target_index_version: 0,
+            ..decode_details(&created.index_details).unwrap()
+        };
+        let old_target = prost_types::Any::from_msg(&old_target).unwrap();
+
+        let legacy = plugin
+            .load_index(
+                store.clone(),
+                &old_target,
+                created.index_version,
+                None,
+                &LanceCache::no_cache(),
+            )
+            .await;
+        let batch = plugin
+            .load_index_with_remapping(
+                store,
+                &old_target,
+                created.index_version,
+                None,
+                &LanceCache::no_cache(),
+            )
+            .await;
+        for result in [legacy, batch] {
+            let Err(err) = result else {
+                panic!("a version-0 target must be rejected");
+            };
+            assert!(matches!(err, Error::CorruptFile { .. }), "{err:?}");
+            assert!(err.to_string().contains("row addresses"), "{err}");
+        }
     }
 }

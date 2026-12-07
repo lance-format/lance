@@ -36,7 +36,7 @@ fn int_bounds(data_type: &DataType) -> Option<(f64, f64)> {
     Some((if signed { -upper } else { 0.0 }, upper))
 }
 
-fn extract_literal(expr: &Expr) -> Option<ScalarValue> {
+pub fn extract_literal(expr: &Expr) -> Option<ScalarValue> {
     match expr {
         Expr::Literal(value, _) => Some(value.clone()),
         Expr::Cast(cast) => extract_literal(&cast.expr)?
@@ -51,7 +51,7 @@ fn extract_literal(expr: &Expr) -> Option<ScalarValue> {
 }
 
 /// A comparison of a column against one operand, lowered to the column type.
-enum Comparison {
+pub enum Comparison {
     Literal(Operator, ScalarValue),
     /// Always true or false for non-null rows.
     Constant(bool),
@@ -65,7 +65,11 @@ struct Lowered {
     needs_rewrite: bool,
 }
 
-fn comparison_expr(column: &Expr, data_type: &DataType, comparison: Comparison) -> Option<Expr> {
+pub fn comparison_expr(
+    column: &Expr,
+    data_type: &DataType,
+    comparison: Comparison,
+) -> Option<Expr> {
     let (op, value) = match comparison {
         Comparison::Literal(op, value) => (op, value),
         // Domain bounds keep NULL rows NULL and stay indexable.
@@ -84,7 +88,10 @@ fn comparison_expr(column: &Expr, data_type: &DataType, comparison: Comparison) 
 fn is_decimal(data_type: &DataType) -> bool {
     matches!(
         data_type,
-        DataType::Decimal128(..) | DataType::Decimal256(..)
+        DataType::Decimal32(..)
+            | DataType::Decimal64(..)
+            | DataType::Decimal128(..)
+            | DataType::Decimal256(..)
     )
 }
 
@@ -100,11 +107,22 @@ fn lower(column: &Expr, op: Operator, operand: &Expr, schema: &Schema) -> Option
         scalar,
         ScalarValue::Float16(_) | ScalarValue::Float32(_) | ScalarValue::Float64(_)
     );
+    let mut needs_rewrite = is_float;
     let comparison = if scalar.is_null() {
         Comparison::Literal(op, ScalarValue::try_new_null(&data_type).ok()?)
     } else if !is_float {
-        // Operands the existing coercion already handles keep its behavior.
-        Comparison::Literal(op, safe_coerce_scalar(&scalar, &data_type)?)
+        match safe_coerce_scalar(&scalar, &data_type) {
+            // Operands the existing coercion already handles keep its behavior.
+            Some(value) => Comparison::Literal(op, value),
+            // An integer operand the column type cannot hold lies below its
+            // minimum when negative and above its maximum otherwise.
+            None if scalar.data_type().is_integer() => {
+                needs_rewrite = true;
+                let (value, _) = exact_value(&scalar)?;
+                out_of_range(op, !value.is_negative())?
+            }
+            None => return None,
+        }
     } else {
         let ScalarValue::Float64(Some(value)) = scalar.cast_to(&DataType::Float64).ok()? else {
             return None;
@@ -130,7 +148,7 @@ fn lower(column: &Expr, op: Operator, operand: &Expr, schema: &Schema) -> Option
         column: column.clone(),
         data_type,
         comparison,
-        needs_rewrite: is_float,
+        needs_rewrite,
     })
 }
 
@@ -151,6 +169,12 @@ fn out_of_range(op: Operator, is_above: bool) -> Option<Comparison> {
 /// operand is `value * 10^-scale`.
 fn exact_value(scalar: &ScalarValue) -> Option<(i256, i8)> {
     match scalar {
+        ScalarValue::Decimal32(Some(value), _, scale) => {
+            Some((i256::from_i128(i128::from(*value)), *scale))
+        }
+        ScalarValue::Decimal64(Some(value), _, scale) => {
+            Some((i256::from_i128(i128::from(*value)), *scale))
+        }
         ScalarValue::Decimal128(Some(value), _, scale) => Some((i256::from_i128(*value), *scale)),
         ScalarValue::Decimal256(Some(value), _, scale) => Some((*value, *scale)),
         _ if scalar.data_type().is_integer() => {
@@ -170,6 +194,16 @@ fn exact_value(scalar: &ScalarValue) -> Option<(i256, i8)> {
 /// `units` of a decimal column type's scale, as a value of that type.
 fn decimal_scalar(units: i256, data_type: &DataType) -> Option<ScalarValue> {
     match data_type {
+        DataType::Decimal32(precision, scale) => Some(ScalarValue::Decimal32(
+            Some(i32::try_from(units.to_i128()?).ok()?),
+            *precision,
+            *scale,
+        )),
+        DataType::Decimal64(precision, scale) => Some(ScalarValue::Decimal64(
+            Some(i64::try_from(units.to_i128()?).ok()?),
+            *precision,
+            *scale,
+        )),
         DataType::Decimal128(precision, scale) => Some(ScalarValue::Decimal128(
             Some(units.to_i128()?),
             *precision,
@@ -197,8 +231,10 @@ fn lower_decimal(
     data_type: DataType,
 ) -> Option<Lowered> {
     use Operator::*;
-    let (DataType::Decimal128(precision, scale) | DataType::Decimal256(precision, scale)) =
-        data_type
+    let (DataType::Decimal32(precision, scale)
+    | DataType::Decimal64(precision, scale)
+    | DataType::Decimal128(precision, scale)
+    | DataType::Decimal256(precision, scale)) = data_type
     else {
         return None;
     };
@@ -280,7 +316,8 @@ fn lower_decimal(
 }
 
 /// Rewrites integer and decimal column comparisons against operands the
-/// existing coercion rejects or rounds: floats for integer columns, and
+/// existing coercion rejects or rounds: floats and integers outside the column
+/// type for integer columns, and
 /// integers and decimals whose exact value differs from what the coercion
 /// produces for decimal columns. Returns `None` for any other filter, so it
 /// keeps its current shape.
@@ -686,8 +723,8 @@ mod tests {
     use super::*;
     use crate::planner::Planner;
     use arrow_array::{
-        ArrayRef, BooleanArray, Decimal128Array, Decimal256Array, Float32Array, Int64Array,
-        RecordBatch, UInt64Array, cast::AsArray, record_batch,
+        ArrayRef, BooleanArray, Decimal32Array, Decimal64Array, Decimal128Array, Decimal256Array,
+        Float32Array, Int64Array, RecordBatch, UInt64Array, cast::AsArray, record_batch,
     };
     use datafusion::prelude::col;
     use datafusion_common::tree_node::TreeNodeRecursion;
@@ -739,6 +776,63 @@ mod tests {
         assert_eq!(planner.parse_filter(sql).unwrap(), expected, "{sql}");
     }
 
+    /// Integer literals outside an integer column's type compare by value, the
+    /// same way `u > -1.0` or `i < 200.0` already do.
+    #[rstest]
+    #[case::eq_above("u = 256", [Some(false), Some(false), None])]
+    #[case::ne_above("u != 256", [Some(true), Some(true), None])]
+    #[case::lt_above("u < 256", [Some(true), Some(true), None])]
+    #[case::gt_below("u > -1", [Some(true), Some(true), None])]
+    #[case::lte_below("u <= -1", [Some(false), Some(false), None])]
+    #[case::reversed("-1 < u", [Some(true), Some(true), None])]
+    #[case::gte_above_signed("i >= 128", [Some(false), Some(false), None])]
+    #[case::gt_below_signed("i > -129", [Some(true), Some(true), None])]
+    #[case::not_eq("NOT (i = 200)", [Some(true), Some(true), None])]
+    #[case::in_list("i IN (127, 200)", [Some(false), Some(true), None])]
+    #[case::not_in_list("i NOT IN (127, 200)", [Some(true), Some(false), None])]
+    #[case::only_out_of_range_in_list("i IN (200, -200)", [Some(false), Some(false), None])]
+    #[case::between_low("i BETWEEN -1000 AND 0", [Some(true), Some(false), None])]
+    #[case::between_high("u BETWEEN 1 AND 300", [Some(false), Some(true), None])]
+    #[case::unsigned_literal_on_i64("l < 18446744073709551615", [Some(true), Some(true), None])]
+    #[case::above_i64("l = 9223372036854775808", [Some(false), Some(false), None])]
+    fn integer_literals_outside_column_type(
+        #[case] sql: &str,
+        #[case] expected: [Option<bool>; 3],
+    ) {
+        let batch = record_batch!(
+            ("u", UInt8, [Some(0), Some(255), None]),
+            ("i", Int8, [Some(-128), Some(127), None]),
+            ("l", Int64, [Some(i64::MIN), Some(i64::MAX), None])
+        )
+        .unwrap();
+        let planner = Planner::new(batch.schema());
+        let expr = planner
+            .parse_filter(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        let expr = planner.optimize_expr(expr).unwrap();
+        let result = planner.create_physical_expr(&expr).unwrap();
+        let result = result.evaluate(&batch).unwrap().into_array(3).unwrap();
+        assert_eq!(
+            result.as_boolean(),
+            &BooleanArray::from(expected.to_vec()),
+            "{sql}"
+        );
+    }
+
+    /// The comparison stays on the bare column, so a scalar index still applies.
+    #[rstest]
+    #[case::always_true("u > -1", col("u").gt_eq(lit(0_u8)))]
+    #[case::never_true("u = 256", col("u").lt(lit(0_u8)))]
+    #[case::in_list("i IN (1, 200)", col("i").in_list(vec![lit(1_i8)], false))]
+    fn integer_literals_outside_column_type_plan_on_column(
+        #[case] sql: &str,
+        #[case] expected: Expr,
+    ) {
+        let batch = record_batch!(("u", UInt8, [Some(1)]), ("i", Int8, [Some(1)])).unwrap();
+        let planner = Planner::new(batch.schema());
+        assert_eq!(planner.parse_filter(sql).unwrap(), expected, "{sql}");
+    }
+
     /// Mixing a float with a column operand on an integer column keeps the
     /// existing error; only decimal columns lower such lists.
     #[rstest]
@@ -773,6 +867,16 @@ mod tests {
     /// `d` holds `units` of the type's scale and a NULL.
     fn decimal_batch(data_type: &DataType, units: i128) -> RecordBatch {
         let array: ArrayRef = match data_type {
+            DataType::Decimal32(precision, scale) => Arc::new(
+                Decimal32Array::from(vec![Some(i32::try_from(units).unwrap()), None])
+                    .with_precision_and_scale(*precision, *scale)
+                    .unwrap(),
+            ),
+            DataType::Decimal64(precision, scale) => Arc::new(
+                Decimal64Array::from(vec![Some(i64::try_from(units).unwrap()), None])
+                    .with_precision_and_scale(*precision, *scale)
+                    .unwrap(),
+            ),
             DataType::Decimal128(precision, scale) => Arc::new(
                 Decimal128Array::from(vec![Some(units), None])
                     .with_precision_and_scale(*precision, *scale)
@@ -792,6 +896,8 @@ mod tests {
     const FINE: DataType = DataType::Decimal128(38, 18);
     const WIDE: DataType = DataType::Decimal256(76, 20);
     const WHOLE: DataType = DataType::Decimal128(20, 0);
+    const PRICE32: DataType = DataType::Decimal32(9, 2);
+    const PRICE64: DataType = DataType::Decimal64(18, 2);
 
     #[rstest]
     #[case::eq(PRICE, "d = 0.05", 5, Some(true))]
@@ -827,6 +933,12 @@ mod tests {
     #[case::below_one_unit_gt(PRICE, "d > 0.001", 1, Some(true))]
     #[case::nested(PRICE, "d = (0.05)", 5, Some(true))]
     #[case::cast(PRICE, "d < CAST('0.055' AS DECIMAL(5, 3))", 5, Some(true))]
+    #[case::simple_case(
+        PRICE,
+        "CASE d WHEN 0.055 THEN 1 WHEN 0.06 THEN 2 END = 2",
+        6,
+        Some(true)
+    )]
     #[case::float_null(PRICE, "d = CAST(NULL AS DOUBLE)", 5, None)]
     #[case::fine_unit(
         FINE,
@@ -850,6 +962,42 @@ mod tests {
     )]
     #[case::negative_past_i64(WHOLE, "d > -9223372036854775809", -9_223_372_036_854_775_808, Some(true))]
     #[case::unsigned_integer_scaled(FINE, "d < 18446744073709551615", 1, Some(true))]
+    #[case::decimal32_eq(PRICE32, "d = 0.05", 5, Some(true))]
+    #[case::decimal32_eq_between_units(PRICE32, "d = 0.055", 5, Some(false))]
+    #[case::decimal32_lt_between_units(PRICE32, "d < 0.055", 6, Some(false))]
+    #[case::decimal32_integer(PRICE32, "d < 0", -1, Some(true))]
+    #[case::decimal32_max(PRICE32, "d <= 9999999.99", 999_999_999, Some(true))]
+    #[case::decimal32_above_precision(PRICE32, "d < 10000000.001", 999_999_999, Some(true))]
+    #[case::decimal32_below_precision(PRICE32, "d > -10000000", -999_999_999, Some(true))]
+    #[case::decimal32_in_list(PRICE32, "d IN (0.055, 0.05)", 5, Some(true))]
+    #[case::decimal64_eq(PRICE64, "d = -0.05", -5, Some(true))]
+    #[case::decimal64_gte_between_units(PRICE64, "d >= 0.055", 5, Some(false))]
+    #[case::decimal64_max(
+        PRICE64,
+        "d <= 9999999999999999.99",
+        999_999_999_999_999_999,
+        Some(true)
+    )]
+    #[case::decimal64_above_precision(PRICE64, "d = 10000000000000000.5", 0, Some(false))]
+    #[case::decimal64_between(PRICE64, "d BETWEEN 0.051 AND 0.07", 5, Some(false))]
+    #[case::cast_arithmetic(
+        PRICE,
+        "d = CAST(1 AS DECIMAL(9, 2)) + CAST(2 AS DECIMAL(9, 2))",
+        300,
+        Some(true)
+    )]
+    #[case::decimal32_cast_arithmetic(
+        PRICE32,
+        "d = CAST(1 AS DECIMAL(9, 2)) + CAST(2 AS DECIMAL(9, 2))",
+        300,
+        Some(true)
+    )]
+    #[case::decimal32_cast_arithmetic_miss(
+        PRICE32,
+        "d = CAST(1 AS DECIMAL(9, 2)) + CAST(2 AS DECIMAL(9, 2))",
+        299,
+        Some(false)
+    )]
     fn decimal_predicates(
         #[case] data_type: DataType,
         #[case] sql: &str,
@@ -899,6 +1047,28 @@ mod tests {
         let result = planner.create_physical_expr(&expr.unwrap()).unwrap();
         let result = result.evaluate(&batch).unwrap().into_array(2).unwrap();
         let expected = BooleanArray::from(vec![expected, None]);
+        assert_eq!(result.as_boolean(), &expected, "{sql}");
+    }
+
+    /// A CASE left in place as a non-literal `IN` item or `BETWEEN` bound still
+    /// has its WHEN literals narrowed: `v = 1.2` on a `Float32` column must match
+    /// the row holding 1.2. `d` holds 0.06 and a NULL.
+    #[rstest]
+    #[case::in_list("d IN (0.055, CASE WHEN v = 1.2 THEN d ELSE 0 END)")]
+    #[case::between("d BETWEEN 0.051 AND CASE WHEN v = 1.2 THEN d ELSE 0 END")]
+    fn decimal_predicates_with_case_operands(#[case] sql: &str) {
+        let d: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![Some(6), None])
+                .with_precision_and_scale(15, 2)
+                .unwrap(),
+        );
+        let v: ArrayRef = Arc::new(Float32Array::from(vec![Some(1.2), Some(1.2)]));
+        let batch = RecordBatch::try_from_iter([("d", d), ("v", v)]).unwrap();
+        let planner = Planner::new(batch.schema());
+        let expr = planner.optimize_expr(planner.parse_filter(sql).unwrap());
+        let result = planner.create_physical_expr(&expr.unwrap()).unwrap();
+        let result = result.evaluate(&batch).unwrap().into_array(2).unwrap();
+        let expected = BooleanArray::from(vec![Some(true), None]);
         assert_eq!(result.as_boolean(), &expected, "{sql}");
     }
 

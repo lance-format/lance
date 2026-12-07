@@ -19,6 +19,7 @@ use super::row_ids::{
     RowIdMeta,
 };
 use crate::format::pb;
+use crate::io::deletion::DELETIONS_DIR;
 
 use crate::rowids::version::{
     RowDatasetVersionMeta, created_at_version_meta_to_pb, last_updated_at_version_meta_to_pb,
@@ -191,6 +192,16 @@ impl DataFile {
     }
 
     pub fn schema(&self, full_schema: &Schema) -> Schema {
+        self.schema_filtered(full_schema, |_| true)
+    }
+
+    /// [`Self::schema`] restricted to the top-level fields of `full_schema` that
+    /// `keep` accepts. Rejected fields are not cloned, except in legacy v1 files.
+    pub fn schema_filtered(
+        &self,
+        full_schema: &Schema,
+        keep: impl Fn(&lance_core::datatypes::Field) -> bool,
+    ) -> Schema {
         // Structural field IDs describe physical headers in V2.0 and may also
         // appear with column_index=-1 in older V2.1+ manifests. They do not, by
         // themselves, mean that every child in the current dataset schema is
@@ -198,13 +209,11 @@ impl DataFile {
         // schema evolution replaces its last old child with a new one.
         fn project_field(
             field: &lance_core::datatypes::Field,
-            mapped_columns: &HashMap<i32, i32>,
+            mapped_columns: &HashSet<i32>,
             is_v2_0: bool,
         ) -> Option<lance_core::datatypes::Field> {
             if field.is_blob() || field.is_packed_struct() {
-                return mapped_columns
-                    .contains_key(&field.id)
-                    .then(|| field.clone());
+                return mapped_columns.contains(&field.id).then(|| field.clone());
             }
 
             let children = field
@@ -219,7 +228,7 @@ impl DataFile {
                 });
             }
 
-            if field.children.is_empty() && mapped_columns.contains_key(&field.id) {
+            if field.children.is_empty() && mapped_columns.contains(&field.id) {
                 return Some(field.clone());
             }
 
@@ -227,7 +236,7 @@ impl DataFile {
             // header to preserve the parent's row count and validity, but leave
             // its children empty so missing descendants are null-filled by the
             // fragment reader instead of being added to this file's projection.
-            if is_v2_0 && mapped_columns.contains_key(&field.id) {
+            if is_v2_0 && mapped_columns.contains(&field.id) {
                 return Some(lance_core::datatypes::Field {
                     children: Vec::new(),
                     ..field.clone()
@@ -237,23 +246,48 @@ impl DataFile {
         }
 
         if self.uses_v1_data_file_encoding() {
-            return full_schema.project_by_ids(&self.fields, false);
+            let mut schema = full_schema.project_by_ids(&self.fields, false);
+            schema.fields.retain(|field| keep(field));
+            return schema;
         }
+        fn collect_ids(field: &lance_core::datatypes::Field, ids: &mut HashSet<i32>) {
+            ids.insert(field.id);
+            for child in &field.children {
+                collect_ids(child, ids);
+            }
+        }
+
+        let kept = full_schema
+            .fields
+            .iter()
+            .filter(|field| keep(field))
+            .collect::<Vec<_>>();
+        // Only ids under kept fields are looked up, so a narrow selection of a
+        // wide file only hashes the ids it can use.
+        let kept_ids = (kept.len() < full_schema.fields.len()).then(|| {
+            let mut ids = HashSet::new();
+            kept.iter().for_each(|field| collect_ids(field, &mut ids));
+            ids
+        });
         let mapped_columns = self
             .fields
             .iter()
-            .copied()
-            .zip(self.column_indices.iter().copied())
-            .filter(|(_, column_index)| *column_index >= 0)
-            .collect::<HashMap<_, _>>();
+            .zip(self.column_indices.iter())
+            .filter(|(field_id, column_index)| {
+                **column_index >= 0
+                    && kept_ids
+                        .as_ref()
+                        .is_none_or(|kept_ids| kept_ids.contains(field_id))
+            })
+            .map(|(field_id, _)| *field_id)
+            .collect::<HashSet<_>>();
         let is_v2_0 = matches!(
             (self.file_major_version, self.file_minor_version),
             (0, 3) | (2, 0)
         );
         Schema {
-            fields: full_schema
-                .fields
-                .iter()
+            fields: kept
+                .into_iter()
                 .filter_map(|field| project_field(field, &mapped_columns, is_v2_0))
                 .collect(),
             metadata: full_schema.metadata.clone(),
@@ -516,7 +550,7 @@ impl DeletionFileType {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, DeepSizeOf)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, DeepSizeOf)]
 pub struct DeletionFile {
     pub read_version: u64,
     pub id: u64,
@@ -524,6 +558,10 @@ pub struct DeletionFile {
     /// Number of deleted rows in this file. If None, this is unknown.
     pub num_deleted_rows: Option<usize>,
     pub base_id: Option<u32>,
+    /// Path under `_deletions/`, relative to the dataset root selected by `base_id`.
+    /// When `None`, the path is derived via [`deletion_file_path`](crate::io::deletion::deletion_file_path).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     /// The serialized Roaring bitmap of deleted row offsets, when the deletion
     /// vector is stored in the manifest rather than in a file. `Bytes`, so the
     /// many clones of a fragment share it instead of copying it.
@@ -533,6 +571,38 @@ pub struct DeletionFile {
         with = "inline_deletion_bytes"
     )]
     pub inline: Option<Bytes>,
+}
+
+impl<'de> Deserialize<'de> for DeletionFile {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct DeletionFileHelper {
+            read_version: u64,
+            id: u64,
+            file_type: DeletionFileType,
+            num_deleted_rows: Option<usize>,
+            base_id: Option<u32>,
+            #[serde(default)]
+            path: Option<String>,
+            #[serde(default, with = "inline_deletion_bytes")]
+            inline: Option<Bytes>,
+        }
+
+        let helper = DeletionFileHelper::deserialize(deserializer)?;
+        let deletion_file = Self {
+            read_version: helper.read_version,
+            id: helper.id,
+            file_type: helper.file_type,
+            num_deleted_rows: helper.num_deleted_rows,
+            base_id: helper.base_id,
+            path: helper.path,
+            inline: helper.inline,
+        };
+        deletion_file
+            .check_location()
+            .map_err(serde::de::Error::custom)?;
+        Ok(deletion_file)
+    }
 }
 
 /// `Option<Bytes>` as serde sees a byte sequence, without the `serde` feature of `bytes`.
@@ -561,6 +631,48 @@ impl DeletionFile {
     pub fn is_inline(&self) -> bool {
         self.inline.is_some()
     }
+
+    pub fn validate_location(&self) -> Result<()> {
+        self.check_location().map_err(Error::invalid_input)
+    }
+
+    fn check_location(&self) -> std::result::Result<(), String> {
+        if self.path.is_some() && self.inline.is_some() {
+            return Err("a deletion file cannot set both path and inline".to_string());
+        }
+        if let Some(path) = &self.path {
+            check_deletion_path(path, &self.file_type)?;
+        }
+        Ok(())
+    }
+}
+
+/// Validates that `path` is a normalized relative object path under `_deletions/`
+/// (no leading/trailing `/`, `.`, `..`, or empty segments) and ends with `.{file_type.suffix()}`.
+fn check_deletion_path(
+    path: &str,
+    file_type: &DeletionFileType,
+) -> std::result::Result<(), String> {
+    if path.is_empty() {
+        return Err("deletion file path is empty".to_string());
+    }
+    if !path.starts_with(&format!("{DELETIONS_DIR}/")) {
+        return Err(format!(
+            "deletion file path {path:?} must be under {DELETIONS_DIR}/"
+        ));
+    }
+    let suffix = file_type.suffix();
+    if !path.ends_with(&format!(".{suffix}")) {
+        return Err(format!(
+            "deletion file path {path:?} must end with .{suffix}"
+        ));
+    }
+    match Path::parse(path) {
+        Ok(parsed) if parsed.as_ref() == path => Ok(()),
+        _ => Err(format!(
+            "deletion file path {path:?} is not a relative object path"
+        )),
+    }
 }
 
 impl TryFrom<pb::DeletionFile> for DeletionFile {
@@ -581,14 +693,37 @@ impl TryFrom<pb::DeletionFile> for DeletionFile {
         } else {
             Some(value.num_deleted_rows as usize)
         };
-        Ok(Self {
+        let deletion_file = Self {
             read_version: value.read_version,
             id: value.id,
             file_type,
             num_deleted_rows,
             base_id: value.base_id,
+            path: value.path,
             inline: value.inline,
-        })
+        };
+        deletion_file
+            .check_location()
+            .map_err(|message| Error::corrupt_file_named("table metadata", message))?;
+        Ok(deletion_file)
+    }
+}
+
+impl From<&DeletionFile> for pb::DeletionFile {
+    fn from(value: &DeletionFile) -> Self {
+        let file_type = match value.file_type {
+            DeletionFileType::Array => pb::deletion_file::DeletionFileType::ArrowArray,
+            DeletionFileType::Bitmap => pb::deletion_file::DeletionFileType::Bitmap,
+        };
+        Self {
+            read_version: value.read_version,
+            id: value.id,
+            file_type: file_type.into(),
+            num_deleted_rows: value.num_deleted_rows.unwrap_or_default() as u64,
+            base_id: value.base_id,
+            path: value.path.clone(),
+            inline: value.inline.clone(),
+        }
     }
 }
 
@@ -666,13 +801,16 @@ impl Fragment {
             // Known fragment length, no deletion file.
             (Some(len), None) => Some(len),
             // Known fragment length, but don't know deletion file size.
+            //
+            // A deletion count larger than the physical row count is corrupt
+            // metadata; report the row count as unknown instead of underflowing.
             (
                 Some(len),
                 Some(DeletionFile {
                     num_deleted_rows: Some(num_deleted_rows),
                     ..
                 }),
-            ) => Some(len - num_deleted_rows),
+            ) => len.checked_sub(*num_deleted_rows),
             _ => None,
         }
     }
@@ -1098,20 +1236,7 @@ impl TryFrom<pb::DataFragment> for Fragment {
 
 impl From<&Fragment> for pb::DataFragment {
     fn from(f: &Fragment) -> Self {
-        let deletion_file = f.deletion_file.as_ref().map(|f| {
-            let file_type = match f.file_type {
-                DeletionFileType::Array => pb::deletion_file::DeletionFileType::ArrowArray,
-                DeletionFileType::Bitmap => pb::deletion_file::DeletionFileType::Bitmap,
-            };
-            pb::DeletionFile {
-                read_version: f.read_version,
-                id: f.id,
-                file_type: file_type.into(),
-                num_deleted_rows: f.num_deleted_rows.unwrap_or_default() as u64,
-                base_id: f.base_id,
-                inline: f.inline.clone(),
-            }
-        });
+        let deletion_file = f.deletion_file.as_ref().map(pb::DeletionFile::from);
 
         let row_id_sequence = f.row_id_meta.as_ref().map(|m| match m {
             RowIdMeta::Inline(data) => {
@@ -1143,6 +1268,7 @@ impl From<&Fragment> for pb::DataFragment {
 mod tests {
     use super::*;
     use crate::format::overlay::OverlayCoverage;
+    use crate::io::deletion::relative_deletion_file_path;
     use arrow_schema::{
         DataType, Field as ArrowField, Fields as ArrowFields, Schema as ArrowSchema,
     };
@@ -1287,6 +1413,7 @@ mod tests {
             file_type: DeletionFileType::Array,
             num_deleted_rows: Some(10),
             base_id: None,
+            path: None,
             inline: None,
         });
 
@@ -1469,6 +1596,7 @@ mod tests {
             file_type: DeletionFileType::Array,
             num_deleted_rows: Some(10),
             base_id: None,
+            path: None,
             inline: None,
         });
 
@@ -1503,6 +1631,165 @@ mod tests {
     }
 
     #[test]
+    fn test_deletion_file_derived_path() {
+        let deletion_file = DeletionFile {
+            read_version: 3,
+            id: 77,
+            file_type: DeletionFileType::Array,
+            num_deleted_rows: Some(1),
+            base_id: None,
+            path: None,
+            inline: None,
+        };
+        let mut fragment = Fragment::new(9);
+        fragment.deletion_file = Some(deletion_file.clone());
+
+        let proto = pb::DataFragment::from(&fragment);
+        assert!(proto.deletion_file.as_ref().unwrap().path.is_none());
+        assert_eq!(Fragment::try_from(proto).unwrap(), fragment);
+        assert_eq!(
+            relative_deletion_file_path(9, &deletion_file),
+            "_deletions/9-3-77.arrow"
+        );
+
+        let json = serde_json::to_value(&deletion_file).unwrap();
+        assert!(json.get("path").is_none());
+        assert_eq!(
+            serde_json::from_value::<DeletionFile>(json).unwrap(),
+            deletion_file
+        );
+    }
+
+    #[test]
+    fn test_deletion_file_path_round_trips() {
+        let deletion_file = DeletionFile {
+            read_version: 123,
+            id: 456,
+            file_type: DeletionFileType::Bitmap,
+            num_deleted_rows: Some(10),
+            base_id: Some(3),
+            path: Some("_deletions/ab/0b2f8a3c-6d4e-4f10-9a7b-1c2d3e4f5a6b.bin".to_string()),
+            inline: None,
+        };
+        let mut fragment = Fragment::new(42);
+        fragment.deletion_file = Some(deletion_file.clone());
+
+        let proto = pb::DataFragment::from(&fragment);
+        assert_eq!(
+            proto.deletion_file.as_ref().unwrap().path.as_deref(),
+            Some("_deletions/ab/0b2f8a3c-6d4e-4f10-9a7b-1c2d3e4f5a6b.bin")
+        );
+        assert_eq!(Fragment::try_from(proto.clone()).unwrap(), fragment);
+        assert_eq!(
+            DataFileFieldInterner::default()
+                .intern_fragment(proto)
+                .unwrap(),
+            fragment
+        );
+        let filename = relative_deletion_file_path(42, &deletion_file);
+        assert_eq!(
+            filename,
+            "_deletions/ab/0b2f8a3c-6d4e-4f10-9a7b-1c2d3e4f5a6b.bin"
+        );
+        assert_eq!(filename, relative_deletion_file_path(99, &deletion_file));
+
+        let json = serde_json::to_value(&deletion_file).unwrap();
+        assert_eq!(
+            serde_json::from_value::<DeletionFile>(json).unwrap(),
+            deletion_file
+        );
+    }
+
+    #[test]
+    fn test_deletion_file_rejects_bad_path_and_inline_conflict() {
+        let bad_paths = [
+            "",
+            "/_deletions/file.bin",
+            "_deletions/file.bin/",
+            "_deletions/..",
+            "_deletions/../file.bin",
+            "_deletions/a/../b.bin",
+            "_deletions/.",
+            "_deletions/a/./b.bin",
+            "_deletions/a//b.bin",
+            "_deletions/file.lance",
+            "_deletions/file.arrow",
+            "ab/file.bin",
+            "_indices/file.bin",
+        ];
+        for path in bad_paths {
+            let deletion_file = DeletionFile {
+                read_version: 1,
+                id: 2,
+                file_type: DeletionFileType::Bitmap,
+                num_deleted_rows: Some(1),
+                base_id: None,
+                path: Some(path.to_string()),
+                inline: None,
+            };
+            let err = deletion_file.validate_location().unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { .. }), "{path}: {err:?}");
+
+            let proto = pb::DeletionFile {
+                read_version: 1,
+                id: 2,
+                file_type: pb::deletion_file::DeletionFileType::Bitmap as i32,
+                num_deleted_rows: 1,
+                base_id: None,
+                path: Some(path.to_string()),
+                inline: None,
+            };
+            let err = DeletionFile::try_from(proto).unwrap_err();
+            assert!(matches!(err, Error::CorruptFile { .. }), "{path}: {err:?}");
+            if path.is_empty() {
+                assert!(err.to_string().contains("empty"), "{err}");
+            } else {
+                assert!(err.to_string().contains(path), "{path}: {err}");
+            }
+
+            let json = serde_json::json!({
+                "read_version": 1,
+                "id": 2,
+                "file_type": "bitmap",
+                "num_deleted_rows": 1,
+                "base_id": null,
+                "path": path,
+            });
+            let err = serde_json::from_value::<DeletionFile>(json).unwrap_err();
+            if path.is_empty() {
+                assert!(err.to_string().contains("empty"), "{err}");
+            } else {
+                assert!(err.to_string().contains(path), "{path}: {err}");
+            }
+        }
+
+        let proto = pb::DeletionFile {
+            read_version: 1,
+            id: 2,
+            file_type: pb::deletion_file::DeletionFileType::Bitmap as i32,
+            num_deleted_rows: 1,
+            base_id: None,
+            path: Some("_deletions/file.bin".to_string()),
+            inline: Some(bytes::Bytes::from_static(&[1, 2, 3])),
+        };
+        let err = DeletionFile::try_from(proto).unwrap_err();
+        assert!(matches!(err, Error::CorruptFile { .. }), "{err:?}");
+        assert!(err.to_string().contains("both path and inline"), "{err}");
+
+        let json = serde_json::json!({
+            "read_version": 1,
+            "id": 2,
+            "file_type": "bitmap",
+            "num_deleted_rows": 1,
+            "base_id": null,
+            "path": "_deletions/file.bin",
+            "inline": [1, 2, 3],
+        });
+        let err = serde_json::from_value::<DeletionFile>(json).unwrap_err();
+        assert!(err.to_string().contains("both path and inline"), "{err}");
+    }
+
+    #[test]
     fn data_file_validate_allows_extra_columns() {
         let data_file = DataFile {
             path: "foo.lance".to_string(),
@@ -1520,5 +1807,29 @@ mod tests {
         data_file
             .validate(&base_path)
             .expect("validation should allow extra columns without field ids");
+    }
+
+    #[test]
+    fn test_num_rows_with_corrupt_deletion_count() {
+        let deletion_file = DeletionFile {
+            read_version: 1,
+            id: 0,
+            file_type: DeletionFileType::Array,
+            num_deleted_rows: Some(2),
+            base_id: None,
+            path: None,
+            inline: None,
+        };
+        let mut fragment = Fragment {
+            physical_rows: Some(3),
+            deletion_file: Some(deletion_file),
+            ..Fragment::new(0)
+        };
+        assert_eq!(fragment.num_rows(), Some(1));
+
+        // More deleted rows than physical rows cannot happen in valid metadata.
+        // Report the count as unknown instead of underflowing.
+        fragment.deletion_file.as_mut().unwrap().num_deleted_rows = Some(4);
+        assert_eq!(fragment.num_rows(), None);
     }
 }

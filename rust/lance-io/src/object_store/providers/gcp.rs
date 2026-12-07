@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::{collections::HashMap, str::FromStr, sync::Arc, time::Duration};
+use std::{collections::HashMap, str::FromStr, sync::Arc};
+
+#[cfg(test)]
+use std::time::Duration;
 
 use object_store::list::PaginatedListStore;
 use object_store::{
@@ -15,7 +18,7 @@ use reqsign_google::{Credential as ReqsignCredential, FileCredentialProvider};
 use tokio::sync::RwLock;
 
 use object_store::{
-    RetryConfig, StaticCredentialProvider,
+    StaticCredentialProvider,
     gcp::{GcpCredential, GoogleCloudStorage, GoogleCloudStorageBuilder, GoogleConfigKey},
 };
 use url::Url;
@@ -251,11 +254,7 @@ impl GcsStoreProvider {
     ) -> Result<Arc<GoogleCloudStorage>> {
         // Use a low retry count since the AIMD throttle layer handles
         // throttle recovery with its own retry loop.
-        let retry_config = RetryConfig {
-            backoff: Default::default(),
-            max_retries: storage_options.client_max_retries(),
-            retry_timeout: Duration::from_secs(storage_options.client_retry_timeout()),
-        };
+        let retry_config = storage_options.client_retry_config()?;
 
         let client_options = gcs_client_options(storage_options)?;
 
@@ -318,7 +317,7 @@ impl ObjectStoreProvider for GcsStoreProvider {
         // Keyed like the registry cache so per-dataset stores share the bucket's budget.
         let store_prefix =
             self.calculate_object_store_prefix(&base_path, params.storage_options())?;
-        let throttle_state = shared_throttle_state(&store_prefix, params)?;
+        let throttle_state = shared_throttle_state(&store_prefix, params, Default::default())?;
 
         let (inner, paginated_lister) = if use_opendal {
             reject_http_connector_for_opendal(params)?;
@@ -349,6 +348,8 @@ impl ObjectStoreProvider for GcsStoreProvider {
             with_throttling(throttle_state, !use_opendal, inner, paginated_lister);
 
         Ok(ObjectStore {
+            // GCS XML multipart completion cannot check a destination generation.
+            mutation_backend: None,
             inner,
             external_blob_inner: None,
             _external_blob_origin: None,
@@ -359,13 +360,14 @@ impl ObjectStoreProvider for GcsStoreProvider {
             max_iop_size: *DEFAULT_MAX_IOP_SIZE,
             use_constant_size_upload_parts: false,
             list_is_lexically_ordered: true,
-            io_parallelism: DEFAULT_CLOUD_IO_PARALLELISM,
+            io_parallelism: params.resolved_io_parallelism(DEFAULT_CLOUD_IO_PARALLELISM)?,
             download_retry_count,
             scheduler_error_mode: Default::default(),
             io_tracker: Default::default(),
             store_prefix: self
                 .calculate_object_store_prefix(&base_path, params.storage_options())?,
             paginated_lister,
+            commit_handler_type: None,
         })
     }
 }
@@ -421,14 +423,83 @@ mod tests {
 
     use crate::object_store::test_utils::RecordingConnector;
     use crate::object_store::test_utils::StaticMockStorageOptionsProvider;
-    use crate::object_store::{ObjectStoreParams, StorageOptionsAccessor};
+    use crate::object_store::{ObjectStoreParams, ObjectStoreRegistry, StorageOptionsAccessor};
+    use crate::object_writer::initial_upload_size;
     use object_store::client::{HttpError, HttpErrorKind};
     use tempfile::TempDir;
     use tokio::io::{AsyncBufReadExt, BufReader};
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
-        matchers::{method, path},
+        matchers::{header, method, path, query_param},
     };
+
+    #[rstest::rstest]
+    #[case::native(false)]
+    #[case::opendal(true)]
+    #[tokio::test]
+    async fn test_gcs_tag_overwrite_preserves_multipart(#[case] use_opendal: bool) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/bucket/tag"))
+            .and(query_param("uploads", ""))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<InitiateMultipartUploadResult><UploadId>test</UploadId></InitiateMultipartUploadResult>",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let part_size = initial_upload_size();
+        for (part_number, size) in [("1", part_size), ("2", 1)] {
+            Mock::given(method("PUT"))
+                .and(path("/bucket/tag"))
+                .and(query_param("uploadId", "test"))
+                .and(query_param("partNumber", part_number))
+                .and(header("content-length", size.to_string()))
+                .respond_with(ResponseTemplate::new(200).insert_header("etag", "\"part\""))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("POST"))
+            .and(path("/bucket/tag"))
+            .and(query_param("uploadId", "test"))
+            .respond_with(ResponseTemplate::new(200).insert_header("etag", "\"v2\"").set_body_string(
+                "<CompleteMultipartUploadResult><ETag>\"v2\"</ETag></CompleteMultipartUploadResult>",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let options = HashMap::from([
+            ("use_opendal".into(), use_opendal.to_string()),
+            ("google_base_url".into(), server.uri()),
+            ("google_storage_token".into(), "test-token".into()),
+            ("allow_http".into(), "true".into()),
+            ("endpoint".into(), server.uri()),
+            ("disable_config_load".into(), "true".into()),
+            ("disable_vm_metadata".into(), "true".into()),
+            ("skip_signature".into(), "true".into()),
+        ]);
+        let params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                options,
+            ))),
+            ..Default::default()
+        };
+        let (store, root) = ObjectStore::from_uri_and_params(
+            Arc::new(ObjectStoreRegistry::default()),
+            "gs://bucket",
+            &params,
+        )
+        .await
+        .unwrap();
+        let tag = root.join("tag");
+        assert!(store.read_for_update(&tag).await.unwrap().is_none());
+        let payload = vec![b'x'; part_size + 1];
+        let result = store.put(&tag, &payload).await.unwrap();
+        assert_eq!(result.size, payload.len());
+        assert_eq!(result.e_tag.as_deref(), Some("\"v2\""));
+    }
 
     #[rstest::rstest]
     #[case::canonical("google_service_account", "service_account")]
