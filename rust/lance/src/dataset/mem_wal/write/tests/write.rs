@@ -371,6 +371,8 @@ async fn test_replace_index_configs_reaches_the_next_memtable() {
         max_wal_buffer_size: 1024 * 1024,
         max_wal_flush_interval: Some(Duration::from_millis(10)),
         max_memtable_size: 64 * 1024 * 1024,
+        // The assertion below needs the frozen index even after its flush commits.
+        frozen_memtable_grace: Duration::from_secs(3600),
         manifest_scan_batch_size: 2,
         ..Default::default()
     };
@@ -425,6 +427,8 @@ async fn test_replace_index_configs_reaches_the_next_memtable() {
         .put(vec![create_test_batch(&schema, 10, 10)])
         .await
         .unwrap();
+    // Include the ordering where flushing finishes before the snapshot.
+    fence.wait().await.unwrap();
     let refs = writer.in_memory_memtable_refs().await.unwrap();
     assert!(
         refs.active.index_store.get_btree("id_idx").is_none(),
