@@ -16,9 +16,9 @@
 //! merge, independently of its working-memory reservation. By default it matches
 //! the in-memory output target so full first-level partitions are retained
 //! without an extra persisted rewrite, while undersized partitions are still
-//! consolidated. A valid input larger than this target is retained. Merge workers
-//! are a maximum concurrency: memory admission can reduce the active count,
-//! rather than reducing partition size to accommodate more workers.
+//! consolidated. A valid input larger than this target is retained. The memory
+//! budget and the current operation's compute limit can reduce the configured
+//! merge worker count while preserving the output target.
 //! The working set includes a conservative allocation-growth allowance and
 //! decoded positions scratch, so its reservation exceeds the output target.
 //! Input Arrow batches, tokenization temporaries, allocator retention and object
@@ -31,7 +31,9 @@ use std::time::Instant;
 use arrow_array::RecordBatch;
 use async_channel::{Receiver, Sender};
 use futures::TryStreamExt;
-use lance_core::utils::tokio::{spawn, spawn_cpu};
+use lance_core::utils::tokio::{
+    capture_compute_concurrency, limit_compute_concurrency, spawn, spawn_cpu,
+};
 use lance_core::{Error, Result};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
@@ -47,7 +49,7 @@ use super::{
 const QUEUE_UNIT_BYTES: u64 = 1024;
 
 #[derive(Clone)]
-struct Stop(watch::Sender<bool>);
+pub(super) struct Stop(watch::Sender<bool>);
 
 impl Default for Stop {
     fn default() -> Self {
@@ -56,11 +58,11 @@ impl Default for Stop {
 }
 
 impl Stop {
-    fn cancel(&self) {
+    pub(super) fn cancel(&self) {
         self.0.send_replace(true);
     }
 
-    async fn cancelled(&self) {
+    pub(super) async fn cancelled(&self) {
         let mut receiver = self.0.subscribe();
         let _ = receiver.wait_for(|stopped| *stopped).await;
     }
@@ -113,6 +115,7 @@ pub(super) async fn build(
         worker_memory_limit_bytes: config.run_memory_limit_bytes,
         block_size: builder.params.block_size,
         coordinate_rank: document_coordinate_rank(&stream.schema()),
+        identity_column: builder.identity_column(),
     };
     let ids = builder.partition_id_allocator();
     let tokenized = Arc::new(AtomicU64::new(0));
@@ -146,7 +149,7 @@ pub(super) async fn build(
             let stop = stop.clone();
             let progress = progress.clone();
             let tokenized = tokenized.clone();
-            tasks.spawn(async move {
+            tasks.spawn(capture_compute_concurrency(async move {
                 let mut worker = IndexWorker::new(tokenizer, store, ids, worker_config).await?;
                 worker.run_sender = Some(runs);
                 loop {
@@ -170,21 +173,23 @@ pub(super) async fn build(
                     tokio::task::yield_now().await;
                 }
                 worker.finish().await
-            });
+            }));
         }
         drop(receiver);
         drop(runs);
         for worker in 0..config.merge_workers {
-            let receiver = run_receiver.clone();
-            let store = store.clone();
-            let stop = stop.clone();
-            tasks.spawn(async move {
-                consume_worker(receiver, store, target, config, worker, stop).await
-            });
+            tasks.spawn(capture_compute_concurrency(consume_worker(
+                run_receiver.clone(),
+                store.clone(),
+                target,
+                config,
+                worker,
+                stop.clone(),
+            )));
         }
         drop(run_receiver);
         let dispatch_stop = stop.clone();
-        tasks.spawn(async move {
+        tasks.spawn(capture_compute_concurrency(async move {
             loop {
                 let batch = tokio::select! {
                     biased;
@@ -201,7 +206,7 @@ pub(super) async fn build(
                 }
             }
             Result::Ok(WorkerOutput::default())
-        });
+        }));
 
         let (output, tails) = finish_workers(tasks, &stop).await?;
         let output = finish_tails(output, tails, store, target, config, &stop).await?;
@@ -382,7 +387,8 @@ impl Config {
             .checked_mul(minimum_run_bytes)
             .and_then(|bytes| total_budget.checked_sub(bytes))
             .unwrap_or(0);
-        let effective_workers = (available / per_merger).min(merge_workers as u64) as usize;
+        let max_merge_workers = limit_compute_concurrency(merge_workers);
+        let effective_workers = (available / per_merger).min(max_merge_workers as u64) as usize;
         if effective_workers == 0 || minimum_run_bytes > output_target_bytes / 4 {
             return Err(Error::invalid_input(format!(
                 "FTS pipeline output target {output_target_bytes} and run reservation {minimum_run_bytes} exceed total budget {total_budget} with workers={workers}, requested_merge_workers={merge_workers}, queue_runs={queue_runs:?}"
@@ -943,7 +949,7 @@ mod tests {
             .await?;
         assert_eq!(docs.num_rows(), 384);
         let batch = docs.read_range(0..384, None).await?;
-        let mut rows = batch[lance_core::ROW_ID]
+        let mut rows = batch[lance_core::ROW_ADDR]
             .as_primitive::<arrow_array::types::UInt64Type>()
             .values()
             .to_vec();
@@ -1104,12 +1110,12 @@ mod tests {
     #[case::with_positions(true)]
     fn test_posting_append_from_matches_entrywise_merge(
         #[case] with_positions: bool,
+        #[values(128, 256)] block_size: u32,
     ) -> Result<()> {
         use crate::scalar::inverted::index::{
             PostingListBuilder, PostingMergeScratch, PostingTailCodec,
         };
 
-        let block_size = 128usize;
         let make_positions = |doc: u32, count: u32| -> Vec<u32> {
             (0..count)
                 .map(|i| (doc % 7) * 3 + i * (1 + (doc % 5)))
@@ -1119,12 +1125,13 @@ mod tests {
             let mut builder = PostingListBuilder::new_with_posting_tail_codec_and_block_size(
                 with_positions,
                 PostingTailCodec::VarintDelta,
-                block_size,
+                block_size as usize,
             );
             for doc in 0..doc_count {
                 let freq = match freq_pattern {
                     0 => 1 + (doc % 3),
-                    1 => 10 + (doc % 9), // pushes >128 positions into tail_positions.encoded_bytes
+                    1 if doc.is_multiple_of(block_size) => 200, // PFor frequency exception
+                    1 => 10 + (doc % 9),
                     _ => 1 + (doc % 20),
                 };
                 if with_positions {
@@ -1144,14 +1151,14 @@ mod tests {
         // exact boundary crossing, and multi-block crossing.
         let cases: &[(u32, u32, u32, u32, u32)] = &[
             (0, 0, 17, 0, 0),
-            (0, 0, 260, 1, 50),
-            (128, 0, 265, 1, 500),
-            (128, 1, 128, 0, 1000),
+            (0, 0, 2 * block_size + 4, 1, 50),
+            (block_size, 0, 2 * block_size + 9, 1, 4 * block_size),
+            (block_size, 1, block_size, 0, 4 * block_size),
             (15, 0, 20, 0, 40),
             (15, 1, 20, 1, 40),
-            (20, 1, 108, 0, 100), // exact block_size = 128
-            (50, 1, 270, 2, 300),
-            (200, 2, 300, 1, 900),
+            (20, 1, block_size - 20, 0, 100),
+            (50, 1, 2 * block_size + 14, 2, 300),
+            (block_size + 72, 2, 2 * block_size + 44, 1, 7 * block_size),
         ];
         let mut scratch = PostingMergeScratch::default();
         for &(lhs_docs, lhs_pat, rhs_docs, rhs_pat, offset) in cases {

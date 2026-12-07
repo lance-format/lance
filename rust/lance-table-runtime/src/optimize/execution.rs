@@ -19,7 +19,7 @@ use super::planning::{
 use super::reader::{RewriteReader, prepare_reader};
 use super::{CompactionHooks, repack};
 use crate::Table;
-use crate::blob::{BlobV2BatchRewritePlan, SidecarRewrite};
+use crate::blob::{BlobPayloadInventory, BlobV2BatchRewritePlan, SidecarRewrite};
 use crate::commit::migrate_fragments;
 use crate::frag_reuse::live_source_row_addrs;
 use crate::fragment::validate_write_version;
@@ -36,6 +36,7 @@ use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{Field as ArrowField, Schema as ArrowSchema};
 use futures::{StreamExt, TryStreamExt};
 use lance_core::datatypes::Field as LanceField;
+use lance_core::memory::{ObservedOperation, OperationScope};
 use lance_core::{Error, Result};
 use lance_file::reader::FileReader as LFReader;
 use lance_file::version::ConcreteFileVersion;
@@ -290,13 +291,35 @@ pub async fn execute_task(
     options: &CompactionOptions,
     hooks: &CompactionHooks<'_>,
 ) -> Result<RewriteResult> {
+    let scope = OperationScope::start(ObservedOperation::Compaction, || None)?;
+    let stage_name = match &task.kind {
+        CompactionTaskKind::RewriteFragments => "rewrite_files",
+        CompactionTaskKind::RepackColumns { .. } => "repack_files",
+    };
+    let stage = scope.stages().start(stage_name);
+    let result = execute_task_inner(dataset, read_version, task, options, hooks, None).await?;
+    stage.complete();
+    scope.finish();
+    Ok(result)
+}
+
+pub(super) async fn execute_task_inner(
+    dataset: &Table,
+    read_version: u64,
+    task: &TaskData,
+    options: &CompactionOptions,
+    hooks: &CompactionHooks<'_>,
+    created_blob_payloads: Option<BlobPayloadInventory>,
+) -> Result<RewriteResult> {
     let dataset = if dataset.manifest.version == read_version {
         Cow::Borrowed(dataset)
     } else {
         Cow::Owned(dataset.checkout_version(read_version).await?)
     };
     match &task.kind {
-        CompactionTaskKind::RewriteFragments => rewrite_files(&dataset, task, options, hooks).await,
+        CompactionTaskKind::RewriteFragments => {
+            rewrite_files(&dataset, task, options, hooks, created_blob_payloads).await
+        }
         CompactionTaskKind::RepackColumns { files } => {
             repack::execute_repack(&dataset, task, files, options, hooks).await
         }
@@ -441,6 +464,7 @@ async fn rewrite_files(
     task: &TaskData,
     options: &CompactionOptions,
     hooks: &CompactionHooks<'_>,
+    created_blob_payloads: Option<BlobPayloadInventory>,
 ) -> Result<RewriteResult> {
     let mut metrics = CompactionMetrics::default();
     let write_version = options.write_version(dataset);
@@ -738,6 +762,7 @@ async fn rewrite_files(
             FragmentWriteOptions {
                 file_row_counts: Some(file_row_counts),
                 sidecar_rewrite: sidecars,
+                created_blob_payloads,
                 seed_hook: hooks.write_seeds.as_deref(),
                 ..Default::default()
             },

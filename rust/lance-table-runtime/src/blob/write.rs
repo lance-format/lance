@@ -285,27 +285,14 @@ impl BlobReaderSource {
         self.size
     }
 
-    /// Convert the logical slice into the current reader API's usize-based range.
-    fn reader_range(&self) -> Result<Range<usize>> {
-        let start = usize::try_from(self.start).map_err(|_| {
+    fn reader_range(&self) -> Result<Range<u64>> {
+        let end = self.start.checked_add(self.size).ok_or_else(|| {
             Error::invalid_input(format!(
-                "Blob source position {} does not fit into usize",
-                self.start
-            ))
-        })?;
-        let size = usize::try_from(self.size).map_err(|_| {
-            Error::invalid_input(format!(
-                "Blob source size {} does not fit into usize",
-                self.size
-            ))
-        })?;
-        let end = start.checked_add(size).ok_or_else(|| {
-            Error::invalid_input(format!(
-                "Blob source range overflows usize: position={}, size={}",
+                "Blob source range overflows u64: position={}, size={}",
                 self.start, self.size
             ))
         })?;
-        Ok(start..end)
+        Ok(self.start..end)
     }
 
     /// Materialize the slice into memory for the inline blob path.
@@ -314,7 +301,7 @@ impl BlobReaderSource {
             return Ok(bytes::Bytes::new());
         }
         let range = self.reader_range()?;
-        let data = self.reader.get_range(range).await?;
+        let data = self.reader.get_range_u64(range).await?;
         if data.len() as u64 != self.size {
             return Err(Error::io(format!(
                 "Blob source '{}' returned {} bytes, expected {}",
@@ -693,17 +680,26 @@ impl BlobPreprocessor {
         dedicated_threshold: usize,
         pack_file_threshold: usize,
     ) -> Result<BlobDescriptor> {
+        // A whole uploaded object that fits in one copy request can have its
+        // length checked by the GET. Keep the metadata check for adoption,
+        // empty blobs, and copies that need a bounded range reader.
+        let check_length_with_get = self.managed_base.is_none()
+            && self.object_store.is_cloud()
+            && matches!(source, BlobWriteObject::Upload { size, .. }
+                if (1..=BLOB_SOURCE_MAX_REQUEST_SIZE as u64).contains(size));
         let (store, path, start, size) = match source {
             BlobWriteObject::Upload {
                 relative_path,
                 size,
             } => {
                 let path = root.parts().chain(relative_path.parts()).collect();
-                let actual_size = self.object_store.size(&path).await?;
-                if actual_size != *size {
-                    return Err(Error::invalid_input(format!(
-                        "Blob upload '{relative_path}' has size {actual_size}, expected {size}"
-                    )));
+                if !check_length_with_get {
+                    let actual_size = self.object_store.size(&path).await?;
+                    if actual_size != *size {
+                        return Err(Error::invalid_input(format!(
+                            "Blob upload '{relative_path}' has size {actual_size}, expected {size}"
+                        )));
+                    }
                 }
                 if let Some((base_id, _)) = &self.managed_base {
                     return Ok(BlobDescriptor::Managed {
@@ -725,8 +721,16 @@ impl BlobPreprocessor {
         if size == 0 {
             return Ok(BlobDescriptor::Inline { data: Bytes::new() });
         }
+        let reader = if check_length_with_get {
+            store
+                .with_block_size(BLOB_SOURCE_MAX_REQUEST_SIZE)
+                .open_with_expected_size(&path, size)
+                .await?
+        } else {
+            store.open(&path).await?
+        };
         let source = BlobReaderSource {
-            reader: store.open(&path).await?,
+            reader,
             start,
             size,
             max_request_size: BLOB_SOURCE_MAX_REQUEST_SIZE,
@@ -942,7 +946,7 @@ impl BlobPreprocessor {
                 })
             }
             (None, None) => {
-                let size = reader.size().await? as u64;
+                let size = reader.size_u64().await?;
                 Ok(BlobReaderSource {
                     reader,
                     start: 0,
@@ -1477,13 +1481,79 @@ impl BlobPreprocessor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blob::test_util::reject_empty_range_store;
+    use crate::blob::test_util::{RecordingRangeObjectStore, reject_empty_range_store};
     use crate::blob::{BlobArrayBuilder, blob_field};
     use arrow_schema::{Field, Schema};
     use lance_arrow::{
         BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY, BLOB_INLINE_SIZE_THRESHOLD_META_KEY,
         BLOB_PACK_FILE_SIZE_THRESHOLD_META_KEY,
     };
+    use rstest::rstest;
+    #[cfg(unix)]
+    use std::os::unix::fs::FileExt;
+    use std::sync::atomic::Ordering;
+
+    #[rstest]
+    #[case::exact(4096)]
+    #[case::short(4095)]
+    #[case::long(4097)]
+    #[tokio::test]
+    async fn cloud_blob_upload_validates_size_with_one_get(#[case] actual_size: usize) {
+        let expected_size = 4096;
+        let body = Bytes::from(vec![7; actual_size]);
+        let root = Path::from("table");
+        let relative_path = Path::from("_blobs/ingest/attempt/value.payload");
+        let cloud = Arc::new(RecordingRangeObjectStore::new(body.clone()));
+        let store = ObjectStore::new(
+            cloud.clone(),
+            url::Url::parse(concat!("s3", "://", "fixture")).unwrap(),
+            Some(1024),
+            None,
+            false,
+            true,
+            1,
+            0,
+            None,
+        );
+        let schema =
+            lance_core::datatypes::Schema::try_from(&Schema::new(vec![blob_field("blob", true)]))
+                .unwrap();
+        let mut writer = BlobPreprocessor::new(
+            store,
+            Path::from("table/data"),
+            "output".into(),
+            &schema,
+            None,
+            false,
+            ExternalBlobMode::Reference,
+            Arc::new(ObjectStoreRegistry::default()),
+            ObjectStoreParams::default(),
+            None,
+        )
+        .unwrap();
+        let source = BlobWriteObject::Upload {
+            relative_path,
+            size: expected_size as u64,
+        };
+        let result = writer
+            .write_registered_blob(&source, &root, expected_size, usize::MAX, usize::MAX)
+            .await;
+        assert_eq!(cloud.head_requests.load(Ordering::Relaxed), 0);
+        assert_eq!(cloud.requested_ranges(), vec![0..actual_size as u64]);
+        if actual_size == expected_size {
+            let BlobDescriptor::Inline { data } = result.unwrap() else {
+                panic!("the fixture should be inlined");
+            };
+            assert_eq!(data, body);
+        } else {
+            let error = result.unwrap_err();
+            assert!(matches!(error.find_root(), Error::InvalidInput { .. }));
+            assert!(
+                error.to_string().contains("expected complete file"),
+                "{error}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn compaction_rewrites_empty_packed_blob_without_source_io() {
@@ -1537,6 +1607,51 @@ mod tests {
                 .value(0),
             b""
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ingest_blob_slice_above_4gib() {
+        let offset = 1u64 << 32;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().write_all_at(b"head", 0).unwrap();
+        file.as_file().write_all_at(b"tail", offset).unwrap();
+        let (store, path) = ObjectStore::from_uri(file.path().to_str().unwrap())
+            .await
+            .unwrap();
+        let source = BlobReaderSource {
+            reader: store.open(&path).await.unwrap(),
+            start: offset,
+            size: 4,
+            max_request_size: 3,
+        };
+        assert_eq!(source.read_all().await.unwrap().as_ref(), b"tail");
+
+        let dest = ObjectStore::memory();
+        let path = Path::from("payload");
+        let mut writer = BlobObjectWriter::try_new(dest.clone(), path.clone())
+            .await
+            .unwrap();
+        #[cfg(target_pointer_width = "32")]
+        {
+            let error = writer
+                .write_blob_from_reader(source.reader.as_ref(), 0..offset, 3)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }));
+            assert!(error.to_string().contains("destination size 4294967296"));
+        }
+        let range = writer
+            .write_blob_from_reader(
+                source.reader.as_ref(),
+                source.reader_range().unwrap(),
+                source.max_request_size,
+            )
+            .await
+            .unwrap();
+        assert_eq!((range.offset, range.size), (0, 4));
+        assert_eq!(writer.finish().await.unwrap(), 4);
+        assert_eq!(dest.read_one_all(&path).await.unwrap().as_ref(), b"tail");
     }
 
     #[tokio::test]

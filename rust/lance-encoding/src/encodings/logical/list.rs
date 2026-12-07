@@ -131,6 +131,57 @@ impl StructuralFieldScheduler for StructuralListScheduler {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct ReusableListScheduler {
+    child: Box<dyn crate::decoder::ReusableFieldScheduler>,
+}
+
+impl ReusableListScheduler {
+    pub(crate) fn new(child: Box<dyn crate::decoder::ReusableFieldScheduler>) -> Self {
+        Self { child }
+    }
+}
+
+impl StructuralFieldScheduler for ReusableListScheduler {
+    fn schedule_ranges<'a>(
+        &'a self,
+        ranges: &[Range<u64>],
+        filter: &FilterExpression,
+    ) -> Result<Box<dyn StructuralSchedulingJob + 'a>> {
+        let child = self.child.schedule_ranges(ranges, filter)?;
+        Ok(Box::new(StructuralListSchedulingJob::new(child)))
+    }
+
+    fn initialize<'a>(
+        &'a mut self,
+        requested_ranges: Option<&'a [Range<u64>]>,
+        filter: &'a FilterExpression,
+        context: &'a SchedulerContext,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.child.initialize(requested_ranges, filter, context)
+    }
+}
+
+impl crate::decoder::ReusableFieldScheduler for ReusableListScheduler {
+    fn try_pin_initialized(
+        &self,
+        requested_ranges: Option<&[Range<u64>]>,
+        pinned: &mut crate::decoder::PinnedPages,
+    ) -> bool {
+        self.child.try_pin_initialized(requested_ranges, pinned)
+    }
+
+    fn initialize_and_pin<'a>(
+        &'a self,
+        requested_ranges: Option<&'a [Range<u64>]>,
+        filter: &'a FilterExpression,
+        context: &'a SchedulerContext,
+    ) -> BoxFuture<'a, Result<crate::decoder::PinnedPages>> {
+        self.child
+            .initialize_and_pin(requested_ranges, filter, context)
+    }
+}
+
 /// Scheduling job for list data
 ///
 /// Scheduling is handled by the primitive encoder and nothing special
@@ -205,11 +256,48 @@ impl StructuralFieldDecoder for StructuralListDecoder {
         &self.data_type
     }
 
-    fn plan_decoded_bytes(&self, _rows_remaining: u64) -> lance_core::Result<[u64; 8]> {
-        Err(lance_core::Error::not_supported(
-            "plan_decoded_bytes is not yet supported for fields with repetition (list/repeated types)"
-                .to_string(),
-        ))
+    fn plan_decoded_bytes(&self, rows_remaining: u64) -> Result<[u64; 8]> {
+        let mut estimates = [0; 8];
+        for (bytes, candidate) in estimates
+            .iter_mut()
+            .zip(crate::decoder::CANDIDATE_BATCH_SIZES)
+        {
+            *bytes = self
+                .decoded_repeated_bytes(u64::from(candidate).min(rows_remaining))?
+                .bytes;
+        }
+        Ok(estimates)
+    }
+
+    fn decoded_repeated_bytes(
+        &self,
+        num_rows: u64,
+    ) -> Result<crate::decoder::RepeatedSizeEstimate> {
+        if num_rows == 0 {
+            return Ok(crate::decoder::RepeatedSizeEstimate::default());
+        }
+        let mut estimate = self.child.decoded_repeated_bytes(num_rows)?;
+        let offset_width = match self.data_type {
+            DataType::List(_) => 4,
+            DataType::LargeList(_) => 8,
+            _ => {
+                return Err(lance_core::Error::not_supported(
+                    "Expected List or LargeList",
+                ));
+            }
+        };
+        // Empty/null lists also need offsets. The chunk's level count bounds
+        // each nesting layer even when its length exceeds the leaf value count.
+        estimate.bytes = estimate
+            .max_items
+            .checked_add(1)
+            .and_then(|count| count.checked_mul(offset_width))
+            .and_then(|offsets| estimate.bytes.checked_add(offsets))
+            .and_then(|bytes| bytes.checked_add(estimate.max_items.div_ceil(8)))
+            .ok_or_else(|| {
+                lance_core::Error::not_supported("Repeated list offsets or validity overflowed u64")
+            })?;
+        Ok(estimate)
     }
 }
 
@@ -1564,6 +1652,96 @@ mod tests {
         check_round_trip_encoding_of_data(vec![list], &test_cases, HashMap::new()).await;
     }
 
+    fn boolean_fsl_items(dimension: i32, has_null_items: bool) -> ArrayRef {
+        let num_lists = 4;
+        let items = BooleanArray::from_iter(
+            (0..num_lists * dimension)
+                .map(|i| (!has_null_items || i % 5 != 0).then_some(i % 3 == 0)),
+        );
+        Arc::new(arrow_array::FixedSizeListArray::new(
+            Arc::new(Field::new("item", DataType::Boolean, true)),
+            dimension,
+            Arc::new(items),
+            None,
+        ))
+    }
+
+    /// A row too nested for mini-block falls back to full-zip. A list of booleans
+    /// that full-zip has to widen to a byte each only takes that path in 2.3, and
+    /// 2.1 and 2.2 return the same error as a requested full-zip page.
+    #[rstest]
+    #[case::partial_byte_rows(3, false)]
+    #[case::null_items(8, true)]
+    #[test_log::test(tokio::test)]
+    async fn test_nested_single_row_byte_wide_boolean_fsl(
+        #[case] dimension: i32,
+        #[case] has_null_items: bool,
+    ) {
+        use crate::encoder::{EncodingOptions, encode_batch};
+        use crate::testing::test_encoding_strategy;
+        use arrow_array::RecordBatch;
+
+        let list = unsplittable_nested_list(boolean_fsl_items(dimension, has_null_items), 70_000);
+        let batch = RecordBatch::try_new(
+            Arc::new(arrow_schema::Schema::new(vec![Field::new(
+                "lists",
+                list.data_type().clone(),
+                true,
+            )])),
+            vec![list.clone()],
+        )
+        .unwrap();
+        let schema =
+            Arc::new(lance_core::datatypes::Schema::try_from(batch.schema().as_ref()).unwrap());
+        for encoding in [TestEncoding::StructuralU16, TestEncoding::StructuralU32] {
+            let strategy = test_encoding_strategy(encoding);
+            let err = encode_batch(
+                &batch,
+                schema.clone(),
+                strategy.as_ref(),
+                &EncodingOptions::default(),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("write it with file version 2.3"),
+                "{encoding}: {err}"
+            );
+        }
+
+        // 2.3 writes it on its own, and also when full-zip is requested, which
+        // takes the same fallback check as 2.1 and 2.2.
+        let test_cases = TestCases::default()
+            .with_range(0..1)
+            .with_indices(vec![0])
+            .with_encoding(TestEncoding::StructuralSparse);
+        check_round_trip_encoding_of_data(vec![list.clone()], &test_cases, HashMap::new()).await;
+        check_round_trip_encoding_of_data(
+            vec![list],
+            &test_cases,
+            HashMap::from([(
+                STRUCTURAL_ENCODING_META_KEY.to_string(),
+                STRUCTURAL_ENCODING_FULLZIP.to_string(),
+            )]),
+        )
+        .await;
+    }
+
+    /// A null-free list of booleans whose rows fill whole bytes keeps the
+    /// bit-packed full-zip fallback in 2.1 and 2.2.
+    #[test_log::test(tokio::test)]
+    async fn test_nested_single_row_bit_packed_boolean_fsl_falls_back_to_fullzip() {
+        let list = unsplittable_nested_list(boolean_fsl_items(8, false), 70_000);
+        let pages = encode_v22_pages(list.clone()).await;
+        assert_has_fullzip_layout(&pages);
+
+        let test_cases = TestCases::default()
+            .with_range(0..1)
+            .with_indices(vec![0])
+            .with_structural_encodings();
+        check_round_trip_encoding_of_data(vec![list], &test_cases, HashMap::new()).await;
+    }
+
     /// Builds the HNSW-flush repro shape: a dense prefix where every row has
     /// `NEIGHBORS_PER_ROW` distinct values, followed by a long tail of empty
     /// lists. Mirrors `HNSW::schema()` `__neighbors` / `__dists` columns:
@@ -1643,53 +1821,26 @@ mod tests {
     }
 
     #[test]
-    fn test_plan_decoded_bytes_list_i32_not_supported() {
-        // Lists encode items using repetition levels so the number of decoded
-        // bytes depends on the per-row list lengths, which are not known at
-        // planning time without inspecting page data.  For this PR we
-        // explicitly reject the call rather than returning a wrong estimate.
-        use crate::encodings::logical::primitive::StructuralPrimitiveFieldDecoder;
-        use arrow_array::builder::{Int32Builder, ListBuilder};
-        use arrow_schema::Field;
-
-        // Build a List<i32> array where every row has a random (variable) length
-        // to illustrate the case we cannot plan for.
-        let mut builder = ListBuilder::new(Int32Builder::new());
-        let lengths = [0usize, 3, 1, 7, 2, 0, 5];
-        let mut value = 0i32;
-        for &len in &lengths {
-            for _ in 0..len {
-                builder.values().append_value(value);
-                value += 1;
-            }
-            builder.append(true);
-        }
-        let _list_array = builder.finish(); // variable-length rows confirmed
-
-        // Construct the decoder tree directly (no pages needed for this check).
+    fn test_plan_decoded_bytes_list_requires_loaded_pages() {
         let item_field = Arc::new(Field::new("item", DataType::Int32, true));
-        let list_type = DataType::List(item_field.clone());
-
-        let child = Box::new(StructuralPrimitiveFieldDecoder::new(&item_field, false));
-        let decoder = super::StructuralListDecoder::new(child, list_type);
-
-        let err = decoder
-            .plan_decoded_bytes(lengths.len() as u64)
-            .unwrap_err();
-        assert!(
-            matches!(err, lance_core::Error::NotSupported { .. }),
-            "expected NotSupported, got: {err:?}"
+        let child = Box::new(
+            crate::encodings::logical::primitive::StructuralPrimitiveFieldDecoder::new(
+                &item_field,
+                false,
+            ),
         );
-        assert!(
-            err.to_string().contains("repetition"),
-            "error should mention repetition, got: {err}"
-        );
+        let decoder = super::StructuralListDecoder::new(child, DataType::List(item_field));
+        assert_eq!(decoder.plan_decoded_bytes(0).unwrap(), [0; 8]);
+        let err = decoder.plan_decoded_bytes(7).unwrap_err();
+        assert!(matches!(err, lance_core::Error::NotSupported { .. }));
+        assert!(err.to_string().contains("queued pages"));
     }
 
     #[derive(Debug)]
     struct RowLimitedStructuralDecoder {
         data_type: DataType,
         row_limit: u64,
+        estimate: crate::decoder::RepeatedSizeEstimate,
     }
 
     #[derive(Debug)]
@@ -1720,9 +1871,30 @@ mod tests {
             Ok(Box::new(UnusedStructuralDecodeTask))
         }
 
+        fn decoded_repeated_bytes(&self, _: u64) -> Result<crate::decoder::RepeatedSizeEstimate> {
+            Ok(self.estimate)
+        }
+
         fn data_type(&self) -> &DataType {
             &self.data_type
         }
+    }
+
+    #[rstest]
+    #[case::offset_count(u64::MAX, 0)]
+    #[case::offset_bytes(u64::MAX / 4, 0)]
+    #[case::child_bytes(0, u64::MAX)]
+    #[case::validity(8, u64::MAX - 36)]
+    fn test_plan_decoded_bytes_list_overflow(#[case] max_items: u64, #[case] bytes: u64) {
+        let child = Box::new(RowLimitedStructuralDecoder {
+            data_type: DataType::Int32,
+            row_limit: 1,
+            estimate: crate::decoder::RepeatedSizeEstimate { bytes, max_items },
+        });
+        let decoder = super::StructuralListDecoder::new(child, make_list_type(DataType::Int32));
+        let err = decoder.plan_decoded_bytes(1).unwrap_err();
+        assert!(matches!(err, lance_core::Error::NotSupported { .. }));
+        assert!(err.to_string().contains("overflowed u64"));
     }
 
     #[test]
@@ -1732,6 +1904,7 @@ mod tests {
         let child = Box::new(RowLimitedStructuralDecoder {
             data_type: item_type,
             row_limit: 128,
+            estimate: Default::default(),
         });
         let decoder = super::StructuralListDecoder::new(child, list_type);
 

@@ -150,25 +150,6 @@ impl<'a> SegmentMerge<'a> {
         Ok(coverage)
     }
 
-    /// Union of the sources' live and retired coverage.
-    pub(in crate::index) fn coverage_union(
-        &self,
-        dataset: &Dataset,
-    ) -> Result<(RoaringBitmap, RoaringBitmap)> {
-        for segment in &self.segments {
-            if segment.fragment_bitmap.is_none() {
-                return Err(Error::invalid_input(format!(
-                    "CreateIndex: segment {} is missing fragment coverage",
-                    segment.uuid
-                )));
-            }
-        }
-        Ok(crate::index::append::split_segment_coverage(
-            dataset,
-            self.segments.iter().copied(),
-        ))
-    }
-
     pub(in crate::index) fn new_store(&self, dataset: &Dataset) -> Result<(Uuid, LanceIndexStore)> {
         let uuid = Uuid::new_v4();
         let store = LanceIndexStore::from_dataset_for_new(dataset, &uuid)?;
@@ -201,6 +182,27 @@ impl<'a> SegmentMerge<'a> {
             metadata: Default::default(),
         }
     }
+}
+
+/// The live fragments of each segment's coverage, the zones a merge keeps.
+pub(in crate::index) fn effective_coverage(
+    dataset: &Dataset,
+    segments: &[&IndexMetadata],
+) -> Result<Vec<RoaringBitmap>> {
+    let dataset_fragments = dataset.table_state.fragment_bitmap.as_ref();
+    segments
+        .iter()
+        .map(|segment| {
+            segment
+                .effective_fragment_bitmap(dataset_fragments)
+                .ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "CreateIndex: segment {} is missing fragment coverage",
+                        segment.uuid
+                    ))
+                })
+        })
+        .collect()
 }
 
 /// Open one source segment of a merge, without assuming a concrete type.

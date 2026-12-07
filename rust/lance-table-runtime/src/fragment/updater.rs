@@ -891,7 +891,11 @@ impl DeletionRestorer {
 }
 
 impl FileFragment {
+    /// Reads the fragment with `read_config`, of which callers set only
+    /// `scan_scheduler`, `base_schedulers`, `reader_priority` and
+    /// `file_reader_options`: the row id and row address flags follow `columns`.
     #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
     pub async fn updater_with_version<T: AsRef<str>>(
         &self,
         columns: Option<&[T]>,
@@ -900,6 +904,7 @@ impl FileFragment {
         blob_handling: Option<BlobHandling>,
         write_version: ConcreteFileVersion,
         default_batch_size: impl FnOnce() -> usize,
+        read_config: FragReadConfig,
     ) -> Result<Updater> {
         let mut schema = self.schema().clone();
 
@@ -932,7 +937,7 @@ impl FileFragment {
 
         let reader = self.open(
             &schema,
-            FragReadConfig::default()
+            read_config
                 .with_row_address(with_row_addr)
                 .with_row_id(with_row_id),
         );
@@ -967,7 +972,7 @@ mod tests {
     use arrow_buffer::{NullBuffer, OffsetBuffer};
     use arrow_schema::{DataType, Field, Fields, Schema};
     use lance_arrow::json::{
-        ARROW_JSON_EXT_NAME, JSON_EXT_NAME, convert_json_columns, decode_json, encode_json,
+        ARROW_JSON_EXT_NAME, JSON_EXT_NAME, convert_json_columns, encode_json, try_decode_json,
     };
     use lance_arrow::{ARROW_EXT_NAME_KEY, BLOB_V2_EXT_NAME};
     use lance_core::datatypes::Schema as LanceSchema;
@@ -2449,8 +2454,11 @@ mod tests {
                 .clone()
         };
         let values = encoded.as_binary::<i64>();
-        assert_eq!(decode_json(values.value(0)), r#"{"name":"Alice"}"#);
-        assert_eq!(decode_json(values.value(1)), "null");
+        assert_eq!(
+            try_decode_json(values.value(0)).unwrap(),
+            r#"{"name":"Alice"}"#
+        );
+        assert_eq!(try_decode_json(values.value(1)).unwrap(), "null");
     }
 
     #[rstest]
@@ -2515,7 +2523,10 @@ mod tests {
         let with_blanks = add_blanks(batch, &[1], ANY_VERSION, None).unwrap();
         let converted = convert_json_columns(&with_blanks).unwrap();
         let json = converted.column(0).as_struct().column(0).as_binary::<i64>();
-        assert_eq!(decode_json(json.value(0)), r#"{"name":"Alice"}"#);
-        assert_eq!(decode_json(json.value(1)), "null");
+        assert_eq!(
+            try_decode_json(json.value(0)).unwrap(),
+            r#"{"name":"Alice"}"#
+        );
+        assert_eq!(try_decode_json(json.value(1)).unwrap(), "null");
     }
 }

@@ -272,6 +272,10 @@ def _filter_context_provider_properties(properties: Dict[str, str]) -> Dict[str,
     return {k: v for k, v in properties.items() if not k.startswith(prefix)}
 
 
+def _rebuild_namespace(cls, properties, context_provider):
+    return cls(context_provider=context_provider, **properties)
+
+
 class DirectoryNamespace(LanceNamespace):
     """Directory-based Lance Namespace implementation backed by Rust.
 
@@ -381,6 +385,7 @@ class DirectoryNamespace(LanceNamespace):
     def __init__(self, session=None, context_provider=None, **properties):
         # Convert all values to strings as expected by Rust from_properties
         str_properties = {str(k): str(v) for k, v in properties.items()}
+        self._pickle_args = (str_properties, context_provider)
 
         # Create context provider from properties if configured
         if context_provider is None:
@@ -397,6 +402,11 @@ class DirectoryNamespace(LanceNamespace):
     def namespace_id(self) -> str:
         """Return a human-readable unique identifier for this namespace instance."""
         return self._inner.namespace_id()
+
+    def __reduce__(self):
+        # The Rust handle cannot be pickled, so rebuild from the constructor
+        # arguments. The session is not carried; the new process starts its own.
+        return _rebuild_namespace, (type(self), *self._pickle_args)
 
     def __repr__(self) -> str:
         return f"DirectoryNamespace({self._inner.namespace_id()})"
@@ -988,6 +998,7 @@ class RestNamespace(LanceNamespace):
             )
         # Convert all values to strings as expected by Rust from_properties
         str_properties = {str(k): str(v) for k, v in properties.items()}
+        self._pickle_args = (str_properties, context_provider)
 
         # Create context provider from properties if configured
         if context_provider is None:
@@ -1004,6 +1015,9 @@ class RestNamespace(LanceNamespace):
     def namespace_id(self) -> str:
         """Return a human-readable unique identifier for this namespace instance."""
         return self._inner.namespace_id()
+
+    def __reduce__(self):
+        return _rebuild_namespace, (type(self), *self._pickle_args)
 
     def __repr__(self) -> str:
         return f"RestNamespace({self._inner.namespace_id()})"

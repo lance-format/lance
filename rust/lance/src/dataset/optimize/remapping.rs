@@ -4,6 +4,8 @@
 //! Utilities for remapping row ids. Necessary before stable row ids.
 //!
 
+use crate::index::field_dependencies::input_field_ids;
+
 use crate::Result;
 use crate::dataset::transaction::{Operation, Transaction};
 use crate::index::DatasetIndexExt;
@@ -27,6 +29,7 @@ use lance_index::scalar::{
 use lance_table::format::Fragment;
 use lance_table::format::IndexMetadata;
 use lance_table::format::overlay::staleness::remove_overlay_stale_frags;
+#[cfg(test)]
 use lance_table::io::manifest::read_manifest_indexes;
 use lance_table::system_index::frag_reuse::ledger::{FragReuseLedger, Mapping};
 use roaring::RoaringBitmap;
@@ -98,19 +101,17 @@ async fn remap_index(dataset: &mut Dataset, index_id: &Uuid) -> Result<()> {
     // this baseline; we compose all reuse versions into a single remap so the
     // index file is rebuilt and committed exactly once, rather than once per
     // version (the reuse index can accumulate many versions before remap runs).
-    let curr_index_meta = read_manifest_indexes(
-        &dataset.table_state.object_store,
-        &dataset.table_state.manifest_location,
-        &dataset.manifest,
-    )
-    .await?
-    .into_iter()
-    .find(|idx| idx.uuid == *index_id)
-    .ok_or_else(|| {
-        Error::index(format!(
-            "index {index_id} not found in manifest; it may have been concurrently dropped"
-        ))
-    })?;
+    let curr_index_meta = dataset
+        .table_state
+        .read_index_metadata(&dataset.manifest)
+        .await?
+        .into_iter()
+        .find(|idx| idx.uuid == *index_id)
+        .ok_or_else(|| {
+            Error::index(format!(
+                "index {index_id} not found in manifest; it may have been concurrently dropped"
+            ))
+        })?;
 
     // Compose the coverage (fragment bitmap) remap across every reuse version in
     // one pass. Chaining is automatic: a version inserts its new fragments,
@@ -724,12 +725,10 @@ fn known_fragment_rows(dataset: &Dataset, ledger: &FragReuseLedger) -> HashMap<u
 async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()> {
     // Stored metadata: the segment's provenance bitmap and the entry, never
     // the query-rewritten listing `load_indices` produces on tagged tables.
-    let stored = read_manifest_indexes(
-        &dataset.table_state.object_store,
-        &dataset.table_state.manifest_location,
-        &dataset.manifest,
-    )
-    .await?;
+    let stored = dataset
+        .table_state
+        .read_index_metadata(&dataset.manifest)
+        .await?;
     let entry = stored
         .iter()
         .find(|idx| idx.name == FRAG_REUSE_INDEX_NAME)
@@ -1041,7 +1040,7 @@ pub async fn remap_column_index(
         // The real question is "does this index belong to this column",
         // i.e. its one keyed field is `field.id`. Carried fields are
         // irrelevant here, same as in `index::remap::remap_index`.
-        if index.keyed_field() != Some(field.id) {
+        if input_field_ids(index)?.as_ref() != [field.id] {
             return Err(Error::index(format!(
                 "Index name {} already exists with fields {:?} (carried fields {:?}); \
                  expected a single keyed field {}",
@@ -2717,8 +2716,8 @@ mod tests {
             assert_eq!(stored_index(&dataset, "vector_idx").await.uuid, legacy.uuid);
         }
 
-        /// A merged segment keeps its sources' provenance while its pages hold
-        /// the addresses the translating loader produced. Remapping it across
+        /// A merged segment commits its live coverage and its pages hold the
+        /// addresses the translating loader produced. Remapping it across
         /// a later rewrite must admit those intermediate addresses into the
         /// hops: stable partition, index merge with new data, compaction of
         /// the partition's destinations, remap. The remapped file holds the
@@ -2746,8 +2745,8 @@ mod tests {
             assert_eq!(appended.len(), 2);
             assert_eq!(
                 merged.fragment_bitmap.as_ref().unwrap(),
-                &RoaringBitmap::from_iter([0u32, 1].into_iter().chain(appended.iter().copied())),
-                "the merge keeps the sources' provenance"
+                &RoaringBitmap::from_iter([10u32, 11].into_iter().chain(appended.iter().copied())),
+                "the merge commits its live coverage"
             );
             assert_eq!(
                 segment_fragments_for(&dataset, 3).await,

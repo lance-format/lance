@@ -8,6 +8,16 @@ folder contains a `datagen.py` script that generates one or more lance datasets.
 
 ## List of datasets
 
+* `v15.0.0/json_text/json_text.lance`: A table written by Lance 15.0.0 whose
+  `lance.json` column holds the JSON documents themselves instead of the JSONB
+  encoding. `@lancedb/lancedb` 0.42.1, which embeds Lance 15.0.0, writes this
+  shape. A reader must return the documents and still reject bytes that are not
+  JSON. `datagen.py` regenerates it with pylance 15.0.0.
+
+* `v14.0.3/blobs/promoted_lists.lance`: A 2.2 table created by promoting
+  legacy Blob items inside `List` and `LargeList`. Its manifest retains the
+  original list tags alongside the promoted Blob v2 items.
+
 * `v14.0.2/stable_row_id_*.lance`: Seven datasets written by Lance 14.0.2 with
   stable row IDs enabled. They cover a contiguous `Range`, sparse
   `RangeWithHoles`, dense `RangeWithBitmap`, `SortedArray` with both 16-bit and

@@ -145,6 +145,29 @@ __all__ = [
 ]
 
 
+def _latest_version_before(ds, ts_cutoff, is_aware):
+    """Return the newest version whose timestamp is earlier than the cutoff.
+
+    A recent cutoff is answered from the newest page of versions. On a miss the
+    whole history is listed once; continuing by offset would skip the answer if
+    cleanup removed versions between two calls. The largest matching version is
+    returned whatever the order of the timestamps.
+    """
+
+    def older(version):
+        # Version timestamps are naive local times. An aware cutoff is compared
+        # as an instant, which their fold keeps exact even in a repeated hour.
+        ts = version["timestamp"].astimezone() if is_aware else version["timestamp"]
+        return ts < ts_cutoff
+
+    page_size = 16
+    newest = ds.versions(limit=page_size, descending=True)
+    matches = [v["version"] for v in newest if older(v)]
+    if not matches and len(newest) == page_size:
+        matches = [v["version"] for v in ds.versions() if older(v)]
+    return max(matches, default=None)
+
+
 def dataset(
     uri: Optional[Union[str, Path]] = None,
     version: Optional[int | str] = None,
@@ -339,18 +362,7 @@ def dataset(
         # A tzinfo whose utcoffset() is None does not make the cutoff aware:
         # Python still compares such datetimes as naive local times.
         is_aware = ts_cutoff.utcoffset() is not None
-        ver_cutoff = max(
-            [
-                v["version"]
-                for v in ds.versions()
-                # Version timestamps are naive local times. An aware cutoff is
-                # compared as an instant, which their fold keeps exact even in a
-                # repeated local hour.
-                if (v["timestamp"].astimezone() if is_aware else v["timestamp"])
-                < ts_cutoff
-            ],
-            default=None,
-        )
+        ver_cutoff = _latest_version_before(ds, ts_cutoff, is_aware)
         if ver_cutoff is None:
             raise ValueError(
                 f"{ts_cutoff} is earlier than the first version of this dataset"
@@ -363,6 +375,8 @@ def dataset(
                 commit_lock=commit_lock,
                 index_cache_size=index_cache_size,
                 storage_options=storage_options,
+                # The first open already consumed any scope iterators.
+                default_scan_options=ds._default_scan_options,
                 metadata_cache_size_bytes=metadata_cache_size_bytes,
                 index_cache_size_bytes=index_cache_size_bytes,
                 read_params=read_params,
