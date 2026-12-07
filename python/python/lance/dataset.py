@@ -148,10 +148,13 @@ def _resolve_blob_selection(
         raise ValueError("Exactly one of ids, indices, or addresses must be specified")
 
     if ids is not None:
+        _check_take_indices(ids, "ids")
         return "ids", ids
     if addresses is not None:
+        _check_take_indices(addresses, "addresses")
         return "addresses", addresses
     if indices is not None:
+        _check_take_indices(indices)
         return "indices", indices
     raise ValueError("Either ids, addresses, or indices must be specified")
 
@@ -1886,6 +1889,8 @@ class LanceDataset(pa.dataset.Dataset):
 
     def get_fragment(self, fragment_id: int) -> Optional[LanceFragment]:
         """Get the fragment with fragment id."""
+        if fragment_id < 0:
+            raise ValueError(f"fragment_id must be non-negative, got {fragment_id}")
         snapshot = copy.copy(self)
         raw_fragment = snapshot._ds.get_fragment(fragment_id)
         if raw_fragment is None:

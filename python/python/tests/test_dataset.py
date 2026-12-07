@@ -2730,6 +2730,13 @@ def test_lance_dataset_size_checks(tmp_path: Path, param):
             lance.LanceDataset(tmp_path, **{param: value})
 
 
+def test_get_fragment_negative_id(tmp_path: Path):
+    dataset = lance.write_dataset(pa.table({"a": range(10)}), tmp_path)
+    assert dataset.get_fragment(100) is None
+    with pytest.raises(ValueError, match="fragment_id must be non-negative, got -1"):
+        dataset.get_fragment(-1)
+
+
 def test_fragment_ids(tmp_path: Path):
     lance.write_dataset(pa.table({"a": range(10)}), tmp_path, max_rows_per_file=2)
     dataset = lance.dataset(tmp_path)
