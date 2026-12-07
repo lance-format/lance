@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::DateTime;
+use futures::TryStreamExt;
 use lance_core::utils::backoff::SlotBackoff;
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
@@ -20,8 +21,9 @@ use lance_table::io::commit::{
 };
 use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
 use lance_table::transaction::{
-    FragReuseUpdate, Operation, PreparedIndices, Transaction, canonicalize_non_reusable_field_ids,
-    has_writer_placed_lineage, validate_non_reusable_field_id_transition, validate_operation,
+    FragReuseUpdate, Operation, PreparedIndices, Transaction, UpdateMode,
+    canonicalize_non_reusable_field_ids, has_writer_placed_lineage,
+    validate_non_reusable_field_id_transition, validate_operation,
 };
 use prost::Message;
 use uuid::Uuid;
@@ -29,6 +31,7 @@ use uuid::Uuid;
 use crate::Table;
 use crate::caches::{IndexMetadataKey, ManifestTransactionKey};
 use crate::frag_reuse::history::{ReadSnapshot, validate_frag_reuse_history};
+use crate::io::deletion::read_table_deletion_file;
 use crate::rowids::load_spilled_row_lineage;
 
 use super::conflict_resolver::{self, AppendIdempotencyKey, TransactionRebase};
@@ -43,6 +46,76 @@ use super::transactions::{TransactionReadSource, load_and_sort_new_transactions_
 use super::{CommitHooks, CommitIndexHook, CommitLifecycleHook};
 
 const MANIFEST_COMMIT_LOG_TARGET: &str = "lance::manifest_commit";
+
+/// Validate staged write metadata and check mixed updates against existing deletion masks.
+pub(super) async fn validate_attempt_operation(table: &Table, operation: &Operation) -> Result<()> {
+    validate_operation(Some(&table.manifest), operation)?;
+    let Operation::Update {
+        update_mode: Some(UpdateMode::Mixed(patches)),
+        updated_fragments,
+        updated_fragment_offsets,
+        ..
+    } = operation
+    else {
+        return Ok(());
+    };
+    let view = &table.view();
+    // Known counts avoid reading a first deletion file solely to establish growth.
+    // Deleted rows cannot be patched, or revived by replacing a row-move mask.
+    futures::stream::iter(updated_fragments.iter().map(Ok))
+        .try_for_each_concurrent(
+            table.state.object_store.io_parallelism(),
+            |fragment| async move {
+                let id = fragment.id;
+                let old = view
+                    .find_fragment(id)
+                    .and_then(|f| f.deletion_file.as_ref());
+                if patches.contains_key(&id) {
+                    if let Some(old) = old
+                        && let Some(offsets) =
+                            updated_fragment_offsets.as_ref().and_then(|m| m.0.get(&id))
+                    {
+                        let deleted = read_table_deletion_file(table, id, old).await?;
+                        if deleted.iter().any(|offset| offsets.contains(offset)) {
+                            return Err(Error::invalid_input(format!(
+                                "MixedUpdate patch includes deleted rows in fragment {id}"
+                            )));
+                        }
+                    }
+                } else {
+                    let new = fragment.deletion_file.as_ref().ok_or_else(|| {
+                        Error::invalid_input(format!(
+                            "MixedUpdate moved source {id} has no deletion file"
+                        ))
+                    })?;
+                    if old.is_none() && new.num_deleted_rows.is_some_and(|n| n > 0) {
+                        return Ok(());
+                    }
+                    let (before, after) = futures::try_join!(
+                        async {
+                            match old {
+                                Some(old) => read_table_deletion_file(table, id, old).await,
+                                None => Ok(Arc::default()),
+                            }
+                        },
+                        read_table_deletion_file(table, id, new),
+                    )?;
+                    if fragment
+                        .physical_rows
+                        .is_some_and(|rows| after.iter().any(|offset| offset as usize >= rows))
+                        || before.len() >= after.len()
+                        || before.iter().any(|offset| !after.contains(offset))
+                    {
+                        return Err(Error::invalid_input(format!(
+                            "MixedUpdate moved source {id} must extend the previous deletion mask"
+                        )));
+                    }
+                }
+                Ok(())
+            },
+        )
+        .await
+}
 
 /// The build config for one commit attempt against `dataset`'s current manifest.
 ///
@@ -525,7 +598,7 @@ async fn check_commit_window<'a>(
     original_dataset: &Table,
     dataset: &Table,
     read_version_dataset: &Table,
-    read_version: u64,
+    submitted: &Transaction,
     transaction: Transaction,
     affected_rows: Option<&'a RowAddrTreeMap>,
     inserted_row_count: Option<u64>,
@@ -548,6 +621,12 @@ async fn check_commit_window<'a>(
     // Use small amount of backoff to handle transactions that all
     // started at exact same time better.
 
+    let affected_rows = if other_transactions.is_empty() {
+        affected_rows
+    } else {
+        conflict_resolver::verified_mixed_rows(read_version_dataset, submitted, affected_rows)
+            .await?
+    };
     let mut rebase = TransactionRebase::for_commit_attempt(
         original_dataset,
         transaction,
@@ -589,7 +668,7 @@ async fn check_commit_window<'a>(
     )?;
     // A retry's window starts after its previous attempt, so it would
     // miss the moves recorded there; not tracking only costs coverage.
-    if checked_since == read_version && missing.is_empty() {
+    if checked_since == submitted.read_version && missing.is_empty() {
         rebase.track_moved_files();
     }
     // A cleaned-up version may have replaced a key field; an identity
@@ -644,7 +723,7 @@ pub async fn check_versions_since_read(
         dataset,
         dataset,
         dataset,
-        transaction.read_version,
+        transaction,
         transaction.clone(),
         None,
         None,
@@ -864,7 +943,7 @@ async fn commit_transaction_inner(
                 &original_dataset,
                 &dataset,
                 &read_version_dataset,
-                read_version,
+                submitted_transaction,
                 transaction,
                 affected_rows,
                 inserted_row_count,
@@ -923,7 +1002,8 @@ async fn commit_transaction_inner(
             &mut attempt_transaction.operation,
             Some(read_version_dataset.schema()),
         )?;
-        validate_operation(Some(&dataset.manifest), &attempt_transaction.operation)?;
+
+        validate_attempt_operation(&dataset, &attempt_transaction.operation).await?;
 
         // Recomputed every attempt: the rebase above may have rewritten the
         // transaction.

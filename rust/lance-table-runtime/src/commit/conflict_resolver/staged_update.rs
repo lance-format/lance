@@ -54,7 +54,114 @@ pub(super) fn needs_row_history(
         ))
 }
 
+/// A distributed worker can return a physical address hint separately from the
+/// transaction. Use it for conflict resolution only if it describes exactly
+/// the rows deleted by the row arm at the writer's read version.
+pub(in crate::commit) async fn verified_mixed_rows<'a>(
+    read: &Table,
+    transaction: &Transaction,
+    affected: Option<&'a RowAddrTreeMap>,
+) -> Result<Option<&'a RowAddrTreeMap>> {
+    let (
+        Some(hint),
+        Operation::Update {
+            update_mode: Some(UpdateMode::Mixed(patches)),
+            updated_fragments,
+            removed_fragment_ids,
+            ..
+        },
+    ) = (affected, &transaction.operation)
+    else {
+        return Ok(affected);
+    };
+    let sources: Vec<_> = updated_fragments
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| !patches.contains_key(&f.id))
+        .map(|(index, f)| (f.id, Some(index)))
+        .chain(removed_fragment_ids.iter().map(|&id| (id, None)))
+        .collect();
+    if hint.iter().count() != sources.len() {
+        return Ok(None);
+    }
+    let view = read.view();
+    let matches = futures::stream::iter(sources)
+        .map(|(id, written)| {
+            let original = view.find_fragment(id);
+            async move {
+                let (Some(original), Some(offsets)) =
+                    (original, hint.get_fragment_bitmap(id as u32))
+                else {
+                    return Ok::<_, Error>(false);
+                };
+                let Some(size) = original.physical_rows else {
+                    return Ok(false);
+                };
+                if offsets.is_empty() || offsets.max().is_none_or(|last| last as usize >= size) {
+                    return Ok(false);
+                }
+                let before = match &original.deletion_file {
+                    Some(mask) => read_table_deletion_file(read, id, mask).await?,
+                    None => Arc::new(DeletionVector::NoDeletions),
+                };
+                if offsets.iter().any(|offset| before.contains(offset)) {
+                    return Ok(false);
+                }
+                let Some(index) = written else {
+                    return Ok(before.len() + offsets.len() as usize == size);
+                };
+                let written = &updated_fragments[index];
+                let Some(mask) = written.deletion_file.as_ref() else {
+                    return Ok(false);
+                };
+                if !same_row_layout(original, written) {
+                    return Ok(false);
+                }
+                let after = read_table_deletion_file(read, id, mask).await?;
+                Ok(after.len() == before.len() + offsets.len() as usize
+                    && offsets.iter().all(|offset| after.contains(offset))
+                    && before.iter().all(|offset| after.contains(offset)))
+            }
+        })
+        .buffer_unordered(read.state.object_store.io_parallelism())
+        .try_all(std::future::ready)
+        .await?;
+    Ok(matches.then_some(hint))
+}
+
 impl TransactionRebase<'_> {
+    /// A row move changes only the deletion mask of each retained source.
+    /// Preserve a concurrent overlay's row versions and any new lineage file.
+    pub(super) fn refresh_row_sources(&mut self, latest: &Table) {
+        if self.transaction.read_version == latest.version_id() {
+            return;
+        }
+        let Operation::Update {
+            update_mode: Some(mode @ (UpdateMode::RewriteRows | UpdateMode::Mixed(_))),
+            updated_fragments,
+            ..
+        } = &mut self.transaction.operation
+        else {
+            return;
+        };
+        let view = latest.view();
+        for written in updated_fragments {
+            if mode.patch_fields(written.id, &[]).is_some() {
+                continue;
+            }
+            if let (Some((original, _)), Some(current)) = (
+                self.initial_fragments.get(&written.id),
+                view.find_fragment(written.id),
+            ) && original.deletion_file != written.deletion_file
+                && same_row_layout(original, written)
+            {
+                let deletions = written.deletion_file.take();
+                written.clone_from(current);
+                written.deletion_file = deletions;
+            }
+        }
+    }
+
     pub(super) fn writes_key_fields(&self, fields: &[u32], keys: &KeyExistenceFilter) -> bool {
         !fields.is_empty()
             && self.row_history.as_ref().is_none_or(|history| {
@@ -68,7 +175,7 @@ impl TransactionRebase<'_> {
     /// fragments still refer to the data the writer read.
     pub(super) fn validate_row_rewrite(&mut self, inserted_row_count: Option<u64>) {
         let Operation::Update {
-            update_mode: Some(UpdateMode::RewriteRows) | None,
+            update_mode: mode @ (Some(UpdateMode::RewriteRows | UpdateMode::Mixed(_)) | None),
             updated_fragments,
             inserted_rows_filter,
             ..
@@ -82,11 +189,12 @@ impl TransactionRebase<'_> {
         let untracked_inserts = inserted_rows_filter.is_none() && inserted_row_count != Some(0);
         if self.affected_rows.is_some()
             && (untracked_inserts
-                || !updated_fragments.iter().all(|written| {
-                    self.initial_fragments
-                        .get(&written.id)
-                        .is_some_and(|(read, _)| same_row_layout(read, written))
-                }))
+                || (!matches!(mode, Some(UpdateMode::Mixed(_)))
+                    && !updated_fragments.iter().all(|written| {
+                        self.initial_fragments
+                            .get(&written.id)
+                            .is_some_and(|(read, _)| same_row_layout(read, written))
+                    })))
         {
             self.affected_rows = None;
         }
@@ -290,6 +398,39 @@ impl TransactionRebase<'_> {
     /// fragment removal. Recompute those removals when the fragment changed
     /// again, preserving every removal requested by the original writer.
     pub(in crate::commit) fn recheck_fragment_removals(&mut self, submitted: &Transaction) {
+        if let (
+            Operation::Update {
+                update_mode: Some(UpdateMode::Mixed(_)),
+                updated_fragments,
+                removed_fragment_ids,
+                ..
+            },
+            Operation::Update {
+                updated_fragments: submitted_sources,
+                removed_fragment_ids: original,
+                ..
+            },
+        ) = (&mut self.transaction.operation, &submitted.operation)
+            && removed_fragment_ids.len() > original.len()
+        {
+            let original: HashSet<_> = original.iter().copied().collect();
+            let mut demoted = HashSet::new();
+            removed_fragment_ids.retain(|id| {
+                let restore = !original.contains(id)
+                    && matches!(self.initial_fragments.get(id), Some((_, true)));
+                if restore {
+                    demoted.insert(*id);
+                }
+                !restore
+            });
+            updated_fragments.extend(
+                submitted_sources
+                    .iter()
+                    .filter(|f| demoted.contains(&f.id))
+                    .cloned(),
+            );
+            return;
+        }
         let ((
             Operation::Update {
                 removed_fragment_ids: attempt,
@@ -336,14 +477,18 @@ fn changes_key_domain(
         Operation::Update {
             fields_modified,
             inserted_rows_filter: Some(other),
+            update_mode,
             new_fragments,
             ..
-        } => Ok(fields_modified
-            .iter()
-            .any(|&field| affects_key(&(field as i32)))
-            || (inserted_row_count != Some(0)
-                && !new_fragments.is_empty()
-                && !key_filters_cover_inserts(read, filter, other))),
+        } => Ok(
+            matches!(update_mode, Some(UpdateMode::Mixed(patches)) if patches.values().flatten().any(|&field| affects_key(&(field as i32))))
+                || fields_modified
+                    .iter()
+                    .any(|&field| affects_key(&(field as i32)))
+                || (inserted_row_count != Some(0)
+                    && !new_fragments.is_empty()
+                    && !key_filters_cover_inserts(read, filter, other)),
+        ),
         Operation::DataOverlay { groups } => {
             for overlay in groups.iter().flat_map(|group| &group.overlays) {
                 for (pos, field) in overlay.data_file.fields.iter().enumerate() {

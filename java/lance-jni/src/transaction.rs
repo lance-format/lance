@@ -300,6 +300,7 @@ impl IntoJava for &UpdateMode {
         let name = match self {
             UpdateMode::RewriteRows => "RewriteRows",
             UpdateMode::RewriteColumns => "RewriteColumns",
+            UpdateMode::Mixed(_) => "Mixed",
         };
         let update_mode_type_class = "org/lance/operation/Update$UpdateMode";
         env.get_static_field(
@@ -793,20 +794,49 @@ impl FromJObjectWithEnv<DataReplacementGroup> for JObject<'_> {
     }
 }
 
-impl FromJObjectWithEnv<UpdateMode> for JObject<'_> {
-    fn extract_object(&self, env: &mut JNIEnv<'_>) -> Result<UpdateMode> {
-        let s = env
-            .call_method(self, "toString", "()Ljava/lang/String;", &[])?
-            .l()?;
-        let s: String = env.get_string(&JString::from(s))?.into();
-        let t = match s.as_str() {
-            "RewriteRows" => UpdateMode::RewriteRows,
-            "RewriteColumns" => UpdateMode::RewriteColumns,
-            _ => {
-                return Err(Error::input_error(format!("Unknown UpdateMode value: {s}")));
-            }
+fn import_update_mode(
+    env: &mut JNIEnv<'_>,
+    mode: &JObject<'_>,
+    operation: &JObject<'_>,
+) -> Result<UpdateMode> {
+    let name = env
+        .call_method(mode, "name", "()Ljava/lang/String;", &[])?
+        .l()?;
+    let name: String = env.get_string(&JString::from(name))?.into();
+    let fields = env
+        .call_method(operation, "getPatchFields", "()Ljava/util/Map;", &[])?
+        .l()?;
+    let fields = JMap::from_env(env, &fields)?;
+    let mut entries = fields.iter(env)?;
+    let mut patches = HashMap::new();
+    while let Some(entry) = env.with_local_frame(16, |env| -> Result<Option<_>> {
+        let Some((id, values)) = entries.next(env)? else {
+            return Ok(None);
         };
-        Ok(t)
+        let id = nonnegative_jlong_to_u64(
+            "update.patchFields.fragmentId",
+            env.call_method(&id, "longValue", "()J", &[])?.j()?,
+        )?;
+        let values = crate::traits::import_vec_to_rust(env, &values, |env, field| {
+            let value = env.call_method(field, "longValue", "()J", &[])?.j()?;
+            u32::try_from(value).map_err(|_| {
+                Error::input_error(format!(
+                    "update.patchFields[{id}] field ID {value} is outside the unsigned 32-bit range"
+                ))
+            })
+        })?;
+        Ok(Some((id, values)))
+    })? {
+        patches.insert(entry.0, entry.1);
+    }
+    match name.as_str() {
+        "Mixed" => Ok(UpdateMode::Mixed(patches)),
+        "RewriteRows" if patches.is_empty() => Ok(UpdateMode::RewriteRows),
+        "RewriteColumns" if patches.is_empty() => Ok(UpdateMode::RewriteColumns),
+        _ => Err(Error::input_error(format!(
+            "Invalid update mode {name} for {} column-patched fragments",
+            patches.len()
+        ))),
     }
 }
 
@@ -1055,6 +1085,23 @@ fn convert_to_java_operation_inner<'local>(
             let fields_modified = JLance(fields_modified.clone()).into_java(env)?;
             let fields_for_preserving_frag_bitmap =
                 JLance(fields_for_preserving_frag_bitmap.clone()).into_java(env)?;
+            let patch_fields = env.new_object("java/util/HashMap", "()V", &[])?;
+            if let Some(UpdateMode::Mixed(patches)) = &update_mode {
+                let map = JMap::from_env(env, &patch_fields)?;
+                for (&id, fields) in patches {
+                    env.with_local_frame(16, |env| -> Result<()> {
+                        let key = JLance(u64_to_jlong("update.patchFields.fragmentId", id)?)
+                            .into_java(env)?;
+                        let values = fields
+                            .iter()
+                            .map(|&field| JLance(i64::from(field)))
+                            .collect::<Vec<_>>();
+                        let values = export_vec(env, &values)?;
+                        map.put(env, &key, &values)?;
+                        Ok(())
+                    })?;
+                }
+            }
             let update_mode = match update_mode {
                 Some(update_mode) => update_mode.into_java(env),
                 None => Ok(JObject::null()),
@@ -1120,7 +1167,7 @@ fn convert_to_java_operation_inner<'local>(
             };
             Ok(env.new_object(
                 "org/lance/operation/Update",
-                "(Ljava/util/List;Ljava/util/List;Ljava/util/List;[J[JLjava/util/Optional;Ljava/util/Map;Ljava/util/List;Ljava/lang/String;Lorg/lance/operation/KeyExistenceFilter;)V",
+                "(Ljava/util/List;Ljava/util/List;Ljava/util/List;[J[JLjava/util/Optional;Ljava/util/Map;Ljava/util/List;Ljava/lang/String;Lorg/lance/operation/KeyExistenceFilter;Ljava/util/Map;)V",
                 &[
                     JValue::Object(&removed_fragment_ids_obj),
                     JValue::Object(&updated_fragments_obj),
@@ -1132,6 +1179,7 @@ fn convert_to_java_operation_inner<'local>(
                     JValue::Object(&compacted_sstables),
                     JValue::Object(&mem_wal_dir_id),
                     JValue::Object(&inserted_rows_filter),
+                    JValue::Object(&patch_fields),
                 ],
             )?)
         }
@@ -2094,7 +2142,7 @@ fn convert_to_rust_operation(
 
             let update_mode: Option<UpdateMode> =
                 env.get_optional_from_method(java_operation, "updateMode", |env, update_mode| {
-                    update_mode.extract_object(env)
+                    import_update_mode(env, &update_mode, java_operation)
                 })?;
             if update_mode.is_none() {
                 return Err(Error::input_error(

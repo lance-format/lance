@@ -5123,8 +5123,11 @@ async fn test_merge_insert_target_bases_include_primary() {
 /// Merge insert attempts discarded by a retryable commit conflict must clean
 /// up the data files they routed to target bases; after concurrent merges the
 /// bases must contain only files referenced by the final manifest.
+#[rstest::rstest]
 #[tokio::test]
-async fn test_merge_insert_conflict_retry_cleans_routed_files() {
+async fn test_merge_insert_conflict_retry_cleans_routed_files(
+    #[values(false, true)] partial: bool,
+) {
     let fixture = multi_base_fixture(false).await;
     let dataset = Arc::new(fixture.dataset);
     let concurrency: u32 = 5;
@@ -5138,20 +5141,30 @@ async fn test_merge_insert_conflict_retry_cleans_routed_files() {
         let barrier = barrier.clone();
         handles.push(tokio::spawn(async move {
             barrier.wait().await;
-            let source = multi_base_batch(&[1, 100 + i as i32], 1000 + i as i32, "new");
+            let (source, unmatched) = if partial {
+                (
+                    multi_base_batch(&[0, 1, 2], 1000 + i as i32, "dense")
+                        .project(&[0, 1])
+                        .unwrap(),
+                    WhenNotMatched::DoNothing,
+                )
+            } else {
+                (
+                    multi_base_batch(&[1, 100 + i as i32], 1000 + i as i32, "new"),
+                    WhenNotMatched::InsertAll,
+                )
+            };
+            let schema = source.schema();
             let job = MergeInsertBuilder::try_new(dataset, vec!["id".to_string()])
                 .unwrap()
                 .when_matched(WhenMatched::UpdateAll)
-                .when_not_matched(WhenNotMatched::InsertAll)
+                .when_not_matched(unmatched)
                 .conflict_retries(20)
                 .retry_timeout(Duration::from_secs(60))
                 .target_bases(vec![1, 2])
                 .try_build()
                 .unwrap();
-            let reader = Box::new(RecordBatchIterator::new(
-                vec![Ok(source)],
-                multi_base_schema(),
-            ));
+            let reader = Box::new(RecordBatchIterator::new(vec![Ok(source)], schema));
             job.execute(reader_to_stream(reader)).await.unwrap()
         }));
     }
@@ -5169,7 +5182,7 @@ async fn test_merge_insert_conflict_retry_cleans_routed_files() {
     let dataset = Dataset::open(dataset.uri()).await.unwrap();
     assert_eq!(
         dataset.count_rows(None).await.unwrap(),
-        9 + concurrency as usize
+        9 + if partial { 0 } else { concurrency as usize }
     );
 
     let mut referenced: HashSet<(Option<u32>, String)> = HashSet::new();
@@ -5194,6 +5207,30 @@ async fn test_merge_insert_conflict_retry_cleans_routed_files() {
             })
             .collect()
     };
+    if partial {
+        let mut history = HashSet::new();
+        for version in 1..=dataset.version_id() {
+            let snapshot = dataset.checkout_version(version).await.unwrap();
+            assert_eq!(
+                snapshot.scan().try_into_batch().await.unwrap().num_rows(),
+                snapshot.count_rows(None).await.unwrap()
+            );
+            history.extend(
+                snapshot
+                    .fragments()
+                    .iter()
+                    .flat_map(|f| &f.files)
+                    .filter(|file| file.base_id.is_none())
+                    .map(|file| file.path.to_string()),
+            );
+        }
+        assert_eq!(
+            list_files(&fixture._tmp.std_path().join("primary/data"))
+                .into_iter()
+                .collect::<HashSet<_>>(),
+            history
+        );
+    }
     for name in list_files(&fixture.base1_dir.join("data")) {
         assert!(
             referenced.contains(&(Some(1), name.clone())),

@@ -725,6 +725,37 @@ pub fn refresh_row_latest_update_meta_for_partial_frag_rewrite_cols(
     prev_version: u64,
     spilled: &SpilledRowLineage,
 ) -> Result<()> {
+    let offsets = updated_offsets
+        .iter()
+        .filter_map(|&offset| u32::try_from(offset).ok())
+        .collect();
+    refresh_row_latest_update_meta_for_bitmap(
+        fragment,
+        &offsets,
+        current_version,
+        prev_version,
+        spilled,
+    )
+}
+
+/// Stamp the matched physical offsets and preserve the other rows' versions.
+/// The input bitmap is consumed in sorted order and the output is run-length encoded.
+///
+/// ```
+/// # use lance_table::format::Fragment;
+/// # use lance_table::rowids::version::{refresh_row_latest_update_meta_for_bitmap, SpilledRowLineage};
+/// # fn stamp(fragment: &mut Fragment, spilled: &SpilledRowLineage) -> lance_core::Result<()> {
+/// let offsets = [1u32, 7].into_iter().collect();
+/// refresh_row_latest_update_meta_for_bitmap(fragment, &offsets, 3, 2, spilled)
+/// # }
+/// ```
+pub fn refresh_row_latest_update_meta_for_bitmap(
+    fragment: &mut Fragment,
+    updated_offsets: &roaring::RoaringBitmap,
+    current_version: u64,
+    prev_version: u64,
+    spilled: &SpilledRowLineage,
+) -> Result<()> {
     // Determine row count for fragment
     let row_count_u64: u64 = if let Some(pr) = fragment.physical_rows {
         pr as u64
@@ -748,63 +779,60 @@ pub fn refresh_row_latest_update_meta_for_partial_frag_rewrite_cols(
     };
 
     if row_count_u64 > 0 {
-        // Build base version vector from existing meta or previous dataset version
-        let mut base_versions: Vec<u64> = Vec::with_capacity(row_count_u64 as usize);
-        if let Some(meta) = fragment.last_updated_at_version_meta.as_ref() {
-            let base_seq = if matches!(meta, RowDatasetVersionMeta::Column) {
-                // The existing versions of the rows this update leaves alone
-                // live in a data file, which this path cannot read. Defaulting
-                // them would silently rewrite their lineage, so the caller has
-                // to have read them ahead of time.
-                let loaded = spilled
-                    .get(&fragment.id)
-                    .and_then(|lineage| lineage.last_updated_at.clone())
-                    .ok_or_else(|| {
-                        Error::not_supported(format!(
-                            "fragment {} stores its last-updated-at versions outside the \
-                             manifest and they were not loaded ahead of the commit",
-                            fragment.id
-                        ))
-                    })?;
-                Some(loaded.as_ref().clone())
+        if updated_offsets.len() == row_count_u64
+            && updated_offsets
+                .max()
+                .is_some_and(|last| u64::from(last) < row_count_u64)
+        {
+            return refresh_row_latest_update_meta_for_full_frag_rewrite_cols(
+                fragment,
+                current_version,
+            );
+        }
+        let existing = match &fragment.last_updated_at_version_meta {
+            Some(RowDatasetVersionMeta::Column) => {
+                let seq = spilled.get(&fragment.id).and_then(|lineage| lineage.last_updated_at.as_deref())
+                    .ok_or_else(|| Error::not_supported(format!(
+                        "fragment {} stores its last-updated-at versions outside the manifest and they were not loaded ahead of the commit", fragment.id
+                    )))?;
+                Some(std::borrow::Cow::Borrowed(seq))
+            }
+            Some(meta) => meta.load_sequence().ok().map(std::borrow::Cow::Owned),
+            None => None,
+        };
+        let base = existing
+            .as_ref()
+            .into_iter()
+            .flat_map(|seq| seq.versions())
+            .chain(std::iter::repeat(prev_version));
+        let mut offsets = updated_offsets.iter().peekable();
+        let mut runs = Vec::new();
+        let mut start = 0;
+        let mut last = None;
+        for (row, base_version) in (0..row_count_u64).zip(base) {
+            let version = if offsets
+                .next_if(|offset| u64::from(*offset) == row)
+                .is_some()
+            {
+                current_version
             } else {
-                meta.load_sequence().ok()
+                base_version
             };
-            if let Some(base_seq) = base_seq {
-                base_versions.extend(base_seq.versions().take(row_count_u64 as usize));
-                base_versions.resize(row_count_u64 as usize, prev_version);
-            } else {
-                base_versions.resize(row_count_u64 as usize, prev_version);
+            if let Some(previous) = last
+                && version != previous
+            {
+                runs.push(RowDatasetVersionRun {
+                    span: U64Segment::Range(start..row),
+                    version: previous,
+                });
+                start = row;
             }
-        } else {
-            base_versions.resize(row_count_u64 as usize, prev_version);
+            last = Some(version);
         }
-
-        // Apply updates to updated positions
-        for &pos in updated_offsets {
-            if pos < base_versions.len() {
-                base_versions[pos] = current_version;
-            }
-        }
-
-        // Compress into runs
-        let mut runs: Vec<RowDatasetVersionRun> = Vec::new();
-        if !base_versions.is_empty() {
-            let mut start = 0usize;
-            let mut curr_ver = base_versions[0];
-            for (idx, &ver) in base_versions.iter().enumerate().skip(1) {
-                if ver != curr_ver {
-                    runs.push(RowDatasetVersionRun {
-                        span: U64Segment::Range(start as u64..idx as u64),
-                        version: curr_ver,
-                    });
-                    start = idx;
-                    curr_ver = ver;
-                }
-            }
+        if let Some(version) = last {
             runs.push(RowDatasetVersionRun {
-                span: U64Segment::Range(start as u64..base_versions.len() as u64),
-                version: curr_ver,
+                span: U64Segment::Range(start..row_count_u64),
+                version,
             });
         }
         let new_seq = RowDatasetVersionSequence { runs };

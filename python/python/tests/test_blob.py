@@ -1539,6 +1539,42 @@ def test_complete_blob_schema_survives_append(tmp_path):
     assert result["blob"].to_pylist() == [b"initial", b"appended"]
 
 
+def test_partial_merge_preserves_blob_files_and_row_versions(tmp_path):
+    ids = list(range(129))
+    blobs = [b"large" * 110_000 if i == 0 else bytes([i]) for i in ids]
+    table = _complete_blob_table(ids, blobs).append_column(
+        "value", pa.array([b"original"] * len(ids))
+    )
+    ds = lance.write_dataset(
+        table, tmp_path, data_storage_version="2.2", enable_stable_row_ids=True
+    )
+    ds.delete("id = 63")
+    live = [i for i in ids if i != 63]
+    matches = live[:-1]
+    before = {path for path in (tmp_path / "data").rglob("*") if path.is_file()}
+    source = pa.table({"id": matches, "value": [b"x" * 8192] * len(matches)})
+    txn, _ = (
+        ds.merge_insert("id")
+        .when_matched_update_all()
+        .execute_uncommitted(source.to_reader(max_chunksize=4))
+    )
+    assert txn.operation.update_mode == "rewrite_columns"
+    assert txn.operation.new_fragments == []
+    head = lance.LanceDataset.commit(tmp_path, txn)
+    added = {path for path in (tmp_path / "data").rglob("*") if path.is_file()} - before
+    assert len(added) == 1 and added.pop().suffix == ".lance"
+    result = head.to_table(
+        columns=["id", "blob", "value", "_rowid", "_row_last_updated_at_version"],
+        blob_handling="all_binary",
+    ).sort_by("id")
+    assert result["id"].to_pylist() == result["_rowid"].to_pylist() == live
+    assert result["blob"].to_pylist() == [blobs[i] for i in live]
+    assert result["value"].to_pylist() == [b"x" * 8192] * len(matches) + [b"original"]
+    assert result["_row_last_updated_at_version"].to_pylist() == [head.version] * len(
+        matches
+    ) + [1]
+
+
 def test_complete_blob_schema_survives_merge_insert(tmp_path):
     dataset_path = tmp_path / "complete_blob_merge_insert"
     ds = lance.write_dataset(

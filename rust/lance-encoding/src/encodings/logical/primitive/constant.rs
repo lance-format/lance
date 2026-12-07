@@ -356,31 +356,26 @@ impl ConstantPageDecoder {
         ranges
     }
 
-    fn take_row(&mut self) -> Result<()> {
-        let start = self.cursor_level;
-        let end = if let Some(rep) = &self.rep {
-            if start >= rep.len() {
+    fn advance_levels(&self, start: usize, rows: u64) -> Result<usize> {
+        let Some(rep) = &self.rep else {
+            return usize::try_from(rows)
+                .ok()
+                .and_then(|n| start.checked_add(n))
+                .ok_or_else(|| Error::invalid_input("Constant page level count overflow"));
+        };
+        let mut end = start;
+        for _ in 0..rows {
+            if rep.get(end) != Some(&self.max_rep) {
                 return Err(Error::internal(
-                    "Invalid constant layout: repetition buffer too short",
+                    "Invalid constant layout: missing row start at max_rep",
                 ));
             }
-            if rep[start] != self.max_rep {
-                return Err(Error::internal(
-                    "Invalid constant layout: row did not start at max_rep",
-                ));
-            }
-            let mut end = start + 1;
+            end += 1;
             while end < rep.len() && rep[end] != self.max_rep {
                 end += 1;
             }
-            end
-        } else {
-            start + 1
-        };
-
-        self.cursor_level = end;
-        self.cursor_row += 1;
-        Ok(())
+        }
+        Ok(end)
     }
 
     fn skip_to_row(&mut self, target_row: u64) -> Result<()> {
@@ -388,20 +383,90 @@ impl ConstantPageDecoder {
             target_row >= self.cursor_row,
             "rows must be requested in order"
         );
-        if self.rep.is_none() {
-            // Without repetition every row is exactly one level, so jump straight there
-            self.cursor_row = self.cursor_row.max(target_row);
-            self.cursor_level = self.cursor_row as usize;
-            return Ok(());
-        }
-        while self.cursor_row < target_row {
-            self.take_row()?;
+        if target_row > self.cursor_row {
+            self.cursor_level =
+                self.advance_levels(self.cursor_level, target_row - self.cursor_row)?;
+            self.cursor_row = target_row;
         }
         Ok(())
+    }
+
+    fn expanded_variable_bytes(&self, count: u64) -> Result<u64> {
+        let (bits, value) = variable_scalar(&self.scalar)
+            .ok_or_else(|| Error::not_supported("Expected a constant binary or string value"))?;
+        let offset_width = u64::from(bits / 8);
+        count
+            .checked_mul(value.len() as u64 + offset_width)
+            .and_then(|bytes| bytes.checked_add(offset_width))
+            .ok_or_else(|| Error::not_supported("Expanded constant byte count overflowed u64"))
     }
 }
 
 impl crate::encodings::logical::primitive::StructuralPageDecoder for ConstantPageDecoder {
+    fn decoded_expanded_bytes(&self, num_rows: u64) -> Result<u64> {
+        // A repeated list can contain several values per row. Flat nullable
+        // pages can use the all-valid size as an upper bound.
+        if self
+            .def_meaning
+            .iter()
+            .any(DefinitionInterpretation::is_list)
+        {
+            return Err(Error::not_supported(
+                "Cannot bound a repeated constant by row count",
+            ));
+        }
+        self.expanded_variable_bytes(num_rows)
+    }
+
+    fn decoded_repeated_bytes(
+        &self,
+        num_rows: u64,
+        bits_per_value: Option<u64>,
+    ) -> Result<crate::decoder::RepeatedSizeEstimate> {
+        // Without a repetition buffer each parent row contributes exactly one level.
+        // Otherwise count levels in the selected physical ranges without consuming them.
+        let max_items = if self.rep.is_none() {
+            num_rows
+        } else {
+            let (mut row, mut level, mut remaining, mut items) =
+                (self.cursor_row, self.cursor_level, num_rows, 0u64);
+            for range in &self.ranges {
+                if remaining == 0 {
+                    break;
+                }
+                let take = remaining.min(range.end - range.start);
+                let skip = range
+                    .start
+                    .checked_sub(row)
+                    .ok_or_else(|| Error::not_supported("Constant page ranges overlap"))?;
+                let start = self.advance_levels(level, skip)?;
+                level = self.advance_levels(start, take)?;
+                items += (level - start) as u64;
+                row = range.start + take;
+                remaining -= take;
+            }
+            if remaining != 0 {
+                return Err(Error::not_supported(
+                    "Constant page ranges do not cover requested rows",
+                ));
+            }
+            items
+        };
+        let value_bytes = match bits_per_value {
+            Some(bits) => u64::try_from((u128::from(max_items) * u128::from(bits)).div_ceil(8))
+                .map_err(|_| {
+                    Error::not_supported("Repeated constant value bytes overflowed u64")
+                })?,
+            None => self.expanded_variable_bytes(max_items)?,
+        };
+        let level_width = 2 * (u64::from(self.rep.is_some()) + u64::from(self.def.is_some()));
+        let bytes = max_items
+            .checked_mul(level_width)
+            .and_then(|levels| value_bytes.checked_add(levels))
+            .ok_or_else(|| Error::not_supported("Repeated constant level bytes overflowed u64"))?;
+        Ok(crate::decoder::RepeatedSizeEstimate { bytes, max_items })
+    }
+
     fn drain(&mut self, num_rows: u64) -> Result<Box<dyn DecodePageTask>> {
         let drained_ranges = self.drain_ranges(num_rows);
 
@@ -455,22 +520,20 @@ struct DecodeConstantTask {
     max_visible_def: u16,
 }
 
-impl DecodeConstantTask {
-    fn variable_scalar(&self) -> Option<(u8, &[u8])> {
-        if self.scalar.len() != 1 || self.scalar.null_count() != 0 {
-            return None;
-        }
-        match self.scalar.data_type() {
-            DataType::Utf8 => Some((32, self.scalar.as_string_opt::<i32>()?.value(0).as_bytes())),
-            DataType::LargeUtf8 => {
-                Some((64, self.scalar.as_string_opt::<i64>()?.value(0).as_bytes()))
-            }
-            DataType::Binary => Some((32, self.scalar.as_binary_opt::<i32>()?.value(0))),
-            DataType::LargeBinary => Some((64, self.scalar.as_binary_opt::<i64>()?.value(0))),
-            _ => None,
-        }
+fn variable_scalar(scalar: &ArrayRef) -> Option<(u8, &[u8])> {
+    if scalar.len() != 1 || scalar.null_count() != 0 {
+        return None;
     }
+    match scalar.data_type() {
+        DataType::Utf8 => Some((32, scalar.as_string_opt::<i32>()?.value(0).as_bytes())),
+        DataType::LargeUtf8 => Some((64, scalar.as_string_opt::<i64>()?.value(0).as_bytes())),
+        DataType::Binary => Some((32, scalar.as_binary_opt::<i32>()?.value(0))),
+        DataType::LargeBinary => Some((64, scalar.as_binary_opt::<i64>()?.value(0))),
+        _ => None,
+    }
+}
 
+impl DecodeConstantTask {
     fn append_variable<O: ArrowNativeType>(
         &self,
         scalar: &[u8],
@@ -575,7 +638,7 @@ impl DecodePageTask for DecodeConstantTask {
     }
 
     fn variable_decode_plan(&self) -> Option<VariablePageDecodePlan> {
-        let (bits_per_offset, scalar) = self.variable_scalar()?;
+        let (bits_per_offset, scalar) = variable_scalar(&self.scalar)?;
         let (num_values, num_non_null) = if let Some(def) = &self.def {
             self.level_slices
                 .iter()
@@ -601,7 +664,7 @@ impl DecodePageTask for DecodeConstantTask {
         out_data: &mut Vec<u8>,
         out_offsets: &mut VariableWidthOffsets,
     ) -> Result<RepDefUnraveler> {
-        let (bits, scalar) = self.variable_scalar().ok_or_else(|| {
+        let (bits, scalar) = variable_scalar(&self.scalar).ok_or_else(|| {
             Error::internal("Cannot bridge a constant page without a variable-width scalar")
         })?;
         let def = Self::slice_levels(&self.def, &self.level_slices);
@@ -629,6 +692,34 @@ mod tests {
 
     use super::*;
     use crate::encodings::logical::primitive::StructuralPageScheduler;
+
+    #[test]
+    fn repeated_constant_sizes_selected_levels_without_consuming_rows() {
+        use crate::decoder::StructuralPageDecoder;
+        let mut decoder = ConstantPageDecoder {
+            ranges: VecDeque::from([0..1, 2..4]),
+            scalar: Arc::new(arrow_array::StringArray::from(vec!["item"])),
+            rep: Some(vec![1, 0, 0, 1, 1, 0, 1].into()),
+            def: None,
+            def_meaning: Arc::from([
+                DefinitionInterpretation::AllValidItem,
+                DefinitionInterpretation::AllValidList,
+            ]),
+            max_rep: 1,
+            max_visible_def: 0,
+            cursor_row: 0,
+            cursor_level: 0,
+            num_rows: 3,
+        };
+        let estimate = decoder.decoded_repeated_bytes(2, None).unwrap();
+        assert_eq!(estimate.max_items, 5);
+        assert_eq!(estimate.bytes, 5 * (4 + 4 + 2) + 4);
+        decoder.drain(1).unwrap();
+        assert_eq!(
+            decoder.decoded_repeated_bytes(2, None).unwrap().max_items,
+            3
+        );
+    }
 
     #[test]
     fn rejects_cached_scalar_with_different_data_type() {

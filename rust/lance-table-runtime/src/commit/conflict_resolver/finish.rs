@@ -73,6 +73,7 @@ impl<'a> TransactionRebase<'a> {
 
     async fn finish_delete_update(mut self, dataset: &Table) -> Result<Transaction> {
         self.check_row_history(dataset).await?;
+        self.refresh_row_sources(dataset);
         if self
             .initial_fragments
             .iter()
@@ -204,6 +205,22 @@ impl<'a> TransactionRebase<'a> {
                     new_deletion_files.insert(*fragment_id, new_deletion_file);
                 }
 
+                if let Operation::Update {
+                    update_mode: Some(UpdateMode::Mixed(_)),
+                    updated_fragments,
+                    removed_fragment_ids,
+                    ..
+                } = &mut self.transaction.operation
+                    && !new_deleted_frag_ids.is_empty()
+                {
+                    // The wire format assigns each source to exactly one arm.
+                    // Keep an explicitly submitted duplicate invalid.
+                    let mut promoted: HashSet<_> = new_deleted_frag_ids.iter().copied().collect();
+                    for id in removed_fragment_ids.iter() {
+                        promoted.remove(id);
+                    }
+                    updated_fragments.retain(|f| !promoted.contains(&f.id));
+                }
                 match &mut self.transaction.operation {
                     Operation::Update {
                         updated_fragments,

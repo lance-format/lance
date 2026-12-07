@@ -1108,6 +1108,57 @@ async fn test_index_on_a_packed_child_withdraws_a_rewritten_parent() {
     }
 }
 
+#[rstest]
+#[case::ordinary(false)]
+#[case::deferred(true)]
+#[tokio::test]
+async fn staged_index_after_adaptive_merge(#[case] compact: bool) {
+    let dir = TempStrDir::default();
+    let uri = dir.as_str();
+    let mut builder = indexed_table(uri, 4).await;
+    let index = builder
+        .create_index_builder(&["val"], IndexType::BTree, &ScalarIndexParams::default())
+        .name("val_idx".to_owned())
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    let mut target = open_in_new_session(uri).await;
+    if compact {
+        compact_files(&mut target, deferred_compaction(2), None)
+            .await
+            .unwrap();
+    }
+    let dense_rows = ROWS_PER_FRAGMENT * if compact { 2 } else { 1 };
+    let ids = (0..=dense_rows).collect::<Vec<_>>();
+    let patch = record_batch!(
+        ("id", Int32, ids.clone()),
+        ("val", Int32, vec![999; ids.len()])
+    )
+    .unwrap();
+    let source_schema = patch.schema();
+    let (merged, _) = MergeInsertBuilder::try_new(Arc::new(target), vec!["id".into()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .try_build()
+        .unwrap()
+        .execute_reader(RecordBatchIterator::new([Ok(patch)], source_schema))
+        .await
+        .unwrap();
+    assert!(matches!(
+        merged.read_transaction().await.unwrap().unwrap().operation,
+        crate::dataset::transaction::Operation::Update {
+            update_mode: Some(crate::dataset::transaction::UpdateMode::Mixed(_)),
+            ..
+        }
+    ));
+    builder
+        .commit_existing_index_segments("val_idx", "val", vec![index])
+        .await
+        .unwrap();
+    assert_lookups_match_scan(uri, probes(24, [999])).await;
+}
+
 /// The distributed index flow: a builder pinned to one version stages a
 /// segment per fragment, merges them at that version, and commits after
 /// another process ran deferred compactions.

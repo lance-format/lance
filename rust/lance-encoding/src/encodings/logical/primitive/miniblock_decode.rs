@@ -1574,6 +1574,43 @@ struct MiniBlockDecoder {
 }
 
 impl MiniBlockDecoder {
+    fn expanded_dictionary_bytes(&self, dictionary: &DataBlock, values_count: u64) -> Result<u64> {
+        let bytes = match dictionary {
+            DataBlock::FixedWidth(values) => {
+                // Two u64 factors fit in u128, including when only the rounded
+                // byte count fits in u64.
+                let bits = u128::from(values_count) * u128::from(values.bits_per_value);
+                u64::try_from(bits.div_ceil(8)).ok()
+            }
+            DataBlock::VariableWidth(values) => {
+                let max_value_size = self
+                    .dictionary_max_value_size
+                    .get_or_init(|| values.max_value_length())
+                    .ok_or_else(|| {
+                        Error::not_supported(
+                            "Cannot bound expanded dictionary bytes from its offsets",
+                        )
+                    })?;
+                let offset_bytes = values_count
+                    .checked_add(1)
+                    .and_then(|count| count.checked_mul(u64::from(values.bits_per_offset / 8)));
+                values_count
+                    .checked_mul(max_value_size)
+                    .and_then(|values| values.checked_add(offset_bytes?))
+            }
+            _ => {
+                return Err(Error::not_supported(
+                    "Expanded dictionary byte planning requires fixed-width or variable-width values",
+                ));
+            }
+        };
+        bytes.ok_or_else(|| {
+            Error::not_supported(format!(
+                "Expanded dictionary byte count overflowed u64 for {values_count} values",
+            ))
+        })
+    }
+
     fn visit_planned_chunks(
         &self,
         num_rows: u64,
@@ -1645,40 +1682,7 @@ impl StructuralPageDecoder for MiniBlockDecoder {
                 "Expanded dictionary byte planning is unavailable for list reads",
             ));
         }
-        let bytes = match dictionary.as_ref() {
-            DataBlock::FixedWidth(values) => {
-                // Two u64 factors fit in u128, including when only the rounded
-                // byte count fits in u64.
-                let bits = u128::from(num_rows) * u128::from(values.bits_per_value);
-                u64::try_from(bits.div_ceil(8)).ok()
-            }
-            DataBlock::VariableWidth(values) => {
-                let max_value_size = self
-                    .dictionary_max_value_size
-                    .get_or_init(|| values.max_value_length())
-                    .ok_or_else(|| {
-                        Error::not_supported(
-                            "Cannot bound expanded dictionary bytes from its offsets",
-                        )
-                    })?;
-                let offset_bytes = num_rows
-                    .checked_add(1)
-                    .and_then(|count| count.checked_mul(u64::from(values.bits_per_offset / 8)));
-                num_rows
-                    .checked_mul(max_value_size)
-                    .and_then(|values| values.checked_add(offset_bytes?))
-            }
-            _ => {
-                return Err(Error::not_supported(
-                    "Expanded dictionary byte planning requires fixed-width or variable-width values",
-                ));
-            }
-        };
-        bytes.ok_or_else(|| {
-            Error::not_supported(format!(
-                "Expanded dictionary byte count overflowed u64 for {num_rows} rows",
-            ))
-        })
+        self.expanded_dictionary_bytes(dictionary, num_rows)
     }
 
     fn decoded_repeated_bytes(
@@ -1691,7 +1695,6 @@ impl StructuralPageDecoder for MiniBlockDecoder {
             return Ok(estimate);
         }
         if self.structural_projection.is_some()
-            || self.dictionary.is_some()
             || !self
                 .def_meaning
                 .iter()
@@ -1718,12 +1721,20 @@ impl StructuralPageDecoder for MiniBlockDecoder {
                 sections.def.as_ref(),
                 sections.num_levels,
             )?;
-            let bytes = match bits_per_value {
-                Some(bits) => {
-                    u64::try_from((u128::from(chunk.items_in_chunk) * u128::from(bits)).div_ceil(8))
-                        .ok()
+            let bytes = match (bits_per_value, self.dictionary.as_deref()) {
+                // Null or empty markers can outnumber the stored values. Count
+                // their slots too when bounding expanded fixed-width children.
+                (Some(bits), _) => u64::try_from(
+                    (u128::from(num_levels.max(chunk.items_in_chunk)) * u128::from(bits))
+                        .div_ceil(8),
+                )
+                .ok(),
+                (None, Some(dictionary)) => {
+                    // The repetition-level count also covers null children whose
+                    // expanded Arrow array still needs offsets.
+                    Some(self.expanded_dictionary_bytes(dictionary, num_levels)?)
                 }
-                None => self.value_decompressor.decoded_bytes_from_range(
+                (None, None) => self.value_decompressor.decoded_bytes_from_range(
                     &sections.value_buffers,
                     chunk.items_in_chunk,
                     0..chunk.items_in_chunk,
@@ -3163,7 +3174,7 @@ mod tests {
                 decoder.decoded_repeated_bytes(1, bits_per_value).unwrap(),
                 estimate
             );
-            assert!(estimate.bytes >= (32 * bits_per_value.unwrap()).div_ceil(8));
+            assert!(estimate.bytes >= (estimate.max_items * bits_per_value.unwrap()).div_ceil(8));
         }
         assert_eq!(decoder.offset_in_current_chunk, 0);
         assert_eq!(decoder.instructions.len(), 1);

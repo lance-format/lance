@@ -3918,6 +3918,7 @@ def test_merge_insert_with_commit():
     [
         ("staged", 0, False),
         ("staged", 2, True),
+        ("row_only_pickle", 0, False),
         ("reader", 0, False),
         ("dataset", 0, False),
         ("legacy", 0, True),
@@ -3949,6 +3950,8 @@ def test_staged_merge_row_conflicts_after_pickle(
         )
 
     txn = stage(2)
+    if handoff in ("row_only_pickle", "legacy"):
+        del txn.operation.patch_fields
     if handoff == "legacy":
         txn = lance.Transaction(txn.read_version, txn.operation, txn.uuid)
     elif handoff == "edited":
@@ -3983,6 +3986,39 @@ def keyed_merge_schema():
             pa.field("value", pa.int32(), nullable=False),
         ]
     )
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_staged_partial_merge_primary_key_append(tmp_path, keyed_merge_schema, indexed):
+    from lance.commit import CommitConflictError
+
+    schema = keyed_merge_schema.append(pa.field("payload", pa.string()))
+    ds = lance.write_dataset(
+        pa.table({"id": [0, 1], "value": [0, 0], "payload": ["a", "b"]}, schema),
+        tmp_path,
+    )
+    ds.create_scalar_index("id", "BTREE")
+    txn, _ = (
+        ds.merge_insert("id")
+        .when_matched_update_all()
+        .use_index(indexed)
+        .execute_uncommitted(pa.table({"id": [0], "value": [10]}, keyed_merge_schema))
+    )
+    head = lance.write_dataset(
+        pa.table({"id": [2], "value": [2], "payload": ["c"]}, schema),
+        tmp_path,
+        mode="append",
+    )
+    if indexed:
+        head = lance.LanceDataset.commit(tmp_path, txn)
+        assert head.to_table().sort_by("id")["value"].to_pylist() == [10, 0, 2]
+    else:
+        with pytest.raises(CommitConflictError):
+            lance.LanceDataset.commit(tmp_path, txn)
+        assert lance.dataset(tmp_path).version == head.version
+    # The indexed update-only path has no inserted keys. The scan writer has
+    # historically opted into conflict detection for a declared primary key.
+    assert (txn.operation.inserted_rows_filter is None) == indexed
 
 
 def test_staged_merge_untracked_inserts_keep_fragment_conflict(tmp_path):
@@ -4669,6 +4705,468 @@ def test_staged_merge_with_json_text_and_jsonb_keys(tmp_path, keyed_merge_schema
     completed = lance.LanceDataset.commit(tmp_path, fresh)
     rows = completed.to_table().to_pylist()
     assert sorted((row["id"], row["value"]) for row in rows) == [("2", 20), ("90", 20)]
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize("matched", [1, 3, 4])
+@pytest.mark.parametrize(
+    ("packed", "mode"), [(False, "auto"), (True, "auto"), (True, "rewrite_columns")]
+)
+def test_partial_merge_preserves_omitted_struct_child(
+    tmp_path, indexed, matched, packed, mode
+):
+    before = [{"value": i, "timestamp": 100 + i} for i in range(4)]
+    if not packed:
+        before[0] = None
+    table = pa.table({"id": range(4), "cells": before, "payload": ["kept"] * 4})
+    if packed:
+        field = table.schema.field("cells").with_metadata(
+            {b"lance-encoding:packed": b"true"}
+        )
+        table = table.set_column(1, field, table["cells"])
+    ds = lance.write_dataset(table, tmp_path, data_storage_version="2.2")
+    if indexed:
+        ds.create_scalar_index("id", "BTREE")
+    updates = pa.table(
+        {
+            "id": list(range(matched)),
+            "cells": [
+                None if not packed and i == 1 else {"value": 9} for i in range(matched)
+            ],
+        }
+    )
+    expected = list(before)
+    for i in range(matched):
+        expected[i] = {
+            "value": None if not packed and i == 1 else 9,
+            "timestamp": None if before[i] is None else before[i]["timestamp"],
+        }
+    version = ds.version
+    ds.merge_insert("id").when_matched_update_all().write_mode(mode).execute(updates)
+    assert ds.version == version + 1
+    rows = lance.dataset(tmp_path).to_table().sort_by("id").to_pylist()
+    assert rows == [
+        {
+            "id": i,
+            "cells": expected[i],
+            "payload": "kept",
+        }
+        for i in range(4)
+    ]
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize("other_column", [False, True])
+def test_partial_merge_reads_only_selected_struct_children(
+    tmp_path, indexed, other_column
+):
+    rows = 64
+    rng = random.Random(42)
+    cells = pa.StructArray.from_arrays(
+        [pa.array(range(rows)), pa.array([rng.randbytes(65536) for _ in range(rows)])],
+        names=["score", "embedding"],
+    )
+    table = pa.table({"id": range(rows), "cells": cells})
+    if other_column:
+        table = table.append_column("label", pa.array(range(rows)))
+    ds = lance.write_dataset(table, tmp_path, data_storage_version="2.2")
+    if indexed:
+        ds.create_scalar_index("id", "BTREE")
+    ds.io_stats_incremental()
+    updates = pa.table(
+        {"id": range(rows), "cells": [{"score": -i} for i in range(rows)]}
+    )
+    ds.merge_insert("id").when_matched_update_all().execute(updates)
+    read_bytes = ds.io_stats_incremental().read_bytes
+    assert read_bytes < 1024 * 1024, read_bytes
+    reopened = lance.dataset(tmp_path).to_table().sort_by("id")
+    assert reopened["cells"].combine_chunks().field("score").to_pylist() == [
+        -i for i in range(rows)
+    ]
+    assert reopened["cells"].combine_chunks().field("embedding") == cells.field(
+        "embedding"
+    )
+
+
+def test_partial_merge_unencodable_packed_child_preserves_head(tmp_path):
+    cells = pa.array([{"value": 7, "timestamp": 42}, {"value": 8, "timestamp": 43}])
+    field = pa.field("cells", cells.type, metadata={b"lance-encoding:packed": b"true"})
+    schema = pa.schema([("id", pa.int64()), field, ("payload", pa.string())])
+    table = pa.table(
+        {"id": [1, 2], "cells": cells, "payload": ["a", "b"]}, schema=schema
+    )
+    ds = lance.write_dataset(table, tmp_path / "target", data_storage_version="2.2")
+    expected = table.set_column(
+        1,
+        field,
+        pa.array([{"value": None, "timestamp": 42}, cells[1].as_py()], type=cells.type),
+    )
+    try:
+        lance.write_dataset(expected, tmp_path / "control", data_storage_version="2.2")
+    except OSError as error:
+        assert "block type Nullable" in str(error)
+        writable = False
+    else:
+        writable = True
+    update = pa.table(
+        {
+            "id": [1],
+            "cells": pa.array(
+                [{"value": None}], type=pa.struct([("value", pa.int64())])
+            ),
+        }
+    )
+    job = ds.merge_insert("id").when_matched_update_all()
+    if writable:
+        job.execute(update)
+    else:
+        with pytest.raises(OSError, match="block type Nullable"):
+            job.execute(update)
+    head = lance.dataset(ds.uri)
+    assert head.version == (2 if writable else 1)
+    assert head.to_table() == (expected if writable else table)
+
+
+def test_partial_merge_packed_child_below_null_struct(tmp_path):
+    packed = {b"lance-encoding:packed": b"true"}
+    cells = pa.struct([("x", pa.int64()), ("y", pa.int64())])
+    envelope = pa.struct([pa.field("cells", cells, metadata=packed)])
+    original = pa.table(
+        {
+            "id": [1, 2],
+            "envelope": pa.array(
+                [{"cells": {"x": 1, "y": 42}}, {"cells": {"x": 2, "y": 43}}],
+                type=envelope,
+            ),
+            "payload": ["a", "b"],
+        }
+    )
+    ds = lance.write_dataset(original, tmp_path, data_storage_version="2.2")
+    patch = pa.StructArray.from_arrays(
+        [pa.array([{"x": 999}])], names=["cells"], mask=pa.array([True])
+    )
+    # Only a logically null x may be combined with the retained y.
+    try:
+        ds.merge_insert("id").when_matched_update_all().execute(
+            pa.table({"id": [1], "envelope": patch})
+        )
+    except (OSError, ValueError) as error:
+        assert "Nullable" in str(error) or "non-nullable" in str(error)
+        head = lance.dataset(ds.uri)
+        assert head.version == 1
+        assert head.to_table() == original
+    else:
+        head = lance.dataset(ds.uri)
+        assert head.version == 2
+        assert head.to_table().sort_by("id")["envelope"].to_pylist() == [
+            {"cells": {"x": None, "y": 42}},
+            {"cells": {"x": 2, "y": 43}},
+        ]
+
+
+@pytest.mark.parametrize("mode", ["auto", "rewrite_columns", "rewrite_rows"])
+def test_merge_non_nullable_source_preserves_nullable_target(tmp_path, mode):
+    target = pa.table({"id": range(64), "v": [None] + [1] * 63, "omitted": [b"x"] * 64})
+    ds = lance.write_dataset(target, tmp_path)
+    source = pa.table(
+        [range(1, 64), [3] * 63],
+        schema=pa.schema(
+            [("id", pa.int64()), pa.field("v", pa.int64(), nullable=False)]
+        ),
+    )
+    ds.merge_insert("id").when_matched_update_all().write_mode(mode).execute(source)
+    result = lance.dataset(tmp_path).to_table().sort_by("id")
+    assert result == target.set_column(1, "v", pa.array([None] + [3] * 63))
+
+
+@pytest.mark.parametrize("migrated", [False, True])
+def test_mixed_merge_round_trip_and_file_bytes(tmp_path, migrated):
+    rng = random.Random(42)
+    table = pa.table(
+        {
+            "id": range(128),
+            "value": [rng.randbytes(64) for _ in range(128)],
+            "payload": [rng.randbytes(1024) for _ in range(128)],
+        }
+    )
+    updates = pa.table(
+        {"id": range(65), "value": [rng.randbytes(64) for _ in range(65)]}
+    )
+    expected = table.set_column(
+        1,
+        "value",
+        pa.concat_arrays(
+            [
+                updates["value"].combine_chunks(),
+                table["value"].slice(65).combine_chunks(),
+            ]
+        ),
+    )
+    output_bytes = {}
+    for mode in ("rewrite_rows", "rewrite_columns", "auto"):
+        path = tmp_path / mode
+        ds = lance.write_dataset(
+            table, path, max_rows_per_file=64, enable_stable_row_ids=not migrated
+        )
+        initial_version = ds.version
+        if migrated:
+            ds.migrate_to_stable_row_ids()
+        before = set((path / "data").glob("*.lance"))
+        txn, stats = (
+            ds.merge_insert("id")
+            .when_matched_update_all()
+            .write_mode(mode)
+            .execute_uncommitted(updates)
+        )
+        assert stats["num_updated_rows"] == 65
+        if mode == "auto":
+            assert txn.operation.update_mode == "mixed"
+            assert txn.operation.patch_fields == {0: [1]}
+            broken = pickle.loads(pickle.dumps(txn))
+            broken.operation.updated_fragments = [
+                ds.get_fragment(1).metadata if frag.id == 1 else frag
+                for frag in broken.operation.updated_fragments
+            ]
+            with pytest.raises((ValueError, OSError), match="moved source"):
+                lance.LanceDataset.commit(path, broken)
+            assert lance.dataset(path).version == ds.version
+        merged = lance.LanceDataset.commit(path, pickle.loads(pickle.dumps(txn)))
+        assert merged.version == ds.version + 1
+        history = merged.read_transaction(merged.version).operation
+        assert history.patch_fields == txn.operation.patch_fields
+        assert (
+            history.updated_fragment_offsets == txn.operation.updated_fragment_offsets
+        )
+        assert merged.to_table().sort_by("id") == expected
+        lineage = merged.to_table(
+            columns=[
+                "id",
+                "_rowid",
+                "_row_created_at_version",
+                "_row_last_updated_at_version",
+            ]
+        ).sort_by("id")
+        assert lineage["_rowid"].to_pylist() == list(range(128))
+        assert lineage["_row_created_at_version"].to_pylist() == [initial_version] * 128
+        assert (
+            lineage["_row_last_updated_at_version"].to_pylist()
+            == [merged.version] * 65 + [initial_version] * 63
+        )
+        output_bytes[mode] = sum(
+            f.stat().st_size for f in set((path / "data").glob("*.lance")) - before
+        )
+    assert output_bytes["auto"] < min(
+        output_bytes["rewrite_rows"], output_bytes["rewrite_columns"]
+    )
+
+
+def test_dense_merge_preserves_sparse_overlay_after_earlier_delete(
+    tmp_path, enable_unstable_data_overlay_files
+):
+    values = [b"old"] * 256
+    ds = lance.write_dataset(
+        pa.table({"id": range(256), "value": values, "omitted": range(256)}),
+        tmp_path,
+        data_storage_version="2.2",
+    )
+    offsets = [64, 192]
+    overlay_values = [b"wide" * 65536, b"later"]
+    file = _write_overlay_file(
+        ds, tmp_path, "values.lance", pa.table({"value": overlay_values}), fields=[1]
+    )
+    overlay = lance.LanceOperation.DataOverlayFile(file, offsets=offsets)
+    ds = lance.LanceDataset.commit(
+        ds,
+        lance.LanceOperation.DataOverlay(
+            [lance.LanceOperation.DataOverlayGroup(0, [overlay])]
+        ),
+        read_version=ds.version,
+    )
+    ds.delete("id IN (0, 65)")
+    visible = [i for i in range(256) if i not in (0, 65)]
+    matched = [i for i in visible if i % 64]
+    txn = _stage_partial_merge(ds, matched)
+    assert txn.operation.update_mode == "rewrite_columns"
+    lance.LanceDataset.commit(tmp_path, txn)
+    for i in matched:
+        values[i] = b"updated"
+    for i, value in zip(offsets, overlay_values):
+        values[i] = value
+    assert lance.dataset(tmp_path).to_table().sort_by("id").to_pydict() == {
+        "id": visible,
+        "value": [values[i] for i in visible],
+        "omitted": visible,
+    }
+
+
+def test_mixed_merge_backfills_metadata_only_column(tmp_path):
+    rng = random.Random(42)
+    ds = lance.write_dataset(
+        pa.table({"id": range(64), "payload": [rng.randbytes(128) for _ in range(64)]}),
+        tmp_path,
+        enable_stable_row_ids=True,
+    )
+    original_files = ds.get_fragments()[0].data_files()
+    ds.add_columns({"value": "CAST(NULL AS BIGINT)"})
+    assert ds.get_fragments()[0].data_files() == original_files
+    rows = pa.table(
+        {
+            "id": range(64, 128),
+            "payload": [rng.randbytes(128) for _ in range(64)],
+            "value": [rng.getrandbits(62) for _ in range(64)],
+        }
+    )
+    ds = lance.write_dataset(rows, tmp_path, mode="append")
+    ds.delete("id = 63")
+    ids = list(range(63)) + [64]
+    source = pa.table({"id": ids, "value": ids})
+    txn, _ = ds.merge_insert("id").when_matched_update_all().execute_uncommitted(source)
+    assert txn.operation.patch_fields == {0: [2]}
+    # Offset 63 is live in fragment 1 but has been deleted from fragment 0.
+    staged, _ = (
+        ds.merge_insert("id")
+        .when_matched_update_all()
+        .write_mode("rewrite_columns")
+        .execute_uncommitted(pa.table({"id": [127], "value": [127]}))
+    )
+    invalid = pickle.loads(pickle.dumps(txn))
+    invalid.operation.updated_fragment_offsets = {
+        0: staged.operation.updated_fragment_offsets[1]
+    }
+    with pytest.raises((ValueError, OSError), match="includes deleted rows"):
+        lance.LanceDataset.commit(tmp_path, invalid)
+    assert lance.dataset(tmp_path).version == ds.version
+    merged = lance.LanceDataset.commit(tmp_path, txn)
+    result = merged.to_table(columns=["id", "value"]).sort_by("id")
+    assert result["id"].to_pylist() == list(range(63)) + list(range(64, 128))
+    assert result["value"].to_pylist() == ids + rows["value"].to_pylist()[1:]
+
+
+@pytest.fixture
+def mixed_merge_dataset(tmp_path):
+    rng = random.Random(42)
+    return lance.write_dataset(
+        pa.table(
+            {
+                "id": range(128),
+                "value": [rng.randbytes(64) for _ in range(128)],
+                "payload": [rng.randbytes(1024) for _ in range(128)],
+            }
+        ),
+        tmp_path,
+        max_rows_per_file=64,
+        enable_stable_row_ids=True,
+    )
+
+
+def _stage_partial_merge(ds, ids):
+    txn, _ = (
+        ds.merge_insert("id")
+        .when_matched_update_all()
+        .execute_uncommitted(pa.table({"id": ids, "value": [b"updated"] * len(ids)}))
+    )
+    return txn
+
+
+def test_staged_mixed_merge_preserves_surviving_row_version(
+    tmp_path, mixed_merge_dataset
+):
+    from dataclasses import replace
+
+    ds = mixed_merge_dataset
+    ds.merge_insert("id").when_matched_update_all().write_mode(
+        "rewrite_columns"
+    ).execute(pa.table({"id": [100], "value": [b"earlier update"]}))
+    previous = ds.version
+    txn = _stage_partial_merge(ds, list(range(65)))
+    assert txn.operation.patch_fields == {0: [1]}
+    txn.operation.updated_fragments = [
+        replace(fragment, last_updated_at_version_meta=None)
+        if fragment.id == 1
+        else fragment
+        for fragment in txn.operation.updated_fragments
+    ]
+    committed = lance.LanceDataset.commit(tmp_path, pickle.loads(pickle.dumps(txn)))
+    rows = (
+        lance.dataset(tmp_path)
+        .to_table(columns=["id", "value", "_row_last_updated_at_version"])
+        .sort_by("id")
+    )
+    expected_versions = [committed.version] * 65 + [1] * 63
+    expected_versions[100] = previous
+    assert rows["_row_last_updated_at_version"].to_pylist() == expected_versions
+    assert rows["value"][100].as_py() == b"earlier update"
+
+
+@pytest.mark.parametrize(("mixed", "fragment"), [(True, 0), (True, 1), (False, 1)])
+def test_staged_partial_merge_preserves_concurrent_overlay_version(
+    tmp_path, mixed_merge_dataset, enable_unstable_data_overlay_files, mixed, fragment
+):
+    ds = mixed_merge_dataset
+    ids = list(range(63)) + [64] if mixed else [64]
+    txn = _stage_partial_merge(ds, ids)
+    assert txn.operation.patch_fields == ({0: [1]} if mixed else None)
+    file = _write_overlay_file(
+        ds,
+        tmp_path,
+        "overlay.lance",
+        pa.table({"payload": [b"new payload"]}),
+        fields=[2],
+    )
+    overlay = lance.LanceOperation.DataOverlayFile(file, offsets=[63])
+    overlay_head = lance.LanceDataset.commit(
+        ds,
+        lance.LanceOperation.DataOverlay(
+            [lance.LanceOperation.DataOverlayGroup(fragment, [overlay])]
+        ),
+        read_version=ds.version,
+    )
+    merged = lance.LanceDataset.commit(tmp_path, pickle.loads(pickle.dumps(txn)))
+    rows = (
+        lance.dataset(tmp_path)
+        .to_table(columns=["id", "value", "payload", "_row_last_updated_at_version"])
+        .sort_by("id")
+    )
+    overlay_id = 64 * fragment + 63
+    expected = ds.to_table().sort_by("id").to_pylist()
+    for row in expected:
+        row["_row_last_updated_at_version"] = ds.version
+        if row["id"] in ids:
+            row["value"] = b"updated"
+            row["_row_last_updated_at_version"] = merged.version
+        if row["id"] == overlay_id:
+            row["payload"] = b"new payload"
+            row["_row_last_updated_at_version"] = overlay_head.version
+    assert rows.to_pylist() == expected
+
+
+@pytest.mark.parametrize("case", ["disjoint", "overlap", "wrong_worker_hint"])
+def test_staged_mixed_merge_concurrent_delete(tmp_path, mixed_merge_dataset, case):
+    from lance.commit import CommitConflictError
+
+    ds = mixed_merge_dataset
+    ds.delete("id >= 66")
+    ids = list(range(64)) + [64]
+    txn = _stage_partial_merge(ds, ids)
+    assert txn.operation.patch_fields == {0: [1]}
+    assert txn._staged_merge_write is not None
+    if case == "wrong_worker_hint":
+        other = _stage_partial_merge(ds, list(range(64)) + [65])
+        txn._set_staged_merge_write(*other._staged_merge_write)
+    ds.delete("id = 65" if case == "disjoint" else "id = 64")
+    txn = pickle.loads(pickle.dumps(txn))
+    if case != "disjoint":
+        with pytest.raises(CommitConflictError):
+            lance.LanceDataset.commit(tmp_path, txn)
+        assert lance.dataset(tmp_path).version == ds.version
+        return
+    merged = lance.LanceDataset.commit(tmp_path, txn)
+    op = merged.read_transaction(merged.version).operation
+    assert op.removed_fragment_ids == [1]
+    assert [frag.id for frag in op.updated_fragments] == [0]
+    rows = merged.to_table(columns=["id", "value", "_rowid"]).sort_by("id")
+    assert rows["id"].to_pylist() == rows["_rowid"].to_pylist() == ids
+    assert rows["value"].to_pylist() == [b"updated"] * len(ids)
 
 
 def test_update_with_commit_updated_fragment_offsets():
@@ -6591,7 +7089,8 @@ def test_merge_analysis_spills_and_subplans(indexed, streaming, tmp_path):
     assert report["outcome"] == "complete", report["error"]
     assert report["index_used"] == indexed
     assert report["join_index_segments"] == int(indexed)
-    assert report["write_mode"] == ("rewrite_columns" if indexed else "rewrite_rows")
+    # One match in each three-row fragment favors moving just those rows.
+    assert report["write_mode"] == "rewrite_rows"
     assert report["stats"]["num_updated_rows"] == 2
     assert report["stats"]["bytes_written"] > 0
     assert report["join_duration_ns"] is not None

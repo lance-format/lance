@@ -2000,6 +2000,160 @@ async fn test_staged_merge_row_conflicts_retry_after_publication_race(
     assert_eq!(sorted_id_values(&committed).await, expected);
 }
 
+async fn stage_mixed_merge(dir: &TempStrDir) -> (Dataset, RecordBatch, UncommittedMergeInsert) {
+    let target = lance_datagen::gen_batch()
+        .with_seed(lance_datagen::Seed::from(42))
+        .col("id", array::step::<Int32Type>())
+        .col("value", array::rand_utf8(64.into(), false))
+        .col("payload", array::rand_utf8(1024.into(), false))
+        .into_batch_rows(RowCount::from(128))
+        .unwrap();
+    let dataset = InsertBuilder::new(dir.as_str())
+        .with_params(&WriteParams {
+            max_rows_per_file: 64,
+            enable_stable_row_ids: true,
+            ..Default::default()
+        })
+        .execute(vec![target.clone()])
+        .await
+        .unwrap();
+    let source = target.project(&[0, 1]).unwrap().slice(0, 65);
+    let source = RecordBatch::try_new(
+        source.schema(),
+        vec![
+            source.column(0).clone(),
+            Arc::new(StringArray::from(vec!["updated"; 65])),
+        ],
+    )
+    .unwrap();
+    let read = Arc::new(dataset.clone());
+    let staged = MergeInsertBuilder::try_new(read.clone(), vec!["id".into()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(crate::dataset::WhenNotMatched::DoNothing)
+        .try_build()
+        .unwrap()
+        .execute_uncommitted_batches(vec![source])
+        .await
+        .unwrap();
+    assert!(matches!(
+        &staged.transaction.operation,
+        Operation::Update {
+            update_mode: Some(UpdateMode::Mixed(_)),
+            ..
+        }
+    ));
+    (dataset, target, staged)
+}
+
+#[tokio::test]
+async fn staged_mixed_merge_accepts_unknown_deletion_count() {
+    let dir = TempStrDir::default();
+    let (dataset, _, staged) = stage_mixed_merge(&dir).await;
+    let read = Arc::new(dataset);
+    let mut transaction = staged.transaction;
+    for count in [Some(65), Some(0), None] {
+        let Operation::Update {
+            updated_fragments, ..
+        } = &mut transaction.operation
+        else {
+            unreachable!()
+        };
+        let moved = updated_fragments.iter_mut().find(|f| f.id == 1).unwrap();
+        moved.deletion_file.as_mut().unwrap().num_deleted_rows = count;
+        let result = CommitBuilder::new(read.clone())
+            .execute(transaction.clone())
+            .await;
+        if count.is_some() {
+            assert!(result.unwrap_err().to_string().contains("moved source"));
+            assert_eq!(Dataset::open(dir.as_str()).await.unwrap().version_id(), 1);
+        } else {
+            result.unwrap();
+            let reopened = Dataset::open(dir.as_str()).await.unwrap();
+            assert_eq!(reopened.count_rows(None).await.unwrap(), 128);
+            assert_eq!(reopened.fragments()[1].num_rows(), Some(63));
+        }
+    }
+}
+
+#[tokio::test]
+async fn staged_mixed_merge_restores_partial_source_after_losing_publication() {
+    let dir = TempStrDir::default();
+    let (mut dataset, target, staged) = stage_mixed_merge(&dir).await;
+    let read = Arc::new(dataset.clone());
+    let original = read.fragments()[1].clone();
+    // With only row 64 still live, the first attempt would retire fragment 1.
+    dataset.delete("id >= 65").await.unwrap();
+    let handler = Arc::new(GateNextCommitHandler {
+        inner: Arc::new(ConditionalPutCommitHandler),
+        gate_next: AtomicBool::new(true),
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let commit = CommitBuilder::new(read)
+        .with_commit_handler(handler.clone())
+        .with_affected_rows(staged.affected_rows.unwrap())
+        .with_inserted_row_count(0)
+        .execute(staged.transaction);
+    tokio::pin!(commit);
+    tokio::select! {
+        _ = handler.entered.notified() => {}
+        result = &mut commit => panic!("first attempt did not reach publication: {result:?}"),
+    }
+    // Restore the other source rows while the first manifest is being published.
+    let restore = Transaction::new(
+        dataset.version_id(),
+        Operation::Delete {
+            updated_fragments: vec![original],
+            deleted_fragment_ids: vec![],
+            predicate: String::new(),
+        },
+        None,
+    );
+    CommitBuilder::new(Arc::new(dataset))
+        .execute(restore)
+        .await
+        .unwrap();
+    handler.release.notify_one();
+    let committed = commit.await.unwrap();
+    assert_eq!(committed.version_id(), 4);
+    let Some(Transaction {
+        operation:
+            Operation::Update {
+                updated_fragments,
+                removed_fragment_ids,
+                ..
+            },
+        ..
+    }) = committed.read_transaction_by_version(4).await.unwrap()
+    else {
+        panic!("expected Update");
+    };
+    assert!(removed_fragment_ids.is_empty());
+    assert_eq!(updated_fragments.iter().filter(|f| f.id == 1).count(), 1);
+    let result = committed.scan().try_into_batch().await.unwrap();
+    assert_eq!(result.num_rows(), 128);
+    let mut seen = RoaringBitmap::new();
+    for (row, &id) in result["id"]
+        .as_primitive::<Int32Type>()
+        .values()
+        .iter()
+        .enumerate()
+    {
+        assert!(seen.insert(id as u32));
+        let expected = if id < 65 {
+            "updated"
+        } else {
+            target["value"].as_string::<i32>().value(id as usize)
+        };
+        assert_eq!(result["value"].as_string::<i32>().value(row), expected);
+        assert_eq!(
+            result["payload"].as_string::<i32>().value(row),
+            target["payload"].as_string::<i32>().value(id as usize)
+        );
+    }
+}
+
 async fn sorted_id_values(dataset: &Dataset) -> Vec<(i32, i32)> {
     let rows = dataset.scan().try_into_batch().await.unwrap();
     let ids = rows["id"].as_primitive::<Int32Type>();

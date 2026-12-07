@@ -136,6 +136,7 @@ impl<'a> TransactionRebase<'a> {
                 Operation::Update {
                     updated_fragments,
                     fields_modified,
+                    update_mode,
                     ..
                 } => {
                     // An in-place column rewrite is withdrawn from an index by
@@ -163,6 +164,20 @@ impl<'a> TransactionRebase<'a> {
                             live,
                             Some(lineage),
                         );
+                    } else if let Some(UpdateMode::Mixed(patches)) = update_mode {
+                        let schema = self.read_schema.as_ref().ok_or_else(|| Error::internal("Missing read schema for an index build over a mixed update"))?;
+                        for (fragment, fields) in patches {
+                            let ids = compacted_from(self.untagged_reuse.as_deref(), *fragment as u32);
+                            for index in new_indices.iter_mut() {
+                                let dependencies = index.dependency_fields();
+                                if fields.iter().any(|field| field_affects_index(*field as i32, &dependencies, schema)) {
+                                    let Some(bitmap) = index.fragment_bitmap.as_mut() else {
+                                        return Err(self.retryable_conflict_err(other_transaction, other_version));
+                                    };
+                                    *bitmap -= &ids;
+                                }
+                            }
+                        }
                     } else if let Some(reuse) = &self.untagged_reuse {
                         // An index built before a compaction covers its output's
                         // rows under the fragments the output was compacted from,

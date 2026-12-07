@@ -950,7 +950,7 @@ public class MergeInsertTest {
   }
 
   @ParameterizedTest
-  @CsvSource({"Auto, 2", "RewriteRows, 3"})
+  @CsvSource({"Auto, 3", "RewriteRows, 3", "RewriteColumns, 2"})
   public void testWriteModeOnIndexedPartialUpdate(
       MergeInsertParams.MergeWriteMode writeMode, int expectedFragments) throws Exception {
     try (Dataset wideDataset = createWideDataset()) {
@@ -971,6 +971,30 @@ public class MergeInsertTest {
           Assertions.assertEquals(expectedFragments, merged.getFragments().size());
           Assertions.assertEquals(WIDE_AFTER_UPDATE, readWide(merged).toString());
         }
+      }
+    }
+  }
+
+  @Test
+  public void testMixedUpdateTransactionRoundTrip() throws Exception {
+    try (Dataset target = createWideDataset();
+        VectorSchemaRoot source = buildPartialSource(0, 1, 2, 4);
+        ArrowArrayStream stream = convertToStream(source, allocator);
+        UncommittedMergeInsertResult staged =
+            target.mergeInsertUncommitted(
+                new MergeInsertParams(List.of("id"))
+                    .withMatchedUpdateAll()
+                    .withNotMatched(MergeInsertParams.WhenNotMatched.DoNothing),
+                stream)) {
+      Update update = Assertions.assertInstanceOf(Update.class, staged.transaction().operation());
+      Assertions.assertEquals(Optional.of(Update.UpdateMode.Mixed), update.updateMode());
+      Assertions.assertEquals(Map.of(0L, List.of(1L)), update.getPatchFields());
+      try (Dataset merged = target.commitTransaction(staged.transaction());
+          Transaction txn = merged.readTransaction().orElseThrow()) {
+        Update read = Assertions.assertInstanceOf(Update.class, txn.operation());
+        Assertions.assertEquals(update.getPatchFields(), read.getPatchFields());
+        Assertions.assertEquals(update.updateMode(), read.updateMode());
+        Assertions.assertEquals(6, merged.countRows());
       }
     }
   }

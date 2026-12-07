@@ -50,7 +50,7 @@ use crate::system_index::mem_wal::{
     CompactedSsTable, IndexCatchupProgress, MEM_WAL_INDEX_NAME, check_mem_wal_dir_id,
     load_mem_wal_index_details, new_mem_wal_index_meta, update_mem_wal_index_compacted_sstables,
 };
-use crate::transaction::UpdateMode::{RewriteColumns, RewriteRows};
+use crate::transaction::UpdateMode::{Mixed, RewriteColumns, RewriteRows};
 use crate::transaction::prepare::{FragReuseUpdate, PreparedIndices};
 use crate::transaction::row_version::resolve_update_version_metadata;
 use crate::transaction::update_map::apply_update_map;
@@ -1122,7 +1122,26 @@ impl Transaction {
                             return None;
                         }
                         if let Some(&updated) = updated_by_id.get(&f.id) {
+                            if let Some(Mixed(patches)) = update_mode
+                                && !patches.contains_key(&f.id)
+                            {
+                                // Moving rows only changes which positions are deleted.
+                                // The retained rows still belong to the current fragment.
+                                let mut retained = f.clone();
+                                retained.deletion_file = updated.deletion_file.clone();
+                                return Some(retained);
+                            }
                             let mut updated = updated.clone();
+                            // A concurrent overlay can stamp an unmatched row after this
+                            // update was staged. Restamp matched offsets on the latest
+                            // sequence, including the current snapshot's spilled sequence.
+                            if updated_fragment_offsets
+                                .as_ref()
+                                .is_some_and(|map| map.0.contains_key(&f.id))
+                            {
+                                updated.last_updated_at_version_meta =
+                                    f.last_updated_at_version_meta.clone();
+                            }
                             // Carry forward the fragment's current overlays (which
                             // may include ones added by a concurrent commit). An
                             // in-place column rewrite then tombstones the overlaid
@@ -1144,10 +1163,13 @@ impl Transaction {
                                     live_field_ids.contains(field_id) || spilled.contains(field_id)
                                 })
                             });
-                            if matches!(update_mode, Some(RewriteColumns)) {
+                            if let Some(fields) = update_mode
+                                .as_ref()
+                                .and_then(|mode| mode.patch_fields(f.id, fields_modified))
+                            {
                                 crate::format::overlay::tombstone_overlay_fields(
                                     &mut updated.overlays,
-                                    fields_modified,
+                                    fields,
                                 );
                             }
                             Some(updated)
@@ -1168,7 +1190,7 @@ impl Transaction {
                 final_fragments.extend(updated_frags);
 
                 if next_row_id.is_some()
-                    && matches!(update_mode, Some(RewriteColumns))
+                    && matches!(update_mode, Some(RewriteColumns | Mixed(_)))
                     && let Some(UpdatedFragmentOffsets(off_map)) = updated_fragment_offsets
                     && !off_map.is_empty()
                 {
@@ -1181,23 +1203,24 @@ impl Transaction {
                         // rewritten. validate_operation enforces this invariant before
                         // build_manifest is called; this guard catches any path that
                         // bypasses validation.
-                        if !updated_by_id.contains_key(&fragment.id) {
+                        let Some(staged) = updated_by_id.get(&fragment.id) else {
                             continue;
-                        }
+                        };
                         if bitmap.is_empty() {
                             continue;
                         }
-                        // Skip fragments with no existing version metadata: the helper
-                        // would fill unmatched rows with prev_version, fabricating a
-                        // last_updated stamp for rows that never had one.
-                        if fragment.last_updated_at_version_meta.is_none() {
+                        // Stable-ID migration leaves existing rows at implicit version 1.
+                        // Preserve that baseline when a writer stamped the matched rows.
+                        let base_version = if fragment.last_updated_at_version_meta.is_some() {
+                            prev_version
+                        } else if staged.last_updated_at_version_meta.is_some()
+                            || matches!(update_mode, Some(Mixed(_)))
+                        {
+                            1
+                        } else {
                             continue;
-                        }
-                        let max_allowed = existing_fragments
-                            .iter()
-                            .find(|f| f.id == fragment.id)
-                            .and_then(|f| f.physical_rows)
-                            .unwrap_or(1 << 24);
+                        };
+                        let max_allowed = fragment.physical_rows.unwrap_or(1 << 24);
                         if bitmap.len() as usize > max_allowed {
                             return Err(Error::invalid_input(format!(
                                 "updatedFragmentOffsets cardinality {} exceeds fragment {} limit {}",
@@ -1214,12 +1237,11 @@ impl Transaction {
                                 max_off, fragment.id, max_allowed
                             )));
                         }
-                        let offsets: Vec<usize> = bitmap.iter().map(|o| o as usize).collect();
-                        crate::rowids::version::refresh_row_latest_update_meta_for_partial_frag_rewrite_cols(
+                        crate::rowids::version::refresh_row_latest_update_meta_for_bitmap(
                             fragment,
-                            &offsets,
+                            bitmap,
                             new_version,
-                            prev_version,
+                            base_version,
                             config.spilled_row_lineage(),
                         )?;
                     }
@@ -1257,8 +1279,7 @@ impl Transaction {
                 }
 
                 if config.use_stable_row_ids()
-                    && update_mode.is_some()
-                    && *update_mode == Some(RewriteRows)
+                    && matches!(update_mode, Some(RewriteRows | Mixed(_)))
                 {
                     let pure_updated_frag_ids =
                         Self::collect_pure_rewrite_row_update_frags_ids(&new_fragments)?;
@@ -1266,7 +1287,17 @@ impl Transaction {
                     // collect all the original frag ids that contains the updated rows
                     let original_fragment_ids: Vec<u64> = removed_fragment_ids
                         .iter()
-                        .chain(updated_fragments.iter().map(|f| &f.id))
+                        .chain(
+                            updated_fragments
+                                .iter()
+                                .filter(|f| {
+                                    update_mode
+                                        .as_ref()
+                                        .and_then(|mode| mode.patch_fields(f.id, fields_modified))
+                                        .is_none()
+                                })
+                                .map(|f| &f.id),
+                        )
                         .copied()
                         .collect();
 
@@ -1277,8 +1308,13 @@ impl Transaction {
                     let original_overlaid_frags: HashMap<u32, &Fragment> = existing_fragments
                         .iter()
                         .filter(|f| {
-                            (removed_ids.contains(&f.id) || updated_by_id.contains_key(&f.id))
-                                && !f.overlays.is_empty()
+                            !f.overlays.is_empty()
+                                && (removed_ids.contains(&f.id)
+                                    || updated_by_id.contains_key(&f.id))
+                                && update_mode
+                                    .as_ref()
+                                    .and_then(|mode| mode.patch_fields(f.id, fields_modified))
+                                    .is_none()
                         })
                         .map(|f| (f.id as u32, f))
                         .collect();

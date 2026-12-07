@@ -46,11 +46,10 @@ async fn commit_timeout_reports_unknown_publication() {
 }
 
 #[tokio::test]
-async fn mixed_update_blocks_a_stale_base_registration() {
+async fn unknown_operation_blocks_a_stale_base_registration() {
     let initial = test_commit_table(4, 2).await;
     let mut staged = append_transaction(&initial, "rows.lance", &[4]).await;
-    // Keep the transaction separate so the fixture can supply the bytes of a
-    // writer that already understands mixed updates.
+    // Store a separate transaction so we can simulate a future unknown oneof arm.
     staged.transaction_properties = Some(Arc::new(HashMap::from([(
         "payload".into(),
         "x".repeat(crate::commit::MAX_INLINE_TRANSACTION_BYTES + 1),
@@ -63,23 +62,11 @@ async fn mixed_update_blocks_a_stale_base_registration() {
     let path = latest
         .transactions_dir()
         .join(latest.manifest.transaction_file.as_deref().unwrap());
-    let fragments = &latest.manifest.fragments;
-    let mixed = pb::transaction::MixedUpdate {
-        rewritten_rows: Some(pb::transaction::Update {
-            removed_fragment_ids: vec![fragments[0].id],
-            new_fragments: vec![(&fragments[2]).into()],
-            ..Default::default()
-        }),
-        column_patches: vec![pb::transaction::mixed_update::ColumnPatch {
-            fragment: Some((&fragments[1]).into()),
-            updated_row_offsets: None,
-            rewritten_field_ids: vec![1],
-        }],
-    };
+    // Prost represents an unrecognized oneof arm as None.
     let record = pb::Transaction {
         read_version: initial.version_id(),
         uuid: Uuid::new_v4().to_string(),
-        operation: Some(pb::transaction::Operation::MixedUpdate(mixed)),
+        operation: None,
         ..Default::default()
     };
     latest
@@ -91,11 +78,11 @@ async fn mixed_update_blocks_a_stale_base_registration() {
     latest.state.metadata_cache.clear().await;
     let history = latest.get_transactions(2).await.unwrap();
     assert_eq!(history.len(), 2);
-    let mixed = history[0].as_ref().unwrap();
-    assert_eq!(mixed.uuid, record.uuid);
-    assert_eq!(mixed.read_version, initial.version_id());
-    assert!(matches!(mixed.operation, Operation::Unknown { .. }));
-    let err = pb::Transaction::try_from(mixed).unwrap_err();
+    let unknown = history[0].as_ref().unwrap();
+    assert_eq!(unknown.uuid, record.uuid);
+    assert_eq!(unknown.read_version, initial.version_id());
+    assert!(matches!(unknown.operation, Operation::Unknown { .. }));
+    let err = pb::Transaction::try_from(unknown).unwrap_err();
     assert!(matches!(err, Error::NotSupported { .. }), "{err}");
     assert!(err.to_string().contains(&record.uuid), "{err}");
     let add_base = Transaction::new(

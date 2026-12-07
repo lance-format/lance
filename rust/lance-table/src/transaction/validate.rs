@@ -379,6 +379,153 @@ fn remap_fragment_field_ids(
     }
 }
 
+fn validate_mixed_update(
+    manifest: &Manifest,
+    updated: &[Fragment],
+    new_fragments: &[Fragment],
+    removed: &[u64],
+    patch_fields: &HashMap<u64, Vec<u32>>,
+    offsets: Option<&UpdatedFragmentOffsets>,
+) -> Result<()> {
+    let patched = patch_fields.len();
+    if patched == 0 || new_fragments.is_empty() || (removed.is_empty() && updated.len() <= patched)
+    {
+        return Err(Error::invalid_input(
+            "MixedUpdate requires both patched source fragments and moved rows",
+        ));
+    }
+    let mut source_ids: HashSet<u64> = removed.iter().copied().collect();
+    if source_ids.len() != removed.len() || removed.iter().any(|id| patch_fields.contains_key(id)) {
+        return Err(Error::invalid_input(
+            "MixedUpdate removed fragment IDs must be distinct from patch sources",
+        ));
+    }
+    let stable = manifest.uses_stable_row_ids();
+    if offsets.is_some_and(|map| map.0.keys().any(|id| !patch_fields.contains_key(id))) {
+        return Err(Error::invalid_input(
+            "MixedUpdate offsets reference an unpatched fragment",
+        ));
+    }
+    let originals: HashMap<_, _> = manifest.fragments.iter().map(|f| (f.id, f)).collect();
+    for id in removed {
+        if !originals.contains_key(id) {
+            return Err(Error::invalid_input(format!(
+                "Missing MixedUpdate removed source {id}"
+            )));
+        }
+    }
+    let live_fields = manifest.schema.field_ids().into_iter().collect();
+    let mut patches_seen = 0;
+    for fragment in updated {
+        let id = fragment.id;
+        if !source_ids.insert(id) {
+            return Err(Error::invalid_input(format!(
+                "Duplicate MixedUpdate source fragment {id}"
+            )));
+        }
+        let original = originals
+            .get(&id)
+            .ok_or_else(|| Error::invalid_input(format!("Missing MixedUpdate source {id}")))?;
+        let Some(fields) = patch_fields.get(&id) else {
+            // A retained row-move source contributes a new deletion vector only.
+            if original.files != fragment.files
+                || original.physical_rows != fragment.physical_rows
+                || original.row_id_meta != fragment.row_id_meta
+                || original.created_at_version_meta != fragment.created_at_version_meta
+                || fragment.deletion_file.is_none()
+                || original.deletion_file == fragment.deletion_file
+                || fragment
+                    .deletion_file
+                    .as_ref()
+                    .and_then(|d| d.num_deleted_rows)
+                    .zip(fragment.physical_rows)
+                    .is_some_and(|(deleted, rows)| deleted > rows)
+                || original
+                    .num_rows()
+                    .zip(fragment.num_rows())
+                    .is_some_and(|(before, after)| after >= before)
+            {
+                return Err(Error::invalid_input(format!(
+                    "MixedUpdate moved source {id} must retain its data and delete matched rows"
+                )));
+            }
+            continue;
+        };
+        patches_seen += 1;
+        if original.physical_rows != fragment.physical_rows
+            || original.deletion_file != fragment.deletion_file
+            || original.row_id_meta != fragment.row_id_meta
+            || original.created_at_version_meta != fragment.created_at_version_meta
+        {
+            return Err(Error::invalid_input(format!(
+                "MixedUpdate patch changed row positions or identities in fragment {id}"
+            )));
+        }
+        let bitmap = offsets.and_then(|map| map.0.get(&id));
+        if stable != bitmap.is_some()
+            || bitmap.is_some_and(|b| {
+                b.is_empty()
+                    || b.max().is_some_and(|offset| {
+                        fragment.physical_rows.is_none_or(|n| offset as usize >= n)
+                    })
+            })
+        {
+            return Err(Error::invalid_input(format!(
+                "MixedUpdate fragment {id} must have valid matched offsets exactly when stable row IDs are enabled"
+            )));
+        }
+        // Validate against the backing files so an imported or staged transaction
+        // cannot keep an index by omitting a field that its patch actually rewrote.
+        let before = fragment_field_locations(original, &live_fields);
+        let after = fragment_field_locations(fragment, &live_fields);
+        let distinct: HashSet<_> = fields.iter().copied().collect();
+        if distinct.is_empty()
+            || distinct.len() != fields.len()
+            || before.keys().any(|field| !after.contains_key(field))
+            || after.iter().any(|(field, location)| {
+                (before.get(field) != Some(location)) != distinct.contains(field)
+            })
+            || distinct.iter().any(|field| !after.contains_key(field))
+        {
+            return Err(Error::invalid_input(format!(
+                "MixedUpdate rewritten fields do not match the changed data files in fragment {id}"
+            )));
+        }
+    }
+    if patches_seen != patched {
+        return Err(Error::invalid_input(
+            "MixedUpdate names a source patch without an updated fragment",
+        ));
+    }
+    Ok(())
+}
+
+fn fragment_field_locations<'a>(
+    fragment: &'a Fragment,
+    live_fields: &HashSet<i32>,
+) -> HashMap<u32, (Option<u32>, &'a str, Option<i32>)> {
+    fragment
+        .files
+        .iter()
+        .flat_map(|file| {
+            file.fields
+                .iter()
+                .enumerate()
+                .filter(|(_, field)| live_fields.contains(*field))
+                .map(move |(i, &field)| {
+                    (
+                        field as u32,
+                        (
+                            file.base_id,
+                            file.path.as_str(),
+                            file.column_indices.get(i).copied(),
+                        ),
+                    )
+                })
+        })
+        .collect()
+}
+
 /// Validate the operation is valid for the given manifest.
 pub fn validate_operation(manifest: Option<&Manifest>, operation: &Operation) -> Result<()> {
     let manifest = match (manifest, operation) {
@@ -431,12 +578,23 @@ pub fn validate_operation(manifest: Option<&Manifest>, operation: &Operation) ->
         Operation::Update {
             updated_fragments,
             new_fragments,
+            removed_fragment_ids,
             updated_fragment_offsets,
             update_mode,
             ..
         } => {
             schema_fragments_valid(Some(manifest), &manifest.schema, updated_fragments)?;
             schema_fragments_valid(Some(manifest), &manifest.schema, new_fragments)?;
+            if let Some(UpdateMode::Mixed(fields)) = update_mode {
+                validate_mixed_update(
+                    manifest,
+                    updated_fragments,
+                    new_fragments,
+                    removed_fragment_ids,
+                    fields,
+                    updated_fragment_offsets.as_ref(),
+                )?;
+            }
             // Key-presence check only applies to RewriteColumns: that is the only
             // mode where build_manifest stamps version metadata using off_map keys,
             // so a stray key can corrupt an unrelated fragment's metadata.

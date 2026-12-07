@@ -237,6 +237,12 @@ impl<'a> TransactionRebase<'a> {
             if !self.modified_fragment_ids.contains(&updated.id) {
                 continue;
             }
+            // A staged patch copied every physical row in its column. Applying
+            // it over a new deletion or backing file needs a fresh snapshot.
+            if matches!(&self.transaction.operation, Operation::Update { update_mode: Some(UpdateMode::Mixed(patches)), .. } if patches.contains_key(&updated.id))
+            {
+                return Err(self.retryable_conflict_err(other, version));
+            }
             let Some((original, needs_rewrite)) = self.initial_fragments.get_mut(&updated.id)
             else {
                 return Err(self.retryable_conflict_err(other, version));
@@ -259,7 +265,6 @@ impl<'a> TransactionRebase<'a> {
             compacted_sstables: self_compacted_sstables,
             new_fragments: self_new_fragments,
             update_mode: self_update_mode,
-            updated_fragments: self_updated_fragments,
             fields_modified: self_fields_modified,
             fields_for_preserving_frag_bitmap,
             mem_wal_dir_id,
@@ -278,6 +283,7 @@ impl<'a> TransactionRebase<'a> {
                     (Some(self_keys), Some(other_keys)) => {
                         if self_keys.field_ids != other_keys.field_ids
                             || self.writes_key_fields(self_fields_modified, other_keys)
+                            || matches!(self_update_mode, Some(UpdateMode::Mixed(patches)) if patches.values().any(|fields| self.writes_key_fields(fields, other_keys)))
                         {
                             // Filters only describe inserts in the same key domain.
                             return Err(
@@ -341,7 +347,14 @@ impl<'a> TransactionRebase<'a> {
                     // carrying a data file for a field the schema no longer
                     // has. Same rule `check_data_replacement_txn` applies to
                     // the other operation that rewrites a field in place.
-                    for field in self_fields_modified {
+                    let patched_fields = match self_update_mode {
+                        Some(UpdateMode::Mixed(patches)) => Some(patches.values().flatten()),
+                        _ => None,
+                    };
+                    for field in self_fields_modified
+                        .iter()
+                        .chain(patched_fields.into_iter().flatten())
+                    {
                         if schema.field_by_id(*field as i32).is_none() {
                             return Err(
                                 self.retryable_conflict_err(other_transaction, other_version)
@@ -351,59 +364,31 @@ impl<'a> TransactionRebase<'a> {
                     Ok(())
                 }
                 Operation::DataOverlay { groups } => {
-                    // Our update recomputed rows from the pre-overlay base, so if
-                    // it commits over an overlay it would silently undo the
-                    // overlay's values for any cell it recomputed.
-                    //
-                    // An in-place column rewrite (RewriteColumns) writes a
-                    // replacement file covering *every* row of each fragment it
-                    // touches, filled from the snapshot it read. `build_manifest`
-                    // then tombstones every overlay for the fields it rewrote, so
-                    // an overlay value on a row this update never matched is
-                    // dropped and the stale copied value becomes visible. Retry
-                    // whenever the overlay touches a fragment we rewrote and a
-                    // field we rewrote; the retry re-reads the overlaid values.
-                    if matches!(self_update_mode, Some(UpdateMode::RewriteColumns)) {
-                        let rewritten: HashSet<u64> = self_updated_fragments
-                            .iter()
-                            .map(|fragment| fragment.id)
-                            .collect();
-                        for group in groups {
-                            if !rewritten.contains(&group.fragment_id) {
-                                continue;
-                            }
-                            let overlaps_rewritten_field = group.overlays.iter().any(|overlay| {
-                                overlay.data_file.fields.iter().any(|&field| {
-                                    field >= 0 && self_fields_modified.contains(&(field as u32))
-                                })
-                            });
-                            if overlaps_rewritten_field {
-                                return Err(
-                                    self.retryable_conflict_err(other_transaction, other_version)
-                                );
-                            }
-                        }
-                        return Ok(());
-                    }
-
-                    // A row-moving update (RewriteRows) relocates the rows it
-                    // touches out to new fragments; only the rows it actually
-                    // moved lose their overlay, so we conflict only when the
-                    // moved rows intersect the overlay's coverage.
-                    let moves_rows = !self_new_fragments.is_empty()
-                        && matches!(self_update_mode, Some(UpdateMode::RewriteRows) | None);
-                    if !moves_rows {
-                        return Ok(());
-                    }
-                    // `affected_rows` holds the physical offsets (per fragment)
-                    // this update moved. The overlay's coverage is in the same
-                    // physical-offset space, so we can intersect the two in
-                    // memory. Without affected rows we cannot be precise, so we
-                    // fall back to a fragment-granular conflict.
                     for group in groups {
                         if !self.modified_fragment_ids.contains(&group.fragment_id) {
                             continue;
                         }
+                        if let Some(fields) = self_update_mode.as_ref().and_then(|mode| {
+                            mode.patch_fields(group.fragment_id, self_fields_modified)
+                        }) {
+                            // The replacement copies even unmatched rows from the read snapshot.
+                            // A newer overlay on any copied field requires rebuilding the patch.
+                            if group
+                                .overlays
+                                .iter()
+                                .flat_map(|overlay| overlay.data_file.fields.iter())
+                                .any(|&field| field >= 0 && fields.contains(&(field as u32)))
+                            {
+                                return Err(
+                                    self.retryable_conflict_err(other_transaction, other_version)
+                                );
+                            }
+                            continue;
+                        }
+                        if self_new_fragments.is_empty() {
+                            continue;
+                        }
+                        // A moved row loses the overlay at its original physical address.
                         let Some(affected_rows) = self.affected_rows else {
                             return Err(
                                 self.retryable_conflict_err(other_transaction, other_version)
@@ -689,13 +674,13 @@ impl<'a> TransactionRebase<'a> {
                         // update may rewrite one of our fields in place. Either makes the
                         // file stale. (RewriteColumns new_fragments are unrelated inserts,
                         // not moved rows, so they stay aligned.)
-                        let moved_rows = !new_fragments.is_empty()
-                            && matches!(update_mode, Some(UpdateMode::RewriteRows) | None);
+                        let patch_fields = update_mode.as_ref().and_then(|mode| mode.patch_fields(replacement.0, fields_modified));
+                        let moved_rows = !new_fragments.is_empty() && patch_fields.is_none();
                         let field_rewritten = replacement
                             .1
                             .fields
                             .iter()
-                            .any(|f| *f >= 0 && fields_modified.contains(&(*f as u32)));
+                            .any(|f| *f >= 0 && patch_fields.unwrap_or(fields_modified).contains(&(*f as u32)));
                         if moved_rows || field_rewritten {
                             return Err(
                                 self.retryable_conflict_err(other_transaction, other_version)
@@ -880,10 +865,15 @@ impl<'a> TransactionRebase<'a> {
                 if removed_ours {
                     return Err(self.retryable_conflict_err(other_transaction, other_version));
                 }
-                let moves_rows = !new_fragments.is_empty()
-                    && matches!(update_mode, Some(UpdateMode::RewriteRows) | None);
-                if moves_rows {
+                if !new_fragments.is_empty() {
                     for updated in updated_fragments {
+                        if update_mode
+                            .as_ref()
+                            .and_then(|mode| mode.patch_fields(updated.id, &[]))
+                            .is_some()
+                        {
+                            continue;
+                        }
                         if let Some((_, needs_row_check)) =
                             self.initial_fragments.get_mut(&updated.id)
                         {

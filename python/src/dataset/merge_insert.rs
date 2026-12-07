@@ -493,6 +493,7 @@ impl MergeInsertBuilder {
         dict.set_item(
             "write_mode",
             match report.write_mode {
+                MergeInsertWriteStrategy::Mixed => "mixed",
                 MergeInsertWriteStrategy::DeleteOnly => "delete_only",
                 MergeInsertWriteStrategy::RewriteRows => "rewrite_rows",
                 MergeInsertWriteStrategy::RewriteColumns => "rewrite_columns",

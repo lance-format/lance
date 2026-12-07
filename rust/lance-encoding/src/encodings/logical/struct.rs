@@ -1784,14 +1784,19 @@ mod tests {
     #[case::empty(false, false, STRUCTURAL_ENCODING_MINIBLOCK)]
     #[case::all_null(true, false, STRUCTURAL_ENCODING_MINIBLOCK)]
     #[case::sparse(true, true, STRUCTURAL_ENCODING_SPARSE)]
-    #[case::fullzip(true, true, STRUCTURAL_ENCODING_FULLZIP)]
+    #[case::variable_fullzip(true, true, STRUCTURAL_ENCODING_FULLZIP)]
     #[tokio::test]
     async fn test_plan_decoded_bytes_list_unsupported_layout(
         #[case] is_nullable: bool,
         #[case] has_values: bool,
         #[case] layout: &str,
     ) {
-        let child = Arc::new(list_estimate_field("item", DataType::Int32, true));
+        let item_type = if layout == STRUCTURAL_ENCODING_FULLZIP {
+            DataType::Utf8
+        } else {
+            DataType::Int32
+        };
+        let child = Arc::new(list_estimate_field("item", item_type, true));
         let field =
             list_estimate_field("lists", DataType::List(child.clone()), is_nullable).with_metadata(
                 HashMap::from([(STRUCTURAL_ENCODING_META_KEY.to_string(), layout.to_string())]),

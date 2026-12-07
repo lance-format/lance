@@ -12,7 +12,6 @@ use lance_table::io::commit::{CommitError, CommitHandler, ManifestLocation, Mani
 use lance_table::transaction::{
     FragReuseUpdate, Operation, Transaction, canonicalize_non_reusable_field_ids,
     validate_detached_non_reusable_field_ids, validate_non_reusable_field_id_transition,
-    validate_operation,
 };
 use prost::Message;
 use rand::{Rng, rng};
@@ -27,7 +26,9 @@ use super::publish::{
     write_manifest_file_for_transaction, write_transaction_file,
 };
 use super::retry::{maybe_timeout, timeout_error};
-use super::transaction::{build_config_for_attempt, finish_built_manifest, prepare_attempt};
+use super::transaction::{
+    build_config_for_attempt, finish_built_manifest, prepare_attempt, validate_attempt_operation,
+};
 use super::{CommitHooks, CommitTransactionOptions};
 
 async fn do_commit_detached_transaction(
@@ -57,7 +58,7 @@ async fn do_commit_detached_transaction(
     canonicalize_non_reusable_field_ids(Some(&dataset.manifest), &mut transaction.operation, None)?;
     let transaction = &transaction;
     validate_detached_non_reusable_field_ids(&dataset.manifest, &transaction.operation)?;
-    validate_operation(Some(&dataset.manifest), &transaction.operation)?;
+    validate_attempt_operation(dataset, &transaction.operation).await?;
     // Detached commits skip the rebase pipeline, so a rewrite's transition
     // intent would never be assembled or validated (a dummy intent plus a
     // hand-built entry would satisfy the manifest chokepoint unvalidated).

@@ -129,7 +129,7 @@ class MergeInsertAnalysis(TypedDict):
     error: Optional[str]
     elapsed_ns: int
     pool_peak_reserved_bytes: Optional[int]
-    write_mode: Literal["rewrite_rows", "rewrite_columns", "delete_only"]
+    write_mode: Literal["rewrite_rows", "rewrite_columns", "mixed", "delete_only"]
     fragments_touched: Optional[int]
     stats: Optional[Dict[str, int]]
     counts: Dict[str, int]
@@ -370,18 +370,16 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         occupy: for a KB-scale update of a MB-per-row table that is nearly
         always, and for a table whose columns are all narrow it may never be.
 
-        The per-fragment matched row count that decides this is only known once
-        the join has run, so the caller picks rather than the planner guessing.
+        An automatic matched update can use both strategies in one commit.
 
         Parameters
         ----------
         mode : {'auto', 'rewrite_rows', 'rewrite_columns'}
-            ``auto`` (default) lets the engine choose. It rewrites whole rows,
-            except on the one path that predates this parameter: a
-            partial-schema update whose join key carries a scalar index patches
-            columns. ``rewrite_rows`` deletes the matched rows and writes whole
-            rows into new fragments; for a partial-schema update it gives up
-            that index probe, since the indexed path only ever patches columns.
+            ``auto`` (default) compares matched row counts and the stored sizes
+            of the affected columns in each fragment for eligible partial-schema
+            updates. The join can use a scalar index on the join key.
+            ``rewrite_rows`` deletes the matched rows and writes whole rows
+            into new fragments, using the full-schema writer.
             ``rewrite_columns`` attaches new data files holding the source
             columns to the fragments that already hold the matched rows; it
             raises if the merge cannot be expressed that way, which requires

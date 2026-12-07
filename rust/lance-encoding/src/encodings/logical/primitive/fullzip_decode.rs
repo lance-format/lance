@@ -774,10 +774,79 @@ struct FixedFullZipDecoder {
     num_rows: u64,
 }
 
+#[derive(Debug)]
+struct RepeatedFullZipSpan {
+    end: usize,
+    rows: u64,
+    items: u64,
+}
+
 impl FixedFullZipDecoder {
+    /// Walk the interleaved controls once to translate logical rows to stored items.
+    /// The decoder cursor is advanced only by the caller that drains the slice.
+    fn repeated_span(
+        &self,
+        data: &[u8],
+        start: usize,
+        num_rows: u64,
+    ) -> Result<RepeatedFullZipSpan> {
+        let mut end = start;
+        let mut rows_started = 0;
+        let mut num_items = 0;
+        let bytes_per_word = self.details.bytes_per_word();
+        while end < data.len() {
+            // The item walk is driven by the control words themselves, so a page that
+            // disagrees with its own layout can step past the end of the buffer.  Check
+            // before every read and every advance so that a malformed page is reported
+            // instead of panicking in `slice_with_length`.
+            let bytes_avail = data.len() - end;
+            if bytes_avail < bytes_per_word {
+                return Err(Error::corrupt_file_named(
+                    "fixed_full_zip",
+                    format!(
+                        "truncated control word: {bytes_avail} byte(s) remain in the page \
+                         buffer but a control word requires {bytes_per_word}"
+                    ),
+                ));
+            }
+            let control = self.details.ctrl_word_parser.parse_desc(
+                &data[end..],
+                self.details.max_rep,
+                self.details.max_visible_def,
+            );
+            if control.is_new_row {
+                if rows_started == num_rows {
+                    break;
+                }
+                rows_started += 1;
+            }
+            num_items += 1;
+            let bytes_in_item = if control.is_visible {
+                self.total_bytes_per_value
+            } else {
+                bytes_per_word
+            };
+            if bytes_in_item > bytes_avail {
+                return Err(Error::corrupt_file_named(
+                    "fixed_full_zip",
+                    format!(
+                        "truncated item: {bytes_avail} byte(s) remain in the page buffer at \
+                         offset {end} but the item requires {bytes_in_item}"
+                    ),
+                ));
+            }
+            end += bytes_in_item;
+        }
+        Ok(RepeatedFullZipSpan {
+            end,
+            rows: rows_started,
+            items: num_items,
+        })
+    }
+
     fn slice_next_task(&mut self, num_rows: u64) -> Result<FullZipDecodeTaskItem> {
         debug_assert!(num_rows > 0);
-        let cur_buf = self.data.front_mut().ok_or_else(|| {
+        let cur_buf = self.data.front().ok_or_else(|| {
             Error::corrupt_file_named(
                 "fixed_full_zip",
                 format!("page data ran out with {num_rows} row(s) left to decode"),
@@ -785,59 +854,9 @@ impl FixedFullZipDecoder {
         })?;
         let start = self.offset_in_current;
         if self.details.ctrl_word_parser.has_rep() {
-            // This is a slightly slower path.  In order to figure out where to split we need to
-            // examine the rep index so we can convert num_lists to num_rows
-            let mut rows_started = 0;
-            // We always need at least one value.  Now loop through until we have passed num_rows
-            // values
-            let mut num_items = 0;
-            let bytes_per_word = self.details.bytes_per_word();
-            while self.offset_in_current < cur_buf.len() {
-                // The item walk is driven by the control words themselves, so a page that
-                // disagrees with its own layout can step past the end of the buffer.  Check
-                // before every read and every advance so that a malformed page is reported
-                // instead of panicking in `slice_with_length`.
-                let bytes_avail = cur_buf.len() - self.offset_in_current;
-                if bytes_avail < bytes_per_word {
-                    return Err(Error::corrupt_file_named(
-                        "fixed_full_zip",
-                        format!(
-                            "truncated control word: {bytes_avail} byte(s) remain in the page \
-                             buffer but a control word requires {bytes_per_word}"
-                        ),
-                    ));
-                }
-                let control = self.details.ctrl_word_parser.parse_desc(
-                    &cur_buf[self.offset_in_current..],
-                    self.details.max_rep,
-                    self.details.max_visible_def,
-                );
-                if control.is_new_row {
-                    if rows_started == num_rows {
-                        break;
-                    }
-                    rows_started += 1;
-                }
-                num_items += 1;
-                let bytes_in_item = if control.is_visible {
-                    self.total_bytes_per_value
-                } else {
-                    bytes_per_word
-                };
-                if bytes_in_item > bytes_avail {
-                    return Err(Error::corrupt_file_named(
-                        "fixed_full_zip",
-                        format!(
-                            "truncated item: {bytes_avail} byte(s) remain in the page buffer at \
-                             offset {} but the item requires {bytes_in_item}",
-                            self.offset_in_current
-                        ),
-                    ));
-                }
-                self.offset_in_current += bytes_in_item;
-            }
-
-            let task_slice = cur_buf.slice_with_length(start, self.offset_in_current - start);
+            let span = self.repeated_span(cur_buf, start, num_rows)?;
+            let task_slice = cur_buf.slice_with_length(start, span.end - start);
+            self.offset_in_current = span.end;
             if self.offset_in_current == cur_buf.len() {
                 self.data.pop_front();
                 self.offset_in_current = 0;
@@ -847,10 +866,10 @@ impl FixedFullZipDecoder {
                 data: PerValueDataBlock::Fixed(FixedWidthDataBlock {
                     data: task_slice,
                     bits_per_value: self.bytes_per_value as u64 * 8,
-                    num_values: num_items,
+                    num_values: span.items,
                     block_info: BlockInfo::new(),
                 }),
-                rows_in_buf: rows_started,
+                rows_in_buf: span.rows,
             })
         } else {
             // If there's no repetition we can calculate the slicing point by just multiplying
@@ -886,6 +905,56 @@ impl FixedFullZipDecoder {
 }
 
 impl StructuralPageDecoder for FixedFullZipDecoder {
+    fn decoded_repeated_bytes(
+        &self,
+        num_rows: u64,
+        bits_per_value: Option<u64>,
+    ) -> Result<crate::decoder::RepeatedSizeEstimate> {
+        let bits = bits_per_value.ok_or_else(|| {
+            Error::not_supported(
+                "Repeated fixed FullZip planning requires a fixed decoded value width",
+            )
+        })?;
+        let (items, stored_bytes) = if self.details.ctrl_word_parser.has_rep() {
+            let mut remaining = num_rows;
+            let mut items = 0_u64;
+            let mut stored = 0_u128;
+            for (i, buffer) in self.data.iter().enumerate() {
+                if remaining == 0 {
+                    break;
+                }
+                let start = if i == 0 { self.offset_in_current } else { 0 };
+                let span = self.repeated_span(buffer, start, remaining)?;
+                remaining -= span.rows;
+                items = items.checked_add(span.items).ok_or_else(|| {
+                    Error::not_supported("Repeated FullZip item count overflowed u64")
+                })?;
+                stored += (span.end - start) as u128;
+            }
+            if remaining != 0 {
+                return Err(Error::corrupt_file_named(
+                    "fixed_full_zip",
+                    format!("page data ran out with {remaining} row(s) left to size"),
+                ));
+            }
+            (items, stored)
+        } else {
+            (
+                num_rows,
+                u128::from(num_rows) * self.total_bytes_per_value as u128,
+            )
+        };
+        // Include the unzipped input, both possible u16 level buffers and the
+        // expanded values. Empty/null markers count as items for enclosing lists.
+        let values = (u128::from(bits) * u128::from(items)).div_ceil(8);
+        let bytes = u64::try_from(values + 4 * u128::from(items) + stored_bytes)
+            .map_err(|_| Error::not_supported("Repeated FullZip decoded size overflowed u64"))?;
+        Ok(crate::decoder::RepeatedSizeEstimate {
+            bytes,
+            max_items: items,
+        })
+    }
+
     fn drain(&mut self, num_rows: u64) -> Result<Box<dyn DecodePageTask>> {
         if self.total_bytes_per_value == 0 {
             // No bytes per row: constant-null page with no ctrl-word bytes.

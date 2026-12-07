@@ -2122,6 +2122,61 @@ fn count_data_files(base_dir: &str) -> usize {
         .count()
 }
 
+#[tokio::test]
+async fn test_merge_insert_forced_columns_preserve_files_on_lineage_read_failure() {
+    use lance_core::ROW_LAST_UPDATED_AT_VERSION_FIELD_ID;
+    use lance_table::format::RowDatasetVersionMeta;
+
+    let target = record_batch!(
+        ("id", Int64, [1, 2]),
+        ("value", Int64, [10, 20]),
+        ("payload", Int64, [100, 200])
+    )
+    .unwrap();
+    let directory = TempStrDir::default();
+    let dataset = InsertBuilder::new(directory.as_str())
+        .with_params(&WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        })
+        .execute(vec![target.clone()])
+        .await
+        .unwrap();
+    let data_files = || {
+        std::fs::read_dir(std::path::Path::new(directory.as_str()).join("data"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = data_files();
+
+    // Only the worker's view references the missing spilled column. The
+    // published head remains independently readable throughout the failed write.
+    let mut manifest = dataset.manifest.as_ref().clone();
+    let fragment = &mut Arc::make_mut(&mut manifest.fragments)[0];
+    fragment.last_updated_at_version_meta = Some(RowDatasetVersionMeta::Column);
+    let mut lineage = fragment.files[0].clone();
+    lineage.path = "unavailable-lineage.lance".into();
+    lineage.fields = Arc::from([ROW_LAST_UPDATED_AT_VERSION_FIELD_ID]);
+    lineage.column_indices = Arc::from([0]);
+    fragment.files.push(lineage);
+    let worker = dataset.with_manifest_view(Arc::new(manifest));
+    let job = MergeInsertBuilder::try_new(Arc::new(worker), vec!["id".into()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .write_mode(MergeInsertWriteMode::RewriteColumns)
+        .try_build()
+        .unwrap();
+    let source = record_batch!(("id", Int64, [1]), ("value", Int64, [99])).unwrap();
+    let error = job.execute_batches(vec![source]).await.unwrap_err();
+    assert!(error.to_string().contains("unavailable-lineage"), "{error}");
+    assert_eq!(data_files(), before);
+    let head = Dataset::open(directory.as_str()).await.unwrap();
+    assert_eq!(head.version_id(), dataset.version_id());
+    assert_eq!(head.scan().try_into_batch().await.unwrap(), target);
+}
+
 /// Site 3 in PR #6320: when `MergeInsertJob::apply_deletions` fails after
 /// the new fragments have been written, the new data files must be cleaned up.
 #[tokio::test]

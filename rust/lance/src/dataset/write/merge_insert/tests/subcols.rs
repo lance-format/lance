@@ -15,6 +15,107 @@ struct Fixtures {
     new_data: RecordBatch,
 }
 
+#[rstest]
+#[case::scan(false, false)]
+#[case::indexed_stable(true, true)]
+#[tokio::test]
+async fn adaptive_merge_writes_dense_and_sparse_fragments_together(
+    #[case] indexed: bool,
+    #[case] stable_ids: bool,
+) {
+    let target = lance_datagen::gen_batch()
+        .with_seed(Seed::from(42))
+        .col("id", array::step::<UInt32Type>())
+        .col("value", array::rand_utf8(64.into(), false))
+        .col("payload", array::rand_utf8(1024.into(), false))
+        .into_batch_rows(RowCount::from(128))
+        .unwrap();
+    let source = target.project(&[0, 1]).unwrap().slice(0, 65);
+    let replacement = StringArray::from_iter_values((0..65).map(|i| format!("updated-{i:04}")));
+    let source = RecordBatch::try_new(
+        source.schema(),
+        vec![source.column(0).clone(), Arc::new(replacement)],
+    )
+    .unwrap();
+    let mut ds = Dataset::write(
+        Box::new(RecordBatchIterator::new(
+            [Ok(target.clone())],
+            target.schema(),
+        )),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 64,
+            enable_stable_row_ids: stable_ids,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    if indexed {
+        ds.create_index(
+            &["id"],
+            IndexType::Scalar,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    }
+    let version = ds.version().version;
+    let (ds, stats) = MergeInsertBuilder::try_new(Arc::new(ds), vec!["id".into()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .try_build()
+        .unwrap()
+        .execute_reader(Box::new(RecordBatchIterator::new(
+            [Ok(source.clone())],
+            source.schema(),
+        )))
+        .await
+        .unwrap();
+
+    assert_eq!(ds.version().version, version + 1);
+    assert_eq!(stats.num_updated_rows, 65);
+    let actual = ds.scan().try_into_batch().await.unwrap();
+    assert_eq!(actual.num_rows(), 128);
+    let mut seen = HashSet::new();
+    for (row, &id) in actual["id"]
+        .as_primitive::<UInt32Type>()
+        .values()
+        .iter()
+        .enumerate()
+    {
+        let id = id as usize;
+        assert!(seen.insert(id));
+        let expected = if id < 65 { &source } else { &target };
+        assert_eq!(
+            actual["value"].as_string::<i32>().value(row),
+            expected["value"].as_string::<i32>().value(id)
+        );
+        assert_eq!(
+            actual["payload"].as_string::<i32>().value(row),
+            target["payload"].as_string::<i32>().value(id)
+        );
+    }
+    let fragments = &ds.manifest().fragments;
+    let dense = fragments
+        .iter()
+        .find(|f| f.id == 0)
+        .expect("full coverage should patch the original fragment");
+    assert_eq!(dense.files.len(), 2);
+    assert!(dense.deletion_file.is_none());
+    let sparse = fragments.iter().find(|f| f.id == 1).unwrap();
+    assert_eq!(sparse.files.len(), 1);
+    assert!(
+        sparse.deletion_file.is_some(),
+        "one moved row must be deleted at its original address"
+    );
+    assert_eq!(fragments.len(), 3);
+    assert_eq!(fragments[2].physical_rows, Some(1));
+}
+
 async fn setup(scalar_index: bool) -> Fixtures {
     let data = lance_datagen::gen_batch()
         .with_seed(Seed::from(1))
@@ -196,14 +297,9 @@ async fn test_merge_insert_subcols(
     } else {
         assert_eq!(stats.num_inserted_rows, 0);
     }
-
-    if scalar_index {
-        // v1 path: partial-schema upserts with a scalar index on the
-        // join key fall back to the in-place Merger that rewrites
-        // only the changed columns. Verify the legacy file-layout
-        // optimization (tombstoned field ids + new partial data
-        // files) is still produced on this path, including
-        // unchanged fragment ids.
+    if !insert || scalar_index {
+        // Both matched fragments keep their other columns. Four-byte value
+        // patches cost less than separate point reads of the carried strings.
         assert_eq!(
             fragments_before.iter().map(|f| f.id).collect::<Vec<_>>(),
             fragments_after
@@ -218,6 +314,7 @@ async fn test_merge_insert_subcols(
         assert_eq!(fragments_before[3], fragments_after[3]);
 
         let has_added_files = |frag: &Fragment| {
+            assert!(frag.deletion_file.is_none());
             assert_eq!(frag.files.len(), 2);
             let data_files = &frag.files;
             // Updated columns should be only columns in new data files
@@ -228,17 +325,14 @@ async fn test_merge_insert_subcols(
         has_added_files(&fragments_after[1]);
         has_added_files(&fragments_after[2]);
 
-        if insert {
-            assert_eq!(fragments_after.len(), 5);
-        } else {
-            assert_eq!(fragments_after.len(), 4);
-        }
+        assert_eq!(
+            fragments_after.len(),
+            fragments_before.len() + usize::from(insert)
+        );
     } else {
         // v2 path: partial-schema upserts run through the same
         // FullSchemaMergeInsertExec as full-schema upserts and
-        // write brand-new fragments. In-place column patching is
-        // opt-in (see the `test_merge_insert_subcols_in_place_*`
-        // tests), so the default stays here. Fragment 1 is entirely
+        // write brand-new fragments for inserts. Fragment 1 is entirely
         // matched (all 256 rows) so it is removed; fragment 2 is
         // partially matched so it keeps its id with a deletion
         // vector; a new fragment holds the 270 updated rows (and the
@@ -369,6 +463,7 @@ async fn test_merge_insert_subcols_v2_explain_plan() {
         .unwrap()
         .when_matched(WhenMatched::UpdateAll)
         .when_not_matched(WhenNotMatched::DoNothing)
+        .write_mode(MergeInsertWriteMode::RewriteRows)
         .try_build()
         .unwrap();
 
@@ -2349,11 +2444,9 @@ async fn test_merge_insert_subcols_in_place_all_rows_rejected() {
     assert_eq!(before, after, "no value should have changed");
 }
 
-/// `Auto` and an explicit `RewriteRows` must plan identically, and an
-/// operation blocked several ways must have every blocker named rather
-/// than only the first one found.
+/// The default plans a narrow join; explicit policy and eligibility remain visible.
 #[tokio::test]
-async fn test_merge_insert_write_mode_auto_and_explicit_rows_agree() {
+async fn test_merge_insert_write_mode_auto_uses_adaptive_sink() {
     let Fixtures { ds, new_data } = Box::pin(setup(false)).await;
     let source_schema: Schema = new_data.schema().as_ref().clone();
 
@@ -2376,11 +2469,11 @@ async fn test_merge_insert_write_mode_auto_and_explicit_rows_agree() {
                 .unwrap()
         }
     };
-    assert_eq!(
-        plan_for(None).await,
-        plan_for(Some(MergeInsertWriteMode::RewriteRows)).await,
-        "Auto must plan the same as an explicit RewriteRows"
-    );
+    let default = plan_for(None).await;
+    assert_eq!(default, plan_for(Some(MergeInsertWriteMode::Auto)).await);
+    assert!(default.contains("mode=Auto"), "{default}");
+    let rows = plan_for(Some(MergeInsertWriteMode::RewriteRows)).await;
+    assert!(!rows.contains("InPlaceMergeInsert"), "{rows}");
 
     // Inserts and delete-by-source both block column patching, and the
     // source here covers every dataset column too.

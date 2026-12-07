@@ -25,7 +25,13 @@ pub struct Updater {
 
 impl Updater {
     pub(super) fn from_runtime(fragment: FileFragment, inner: RuntimeUpdater) -> Self {
-        Self { fragment, inner }
+        let hook = std::sync::Arc::new(super::write::seeds::LanceWriteSeedHook::new(
+            fragment.dataset().session.clone(),
+        ));
+        Self {
+            fragment,
+            inner: inner.with_seed_hook(hook),
+        }
     }
 
     pub fn fragment(&self) -> &FileFragment {

@@ -42,6 +42,7 @@ impl MergeInsertAnalysis {
             write_mode: match self.write_mode {
                 MergeInsertWriteStrategy::RewriteRows => "rewrite_rows",
                 MergeInsertWriteStrategy::RewriteColumns => "rewrite_columns",
+                MergeInsertWriteStrategy::Mixed => "mixed",
                 MergeInsertWriteStrategy::DeleteOnly => "delete_only",
             }
             .to_owned(),

@@ -257,27 +257,14 @@ impl StructuralFieldDecoder for StructuralListDecoder {
     }
 
     fn plan_decoded_bytes(&self, rows_remaining: u64) -> Result<[u64; 8]> {
-        let mut estimates = [0; 8];
-        for (bytes, candidate) in estimates
-            .iter_mut()
-            .zip(crate::decoder::CANDIDATE_BATCH_SIZES)
-        {
-            *bytes = self
-                .decoded_repeated_bytes(u64::from(candidate).min(rows_remaining))?
-                .bytes;
-        }
-        Ok(estimates)
+        plan_repeated_prefixes(self, rows_remaining)
     }
 
     fn decoded_repeated_bytes(
         &self,
         num_rows: u64,
     ) -> Result<crate::decoder::RepeatedSizeEstimate> {
-        if num_rows == 0 {
-            return Ok(crate::decoder::RepeatedSizeEstimate::default());
-        }
-        let mut estimate = self.child.decoded_repeated_bytes(num_rows)?;
-        let offset_width = match self.data_type {
+        let width = match self.data_type {
             DataType::List(_) => 4,
             DataType::LargeList(_) => 8,
             _ => {
@@ -286,19 +273,47 @@ impl StructuralFieldDecoder for StructuralListDecoder {
                 ));
             }
         };
-        // Empty/null lists also need offsets. The chunk's level count bounds
-        // each nesting layer even when its length exceeds the leaf value count.
-        estimate.bytes = estimate
-            .max_items
-            .checked_add(1)
-            .and_then(|count| count.checked_mul(offset_width))
-            .and_then(|offsets| estimate.bytes.checked_add(offsets))
-            .and_then(|bytes| bytes.checked_add(estimate.max_items.div_ceil(8)))
-            .ok_or_else(|| {
-                lance_core::Error::not_supported("Repeated list offsets or validity overflowed u64")
-            })?;
-        Ok(estimate)
+        repeated_offset_bytes(self.child.as_ref(), num_rows, width)
     }
+}
+
+pub(super) fn plan_repeated_prefixes(
+    decoder: &dyn StructuralFieldDecoder,
+    rows_remaining: u64,
+) -> Result<[u64; 8]> {
+    let mut estimates = [0; 8];
+    for (bytes, candidate) in estimates
+        .iter_mut()
+        .zip(crate::decoder::CANDIDATE_BATCH_SIZES)
+    {
+        *bytes = decoder
+            .decoded_repeated_bytes(u64::from(candidate).min(rows_remaining))?
+            .bytes;
+    }
+    Ok(estimates)
+}
+
+pub(super) fn repeated_offset_bytes(
+    child: &dyn StructuralFieldDecoder,
+    num_rows: u64,
+    offset_width: u64,
+) -> Result<crate::decoder::RepeatedSizeEstimate> {
+    if num_rows == 0 {
+        return Ok(crate::decoder::RepeatedSizeEstimate::default());
+    }
+    let mut estimate = child.decoded_repeated_bytes(num_rows)?;
+    // Empty/null lists and maps also need offsets. The level count bounds
+    // each nesting layer even when its length exceeds the leaf value count.
+    estimate.bytes = estimate
+        .max_items
+        .checked_add(1)
+        .and_then(|count| count.checked_mul(offset_width))
+        .and_then(|offsets| estimate.bytes.checked_add(offsets))
+        .and_then(|bytes| bytes.checked_add(estimate.max_items.div_ceil(8)))
+        .ok_or_else(|| {
+            lance_core::Error::not_supported("Repeated offsets or validity overflowed u64")
+        })?;
+    Ok(estimate)
 }
 
 #[derive(Debug)]

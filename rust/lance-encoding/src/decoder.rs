@@ -2488,6 +2488,8 @@ pub struct StructuralBatchDecodeStream {
     /// If set, target this many bytes per batch while retaining `rows_per_batch`
     /// as an independent upper bound.
     batch_size_bytes: Option<u64>,
+    /// Optional admission limit based on the loaded pages of this batch.
+    decoded_byte_limit: Option<u64>,
     /// Schema-based estimate of bytes per row, computed once at construction.
     /// Only meaningful when `batch_size_bytes` is `Some`.
     schema_bytes_per_row: f64,
@@ -2559,6 +2561,7 @@ impl StructuralBatchDecodeStream {
             spawn_batch_decode_tasks,
             batch_size_bytes,
             schema_bytes_per_row,
+            decoded_byte_limit: None,
             has_variable_width,
             bytes_per_row_feedback: Arc::new(AtomicU64::new(0)),
             pending_probe: None,
@@ -2689,7 +2692,14 @@ impl StructuralBatchDecodeStream {
         } else {
             row_limit
         };
-        let scheduled_need = (self.rows_drained + to_take).saturating_sub(self.rows_scheduled);
+        // An admitted read only needs the next page before it can bound a prefix.
+        // Loading a full window here would prefetch many wide pages before sizing them.
+        let load_rows = if self.decoded_byte_limit.is_some() {
+            1
+        } else {
+            to_take
+        };
+        let scheduled_need = (self.rows_drained + load_rows).saturating_sub(self.rows_scheduled);
         trace!(
             "scheduled_need = {} because rows_drained = {} and to_take = {} and rows_scheduled = {}",
             scheduled_need, self.rows_drained, to_take, self.rows_scheduled
@@ -2700,12 +2710,9 @@ impl StructuralBatchDecodeStream {
                 "Draining from scheduler (desire at least {} scheduled rows)",
                 desired_scheduled
             );
-            let actually_scheduled = self.wait_for_scheduled(desired_scheduled).await?;
-            if actually_scheduled < desired_scheduled {
-                let under_scheduled = desired_scheduled - actually_scheduled;
-                to_take -= under_scheduled;
-            }
+            self.wait_for_scheduled(desired_scheduled).await?;
         }
+        to_take = to_take.min(self.rows_scheduled - self.rows_drained);
 
         if to_take == 0 {
             return Ok(None);
@@ -2717,6 +2724,9 @@ impl StructuralBatchDecodeStream {
         {
             to_take = self.initial_utf8_batch_rows(to_take, byte_target);
         }
+        if let Some(budget) = self.decoded_byte_limit {
+            to_take = self.bounded_prefix(to_take, budget)?;
+        }
         let limit = StructuralFieldDecoder::max_rows_to_drain(
             &self.root_decoder,
             to_take,
@@ -2726,6 +2736,54 @@ impl StructuralBatchDecodeStream {
         let next_task = self.root_decoder.drain_batch_task(to_take)?;
         self.rows_drained += to_take;
         Ok(Some(next_task))
+    }
+
+    fn bounded_prefix(&self, available: u64, budget: u64) -> Result<u64> {
+        // Size list values from the decoder's repetition metadata. A parent row
+        // may have many child values. Count array nodes separately to reserve
+        // space for offsets, validity and alignment, including all-null pages.
+        fn array_nodes(ty: &DataType) -> Option<u64> {
+            match ty {
+                DataType::Struct(fields) => fields.iter().try_fold(1u64, |nodes, field| {
+                    nodes.checked_add(array_nodes(field.data_type())?)
+                }),
+                DataType::FixedSizeList(child, _) if !has_variable_width(ty) => {
+                    array_nodes(child.data_type())?.checked_add(1)
+                }
+                DataType::List(child) | DataType::LargeList(child) | DataType::Map(child, _) => {
+                    array_nodes(child.data_type())?.checked_add(1)
+                }
+                DataType::Null
+                | DataType::Boolean
+                | DataType::FixedSizeBinary(_)
+                | DataType::Utf8
+                | DataType::LargeUtf8
+                | DataType::Binary
+                | DataType::LargeBinary => Some(1),
+                ty if ty.is_primitive() => Some(1),
+                _ => None,
+            }
+        }
+        let Some(nodes) = array_nodes(self.root_decoder.data_type()) else {
+            return Ok(1);
+        };
+        let sizes = match self.root_decoder.plan_decoded_bytes(available) {
+            Ok(sizes) => sizes,
+            Err(Error::NotSupported { .. }) => return Ok(1),
+            Err(error) => return Err(error),
+        };
+        Ok(CANDIDATE_BATCH_SIZES
+            .into_iter()
+            .zip(sizes)
+            .rev()
+            .find_map(|(candidate, bytes)| {
+                let rows = u64::from(candidate).min(available);
+                // All-null pages may report zero data bytes. Reserve offsets,
+                // validity and buffer alignment for every column and the row address.
+                let overhead = nodes.checked_mul(256 + 16 * (rows + 1))?;
+                (bytes.checked_mul(2)?.checked_add(overhead)? <= budget).then_some(rows)
+            })
+            .unwrap_or(1))
     }
 
     pub fn into_stream(self) -> BoxStream<'static, ReadBatchTask> {
@@ -3338,6 +3396,29 @@ impl ReusableStructuralScheduler {
         batch_size_bytes: Option<u64>,
         io: Arc<dyn EncodingsIo>,
     ) -> Result<BoxStream<'static, ReadBatchTask>> {
+        self.schedule_and_decode_with_limit(
+            requested_rows,
+            filter,
+            batch_size,
+            batch_size_bytes,
+            io,
+            None,
+        )
+        .await
+    }
+
+    /// Like [`Self::schedule_and_decode`], with optional admission against the
+    /// decoded bytes of each loaded prefix. An unbounded or oversized value
+    /// is decoded on its own.
+    pub async fn schedule_and_decode_with_limit(
+        &self,
+        requested_rows: RequestedRows,
+        filter: FilterExpression,
+        batch_size: u32,
+        batch_size_bytes: Option<u64>,
+        io: Arc<dyn EncodingsIo>,
+        decoded_byte_limit: Option<u64>,
+    ) -> Result<BoxStream<'static, ReadBatchTask>> {
         if requested_rows.num_rows() == 0 {
             return Ok(stream::empty().boxed());
         }
@@ -3376,7 +3457,7 @@ impl ReusableStructuralScheduler {
                 },
             );
             drop(pinned);
-            Ok(StructuralBatchDecodeStream::with_context(
+            let mut stream = StructuralBatchDecodeStream::with_context(
                 DecoderContext::from_inline(messages),
                 batch_size,
                 num_rows,
@@ -3384,11 +3465,12 @@ impl ReusableStructuralScheduler {
                 spawn_batch_decode_tasks,
                 batch_size_bytes,
                 Some(io),
-            )
-            .into_stream_with_probe(probe_width))
+            );
+            stream.decoded_byte_limit = decoded_byte_limit;
+            Ok(stream.into_stream_with_probe(probe_width))
         } else {
             let (tx, rx) = mpsc::unbounded_channel();
-            let decode_stream = StructuralBatchDecodeStream::with_context(
+            let mut decode_stream = StructuralBatchDecodeStream::with_context(
                 DecoderContext::new(rx),
                 batch_size,
                 num_rows,
@@ -3396,8 +3478,9 @@ impl ReusableStructuralScheduler {
                 spawn_batch_decode_tasks,
                 batch_size_bytes,
                 Some(io.clone()),
-            )
-            .into_stream_with_probe(probe_width);
+            );
+            decode_stream.decoded_byte_limit = decoded_byte_limit;
+            let decode_stream = decode_stream.into_stream_with_probe(probe_width);
             let root_scheduler = self.root_scheduler.clone();
             let cache = self.cache.clone();
             let scheduling = async move {
@@ -5973,6 +6056,129 @@ mod tests {
         encode_batch(batch, Arc::new(schema), strategy.as_ref(), &options)
             .await
             .unwrap()
+    }
+
+    #[rstest::rstest]
+    #[case::vectors(false, 16)]
+    #[case::lists_of_vectors(true, 16)]
+    #[case::wide_lists_of_vectors(true, 128)]
+    #[tokio::test]
+    async fn bounded_vector_and_caption_prefixes(#[case] repeated: bool, #[case] dim: usize) {
+        use arrow_array::{Array, FixedSizeListArray, Float32Array, ListArray};
+        use arrow_buffer::{NullBuffer, OffsetBuffer};
+
+        const ROWS: usize = 512;
+        const LARGE_ROW: usize = 221;
+        const LONG_LIST: usize = 348;
+        const BUDGET: usize = 128 * 1024;
+        let lengths = (0..ROWS).map(|i| {
+            if repeated && i == LONG_LIST {
+                2 * BUDGET / (dim * size_of::<f32>())
+            } else if i % 17 == 0 {
+                0
+            } else {
+                i % 5
+            }
+        });
+        let vector_count = if repeated {
+            lengths.clone().sum()
+        } else {
+            ROWS
+        };
+        let values = Float32Array::from_iter(
+            (0..vector_count * dim)
+                .map(|i| (dim == 128 || i % 37 != 0).then_some((i % 193) as f32)),
+        );
+        let vectors = FixedSizeListArray::new(
+            Arc::new(ArrowField::new("item", DataType::Float32, true)),
+            dim as i32,
+            Arc::new(values),
+            None,
+        );
+        let embeddings: ArrayRef = if repeated {
+            Arc::new(ListArray::new(
+                Arc::new(ArrowField::new("item", vectors.data_type().clone(), false)),
+                OffsetBuffer::from_lengths(lengths),
+                Arc::new(vectors),
+                Some(NullBuffer::from_iter((0..ROWS).map(|i| i % 17 != 0))),
+            ))
+        } else {
+            Arc::new(vectors)
+        };
+        let captions = StringArray::from_iter_values((0..ROWS).map(|i| {
+            if i == LARGE_ROW {
+                "x".repeat(2 * BUDGET)
+            } else {
+                format!("caption {i}")
+            }
+        }));
+        let batch = RecordBatch::try_from_iter([
+            ("embeddings", embeddings),
+            ("caption", Arc::new(captions) as ArrayRef),
+        ])
+        .unwrap();
+        let encoded = encode_structural_batch(&batch).await;
+        if dim == 128 {
+            assert!(matches!(&encoded.page_table[0].page_infos[0].encoding,
+            PageEncoding::Structural(page) if matches!(
+                page.layout, Some(metadata::page_layout::Layout::FullZipLayout(_))
+            )));
+        }
+        let pool = PageSchedulerPool::new(Arc::new(lance_core::cache::LanceCache::no_cache()));
+        let scheduler = ReusableStructuralScheduler::try_new(
+            &encoded.schema,
+            &encoded.top_level_columns,
+            &encoded.page_table,
+            &DecoderConfig::default(),
+            &pool,
+        )
+        .unwrap();
+        let mut stream = scheduler
+            .schedule_and_decode_with_limit(
+                RequestedRows::Ranges(vec![0..ROWS as u64]),
+                FilterExpression::no_filter(),
+                ROWS as u32,
+                None,
+                Arc::new(BufferScheduler::new(encoded.data)),
+                Some(BUDGET as u64),
+            )
+            .await
+            .unwrap();
+        let mut task_count = 0;
+        let mut start = 0;
+        let mut before = 0;
+        let mut after = 0;
+        while let Some(task) = stream.next().await {
+            task_count += 1;
+            let rows = task.num_rows as usize;
+            let decoded = task.task.await.unwrap();
+            assert_eq!(decoded, batch.slice(start, rows));
+            let span = start..start + rows;
+            if span.contains(&LARGE_ROW) || repeated && span.contains(&LONG_LIST) {
+                assert_eq!(rows, 1, "oversized row in {span:?}");
+            } else {
+                assert!(
+                    decoded
+                        .columns()
+                        .iter()
+                        .map(|a| a.get_buffer_memory_size())
+                        .sum::<usize>()
+                        <= BUDGET
+                );
+                if start < LARGE_ROW {
+                    before = before.max(rows);
+                } else {
+                    after = after.max(rows);
+                }
+            }
+            start += rows;
+        }
+        assert_eq!(start, ROWS);
+        assert!(task_count < ROWS / 4, "emitted {task_count} tasks");
+        assert!(
+            before >= 16 && after >= 16,
+            "maximum task rows before/after the oversized caption: {before}/{after}"
+        );
     }
 
     async fn byte_limited_decode_tasks(

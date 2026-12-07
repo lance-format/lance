@@ -284,9 +284,30 @@ pub enum UpdateMode {
     /// Old versions of columns are tombstoned. This is most optimal when most rows are affected
     /// but a small subset of columns are affected.
     RewriteColumns,
+
+    /// Row rewrites and in-place column patches published together. For each
+    /// patched source fragment, the map names the physical fields it replaces.
+    /// Other source fragments in the update belong to the row rewrite.
+    Mixed(HashMap<u64, Vec<u32>>),
 }
 
-/// Matched physical row offsets per fragment for a partial [`UpdateMode::RewriteColumns`] update.
+impl UpdateMode {
+    /// Physical columns replaced at fixed row addresses in this updated source
+    /// fragment. A row-moving source has no in-place replacement fields.
+    pub fn patch_fields<'a>(
+        &'a self,
+        fragment_id: u64,
+        fields_modified: &'a [u32],
+    ) -> Option<&'a [u32]> {
+        match self {
+            Self::RewriteRows => None,
+            Self::RewriteColumns => Some(fields_modified),
+            Self::Mixed(patches) => patches.get(&fragment_id).map(Vec::as_slice),
+        }
+    }
+}
+
+/// Matched physical row offsets per fragment patched by a column or mixed update.
 ///
 /// Used with stable row IDs so `build_manifest` can refresh row-level version
 /// metadata only for rows that were rewritten.

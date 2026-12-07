@@ -1277,7 +1277,7 @@ fn deduplicate_sorted_stream(
     Ok(Box::pin(RecordBatchStreamAdapter::new(schema, output)))
 }
 
-struct SortedPatchCursor {
+pub(super) struct SortedPatchCursor {
     input: SendableRecordBatchStream,
     payload_schema: SchemaRef,
     fragment_id: u32,
@@ -1291,7 +1291,7 @@ struct SortedPatchCursor {
 }
 
 impl SortedPatchCursor {
-    async fn try_new(
+    pub(super) async fn try_new(
         input: SendableRecordBatchStream,
         fragment_id: u32,
         skip_null: bool,
@@ -1380,7 +1380,7 @@ impl SortedPatchCursor {
         }
     }
 
-    async fn merge_batch(
+    pub(super) async fn merge_batch(
         &mut self,
         original: &RecordBatch,
         matched_offsets: &mut RoaringBitmap,
@@ -1498,7 +1498,7 @@ impl SortedPatchCursor {
         Ok((merged, matched_rows, updated_rows_each_column))
     }
 
-    fn ensure_exhausted(&self) -> Result<()> {
+    pub(super) fn ensure_exhausted(&self) -> Result<()> {
         if let Some(batch) = self.current_batch.as_ref() {
             let addresses = batch
                 .column(0)

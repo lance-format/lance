@@ -42,6 +42,8 @@ pub enum WriteSink {
     /// already hold the matched rows and tombstone the old versions of those
     /// columns.
     RewriteColumns,
+    /// Choose row movement or column replacement separately for each matched fragment.
+    Adaptive,
 }
 
 /// Conditions over target columns, evaluated by [`MergeConditionExec`] on the
@@ -212,8 +214,10 @@ impl UserDefinedLogicalNodeCore for MergeInsertWriteNode {
             "MergeInsertWrite: on=[{}], when_matched={}, when_not_matched={}, when_not_matched_by_source={}",
             on_keys, when_matched, when_not_matched, when_not_matched_by_source
         )?;
-        if self.write_sink == WriteSink::RewriteColumns {
-            write!(f, ", mode=RewriteColumns")?;
+        match self.write_sink {
+            WriteSink::Adaptive => write!(f, ", mode=Auto")?,
+            WriteSink::RewriteColumns => write!(f, ", mode=RewriteColumns")?,
+            WriteSink::RewriteRows => {}
         }
         Ok(())
     }
@@ -379,7 +383,7 @@ impl ExtensionPlanner for MergeInsertPlanner {
                         write_node.params.clone(),
                         write_node.source_skipped_duplicates.clone(),
                     )?)
-                } else if write_node.write_sink == WriteSink::RewriteColumns {
+                } else if write_node.write_sink != WriteSink::RewriteRows {
                     let exec = InPlaceMergeInsertExec::try_new(
                         input,
                         write_node.dataset.clone(),

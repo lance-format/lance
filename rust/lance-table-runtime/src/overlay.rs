@@ -34,9 +34,11 @@
 //! deleted row is simply dropped along with the row. This matches the spec with no
 //! special casing.
 
+mod bounded;
 mod selection;
 mod writer;
 
+pub(crate) use bounded::merge_bounded_overlays;
 pub use selection::{OverlayBatchSelection, OverlayReadSelection};
 pub use writer::{OverlayWriter, WriteOverlayError};
 
@@ -66,6 +68,7 @@ use crate::fragment::{FileFragment, FragReadConfig, GenericFileReader};
 /// column is read — so the caller can fetch only the overlay values it will
 /// actually use (its `offsets_in_overlay`) rather than whole columns, then build the
 /// merged column with [`assemble_overlay_column`].
+#[derive(Default)]
 struct OverlayRouting {
     /// One `(source, position)` pair per output row, ready to hand to `interleave`.
     /// Source `0` is the base column, with `position` = the row's `offset_in_batch`;
@@ -960,7 +963,18 @@ pub async fn merge_overlay_batch(
 
     // The base read and every overlay value read proceed concurrently.
     let (batch, resolved) = futures::future::try_join(base, atomic_field_work).await?;
+    assemble_overlay_batch(batch, resolved)
+}
 
+type ResolvedField<'a> = (
+    &'a LoadedAtomicField,
+    Option<(OverlayRouting, Vec<FetchedAtomicField>)>,
+);
+
+fn assemble_overlay_batch(
+    batch: RecordBatch,
+    resolved: Vec<ResolvedField<'_>>,
+) -> Result<RecordBatch> {
     let schema = batch.schema();
     let mut columns = batch.columns().to_vec();
     let mut struct_validities = StructValidityMap::new();

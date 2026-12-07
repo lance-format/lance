@@ -299,6 +299,7 @@ mod check;
 mod finish;
 mod init;
 mod staged_update;
+pub(super) use staged_update::verified_mixed_rows;
 
 impl<'a> TransactionRebase<'a> {
     #[track_caller]

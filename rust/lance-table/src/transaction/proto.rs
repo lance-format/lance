@@ -23,7 +23,7 @@ use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
 use lance_file::datatypes::Fields;
 use roaring::RoaringBitmap;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZero;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -81,6 +81,197 @@ impl TryFrom<pb::transaction::DataOverlayGroup> for DataOverlayGroup {
                 .collect::<Result<Vec<_>>>()?,
         })
     }
+}
+
+fn validate_mixed_parts(mixed: &pb::transaction::MixedUpdate) -> Result<()> {
+    let rows = mixed
+        .rewritten_rows
+        .as_ref()
+        .ok_or_else(|| Error::invalid_input("MixedUpdate is missing rewritten_rows"))?;
+    if rows.update_mode != pb::transaction::UpdateMode::RewriteRows as i32
+        || rows.new_fragments.is_empty()
+        || (rows.updated_fragments.is_empty() && rows.removed_fragment_ids.is_empty())
+        || !rows.updated_fragment_offsets.is_empty()
+        || !rows.updated_fragment_offset_bitmaps.is_empty()
+        || mixed.column_patches.is_empty()
+    {
+        return Err(Error::invalid_input(
+            "MixedUpdate needs a REWRITE_ROWS move, replacement fragments and at least one column patch; row moves cannot specify patched offsets",
+        ));
+    }
+    let mut sources = HashSet::new();
+    for id in rows
+        .removed_fragment_ids
+        .iter()
+        .copied()
+        .chain(rows.updated_fragments.iter().map(|f| f.id))
+        .chain(
+            mixed
+                .column_patches
+                .iter()
+                .filter_map(|p| p.fragment.as_ref().map(|f| f.id)),
+        )
+    {
+        if !sources.insert(id) {
+            return Err(Error::invalid_input(format!(
+                "MixedUpdate source fragment {id} occurs more than once"
+            )));
+        }
+    }
+    for patch in &mixed.column_patches {
+        let id = patch
+            .fragment
+            .as_ref()
+            .ok_or_else(|| {
+                Error::invalid_input("MixedUpdate column patch is missing its source fragment")
+            })?
+            .id;
+        let unique: HashSet<_> = patch.rewritten_field_ids.iter().collect();
+        if unique.is_empty() || unique.len() != patch.rewritten_field_ids.len() {
+            return Err(Error::invalid_input(format!(
+                "MixedUpdate fragment {id} requires distinct nonempty rewritten field IDs"
+            )));
+        }
+        if patch
+            .updated_row_offsets
+            .as_ref()
+            .is_some_and(Vec::is_empty)
+        {
+            return Err(Error::invalid_input(format!(
+                "MixedUpdate fragment {id} has an empty bitmap encoding"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn decode_mixed_update(mixed: pb::transaction::MixedUpdate) -> Result<Operation> {
+    validate_mixed_parts(&mixed)?;
+    let mut rows = mixed.rewritten_rows.unwrap();
+    let mut fields = HashMap::with_capacity(mixed.column_patches.len());
+    for patch in mixed.column_patches {
+        let fragment = patch.fragment.unwrap();
+        if let Some(offsets) = patch.updated_row_offsets {
+            rows.updated_fragment_offset_bitmaps
+                .insert(fragment.id, offsets);
+        }
+        fields.insert(fragment.id, patch.rewritten_field_ids);
+        rows.updated_fragments.push(fragment);
+    }
+    decode_update(rows, Some(UpdateMode::Mixed(fields)))
+}
+
+fn encode_update(
+    mut rows: pb::transaction::Update,
+    mode: Option<&UpdateMode>,
+) -> Result<pb::transaction::Operation> {
+    let Some(UpdateMode::Mixed(fields)) = mode else {
+        return Ok(pb::transaction::Operation::Update(rows));
+    };
+    let mut column_patches = Vec::with_capacity(fields.len());
+    let mut moved = Vec::new();
+    for fragment in rows.updated_fragments {
+        if let Some(ids) = fields.get(&fragment.id) {
+            column_patches.push(pb::transaction::mixed_update::ColumnPatch {
+                updated_row_offsets: rows.updated_fragment_offset_bitmaps.remove(&fragment.id),
+                rewritten_field_ids: ids.clone(),
+                fragment: Some(fragment),
+            });
+        } else {
+            moved.push(fragment);
+        }
+    }
+    rows.updated_fragments = moved;
+    if column_patches.len() != fields.len() || !rows.updated_fragment_offset_bitmaps.is_empty() {
+        return Err(Error::invalid_input(
+            "MixedUpdate patch fields and offsets must reference patched source fragments",
+        ));
+    }
+    let mixed = pb::transaction::MixedUpdate {
+        rewritten_rows: Some(rows),
+        column_patches,
+    };
+    validate_mixed_parts(&mixed)?;
+    Ok(pb::transaction::Operation::MixedUpdate(mixed))
+}
+
+fn decode_update(update: pb::transaction::Update, mode: Option<UpdateMode>) -> Result<Operation> {
+    let pb::transaction::Update {
+        removed_fragment_ids,
+        updated_fragments,
+        new_fragments,
+        fields_modified,
+        compacted_sstables,
+        fields_for_preserving_frag_bitmap,
+        update_mode,
+        inserted_rows,
+        updated_fragment_offsets,
+        updated_fragment_offset_bitmaps,
+        mem_wal_dir_id,
+    } = update;
+    let mixed = matches!(mode, Some(UpdateMode::Mixed(_)));
+    Ok(Operation::Update {
+        removed_fragment_ids,
+        updated_fragments: updated_fragments
+            .into_iter()
+            .map(Fragment::try_from)
+            .collect::<Result<Vec<_>>>()?,
+        new_fragments: new_fragments
+            .into_iter()
+            .map(Fragment::try_from)
+            .collect::<Result<Vec<_>>>()?,
+        fields_modified,
+        compacted_sstables: compacted_sstables
+            .into_iter()
+            .map(CompactedSsTable::try_from)
+            .collect::<Result<Vec<_>>>()?,
+        mem_wal_dir_id,
+        fields_for_preserving_frag_bitmap,
+        update_mode: Some(mode.unwrap_or(
+            if update_mode == pb::transaction::UpdateMode::RewriteColumns as i32 {
+                UpdateMode::RewriteColumns
+            } else {
+                UpdateMode::RewriteRows
+            },
+        )),
+        inserted_rows_filter: inserted_rows
+            .map(|ik| KeyExistenceFilter::try_from(&ik))
+            .transpose()?,
+        updated_fragment_offsets: {
+            // Prefer field 10 (RoaringBitmap bytes); fall back to field 9 (UInt32List)
+            // for manifests written before this change.
+            let m: HashMap<u64, RoaringBitmap> = if !updated_fragment_offset_bitmaps.is_empty() {
+                updated_fragment_offset_bitmaps
+                    .into_iter()
+                    .filter(|(_, bytes)| !bytes.is_empty())
+                    .map(|(id, bytes)| {
+                        let mut reader = bytes.as_slice();
+                        let bitmap = RoaringBitmap::deserialize_from(&mut reader).map_err(|e| {
+                                Error::invalid_input(format!(
+                                    "invalid updated_fragment_offset_bitmaps \
+                                                     for fragment {id}: {e}"
+                                ))
+                            })?;
+                        if mixed && (!reader.is_empty() || bitmap.is_empty()) {
+                            return Err(Error::invalid_input(format!("MixedUpdate fragment {id} requires one nonempty portable bitmap with no trailing bytes")));
+                        }
+                        Ok((id, bitmap))
+                    })
+                    .collect::<Result<HashMap<_, _>>>()?
+            } else {
+                updated_fragment_offsets
+                    .into_iter()
+                    .filter(|(_, list)| !list.values.is_empty())
+                    .map(|(id, list)| (id, RoaringBitmap::from_iter(list.values)))
+                    .collect()
+            };
+            if m.is_empty() {
+                None
+            } else {
+                Some(UpdatedFragmentOffsets(m))
+            }
+        },
+    })
 }
 
 impl TryFrom<pb::Transaction> for Transaction {
@@ -217,76 +408,7 @@ impl TryFrom<pb::Transaction> for Transaction {
             Some(pb::transaction::Operation::Restore(pb::transaction::Restore { version })) => {
                 Operation::Restore { version }
             }
-            Some(pb::transaction::Operation::Update(pb::transaction::Update {
-                removed_fragment_ids,
-                updated_fragments,
-                new_fragments,
-                fields_modified,
-                compacted_sstables,
-                fields_for_preserving_frag_bitmap,
-                update_mode,
-                inserted_rows,
-                updated_fragment_offsets,
-                updated_fragment_offset_bitmaps,
-                mem_wal_dir_id,
-            })) => Operation::Update {
-                removed_fragment_ids,
-                updated_fragments: updated_fragments
-                    .into_iter()
-                    .map(Fragment::try_from)
-                    .collect::<Result<Vec<_>>>()?,
-                new_fragments: new_fragments
-                    .into_iter()
-                    .map(Fragment::try_from)
-                    .collect::<Result<Vec<_>>>()?,
-                fields_modified,
-                compacted_sstables: compacted_sstables
-                    .into_iter()
-                    .map(|m| CompactedSsTable::try_from(m).unwrap())
-                    .collect(),
-                mem_wal_dir_id,
-                fields_for_preserving_frag_bitmap,
-                update_mode: match update_mode {
-                    0 => Some(UpdateMode::RewriteRows),
-                    1 => Some(UpdateMode::RewriteColumns),
-                    _ => Some(UpdateMode::RewriteRows),
-                },
-                inserted_rows_filter: inserted_rows
-                    .map(|ik| KeyExistenceFilter::try_from(&ik))
-                    .transpose()?,
-                updated_fragment_offsets: {
-                    // Prefer field 10 (RoaringBitmap bytes); fall back to field 9 (UInt32List)
-                    // for manifests written before this change.
-                    let m: HashMap<u64, RoaringBitmap> =
-                        if !updated_fragment_offset_bitmaps.is_empty() {
-                            updated_fragment_offset_bitmaps
-                                .into_iter()
-                                .filter(|(_, bytes)| !bytes.is_empty())
-                                .map(|(id, bytes)| {
-                                    let bitmap = RoaringBitmap::deserialize_from(bytes.as_slice())
-                                        .map_err(|e| {
-                                            Error::invalid_input(format!(
-                                                "invalid updated_fragment_offset_bitmaps \
-                                                     for fragment {id}: {e}"
-                                            ))
-                                        })?;
-                                    Ok((id, bitmap))
-                                })
-                                .collect::<Result<HashMap<_, _>>>()?
-                        } else {
-                            updated_fragment_offsets
-                                .into_iter()
-                                .filter(|(_, list)| !list.values.is_empty())
-                                .map(|(id, list)| (id, RoaringBitmap::from_iter(list.values)))
-                                .collect()
-                        };
-                    if m.is_empty() {
-                        None
-                    } else {
-                        Some(UpdatedFragmentOffsets(m))
-                    }
-                },
-            },
+            Some(pb::transaction::Operation::Update(update)) => decode_update(update, None)?,
             Some(pb::transaction::Operation::Project(pb::transaction::Project {
                 schema,
                 preserves_nullability,
@@ -422,9 +544,8 @@ impl TryFrom<pb::Transaction> for Transaction {
                 // than being silently treated as a no-op. Do NOT make this lenient.
                 Operation::CompositeOperation(CompositeOperation::try_from(composite_operation)?)
             }
-            // Preserve the envelope for transaction history until mixed updates
-            // can be applied. Prost drops oneof fields unknown to this build.
-            Some(pb::transaction::Operation::MixedUpdate(_)) | None => Operation::Unknown {},
+            Some(pb::transaction::Operation::MixedUpdate(mixed)) => decode_mixed_update(mixed)?,
+            None => Operation::Unknown {},
         };
         Ok(Self {
             read_version: message.read_version,
@@ -626,46 +747,49 @@ impl TryFrom<&Transaction> for pb::Transaction {
                 update_mode,
                 inserted_rows_filter,
                 updated_fragment_offsets,
-            } => pb::transaction::Operation::Update(pb::transaction::Update {
-                removed_fragment_ids: removed_fragment_ids.clone(),
-                updated_fragments: updated_fragments
-                    .iter()
-                    .map(pb::DataFragment::from)
-                    .collect(),
-                new_fragments: new_fragments.iter().map(pb::DataFragment::from).collect(),
-                fields_modified: fields_modified.clone(),
-                compacted_sstables: compacted_sstables
-                    .iter()
-                    .map(pb::CompactedSsTable::from)
-                    .collect(),
-                mem_wal_dir_id: mem_wal_dir_id.clone(),
-                fields_for_preserving_frag_bitmap: fields_for_preserving_frag_bitmap.clone(),
-                update_mode: update_mode
-                    .as_ref()
-                    .map(|mode| match mode {
-                        UpdateMode::RewriteRows => 0,
-                        UpdateMode::RewriteColumns => 1,
-                    })
-                    .unwrap_or(0),
-                inserted_rows: inserted_rows_filter.as_ref().map(|ik| ik.into()),
-                // Field 9: no longer written; kept empty for forward compat.
-                updated_fragment_offsets: HashMap::new(),
-                // Field 10: RoaringBitmap bytes.
-                updated_fragment_offset_bitmaps: updated_fragment_offsets
-                    .as_ref()
-                    .map(|UpdatedFragmentOffsets(m)| {
-                        m.iter()
-                            .filter(|(_, b)| !b.is_empty())
-                            .map(|(frag_id, b)| {
-                                let mut buf = Vec::new();
-                                b.serialize_into(&mut buf)
-                                    .expect("RoaringBitmap serialization cannot fail");
-                                (*frag_id, buf)
-                            })
-                            .collect::<HashMap<_, _>>()
-                    })
-                    .unwrap_or_default(),
-            }),
+            } => encode_update(
+                pb::transaction::Update {
+                    removed_fragment_ids: removed_fragment_ids.clone(),
+                    updated_fragments: updated_fragments
+                        .iter()
+                        .map(pb::DataFragment::from)
+                        .collect(),
+                    new_fragments: new_fragments.iter().map(pb::DataFragment::from).collect(),
+                    fields_modified: fields_modified.clone(),
+                    compacted_sstables: compacted_sstables
+                        .iter()
+                        .map(pb::CompactedSsTable::from)
+                        .collect(),
+                    mem_wal_dir_id: mem_wal_dir_id.clone(),
+                    fields_for_preserving_frag_bitmap: fields_for_preserving_frag_bitmap.clone(),
+                    update_mode: update_mode
+                        .as_ref()
+                        .map(|mode| match mode {
+                            UpdateMode::RewriteRows | UpdateMode::Mixed(_) => 0,
+                            UpdateMode::RewriteColumns => 1,
+                        })
+                        .unwrap_or(0),
+                    inserted_rows: inserted_rows_filter.as_ref().map(|ik| ik.into()),
+                    // Field 9: no longer written; kept empty for forward compat.
+                    updated_fragment_offsets: HashMap::new(),
+                    // Field 10: RoaringBitmap bytes.
+                    updated_fragment_offset_bitmaps: updated_fragment_offsets
+                        .as_ref()
+                        .map(|UpdatedFragmentOffsets(m)| {
+                            m.iter()
+                                .filter(|(_, b)| !b.is_empty())
+                                .map(|(frag_id, b)| {
+                                    let mut buf = Vec::new();
+                                    b.serialize_into(&mut buf)
+                                        .expect("RoaringBitmap serialization cannot fail");
+                                    (*frag_id, buf)
+                                })
+                                .collect::<HashMap<_, _>>()
+                        })
+                        .unwrap_or_default(),
+                },
+                update_mode.as_ref(),
+            )?,
             Operation::Project {
                 schema,
                 preserves_nullability,

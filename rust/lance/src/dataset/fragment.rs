@@ -749,11 +749,27 @@ impl FileFragment {
             FragReadConfig::default(),
         ))
         .await?;
-        let hook = Arc::new(LanceWriteSeedHook::new(self.dataset.session.clone()));
-        Ok(Updater::from_runtime(
-            self.clone(),
-            updater.with_seed_hook(hook),
-        ))
+        Ok(Updater::from_runtime(self.clone(), updater))
+    }
+
+    pub(crate) async fn updater_for_patch(
+        &self,
+        write_schema: Schema,
+        batch_size: Option<u32>,
+        decoded_byte_limit: Option<u64>,
+        write_version: ConcreteFileVersion,
+    ) -> Result<Updater> {
+        let updater = self
+            .core
+            .updater_for_patch(
+                write_schema,
+                batch_size,
+                decoded_byte_limit,
+                write_version,
+                || super::scanner::get_default_batch_size().unwrap_or(1024),
+            )
+            .await?;
+        Ok(Updater::from_runtime(self.clone(), updater))
     }
 
     pub async fn merge_columns(
