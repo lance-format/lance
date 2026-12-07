@@ -482,7 +482,11 @@ fn manifest_needs_migration(dataset: &Bound<'_, PyAny>) -> PyResult<bool> {
         .block_on(Some(py), dataset_ref.latest_manifest())?
         .map_err(|err| PyIOError::new_err(format!("Could not read dataset metadata: {}", err)))?;
     Ok(::lance::io::commit::manifest_needs_migration(
-        &manifest, &indices,
+        &manifest,
+        &indices
+            .iter()
+            .map(|entry| entry.metadata.clone())
+            .collect::<Vec<_>>(),
     ))
 }
 

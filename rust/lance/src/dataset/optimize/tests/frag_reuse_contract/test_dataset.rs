@@ -248,13 +248,13 @@ impl TestDataset {
             .await
             .unwrap()
             .expect("a deferred rewrite of indexed fragments records its moves");
-        let is_tagged = entry.index_version >= 1;
+        let is_tagged = entry.metadata.index_version >= 1;
         assert_eq!(
             is_tagged,
             !matches!(self.form, HistoryForm::V0 | HistoryForm::V0WithStableRowIds),
             "{:?} recorded index_version {}",
             self.form,
-            entry.index_version
+            entry.metadata.index_version
         );
     }
 
@@ -329,7 +329,13 @@ impl TestDataset {
         let segments = self.dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
         // Some index types refuse to merge segments over retired fragments or
         // under a tagged history; a refusal leaves the table as it was.
-        let staged = match self.dataset.merge_existing_index_segments(segments).await {
+        let staged = match self
+            .dataset
+            .merge_existing_index_segments(
+                segments.into_iter().map(|entry| entry.metadata).collect(),
+            )
+            .await
+        {
             Ok(staged) => staged,
             Err(Error::NotSupported { .. } | Error::InvalidInput { .. }) => return,
             Err(error) => panic!("{kind:?}: staging a merge failed: {error}"),
@@ -400,8 +406,11 @@ impl TestDataset {
             .await
             .unwrap()
             .expect("the table has a fragment reuse index");
-        assert_eq!(entry.index_version, 0, "the history is not the v0 form");
-        load_frag_reuse_index_details(&self.dataset, &entry)
+        assert_eq!(
+            entry.metadata.index_version, 0,
+            "the history is not the v0 form"
+        );
+        load_frag_reuse_index_details(&self.dataset, &entry.metadata)
             .await
             .unwrap()
             .versions

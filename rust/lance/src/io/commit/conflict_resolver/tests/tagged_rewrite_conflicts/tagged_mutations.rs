@@ -130,7 +130,7 @@ async fn assert_segment_and_history_untouched(
         user_segment(before).fragment_bitmap
     );
     assert_eq!(
-        segment.fragment_bitmap.as_ref().unwrap(),
+        segment.fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([0u32, 1]),
         "stored provenance stays the retired sources"
     );
@@ -138,7 +138,14 @@ async fn assert_segment_and_history_untouched(
     assert_eq!(fri_entry(&stored).index_version, 1);
     let derived = dataset.load_indices().await.unwrap();
     assert_eq!(
-        user_segment(&derived).fragment_bitmap.as_ref().unwrap(),
+        derived
+            .iter()
+            .find(|entry| entry.metadata.uuid == user_segment(&stored).uuid)
+            .unwrap()
+            .derived_coverage
+            .fragment_bitmap()
+            .as_ref()
+            .unwrap(),
         &live.iter().copied().collect::<RoaringBitmap>(),
         "derived coverage follows the live destinations"
     );
@@ -317,7 +324,7 @@ async fn tagged_table_installs_a_new_user_index() {
         .unwrap();
     let v_idx = stored.iter().find(|idx| idx.name == "v_idx").unwrap();
     assert_eq!(
-        v_idx.fragment_bitmap.as_ref().unwrap(),
+        v_idx.fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([10u32, 11])
     );
     assert_eq!(
@@ -420,7 +427,7 @@ async fn user_index_built_before_a_stable_partition_lands_translating() {
     .await
     .unwrap();
     assert_eq!(
-        built.fragment_bitmap.as_ref().unwrap(),
+        built.fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([0u32, 1])
     );
     let mut dataset = make_tagged(dataset).await;
@@ -445,14 +452,17 @@ async fn user_index_built_before_a_stable_partition_lands_translating() {
         .unwrap();
     let v_idx = stored.iter().find(|idx| idx.name == "v_idx").unwrap();
     assert_eq!(
-        v_idx.fragment_bitmap.as_ref().unwrap(),
+        v_idx.fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([0u32, 1]),
         "the provenance is kept"
     );
     let listed = dataset.load_indices().await.unwrap();
-    let derived = listed.iter().find(|idx| idx.name == "v_idx").unwrap();
+    let derived = listed
+        .iter()
+        .find(|idx| idx.metadata.name == "v_idx")
+        .unwrap();
     assert_eq!(
-        derived.fragment_bitmap.as_ref().unwrap(),
+        derived.derived_coverage.fragment_bitmap().as_ref().unwrap(),
         &RoaringBitmap::from_iter([10u32, 11]),
         "and translates to the destinations"
     );
@@ -516,12 +526,12 @@ async fn tagged_table_retires_an_emptied_segment_beside_a_serving_sibling() {
         .unwrap();
     let translating = segments
         .iter()
-        .find(|idx| idx.fragment_bitmap.as_ref().unwrap() == &RoaringBitmap::from_iter([0u32, 1]))
+        .find(|idx| **idx.fragment_bitmap.as_ref().unwrap() == RoaringBitmap::from_iter([0u32, 1]))
         .unwrap()
         .clone();
     let delta = segments
         .iter()
-        .find(|idx| idx.fragment_bitmap.as_ref().unwrap() == &RoaringBitmap::from_iter([appended]))
+        .find(|idx| **idx.fragment_bitmap.as_ref().unwrap() == RoaringBitmap::from_iter([appended]))
         .unwrap()
         .clone();
     let version_before = dataset.manifest.version;
@@ -675,7 +685,7 @@ async fn tagged_table_withdraws_a_child_index_when_its_packed_parent_is_rewritte
         .cloned()
         .unwrap();
     assert_eq!(
-        x_idx.fragment_bitmap.as_ref().unwrap(),
+        x_idx.fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([0u32, 1])
     );
 
@@ -802,7 +812,7 @@ async fn child_index_built_before_a_packed_parent_rewrite_lands_withdrawn() {
     .await
     .unwrap();
     assert_eq!(
-        built.fragment_bitmap.as_ref().unwrap(),
+        built.fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([0u32, 1])
     );
 
@@ -958,7 +968,7 @@ async fn tagged_table_withdraws_a_translated_index_after_an_in_place_rewrite() {
         .unwrap()
         .clone();
     assert_eq!(
-        v_before.fragment_bitmap.as_ref().unwrap(),
+        v_before.fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([0u32, 1])
     );
 
@@ -978,8 +988,8 @@ async fn tagged_table_withdraws_a_translated_index_after_an_in_place_rewrite() {
     assert!(
         derived
             .iter()
-            .find(|idx| idx.name == "v_idx")
-            .and_then(|idx| idx.fragment_bitmap.as_ref())
+            .find(|idx| idx.metadata.name == "v_idx")
+            .and_then(|idx| idx.derived_coverage.fragment_bitmap().as_ref())
             .is_none_or(|bitmap| bitmap.is_empty()),
         "v_idx claims nothing"
     );
@@ -1058,7 +1068,7 @@ async fn tagged_table_withdraws_exactly_through_an_external_history() {
         .unwrap();
     let v_idx = stored.iter().find(|idx| idx.name == "v_idx").unwrap();
     assert_eq!(
-        v_idx.fragment_bitmap.as_ref().unwrap(),
+        v_idx.fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([2u32, 3]),
         "only the first partition's sources were withdrawn"
     );
@@ -1066,8 +1076,8 @@ async fn tagged_table_withdraws_exactly_through_an_external_history() {
     assert_eq!(
         derived
             .iter()
-            .find(|idx| idx.name == "v_idx")
-            .and_then(|idx| idx.fragment_bitmap.clone()),
+            .find(|idx| idx.metadata.name == "v_idx")
+            .and_then(|idx| idx.derived_coverage.fragment_bitmap().clone()),
         Some(RoaringBitmap::from_iter([20u32, 21])),
         "still translating to the second partition"
     );
@@ -1081,7 +1091,7 @@ async fn tagged_table_withdraws_exactly_through_an_external_history() {
     );
     let i_idx = stored.iter().find(|idx| idx.name == "i_idx").unwrap();
     assert_eq!(
-        i_idx.fragment_bitmap.as_ref().unwrap(),
+        i_idx.fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([0u32, 1, 2, 3]),
         "an index that does not index v is untouched"
     );
@@ -1298,7 +1308,7 @@ async fn tagged_table_prunes_in_place_rewrite_from_a_direct_index() {
         .unwrap();
     let v_before = before.iter().find(|idx| idx.name == "v_idx").unwrap();
     assert_eq!(
-        v_before.fragment_bitmap.as_ref().unwrap(),
+        v_before.fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([10u32, 11])
     );
 
@@ -1310,7 +1320,7 @@ async fn tagged_table_prunes_in_place_rewrite_from_a_direct_index() {
     let v_after = stored.iter().find(|idx| idx.name == "v_idx").unwrap();
     assert_eq!(v_after.uuid, v_before.uuid);
     assert_eq!(
-        v_after.fragment_bitmap.as_ref().unwrap(),
+        v_after.fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([10u32]),
         "the patched destination (odd values, i = 3) left the v index"
     );
@@ -1648,8 +1658,20 @@ mod mem_wal_state {
         assert_segment_and_history_untouched(&dataset, &before, &[10, 11]).await;
         let derived = dataset.load_indices().await.unwrap();
         assert_eq!(
-            user_segment(&derived).fragment_bitmap,
-            user_segment(&derived_before).fragment_bitmap
+            user_segment(
+                &derived
+                    .iter()
+                    .map(|entry| entry.metadata.clone())
+                    .collect::<Vec<_>>()
+            )
+            .fragment_bitmap,
+            user_segment(
+                &derived_before
+                    .iter()
+                    .map(|entry| entry.metadata.clone())
+                    .collect::<Vec<_>>()
+            )
+            .fragment_bitmap
         );
         assert_eq!(
             assert_index_agrees_with_scan(&dataset, "i = 6").await,
@@ -1733,7 +1755,7 @@ async fn retry_withdraws_an_index_created_concurrently_on_the_rewritten_column()
         .unwrap();
     let v_idx = stored.iter().find(|idx| idx.name == "v_idx").unwrap();
     assert_eq!(
-        v_idx.fragment_bitmap.as_ref().unwrap(),
+        v_idx.fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([10u32, 11])
     );
 
@@ -1747,7 +1769,7 @@ async fn retry_withdraws_an_index_created_concurrently_on_the_rewritten_column()
         .unwrap();
     let v_idx = stored.iter().find(|idx| idx.name == "v_idx").unwrap();
     assert_eq!(
-        v_idx.fragment_bitmap.as_ref().unwrap(),
+        v_idx.fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([10u32]),
         "the concurrently created index lost the rewritten fragment"
     );
@@ -1920,6 +1942,7 @@ async fn vec_segment_bitmap(dataset: &Dataset) -> Option<RoaringBitmap> {
         .iter()
         .find(|idx| idx.name == "vec_idx")
         .and_then(|idx| idx.fragment_bitmap.clone())
+        .map(|coverage| coverage.into_bitmap())
 }
 
 /// Vector twin of the exact withdrawal: with two stable partitions and the
@@ -2099,7 +2122,7 @@ async fn tagged_table_commit_of_a_stale_staged_index_drops_rewritten_destination
     .await
     .unwrap();
     assert_eq!(
-        segment.fragment_bitmap.as_ref().unwrap(),
+        segment.fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([0u32, 1])
     );
 
@@ -2127,8 +2150,8 @@ async fn tagged_table_commit_of_a_stale_staged_index_drops_rewritten_destination
     assert!(
         derived
             .iter()
-            .find(|idx| idx.name == "v_idx")
-            .and_then(|idx| idx.fragment_bitmap.as_ref())
+            .find(|idx| idx.metadata.name == "v_idx")
+            .and_then(|idx| idx.derived_coverage.fragment_bitmap().as_ref())
             .is_none_or(|bitmap| bitmap.is_empty()),
         "claims nothing"
     );
@@ -2242,7 +2265,7 @@ async fn tagged_table_withdraws_a_mixed_provenance_whole() {
         .collect();
     assert_eq!(merged.len(), 1, "{merged:?}");
     assert_eq!(
-        merged[0].fragment_bitmap.as_ref().unwrap(),
+        merged[0].fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([10u32, 11]),
         "the merge commits its live coverage"
     );
@@ -2258,7 +2281,7 @@ async fn tagged_table_withdraws_a_mixed_provenance_whole() {
         .iter_mut()
         .find(|idx| idx.name == "v_idx")
         .unwrap()
-        .fragment_bitmap = Some(RoaringBitmap::from_iter([0u32, 1, 10]));
+        .fragment_bitmap = Some((RoaringBitmap::from_iter([0u32, 1, 10])).into());
     persist_fixture(&mut dataset, indices).await;
     let dataset = fresh_session(dir.as_str()).await;
     let fixture: Vec<_> = crate::index::loading::load_all_indices(&dataset)
@@ -2271,7 +2294,7 @@ async fn tagged_table_withdraws_a_mixed_provenance_whole() {
     assert_eq!(fixture.len(), 1, "fixture: {fixture:?}");
     assert_eq!(fixture[0].uuid, merged[0].uuid, "fixture: same segment");
     assert_eq!(
-        fixture[0].fragment_bitmap.as_ref().unwrap(),
+        fixture[0].fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([0u32, 1, 10]),
         "fixture: mixed provenance"
     );
@@ -2301,7 +2324,7 @@ async fn tagged_table_withdraws_a_mixed_provenance_whole() {
                 .await
                 .unwrap()
                 .iter()
-                .any(|idx| idx.uuid == v_idx.uuid),
+                .any(|idx| idx.metadata.uuid == v_idx.uuid),
             "excluded from the listing"
         );
         let refused = dataset
@@ -2349,7 +2372,7 @@ async fn tagged_table_withdraws_a_mixed_provenance_whole() {
         "the withdrawn segment is replaced"
     );
     assert_eq!(
-        rebuilt[0].fragment_bitmap.as_ref().unwrap(),
+        rebuilt[0].fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([10u32, 11])
     );
     {
@@ -2382,8 +2405,8 @@ async fn tagged_table_withdraws_a_mixed_provenance_whole() {
     assert_eq!(
         derived
             .iter()
-            .filter(|idx| idx.name == "v_idx")
-            .filter_map(|idx| idx.fragment_bitmap.clone())
+            .filter(|idx| idx.metadata.name == "v_idx")
+            .filter_map(|idx| idx.derived_coverage.fragment_bitmap().clone())
             .fold(RoaringBitmap::new(), |acc, b| acc | b),
         RoaringBitmap::from_iter([10u32, 11])
     );
@@ -2467,7 +2490,7 @@ async fn tagged_table_commit_of_a_stale_staged_index_sees_a_rewrite_on_a_retired
         before.iter().find(|idx| idx.name == "i_idx").unwrap().uuid
     );
     assert_eq!(
-        i_idx.fragment_bitmap.as_ref().unwrap(),
+        i_idx.fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([0u32, 1])
     );
 }

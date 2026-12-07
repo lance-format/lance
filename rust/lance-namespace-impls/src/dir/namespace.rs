@@ -1226,7 +1226,10 @@ impl LanceNamespace for DirectoryNamespace {
                     ),
                 })
             })?;
-        if metadatas.first().is_some_and(is_system_index) {
+        if metadatas
+            .first()
+            .is_some_and(|entry| is_system_index(&entry.metadata))
+        {
             return Err(NamespaceError::Unsupported {
                 message: format!("System index '{}' is not exposed by this API", index_name),
             }
@@ -1542,7 +1545,10 @@ impl LanceNamespace for DirectoryNamespace {
                     ),
                 })
             })?;
-        if metadatas.first().is_some_and(is_system_index) {
+        if metadatas
+            .first()
+            .is_some_and(|entry| is_system_index(&entry.metadata))
+        {
             return Err(NamespaceError::Unsupported {
                 message: format!(
                     "System index '{}' cannot be dropped via this API",
@@ -1768,7 +1774,10 @@ impl LanceNamespace for DirectoryNamespace {
                 format!("Failed to load indices for table at '{}': {}", table_uri, e).into(),
             )
         })?;
-        let num_indices = indices.iter().filter(|m| !is_system_index(m)).count() as i64;
+        let num_indices = indices
+            .iter()
+            .filter(|entry| !is_system_index(&entry.metadata))
+            .count() as i64;
 
         let fragment_stats = FragmentStats::new(num_fragments, num_small_fragments, lengths);
         Ok(GetTableStatsResponse::new(

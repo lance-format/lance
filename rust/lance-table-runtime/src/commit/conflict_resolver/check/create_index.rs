@@ -344,7 +344,7 @@ impl<'a> TransactionRebase<'a> {
                             })
                             .filter_map(|idx| idx.fragment_bitmap.as_ref())
                             .fold(RoaringBitmap::new(), |coverage, fragments| {
-                                coverage | fragments
+                                coverage | &**fragments
                             });
                         if groups
                             .iter()
@@ -401,7 +401,7 @@ impl<'a> TransactionRebase<'a> {
                                     self.retryable_conflict_err(other_transaction, other_version)
                                 );
                             };
-                            *union_by_name.entry(index.name.as_str()).or_default() |= bitmap;
+                            *union_by_name.entry(index.name.as_str()).or_default() |= &**bitmap;
                         }
                         for group in groups {
                             let sources: Vec<u32> =

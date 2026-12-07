@@ -22,6 +22,74 @@ use crate::feature_flags::CoveringContract;
 use lance_core::cache::{CacheEntryReader, CacheEntryWriter};
 use lance_core::{Error, Result};
 
+/// Fragment IDs against which an index segment's files were written.
+///
+/// Retired IDs remain here while fragment reuse history translates their rows.
+/// Construct this only when building a segment or changing its stored ownership.
+///
+/// ```
+/// use lance_table::format::DirectCoverage;
+/// let coverage: DirectCoverage = [0, 1].into_iter().collect();
+/// assert!(coverage.contains(0));
+/// ```
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DirectCoverage(RoaringBitmap);
+
+impl From<RoaringBitmap> for DirectCoverage {
+    fn from(fragments: RoaringBitmap) -> Self {
+        Self(fragments)
+    }
+}
+
+impl FromIterator<u32> for DirectCoverage {
+    fn from_iter<T: IntoIterator<Item = u32>>(iter: T) -> Self {
+        Self(iter.into_iter().collect())
+    }
+}
+
+impl<'a> FromIterator<&'a u32> for DirectCoverage {
+    fn from_iter<T: IntoIterator<Item = &'a u32>>(iter: T) -> Self {
+        Self(iter.into_iter().copied().collect())
+    }
+}
+
+impl<'a> IntoIterator for &'a DirectCoverage {
+    type Item = u32;
+    type IntoIter = roaring::bitmap::Iter<'a>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl IntoIterator for DirectCoverage {
+    type Item = u32;
+    type IntoIter = roaring::bitmap::IntoIter;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+impl std::ops::Deref for DirectCoverage {
+    type Target = RoaringBitmap;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for DirectCoverage {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl DirectCoverage {
+    /// Consume the stored coverage at a serialization or index-building boundary.
+    pub fn into_bitmap(self) -> RoaringBitmap {
+        self.0
+    }
+}
+
 /// Metadata about a single file within an index segment.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IndexFile {
@@ -84,12 +152,12 @@ pub struct IndexMetadata {
     /// This is updated when the index is updated or remapped
     pub dataset_version: u64,
 
-    /// The fragment ids this index covers.
+    /// Direct coverage: fragment IDs encoded in this segment's physical files.
     ///
-    /// This may contain fragment ids that no longer exist in the dataset.
-    ///
-    /// If this is None, then this is unknown.
-    pub fragment_bitmap: Option<RoaringBitmap>,
+    /// Retired IDs remain here when fragment reuse history translates their rows.
+    /// Dataset listings expose current coverage separately; never persist it here.
+    /// `None` means the stored coverage is unknown.
+    pub fragment_bitmap: Option<DirectCoverage>,
 
     /// Metadata specific to the index type
     ///
@@ -129,6 +197,12 @@ pub struct IndexMetadata {
     /// entry, including keys this build does not understand; new segments
     /// carry only what their creator sets.
     pub metadata: HashMap<String, String>,
+}
+
+impl AsRef<Self> for IndexMetadata {
+    fn as_ref(&self) -> &Self {
+        self
+    }
 }
 
 /// Built-in index details identities used by readers and rewrite operations.
@@ -291,20 +365,11 @@ impl IndexMetadata {
     ///
     /// Fragment bitmaps are run-optimized before they are persisted. This method
     /// applies the same optimization without serializing or exporting the
-    /// bitmap itself. The bitmap can be a query-time derived view, so this size
-    /// need not match the original manifest bytes.
+    /// bitmap itself.
     pub fn fragment_bitmap_serialized_size(&self) -> Option<usize> {
         let mut bitmap = self.fragment_bitmap.clone()?;
         bitmap.optimize();
         Some(bitmap.serialized_size())
-    }
-
-    pub fn effective_fragment_bitmap(
-        &self,
-        existing_fragments: &RoaringBitmap,
-    ) -> Option<RoaringBitmap> {
-        let fragment_bitmap = self.fragment_bitmap.as_ref()?;
-        Some(fragment_bitmap & existing_fragments)
     }
 
     /// Returns a map of relative file paths to their sizes.
@@ -353,7 +418,7 @@ impl IndexMetadata {
         existing_fragments: &RoaringBitmap,
     ) -> Option<RoaringBitmap> {
         let fragment_bitmap = self.fragment_bitmap.as_ref()?;
-        Some(fragment_bitmap - existing_fragments)
+        Some(&**(fragment_bitmap) - existing_fragments)
     }
 
     /// True when the index reports matches as physical row addresses rather than row ids
@@ -852,7 +917,7 @@ impl IndexMetadata {
             fields: proto.fields,
             covering_fields: proto.covering_fields,
             dataset_version: proto.dataset_version,
-            fragment_bitmap,
+            fragment_bitmap: fragment_bitmap.map(Into::into),
             index_details: proto.index_details.map(Arc::new),
             index_version: proto.index_version.unwrap_or_default(),
             created_at,
@@ -1036,7 +1101,7 @@ mod tests {
             fields: vec![0],
             covering_fields: vec![],
             dataset_version: 1,
-            fragment_bitmap: Some(bitmap.clone()),
+            fragment_bitmap: Some(bitmap.clone().into()),
             index_details: None,
             index_version: 1,
             created_at: None,
@@ -1060,7 +1125,7 @@ mod tests {
         );
 
         let recovered = IndexMetadata::try_from(proto).unwrap();
-        assert_eq!(recovered.fragment_bitmap, Some(bitmap));
+        assert_eq!(recovered.fragment_bitmap, Some(bitmap.into()));
     }
 
     #[rstest]
@@ -1176,7 +1241,7 @@ mod tests {
                 fields: vec![0, 1],
                 covering_fields: vec![],
                 dataset_version: 42,
-                fragment_bitmap: Some(RoaringBitmap::from_iter([1, 2, 3])),
+                fragment_bitmap: Some(RoaringBitmap::from_iter([1, 2, 3]).into()),
                 index_details: None,
                 index_version: 1,
                 created_at: None,
@@ -1267,7 +1332,7 @@ mod tests {
             ]
         });
         if file_count == Some(0) {
-            original.fragment_bitmap = Some(RoaringBitmap::new());
+            original.fragment_bitmap = Some(RoaringBitmap::new().into());
         }
 
         let proto = original.to_manifest_proto(contract).unwrap();

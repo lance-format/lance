@@ -274,8 +274,8 @@ async fn plan(
     let indices = dataset.load_indices().await?;
     let names = indices
         .iter()
-        .filter(|m| m.keyed_fields() == [field] && segment_has_vector_details(m))
-        .map(|m| m.name.as_str())
+        .filter(|m| m.metadata.keyed_fields() == [field] && segment_has_vector_details(&m.metadata))
+        .map(|m| m.metadata.name.as_str())
         .collect::<BTreeSet<_>>();
     if names.len() != 1 {
         return Err(Error::invalid_input(format!(
@@ -294,10 +294,10 @@ async fn plan(
     }
     let segments = indices
         .iter()
-        .filter(|meta| meta.name == name && meta.keyed_fields() == [field])
+        .filter(|meta| meta.metadata.name == name && meta.metadata.keyed_fields() == [field])
         .collect::<Vec<_>>();
     if let Some((id, _)) = selection
-        && !segments.iter().any(|m| m.uuid == id)
+        && !segments.iter().any(|m| m.metadata.uuid == id)
     {
         return Err(Error::invalid_input(format!(
             "segment_id={id} is not an active segment of column '{column}'"
@@ -306,30 +306,31 @@ async fn plan(
     let mut partitions = Vec::new();
     for meta in segments
         .into_iter()
-        .filter(|meta| selection.is_none_or(|(id, _)| id == meta.uuid))
+        .filter(|meta| selection.is_none_or(|(id, _)| id == meta.metadata.uuid))
     {
         let index = dataset
-            .open_vector_index(column, &meta.uuid, &NoOpMetricsCollector)
+            .open_vector_index(column, &meta.metadata.uuid, &NoOpMetricsCollector)
             .await?;
         if !index.supports_pairwise_vectors() {
             return Err(Error::not_supported(format!(
                 "segment {} requires a current-format vector index; rebuild the index",
-                meta.uuid
+                meta.metadata.uuid
             )));
         }
         for fragment in dataset.fragments().iter() {
             if meta
-                .fragment_bitmap
+                .derived_coverage
+                .fragment_bitmap()
                 .as_ref()
                 .is_none_or(|ids| ids.contains(fragment.id as u32))
                 && fragment.overlays.iter().any(|overlay| {
-                    overlay.committed_version > meta.dataset_version
+                    overlay.committed_version > meta.metadata.dataset_version
                         && overlay.data_file.fields.contains(&field)
                 })
             {
                 return Err(Error::invalid_input(format!(
                     "column '{column}' has stale index values in segment {} after an overlay update; rebuild the index",
-                    meta.uuid
+                    meta.metadata.uuid
                 )));
             }
         }
@@ -339,7 +340,7 @@ async fn plan(
             // fragment has a deletion file: require current row-ID membership.
             DatasetPreFilter::do_create_deletion_mask_row_id(
                 dataset.clone(),
-                meta.fragment_bitmap.clone(),
+                meta.derived_coverage.fragment_bitmap().clone(),
             )
             .await?
         } else {
@@ -352,7 +353,7 @@ async fn plan(
             if p >= count {
                 return Err(Error::invalid_input(format!(
                     "partition_id={p} out of range 0..{count} for segment {}",
-                    meta.uuid
+                    meta.metadata.uuid
                 )));
             }
             partitions.push(Partition { index, id: p, mask });

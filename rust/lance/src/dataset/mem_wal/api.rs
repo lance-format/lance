@@ -294,7 +294,10 @@ impl<'a> InitializeMemWalBuilder<'a> {
         validate_pk_types(&ArrowSchema::from(dataset.schema()), &pk_columns)?;
 
         let indices = dataset.load_indices().await?;
-        if indices.iter().any(|idx| idx.name == MEM_WAL_INDEX_NAME) {
+        if indices
+            .iter()
+            .any(|idx| idx.metadata.name == MEM_WAL_INDEX_NAME)
+        {
             return Err(Error::invalid_input(
                 "MemWAL is already initialized on this dataset.",
             ));
@@ -700,8 +703,8 @@ async fn prewarm_all_indexes(dataset: &Dataset) -> Result<()> {
     let indices = dataset.load_indices().await?;
     let mut seen = std::collections::HashSet::new();
     for index in indices.iter() {
-        if seen.insert(index.name.as_str()) {
-            dataset.prewarm_index(&index.name).await?;
+        if seen.insert(index.metadata.name.as_str()) {
+            dataset.prewarm_index(&index.metadata.name).await?;
         }
     }
     Ok(())
@@ -738,7 +741,7 @@ impl DatasetMemWalExt for Dataset {
                 "MemWAL is not initialized on this dataset.",
             ));
         };
-        let details = load_mem_wal_index_details(existing_meta.clone())?;
+        let details = load_mem_wal_index_details(existing_meta.clone().metadata)?;
         let maintain_all_indexes = indexes.is_none();
         let indexes = indexes.unwrap_or_default();
         if details.maintain_all_indexes == maintain_all_indexes
@@ -761,7 +764,7 @@ impl DatasetMemWalExt for Dataset {
             self.manifest.version,
             Operation::CreateIndex {
                 new_indices: vec![index_meta],
-                removed_indices: vec![existing_meta],
+                removed_indices: vec![existing_meta.metadata],
             },
             None,
         );
@@ -995,8 +998,8 @@ async fn resolve_maintained_indexes(
         .load_indices()
         .await?
         .iter()
-        .filter(|index| !lance_index::is_system_index(index))
-        .map(|index| index.name.clone())
+        .filter(|index| !lance_index::is_system_index(&index.metadata))
+        .map(|index| index.metadata.name.clone())
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -1081,6 +1084,7 @@ async fn build_index_specs(
         };
 
         let type_url = index_meta
+            .metadata
             .index_details
             .as_ref()
             .map(|d| d.type_url.as_str())
@@ -1103,6 +1107,7 @@ async fn build_index_specs(
         };
 
         let columns = match index_meta
+            .metadata
             .keyed_fields()
             .iter()
             .map(|field_id| column_path(dataset.schema(), index_name, *field_id))
@@ -1120,7 +1125,7 @@ async fn build_index_specs(
         let ctx = ResolveContext::new(
             index_name,
             dataset,
-            &index_meta,
+            &index_meta.metadata,
             &shard_schema,
             &columns,
             overrides.get(index_name).map(|o| o.as_ref()),
@@ -1134,11 +1139,11 @@ async fn build_index_specs(
             );
         }
 
-        let field_ids =
-            match resolved.field_ids {
-                // The index's own columns keep its own field ids.
-                None if resolved.columns == columns => Ok(index_meta.keyed_fields().to_vec()),
-                None => resolved
+        let field_ids = match resolved.field_ids {
+            // The index's own columns keep its own field ids.
+            None if resolved.columns == columns => Ok(index_meta.metadata.keyed_fields().to_vec()),
+            None => {
+                resolved
                     .columns
                     .iter()
                     .map(|column| {
@@ -1149,9 +1154,10 @@ async fn build_index_specs(
                         ))
                     })
                     })
-                    .collect::<Result<Vec<_>>>(),
-                Some(field_ids) => Ok(field_ids),
-            };
+                    .collect::<Result<Vec<_>>>()
+            }
+            Some(field_ids) => Ok(field_ids),
+        };
         let field_ids = match field_ids {
             Ok(field_ids) => field_ids,
             Err(error) => {
@@ -1469,7 +1475,13 @@ mod tests {
         assert_eq!(
             MemIndexRegistry::default()
                 .plugin_for_details_url(
-                    index_meta.index_details.as_ref().unwrap().type_url.as_str()
+                    index_meta
+                        .metadata
+                        .index_details
+                        .as_ref()
+                        .unwrap()
+                        .type_url
+                        .as_str()
                 )
                 .map(|plugin| plugin.name()),
             Some("Hnsw"),
@@ -1532,7 +1544,8 @@ mod tests {
         let indices = dataset.load_indices_by_name("vector_idx").await.unwrap();
         assert!(
             indices[0]
-                .fragment_bitmap
+                .derived_coverage
+                .fragment_bitmap()
                 .as_ref()
                 .is_some_and(roaring::RoaringBitmap::is_empty),
             "an empty table trains nothing, so the index covers no rows"
@@ -1619,7 +1632,7 @@ mod tests {
             dataset.manifest.version,
             Operation::CreateIndex {
                 new_indices: vec![],
-                removed_indices: vec![mem_wal],
+                removed_indices: vec![mem_wal.metadata],
             },
             None,
         );
@@ -2243,6 +2256,7 @@ mod tests {
             .unwrap();
         let details = async |dataset: &Dataset| {
             dataset.load_indices_by_name("vector_idx").await.unwrap()[0]
+                .metadata
                 .index_details
                 .clone()
         };
@@ -2804,20 +2818,20 @@ mod tests {
         let plain = dataset.load_indices_by_name(name).await.unwrap().remove(0);
         let carried = dataset.schema().field_id(carried).unwrap();
         let fields = if keys_only {
-            plain.fields.clone()
+            plain.metadata.fields.clone()
         } else {
-            [plain.fields.as_slice(), &[carried]].concat()
+            [plain.metadata.fields.as_slice(), &[carried]].concat()
         };
         let covered = IndexMetadata {
             fields,
             covering_fields: vec![carried],
-            ..plain.clone()
+            ..plain.clone().metadata
         };
         let transaction = Transaction::new(
             dataset.manifest.version,
             Operation::CreateIndex {
                 new_indices: vec![covered],
-                removed_indices: vec![plain],
+                removed_indices: vec![plain.metadata],
             },
             None,
         );
@@ -2864,7 +2878,7 @@ mod tests {
                 .await
                 .unwrap()
                 .iter()
-                .any(|index| index.name == index_name),
+                .any(|index| index.metadata.name == index_name),
             "the flushed generation must carry '{index_name}'"
         );
         let snapshot = ShardSnapshot::new(manifest.shard_id)
@@ -3043,7 +3057,7 @@ mod tests {
         );
         let v = other_session.schema().field_id("v").unwrap();
         let stored = other_session.load_indices_by_name("v_btree").await.unwrap();
-        assert_eq!(stored[0].fields, vec![v]);
+        assert_eq!(stored[0].metadata.fields, vec![v]);
 
         let batch = id_v_batch(&id_v_schema_with_primary_key(), &[10, 11, 12]);
         let ids = flush_and_filter(&uri, &dataset, writer, batch, "v_btree", "v >= 100").await;

@@ -71,7 +71,7 @@ async fn test_defer_index_remap_large_external_file() {
         .unwrap()
         .expect("fragment reuse index must exist after compaction");
 
-    load_frag_reuse_index_details(&dataset, &frag_reuse_meta)
+    load_frag_reuse_index_details(&dataset, &frag_reuse_meta.metadata)
         .await
         .expect("loading large frag reuse index details must not fail");
 }
@@ -165,6 +165,7 @@ async fn test_shallow_clone_loads_external_frag_reuse_details() {
         .expect("fragment reuse index must exist");
     // Sanity: the details actually went external.
     let proto = source_meta
+        .metadata
         .index_details
         .as_ref()
         .unwrap()
@@ -174,7 +175,7 @@ async fn test_shallow_clone_loads_external_frag_reuse_details() {
         proto.content,
         Some(lance_table::format::pb::fragment_reuse_index_details::Content::External(_))
     ));
-    let source_details = load_frag_reuse_index_details(&dataset, &source_meta)
+    let source_details = load_frag_reuse_index_details(&dataset, &source_meta.metadata)
         .await
         .unwrap();
     assert_eq!(source_details.versions.len(), 3500);
@@ -189,11 +190,11 @@ async fn test_shallow_clone_loads_external_frag_reuse_details() {
         .await
         .unwrap()
         .expect("the clone must carry the fragment reuse index");
-    assert!(clone_meta.base_id.is_some());
+    assert!(clone_meta.metadata.base_id.is_some());
 
     // Before the fix this failed with a not-found error: the loader
     // looked for details.binpb under the clone's own indices dir.
-    let clone_details = load_frag_reuse_index_details(&clone, &clone_meta)
+    let clone_details = load_frag_reuse_index_details(&clone, &clone_meta.metadata)
         .await
         .expect("the clone must load external FRI details through its base");
     assert_eq!(clone_details, source_details);
@@ -230,10 +231,13 @@ async fn test_shallow_clone_loads_external_frag_reuse_details() {
             .load()
             .await
             .unwrap();
-        let store = fresh.object_store(clone_meta.base_id).await.unwrap();
+        let store = fresh
+            .object_store(clone_meta.metadata.base_id)
+            .await
+            .unwrap();
         store.io_stats_incremental();
         for load in 0..2 {
-            let details = load_frag_reuse_index_details(&fresh, &clone_meta)
+            let details = load_frag_reuse_index_details(&fresh, &clone_meta.metadata)
                 .await
                 .unwrap();
             assert_eq!(details, source_details);
@@ -721,10 +725,10 @@ async fn test_defer_index_remap() {
     // Verify the initial state - no fragment reuse index should exist
     let initial_indices = dataset.load_indices().await.unwrap();
     assert_eq!(initial_indices.len(), 1);
-    assert_eq!(initial_indices[0].name, "scalar");
+    assert_eq!(initial_indices[0].metadata.name, "scalar");
 
     // Store the original scalar index UUID for comparison
-    let original_scalar_uuid = initial_indices[0].uuid;
+    let original_scalar_uuid = initial_indices[0].metadata.uuid;
 
     // Plan and execute compaction manually
     let options = CompactionOptions {
@@ -843,16 +847,23 @@ async fn test_defer_index_remap() {
     };
 
     assert_eq!(
-        frag_reuse_index_meta.fragment_bitmap.clone().unwrap(),
+        frag_reuse_index_meta
+            .derived_coverage
+            .fragment_bitmap()
+            .clone()
+            .unwrap(),
         expected_all_new_frag_bitmap
     );
-    let frag_reuse_details = load_frag_reuse_index_details(&dataset, &frag_reuse_index_meta)
-        .await
-        .unwrap();
-    let frag_reuse_index =
-        open_frag_reuse_index(frag_reuse_index_meta.uuid, frag_reuse_details.as_ref())
+    let frag_reuse_details =
+        load_frag_reuse_index_details(&dataset, &frag_reuse_index_meta.metadata)
             .await
             .unwrap();
+    let frag_reuse_index = open_frag_reuse_index(
+        frag_reuse_index_meta.metadata.uuid,
+        frag_reuse_details.as_ref(),
+    )
+    .await
+    .unwrap();
     let stats = CompactFragReuseIndexHandle(Arc::new(frag_reuse_index.clone()))
         .statistics()
         .unwrap();
@@ -869,7 +880,7 @@ async fn test_defer_index_remap() {
     assert_eq!(frag_reuse_index.details.versions.len(), 1);
     assert_eq!(
         compaction_version.dataset_version,
-        frag_reuse_index_meta.dataset_version
+        frag_reuse_index_meta.metadata.dataset_version
     );
 
     // Verify the index compaction version information matches the RewriteResults
@@ -907,7 +918,7 @@ async fn test_defer_index_remap() {
     let Some(current_scalar_index) = dataset.load_index_by_name("scalar").await.unwrap() else {
         panic!("scalar index must be available");
     };
-    assert_eq!(current_scalar_index.uuid, original_scalar_uuid);
+    assert_eq!(current_scalar_index.metadata.uuid, original_scalar_uuid);
 }
 #[tokio::test]
 async fn test_defer_index_remap_records_and_trims_unindexed_data() {
@@ -1138,13 +1149,16 @@ async fn test_defer_index_remap_multiple_compactions() {
         else {
             panic!("Fragment reuse index must be available");
         };
-        let frag_reuse_details = load_frag_reuse_index_details(&dataset, &frag_reuse_index_meta)
-            .await
-            .unwrap();
-        let frag_reuse_index =
-            open_frag_reuse_index(frag_reuse_index_meta.uuid, frag_reuse_details.as_ref())
+        let frag_reuse_details =
+            load_frag_reuse_index_details(&dataset, &frag_reuse_index_meta.metadata)
                 .await
                 .unwrap();
+        let frag_reuse_index = open_frag_reuse_index(
+            frag_reuse_index_meta.metadata.uuid,
+            frag_reuse_details.as_ref(),
+        )
+        .await
+        .unwrap();
 
         // Verify the index has one version with the correct dataset version
         assert_eq!(
@@ -1214,7 +1228,9 @@ async fn test_defer_index_remap_mixed_records_all_groups(#[case] enable_stable_r
         .await
         .unwrap()
         .unwrap()
-        .fragment_bitmap
+        .derived_coverage
+        .fragment_bitmap()
+        .clone()
         .unwrap()
         .iter()
         .collect();
@@ -1254,7 +1270,7 @@ async fn test_defer_index_remap_mixed_records_all_groups(#[case] enable_stable_r
         .await
         .unwrap()
         .expect("mixed compaction must write an FRI");
-    let details = load_frag_reuse_index_details(&dataset, &fri_meta)
+    let details = load_frag_reuse_index_details(&dataset, &fri_meta.metadata)
         .await
         .unwrap();
     let recorded_old: HashSet<u64> = details
@@ -1419,7 +1435,9 @@ async fn test_concurrent_compaction_reindex_compaction_commit_first() {
         panic!("scalar index must be available");
     };
     let index_frags = scalar_index
-        .fragment_bitmap
+        .derived_coverage
+        .fragment_bitmap()
+        .clone()
         .unwrap()
         .iter()
         .collect::<HashSet<_>>();
@@ -1511,7 +1529,9 @@ async fn test_concurrent_compaction_reindex_reindex_commit_first() {
         panic!("scalar index must be available");
     };
     let index_frags = scalar_index
-        .fragment_bitmap
+        .derived_coverage
+        .fragment_bitmap()
+        .clone()
         .unwrap()
         .iter()
         .collect::<HashSet<_>>();
@@ -1573,9 +1593,10 @@ async fn test_cleanup_after_a_stale_remap_keeps_later_compactions() {
         panic!("Fragment reuse index must be available");
     };
 
-    let frag_reuse_details = load_frag_reuse_index_details(&dataset, &frag_reuse_index_meta)
-        .await
-        .unwrap();
+    let frag_reuse_details =
+        load_frag_reuse_index_details(&dataset, &frag_reuse_index_meta.metadata)
+            .await
+            .unwrap();
     assert_eq!(frag_reuse_details.versions.len(), 1);
 
     // First commit the remaining 2 compaction tasks.
@@ -1602,9 +1623,10 @@ async fn test_cleanup_after_a_stale_remap_keeps_later_compactions() {
         .await
         .unwrap()
         .unwrap();
-    let frag_reuse_details2 = load_frag_reuse_index_details(&dataset, &frag_reuse_index_meta2)
-        .await
-        .unwrap();
+    let frag_reuse_details2 =
+        load_frag_reuse_index_details(&dataset, &frag_reuse_index_meta2.metadata)
+            .await
+            .unwrap();
     let new_frags2 = frag_reuse_details2.versions.last().unwrap().new_frag_ids();
 
     let rewrite_result3 = rewrite_files(Cow::Borrowed(&dataset), tasks[2].clone(), &options)
@@ -1630,9 +1652,10 @@ async fn test_cleanup_after_a_stale_remap_keeps_later_compactions() {
         .await
         .unwrap()
         .unwrap();
-    let frag_reuse_details3 = load_frag_reuse_index_details(&dataset, &frag_reuse_index_meta3)
-        .await
-        .unwrap();
+    let frag_reuse_details3 =
+        load_frag_reuse_index_details(&dataset, &frag_reuse_index_meta3.metadata)
+            .await
+            .unwrap();
     let new_frags3 = frag_reuse_details3.versions.last().unwrap().new_frag_ids();
 
     // dataset_clone only knows the first reuse version. Its remap commits at the
@@ -1651,9 +1674,10 @@ async fn test_cleanup_after_a_stale_remap_keeps_later_compactions() {
     else {
         panic!("Fragment reuse index must be available");
     };
-    let frag_reuse_details = load_frag_reuse_index_details(&dataset, &frag_reuse_index_meta)
-        .await
-        .unwrap();
+    let frag_reuse_details =
+        load_frag_reuse_index_details(&dataset, &frag_reuse_index_meta.metadata)
+            .await
+            .unwrap();
     assert_eq!(frag_reuse_details.versions.len(), 2);
     assert_eq!(
         frag_reuse_details.versions[0].old_frag_ids(),
@@ -1714,9 +1738,10 @@ async fn test_concurrent_cleanup_and_compaction_rebase_compaction() {
     else {
         panic!("Fragment reuse index must be available");
     };
-    let frag_reuse_details = load_frag_reuse_index_details(&dataset, &frag_reuse_index_meta)
-        .await
-        .unwrap();
+    let frag_reuse_details =
+        load_frag_reuse_index_details(&dataset, &frag_reuse_index_meta.metadata)
+            .await
+            .unwrap();
     assert_eq!(frag_reuse_details.versions.len(), 1);
 
     // Catch the index up to the compaction (on `dataset` only; `dataset_clone`
@@ -1736,9 +1761,10 @@ async fn test_concurrent_cleanup_and_compaction_rebase_compaction() {
     else {
         panic!("Fragment reuse index must be available");
     };
-    let frag_reuse_details = load_frag_reuse_index_details(&dataset, &frag_reuse_index_meta)
-        .await
-        .unwrap();
+    let frag_reuse_details =
+        load_frag_reuse_index_details(&dataset, &frag_reuse_index_meta.metadata)
+            .await
+            .unwrap();
     assert_eq!(frag_reuse_details.versions.len(), 0);
 
     // Concurrently commit a rewrite
@@ -1769,9 +1795,10 @@ async fn test_concurrent_cleanup_and_compaction_rebase_compaction() {
     else {
         panic!("Fragment reuse index must be available");
     };
-    let frag_reuse_details = load_frag_reuse_index_details(&dataset, &frag_reuse_index_meta)
-        .await
-        .unwrap();
+    let frag_reuse_details =
+        load_frag_reuse_index_details(&dataset, &frag_reuse_index_meta.metadata)
+            .await
+            .unwrap();
     assert_eq!(frag_reuse_details.versions.len(), 1);
     assert_eq!(
         frag_reuse_details.versions[0].old_frag_ids(),
@@ -1968,18 +1995,21 @@ async fn test_deferred_compaction_writes_reuse_details_once(
         .await
         .unwrap()
         .unwrap();
-    assert!(stores_reuse_details_externally(&entry));
+    assert!(stores_reuse_details_externally(&entry.metadata));
     let written: Vec<_> = reuse_details_dirs(dir.as_str())
         .difference(&dirs_before)
         .cloned()
         .collect();
-    assert_eq!(written, vec![entry.uuid.to_string()]);
-    let details = load_frag_reuse_index_details(&dataset, &entry)
+    assert_eq!(written, vec![entry.metadata.uuid.to_string()]);
+    let details = load_frag_reuse_index_details(&dataset, &entry.metadata)
         .await
         .unwrap();
-    assert_eq!(entry.fragment_bitmap, Some(details.new_frag_bitmap()));
+    assert_eq!(
+        entry.derived_coverage.fragment_bitmap().clone(),
+        Some(details.new_frag_bitmap())
+    );
     let watermark = dataset.manifest.version - 1;
-    assert_eq!(entry.dataset_version, watermark);
+    assert_eq!(entry.metadata.dataset_version, watermark);
     assert_eq!(
         frag_reuse_watermarks(&dataset).await.last(),
         Some(&watermark)
@@ -2337,7 +2367,7 @@ async fn test_compaction_records_only_when_deferred(
             .await
             .unwrap()
             .iter()
-            .filter_map(|index| index.fragment_bitmap.clone())
+            .filter_map(|index| index.derived_coverage.fragment_bitmap().clone())
             .fold(RoaringBitmap::new(), |coverage, bitmap| coverage | bitmap);
         let untouched = latest
             .get_fragments()
@@ -2554,7 +2584,9 @@ async fn test_zonemap_answers_through_repeated_recording(
         ZoneMapMaintenance::MergeSegments => {
             let segments = maintainer.load_indices_by_name("i_idx").await.unwrap();
             let merged = maintainer
-                .merge_existing_index_segments(segments)
+                .merge_existing_index_segments(
+                    segments.into_iter().map(|entry| entry.metadata).collect(),
+                )
                 .await
                 .unwrap();
             maintainer
@@ -2776,7 +2808,15 @@ async fn test_defer_index_remap_zonemap_with_stable_row_ids() {
 
     // Draining the FRI into the index must not change any answer.
     let merged = dataset
-        .merge_existing_index_segments(dataset.load_indices_by_name("value_idx").await.unwrap())
+        .merge_existing_index_segments(
+            dataset
+                .load_indices_by_name("value_idx")
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.metadata)
+                .collect(),
+        )
         .await
         .unwrap();
     dataset
@@ -2857,7 +2897,7 @@ async fn test_compact_ngram_with_stable_row_ids(#[values(false, true)] defer_ind
         .unwrap()
         .unwrap();
     assert_eq!(
-        ngram.effective_fragment_bitmap(&live_fragments),
+        ngram.derived_coverage.fragment_bitmap().clone(),
         Some(live_fragments),
         "the NGram index must keep covering the rewritten fragments"
     );
@@ -2868,7 +2908,15 @@ async fn test_compact_ngram_with_stable_row_ids(#[values(false, true)] defer_ind
     }
     // Draining the FRI into the index must not change any answer.
     let merged = dataset
-        .merge_existing_index_segments(dataset.load_indices_by_name("cat_idx").await.unwrap())
+        .merge_existing_index_segments(
+            dataset
+                .load_indices_by_name("cat_idx")
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.metadata)
+                .collect(),
+        )
         .await
         .unwrap();
     dataset

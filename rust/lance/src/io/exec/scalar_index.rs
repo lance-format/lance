@@ -2374,7 +2374,7 @@ mod tests {
                 .await
                 .unwrap()
                 .into_iter()
-                .map(|segment| segment.uuid)
+                .map(|segment| segment.metadata.uuid)
                 .collect(),
         );
         let plan = ScalarIndexExec::new(
@@ -2727,7 +2727,11 @@ mod tests {
             let indices = dataset.load_indices_by_name(idx_name).await.unwrap();
             assert_eq!(indices.len(), 1);
             assert_eq!(
-                indices[0].fragment_bitmap.as_ref().unwrap(),
+                indices[0]
+                    .derived_coverage
+                    .fragment_bitmap()
+                    .as_ref()
+                    .unwrap(),
                 &RoaringBitmap::from_iter([0u32, 1, 2])
             );
         }

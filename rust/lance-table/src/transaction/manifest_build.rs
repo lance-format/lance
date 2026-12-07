@@ -389,7 +389,10 @@ impl Transaction {
                 .or_default()
                 .push(CoverageIdentity {
                     uuid: idx.uuid,
-                    fragment_bitmap: idx.fragment_bitmap.clone(),
+                    fragment_bitmap: idx
+                        .fragment_bitmap
+                        .clone()
+                        .map(|coverage| coverage.into_bitmap()),
                 });
         }
         for segments in by_name.values_mut() {
@@ -1403,11 +1406,8 @@ impl Transaction {
                             &ordered_groups,
                         )?;
                     }
-                    // If there is an FRI and the index uses addresses then we can
-                    // migrate fragment support.
-                    //
-                    // If there is an FRI and the index uses row ids (this is getting phased
-                    // out) then we can migrate fragment support without need for remap.
+                    // Stable row IDs can follow rewritten rows directly. Deferred
+                    // address-domain indices retain the IDs their files encode.
                     let deferred_remap = frag_reuse_index.is_some();
                     for index in final_indices.iter_mut() {
                         // Its bitmap is lineage, not coverage, and a straddling
@@ -1419,10 +1419,13 @@ impl Transaction {
                         }
                         let results_are_row_addrs = index.results_are_row_addrs();
                         let can_follow_stable_row_ids = index.can_follow_stable_row_ids();
+                        if results_are_row_addrs && deferred_remap {
+                            // The files still address retired fragments. Only the reader's
+                            // derived coverage may follow the deferred translation.
+                            continue;
+                        }
                         if let Some(fragment_bitmap) = &mut index.fragment_bitmap {
-                            *fragment_bitmap = if !(can_follow_stable_row_ids
-                                || (results_are_row_addrs && deferred_remap))
-                            {
+                            *fragment_bitmap = if !can_follow_stable_row_ids {
                                 // Stable row ids survive a rewrite, so a row-id-domain index
                                 // can simply follow its data to the new fragments. An
                                 // address-domain index this commit did not remap above
@@ -1433,9 +1436,14 @@ impl Transaction {
                                 // resolve, so drop the rewritten fragments from its coverage
                                 // instead and let the scanner fall back to a full scan for
                                 // them.
-                                Self::drop_rewritten_fragments(fragment_bitmap, &ordered_groups)
+                                (Self::drop_rewritten_fragments(fragment_bitmap, &ordered_groups))
+                                    .into()
                             } else {
-                                Self::recalculate_fragment_bitmap(fragment_bitmap, &ordered_groups)?
+                                (Self::recalculate_fragment_bitmap(
+                                    fragment_bitmap,
+                                    &ordered_groups,
+                                )?)
+                                .into()
                             };
                         }
                     }
@@ -2768,6 +2776,7 @@ mod tests {
             .fragment_bitmap
             .clone()
             .unwrap()
+            .into_bitmap()
     }
 
     /// The three in-place column rewrites of field 0 on fragment 0.
@@ -2886,7 +2895,7 @@ mod tests {
     fn legacy_fragment_claim_rejects_stale_index_coverage(#[case] kind: &str) {
         let manifest = sample_manifest_with_fragments(0..3);
         let mut index = sample_index_metadata("id_idx");
-        index.fragment_bitmap = Some(RoaringBitmap::from_iter([0, 1, 2]));
+        index.fragment_bitmap = Some(RoaringBitmap::from_iter([0, 1, 2]).into());
         let config = default_build_config();
         let delete = Transaction::new(
             manifest.version,
@@ -3264,9 +3273,13 @@ mod tests {
             // Fragment 0 was rewritten: withdrawn from the segment.
             RoaringBitmap::new()
         } else {
-            segment.fragment_bitmap.unwrap()
+            segment.fragment_bitmap.unwrap().into_bitmap()
         };
-        assert_eq!(user.fragment_bitmap.as_ref().unwrap(), &expected, "{shape}");
+        assert_eq!(
+            user.fragment_bitmap.as_deref().unwrap(),
+            &expected,
+            "{shape}"
+        );
     }
 
     /// A user index is created, replaced or dropped on a tagged table like on
@@ -3476,7 +3489,7 @@ mod tests {
         let mut fri = sample_index_metadata(crate::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME);
         fri.fields.clear();
         assert_eq!(
-            fri.fragment_bitmap.as_ref().unwrap(),
+            fri.fragment_bitmap.as_deref().unwrap(),
             &roaring::RoaringBitmap::from_iter([0u32])
         );
         let transaction = Transaction::new(
@@ -3855,7 +3868,7 @@ mod tests {
         assert_eq!(prepared.original(), &[segment]);
         assert_eq!(
             prepared.prepared()[0].fragment_bitmap,
-            Some(RoaringBitmap::from_iter([3u32]))
+            Some(RoaringBitmap::from_iter([3u32]).into())
         );
     }
 
@@ -4171,7 +4184,7 @@ mod tests {
         }
         let mut index = sample_index_metadata("id_idx");
         index.index_version = index_version;
-        index.fragment_bitmap = Some(RoaringBitmap::from_iter([0, 1]));
+        index.fragment_bitmap = Some(RoaringBitmap::from_iter([0, 1]).into());
         index.index_details = Some(Arc::new(prost_types::Any {
             type_url: format!("type.googleapis.com/lance.index.pb.{details_type}"),
             value: vec![],
@@ -7044,7 +7057,7 @@ mod tests {
                 fields: vec![0],
                 covering_fields: vec![],
                 dataset_version: 1,
-                fragment_bitmap: Some(RoaringBitmap::from_iter(frags.iter().copied())),
+                fragment_bitmap: Some(RoaringBitmap::from_iter(frags.iter().copied()).into()),
                 index_details: None,
                 index_version: 0,
                 created_at: None,
@@ -7171,7 +7184,7 @@ mod tests {
             let idx = after.iter().find(|idx| idx.name == "idx").unwrap();
             assert_eq!(
                 idx.fragment_bitmap,
-                Some(RoaringBitmap::from_iter([1u32])),
+                Some(RoaringBitmap::from_iter([1u32]).into()),
                 "the rewritten fragment left the coverage in preparation"
             );
             assert_eq!(

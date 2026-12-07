@@ -194,7 +194,7 @@ async fn test_create_index_too_small_for_pq() {
     // 256-code quantizer, so there is nothing to cover yet.
     let indices = dataset.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1);
-    assert!(segment_covers_nothing(&indices[0]));
+    assert!(segment_covers_nothing(&indices[0].metadata));
     // Every fragment is still unindexed, which is what optimize will pick
     // up once the column can train.
     let unindexed = dataset.unindexed_fragments("vector_idx").await.unwrap();
@@ -230,7 +230,7 @@ async fn test_pinned_scan_of_a_definition_only_segment(
         .await
         .unwrap();
     let indices = dataset.load_indices().await.unwrap();
-    assert!(segment_covers_nothing(&indices[0]));
+    assert!(segment_covers_nothing(&indices[0].metadata));
 
     let query: arrow_array::ArrayRef = if batch_nearest {
         Arc::new(
@@ -244,7 +244,7 @@ async fn test_pinned_scan_of_a_definition_only_segment(
     scan.nearest("vector", query.as_ref(), 5)
         .unwrap()
         .with_row_id()
-        .with_index_segments(vec![indices[0].uuid])
+        .with_index_segments(vec![indices[0].metadata.uuid])
         .unwrap();
     if explicit_fragments {
         scan.with_fragments(dataset.fragments().to_vec());
@@ -316,7 +316,7 @@ async fn test_create_index_with_more_partitions_than_rows() {
     // Trained, not degraded: 300 rows clear the 256-code PQ floor.
     let indices = dataset.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1);
-    assert!(!segment_covers_nothing(&indices[0]));
+    assert!(!segment_covers_nothing(&indices[0].metadata));
 
     // 300 / 256 = 1, not the 1000 requested.
     assert_eq!(trained_partitions(&dataset).await, vec![1]);
@@ -324,6 +324,7 @@ async fn test_create_index_with_more_partitions_than_rows() {
     // The target recorded is the 300 vectors the one partition holds, not
     // 300 / 1000, which would have optimize split it apart.
     let details = dataset.load_indices().await.unwrap()[0]
+        .metadata
         .index_details
         .clone()
         .unwrap();
@@ -356,7 +357,7 @@ async fn test_append_mode_trains_a_definition_once_data_arrives() {
     assert_eq!(dataset.count_rows(None).await.unwrap(), 3000);
     let indices = dataset.load_indices().await.unwrap();
     assert!(
-        segment_covers_nothing(&indices[0]),
+        segment_covers_nothing(&indices[0].metadata),
         "writing rows leaves the index a definition"
     );
 
@@ -372,7 +373,7 @@ async fn test_append_mode_trains_a_definition_once_data_arrives() {
         "training supersedes the definition rather than adding a delta to it"
     );
     assert!(
-        !segment_covers_nothing(&indices[0]),
+        !segment_covers_nothing(&indices[0].metadata),
         "3,000 vectors clear the floor, so the append trains the column"
     );
     // Sized from the 3,000 vectors present, not the 2 the request named.
@@ -463,7 +464,7 @@ async fn test_deferred_index_sizes_from_the_data_it_trains_on() {
         .unwrap();
     let indices = dataset.load_indices().await.unwrap();
     assert!(
-        segment_covers_nothing(&indices[0]),
+        segment_covers_nothing(&indices[0].metadata),
         "100 vectors cannot train a 256-code quantizer, so nothing is covered yet"
     );
 
@@ -503,7 +504,7 @@ async fn test_append_to_a_definition_that_still_cannot_train() {
         let indices = dataset.load_indices().await.unwrap();
         assert_eq!(indices.len(), 1);
         assert!(
-            segment_covers_nothing(&indices[0]),
+            segment_covers_nothing(&indices[0].metadata),
             "100 vectors still cannot train a 256-code quantizer"
         );
     }
@@ -543,7 +544,7 @@ async fn test_compaction_skips_a_definition_only_index() {
     let indices = dataset.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1);
     assert!(
-        segment_covers_nothing(&indices[0]),
+        segment_covers_nothing(&indices[0].metadata),
         "the index should still be a definition covering nothing"
     );
 }
@@ -567,7 +568,7 @@ async fn test_create_index_counts_vectors_not_rows() {
     let indices = dataset.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1);
     assert!(
-        segment_covers_nothing(&indices[0]),
+        segment_covers_nothing(&indices[0].metadata),
         "100 vectors cannot train a 256-code quantizer"
     );
 }
@@ -589,7 +590,7 @@ async fn test_vector_query_against_a_definition_only_index() {
         .await
         .unwrap();
     assert!(segment_covers_nothing(
-        &dataset.load_indices().await.unwrap()[0]
+        &dataset.load_indices().await.unwrap()[0].metadata
     ));
 
     let query = vec![0.0_f32; 16];
@@ -654,7 +655,7 @@ async fn test_create_index_without_a_codebook_trains_on_a_small_table(
     let indices = dataset.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1);
     assert!(
-        !segment_covers_nothing(&indices[0]),
+        !segment_covers_nothing(&indices[0].metadata),
         "should have trained and covered the table"
     );
 }
@@ -693,7 +694,7 @@ async fn test_multivector_floor_counts_vectors_not_rows() {
 
         let indices = dataset.load_indices().await.unwrap();
         assert_eq!(indices.len(), 1, "{why}");
-        let covers_nothing = segment_covers_nothing(&indices[0]);
+        let covers_nothing = segment_covers_nothing(&indices[0].metadata);
         assert_eq!(!covers_nothing, trains, "{why}");
     }
 }
@@ -790,7 +791,7 @@ async fn test_retrain_an_index_that_is_still_a_definition() {
     // Still 100 vectors, so still a definition.
     let indices = dataset.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1);
-    assert!(segment_covers_nothing(&indices[0]));
+    assert!(segment_covers_nothing(&indices[0].metadata));
 }
 
 /// Updating every row leaves the index defined, and optimizing still runs.
@@ -852,7 +853,7 @@ async fn test_create_vector_index_on_empty_table() {
 
     let indices = dataset.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1);
-    assert!(segment_covers_nothing(&indices[0]));
+    assert!(segment_covers_nothing(&indices[0].metadata));
 
     // Reopening has to find the same definition: it is carried by the
     // manifest, not by a file on disk.
@@ -861,7 +862,7 @@ async fn test_create_vector_index_on_empty_table() {
         .unwrap();
     let indices = reopened.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1);
-    assert_eq!(indices[0].name, "vector_idx");
+    assert_eq!(indices[0].metadata.name, "vector_idx");
 }
 
 #[tokio::test]
@@ -890,7 +891,7 @@ async fn test_create_bitmap_index() {
         .unwrap();
     let indices = dataset.load_indices().await.unwrap();
     let index = dataset
-        .open_generic_index("tag", &indices[0].uuid, &NoOpMetricsCollector)
+        .open_generic_index("tag", &indices[0].metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     assert_eq!(index.index_type(), IndexType::Bitmap);
@@ -936,6 +937,7 @@ async fn test_create_empty_scalar_index(
     let current_fragment_count = u64::try_from(dataset.fragments().len()).unwrap();
     let fragment_bitmap_size_bytes = u64::try_from(
         dataset.load_indices().await.unwrap()[0]
+            .metadata
             .fragment_bitmap_serialized_size()
             .unwrap(),
     )
@@ -1079,21 +1081,24 @@ async fn test_scalar_index_retained_after_delete_all(
         "Index should be retained after deleting all data"
     );
     assert_eq!(
-        indices_after_delete[0].name, "index",
+        indices_after_delete[0].metadata.name, "index",
         "Index name should remain the same after delete"
     );
 
     // Critical test: Verify the fragment bitmap is empty after delete
     let index_after_delete = &indices_after_delete[0];
     let effective_bitmap = index_after_delete
-        .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+        .metadata
+        .fragment_bitmap
+        .as_deref()
+        .map(|stored| stored & dataset.table_state.fragment_bitmap.as_ref())
         .unwrap();
     assert!(
         effective_bitmap.is_empty(),
         "Effective bitmap should be empty after deleting all data"
     );
     assert_eq!(
-        index_after_delete.fragment_bitmap, original_index.fragment_bitmap,
+        index_after_delete.metadata.fragment_bitmap, original_index.metadata.fragment_bitmap,
         "Fragment bitmap should remain the same after delete"
     );
 
@@ -1293,7 +1298,10 @@ async fn test_scalar_index_retained_after_update(
     let indices = dataset.load_indices().await.unwrap();
     let index = &indices[0];
     let effective_bitmap = index
-        .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+        .metadata
+        .fragment_bitmap
+        .as_deref()
+        .map(|stored| stored & dataset.table_state.fragment_bitmap.as_ref())
         .unwrap();
     assert!(
         effective_bitmap.is_empty(),

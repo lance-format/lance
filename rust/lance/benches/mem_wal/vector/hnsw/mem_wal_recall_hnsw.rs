@@ -548,6 +548,7 @@ async fn run_checkpoint(
         let uuid = idx_metas
             .first()
             .ok_or_else(|| lance_core::Error::io("SSTable has no vector index".to_string()))?
+            .metadata
             .uuid;
         let vidx = gen_ds
             .open_vector_index(VECTOR_COL, &uuid, &NoOpMetricsCollector)

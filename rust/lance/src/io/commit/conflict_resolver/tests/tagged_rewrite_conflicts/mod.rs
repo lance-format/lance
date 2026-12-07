@@ -770,7 +770,7 @@ async fn sp_lands_over_concurrent_user_index_and_blocks_v0_trim() {
         .unwrap();
     let scalar = stored.iter().find(|idx| idx.name == "i_idx").unwrap();
     assert_eq!(
-        scalar.fragment_bitmap.as_ref().unwrap(),
+        scalar.fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([0u32, 1])
     );
     let (entry, ledger) = fri_ledger(&committed).await;
@@ -1172,7 +1172,7 @@ async fn sp_vs_sp_disjoint_merges_fresh_session() {
         .unwrap();
     let scalar = stored.iter().find(|idx| idx.name == "i_idx").unwrap();
     assert_eq!(
-        scalar.fragment_bitmap.as_ref().unwrap(),
+        scalar.fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([0u32, 1, 2, 3])
     );
 }
@@ -1313,7 +1313,7 @@ async fn assert_mixed_rewrite_refused(mut dataset: Dataset) {
         .await
         .unwrap();
     assert_eq!(
-        i_idx(&stored_before).fragment_bitmap.as_ref().unwrap(),
+        i_idx(&stored_before).fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([0u32, 1, 2, 3])
     );
 
@@ -1353,7 +1353,7 @@ async fn assert_mixed_rewrite_lands(dataset: Dataset) {
         .await
         .unwrap();
     assert_eq!(
-        i_idx(&stored_before).fragment_bitmap.as_ref().unwrap(),
+        i_idx(&stored_before).fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([0u32, 1])
     );
 
@@ -1375,13 +1375,20 @@ async fn assert_mixed_rewrite_lands(dataset: Dataset) {
     assert_eq!(stored.len(), stored_before.len() + 1, "the entry was added");
     assert_eq!(i_idx(&stored).uuid, i_idx(&stored_before).uuid);
     assert_eq!(
-        i_idx(&stored).fragment_bitmap.as_ref().unwrap(),
+        i_idx(&stored).fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([0u32, 1]),
         "stored provenance stays the retired sources"
     );
     let derived = committed.load_indices().await.unwrap();
     assert_eq!(
-        i_idx(&derived).fragment_bitmap.as_ref().unwrap(),
+        derived
+            .iter()
+            .find(|entry| entry.metadata.uuid == i_idx(&stored).uuid)
+            .unwrap()
+            .derived_coverage
+            .fragment_bitmap()
+            .as_ref()
+            .unwrap(),
         &RoaringBitmap::from_iter([10u32, 11]),
         "derived coverage is the covered destinations"
     );
@@ -1459,7 +1466,7 @@ async fn bare_group_covered_by_a_concurrent_index_is_refused_on_retry() {
         .await
         .unwrap();
     assert_eq!(
-        late_idx(&stored_b).fragment_bitmap.as_ref().unwrap(),
+        late_idx(&stored_b).fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([2u32, 3])
     );
 
@@ -1540,14 +1547,21 @@ async fn bare_group_uncovered_by_a_concurrent_index_lands_on_retry() {
     ] {
         assert_eq!(pick(&stored).uuid, pick(&stored_b).uuid, "{name}");
         assert_eq!(
-            pick(&stored).fragment_bitmap.as_ref().unwrap(),
+            pick(&stored).fragment_bitmap.as_deref().unwrap(),
             &RoaringBitmap::from_iter([0u32, 1]),
             "{name}: stored provenance stays the retired sources"
         );
     }
     let derived = committed.load_indices().await.unwrap();
     assert_eq!(
-        late_idx(&derived).fragment_bitmap.as_ref().unwrap(),
+        derived
+            .iter()
+            .find(|entry| entry.metadata.uuid == late_idx(&stored).uuid)
+            .unwrap()
+            .derived_coverage
+            .fragment_bitmap()
+            .as_ref()
+            .unwrap(),
         &RoaringBitmap::from_iter([10u32, 11])
     );
     assert_eq!(sorted_values(&committed).await, (0..16).collect::<Vec<_>>());
@@ -2082,7 +2096,7 @@ async fn sp_rejects_mixed_fri_create_index() {
         fields: vec![],
         covering_fields: vec![],
         dataset_version: 1,
-        fragment_bitmap: Some(RoaringBitmap::from_iter([0u32, 1])),
+        fragment_bitmap: Some((RoaringBitmap::from_iter([0u32, 1])).into()),
         index_details: None,
         index_version: 0,
         created_at: None,

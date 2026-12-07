@@ -2430,11 +2430,14 @@ async fn test_update_struct_column_keeps_nested_index() {
         .await
         .unwrap()
         .iter()
-        .find(|i| i.fields.len() == 1)
+        .find(|i| i.metadata.fields.len() == 1)
         .expect("nested s.x index")
         .clone();
     let effective = sx_idx
-        .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+        .metadata
+        .fragment_bitmap
+        .as_deref()
+        .map(|stored| stored & dataset.table_state.fragment_bitmap.as_ref())
         .expect("index has a fragment bitmap");
     assert_eq!(
         effective.iter().collect::<Vec<_>>(),
@@ -2559,12 +2562,13 @@ async fn test_merge_insert_flat_index_stable_row_id() {
         .await
         .unwrap()
         .iter()
-        .find(|i| i.name == "val_idx")
+        .find(|i| i.metadata.name == "val_idx")
         .unwrap()
         .clone();
     assert_eq!(
         val_idx
-            .fragment_bitmap
+            .derived_coverage
+            .fragment_bitmap()
             .as_ref()
             .unwrap()
             .iter()
@@ -2586,7 +2590,10 @@ async fn test_merge_insert_flat_index_stable_row_id() {
         "the update should have produced a second fragment"
     );
     let effective = val_idx
-        .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+        .metadata
+        .fragment_bitmap
+        .as_deref()
+        .map(|stored| stored & dataset.table_state.fragment_bitmap.as_ref())
         .expect("index has a fragment bitmap");
     assert_eq!(
         effective.iter().collect::<Vec<_>>(),
@@ -2866,9 +2873,10 @@ async fn test_merge_insert_flat_index_stable_row_id_multiple_indexes() {
     let covered = |name: &str| {
         indices
             .iter()
-            .find(|i| i.name == name)
+            .find(|i| i.metadata.name == name)
             .unwrap()
-            .fragment_bitmap
+            .derived_coverage
+            .fragment_bitmap()
             .as_ref()
             .unwrap()
             .iter()
@@ -3018,8 +3026,18 @@ async fn test_data_replacement_invalidates_index_bitmap() {
 
     // Verify fragment 0 is in the index bitmap
     let indices = dataset.load_indices().await.unwrap();
-    let a_index = indices.iter().find(|idx| idx.name == "a_idx").unwrap();
-    assert!(a_index.fragment_bitmap.as_ref().unwrap().contains(0));
+    let a_index = indices
+        .iter()
+        .find(|idx| idx.metadata.name == "a_idx")
+        .unwrap();
+    assert!(
+        a_index
+            .derived_coverage
+            .fragment_bitmap()
+            .as_ref()
+            .unwrap()
+            .contains(0)
+    );
 
     // Write a replacement data file for column 'a'
     let single_col_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
@@ -3073,9 +3091,15 @@ async fn test_data_replacement_invalidates_index_bitmap() {
 
     // The index bitmap for 'a' should no longer contain fragment 0
     let indices = dataset.load_indices().await.unwrap();
-    let a_index = indices.iter().find(|idx| idx.name == "a_idx").unwrap();
+    let a_index = indices
+        .iter()
+        .find(|idx| idx.metadata.name == "a_idx")
+        .unwrap();
     let effective = a_index
-        .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+        .metadata
+        .fragment_bitmap
+        .as_deref()
+        .map(|stored| stored & dataset.table_state.fragment_bitmap.as_ref())
         .unwrap();
     assert!(
         !effective.contains(0),
@@ -3307,8 +3331,17 @@ async fn test_data_replacement_populates_invalidated_bitmap() {
 
     // Verify initial state: fragment 0 in bitmap, no invalidated fragments
     let indices = dataset.load_indices().await.unwrap();
-    let idx = indices.iter().find(|i| i.name == "value_idx").unwrap();
-    assert!(idx.fragment_bitmap.as_ref().unwrap().contains(0));
+    let idx = indices
+        .iter()
+        .find(|i| i.metadata.name == "value_idx")
+        .unwrap();
+    assert!(
+        idx.derived_coverage
+            .fragment_bitmap()
+            .as_ref()
+            .unwrap()
+            .contains(0)
+    );
 
     // Write a replacement data file for column 'value'
     let value_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
@@ -3364,9 +3397,16 @@ async fn test_data_replacement_populates_invalidated_bitmap() {
 
     // Check: fragment 0 removed from fragment_bitmap
     let indices = dataset.load_indices().await.unwrap();
-    let idx = indices.iter().find(|i| i.name == "value_idx").unwrap();
+    let idx = indices
+        .iter()
+        .find(|i| i.metadata.name == "value_idx")
+        .unwrap();
     assert!(
-        !idx.fragment_bitmap.as_ref().unwrap().contains(0),
+        !idx.derived_coverage
+            .fragment_bitmap()
+            .as_ref()
+            .unwrap()
+            .contains(0),
         "Fragment 0 should be removed from fragment_bitmap"
     );
 }

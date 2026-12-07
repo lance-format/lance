@@ -133,7 +133,7 @@ async fn composition_cross_column_state(
                 column.clone(),
                 segments
                     .iter()
-                    .map(|segment| segment.uuid)
+                    .map(|segment| segment.metadata.uuid)
                     .collect::<Vec<_>>(),
             )
         })
@@ -170,7 +170,7 @@ async fn composition_cross_column_state(
                 column.to_owned(),
                 segments
                     .iter()
-                    .map(|segment| segment.uuid)
+                    .map(|segment| segment.metadata.uuid)
                     .collect::<Vec<_>>(),
             )
         })

@@ -289,7 +289,7 @@ mod tests {
             fields: vec![0],
             covering_fields: vec![],
             dataset_version: 1,
-            fragment_bitmap: Some(RoaringBitmap::from_iter([0])),
+            fragment_bitmap: Some((RoaringBitmap::from_iter([0])).into()),
             index_details: details.map(Arc::new),
             index_version,
             created_at: None,
@@ -1164,7 +1164,8 @@ mod tests {
         assert!(
             visible
                 .iter()
-                .all(|index| index.name != "category_idx" && index.name != "vec_idx"),
+                .all(|index| index.metadata.name != "category_idx"
+                    && index.metadata.name != "vec_idx"),
             "{visible:?}"
         );
         assert!(

@@ -2036,7 +2036,12 @@ async fn compact_with_frag_reuse(dataset: &mut Dataset) {
         .await
         .unwrap();
     assert_eq!(
-        uuids(&read),
+        uuids(
+            &read
+                .iter()
+                .map(|entry| entry.metadata.clone())
+                .collect::<Vec<_>>()
+        ),
         uuids(&segments),
         "readers must keep every segment"
     );

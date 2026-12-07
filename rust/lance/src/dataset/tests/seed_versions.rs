@@ -428,9 +428,13 @@ async fn test_index_update_scans_invalid_version_0_seed() {
     let reopened = Dataset::open(dir.as_str()).await.unwrap();
     let indices = reopened.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1, "{indices:?}");
-    assert_eq!(indices[0].index_version, 1);
+    assert_eq!(indices[0].metadata.index_version, 1);
     assert_eq!(
-        indices[0].fragment_bitmap.as_ref().unwrap(),
+        indices[0]
+            .derived_coverage
+            .fragment_bitmap()
+            .as_ref()
+            .unwrap(),
         reopened.table_state.fragment_bitmap.as_ref(),
         "the scanned fragment is covered"
     );
@@ -752,12 +756,12 @@ async fn test_mixed_version_seeds_build_one_complete_version_1_segment() {
     let indices = reopened.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1, "{indices:?}");
     let segment = &indices[0];
-    assert_eq!(segment.index_version, 1);
+    assert_eq!(segment.metadata.index_version, 1);
     assert_eq!(
-        segment.fragment_bitmap.as_ref().unwrap(),
+        segment.derived_coverage.fragment_bitmap().as_ref().unwrap(),
         reopened.table_state.fragment_bitmap.as_ref()
     );
-    let store = LanceIndexStore::from_dataset_for_existing(&reopened, segment)
+    let store = LanceIndexStore::from_dataset_for_existing(&reopened, &segment.metadata)
         .await
         .unwrap();
     let file = store.open_index_file(ZONEMAP_INDEX_FILENAME).await.unwrap();
@@ -933,9 +937,13 @@ async fn test_index_update_scans_unsupported_seed_version() {
     let reopened = Dataset::open(dir.as_str()).await.unwrap();
     let indices = reopened.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1, "{indices:?}");
-    assert_eq!(indices[0].index_version, 1);
+    assert_eq!(indices[0].metadata.index_version, 1);
     assert_eq!(
-        indices[0].fragment_bitmap.as_ref().unwrap(),
+        indices[0]
+            .derived_coverage
+            .fragment_bitmap()
+            .as_ref()
+            .unwrap(),
         reopened.table_state.fragment_bitmap.as_ref(),
         "every fragment is covered after the update"
     );

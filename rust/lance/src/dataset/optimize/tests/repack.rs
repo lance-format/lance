@@ -203,8 +203,14 @@ async fn repack_keeps_scalar_index() {
         .unwrap();
 
     let after = dataset.load_indices().await.unwrap()[0].clone();
-    assert_eq!(after.uuid, before.uuid, "the index is not rebuilt");
-    assert_eq!(after.fragment_bitmap, before.fragment_bitmap);
+    assert_eq!(
+        after.metadata.uuid, before.metadata.uuid,
+        "the index is not rebuilt"
+    );
+    assert_eq!(
+        after.derived_coverage.fragment_bitmap().clone(),
+        before.derived_coverage.fragment_bitmap().clone()
+    );
     let mut scanner = dataset.scan();
     scanner.filter("d = 6").unwrap();
     let plan = scanner.explain_plan(true).await.unwrap();
@@ -335,7 +341,7 @@ async fn index_built_across_a_repack(
         .unwrap();
     let index = dataset.load_indices().await.unwrap()[0].clone();
     assert_eq!(
-        index.fragment_bitmap.unwrap(),
+        index.derived_coverage.fragment_bitmap().clone().unwrap(),
         RoaringBitmap::from_iter(coverage)
     );
     assert_eq!(dataset.count_rows(Some(filter.into())).await.unwrap(), 1);

@@ -124,7 +124,13 @@ async fn fixture_with(uri: &str, stable: bool, params: &VectorIndexParams) -> Da
 }
 
 async fn segments(dataset: &Dataset) -> Vec<IndexMetadata> {
-    dataset.load_indices_by_name(NAME).await.unwrap()
+    dataset
+        .load_indices_by_name(NAME)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.metadata)
+        .collect()
 }
 
 async fn model(
@@ -409,7 +415,7 @@ async fn concurrent_delete_and_append_reuses_staged_output(#[case] stable: bool)
         .unwrap();
     let committed = segments(&dataset).await;
     assert!(committed.iter().any(|segment| segment.uuid == uuid
-        && segment.fragment_bitmap == Some(RoaringBitmap::from_iter([1]))));
+        && segment.fragment_bitmap == Some((RoaringBitmap::from_iter([1])).into())));
     assert!(committed.contains(&appended));
     assert!(committed.contains(&old[0]));
     assert_eq!(files(&dir, uuid), staged_files);
@@ -509,7 +515,7 @@ async fn commit_with_mixed_precision() {
     assert_eq!(committed[0].uuid, output);
     assert_eq!(
         committed[0].fragment_bitmap,
-        Some(RoaringBitmap::from_iter([0, 1]))
+        Some(Into::into(RoaringBitmap::from_iter([0, 1])))
     );
 
     let query = first["vector"].as_fixed_size_list().value(0);
@@ -952,7 +958,7 @@ async fn a_selection_commits_over_concurrent_deletes_and_appends() {
     assert_eq!(committed.len(), 3);
     assert!(committed.contains(&old[2]) && committed.contains(&appended));
     assert!(committed.iter().any(|segment| segment.uuid == output
-        && segment.fragment_bitmap == Some(RoaringBitmap::from_iter([0, 1]))));
+        && segment.fragment_bitmap == Some((RoaringBitmap::from_iter([0, 1])).into())));
     assert_query(&dataset, BASE + 2 * SMALL - 16 + 64).await;
 }
 

@@ -427,7 +427,7 @@ pub(super) mod frag_reuse {
             fields: Vec::new(),
             covering_fields: Vec::new(),
             dataset_version: 1,
-            fragment_bitmap: Some(fragment_bitmap),
+            fragment_bitmap: Some(fragment_bitmap.into()),
             index_details: Some(Arc::new(details)),
             index_version,
             created_at: None,

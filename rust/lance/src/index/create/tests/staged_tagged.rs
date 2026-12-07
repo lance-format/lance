@@ -187,8 +187,8 @@ async fn derived_coverage(dataset: &Dataset, name: &str) -> Option<RoaringBitmap
         .await
         .unwrap()
         .iter()
-        .find(|idx| idx.name == name)
-        .and_then(|idx| idx.fragment_bitmap.clone())
+        .find(|idx| idx.metadata.name == name)
+        .and_then(|idx| idx.derived_coverage.fragment_bitmap().clone())
 }
 
 /// Both staged contributors are needed to cover a destination: the merged
@@ -212,7 +212,7 @@ async fn staged_segments_merge_after_stable_partition(#[case] index_type: IndexT
         .await
         .unwrap();
     assert_eq!(
-        merged.fragment_bitmap.as_ref().unwrap(),
+        merged.fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([10u32, 11]),
         "the merged segment claims the destinations the group covers completely"
     );
@@ -292,7 +292,7 @@ async fn staged_segment_covering_part_of_a_partition_shrinks_coverage() {
         .await
         .unwrap();
     assert!(
-        merged.fragment_bitmap.as_ref().unwrap().is_empty(),
+        merged.fragment_bitmap.as_deref().unwrap().is_empty(),
         "no destination is covered completely, so nothing is claimed"
     );
     dataset
@@ -350,7 +350,7 @@ async fn staged_segments_untouched_by_the_rewrite_merge_as_identity() {
         .await
         .unwrap();
     assert_eq!(
-        merged.fragment_bitmap.as_ref().unwrap(),
+        merged.fragment_bitmap.as_deref().unwrap(),
         &appended.iter().copied().collect::<RoaringBitmap>()
     );
     dataset
@@ -453,7 +453,7 @@ async fn staged_segments_merge_across_deferred_compaction_on_tagged_table() {
         .await
         .unwrap();
     assert_eq!(
-        merged.fragment_bitmap.as_ref().unwrap(),
+        merged.fragment_bitmap.as_deref().unwrap(),
         &compacted.iter().copied().collect::<RoaringBitmap>(),
         "the merged segment claims the compacted destination"
     );
@@ -586,7 +586,7 @@ async fn staged_inverted_segments_merge_across_deferred_compaction_on_tagged_tab
         .await
         .unwrap();
     assert_eq!(
-        merged.fragment_bitmap.as_ref().unwrap(),
+        merged.fragment_bitmap.as_deref().unwrap(),
         &destination,
         "the staged replay must not withdraw a modern segment's coverage for \
          a root metadata file the build has not published yet"
@@ -739,7 +739,7 @@ async fn unlisted_segment_without_a_plan_is_an_error() {
     reserve_fragments(&mut dataset, 20).await;
     let dataset = commit_stable_partition(dataset, &[0, 1], 10).await;
 
-    let error = crate::index::append::tagged_segment_coverage(&dataset, &[&s1], None)
+    let error = crate::index::append::translated_segment_coverage(&dataset, &[&s1], None)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("not registered"), "{error}");
@@ -748,10 +748,11 @@ async fn unlisted_segment_without_a_plan_is_an_error() {
         .await
         .unwrap()
         .expect("a tagged table plans staged segments");
-    let coverage = crate::index::append::tagged_segment_coverage(&dataset, &[&s1], Some(&plans))
-        .await
-        .unwrap()
-        .expect("tagged coverage");
+    let coverage =
+        crate::index::append::translated_segment_coverage(&dataset, &[&s1], Some(&plans))
+            .await
+            .unwrap()
+            .expect("tagged coverage");
     assert!(
         coverage[&s1.uuid].is_empty(),
         "half a partition covers no destination completely: {:?}",
@@ -849,7 +850,7 @@ async fn staged_vector_segments_merge_across_stable_partition_keep_provenance() 
         .await
         .unwrap();
     assert_eq!(
-        merged.fragment_bitmap.as_ref().unwrap(),
+        merged.fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([0u32, 1]),
         "a vector merge keeps the provenance union"
     );
@@ -862,7 +863,7 @@ async fn staged_vector_segments_merge_across_stable_partition_keep_provenance() 
     let stored = stored_segment(&dataset, "staged").await;
     assert_eq!(stored.uuid, merged.uuid);
     assert_eq!(
-        stored.fragment_bitmap.as_ref().unwrap(),
+        stored.fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([0u32, 1]),
         "the commit keeps the retired provenance that the lineage records"
     );
@@ -965,7 +966,7 @@ async fn staged_segments_rewritten_before_the_partition_are_validated_before_the
         .await
         .unwrap();
     assert_eq!(
-        merged.fragment_bitmap.as_ref().unwrap(),
+        merged.fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([0u32]),
         "the rewritten source was withdrawn before the merge; F0 stays"
     );
@@ -1044,17 +1045,17 @@ async fn narrowed_segment_beside_a_translated_segment(#[case] index_type: IndexT
         stored
             .iter()
             .find(|segment| segment.uuid == uuid)
-            .and_then(|segment| segment.fragment_bitmap.clone())
+            .and_then(|segment| segment.fragment_bitmap.as_deref().cloned())
             .unwrap()
     };
     assert_eq!(
         stored_bitmap(translated.uuid),
-        RoaringBitmap::from_iter([0u32]),
+        (RoaringBitmap::from_iter([0u32])),
         "the stored bitmap keeps the retired source"
     );
     assert_eq!(
         stored_bitmap(narrowed.uuid),
-        RoaringBitmap::from_iter([1u32]),
+        (RoaringBitmap::from_iter([1u32])),
         "the rewrite withdrew F2"
     );
     assert!(
@@ -1066,8 +1067,8 @@ async fn narrowed_segment_beside_a_translated_segment(#[case] index_type: IndexT
     assert_eq!(
         listed
             .iter()
-            .find(|segment| segment.uuid == translated.uuid)
-            .and_then(|segment| segment.fragment_bitmap.clone()),
+            .find(|segment| segment.metadata.uuid == translated.uuid)
+            .and_then(|segment| segment.derived_coverage.fragment_bitmap().clone()),
         Some(RoaringBitmap::from_iter([10u32, 11])),
         "the reader derives the destinations"
     );
@@ -1125,7 +1126,7 @@ async fn withdrawn_vector_index_is_rebuilt_by_optimize() {
     let dataset = commit_stable_partition(dataset, &[0, 1], 10).await;
     let before = stored_segment(&dataset, "vec_idx").await;
     assert_eq!(
-        before.fragment_bitmap.as_ref().unwrap(),
+        before.fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([0u32, 1])
     );
 
@@ -1160,7 +1161,7 @@ async fn withdrawn_vector_index_is_rebuilt_by_optimize() {
     let rebuilt = stored_segment(&dataset, "vec_idx").await;
     assert_ne!(rebuilt.uuid, withdrawn.uuid);
     assert_eq!(
-        rebuilt.fragment_bitmap.as_ref().unwrap(),
+        rebuilt.fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([10u32, 11]),
         "the new segment claims the live fragments"
     );
@@ -1260,13 +1261,13 @@ async fn staged_segments_survive_a_same_name_optimize_in_the_window() {
         .cloned()
         .expect("the same-name delta the window added");
     assert_eq!(
-        delta.fragment_bitmap.as_ref().unwrap(),
+        delta.fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([appended])
     );
 
     let merged = dataset.merge_existing_index_segments(staged).await.unwrap();
     assert_eq!(
-        merged.fragment_bitmap.as_ref().unwrap(),
+        merged.fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([0u32, 10, 11]),
         "the staged segments translate across the partition despite the same-name delta"
     );
@@ -1292,8 +1293,8 @@ async fn staged_segments_survive_a_same_name_optimize_in_the_window() {
         .await
         .unwrap()
         .iter()
-        .filter(|idx| idx.name == "staged")
-        .filter_map(|idx| idx.fragment_bitmap.clone())
+        .filter(|idx| idx.metadata.name == "staged")
+        .filter_map(|idx| idx.derived_coverage.fragment_bitmap().clone())
         .fold(RoaringBitmap::new(), |acc, bitmap| acc | bitmap);
     assert_eq!(listed, RoaringBitmap::from_iter([0u32, 10, 11, appended]));
     assert_queries_match_scans(&dataset, true).await;
@@ -1463,7 +1464,7 @@ async fn staged_vector_segments_rewritten_before_the_partition_are_validated_bef
         .await
         .unwrap();
     assert_eq!(
-        merged.fragment_bitmap.as_ref().unwrap(),
+        merged.fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([0u32]),
         "the rewritten source was withdrawn before the merge; F0 stays"
     );
@@ -1692,7 +1693,7 @@ async fn v0_deferred_scalar_fixture(uri: &str) -> (Dataset, u32) {
         .unwrap();
     let built = stored_segment(&dataset, "i_idx").await;
     assert_eq!(
-        built.fragment_bitmap.as_ref().unwrap(),
+        built.fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([0u32, 1, 2, 3])
     );
     compact_files(
@@ -1747,15 +1748,11 @@ async fn assert_v0_deferred_state(
     assert_eq!(new_ids, vec![destination as u64]);
     let segment = stored_segment(dataset, name).await;
     assert_eq!(segment.uuid, built.uuid, "the segment is not rewritten");
-    let bitmap = segment.fragment_bitmap.as_ref().unwrap();
-    assert!(
-        bitmap.contains(destination),
-        "the listed bitmap claims the destination: {bitmap:?}"
-    );
-    assert!(
-        sources.iter().all(|id| !bitmap.contains(*id)),
-        "the listed bitmap no longer names the sources: {bitmap:?}"
-    );
+    assert_eq!(segment.fragment_bitmap, built.fragment_bitmap);
+    let entry = dataset.load_index_by_name(name).await.unwrap().unwrap();
+    let bitmap = entry.derived_coverage.fragment_bitmap().as_ref().unwrap();
+    assert!(bitmap.contains(destination), "{bitmap:?}");
+    assert!(sources.iter().all(|id| !bitmap.contains(*id)), "{bitmap:?}");
     assert!(
         segment.dataset_version < version.dataset_version,
         "the segment ({}) predates the legacy version ({})",
@@ -1860,7 +1857,7 @@ async fn v0_deferred_segment_merges_into_live_addresses_after_upgrade() {
     assert_eq!(segments[0].uuid, old.uuid);
     let newer = segments[1].clone();
     assert_eq!(
-        newer.fragment_bitmap.as_ref().unwrap(),
+        newer.fragment_bitmap.as_deref().unwrap(),
         &sp_destinations
             .iter()
             .copied()
@@ -1897,20 +1894,19 @@ async fn v0_deferred_segment_merges_into_live_addresses_after_upgrade() {
         "the merge is stamped with the manifest it was built from"
     );
     assert!(merged.dataset_version > legacy_versions(&dataset).await[0].dataset_version);
-    // Live coverage: the old segment's listed bitmap {0, 1, destination}
-    // (all live) and the newer segment's fragments (the two partition
-    // destinations and the appended fragment), i.e. every live fragment.
+    // The old files retain their source addresses; the merge writes live addresses.
     assert_eq!(
-        old.fragment_bitmap.as_ref().unwrap(),
-        &RoaringBitmap::from_iter([0u32, 1, destination])
+        old.fragment_bitmap.as_deref().unwrap(),
+        &RoaringBitmap::from_iter([0u32, 1, 2, 3])
     );
     assert_eq!(
-        merged.fragment_bitmap.as_ref().unwrap(),
-        &(old.fragment_bitmap.clone().unwrap() | newer.fragment_bitmap.clone().unwrap()),
+        merged.fragment_bitmap.as_deref().unwrap(),
+        &(RoaringBitmap::from_iter([0u32, 1, destination])
+            | newer.fragment_bitmap.clone().unwrap().into_bitmap()),
         "the merge commits the live coverage of both sources"
     );
     assert_eq!(
-        merged.fragment_bitmap.as_ref().unwrap(),
+        merged.fragment_bitmap.as_deref().unwrap(),
         &fragment_ids(&dataset)
             .into_iter()
             .collect::<RoaringBitmap>()
@@ -1977,9 +1973,9 @@ async fn two_v0_deferred_rounds_merge_and_trim_after_upgrade() {
         stored_segment(&dataset, "i_idx")
             .await
             .fragment_bitmap
-            .as_ref()
+            .as_deref()
             .unwrap(),
-        &RoaringBitmap::from_iter([second_destination])
+        &RoaringBitmap::from_iter([0, 1, 2, 3])
     );
     // The file is untouched: still the original source addresses.
     let stale = raw_segment_row_addrs(&dataset, &old, 101).await;
@@ -1999,8 +1995,8 @@ async fn two_v0_deferred_rounds_merge_and_trim_after_upgrade() {
     let old_listed = segments[0].clone();
     assert_eq!(old_listed.uuid, old.uuid);
     assert_eq!(
-        old_listed.fragment_bitmap.as_ref().unwrap(),
-        &RoaringBitmap::from_iter([second_destination])
+        old_listed.fragment_bitmap.as_deref().unwrap(),
+        &RoaringBitmap::from_iter([0, 1, 2, 3])
     );
     let newer = segments[1].clone();
     let built_from = dataset.manifest.version;
@@ -2032,8 +2028,9 @@ async fn two_v0_deferred_rounds_merge_and_trim_after_upgrade() {
         "the merge is stamped with the manifest it was built from"
     );
     assert_eq!(
-        merged.fragment_bitmap.as_ref().unwrap(),
-        &(old_listed.fragment_bitmap.clone().unwrap() | newer.fragment_bitmap.clone().unwrap()),
+        merged.fragment_bitmap.as_deref().unwrap(),
+        &(RoaringBitmap::from_iter([second_destination])
+            | newer.fragment_bitmap.clone().unwrap().into_bitmap()),
         "the merge commits the live coverage of both sources"
     );
     assert_scalar_queries_match(&dataset).await;
@@ -2074,7 +2071,7 @@ async fn upgrade_merge_leaves_the_caught_up_segment_alone() {
     let caught_up = segments[1].clone();
     assert_ne!(caught_up.uuid, old.uuid);
     assert_eq!(
-        caught_up.fragment_bitmap.as_ref().unwrap(),
+        caught_up.fragment_bitmap.as_deref().unwrap(),
         &sp_destinations
             .iter()
             .copied()
@@ -2125,7 +2122,7 @@ async fn upgrade_merge_leaves_the_caught_up_segment_alone() {
     assert_eq!(segments.len(), 1, "{segments:?}");
     let merged = &segments[0];
     assert_ne!(merged.uuid, caught_up.uuid);
-    let merged_bitmap = merged.fragment_bitmap.as_ref().unwrap();
+    let merged_bitmap = merged.fragment_bitmap.as_deref().unwrap();
     assert!(
         merged_bitmap.is_superset(caught_up.fragment_bitmap.as_ref().unwrap()),
         "{merged_bitmap:?}"
@@ -2228,7 +2225,7 @@ async fn v0_deferred_vector_segment_merge_keeps_the_legacy_version_pinned() {
     assert_eq!(segments[0].uuid, old.uuid);
     let newer = segments[1].clone();
     assert_eq!(
-        newer.fragment_bitmap.as_ref().unwrap(),
+        newer.fragment_bitmap.as_deref().unwrap(),
         &sp_destinations
             .iter()
             .copied()
@@ -2252,10 +2249,13 @@ async fn v0_deferred_vector_segment_merge_keeps_the_legacy_version_pinned() {
         "the vector merge keeps the oldest source version"
     );
     assert_eq!(
-        merged.fragment_bitmap.as_ref().unwrap(),
-        &(old_listed.fragment_bitmap.clone().unwrap() | newer.fragment_bitmap.clone().unwrap()),
-        "the vector merge keeps the union of the stored bitmaps"
+        merged.fragment_bitmap.as_deref().unwrap(),
+        &fragment_ids(&dataset)
+            .into_iter()
+            .collect::<RoaringBitmap>(),
+        "the vector merge writes translated addresses for every live fragment"
     );
+    assert_eq!(old_listed.fragment_bitmap, old.fragment_bitmap);
     let (plan, found) = nearest(&dataset, &query, 1, true).await;
     assert!(plan.contains("ANN"), "{plan}");
     assert_eq!(found, vec![101]);
@@ -2341,7 +2341,7 @@ async fn bloom_filter_optimize_drops_rewritten_null_rows_on_a_tagged_history() {
     let stored = stored_segment(&dataset, "value_idx").await;
     assert_eq!(
         stored.fragment_bitmap.unwrap(),
-        RoaringBitmap::from_iter([0u32, 1, 2])
+        (RoaringBitmap::from_iter([0u32, 1, 2])).into()
     );
 
     // `w = 5` is the null of fragment 1.
@@ -2371,7 +2371,7 @@ async fn bloom_filter_optimize_drops_rewritten_null_rows_on_a_tagged_history() {
             .await
             .fragment_bitmap
             .unwrap(),
-        RoaringBitmap::from_iter([0u32, 1, 2])
+        (RoaringBitmap::from_iter([0u32, 1, 2])).into()
     );
     let plan = dataset
         .scan()
@@ -2443,7 +2443,7 @@ async fn staged_rtree_segments_merge_after_stable_partition() {
 
     let merged = dataset.merge_existing_index_segments(staged).await.unwrap();
     assert_eq!(
-        merged.fragment_bitmap.as_ref().unwrap(),
+        merged.fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([10u32, 11]),
         "the merged segment claims the destinations the group covers completely"
     );
@@ -2561,8 +2561,8 @@ async fn partial_commit_keeps_historical_segments_that_serve_destinations() {
     assert_eq!(
         derived
             .iter()
-            .find(|idx| idx.uuid == incoming.uuid)
-            .and_then(|idx| idx.fragment_bitmap.clone()),
+            .find(|idx| idx.metadata.uuid == incoming.uuid)
+            .and_then(|idx| idx.derived_coverage.fragment_bitmap().clone()),
         Some(RoaringBitmap::from_iter([appended]))
     );
     assert_queries_match_scans(&dataset, true).await;
@@ -2645,7 +2645,7 @@ async fn partial_commit_removes_historical_segments_whose_coverage_was_withdrawn
         historical.iter().all(|segment| segment
             .fragment_bitmap
             .as_ref()
-            .is_some_and(RoaringBitmap::is_empty)),
+            .is_some_and(|bitmap| bitmap.is_empty())),
         "the rewrite withdraws coverage an FM segment cannot translate"
     );
 
@@ -2868,8 +2868,8 @@ async fn derived_union(dataset: &Dataset, name: &str) -> RoaringBitmap {
         .await
         .unwrap()
         .iter()
-        .filter(|idx| idx.name == name)
-        .filter_map(|idx| idx.fragment_bitmap.clone())
+        .filter(|idx| idx.metadata.name == name)
+        .filter_map(|idx| idx.derived_coverage.fragment_bitmap().clone())
         .fold(RoaringBitmap::new(), |covered, bitmap| covered | bitmap)
 }
 
@@ -2883,8 +2883,8 @@ async fn segment_contributions(dataset: &Dataset, name: &str) -> Vec<(Uuid, Vec<
         .await
         .unwrap()
         .iter()
-        .filter(|idx| idx.name == name)
-        .map(|idx| idx.uuid)
+        .filter(|idx| idx.metadata.name == name)
+        .map(|idx| idx.metadata.uuid)
         .collect();
     let mut contributions = Vec::with_capacity(segments.len());
     for uuid in segments {
@@ -3156,7 +3156,7 @@ async fn partial_commit_for_one_destination_keeps_an_unrelated_historical_segmen
     let stored_b = stored.iter().find(|s| s.uuid == b.uuid).unwrap();
     assert_eq!(
         stored_b.fragment_bitmap,
-        Some(RoaringBitmap::from_iter([10u32, 11]))
+        Some(Into::into(RoaringBitmap::from_iter([10u32, 11])))
     );
     assert_eq!(
         derived_coverage_of(&dataset, c.uuid).await,
@@ -3230,7 +3230,7 @@ async fn assert_part_of_a_destination_set(
     let stored_b = stored.iter().find(|s| s.uuid == b).unwrap();
     assert_eq!(
         stored_b.fragment_bitmap,
-        Some(RoaringBitmap::from_iter([10u32])),
+        Some(Into::into(RoaringBitmap::from_iter([10u32]))),
         "{what}: B stores {{10}}"
     );
     assert_eq!(
@@ -3372,8 +3372,8 @@ async fn derived_coverage_of(dataset: &Dataset, uuid: Uuid) -> Option<RoaringBit
         .await
         .unwrap()
         .iter()
-        .find(|idx| idx.uuid == uuid)
-        .and_then(|idx| idx.fragment_bitmap.clone())
+        .find(|idx| idx.metadata.uuid == uuid)
+        .and_then(|idx| idx.derived_coverage.fragment_bitmap().clone())
 }
 
 /// C over {2, 10, 11} rebuilds A's live fragment and every destination A
@@ -3846,8 +3846,13 @@ async fn segment_bitmaps(
         .await
         .unwrap()
         .iter()
-        .filter(|idx| idx.name == name)
-        .map(|idx| (idx.uuid, idx.fragment_bitmap.clone()))
+        .filter(|idx| idx.metadata.name == name)
+        .map(|idx| {
+            (
+                idx.metadata.uuid,
+                idx.derived_coverage.fragment_bitmap().clone(),
+            )
+        })
         .collect()
 }
 
@@ -3861,6 +3866,7 @@ async fn stored_bitmaps(
         .await
         .into_iter()
         .map(|idx| (idx.uuid, idx.fragment_bitmap))
+        .map(|(uuid, coverage)| (uuid, coverage.map(|coverage| coverage.into_bitmap())))
         .collect()
 }
 
@@ -3912,7 +3918,7 @@ async fn an_unsupported_history_keeps_segments_and_refuses_an_unproven_removal()
             .await
             .unwrap()
             .iter()
-            .all(|idx| idx.name != "staged")
+            .all(|idx| idx.metadata.name != "staged")
     );
     let historical = stored_bitmaps(&dataset, "staged").await;
     assert_eq!(
@@ -4103,7 +4109,7 @@ async fn a_segment_without_a_batch_remapper_can_still_be_replaced_over_the_same_
     let incoming = staged_segment(&mut dataset, "text", IndexType::Fm, vec![10]).await;
     assert_eq!(
         incoming.fragment_bitmap,
-        Some(RoaringBitmap::from_iter([10u32]))
+        Some(Into::into(RoaringBitmap::from_iter([10u32])))
     );
 
     dataset
@@ -4126,7 +4132,7 @@ async fn a_segment_without_a_batch_remapper_can_be_replaced_by_one_over_more_fra
     let incoming = staged_segment(&mut dataset, "text", IndexType::Fm, vec![10, appended]).await;
     assert_eq!(
         incoming.fragment_bitmap,
-        Some(RoaringBitmap::from_iter([10u32, appended]))
+        Some(Into::into(RoaringBitmap::from_iter([10u32, appended])))
     );
 
     dataset
@@ -4249,8 +4255,8 @@ async fn mixed_removals_land_when_each_is_supplied_again() {
     assert_eq!(
         stored_bitmaps(&dataset, "staged").await,
         std::collections::BTreeMap::from([
-            (j.uuid, j.fragment_bitmap.clone()),
-            (k.uuid, k.fragment_bitmap.clone()),
+            (j.uuid, j.fragment_bitmap.as_deref().cloned()),
+            (k.uuid, k.fragment_bitmap.as_deref().cloned()),
         ]),
         "{} and {} are replaced",
         s.uuid,
@@ -4421,7 +4427,10 @@ async fn a_rebuild_after_an_outright_delete_replaces_a_segment_without_a_batch_r
     assert_eq!(dataset.manifest.version, version + 1);
     assert_eq!(
         stored_bitmaps(&dataset, "staged").await,
-        std::collections::BTreeMap::from([(incoming.uuid, incoming.fragment_bitmap.clone())]),
+        std::collections::BTreeMap::from([(
+            incoming.uuid,
+            incoming.fragment_bitmap.as_deref().cloned()
+        )]),
         "{} is replaced",
         s.uuid
     );
@@ -4451,7 +4460,10 @@ async fn a_rebuild_after_an_outright_delete_rebases_past_a_concurrent_append() {
     assert_eq!(dataset.manifest.version, latest.manifest.version + 1);
     assert_eq!(
         stored_bitmaps(&dataset, "staged").await,
-        std::collections::BTreeMap::from([(incoming.uuid, incoming.fragment_bitmap.clone())]),
+        std::collections::BTreeMap::from([(
+            incoming.uuid,
+            incoming.fragment_bitmap.as_deref().cloned()
+        )]),
         "{} is replaced",
         s.uuid
     );
@@ -4540,8 +4552,8 @@ async fn a_partial_commit_removes_a_segment_over_only_an_outright_deleted_fragme
     assert_eq!(
         stored_bitmaps(&dataset, "staged").await,
         std::collections::BTreeMap::from([
-            (m.uuid, m.fragment_bitmap.clone()),
-            (incoming.uuid, incoming.fragment_bitmap.clone()),
+            (m.uuid, m.fragment_bitmap.as_deref().cloned()),
+            (incoming.uuid, incoming.fragment_bitmap.as_deref().cloned()),
         ]),
         "{} is removed",
         d.uuid
@@ -4584,8 +4596,8 @@ async fn a_removal_over_only_an_outright_deleted_fragment_rebases_past_a_concurr
     assert_eq!(
         stored_bitmaps(&dataset, "staged").await,
         std::collections::BTreeMap::from([
-            (m.uuid, m.fragment_bitmap.clone()),
-            (incoming.uuid, incoming.fragment_bitmap.clone()),
+            (m.uuid, m.fragment_bitmap.as_deref().cloned()),
+            (incoming.uuid, incoming.fragment_bitmap.as_deref().cloned()),
         ]),
         "{} is removed",
         d.uuid
@@ -4699,7 +4711,7 @@ async fn a_disjoint_vector_commit_beside_a_legacy_segment_after_a_rewrite() {
     let h = stored_segment(&dataset, "staged").await;
     assert_eq!(
         h.fragment_bitmap,
-        Some(RoaringBitmap::from_iter([1u32, 10, 11]))
+        Some(Into::into(RoaringBitmap::from_iter([1u32, 10, 11])))
     );
 
     let dataset = commit_stable_partition(dataset, &[1, 10, 11], 30).await;

@@ -979,7 +979,7 @@ impl ModelTable {
             fields: vec![self.schema.field("val").unwrap().id],
             covering_fields: vec![],
             dataset_version: self.version,
-            fragment_bitmap: Some(fragments.clone()),
+            fragment_bitmap: Some((fragments.clone()).into()),
             index_details: None,
             index_version: 0,
             created_at: None,
@@ -1035,7 +1035,7 @@ async fn carry_under_workload(seed: u64) -> u64 {
     let staged_coverage = segments
         .iter()
         .filter_map(|segment| segment.fragment_bitmap.clone())
-        .fold(RoaringBitmap::new(), |coverage, bitmap| coverage | bitmap);
+        .fold(RoaringBitmap::new(), |coverage, bitmap| coverage | &*bitmap);
     let frag_reuse_index = CompactFragReuseIndex::from_row_id_maps(
         Uuid::nil(),
         vec![],

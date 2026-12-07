@@ -282,7 +282,7 @@ async fn vector_fragment_search_requires_every_contributor(
             )),
         });
         fri.uuid = Uuid::new_v4();
-        fri.fragment_bitmap = Some(RoaringBitmap::from_iter([20]));
+        fri.fragment_bitmap = Some((RoaringBitmap::from_iter([20])).into());
         fri.index_details = Some(Arc::new(prost_types::Any::from_msg(&details).unwrap()));
         Arc::make_mut(&mut dataset.manifest).fragments = fragments.into();
         persist_fixture(&mut dataset, indices).await;
@@ -501,7 +501,7 @@ async fn destination_coverage_requires_every_contributing_segment(#[case] scenar
     assert_eq!(usable.len(), if complete { 2 } else { 0 });
     for segment in &usable {
         assert_eq!(
-            segment.fragment_bitmap.as_ref().unwrap(),
+            segment.derived_coverage.fragment_bitmap().as_ref().unwrap(),
             dataset.table_state.fragment_bitmap.as_ref()
         );
     }
@@ -583,9 +583,9 @@ async fn direct_destination_coverage_preserves_partial_index_queries(#[case] bot
         .await
         .unwrap();
     assert_eq!(usable.len(), 1);
-    assert_eq!(usable[0].uuid, direct.uuid);
+    assert_eq!(usable[0].metadata.uuid, direct.uuid);
     assert_eq!(
-        usable[0].fragment_bitmap,
+        usable[0].derived_coverage.fragment_bitmap().clone(),
         Some(RoaringBitmap::from_iter(covered))
     );
     let mut scan = dataset.scan();
@@ -617,7 +617,7 @@ async fn projected_coverage_does_not_skip_address_translation() {
         .iter_mut()
         .find(|index| index.name == "i_idx")
         .unwrap();
-    index.fragment_bitmap = Some(dataset.table_state.fragment_bitmap.as_ref().clone());
+    index.fragment_bitmap = Some((dataset.table_state.fragment_bitmap.as_ref().clone()).into());
     dataset.index_cache.clear().await;
     let key = IndexMetadataKey {
         version: dataset.manifest.version,
@@ -666,7 +666,7 @@ async fn scalar_queries_translate_deleted_sources_and_lazy_blocks(
 
     let index = dataset.load_index_by_name("i_idx").await.unwrap().unwrap();
     assert_eq!(
-        index.fragment_bitmap.as_ref().unwrap(),
+        index.derived_coverage.fragment_bitmap().as_ref().unwrap(),
         dataset.table_state.fragment_bitmap.as_ref()
     );
 
@@ -689,7 +689,7 @@ async fn scalar_queries_translate_deleted_sources_and_lazy_blocks(
     }
 
     let metrics = lance_index::metrics::LocalMetricsCollector::default();
-    crate::index::scalar::open_scalar_index(&dataset, "i", &index, &metrics)
+    crate::index::scalar::open_scalar_index(&dataset, "i", &index.metadata, &metrics)
         .await
         .unwrap();
     assert_eq!(
@@ -708,7 +708,7 @@ async fn scalar_queries_translate_deleted_sources_and_lazy_blocks(
         .clone()
         .join("_versions")
         .join("999.manifest");
-    crate::index::scalar::open_scalar_index(&other_snapshot, "i", &index, &metrics)
+    crate::index::scalar::open_scalar_index(&other_snapshot, "i", &index.metadata, &metrics)
         .await
         .unwrap();
     assert_eq!(
@@ -806,7 +806,7 @@ async fn text_indices_translate_through_the_shared_remapper(#[case] index_type: 
         .unwrap()
         .unwrap();
     assert_eq!(
-        index.fragment_bitmap.as_ref().unwrap(),
+        index.derived_coverage.fragment_bitmap().as_ref().unwrap(),
         dataset.table_state.fragment_bitmap.as_ref()
     );
     for _ in 0..2 {
@@ -875,13 +875,14 @@ async fn translated_fts_preserves_cached_state_after_request_end(#[case] prewarm
         dataset.prewarm_index("text_idx").await.unwrap();
     } else {
         dataset
-            .open_scalar_index("text", &metadata.uuid, &NoOpMetricsCollector)
+            .open_scalar_index("text", &metadata.metadata.uuid, &NoOpMetricsCollector)
             .await
             .unwrap();
     }
-    let before = crate::index::scalar::cached_scalar_index_container(&dataset, &metadata.uuid)
-        .await
-        .unwrap();
+    let before =
+        crate::index::scalar::cached_scalar_index_container(&dataset, &metadata.metadata.uuid)
+            .await
+            .unwrap();
     let before = before
         .as_any()
         .downcast_ref::<lance_index::scalar::inverted::InvertedIndex>()
@@ -889,7 +890,7 @@ async fn translated_fts_preserves_cached_state_after_request_end(#[case] prewarm
     for _ in 0..2 {
         let metrics = lance_index::metrics::LocalMetricsCollector::default();
         let index = dataset
-            .open_scalar_index("text", &metadata.uuid, &metrics)
+            .open_scalar_index("text", &metadata.metadata.uuid, &metrics)
             .await
             .unwrap();
         let after = index
@@ -1099,16 +1100,19 @@ async fn v0_history_keeps_remapped_segments_warm_through_trim() {
     }
     async fn index_loads(dataset: &Dataset, column: &str, name: &str) -> usize {
         let indices = dataset.load_indices().await.unwrap();
-        let index = indices.iter().find(|index| index.name == name).unwrap();
+        let index = indices
+            .iter()
+            .find(|index| index.metadata.name == name)
+            .unwrap();
         let metrics = lance_index::metrics::LocalMetricsCollector::default();
         if column == "vector" {
             // The generic open must also reuse portable state after a remap.
             dataset
-                .open_generic_index(column, &index.uuid, &metrics)
+                .open_generic_index(column, &index.metadata.uuid, &metrics)
                 .await
                 .unwrap();
         } else {
-            crate::index::scalar::open_scalar_index(dataset, column, index, &metrics)
+            crate::index::scalar::open_scalar_index(dataset, column, &index.metadata, &metrics)
                 .await
                 .unwrap();
         }
@@ -1345,7 +1349,7 @@ async fn assert_legacy_scalar_queries(dataset: &Dataset) {
         .unwrap();
     // Force loading even when the planner chooses a scan for a small fixture.
     dataset
-        .open_scalar_index("value", &index.uuid, &NoOpMetricsCollector)
+        .open_scalar_index("value", &index.metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     for filter in ["value = 2", "value IS NULL", "value >= 2"] {
@@ -1534,7 +1538,7 @@ async fn legacy_reader_guard_rejects_new_entry_points() {
     let index = dataset.load_index_by_name("i_idx").await.unwrap().unwrap();
     LEGACY_READER_ONLY
         .scope((), async {
-            let Err(error) = FragmentReuseIndex::open(&dataset, &index).await else {
+            let Err(error) = FragmentReuseIndex::open(&dataset, &index.metadata).await else {
                 panic!("guard must reject new reader construction");
             };
             assert!(matches!(error, Error::Internal { .. }));
@@ -1543,7 +1547,7 @@ async fn legacy_reader_guard_rejects_new_entry_points() {
                     .to_string()
                     .contains("V1 operation entered the new FRI reader")
             );
-            let error = load_ledger(&dataset, &index).await.unwrap_err();
+            let error = load_ledger(&dataset, &index.metadata).await.unwrap_err();
             assert!(matches!(error, Error::Internal { .. }));
             assert!(
                 error
@@ -1630,7 +1634,7 @@ async fn assert_legacy_vector_queries(dataset: &Dataset) {
         .unwrap()
         .unwrap();
     dataset
-        .open_vector_index("vector", &index.uuid, &NoOpMetricsCollector)
+        .open_vector_index("vector", &index.metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     let query = arrow_array::Float32Array::from(vec![5.25, 5.25, 5.25, 5.25]);
@@ -2031,6 +2035,7 @@ async fn vector_partition_uses_shared_remapping_and_cached_reconstruction(#[case
         .await
         .unwrap()
         .unwrap()
+        .metadata
         .uuid;
     let metrics = lance_index::metrics::LocalMetricsCollector::default();
     let index = dataset
@@ -2064,8 +2069,8 @@ async fn unsupported_scalar_type_is_not_advertised_for_rewritten_fragments() {
     let mut dataset = fixture().await;
     // Only metadata is needed: the unsupported reader must never open it.
     let mut indices = dataset.load_indices().await.unwrap().as_ref().clone();
-    indices[0].index_version = 0;
-    indices[0].index_details = Some(Arc::new(
+    indices[0].metadata.index_version = 0;
+    indices[0].metadata.index_details = Some(Arc::new(
         prost_types::Any::from_msg(&lance_index::pb::FmIndexDetails::default()).unwrap(),
     ));
     dataset.index_cache.clear().await;
@@ -2076,7 +2081,10 @@ async fn unsupported_scalar_type_is_not_advertised_for_rewritten_fragments() {
     };
     dataset
         .index_cache
-        .insert_with_key(&key, Arc::new(indices))
+        .insert_with_key(
+            &key,
+            Arc::new(indices.into_iter().map(|entry| entry.metadata).collect()),
+        )
         .await;
     let (transition, destinations) = prepare(&dataset).await;
     let content = InlineContent {
@@ -2136,16 +2144,20 @@ async fn tagged_coverage_filtering_bypasses_system_indexes() {
 
     let loaded = dataset.load_indices().await.unwrap();
     assert!(
-        loaded.iter().any(|index| index.name == MEM_WAL_INDEX_NAME),
+        loaded
+            .iter()
+            .any(|index| index.metadata.name == MEM_WAL_INDEX_NAME),
         "the MemWAL system index must survive tagged coverage filtering"
     );
     assert!(
         loaded
             .iter()
-            .any(|index| index.name == FRAG_REUSE_INDEX_NAME)
+            .any(|index| index.metadata.name == FRAG_REUSE_INDEX_NAME)
     );
     assert!(
-        !loaded.iter().any(|index| index.name == "uncovered_idx"),
+        !loaded
+            .iter()
+            .any(|index| index.metadata.name == "uncovered_idx"),
         "a user index without fragment coverage must still be dropped"
     );
     assert!(
@@ -2208,13 +2220,13 @@ async fn republished_tag_rebuilds_coverage_with_the_same_fragment_reuse_index() 
             publication.manifest_location().path
         );
         let listing = tagged.load_indices().await.unwrap();
-        assert!(listing.iter().any(|entry| entry.uuid == fri.uuid));
+        assert!(listing.iter().any(|entry| entry.metadata.uuid == fri.uuid));
         let selected = listing
             .iter()
-            .find(|entry| entry.uuid == index.uuid)
+            .find(|entry| entry.metadata.uuid == index.uuid)
             .unwrap();
         assert_eq!(
-            resolve_query_segment_coverages(&tagged, &[selected])
+            resolve_query_segment_coverages(&tagged, &[&selected.metadata])
                 .await
                 .unwrap(),
             vec![tagged.table_state.fragment_bitmap.as_ref().clone()]
@@ -2276,12 +2288,12 @@ async fn tagged_remapping_plans_coverage_once_per_snapshot() {
     let indices = dataset.load_indices().await.unwrap();
     let fri = indices
         .iter()
-        .find(|index| index.name == FRAG_REUSE_INDEX_NAME)
+        .find(|index| index.metadata.name == FRAG_REUSE_INDEX_NAME)
         .unwrap();
-    assert_ne!(fri.index_version, 0);
+    assert_ne!(fri.metadata.index_version, 0);
     let siblings: Vec<_> = indices
         .iter()
-        .filter(|index| index.name == "i_idx")
+        .filter(|index| index.metadata.name == "i_idx")
         .cloned()
         .collect();
     assert_eq!(siblings.len(), 2);
@@ -2290,14 +2302,14 @@ async fn tagged_remapping_plans_coverage_once_per_snapshot() {
         .index_cache
         .with_key_prefix(dataset.table_state.manifest_location.path.as_ref());
     let key = FriQueryPlanKey {
-        fri_uuid: &fri.uuid,
+        fri_uuid: &fri.metadata.uuid,
     };
     assert!(
         plan_cache.get_with_key(&key).await.is_none(),
         "no plan may exist before the first tagged open"
     );
 
-    let first = open_row_id_remapping(&dataset, &siblings[0], &NoOpMetricsCollector)
+    let first = open_row_id_remapping(&dataset, &siblings[0].metadata, &NoOpMetricsCollector)
         .await
         .unwrap();
     assert!(matches!(
@@ -2308,12 +2320,15 @@ async fn tagged_remapping_plans_coverage_once_per_snapshot() {
         .get_with_key(&key)
         .await
         .expect("the first tagged open must publish the snapshot plan");
-    assert!(plan.segments.contains_key(&siblings[1].uuid));
+    assert!(plan.segments.contains_key(&siblings[1].metadata.uuid));
     let resolved = resolve_query_segment_coverages(&dataset, &siblings.iter().collect::<Vec<_>>())
         .await
         .unwrap();
     for (metadata, coverage) in siblings.iter().zip(resolved) {
-        assert_eq!(Some(coverage), metadata.fragment_bitmap);
+        assert_eq!(
+            Some(coverage),
+            metadata.derived_coverage.fragment_bitmap().clone()
+        );
     }
 
     // Later opens must resolve from the published plan instead of re-running
@@ -2323,9 +2338,9 @@ async fn tagged_remapping_plans_coverage_once_per_snapshot() {
     // maintenance opens it as an empty translation, not with the coverage a
     // fresh scan would find.
     let mut pruned = plan.as_ref().clone();
-    pruned.segments.remove(&siblings[1].uuid);
+    pruned.segments.remove(&siblings[1].metadata.uuid);
     plan_cache.insert_with_key(&key, Arc::new(pruned)).await;
-    let no_sibling_coverage = resolve_query_segment_coverages(&dataset, &[&siblings[1]])
+    let no_sibling_coverage = resolve_query_segment_coverages(&dataset, &[&siblings[1].metadata])
         .await
         .unwrap_err();
     assert!(
@@ -2334,17 +2349,19 @@ async fn tagged_remapping_plans_coverage_once_per_snapshot() {
             .contains("FRI query coverage is unavailable"),
         "{no_sibling_coverage}"
     );
-    let mapping = FragmentReuseIndex::open(&dataset, fri).await.unwrap();
+    let mapping = FragmentReuseIndex::open(&dataset, &fri.metadata)
+        .await
+        .unwrap();
     let empty = RoaringBitmap::new();
     let no_coverage = mapping.translation_fingerprint(&empty, &empty, &[]);
-    let planned = match &plan.segments[&siblings[1].uuid] {
+    let planned = match &plan.segments[&siblings[1].metadata.uuid] {
         crate::index::frag_reuse::SegmentRemappingPlan::Translate { fingerprint, .. } => {
             *fingerprint
         }
         other => panic!("the sibling translates: {other:?}"),
     };
     assert_ne!(planned, no_coverage);
-    let refused = open_row_id_remapping(&dataset, &siblings[1], &NoOpMetricsCollector)
+    let refused = open_row_id_remapping(&dataset, &siblings[1].metadata, &NoOpMetricsCollector)
         .await
         .unwrap_err();
     assert!(
@@ -2355,7 +2372,7 @@ async fn tagged_remapping_plans_coverage_once_per_snapshot() {
     );
     match open_row_id_remapping_with_plan(
         &dataset,
-        &siblings[1],
+        &siblings[1].metadata,
         None,
         OpenPurpose::Maintenance,
         &NoOpMetricsCollector,
@@ -2372,7 +2389,7 @@ async fn tagged_remapping_plans_coverage_once_per_snapshot() {
     // With the real plan restored, the sibling opens as a cache hit on the
     // same plan entry; nothing is recomputed or re-published.
     plan_cache.insert_with_key(&key, plan.clone()).await;
-    let second = open_row_id_remapping(&dataset, &siblings[1], &NoOpMetricsCollector)
+    let second = open_row_id_remapping(&dataset, &siblings[1].metadata, &NoOpMetricsCollector)
         .await
         .unwrap();
     assert!(matches!(
@@ -2405,7 +2422,7 @@ async fn tagged_remapping_plans_coverage_once_per_snapshot() {
     };
     dataset
         .index_cache
-        .insert_with_key(&metadata_key, Arc::new(vec![fri.clone()]))
+        .insert_with_key(&metadata_key, Arc::new(vec![fri.clone().metadata]))
         .await;
     let query_key = QueryIndexListingKey(DerivedIndexListingKey {
         version: dataset.manifest.version,
@@ -2422,7 +2439,7 @@ async fn tagged_remapping_plans_coverage_once_per_snapshot() {
             }),
         )
         .await;
-    let warm = open_row_id_remapping(&dataset, &siblings[1], &NoOpMetricsCollector)
+    let warm = open_row_id_remapping(&dataset, &siblings[1].metadata, &NoOpMetricsCollector)
         .await
         .unwrap();
     assert!(
@@ -2488,28 +2505,34 @@ async fn committed_sources_own_their_manifest_bitmap_in_every_plan() {
         .await
         .unwrap()
         .iter()
-        .find(|index| index.uuid == committed.uuid)
+        .find(|index| index.metadata.uuid == committed.uuid)
         .unwrap()
         .clone();
-    assert_ne!(derived.fragment_bitmap.as_ref(), Some(&stored));
+    assert_ne!(
+        derived.derived_coverage.fragment_bitmap().as_ref(),
+        Some(&*stored)
+    );
     let mut staged = derived.clone();
-    staged.uuid = Uuid::new_v4();
+    staged.metadata.uuid = Uuid::new_v4();
 
     let ownership = |plan: &SegmentRemappingPlan| match plan {
         SegmentRemappingPlan::Translate { ownership, .. } => ownership.clone(),
         other => panic!("expected a translation, got {other:?}"),
     };
-    let plans = plan_staged_segments(&dataset, &[derived.clone(), staged.clone()])
-        .await
-        .unwrap()
-        .unwrap();
+    let plans = plan_staged_segments(
+        &dataset,
+        &[derived.clone().metadata, staged.clone().metadata],
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(
         ownership(&plans[&committed.uuid]).map(|ownership| ownership.stored),
-        Some(stored.clone()),
+        Some(stored.clone()).map(|coverage| coverage.into_bitmap()),
         "a committed source owns its manifest bitmap, not the caller's"
     );
     assert_eq!(
-        ownership(&plans[&staged.uuid]),
+        ownership(&plans[&staged.metadata.uuid]),
         None,
         "a staged source admits every resolved row"
     );
@@ -2527,7 +2550,7 @@ async fn committed_sources_own_their_manifest_bitmap_in_every_plan() {
         .unwrap();
     assert_eq!(
         ownership(&snapshot.segments[&committed.uuid]).map(|ownership| ownership.stored),
-        Some(stored)
+        Some(stored).map(|coverage| coverage.into_bitmap())
     );
 }
 
@@ -2539,7 +2562,7 @@ async fn resolver_dispatch_follows_fri_version_and_segment_need() {
     let mut dataset = fixture().await;
     let segment = dataset.load_index_by_name("i_idx").await.unwrap().unwrap();
     assert!(
-        open_row_id_remapping(&dataset, &segment, &NoOpMetricsCollector)
+        open_row_id_remapping(&dataset, &segment.metadata, &NoOpMetricsCollector)
             .await
             .unwrap()
             .is_none()
@@ -2591,8 +2614,11 @@ async fn resolver_dispatch_follows_fri_version_and_segment_need() {
 
     // The committed segment covers rewritten fragments: it needs translation.
     let indices = dataset.load_indices().await.unwrap();
-    let segment = indices.iter().find(|index| index.name == "i_idx").unwrap();
-    let resolved = open_row_id_remapping(&dataset, segment, &NoOpMetricsCollector)
+    let segment = indices
+        .iter()
+        .find(|index| index.metadata.name == "i_idx")
+        .unwrap();
+    let resolved = open_row_id_remapping(&dataset, &segment.metadata, &NoOpMetricsCollector)
         .await
         .unwrap();
     assert!(
@@ -2750,7 +2776,7 @@ async fn legacy_api_plugin_keeps_untouched_segments_available() {
             .await
             .unwrap();
     assert_eq!(usable.len(), 1);
-    assert_eq!(usable[0].uuid, untouched.uuid);
+    assert_eq!(usable[0].metadata.uuid, untouched.uuid);
     let mut scan = dataset.scan();
     scan.filter("contains(text, 'extra8')").unwrap();
     let plan = scan.explain_plan(false).await.unwrap();
@@ -2782,14 +2808,14 @@ async fn legacy_traffic_guard_rejects_batch_entry_points() {
     let indices = dataset.load_indices().await.unwrap();
     let segment = indices
         .iter()
-        .find(|index| index.name == "i_idx")
+        .find(|index| index.metadata.name == "i_idx")
         .unwrap()
         .clone();
     lance_index::scalar::LEGACY_TRAFFIC_ONLY
         .scope((), async {
             let error = crate::index::frag_reuse::open_row_id_remapping(
                 &dataset,
-                &segment,
+                &segment.metadata,
                 &NoOpMetricsCollector,
             )
             .await
@@ -2824,7 +2850,7 @@ async fn tagged_append_preserves_stored_segment_provenance() {
         .clone();
     persist_fixture(&mut dataset, indices).await;
 
-    let serialize = |bitmap: &Option<roaring::RoaringBitmap>| {
+    let serialize = |bitmap: &Option<lance_table::format::DirectCoverage>| {
         bitmap.as_ref().map(|bitmap| {
             let mut bytes = Vec::new();
             bitmap.serialize_into(&mut bytes).unwrap();
@@ -2942,7 +2968,7 @@ async fn test_fragment_pruning_retains_tagged_remapped_coverage(#[case] index_ty
     let metadata = dataset.load_indices_by_name("i_idx").await.unwrap();
     assert_eq!(metadata.len(), 1);
     let index = dataset
-        .open_scalar_index("i", &metadata[0].uuid, &NoOpMetricsCollector)
+        .open_scalar_index("i", &metadata[0].metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     let value = datafusion::scalar::ScalarValue::Int32(Some(100));
@@ -3202,8 +3228,8 @@ async fn selected_segment_recluster_requires_every_contributor() {
         .await
         .unwrap();
     let stored = dataset.load_indices_by_name("i_idx").await.unwrap();
-    let selected_uuid = stored[0].uuid;
-    let sibling_uuid = stored[1].uuid;
+    let selected_uuid = stored[0].metadata.uuid;
+    let sibling_uuid = stored[1].metadata.uuid;
 
     let (transition, destinations) = prepare(&dataset).await;
     let content = InlineContent {
@@ -3216,10 +3242,10 @@ async fn selected_segment_recluster_requires_every_contributor() {
     let current = dataset.load_indices_by_name("i_idx").await.unwrap();
     let selected = current
         .iter()
-        .find(|segment| segment.uuid == selected_uuid)
+        .find(|segment| segment.metadata.uuid == selected_uuid)
         .unwrap();
     assert_eq!(
-        selected.fragment_bitmap.as_ref(),
+        selected.derived_coverage.fragment_bitmap().as_ref(),
         Some(dataset.table_state.fragment_bitmap.as_ref())
     );
 
@@ -3352,7 +3378,7 @@ async fn projected_bitmap_with_dropped_transition_scans_not_drops() {
         .iter_mut()
         .find(|index| index.name == "i_idx")
         .unwrap();
-    index.fragment_bitmap = Some(dataset.table_state.fragment_bitmap.as_ref().clone());
+    index.fragment_bitmap = Some((dataset.table_state.fragment_bitmap.as_ref().clone()).into());
     dataset.index_cache.clear().await;
     let key = IndexMetadataKey {
         version: dataset.manifest.version,
@@ -3624,7 +3650,7 @@ async fn fts_prefilter_scopes_to_subset_with_fri_translation() {
 /// it took (0 = served from the cache) and the cached container.
 async fn open_i_idx(dataset: &Dataset) -> (usize, Arc<dyn lance_index::scalar::ScalarIndex>) {
     let index = dataset.load_index_by_name("i_idx").await.unwrap().unwrap();
-    let (loads, container) = open_segment(dataset, &index).await;
+    let (loads, container) = open_segment(dataset, &index.metadata).await;
     (
         loads,
         container.expect("a translating open leaves its container in the cache"),
@@ -4104,7 +4130,7 @@ async fn legacy_layout_fts_on_tagged_table_is_excluded_and_scans() {
 
     // Rewrite the single-partition index into the legacy layout: the
     // partition files move to the root names and the metadata file goes.
-    let index_dir = dataset.indices_dir().join(index.uuid.to_string());
+    let index_dir = dataset.indices_dir().join(index.metadata.uuid.to_string());
     for name in ["tokens.lance", "invert.lance", "docs.lance"] {
         let from = index_dir.clone().join(format!("part_0_{name}"));
         let to = index_dir.clone().join(name);
@@ -4297,8 +4323,7 @@ async fn vector_merge_keeps_translated_coverage_on_tagged_tables() {
         .await
         .unwrap();
 
-    // One merged segment whose stored bitmap keeps the retired provenance and
-    // adds the appended fragment.
+    // The merged files contain translated addresses and the appended fragment.
     let stored: Vec<_> = crate::index::loading::load_all_indices(&dataset)
         .await
         .unwrap()
@@ -4307,10 +4332,9 @@ async fn vector_merge_keeps_translated_coverage_on_tagged_tables() {
         .cloned()
         .collect();
     assert_eq!(stored.len(), 1, "{stored:?}");
-    let provenance = stored[0].fragment_bitmap.clone().unwrap();
-    assert!(
-        provenance.contains(0) && provenance.contains(1),
-        "{provenance:?}"
+    assert_eq!(
+        stored[0].fragment_bitmap.as_deref(),
+        Some(dataset.table_state.fragment_bitmap.as_ref())
     );
 
     // Derived coverage spans every live fragment and the ANN path serves the
@@ -4320,8 +4344,8 @@ async fn vector_merge_keeps_translated_coverage_on_tagged_tables() {
         .await
         .unwrap()
         .iter()
-        .filter(|index| index.name == "vector_idx")
-        .filter_map(|index| index.fragment_bitmap.clone())
+        .filter(|index| index.metadata.name == "vector_idx")
+        .filter_map(|index| index.derived_coverage.fragment_bitmap().clone())
         .fold(RoaringBitmap::new(), |acc, b| acc | b);
     assert_eq!(
         derived,
@@ -4331,14 +4355,14 @@ async fn vector_merge_keeps_translated_coverage_on_tagged_tables() {
     assert!(plan.contains("ANN"), "{plan}");
     assert_eq!(found, truth);
 
-    // Trim retains the transition the merged segment's provenance still names.
+    // The merged files no longer need the translation.
     cleanup_frag_reuse_index(&mut dataset).await.unwrap();
     assert!(
         dataset
             .load_index_by_name(FRAG_REUSE_INDEX_NAME)
             .await
             .unwrap()
-            .is_some()
+            .is_none()
     );
     let (plan, found) = nearest(dataset.clone(), true).await;
     assert!(plan.contains("ANN"), "{plan}");
@@ -4431,8 +4455,8 @@ async fn vector_rebalance_keeps_translated_coverage_on_tagged_tables() {
                 .await
                 .unwrap()
                 .iter()
-                .filter(|index| index.name == "vector_idx")
-                .filter_map(|index| index.fragment_bitmap.clone())
+                .filter(|index| index.metadata.name == "vector_idx")
+                .filter_map(|index| index.derived_coverage.fragment_bitmap().clone())
                 .fold(RoaringBitmap::new(), |acc, b| acc | b)
         }
     };
@@ -4534,8 +4558,8 @@ async fn inverted_merge_commits_live_coverage_on_tagged_tables() {
                 .await
                 .unwrap()
                 .iter()
-                .filter(|index| index.name == "text_idx")
-                .filter_map(|index| index.fragment_bitmap.clone())
+                .filter(|index| index.metadata.name == "text_idx")
+                .filter_map(|index| index.derived_coverage.fragment_bitmap().clone())
                 .fold(RoaringBitmap::new(), |acc, b| acc | b)
         }
     };
@@ -4572,7 +4596,7 @@ async fn inverted_merge_commits_live_coverage_on_tagged_tables() {
     assert_eq!(stored.len(), 1, "{stored:?}");
     assert_eq!(
         stored[0].fragment_bitmap.clone().unwrap(),
-        dataset.table_state.fragment_bitmap.as_ref().clone(),
+        (dataset.table_state.fragment_bitmap.as_ref().clone()).into(),
         "the merge commits the live coverage its file is written for"
     );
     assert_eq!(
@@ -4616,7 +4640,7 @@ async fn optimize_is_a_no_op_under_an_unsupported_history() {
             .await
             .unwrap()
             .iter()
-            .all(|index| index.name != "i_idx")
+            .all(|index| index.metadata.name != "i_idx")
     );
     for _ in 0..2 {
         dataset
@@ -4708,7 +4732,9 @@ async fn retrain_rebuilds_a_tagged_index_with_nothing_unindexed() {
     );
     assert!(before.iter().all(|segment| {
         segment
-            .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+            .fragment_bitmap
+            .as_deref()
+            .map(|stored| stored & dataset.table_state.fragment_bitmap.as_ref())
             .is_some_and(|bitmap| bitmap.is_empty())
     }));
 
@@ -4798,18 +4824,30 @@ async fn segment_state_matrix_at_the_open_layer() {
         let mut segment = translating.clone();
         segment.uuid = Uuid::new_v4();
         segment.name = name.to_string();
-        segment.fragment_bitmap = bitmap;
+        segment.fragment_bitmap = bitmap.map(Into::into);
         segment
     };
     let identity = derive("identity_idx", Some(RoaringBitmap::from_iter([live_only])));
     let partial = derive("partial_idx", Some(RoaringBitmap::from_iter([0u32])));
     let empty_last = derive("empty_idx", Some(RoaringBitmap::new()));
     let unknown = derive("unknown_idx", None);
-    let mut corrupt = derive("corrupt_idx", translating.fragment_bitmap.clone());
+    let mut corrupt = derive(
+        "corrupt_idx",
+        translating
+            .fragment_bitmap
+            .clone()
+            .map(|coverage| coverage.into_bitmap()),
+    );
     corrupt.index_details = None;
     // A newer sibling over both destinations supersedes the translating
     // segment of its own name.
-    let mut superseded = derive("superseded_idx", translating.fragment_bitmap.clone());
+    let mut superseded = derive(
+        "superseded_idx",
+        translating
+            .fragment_bitmap
+            .clone()
+            .map(|coverage| coverage.into_bitmap()),
+    );
     superseded.name = "superseded_idx".into();
     let direct = CreateIndexBuilder::new(
         &mut dataset,
@@ -4839,7 +4877,12 @@ async fn segment_state_matrix_at_the_open_layer() {
         .await
         .unwrap()
         .iter()
-        .filter_map(|index| Some((index.uuid, index.fragment_bitmap.clone()?)))
+        .filter_map(|index| {
+            Some((
+                index.metadata.uuid,
+                index.derived_coverage.fragment_bitmap().clone()?,
+            ))
+        })
         .collect();
     let mapping = FragmentReuseIndex::open(&dataset, &fri).await.unwrap();
     let empty = RoaringBitmap::new();
@@ -4974,6 +5017,7 @@ async fn legacy_vector_format_on_tagged_table_is_excluded_and_scans() {
         .await
         .unwrap()
         .unwrap()
+        .metadata
         .uuid;
     assert_eq!(
         dataset.vector_index_types("vector", &[uuid]).await.unwrap(),
@@ -5010,7 +5054,7 @@ async fn legacy_vector_format_on_tagged_table_is_excluded_and_scans() {
             .await
             .unwrap()
             .iter()
-            .any(|index| index.name == "vector_idx"),
+            .any(|index| index.metadata.name == "vector_idx"),
         "a legacy-format vector segment cannot be translated and must not claim coverage"
     );
     let mut scan = dataset.scan();
@@ -5518,4 +5562,90 @@ async fn raw_vector_commit_opens_legacy_segments_on_the_identity_plan(
             "{err}"
         );
     }
+}
+
+#[rstest::rstest]
+#[case::physical_ids(false)]
+#[case::stable_ids(true)]
+#[tokio::test]
+async fn listed_direct_coverage_survives_trimmed_tagged_history(#[case] stable_ids: bool) {
+    let mut dataset = lance_datagen::gen_batch()
+        .col("i", lance_datagen::array::step::<Int32Type>())
+        .into_dataset_with_params(
+            "memory://",
+            FragmentCount::from(2),
+            FragmentRowCount::from(4),
+            Some(WriteParams {
+                enable_stable_row_ids: stable_ids,
+                max_rows_per_file: 4,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    dataset
+        .create_index(
+            &["i"],
+            IndexType::ZoneMap,
+            Some("i_idx".into()),
+            &lance_index::scalar::ScalarIndexParams::for_builtin(
+                lance_index::scalar::BuiltinIndexType::ZoneMap,
+            ),
+            false,
+        )
+        .await
+        .unwrap();
+    let (first, mut first_dest) = compact_fragment(&dataset, 0, 10).await;
+    let (second, mut second_dest) = compact_fragment(&dataset, 1, 11).await;
+    if stable_ids {
+        first_dest.row_id_meta = dataset.fragments()[0].row_id_meta.clone();
+        second_dest.row_id_meta = dataset.fragments()[1].row_id_meta.clone();
+    }
+    let manifest = Arc::make_mut(&mut dataset.manifest);
+    let flag = lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
+    manifest.reader_feature_flags |= flag;
+    manifest.writer_feature_flags |= flag;
+    install_history(
+        &mut dataset,
+        vec![first, second],
+        vec![first_dest, second_dest],
+    )
+    .await;
+    let entries = dataset.load_indices_by_name("i_idx").await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries[0].metadata.fragment_bitmap.as_deref(),
+        Some(&RoaringBitmap::from_iter([0, 1]))
+    );
+    assert_eq!(
+        entries[0].derived_coverage.fragment_bitmap().as_ref(),
+        Some(&RoaringBitmap::from_iter([10, 11]))
+    );
+    for value in 0..8 {
+        assert_eq!(count(&dataset, value).await, 1);
+    }
+    let saved = entries
+        .into_iter()
+        .map(|entry| entry.metadata)
+        .collect::<Vec<_>>();
+    dataset.drop_index("i_idx").await.unwrap();
+    crate::dataset::index::frag_reuse::cleanup_frag_reuse_index(&mut dataset)
+        .await
+        .unwrap();
+    dataset
+        .commit_existing_index_segments("i_idx", "i", saved)
+        .await
+        .unwrap();
+    for value in 0..8 {
+        assert_eq!(count(&dataset, value).await, 1);
+    }
+    let entries = dataset.load_indices_by_name("i_idx").await.unwrap();
+    assert!(
+        entries.is_empty()
+            || entries.iter().all(|entry| entry
+                .derived_coverage
+                .fragment_bitmap()
+                .as_ref()
+                .is_some_and(|coverage| coverage.is_empty()))
+    );
 }

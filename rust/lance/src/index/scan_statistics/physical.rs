@@ -539,7 +539,7 @@ impl Dataset {
         terms: &[String],
     ) -> Result<Vec<IndexTermStatistics>> {
         let registered = self.table_view().to_table().load_index_metadata().await?;
-        let groups = group_registered_indices(&registered, &[index_name])?;
+        let groups = group_registered_indices(registered.iter(), &[index_name])?;
         let segments = &groups[index_name];
         let context = format!("snapshot {}, index '{index_name}'", self.manifest().version);
         if !segments

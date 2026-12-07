@@ -388,7 +388,7 @@ mod tests {
         )
         .unwrap();
         let stale_index = IndexMetadata {
-            fragment_bitmap: Some(RoaringBitmap::from_iter([0u32, 1])),
+            fragment_bitmap: Some(RoaringBitmap::from_iter([0u32, 1]).into()),
             ..sample_index_metadata("idx")
         };
 

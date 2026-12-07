@@ -240,8 +240,7 @@ impl CacheKey for InferredIndexListingKey<'_> {
     }
 }
 
-/// The complete index listing for commit bookkeeping. Version-zero FRI
-/// coverage is translated, and tagged histories retain their stored provenance.
+/// The complete index listing for commit bookkeeping, retaining stored provenance.
 /// Query-time filters and coverage projections must never seed a commit.
 pub async fn load_all_indices(
     table: &Table,
@@ -257,13 +256,25 @@ pub async fn load_all_indices_from_metadata(
     raw: Arc<Vec<IndexMetadata>>,
     hook: Option<&dyn CommitIndexHook>,
 ) -> Result<Arc<Vec<IndexMetadata>>> {
+    let mut histories = raw
+        .iter()
+        .filter(|index| index.name == FRAG_REUSE_INDEX_NAME);
+    if let Some(first) = histories.next()
+        && (is_tagged(first) || histories.clone().any(is_tagged))
+        && histories.next().is_some()
+    {
+        return Err(Error::corrupt_file_named(
+            "FRI metadata",
+            "tagged history requires a single FRI entry",
+        ));
+    }
     let metadata_key = table.index_metadata_key();
     let key = DerivedIndexListingKey {
         version: metadata_key.version,
         store_identity: metadata_key.store_identity,
         e_tag: metadata_key.e_tag,
     };
-    let mut indices = listing_with_v0_coverage(table, raw, key).await?;
+    let mut indices = raw;
     if let Some(hook) = hook
         && indices
             .iter()
@@ -320,49 +331,8 @@ pub async fn open_v0_frag_reuse_index(
         .await
 }
 
-async fn listing_with_v0_coverage(
-    table: &Table,
-    raw: Arc<Vec<IndexMetadata>>,
-    key: DerivedIndexListingKey<'_>,
-) -> Result<Arc<Vec<IndexMetadata>>> {
-    let mut entries = raw
-        .iter()
-        .filter(|index| index.name == FRAG_REUSE_INDEX_NAME);
-    let Some(fri) = entries.next() else {
-        return Ok(raw);
-    };
-    if is_tagged(fri) || entries.clone().any(is_tagged) {
-        if entries.next().is_some() {
-            return Err(Error::corrupt_file_named(
-                "FRI metadata",
-                "tagged history requires a single FRI entry",
-            ));
-        }
-        return Ok(raw);
-    }
-    let cache = table.index_listing_cache();
-    if let Some(cache) = &cache
-        && let Some(cached) = cache.get_with_key(&key).await
-    {
-        return Ok(cached);
-    }
-    let history = open_v0_frag_reuse_index(table, fri).await?;
-    let mut remapped = raw.as_ref().clone();
-    for index in &mut remapped {
-        if let Some(bitmap) = &mut index.fragment_bitmap {
-            history.remap_fragment_bitmap(bitmap)?;
-        }
-    }
-    let remapped = Arc::new(remapped);
-    if let Some(cache) = cache {
-        cache.insert_with_key(&key, remapped.clone()).await;
-    }
-    Ok(remapped)
-}
-
 /// Metadata-only operations can publish the original entries when no user
-/// index implementation is present. Coverage-sensitive operations still use
-/// the version-zero FRI projection.
+/// index implementation is present. Stored coverage remains unchanged.
 pub(super) async fn load_attempt_indices(
     table: &Table,
     operation: &Operation,
@@ -475,7 +445,7 @@ mod tests {
                 .index_cache()
                 .insert_with_key(&key, Arc::new(Vec::new()))
                 .await;
-            listing_with_v0_coverage(&table, raw.clone(), key)
+            load_all_indices_from_metadata(&table, raw.clone(), None)
                 .await
                 .unwrap()
         } else {
@@ -485,7 +455,7 @@ mod tests {
                 .await;
             table.load_index_metadata().await.unwrap()
         };
-        assert_eq!(actual.len(), raw.len());
+        assert_eq!(actual, raw);
         assert!(
             actual
                 .iter()

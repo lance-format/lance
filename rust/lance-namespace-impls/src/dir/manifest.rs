@@ -1555,7 +1555,7 @@ impl ManifestNamespace {
             covering_fields: vec![],
             name: trained_index.index_name.to_string(),
             dataset_version,
-            fragment_bitmap: Some(fragment_bitmap.clone()),
+            fragment_bitmap: Some(fragment_bitmap.clone().into()),
             index_details: Some(Arc::new(trained_index.created_index.index_details)),
             index_version: trained_index.created_index.index_version as i32,
             created_at: None,
@@ -5528,14 +5528,21 @@ mod tests {
         let indices = dataset_guard.load_indices().await.unwrap();
         let names = indices
             .iter()
-            .map(|index| index.name.as_str())
+            .map(|index| index.metadata.name.as_str())
             .collect::<HashSet<_>>();
         assert!(names.contains(OBJECT_ID_INDEX_NAME));
         assert!(names.contains(OBJECT_TYPE_INDEX_NAME));
         assert!(names.contains(BASE_OBJECTS_INDEX_NAME));
         for index in indices.iter() {
-            assert_eq!(index.dataset_version, dataset_version);
-            assert!(!index.fragment_bitmap.as_ref().unwrap().is_empty());
+            assert_eq!(index.metadata.dataset_version, dataset_version);
+            assert!(
+                !index
+                    .derived_coverage
+                    .fragment_bitmap()
+                    .as_ref()
+                    .unwrap()
+                    .is_empty()
+            );
         }
     }
 
@@ -5575,13 +5582,13 @@ mod tests {
         let indices = dataset_guard.load_indices().await.unwrap();
         let names = indices
             .iter()
-            .map(|index| index.name.as_str())
+            .map(|index| index.metadata.name.as_str())
             .collect::<HashSet<_>>();
         assert!(names.contains(OBJECT_ID_INDEX_NAME));
         assert!(names.contains(OBJECT_TYPE_INDEX_NAME));
         assert!(names.contains(BASE_OBJECTS_INDEX_NAME));
         for index in indices.iter() {
-            assert_eq!(index.dataset_version, dataset_version);
+            assert_eq!(index.metadata.dataset_version, dataset_version);
         }
     }
 

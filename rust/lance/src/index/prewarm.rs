@@ -54,7 +54,7 @@ impl Dataset {
                     )));
                 }
                 let visible = listing.indices.iter()
-                    .filter(|segment| segment.name == name)
+                    .filter(|segment| segment.metadata.name == name)
                     .cloned()
                     .collect::<Vec<_>>();
                 // Coverage can hide a segment even after successful derivation.
@@ -69,7 +69,10 @@ impl Dataset {
         if indices.is_empty() {
             return Err(Error::index_not_found(format!("name={name}")));
         }
-        if !indices.iter().all(segment_has_vector_details) {
+        if !indices
+            .iter()
+            .all(|entry| segment_has_vector_details(&entry.metadata))
+        {
             return self.prewarm_index(name).await;
         }
         let version = self.version_id();
@@ -84,7 +87,7 @@ impl Dataset {
                 opened.push(
                     self.open_vector_index_from_metadata_with_purpose(
                         name,
-                        segment,
+                        &segment.metadata,
                         &NoOpMetricsCollector,
                         OpenPurpose::Query,
                     )
@@ -301,11 +304,12 @@ fn prewarm_options_fields(options: Option<&PrewarmOptions>) -> (&'static str, bo
 pub(super) async fn prewarm_index_segments_by_metadata(
     dataset: &Dataset,
     name: &str,
-    indices: Vec<IndexMetadata>,
+    indices: Vec<crate::index::IndexEntry>,
     options: Option<&PrewarmOptions>,
     available_segment_count: usize,
     requested_segment_count: Option<usize>,
 ) -> Result<FtsPrewarmResult> {
+    let indices: Vec<_> = indices.into_iter().map(|entry| entry.metadata).collect();
     let request_started = Instant::now();
     let selected_segment_count = indices.len();
     let selected_size_bytes = total_index_segment_size_bytes(&indices);
@@ -462,9 +466,9 @@ pub(super) async fn prewarm_index_segments_by_metadata(
 
 pub(super) fn filter_index_segments_by_ids(
     name: &str,
-    indices: Vec<IndexMetadata>,
+    indices: Vec<crate::index::IndexEntry>,
     segment_ids: &[Uuid],
-) -> Result<Vec<IndexMetadata>> {
+) -> Result<Vec<crate::index::IndexEntry>> {
     if segment_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -474,8 +478,8 @@ pub(super) fn filter_index_segments_by_ids(
     let filtered = indices
         .into_iter()
         .filter(|index_meta| {
-            if requested.contains(&index_meta.uuid) {
-                matched.insert(index_meta.uuid);
+            if requested.contains(&index_meta.metadata.uuid) {
+                matched.insert(index_meta.metadata.uuid);
                 true
             } else {
                 false

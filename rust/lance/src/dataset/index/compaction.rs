@@ -90,9 +90,10 @@ pub async fn vector_segment_merge_groups_for_compaction<'a>(
 
 /// Connect source segments only when a completed rewrite consumes fragments
 /// from both. Bitmap intersections keep this independent of dataset row count.
-pub(super) fn rewrite_connected_segments<'a>(
+pub(super) fn rewrite_connected_segments<'a, 'coverage>(
     segments: &[&'a IndexMetadata],
     rewrite_groups: &[RewriteGroup],
+    coverage: impl Fn(&IndexMetadata) -> Option<&'coverage RoaringBitmap>,
 ) -> Vec<Vec<&'a IndexMetadata>> {
     let mut components = segments
         .iter()
@@ -108,10 +109,7 @@ pub(super) fn rewrite_connected_segments<'a>(
         let mut separate = Vec::with_capacity(components.len());
         for component in components {
             if component.iter().any(|segment| {
-                segment
-                    .fragment_bitmap
-                    .as_ref()
-                    .is_some_and(|coverage| !coverage.is_disjoint(&fragments))
+                coverage(segment).is_some_and(|coverage| !coverage.is_disjoint(&fragments))
             }) {
                 connected.extend(component);
             } else {

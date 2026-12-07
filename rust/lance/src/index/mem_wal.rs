@@ -282,10 +282,10 @@ mod tests {
             .await
             .unwrap()
             .iter()
-            .find(|idx| idx.name == MEM_WAL_INDEX_NAME)
+            .find(|idx| idx.metadata.name == MEM_WAL_INDEX_NAME)
             .unwrap()
             .clone();
-        let details = load_mem_wal_index_details(mem_wal_idx).unwrap();
+        let details = load_mem_wal_index_details(mem_wal_idx.metadata).unwrap();
         assert_eq!(details.compacted_sstables.len(), 2);
     }
 
@@ -341,10 +341,10 @@ mod tests {
             .await
             .unwrap()
             .iter()
-            .find(|idx| idx.name == MEM_WAL_INDEX_NAME)
+            .find(|idx| idx.metadata.name == MEM_WAL_INDEX_NAME)
             .unwrap()
             .clone();
-        let details = load_mem_wal_index_details(mem_wal_idx).unwrap();
+        let details = load_mem_wal_index_details(mem_wal_idx.metadata).unwrap();
         assert_eq!(details.compacted_sstables.len(), 1);
         assert_eq!(details.compacted_sstables[0].shard_id, shard);
         assert_eq!(details.compacted_sstables[0].generation, 10);
@@ -420,7 +420,9 @@ mod tests {
             fields: vec![0],
             covering_fields: vec![],
             dataset_version: 1,
-            fragment_bitmap: Some(roaring::RoaringBitmap::from_iter(fragments.iter().copied())),
+            fragment_bitmap: Some(
+                (roaring::RoaringBitmap::from_iter(fragments.iter().copied())).into(),
+            ),
             index_details: None,
             index_version: 0,
             created_at: None,
@@ -437,10 +439,10 @@ mod tests {
             .await
             .unwrap()
             .iter()
-            .find(|idx| idx.name == MEM_WAL_INDEX_NAME)
+            .find(|idx| idx.metadata.name == MEM_WAL_INDEX_NAME)
             .unwrap()
             .clone();
-        load_mem_wal_index_details(meta)
+        load_mem_wal_index_details(meta.metadata)
             .unwrap()
             .index_catchup
             .into_iter()
@@ -699,14 +701,14 @@ mod tests {
             .await
             .unwrap()
             .iter()
-            .find(|idx| idx.name == MEM_WAL_INDEX_NAME)
+            .find(|idx| idx.metadata.name == MEM_WAL_INDEX_NAME)
             .unwrap()
             .clone();
         let txn = Transaction::new(
             dataset.manifest.version,
             Operation::CreateIndex {
                 new_indices: vec![],
-                removed_indices: vec![mem_wal],
+                removed_indices: vec![mem_wal.metadata],
             },
             None,
         );
@@ -814,14 +816,14 @@ mod tests {
             .await
             .unwrap()
             .iter()
-            .find(|idx| idx.name == MEM_WAL_INDEX_NAME)
+            .find(|idx| idx.metadata.name == MEM_WAL_INDEX_NAME)
             .unwrap()
             .clone();
         let txn = Transaction::new(
             dataset.manifest.version,
             Operation::CreateIndex {
                 new_indices: vec![],
-                removed_indices: vec![old_mem_wal],
+                removed_indices: vec![old_mem_wal.metadata],
             },
             None,
         );
@@ -1206,9 +1208,10 @@ mod tests {
                 .await
                 .unwrap()
                 .iter()
-                .find(|idx| idx.name == MEM_WAL_INDEX_NAME)
+                .find(|idx| idx.metadata.name == MEM_WAL_INDEX_NAME)
                 .unwrap()
-                .clone(),
+                .clone()
+                .metadata,
         )
         .unwrap();
         assert_eq!(
@@ -1276,10 +1279,10 @@ mod tests {
             .await
             .unwrap()
             .iter()
-            .find(|i| i.name == MEM_WAL_INDEX_NAME)
+            .find(|i| i.metadata.name == MEM_WAL_INDEX_NAME)
             .unwrap()
             .clone();
-        assert!(mem_wal.fragment_bitmap.is_none());
+        assert!(mem_wal.derived_coverage.fragment_bitmap().is_none());
 
         // describe_indices describes the bitmap-less __mem_wal alongside the
         // real index instead of erroring.
@@ -1345,7 +1348,7 @@ mod tests {
             dataset.manifest.version,
             Operation::CreateIndex {
                 new_indices: vec![],
-                removed_indices: vec![mem_wal],
+                removed_indices: vec![mem_wal.metadata],
             },
             None,
         );

@@ -269,11 +269,11 @@ async fn optimize_into_one_segment(
     let committed = dataset.load_indices_by_name(name).await.unwrap();
     assert_eq!(committed.len(), 1, "{committed:?}");
     assert_eq!(
-        committed[0].fragment_bitmap,
+        committed[0].derived_coverage.fragment_bitmap().clone(),
         Some(fragments.iter().copied().collect())
     );
-    assert_eq!(committed[0].dataset_version, built_from);
-    committed[0].clone()
+    assert_eq!(committed[0].metadata.dataset_version, built_from);
+    committed[0].clone().metadata
 }
 
 /// One segment and nothing unindexed: another optimize leaves `segment` as it is.
@@ -287,9 +287,15 @@ async fn assert_optimize_is_noop(
     assert_eq!(dataset.manifest.version, steady_version);
     let again = dataset.load_indices_by_name(&segment.name).await.unwrap();
     assert_eq!(again.len(), 1);
-    assert_eq!(again[0].uuid, segment.uuid);
-    assert_eq!(again[0].dataset_version, segment.dataset_version);
-    assert_eq!(again[0].fragment_bitmap, segment.fragment_bitmap);
+    assert_eq!(again[0].metadata.uuid, segment.uuid);
+    assert_eq!(again[0].metadata.dataset_version, segment.dataset_version);
+    assert_eq!(
+        again[0].derived_coverage.fragment_bitmap().clone(),
+        segment
+            .fragment_bitmap
+            .clone()
+            .map(|coverage| coverage.into_bitmap())
+    );
 }
 
 /// Rows the index files themselves hold for `query`, before the scanner applies coverage or
@@ -716,10 +722,14 @@ async fn test_selected_scalar_segments_use_their_own_overlay_watermarks(
         .unwrap();
     let segments = dataset.load_indices_by_name("age_idx").await.unwrap();
     assert_eq!(segments.len(), 2);
-    assert_ne!(segments[0].dataset_version, segments[1].dataset_version);
+    assert_ne!(
+        segments[0].metadata.dataset_version,
+        segments[1].metadata.dataset_version
+    );
     for segment in &segments {
         let fragment = segment
-            .fragment_bitmap
+            .derived_coverage
+            .fragment_bitmap()
             .as_ref()
             .unwrap()
             .iter()
@@ -732,7 +742,7 @@ async fn test_selected_scalar_segments_use_their_own_overlay_watermarks(
                     .count_indexed_rows(
                         "age_idx",
                         &format!("age = {value}"),
-                        Some(&[segment.uuid]),
+                        Some(&[segment.metadata.uuid]),
                         Some(&[fragment])
                     )
                     .await
@@ -1607,14 +1617,14 @@ async fn test_vector_overlay_fragment_search(
     let metadata = dataset.load_indices().await.unwrap();
     let index = metadata
         .iter()
-        .find(|index| index.fields == vec![1])
+        .find(|index| index.metadata.fields == vec![1])
         .unwrap();
     for fragment in dataset.fragments().iter().filter(|f| f.id < 2) {
         assert!(
             fragment
                 .overlays
                 .iter()
-                .all(|overlay| overlay.committed_version > index.dataset_version)
+                .all(|overlay| overlay.committed_version > index.metadata.dataset_version)
         );
     }
     if mode == "compact" {
@@ -1639,9 +1649,10 @@ async fn test_vector_overlay_fragment_search(
         assert!(
             indices
                 .iter()
-                .filter(|index| index.fields == vec![1])
+                .filter(|index| index.metadata.fields == vec![1])
                 .all(|index| !index
-                    .fragment_bitmap
+                    .derived_coverage
+                    .fragment_bitmap()
                     .as_ref()
                     .unwrap()
                     .contains(compacted.id as u32))
@@ -1681,8 +1692,8 @@ async fn test_vector_overlay_fragment_search(
         .await
         .unwrap()
         .iter()
-        .filter(|index| index.fields == vec![1])
-        .map(|index| index.uuid)
+        .filter(|index| index.metadata.fields == vec![1])
+        .map(|index| index.metadata.uuid)
         .collect();
     scan.with_index_segments(index_ids).unwrap();
     let key: ArrayRef = if mode == "batch" {
@@ -1994,7 +2005,8 @@ async fn test_nested_dependency_row_rewrite(
     // claim the new fragment without a remap, the same as BTree/Bitmap.
     assert!(
         !indices[0]
-            .fragment_bitmap
+            .derived_coverage
+            .fragment_bitmap()
             .as_ref()
             .unwrap()
             .contains(newest)
@@ -2399,7 +2411,10 @@ async fn test_remapping_merge_rescans_overlay_on_tagged_compaction_destination(
     let source = stored.iter().find(|index| index.name == "age_idx").unwrap();
     assert_eq!(source.fragment_bitmap, Some([0, 1].into_iter().collect()));
     assert_eq!(
-        dataset.load_indices_by_name("age_idx").await.unwrap()[0].fragment_bitmap,
+        dataset.load_indices_by_name("age_idx").await.unwrap()[0]
+            .derived_coverage
+            .fragment_bitmap()
+            .clone(),
         Some([destination_id].into_iter().collect())
     );
 
@@ -2712,7 +2727,7 @@ async fn test_label_list_bounded_merge_with_overlays(
     }
     assert_eq!(
         result.segment.fragment_bitmap,
-        Some(RoaringBitmap::from_iter(0..4))
+        Some(Into::into(RoaringBitmap::from_iter(0..4)))
     );
     commit_optimize_indices(&mut dataset, vec![result], &options)
         .await
@@ -2746,7 +2761,7 @@ async fn test_remapping_merge_leaves_unselected_stale_segment_alone() {
     // Segments commit in fragment order: `merge(1)` selects fragment 1's, fragment 0's stays.
     let untouched = dataset.load_indices_by_name("age_idx").await.unwrap()[0].clone();
     assert_eq!(
-        untouched.fragment_bitmap,
+        untouched.derived_coverage.fragment_bitmap().clone(),
         Some(RoaringBitmap::from_iter([0u32]))
     );
 
@@ -2763,17 +2778,20 @@ async fn test_remapping_merge_leaves_unselected_stale_segment_alone() {
     assert_eq!(after.len(), 2);
     let kept = after
         .iter()
-        .find(|segment| segment.uuid == untouched.uuid)
+        .find(|segment| segment.metadata.uuid == untouched.metadata.uuid)
         .expect("the unselected segment survives untouched");
-    assert_eq!(kept.dataset_version, source_version);
-    assert_eq!(kept.fragment_bitmap, untouched.fragment_bitmap);
+    assert_eq!(kept.metadata.dataset_version, source_version);
+    assert_eq!(
+        kept.derived_coverage.fragment_bitmap().clone(),
+        untouched.derived_coverage.fragment_bitmap().clone()
+    );
     let merged = after
         .iter()
-        .find(|segment| segment.uuid != untouched.uuid)
+        .find(|segment| segment.metadata.uuid != untouched.metadata.uuid)
         .unwrap();
-    assert_eq!(merged.dataset_version, built_from);
+    assert_eq!(merged.metadata.dataset_version, built_from);
     assert_eq!(
-        merged.fragment_bitmap,
+        merged.derived_coverage.fragment_bitmap().clone(),
         Some(RoaringBitmap::from_iter([1u32, 2])),
         "no fragment is covered twice: {after:?}"
     );
@@ -2946,8 +2964,9 @@ async fn test_ngram_remap_excludes_newer_overlay_fragments() {
         )
         .await
         .unwrap();
-    let source_version =
-        dataset.load_indices_by_name("text_ngram").await.unwrap()[0].dataset_version;
+    let source_version = dataset.load_indices_by_name("text_ngram").await.unwrap()[0]
+        .metadata
+        .dataset_version;
 
     compact_files(
         &mut dataset,
@@ -2977,10 +2996,11 @@ async fn test_ngram_remap_excludes_newer_overlay_fragments() {
 
     let committed = dataset.load_indices_by_name("text_ngram").await.unwrap();
     assert_eq!(committed.len(), 1);
-    assert!(committed[0].dataset_version > source_version);
+    assert!(committed[0].metadata.dataset_version > source_version);
     assert!(
         !committed[0]
-            .fragment_bitmap
+            .derived_coverage
+            .fragment_bitmap()
             .as_ref()
             .unwrap()
             .contains(compacted_fragment_id as u32)
@@ -4887,7 +4907,7 @@ async fn test_optimize_preserves_scalar_overlay_masking(
     assert_eq!(ids_matching(&dataset, "age = 10").await, Vec::<i32>::new());
     assert_eq!(ids_matching(&dataset, "age = 999").await, vec![1]);
 
-    assert_optimize_is_noop(&mut dataset, &OptimizeOptions::merge(1), &source).await;
+    assert_optimize_is_noop(&mut dataset, &OptimizeOptions::merge(1), &source.metadata).await;
     assert_eq!(ids_matching(&dataset, "age = 10").await, Vec::<i32>::new());
     assert_eq!(ids_matching(&dataset, "age = 999").await, vec![1]);
 
@@ -4945,16 +4965,16 @@ async fn test_optimize_preserves_scalar_overlay_masking(
     let merged = dataset.load_indices_by_name("age_idx").await.unwrap();
     assert_eq!(merged.len(), 1);
     assert_eq!(
-        merged[0].fragment_bitmap,
+        merged[0].derived_coverage.fragment_bitmap().clone(),
         Some(RoaringBitmap::from_iter([0u32, 1, 2]))
     );
     if index_type == IndexType::ZoneMap {
         assert_eq!(
-            merged[0].dataset_version, source.dataset_version,
+            merged[0].metadata.dataset_version, source.metadata.dataset_version,
             "a type that cannot remap keeps the oldest source's stamp"
         );
     } else {
-        assert_eq!(merged[0].dataset_version, built_from);
+        assert_eq!(merged[0].metadata.dataset_version, built_from);
         assert_eq!(age_hits(&dataset, 999).await, 1);
         assert_eq!(age_hits(&dataset, 10).await, 0);
     }
@@ -5295,7 +5315,9 @@ async fn test_minhash_overlay_rows_are_rescored_unless_fast_search(
         1
     );
 
-    let source_version = dataset.load_indices_by_name(index_name).await.unwrap()[0].dataset_version;
+    let source_version = dataset.load_indices_by_name(index_name).await.unwrap()[0]
+        .metadata
+        .dataset_version;
     let dataset = commit_overlay(
         dataset,
         "minhash_row_level",
@@ -5390,7 +5412,7 @@ async fn test_minhash_overlay_rows_are_rescored_unless_fast_search(
     let merged = dataset.load_indices_by_name(index_name).await.unwrap();
     assert_eq!(merged.len(), 1);
     assert_eq!(
-        merged[0].dataset_version,
+        merged[0].metadata.dataset_version,
         if single_task {
             plan.read_version
         } else {

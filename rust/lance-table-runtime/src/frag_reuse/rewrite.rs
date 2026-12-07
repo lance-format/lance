@@ -494,7 +494,11 @@ pub async fn build_frag_reuse_rewrite_entry(
             }
             (
                 load_raw_frag_reuse_content(dataset, entry).await?,
-                entry.fragment_bitmap.clone().unwrap_or_default(),
+                entry
+                    .fragment_bitmap
+                    .clone()
+                    .unwrap_or_default()
+                    .into_bitmap(),
                 Some(entry.dataset_version),
             )
         }

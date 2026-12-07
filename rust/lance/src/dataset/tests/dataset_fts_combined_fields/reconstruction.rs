@@ -590,7 +590,7 @@ async fn bm25f_scoped_prescored_opens_only_overlapping_segments(
         assert_eq!(segs.len(), 2, "expected two segments per column");
         for seg in segs {
             let idx = dataset
-                .open_generic_index(col, &seg.uuid, &NoOpMetricsCollector)
+                .open_generic_index(col, &seg.metadata.uuid, &NoOpMetricsCollector)
                 .await
                 .unwrap();
             let inv = idx.as_any().downcast_ref::<InvertedIndex>().unwrap();
@@ -806,7 +806,7 @@ async fn bm25f_flat_prescored_streams_without_opening_index_segments() {
             let idx = crate::index::loading::DatasetIndexInternalExt::open_generic_index(
                 dataset.as_ref(),
                 col,
-                &seg.uuid,
+                &seg.metadata.uuid,
                 &lance_index::metrics::NoOpMetricsCollector,
             )
             .await

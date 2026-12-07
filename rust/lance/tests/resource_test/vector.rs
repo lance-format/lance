@@ -193,7 +193,7 @@ async fn test_ivf_split_reshuffle_memory_stays_bounded() {
 
     let indices = dataset.load_indices_by_name("idx").await.unwrap();
     let index = dataset
-        .open_vector_index("vec", &indices[0].uuid, &NoOpMetricsCollector)
+        .open_vector_index("vec", &indices[0].metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     assert!(

@@ -15,6 +15,7 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::index::IndexEntry;
 use async_trait::async_trait;
 use futures::FutureExt;
 use futures::StreamExt;
@@ -24,7 +25,6 @@ use futures::stream;
 use lance_core::utils::tokio::spawn_cpu;
 use lance_select::{PreparedRowAddrMask, RowAddrMask, RowAddrTreeMap, RowSetOps};
 use lance_table::format::Fragment;
-use lance_table::format::IndexMetadata;
 use roaring::RoaringBitmap;
 use tokio::join;
 use tracing::Instrument;
@@ -266,7 +266,7 @@ impl DatasetPreFilter {
 
     pub fn new(
         dataset: Arc<Dataset>,
-        indices: &[IndexMetadata],
+        indices: &[IndexEntry],
         filter: Option<Box<dyn FilterLoader>>,
     ) -> Self {
         let filter = filter.map(|filter| filter.load().in_current_span().boxed());
@@ -275,7 +275,7 @@ impl DatasetPreFilter {
 
     pub(crate) fn new_with_filter_future(
         dataset: Arc<Dataset>,
-        indices: &[IndexMetadata],
+        indices: &[IndexEntry],
         filter: Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>>,
     ) -> Self {
         Self::new_with_filter_future_in_domain(dataset, indices, filter, false)
@@ -300,19 +300,21 @@ impl DatasetPreFilter {
     /// mask, which is exactly what its own stored values already are.
     pub(crate) fn new_with_filter_future_in_domain(
         dataset: Arc<Dataset>,
-        indices: &[IndexMetadata],
+        indices: &[IndexEntry],
         filter: Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>>,
         force_address_domain: bool,
     ) -> Self {
         let mut fragments = RoaringBitmap::new();
-        let all_have_bitmaps = indices.iter().all(|idx| idx.fragment_bitmap.is_some());
+        let all_have_bitmaps = indices
+            .iter()
+            .all(|idx| idx.derived_coverage.fragment_bitmap().is_some());
         if !all_have_bitmaps {
             if let Some(max_fragment_id) = dataset.manifest.max_fragment_id() {
                 fragments.insert_range(0..=max_fragment_id as u32);
             }
         } else {
             indices.iter().for_each(|idx| {
-                fragments |= idx.fragment_bitmap.as_ref().unwrap();
+                fragments |= idx.derived_coverage.fragment_bitmap().as_ref().unwrap();
             });
         }
         let deleted_ids = if all_have_bitmaps {
@@ -863,6 +865,7 @@ impl PreFilter for DatasetPreFilter {
 mod test {
     use lance_core::utils::address::RowAddress;
     use lance_select::RowSetOps;
+    use lance_table::format::IndexMetadata;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -1409,7 +1412,11 @@ mod test {
             clustering_id: None,
             metadata: Default::default(),
         };
-        let prefilter = DatasetPreFilter::new(Arc::new(dataset), &[index], None);
+        let prefilter = DatasetPreFilter::new(
+            Arc::new(dataset),
+            &[crate::utils::test::index_entry(index)],
+            None,
+        );
 
         prefilter.wait_for_ready().await.unwrap();
 

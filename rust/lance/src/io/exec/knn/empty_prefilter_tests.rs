@@ -324,7 +324,7 @@ async fn warp_request_planner_empty_prefilter_accounting() {
         .create_index(&["vector"], IndexType::Vector, None, &params, true)
         .await
         .unwrap();
-    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
 
     let open_planned = || {
         let uri = dir.as_str().to_owned();
@@ -466,7 +466,7 @@ async fn hnsw_streaming_pending_empty_filter_counts_all_completed_probes() {
         .create_index(&["vector"], IndexType::Vector, None, &params, true)
         .await
         .unwrap();
-    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
 
     let gate = Arc::new(GatedIndexReads::new());
     let ds = DatasetBuilder::from_uri(dir.as_str())
@@ -738,7 +738,7 @@ async fn initial_search_ready_empty_validates_inputs_on_both_branches() {
         .create_index(&["vector"], IndexType::Vector, None, &params, true)
         .await
         .unwrap();
-    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
     let index = dataset
         .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
         .await
@@ -828,7 +828,7 @@ async fn branch2_ready_empty_ivf_rq_zero_io() {
         .create_index(&["vector"], IndexType::Vector, None, &params, true)
         .await
         .unwrap();
-    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
 
     for (parallelism, q_refine) in [(2, None), (1, Some(2))] {
         let cold = DatasetBuilder::from_uri(dir.as_str())
@@ -1019,7 +1019,7 @@ async fn resident_rabit_direct_empty_prefilter_reports_zero_partitions_searched(
         .create_index(&["vector"], IndexType::Vector, None, &params, true)
         .await
         .unwrap();
-    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
 
     let ds = DatasetBuilder::from_uri(dir.as_str())
         .with_read_params(ReadParams {
@@ -1327,7 +1327,7 @@ async fn parallel_branch2_plane_cache_oob_preserves_invalid_input_variant() {
         .create_index(&["vector"], IndexType::Vector, None, &params, true)
         .await
         .unwrap();
-    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
 
     let ds = DatasetBuilder::from_uri(dir.as_str())
         .with_read_params(ReadParams {

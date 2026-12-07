@@ -10,6 +10,7 @@
 
 use std::sync::Arc;
 
+use crate::index::IndexEntry;
 use arrow::compute::cast;
 use arrow_array::{
     Array, ArrayRef, FixedSizeListArray, Float32Array, RecordBatch, UInt64Array, cast::AsArray,
@@ -43,7 +44,6 @@ use lance_index::vector::warp::{
 use lance_index::vector::{ApproxMode, PreparedPartitionRows, Query, VectorIndex};
 use lance_linalg::distance::{DistanceType, dot_f32};
 use lance_select::RowAddrMask;
-use lance_table::format::IndexMetadata;
 use uuid::Uuid;
 
 use super::adaptive_probe::interpolate_budget;
@@ -59,7 +59,7 @@ use crate::{Error, Result};
 /// WARPselect output for one index segment.
 #[derive(Debug)]
 pub struct SegmentSelection {
-    pub metadata: IndexMetadata,
+    pub metadata: IndexEntry,
     pub index: Arc<dyn VectorIndex>,
     /// `Γ[i][k] = <c_k, q_i>` for query token `i` and partition `k`.
     pub centroid_similarities: Vec<Vec<f32>>,
@@ -169,7 +169,7 @@ impl WarpParams {
 pub async fn warp_select(
     dataset: &Dataset,
     column: &str,
-    segments: &[IndexMetadata],
+    segments: &[IndexEntry],
     query_tokens: &dyn Array,
     dim: usize,
     params: WarpParams,
@@ -230,16 +230,14 @@ pub async fn warp_select(
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let indices = try_join_all(
-        segments
-            .iter()
-            .map(|segment| dataset.open_vector_index_for_query(column, &segment.uuid, metrics)),
-    )
+    let indices = try_join_all(segments.iter().map(|segment| {
+        dataset.open_vector_index_for_query(column, &segment.metadata.uuid, metrics)
+    }))
     .await?;
     // Each segment's centroids, cast to f32 once, and their squared norms.
     let centroids = try_join_all(indices.iter().zip(segments).map(|(index, metadata)| {
         let centroids = index.ivf_model().centroids_array().cloned();
-        let uuid = metadata.uuid;
+        let uuid = metadata.metadata.uuid;
         let column = column.to_string();
         spawn_cpu(move || {
             let centroids = centroids.ok_or_else(|| {
@@ -402,7 +400,9 @@ pub async fn warp_score(
     let conversions = selection
         .segments
         .iter()
-        .map(|segment| cosine_similarity_conversion(segment.index.as_ref(), segment.metadata.uuid))
+        .map(|segment| {
+            cosine_similarity_conversion(segment.index.as_ref(), segment.metadata.metadata.uuid)
+        })
         .collect::<Result<Vec<_>>>()?;
 
     let mut probes = selection
@@ -919,13 +919,13 @@ fn cosine_similarity_conversion(index: &dyn VectorIndex, uuid: Uuid) -> Result<f
 pub async fn warp_supports_segments(
     dataset: &Dataset,
     column: &str,
-    segments: &[IndexMetadata],
+    segments: &[IndexEntry],
 ) -> Result<bool> {
     for segment in segments {
         let index = dataset
-            .open_vector_index(column, &segment.uuid, &NoOpMetricsCollector)
+            .open_vector_index(column, &segment.metadata.uuid, &NoOpMetricsCollector)
             .await?;
-        match cosine_similarity_conversion(index.as_ref(), segment.uuid) {
+        match cosine_similarity_conversion(index.as_ref(), segment.metadata.uuid) {
             Ok(_) => {}
             Err(Error::NotSupported { .. }) => return Ok(false),
             Err(err) => return Err(err),
@@ -944,7 +944,7 @@ pub async fn warp_supports_segments(
 #[derive(Debug)]
 pub struct WarpExec {
     dataset: Arc<Dataset>,
-    indices: Vec<IndexMetadata>,
+    indices: Vec<IndexEntry>,
     /// The multivector query; `key` holds the query tokens concatenated.
     query: Query,
     dim: usize,
@@ -962,7 +962,7 @@ impl WarpExec {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         dataset: Arc<Dataset>,
-        indices: Vec<IndexMetadata>,
+        indices: Vec<IndexEntry>,
         query: Query,
         dim: usize,
         params: WarpParams,
@@ -1482,7 +1482,7 @@ mod tests {
     async fn two_segment_dataset(
         params: &VectorIndexParams,
         rng: &mut StdRng,
-    ) -> (Dataset, Vec<IndexMetadata>) {
+    ) -> (Dataset, Vec<IndexEntry>) {
         let mut dataset = write(None, multivector_batch(0, 300, rng)).await.unwrap();
         dataset
             .create_index(&["vector"], IndexType::Vector, None, params, true)
@@ -1815,9 +1815,11 @@ mod tests {
                 prefilter_for_segment(dataset.clone(), &segment.metadata, pre_filter.clone())
                     .await
                     .unwrap();
-            let to_similarity =
-                cosine_similarity_conversion(segment.index.as_ref(), segment.metadata.uuid)
-                    .unwrap();
+            let to_similarity = cosine_similarity_conversion(
+                segment.index.as_ref(),
+                segment.metadata.metadata.uuid,
+            )
+            .unwrap();
             for (token, partitions) in segment.probed_partitions.iter().enumerate() {
                 for &partition in partitions {
                     let partition = partition as usize;

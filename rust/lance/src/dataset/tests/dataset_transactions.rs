@@ -706,7 +706,14 @@ async fn test_inline_transaction() {
     let (mut manifest, indices) = tx
         .build_manifest(
             Some(ds.manifest.as_ref()),
-            ds.load_indices().await.unwrap().as_ref().clone(),
+            ds.load_indices()
+                .await
+                .unwrap()
+                .as_ref()
+                .clone()
+                .into_iter()
+                .map(|entry| entry.metadata)
+                .collect(),
             &tx_file,
             &build_config,
         )
@@ -3026,7 +3033,7 @@ async fn test_create_index_commits_independent_covering_fields(
         fields: vec![0, 1],
         covering_fields: covering_fields.clone(),
         dataset_version: dataset.manifest.version,
-        fragment_bitmap: Some(RoaringBitmap::from_iter([0u32])),
+        fragment_bitmap: Some((RoaringBitmap::from_iter([0u32])).into()),
         index_details: None,
         index_version: 0,
         created_at: None,
@@ -3066,8 +3073,8 @@ async fn test_create_index_commits_independent_covering_fields(
     assert_eq!(dataset.manifest.writer_feature_flags & covering, covering);
     let reopened = DatasetBuilder::from_uri(uri).load().await.unwrap();
     let stored = reopened.load_indices().await.unwrap();
-    assert_eq!(stored[0].keyed_fields(), [0, 1]);
-    assert_eq!(stored[0].covering_fields, covering_fields);
+    assert_eq!(stored[0].metadata.keyed_fields(), [0, 1]);
+    assert_eq!(stored[0].metadata.covering_fields, covering_fields);
 }
 
 /// A shallow clone copies the index metadata wholesale, `covering_fields`
@@ -3100,7 +3107,7 @@ async fn test_shallow_clone_preserves_the_covering_fence() {
         fields: vec![0, 1],
         covering_fields: vec![1],
         dataset_version: dataset.manifest.version,
-        fragment_bitmap: Some(RoaringBitmap::from_iter([0u32])),
+        fragment_bitmap: Some((RoaringBitmap::from_iter([0u32])).into()),
         index_details: None,
         index_version: 0,
         created_at: None,
@@ -3143,8 +3150,8 @@ async fn test_shallow_clone_preserves_the_covering_fence() {
     assert_eq!(
         cloned_indices
             .iter()
-            .find(|i| i.name == "covered_idx")
-            .map(|i| i.covering_fields.clone()),
+            .find(|i| i.metadata.name == "covered_idx")
+            .map(|i| i.metadata.covering_fields.clone()),
         Some(vec![1]),
         "precondition: the clone carries the covering declaration"
     );
@@ -3280,7 +3287,7 @@ async fn test_covering_commit_fences_the_table_with_a_feature_flag() {
         fields: vec![0, 1],
         covering_fields: vec![1],
         dataset_version: dataset.manifest.version,
-        fragment_bitmap: Some(RoaringBitmap::from_iter([0u32])),
+        fragment_bitmap: Some((RoaringBitmap::from_iter([0u32])).into()),
         index_details: None,
         index_version: 0,
         created_at: None,
@@ -3556,7 +3563,7 @@ mod composite {
             fields: vec![0, 1],
             covering_fields: vec![1],
             dataset_version: dataset.manifest.version,
-            fragment_bitmap: Some(RoaringBitmap::from_iter([0u32, 1])),
+            fragment_bitmap: Some((RoaringBitmap::from_iter([0u32, 1])).into()),
             index_details: None,
             index_version: 0,
             created_at: None,
@@ -6547,7 +6554,13 @@ mod composite {
                 .await
                 .unwrap()
                 .iter()
-                .flat_map(|segment| segment.fragment_bitmap.clone().unwrap_or_default())
+                .flat_map(|segment| {
+                    segment
+                        .derived_coverage
+                        .fragment_bitmap()
+                        .clone()
+                        .unwrap_or_default()
+                })
                 .collect::<RoaringBitmap>();
             assert_eq!(
                 served.contains(destination),
@@ -6696,7 +6709,8 @@ mod composite {
             let served = dataset.load_indices_by_name("a_idx").await.unwrap();
             assert!(
                 served.iter().all(|segment| !segment
-                    .fragment_bitmap
+                    .derived_coverage
+                    .fragment_bitmap()
                     .as_ref()
                     .is_some_and(|bitmap| bitmap.contains(newest_fragment(&dataset)))),
                 "{served:?}"

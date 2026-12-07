@@ -120,7 +120,7 @@ use super::append::{
     append_vector_segment, expects_definition_only, fragment_reuse_affects_segments,
     index_field_path, is_definition_only_segment, merge_indices_with_unindexed_frags,
     partition_dormant_vector_segments, select_scalar_segments_to_optimize,
-    select_segments_to_merge, tagged_segment_coverage,
+    select_segments_to_merge, translated_segment_coverage,
 };
 use super::frag_reuse::{
     MissingCoverageReason, OpenPurpose, SegmentRemappingPlan, segment_coverage_reason,
@@ -302,7 +302,7 @@ fn index_group_has_no_unindexed(dataset: &Dataset, deltas: &[&IndexMetadata]) ->
     let mut indexed = RoaringBitmap::new();
     for idx in deltas {
         if let Some(bitmap) = idx.fragment_bitmap.as_ref() {
-            indexed |= bitmap;
+            indexed |= &**bitmap;
         } else {
             // Pre-0.8 indices have no fragment bitmap; treat as needing optimize.
             return false;
@@ -511,7 +511,10 @@ fn may_hold_stale_postings(dataset: &Dataset, segment: &IndexMetadata) -> bool {
     {
         return false;
     }
-    let Some(covered) = segment.effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+    let Some(covered) = segment
+        .fragment_bitmap
+        .as_deref()
+        .map(|stored| stored & dataset.table_state.fragment_bitmap.as_ref())
     else {
         return false;
     };
@@ -957,8 +960,9 @@ async fn unsplit_index_needs_rewrite(
     {
         return Ok(false);
     }
-    let tagged_coverage = tagged_segment_coverage(dataset, segments, None).await?;
-    let (live, _) = partition_dormant_vector_segments(dataset, segments, tagged_coverage.as_ref());
+    let translated_coverage = translated_segment_coverage(dataset, segments, None).await?;
+    let (live, _) =
+        partition_dormant_vector_segments(dataset, segments, translated_coverage.as_ref());
     if live.is_empty() {
         return Ok(false);
     }
@@ -1120,15 +1124,13 @@ async fn plan_split_scalar_index(
         return Ok(None);
     };
     let selected: Vec<_> = selected.into_iter().cloned().collect();
+    let selected_refs = selected.iter().collect::<Vec<_>>();
+    let translated = translated_segment_coverage(dataset, &selected_refs, None).await?;
     // The single-process merge removes a selected segment whose fragments are
     // all gone along with the rest; the split merge cannot absorb it.
     let dead = selected
         .iter()
-        .filter(|segment| {
-            segment
-                .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
-                .is_some_and(|bitmap| bitmap.is_empty())
-        })
+        .filter(|segment| !has_live_coverage(dataset, segment, translated.as_ref()))
         .map(|segment| segment.uuid)
         .collect();
     let absorbed = absorbable(dataset, name, last, selected).await?;
@@ -1153,7 +1155,8 @@ async fn zonemap_needs_unsplit(
     else {
         return Ok(false);
     };
-    candidates.retain(|segment| has_live_coverage(dataset, segment));
+    let translated = translated_segment_coverage(dataset, &candidates, None).await?;
+    candidates.retain(|segment| has_live_coverage(dataset, segment, translated.as_ref()));
     if candidates.is_empty()
         || split_maintenance_blocker(dataset, candidates.iter().copied())
             .await?
@@ -1183,13 +1186,10 @@ async fn bloomfilter_split_merges(
         return Ok(false);
     }
     let reference = *segments.last().expect("an index has at least one segment");
+    let translated = translated_segment_coverage(dataset, segments, None).await?;
     let absorbed = select_segments_to_merge(dataset, segments, options)
         .into_iter()
-        .filter(|segment| {
-            segment
-                .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
-                .is_some_and(|bitmap| !bitmap.is_empty())
-        })
+        .filter(|segment| has_live_coverage(dataset, segment, translated.as_ref()))
         .collect::<Vec<_>>();
     if absorbed.is_empty() {
         return Ok(true);
@@ -1281,7 +1281,7 @@ async fn train_model_segment(
         fields: segment.fields.clone(),
         covering_fields: Vec::new(),
         dataset_version: dataset.manifest.version,
-        fragment_bitmap: Some(RoaringBitmap::new()),
+        fragment_bitmap: Some((RoaringBitmap::new()).into()),
         index_details: Some(Arc::new(vector_index_details(
             params,
             built.target_partition_size,
@@ -1295,9 +1295,20 @@ async fn train_model_segment(
     })
 }
 
-fn has_live_coverage(dataset: &Dataset, segment: &IndexMetadata) -> bool {
+fn has_live_coverage(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    translated: Option<&HashMap<Uuid, RoaringBitmap>>,
+) -> bool {
+    if let Some(translated) = translated {
+        return translated
+            .get(&segment.uuid)
+            .is_some_and(|bitmap| !bitmap.is_empty());
+    }
     segment
-        .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+        .fragment_bitmap
+        .as_deref()
+        .map(|stored| stored & dataset.table_state.fragment_bitmap.as_ref())
         .is_some_and(|bitmap| !bitmap.is_empty())
 }
 
@@ -1310,7 +1321,9 @@ async fn absorbable(
     reference: &IndexMetadata,
     mut absorbed: Vec<IndexMetadata>,
 ) -> Result<Vec<IndexMetadata>> {
-    absorbed.retain(|segment| has_live_coverage(dataset, segment));
+    let refs = absorbed.iter().collect::<Vec<_>>();
+    let translated = translated_segment_coverage(dataset, &refs, None).await?;
+    absorbed.retain(|segment| has_live_coverage(dataset, segment, translated.as_ref()));
     let reason = if absorbed
         .iter()
         .any(|segment| segment.index_version != reference.index_version)
@@ -1397,7 +1410,9 @@ async fn pack_split_index(
     let mut merge_inputs = Vec::with_capacity(absorbed.len() + fragment_groups.len());
     for segment in absorbed {
         let rows = segment
-            .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+            .fragment_bitmap
+            .as_deref()
+            .map(|stored| stored & dataset.table_state.fragment_bitmap.as_ref())
             .unwrap_or_default()
             .iter()
             .map(|id| rows_by_fragment.get(&id).copied().unwrap_or(0))
@@ -1414,7 +1429,9 @@ async fn pack_split_index(
     // In fragment order, so an output segment covers a contiguous run too.
     merge_inputs.sort_by_cached_key(|(input, _)| match input {
         MergeInput::Absorbed(segment) => segment
-            .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+            .fragment_bitmap
+            .as_deref()
+            .map(|stored| stored & dataset.table_state.fragment_bitmap.as_ref())
             .and_then(|bitmap| bitmap.min()),
         MergeInput::Build(fragments) => fragments.first().copied(),
     });
@@ -1696,7 +1713,9 @@ async fn merge_vector_segments(
             .unwrap_or(dataset.manifest.version),
         // Split plans exclude legacy writers and tagged histories. The writer
         // drops postings from fragments retired at the plan's read version.
-        fragment_bitmap: Some(covered_fragments & dataset.table_state.fragment_bitmap.as_ref()),
+        fragment_bitmap: Some(
+            (covered_fragments & dataset.table_state.fragment_bitmap.as_ref()).into(),
+        ),
         index_details: last.index_details.clone().or_else(|| {
             Some(Arc::new(
                 super::vector::details::vector_index_details_default(),
@@ -1799,6 +1818,15 @@ pub async fn commit_optimize_indices(
             .or_default()
             .push(result.segment);
     }
+    let retained = committed_segments
+        .iter()
+        .filter(|segment| by_name.contains_key(&segment.name) && !replaced.contains(&segment.uuid))
+        .collect::<Vec<_>>();
+    let translated = if retained.is_empty() {
+        None
+    } else {
+        translated_segment_coverage(&planned, &retained, None).await?
+    };
 
     let mut new_indices = Vec::new();
     for (name, mut segments) in by_name {
@@ -1808,8 +1836,14 @@ pub async fn commit_optimize_indices(
             .iter()
             .filter(|segment| segment.name == name && !replaced.contains(&segment.uuid))
         {
-            let effective = old
-                .effective_fragment_bitmap(&planned.table_state.fragment_bitmap)
+            let effective = translated
+                .as_ref()
+                .and_then(|coverage| coverage.get(&old.uuid).cloned())
+                .or_else(|| {
+                    old.fragment_bitmap
+                        .as_deref()
+                        .map(|stored| stored & planned.table_state.fragment_bitmap.as_ref())
+                })
                 .unwrap_or_default();
             if !effective.is_disjoint(&incoming) {
                 return Err(Error::internal(format!(
@@ -2098,14 +2132,20 @@ mod tests {
     }
 
     async fn segments(dataset: &Dataset, name: &str) -> Vec<IndexMetadata> {
-        dataset.load_indices_by_name(name).await.unwrap()
+        dataset
+            .load_indices_by_name(name)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.metadata)
+            .collect()
     }
 
     fn coverage(segments: &[IndexMetadata]) -> RoaringBitmap {
         segments
             .iter()
             .filter_map(|segment| segment.fragment_bitmap.clone())
-            .fold(RoaringBitmap::new(), |acc, bitmap| acc | bitmap)
+            .fold(RoaringBitmap::new(), |acc, bitmap| acc | &*bitmap)
     }
 
     fn task_groups(plan: &OptimizeIndicesPlan) -> Vec<(u32, Vec<u32>)> {
@@ -2201,7 +2241,12 @@ mod tests {
         assert_eq!(
             merged
                 .iter()
-                .map(|result| result.segment.fragment_bitmap.clone().unwrap())
+                .map(|result| result
+                    .segment
+                    .fragment_bitmap
+                    .clone()
+                    .unwrap()
+                    .into_bitmap())
                 .collect::<Vec<_>>(),
             vec![
                 RoaringBitmap::from_iter([2u32, 3]),
@@ -2268,7 +2313,7 @@ mod tests {
         assert_eq!(segments.len(), 1);
         assert!(!old_uuids.contains(&segments[0].uuid));
         assert_eq!(
-            segments[0].fragment_bitmap.as_ref(),
+            segments[0].fragment_bitmap.as_deref(),
             Some(&RoaringBitmap::from_iter([0, 2, 3, 4]))
         );
         // The rows of the retired fragment were filtered out of the merge.
@@ -2305,7 +2350,10 @@ mod tests {
         );
         let model = &plan.tasks[0].reference;
         assert_ne!(model.uuid, original);
-        assert_eq!(model.fragment_bitmap, Some(RoaringBitmap::new()));
+        assert_eq!(
+            model.fragment_bitmap,
+            Some(Into::into(RoaringBitmap::new()))
+        );
         // The model segment carries the trained model only: no rows, no graphs.
         let opened =
             dataset.open_vector_index_from_metadata("vector", model, &NoOpMetricsCollector);
@@ -2697,7 +2745,7 @@ mod tests {
         let updated = segments(&dataset, BLOOM_INDEX).await.pop().unwrap();
         assert_eq!(
             updated.fragment_bitmap,
-            Some(RoaringBitmap::from_iter([2u32]))
+            Some(Into::into(RoaringBitmap::from_iter([2u32])))
         );
         // One zone per fragment, the deleted fragment 3 included.
         let index = dataset
@@ -3363,7 +3411,17 @@ mod tests {
             assert!(old.iter().all(|source| merged[0].uuid != source.uuid));
         }
         assert!(merged.iter().all(|segment| segment.index_version == 1));
-        assert_eq!(coverage(&merged), *dataset.table_state.fragment_bitmap);
+        let mut expected_direct = coverage(&old);
+        expected_direct.insert(dataset.fragments().last().unwrap().id as u32);
+        assert_eq!(coverage(&merged), expected_direct);
+        let derived = dataset
+            .load_indices_by_name(SCALAR_INDEX)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|entry| entry.derived_coverage.fragment_bitmap().clone())
+            .fold(RoaringBitmap::new(), |coverage, bitmap| coverage | bitmap);
+        assert_eq!(derived, *dataset.table_state.fragment_bitmap);
         for predicate in ["value IS NULL", "value >= 3.0"] {
             assert_scalar_query_matches_scan(&dataset, predicate).await;
         }

@@ -4088,10 +4088,14 @@ mod tests {
         );
 
         // Verify the index is a ZoneMap and covers all fragments
-        let index = indices.iter().find(|i| i.name.contains("val")).unwrap();
-        let scalar_index = open_scalar_index(&dataset, "val", index, &NoOpMetricsCollector)
-            .await
+        let index = indices
+            .iter()
+            .find(|i| i.metadata.name.contains("val"))
             .unwrap();
+        let scalar_index =
+            open_scalar_index(&dataset, "val", &index.metadata, &NoOpMetricsCollector)
+                .await
+                .unwrap();
         assert_eq!(
             scalar_index.index_type(),
             IndexType::ZoneMap,
@@ -4292,10 +4296,14 @@ mod tests {
 
         // The merged index knows the exact null rows of both fragments.
         let indices = dataset.load_indices().await.unwrap();
-        let index = indices.iter().find(|i| i.name.contains("vec")).unwrap();
-        let scalar_index = open_scalar_index(&dataset, "vec", index, &NoOpMetricsCollector)
-            .await
+        let index = indices
+            .iter()
+            .find(|i| i.metadata.name.contains("vec"))
             .unwrap();
+        let scalar_index =
+            open_scalar_index(&dataset, "vec", &index.metadata, &NoOpMetricsCollector)
+                .await
+                .unwrap();
         assert_eq!(
             scalar_index.calculate_included_frags().await.unwrap().len(),
             2
@@ -4555,14 +4563,14 @@ mod tests {
         let payload_field = dataset.schema().field_id("payload").unwrap();
         let current = dataset.load_indices().await.unwrap();
         let mut covered = current[0].clone();
-        covered.fields = vec![id_field, payload_field];
-        covered.covering_fields = vec![payload_field];
+        covered.metadata.fields = vec![id_field, payload_field];
+        covered.metadata.covering_fields = vec![payload_field];
 
         let transaction = Transaction::new(
             dataset.manifest.version,
             Operation::CreateIndex {
-                new_indices: vec![covered],
-                removed_indices: current.to_vec(),
+                new_indices: vec![covered.metadata],
+                removed_indices: current.iter().map(|entry| entry.metadata.clone()).collect(),
             },
             None,
         );

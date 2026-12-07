@@ -520,7 +520,11 @@ async fn test_staged_rtree_after_rewrite_columns(
     let indices = dataset.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1);
     assert_eq!(
-        indices[0].fragment_bitmap.as_ref().unwrap(),
+        indices[0]
+            .derived_coverage
+            .fragment_bitmap()
+            .as_ref()
+            .unwrap(),
         &roaring::RoaringBitmap::from_iter([1]),
     );
     for (filter, expected) in [
@@ -1052,7 +1056,11 @@ async fn test_rtree_eager_compaction_keeps_coverage(
         .exactly_one()
         .unwrap();
     assert_eq!(
-        index.effective_fragment_bitmap(&live_fragments),
+        index
+            .metadata
+            .fragment_bitmap
+            .as_deref()
+            .map(|stored| stored & &live_fragments),
         Some(live_fragments),
         "the RTree must keep covering the rewritten fragments"
     );
@@ -1227,13 +1235,14 @@ async fn test_rtree_distributed_optimize(
     assert!(
         segments
             .iter()
-            .all(|segment| !sources.iter().any(|old| old.uuid == segment.uuid))
+            .all(|segment| !sources.iter().any(|old| old.uuid == segment.metadata.uuid))
     );
     let mut coverage = segments
         .iter()
         .map(|segment| {
             segment
-                .fragment_bitmap
+                .derived_coverage
+                .fragment_bitmap()
                 .as_ref()
                 .unwrap()
                 .iter()
@@ -1337,7 +1346,8 @@ async fn test_rtree_bounded_optimize_migrates_whole_legacy_cohort() {
     assert!(
         legacy
             .iter()
-            .all(|segment| segment.index_version == 0 && !segment.results_are_row_addrs()),
+            .all(|segment| segment.metadata.index_version == 0
+                && !segment.metadata.results_are_row_addrs()),
         "the fixture must be a released row-ID-domain cohort: {legacy:?}"
     );
 
@@ -1387,12 +1397,20 @@ async fn test_rtree_bounded_optimize_migrates_whole_legacy_cohort() {
 
     let committed = dataset.load_indices_by_name("geometry_idx").await.unwrap();
     assert_eq!(committed.len(), 1, "{committed:?}");
-    assert!(committed[0].results_are_row_addrs());
+    assert!(committed[0].metadata.results_are_row_addrs());
     assert_eq!(
-        committed[0].index_version,
+        committed[0].metadata.index_version,
         lance_geo::rtree::RTREE_ROW_ADDR_DOMAIN_VERSION as i32
     );
-    assert_eq!(committed[0].fragment_bitmap.as_ref().unwrap().len(), 3);
+    assert_eq!(
+        committed[0]
+            .derived_coverage
+            .fragment_bitmap()
+            .as_ref()
+            .unwrap()
+            .len(),
+        3
+    );
 
     assert_rtree_scan_rows(&dataset, "geometry IS NULL", vec![3, 8, 13, 18, 23]).await;
     assert_rtree_scan_rows(
@@ -1445,7 +1463,15 @@ async fn test_rtree_bounded_optimize_migrates_whole_legacy_cohort() {
     dataset.validate().await.unwrap();
     let committed = dataset.load_indices_by_name("geometry_idx").await.unwrap();
     assert_eq!(committed.len(), 1, "{committed:?}");
-    assert_eq!(committed[0].fragment_bitmap.as_ref().unwrap().len(), 5);
+    assert_eq!(
+        committed[0]
+            .derived_coverage
+            .fragment_bitmap()
+            .as_ref()
+            .unwrap()
+            .len(),
+        5
+    );
     assert_rtree_scan_rows(&dataset, "geometry IS NULL", vec![3, 8, 13, 18, 23, 28]).await;
     assert_rtree_scan_rows(
         &dataset,

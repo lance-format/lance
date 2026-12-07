@@ -757,7 +757,7 @@ impl FromJObjectWithEnv<IndexMetadata> for JObject<'_> {
             covering_fields,
             name,
             dataset_version,
-            fragment_bitmap,
+            fragment_bitmap: fragment_bitmap.map(Into::into),
             index_details,
             index_version,
             created_at,

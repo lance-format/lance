@@ -655,7 +655,9 @@ async fn test_state_entry_carries_quantizer_before_admission() {
         )
         .await
         .unwrap();
-    let uuid = dataset.load_indices_by_name("vector_idx").await.unwrap()[0].uuid;
+    let uuid = dataset.load_indices_by_name("vector_idx").await.unwrap()[0]
+        .metadata
+        .uuid;
     let index = dataset
         .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
         .await
@@ -742,7 +744,9 @@ async fn test_state_entry_accounts_for_retained_query_scratch() {
         .await
         .unwrap();
     assert_eq!(dataset.fragments().len(), 2);
-    let uuid = dataset.load_indices_by_name("vector_idx").await.unwrap()[0].uuid;
+    let uuid = dataset.load_indices_by_name("vector_idx").await.unwrap()[0]
+        .metadata
+        .uuid;
     let (exported, index_path) = {
         let index = dataset
             .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
@@ -883,7 +887,7 @@ async fn test_batch_partition_prefilter_preserves_bulk_scoring(#[case] bits: Opt
         .unwrap();
     let metadata = dataset.load_indices_by_name("vector_idx").await.unwrap();
     let index = dataset
-        .open_vector_index("vector", &metadata[0].uuid, &NoOpMetricsCollector)
+        .open_vector_index("vector", &metadata[0].metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     let mut partitions = Vec::with_capacity(NUM_QUERIES);
@@ -1242,11 +1246,12 @@ async fn assert_rq_rotation_type(dataset: &Dataset, expected: RQRotationType) {
     let indices = dataset.load_indices().await.unwrap();
     assert!(!indices.is_empty(), "Expected at least one vector index");
     for index in indices.iter() {
-        let rq_meta = get_rq_metadata(dataset, scheduler.clone(), &index.uuid.to_string()).await;
+        let rq_meta =
+            get_rq_metadata(dataset, scheduler.clone(), &index.metadata.uuid.to_string()).await;
         assert_eq!(
             rq_meta.rotation_type, expected,
             "RQ rotation type mismatch for index {}",
-            index.uuid
+            index.metadata.uuid
         );
     }
 }
@@ -1686,7 +1691,7 @@ async fn test_pairwise_partition_replay_has_no_source_io(#[case] bits: Option<us
         .unwrap();
     let meta = dataset.load_indices_by_name("pairs").await.unwrap();
     let index = dataset
-        .open_vector_index("vector", &meta[0].uuid, &NoOpMetricsCollector)
+        .open_vector_index("vector", &meta[0].metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     let session = dataset.session();
@@ -2964,7 +2969,8 @@ async fn test_distributed_vector_build_commits_multiple_segments_and_preserves_q
     assert_eq!(committed_segments.len(), expected_segment_count);
     for committed in committed_segments {
         let covered_fragments = committed
-            .fragment_bitmap
+            .derived_coverage
+            .fragment_bitmap()
             .as_ref()
             .expect("distributed segment should have fragment coverage");
         assert_eq!(covered_fragments.len(), 1);
@@ -3807,7 +3813,8 @@ async fn test_raw_index_commit_compares_only_coexisting_segments() {
     let (on_first_fragment, kept): (Vec<_>, Vec<_>) =
         replaced.iter().cloned().partition(|segment| {
             segment
-                .fragment_bitmap
+                .derived_coverage
+                .fragment_bitmap()
                 .as_ref()
                 .is_some_and(|bitmap| bitmap.contains(fragments[0]))
         });
@@ -3821,7 +3828,10 @@ async fn test_raw_index_commit_compares_only_coexisting_segments() {
     let err = commit_raw_index_segments(
         &dataset,
         vec![("shared", replacement.clone())],
-        on_first_fragment,
+        on_first_fragment
+            .into_iter()
+            .map(|entry| entry.metadata)
+            .collect(),
         false,
     )
     .await
@@ -3831,18 +3841,23 @@ async fn test_raw_index_commit_compares_only_coexisting_segments() {
         "expected InvalidInput, got {err:?}"
     );
     assert!(
-        err.to_string().contains(&kept[0].uuid.to_string()),
+        err.to_string().contains(&kept[0].metadata.uuid.to_string()),
         "the error should name the segment the commit keeps: {err}"
     );
 
-    dataset = commit_raw_index_segments(&dataset, vec![("shared", replacement)], replaced, false)
-        .await
-        .unwrap();
+    dataset = commit_raw_index_segments(
+        &dataset,
+        vec![("shared", replacement)],
+        replaced.into_iter().map(|entry| entry.metadata).collect(),
+        false,
+    )
+    .await
+    .unwrap();
     let shared = dataset.load_indices_by_name("shared").await.unwrap();
     assert_eq!(
         shared
             .iter()
-            .map(|segment| segment.uuid)
+            .map(|segment| segment.metadata.uuid)
             .collect::<Vec<_>>(),
         vec![replacement_uuid]
     );
@@ -3865,10 +3880,16 @@ async fn test_raw_index_commit_opens_legacy_segments(
     let legacy = dataset.load_indices().await.unwrap();
     assert!(!legacy.is_empty());
     for segment in legacy.iter() {
-        assert_eq!(index_file_version(&dataset, segment).await, file_version);
+        assert_eq!(
+            index_file_version(&dataset, &segment.metadata).await,
+            file_version
+        );
     }
-    let index_name = legacy[0].name.clone();
-    let column = dataset.schema().field_path(legacy[0].fields[0]).unwrap();
+    let index_name = legacy[0].metadata.name.clone();
+    let column = dataset
+        .schema()
+        .field_path(legacy[0].metadata.fields[0])
+        .unwrap();
 
     // A fragment the legacy segments do not cover, enough rows for PQ.
     let schema = Arc::new(Schema::from(dataset.schema()));
@@ -4034,7 +4055,8 @@ async fn test_raw_index_commit_refuses_unreadable_vector_segment(
                 .await
                 .unwrap()
                 .into_iter()
-                .filter(|segment| segment.uuid == retained_uuid)
+                .filter(|segment| segment.metadata.uuid == retained_uuid)
+                .map(|entry| entry.metadata)
                 .collect();
             let dataset =
                 commit_raw_index_segments(&dataset, vec![("shared", incoming)], removed, false)
@@ -4042,7 +4064,10 @@ async fn test_raw_index_commit_refuses_unreadable_vector_segment(
                     .unwrap();
             let kept = dataset.load_indices_by_name("shared").await.unwrap();
             assert_eq!(kept.len(), 2);
-            assert!(kept.iter().all(|segment| segment.uuid != retained_uuid));
+            assert!(
+                kept.iter()
+                    .all(|segment| segment.metadata.uuid != retained_uuid)
+            );
         }
     }
 }
@@ -4202,7 +4227,10 @@ async fn test_raw_index_commit_reads_each_segment_of_a_mixed_index(
     }
     let loaded = dataset.load_indices_by_name("shared").await.unwrap();
     assert_eq!(loaded.len(), 2);
-    assert_eq!(loaded[0].index_details, loaded[1].index_details);
+    assert_eq!(
+        loaded[0].metadata.index_details,
+        loaded[1].metadata.index_details
+    );
 
     let (name, metric, removed) = match commit {
         MixedIndexCommit::Add(position) => ("shared", listed[position], vec![]),
@@ -4212,14 +4240,20 @@ async fn test_raw_index_commit_reads_each_segment_of_a_mixed_index(
             listed[0],
             loaded
                 .into_iter()
-                .filter(|segment| segment.uuid == last_uuid)
+                .filter(|segment| segment.metadata.uuid == last_uuid)
                 .collect(),
         ),
         MixedIndexCommit::AddUnderAnotherName => ("other", listed[1], vec![]),
     };
     let incoming =
         build_ivf_flat_segment(&mut dataset, metric, vec![fragments[2].id() as u32]).await;
-    let result = commit_raw_index_segments(&dataset, vec![(name, incoming)], removed, false).await;
+    let result = commit_raw_index_segments(
+        &dataset,
+        vec![(name, incoming)],
+        removed.into_iter().map(|entry| entry.metadata).collect(),
+        false,
+    )
+    .await;
     match commit {
         MixedIndexCommit::ReplaceTheLastSegment => {
             // What is left shares one metric, so a search runs across it.
@@ -4876,11 +4910,15 @@ async fn test_optimize_legacy_v1_hnsw_pq_refuses_incremental_optimize_and_retrai
     let segments = dataset.load_indices_by_name("shared").await.unwrap();
     assert_eq!(segments.len(), 1);
     assert!(matches!(
-        index_file_version(&dataset, &segments[0]).await,
+        index_file_version(&dataset, &segments[0].metadata).await,
         (0, 3) | (2, _)
     ));
     assert_eq!(
-        segments[0].fragment_bitmap.as_ref().unwrap(),
+        segments[0]
+            .derived_coverage
+            .fragment_bitmap()
+            .as_ref()
+            .unwrap(),
         dataset.table_state.fragment_bitmap.as_ref()
     );
 }
@@ -5502,7 +5540,9 @@ async fn test_index_impl<T: ArrowPrimitiveType>(
         let indices = dataset.load_indices().await.unwrap();
         assert_eq!(indices.len(), 1);
         let old_meta = indices[0].clone();
-        rewrite_pq_storage(&mut dataset, &old_meta).await.unwrap();
+        rewrite_pq_storage(&mut dataset, &old_meta.metadata)
+            .await
+            .unwrap();
         // do the test again
         test_recall::<T>(
             params,
@@ -6092,7 +6132,7 @@ async fn test_score_partition_candidates_matches_accurate_native_search(
 
     let indices = dataset.load_indices().await.unwrap();
     let index = dataset
-        .open_vector_index("vector", &indices[0].uuid, &NoOpMetricsCollector)
+        .open_vector_index("vector", &indices[0].metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     let mut query = Query {
@@ -6300,7 +6340,7 @@ async fn test_selected_scoring_excludes_null_and_non_finite_stored_vectors(#[cas
 
     let indices = dataset.load_indices().await.unwrap();
     let index = dataset
-        .open_vector_index("vector", &indices[0].uuid, &NoOpMetricsCollector)
+        .open_vector_index("vector", &indices[0].metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     assert_eq!(index.partition_size(0), 4);
@@ -6409,7 +6449,7 @@ async fn test_build_ivf_rq_multi_bit_persists_split_codes_and_searches(
     assert_eq!(indices.len(), 1);
     let obj_store = Arc::new(ObjectStore::local());
     let scheduler = ScanScheduler::new(obj_store, SchedulerConfig::default_for_testing());
-    let index_uuid = indices[0].uuid.to_string();
+    let index_uuid = indices[0].metadata.uuid.to_string();
     let rq_meta = get_rq_metadata(&dataset, scheduler.clone(), &index_uuid).await;
     assert_eq!(rq_meta.num_bits, num_bits);
     assert_eq!(rq_meta.query_estimator, RabitQueryEstimator::RawQuery);
@@ -6988,7 +7028,8 @@ async fn test_storage_open_fetches_ivf_and_quantizer_buffers_together() {
     });
     let probed = Arc::new(probed);
     let scheduler = ScanScheduler::new(probed, SchedulerConfig::default_for_testing());
-    let reader = open_rq_aux_reader(&dataset, scheduler, &indices[0].uuid.to_string()).await;
+    let reader =
+        open_rq_aux_reader(&dataset, scheduler, &indices[0].metadata.uuid.to_string()).await;
     max_in_flight.store(0, Ordering::SeqCst);
     let _storage = lance_index::vector::storage::IvfQuantizationStorage::<
         lance_index::vector::pq::ProductQuantizer,
@@ -7020,7 +7061,7 @@ async fn build_ivf_hnsw_sq(test_uri: &str, nlist: usize) -> Dataset {
 async fn open_ivf_hnsw_sq(dataset: &Dataset) -> Arc<dyn VectorIndex> {
     let indices = dataset.load_indices().await.unwrap();
     dataset
-        .open_vector_index("vector", &indices[0].uuid, &NoOpMetricsCollector)
+        .open_vector_index("vector", &indices[0].metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap()
 }
@@ -7383,7 +7424,7 @@ async fn test_compaction_keeps_hnsw_graph(
         old_results.push(search(&dataset, &vectors.value(i)).await);
     }
     let old_dataset = dataset.clone();
-    let old_index_id = dataset.load_indices().await.unwrap()[0].uuid;
+    let old_index_id = dataset.load_indices().await.unwrap()[0].metadata.uuid;
 
     let is_deleted = |id: u64| delete_every.is_some_and(|every| id.is_multiple_of(every));
     if let Some(every) = delete_every {
@@ -7393,7 +7434,10 @@ async fn test_compaction_keeps_hnsw_graph(
         .await
         .unwrap();
     assert_eq!(dataset.get_fragments().len(), 1);
-    assert_ne!(dataset.load_indices().await.unwrap()[0].uuid, old_index_id);
+    assert_ne!(
+        dataset.load_indices().await.unwrap()[0].metadata.uuid,
+        old_index_id
+    );
     let new_graphs = read_hnsw_graphs(&dataset).await;
     assert_eq!(new_graphs.len(), old_graphs.len());
 
@@ -7599,7 +7643,7 @@ async fn test_migrate_v1_to_v3() {
     let indices = dataset.load_indices_by_name("vector_idx").await.unwrap();
     assert_eq!(indices.len(), 1); // v1 index should be replaced by v3 index
     let index = dataset
-        .open_vector_index("vector", &indices[0].uuid, &NoOpMetricsCollector)
+        .open_vector_index("vector", &indices[0].metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     let v3_index = index.as_any().downcast_ref::<super::IvfPq>();
@@ -7655,7 +7699,7 @@ async fn test_global_topk_search_bounds_in_flight_prepared_partitions() {
 
     let indices = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
     let index = dataset
-        .open_vector_index("vector", &indices[0].uuid, &NoOpMetricsCollector)
+        .open_vector_index("vector", &indices[0].metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     let tracker = index
@@ -8278,7 +8322,9 @@ async fn test_pq_storage_backwards_compat() {
         scheduler: Arc<ScanScheduler>,
     ) -> ProductQuantizationMetadata {
         let index = dataset.load_indices().await.unwrap();
-        let index_path = dataset.indices_dir().join(index[0].uuid.to_string());
+        let index_path = dataset
+            .indices_dir()
+            .join(index[0].metadata.uuid.to_string());
         let file_scheduler = scheduler
             .open_file(
                 &index_path.clone().join(INDEX_AUXILIARY_FILE_NAME),
@@ -8485,7 +8531,7 @@ async fn test_pre_0_25_legacy_ivf_hnsw_pq_asks_for_rebuild(#[case] defer_index_r
             .unwrap()
             .unwrap();
         let err = dataset
-            .open_vector_index("vector", &index.uuid, &NoOpMetricsCollector)
+            .open_vector_index("vector", &index.metadata.uuid, &NoOpMetricsCollector)
             .await
             .unwrap_err();
         assert!(
@@ -8831,6 +8877,7 @@ async fn test_multivec_build_from_partition_count_records_no_target() {
 
     let indices = dataset.load_indices().await.unwrap();
     let details = indices[0]
+        .metadata
         .index_details
         .as_ref()
         .expect("a vector index records its details");
@@ -9460,13 +9507,13 @@ async fn test_prewarm_vector_index(
     };
     let indices = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
     assert_eq!(indices.len(), 2, "expected two index deltas");
-    let unique_uuids: HashSet<_> = indices.iter().map(|meta| meta.uuid).collect();
+    let unique_uuids: HashSet<_> = indices.iter().map(|meta| meta.metadata.uuid).collect();
     assert_eq!(unique_uuids.len(), 2, "expected two unique index UUIDs");
 
     // Prewarm an index that was already opened for demand, so its retained
     // cache handle must remain suitable for the later query.
     dataset
-        .open_vector_index("vector", &indices[0].uuid, &NoOpMetricsCollector)
+        .open_vector_index("vector", &indices[0].metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     let before_prewarm = dataset.session().cache_diagnostics();
@@ -9596,7 +9643,7 @@ async fn test_prewarm_selected_vector_partitions(#[case] params: VectorIndexPara
     .await;
     let metadata = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
     let index = dataset
-        .open_vector_index("vector", &metadata[0].uuid, &NoOpMetricsCollector)
+        .open_vector_index("vector", &metadata[0].metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     assert_eq!(index.total_partitions(), 4);
@@ -10168,16 +10215,16 @@ async fn test_shallow_clone_ivf_rq_uses_resolved_index_directory() {
         .pop()
         .unwrap();
     assert!(
-        index_meta.base_id.is_some(),
+        index_meta.metadata.base_id.is_some(),
         "a shallow-cloned index should reference its source base"
     );
     assert_eq!(
-        cloned.indice_files_dir(&index_meta).unwrap(),
+        cloned.indice_files_dir(&index_meta.metadata).unwrap(),
         source.indices_dir(),
         "the cloned index should resolve its path through the source base"
     );
     assert_ne!(
-        cloned.indice_files_dir(&index_meta).unwrap(),
+        cloned.indice_files_dir(&index_meta.metadata).unwrap(),
         cloned.indices_dir(),
         "the cloned index should not use the clone's primary index directory"
     );
@@ -10190,7 +10237,7 @@ async fn test_shallow_clone_ivf_rq_uses_resolved_index_directory() {
 
     assert_eq!(
         cloned
-            .vector_index_types("vector", &[index_meta.uuid])
+            .vector_index_types("vector", &[index_meta.metadata.uuid])
             .await
             .unwrap(),
         [IndexType::IvfRq]
@@ -10317,7 +10364,7 @@ async fn test_request_planner_preloads_partitions(
 
     // Searching every partition of a freshly opened index reads each one
     // with its own request unless the reads are planned.
-    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
     let search_partitions = |session: crate::session::Session| {
         let query_vector = query_vector.clone();
         let uri = dir.as_str().to_owned();

@@ -161,7 +161,7 @@ async fn explicit_empty_segments_retain_complete_persisted_tokenizer(
         .await
         .unwrap()
         .unwrap();
-    let store = LanceIndexStore::from_dataset_for_existing(&dataset, &segments[0])
+    let store = LanceIndexStore::from_dataset_for_existing(&dataset, &segments[0].metadata)
         .await
         .unwrap();
     let files = store.list_files_with_sizes().await.unwrap();

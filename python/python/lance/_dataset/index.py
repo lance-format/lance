@@ -36,8 +36,8 @@ class Index:
     fields: List[int]
     dataset_version: int
     fragment_ids: Bitmap
-    """The fragments covered by this index. A ``Set[int]``/``List[int]`` is
-    also accepted when constructing an ``Index``."""
+    """Direct fragment coverage recorded in the segment's files. A
+    ``Set[int]``/``List[int]`` is also accepted when constructing an ``Index``."""
     index_version: int
     created_at: Optional[datetime] = None
     base_id: Optional[int] = None
@@ -61,6 +61,7 @@ class IndexInformation(TypedDict):
     fields: List[str]
     version: int
     fragment_ids: Bitmap
+    derived_fragment_ids: Optional[Bitmap]
     base_id: Optional[int]
 
 

@@ -62,14 +62,14 @@ pub(super) async fn remap_merged_segment_coverage(
         let mut provenance = RoaringBitmap::new();
         for segment in segments.iter_mut() {
             if let Some(bitmap) = &segment.fragment_bitmap {
-                provenance |= bitmap;
+                provenance |= &**bitmap;
             }
             let coverage = match plans.get(&segment.uuid) {
                 Some(SegmentRemappingPlan::Translate { coverage, .. }) => coverage.clone(),
                 Some(SegmentRemappingPlan::Identity) => segment
                     .fragment_bitmap
                     .as_ref()
-                    .map(|bitmap| bitmap & dataset.table_state.fragment_bitmap.as_ref())
+                    .map(|bitmap| &**(bitmap) & dataset.table_state.fragment_bitmap.as_ref())
                     .unwrap_or_default(),
                 Some(SegmentRemappingPlan::MissingCoverage(_)) | None => {
                     return Err(Error::not_supported(format!(
@@ -79,7 +79,7 @@ pub(super) async fn remap_merged_segment_coverage(
                 }
             };
             claimed |= &coverage;
-            segment.fragment_bitmap = Some(coverage);
+            segment.fragment_bitmap = Some((coverage).into());
         }
         if claimed.is_empty() {
             tracing::warn!(
@@ -103,7 +103,9 @@ pub(super) async fn remap_merged_segment_coverage(
         })
         .collect::<Result<Vec<_>>>()?
         .into_iter()
-        .fold(RoaringBitmap::new(), |coverage, segment| coverage | segment);
+        .fold(RoaringBitmap::new(), |coverage, segment| {
+            coverage | &*segment
+        });
 
     let frag_reuse_index = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
     let has_fragment_reuse_index = frag_reuse_index.is_some();
@@ -145,7 +147,7 @@ pub(super) async fn remap_merged_segment_coverage(
     let introduced = &merged_coverage - &staged_coverage;
 
     for segment in segments {
-        segment.fragment_bitmap = Some(merged_coverage.clone());
+        segment.fragment_bitmap = Some((merged_coverage.clone()).into());
     }
     Ok(Some(introduced))
 }
@@ -798,11 +800,29 @@ pub(crate) async fn prune_stale_segment_coverage(
     // destinations of every transition); a retired fragment off the lineage
     // (a bare rewrite of uncovered data, a whole-fragment delete) holds
     // nothing the segment can reach and is pruned as before.
-    let lineage = load_all_indices(dataset)
-        .await?
+    let indices = load_all_indices(dataset).await?;
+    let lineage = indices
         .iter()
         .find(|index| lance_table::system_index::frag_reuse::metadata::is_tagged(index))
         .and_then(|entry| entry.fragment_bitmap.clone());
+    let legacy_lineage = if let Some(entry) = indices.iter().find(|index| {
+        index.name == lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME && index.index_version == 0
+    }) {
+        let ledger = frag_reuse::decode_frag_reuse_ledger(dataset, entry).await?;
+        Some(
+            lance_table::system_index::frag_reuse::lineage::TaggedLineage::new(
+                entry,
+                Some(Arc::new(ledger)),
+            ),
+        )
+    } else {
+        None
+    };
+    let legacy_reuse = if legacy_lineage.is_some() {
+        dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?
+    } else {
+        None
+    };
     let historical_versions = segments
         .iter()
         .map(IndexSegment::dataset_version)
@@ -840,6 +860,27 @@ pub(crate) async fn prune_stale_segment_coverage(
             .iter_mut()
             .filter(|segment| segment.dataset_version() == version)
         {
+            let translated = if let Some(reuse) = &legacy_reuse
+                && !segment
+                    .fragment_bitmap()
+                    .is_subset(&dataset.table_state.fragment_bitmap)
+            {
+                let metadata = segment.clone().into_metadata("staged");
+                let fresh = carry_coverage(
+                    dataset,
+                    "staged",
+                    reuse,
+                    &[metadata],
+                    segment.fragment_bitmap(),
+                )
+                .await?;
+                let mut served = segment.fragment_bitmap().clone();
+                reuse.remap_fragment_bitmap(&mut served)?;
+                served &= dataset.table_state.fragment_bitmap.as_ref();
+                Some((served, fresh))
+            } else {
+                None
+            };
             let indexed_field_ids = indexed_field_ids(
                 dataset.schema(),
                 segment.fields(),
@@ -857,9 +898,25 @@ pub(crate) async fn prune_stale_segment_coverage(
                     continue;
                 }
                 let Some(current_fragment) = current_fragments.get(&fragment_id) else {
-                    if !lineage
+                    let legacy_reaches_fresh_rows = legacy_lineage
                         .as_ref()
-                        .is_some_and(|lineage| lineage.contains(fragment_id))
+                        .and_then(|lineage| lineage.destinations_of(fragment_id))
+                        .is_some_and(|destinations| {
+                            let live_destinations = destinations
+                                .into_iter()
+                                .filter(|destination| current_fragments.contains_key(destination))
+                                .collect::<RoaringBitmap>();
+                            translated.as_ref().is_some_and(|(served, fresh)| {
+                                // A partial rewrite destination is never served by
+                                // this segment, so it cannot make a valid sibling stale.
+                                let contributed = &live_destinations & served;
+                                !contributed.is_empty() && contributed.is_subset(fresh)
+                            })
+                        });
+                    if !legacy_reaches_fresh_rows
+                        && !lineage
+                            .as_ref()
+                            .is_some_and(|lineage| lineage.contains(fragment_id))
                     {
                         stale_fragments.push(fragment_id);
                     }

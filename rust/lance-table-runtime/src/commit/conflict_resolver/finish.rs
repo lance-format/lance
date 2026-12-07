@@ -444,7 +444,7 @@ impl<'a> TransactionRebase<'a> {
                     .iter()
                     .filter(|index| !is_system_index(index))
                     .filter_map(|index| index.fragment_bitmap.as_ref())
-                    .fold(RoaringBitmap::new(), |covered, bitmap| covered | bitmap);
+                    .fold(RoaringBitmap::new(), |covered, bitmap| covered | &**bitmap);
                 let previously_deleted_fragments = read
                     .fragments
                     .iter()
@@ -472,7 +472,7 @@ impl<'a> TransactionRebase<'a> {
                     .filter(|index| !is_system_index(index))
                 {
                     if let Some(coverage) = index.fragment_bitmap.as_mut() {
-                        *coverage -= &revived_fragments;
+                        **coverage -= &revived_fragments;
                     }
                 }
             }
@@ -500,7 +500,7 @@ impl<'a> TransactionRebase<'a> {
                     .iter()
                     .filter_map(|index| index.fragment_bitmap.as_ref())
                     .fold(RoaringBitmap::new(), |retired, bitmap| {
-                        retired | (bitmap - live)
+                        retired | (&**(bitmap) - live)
                     });
                 let retired: RoaringBitmap = retired
                     .iter()

@@ -55,14 +55,20 @@ async fn execute_plan(dataset: &Dataset, plan: &OptimizeIndicesPlan) -> Vec<Inde
 }
 
 async fn segments(dataset: &Dataset, name: &str) -> Vec<IndexMetadata> {
-    dataset.load_indices_by_name(name).await.unwrap()
+    dataset
+        .load_indices_by_name(name)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.metadata)
+        .collect()
 }
 
 fn coverage(segments: &[IndexMetadata]) -> RoaringBitmap {
     segments
         .iter()
         .filter_map(|segment| segment.fragment_bitmap.clone())
-        .fold(RoaringBitmap::new(), |acc, bitmap| acc | bitmap)
+        .fold(RoaringBitmap::new(), |acc, bitmap| acc | &*bitmap)
 }
 
 fn task_groups(plan: &OptimizeIndicesPlan) -> Vec<(u32, Vec<u32>)> {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! The lineage a tagged fragment reuse entry records, and the one question
+//! The lineage a fragment reuse entry records, and the one question
 //! every write path asks of it: may a segment keep the provenance it stores?
 //!
 //! A translating segment's bitmap names the fragments it was built from,
@@ -13,14 +13,14 @@
 //! segments. They all walk this type (`withdraw_rewritten_coverage`).
 
 use super::ledger::FragReuseLedger;
-use super::metadata::is_tagged;
+use super::{FRAG_REUSE_INDEX_NAME, metadata::is_tagged};
 use crate::format::IndexMetadata;
 use lance_core::{Error, Result};
 use roaring::RoaringBitmap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-/// The tagged entry's recorded lineage plus, when it can be walked, the
+/// Recorded lineage from a tagged entry or a lifted v0 ledger, plus the
 /// transitions themselves.
 #[derive(Debug)]
 pub struct TaggedLineage {
@@ -35,15 +35,20 @@ pub struct TaggedLineage {
 
 impl TaggedLineage {
     /// The lineage of `entry`, walked through `ledger` when one is given.
+    /// A v0 entry uses the lifted ledger decoded by the commit layer.
     pub fn new(entry: &IndexMetadata, ledger: Option<Arc<FragReuseLedger>>) -> Self {
         Self {
-            fragments: entry.fragment_bitmap.clone(),
+            fragments: entry
+                .fragment_bitmap
+                .clone()
+                .map(|coverage| coverage.into_bitmap()),
             ledger: ledger.filter(|ledger| !ledger.has_unsupported_transitions()),
         }
     }
 
-    /// The lineage of the tagged entry among `indices`, or `None` on a table
-    /// without one. The history is `ledger` when the caller supplied it (the
+    /// The lineage of the tagged entry among `indices`, or of a v0 entry when
+    /// its lifted `ledger` is supplied. Returns `None` without either.
+    /// The history is `ledger` when the caller supplied it (the
     /// commit path decodes it once per attempt), else decoded from the
     /// entry's inline details. An undecodable history is an error, and so is
     /// an external one nobody read: a commit must not guess at the lineage.
@@ -51,7 +56,9 @@ impl TaggedLineage {
         indices: &[IndexMetadata],
         ledger: Option<Arc<FragReuseLedger>>,
     ) -> Result<Option<Self>> {
-        let Some(entry) = indices.iter().find(|index| is_tagged(index)) else {
+        let Some(entry) = indices.iter().find(|index| {
+            is_tagged(index) || (ledger.is_some() && index.name == FRAG_REUSE_INDEX_NAME)
+        }) else {
             return Ok(None);
         };
         let ledger = match ledger {

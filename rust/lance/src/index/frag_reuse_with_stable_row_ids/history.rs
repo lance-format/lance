@@ -677,7 +677,13 @@ pub mod tests {
         }
         let published = result.unwrap();
         assert_same_history(&history(&published).await, &recorded);
-        let coverage = coverage_of(&load_all_indices(&published).await.unwrap(), "i_idx");
+        let coverage = published
+            .load_indices_by_name("i_idx")
+            .await
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry.derived_coverage.fragment_bitmap().as_ref())
+            .fold(RoaringBitmap::new(), |all, bitmap| all | bitmap);
         assert!(coverage.is_disjoint(&rewritten), "{coverage:?}");
         // The index was built after the first recorded groups, so its stored
         // old-fragment coverage translates to outputs 4 and 5.
@@ -1323,10 +1329,11 @@ pub mod tests {
         let file_name = format!("details-{}.binpb", versions.len());
         let mut entry = stored_under(&dataset, &warmed, uuid, &file_name, &versions, storage).await;
         entry.fragment_bitmap = Some(
-            FragReuseIndexDetails {
+            (FragReuseIndexDetails {
                 versions: versions.clone(),
             }
-            .new_frag_bitmap(),
+            .new_frag_bitmap())
+            .into(),
         );
         entry.dataset_version = dataset.manifest.version;
         let rewrite = Operation::Rewrite {
@@ -1887,7 +1894,9 @@ pub mod tests {
     pub async fn catch_up_i_idx(dataset: &mut Dataset) {
         let segments = dataset.load_indices_by_name("i_idx").await.unwrap();
         let merged = dataset
-            .merge_existing_index_segments(segments)
+            .merge_existing_index_segments(
+                segments.into_iter().map(|entry| entry.metadata).collect(),
+            )
             .await
             .unwrap();
         dataset
@@ -2038,7 +2047,13 @@ pub mod tests {
             assert!(history(&latest).await.is_empty());
         }
         if let Indexing::CaughtUp(index_type) = indexing {
-            let coverage = coverage_of(&load_all_indices(&latest).await.unwrap(), "i_idx");
+            let coverage = latest
+                .load_indices_by_name("i_idx")
+                .await
+                .unwrap()
+                .iter()
+                .filter_map(|entry| entry.derived_coverage.fragment_bitmap().as_ref())
+                .fold(RoaringBitmap::new(), |all, bitmap| all | bitmap);
             assert!(
                 !coverage.contains(6) && !coverage.contains(7),
                 "{coverage:?}"
@@ -2143,7 +2158,13 @@ pub mod tests {
             }
         };
         let index_coverage = async |dataset: &Dataset| {
-            coverage_of(&load_all_indices(dataset).await.unwrap(), "i_idx")
+            dataset
+                .load_indices_by_name("i_idx")
+                .await
+                .unwrap()
+                .iter()
+                .filter_map(|entry| entry.derived_coverage.fragment_bitmap().as_ref())
+                .fold(RoaringBitmap::new(), |all, bitmap| all | bitmap)
         };
         let recorded = history(&dataset).await;
         assert_eq!(recorded.len(), 1);
@@ -2199,7 +2220,11 @@ pub mod tests {
         let saved = dataset.load_indices_by_name("i_idx").await.unwrap();
         dataset.drop_index("i_idx").await.unwrap();
         dataset
-            .commit_existing_index_segments("i_idx", "i", saved)
+            .commit_existing_index_segments(
+                "i_idx",
+                "i",
+                saved.into_iter().map(|entry| entry.metadata).collect(),
+            )
             .await
             .unwrap();
         assert_eq!(index_coverage(&dataset).await, coverage);
@@ -2339,13 +2364,21 @@ pub mod tests {
             unreachable!()
         };
         match alongside {
-            Alongside::DroppingTheIndexThatNeedsIt => removed_indices.extend(saved.clone()),
+            Alongside::DroppingTheIndexThatNeedsIt => {
+                removed_indices.extend(saved.iter().map(|entry| entry.metadata.clone()))
+            }
             Alongside::CatchingUpTheIndexThatNeedsIt => {
                 let merged = dataset
-                    .merge_existing_index_segments(saved.clone())
+                    .merge_existing_index_segments(
+                        saved
+                            .clone()
+                            .into_iter()
+                            .map(|entry| entry.metadata)
+                            .collect(),
+                    )
                     .await
                     .unwrap();
-                removed_indices.extend(saved.clone());
+                removed_indices.extend(saved.iter().map(|entry| entry.metadata.clone()));
                 new_indices.push(merged);
             }
             Alongside::BuildingAnother => {
@@ -2462,26 +2495,22 @@ pub mod tests {
             .iter()
             .filter(|index| index.name == name)
             .map(|index| index.fragment_bitmap.clone().unwrap())
-            .fold(RoaringBitmap::new(), |coverage, bitmap| coverage | bitmap)
+            .fold(RoaringBitmap::new(), |coverage, bitmap| coverage | &*bitmap)
     }
 
     #[derive(Clone, Copy, Debug)]
     enum Republished {
         /// Built and never committed: it covers the fragments it was built over.
         Staged,
-        /// Committed, saved once a recorded compaction moved its coverage onto
-        /// the compaction's output, and dropped.
+        /// Committed, listed after a recorded compaction, and dropped.
         Saved,
     }
 
     /// A zone map segment built before a recorded compaction is committed from
-    /// a fresh handle after it. A staged segment covers the fragments the
-    /// compaction retired, so its rows are scanned whether a cleanup no index
-    /// holds back trimmed the record or not. A saved segment covers the
-    /// compaction's output and, while the record is kept, answers through the
-    /// index. Lookups always match a scan. A saved segment committed after the
-    /// record is trimmed is left out: validating that publication is deferred
-    /// with #9947.
+    /// a fresh handle after it. Staged and saved metadata retain the same
+    /// direct coverage and serve the output while its history survives.
+    /// Without that history their retired coverage is withdrawn and rows are
+    /// scanned. Lookups always match a scan.
     #[rstest]
     #[case::staged(Republished::Staged, false)]
     #[case::staged_after_a_trim(Republished::Staged, true)]
@@ -2508,10 +2537,11 @@ pub mod tests {
                 .load_indices_by_name("late")
                 .await
                 .unwrap()
-                .remove(0);
+                .remove(0)
+                .metadata;
             assert_eq!(
                 segment.fragment_bitmap.clone().unwrap(),
-                RoaringBitmap::from_iter([compacted])
+                (RoaringBitmap::from_iter([0, 1, 2, 3])).into()
             );
             dataset.drop_index("late").await.unwrap();
         }
@@ -2526,8 +2556,14 @@ pub mod tests {
             .commit_existing_index_segments("late", "i", vec![segment])
             .await
             .unwrap();
-        let coverage = coverage_of(&load_all_indices(&latest).await.unwrap(), "late");
-        if saved && !trimmed {
+        let coverage = latest
+            .load_indices_by_name("late")
+            .await
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry.derived_coverage.fragment_bitmap().as_ref())
+            .fold(RoaringBitmap::new(), |all, bitmap| all | bitmap);
+        if !trimmed {
             assert_eq!(coverage, RoaringBitmap::from_iter([compacted]));
             assert_answers_through(&latest, "late", "i < 150").await;
         } else {
@@ -2578,7 +2614,11 @@ pub mod tests {
         };
 
         publisher
-            .commit_existing_index_segments("late", "i", saved)
+            .commit_existing_index_segments(
+                "late",
+                "i",
+                saved.into_iter().map(|entry| entry.metadata).collect(),
+            )
             .await
             .unwrap();
         let error = match cleanup {
@@ -2592,7 +2632,13 @@ pub mod tests {
         let latest = Dataset::open(uri).await.unwrap();
         assert_same_history(&history(&latest).await, &recorded);
         assert_eq!(
-            coverage_of(&load_all_indices(&latest).await.unwrap(), "late"),
+            latest
+                .load_indices_by_name("late")
+                .await
+                .unwrap()
+                .iter()
+                .filter_map(|entry| entry.derived_coverage.fragment_bitmap().as_ref())
+                .fold(RoaringBitmap::new(), |all, bitmap| all | bitmap),
             RoaringBitmap::from_iter([compacted])
         );
         assert_answers_through(&latest, "late", "i < 150").await;
@@ -2825,7 +2871,7 @@ pub mod tests {
         } else {
             (vec![], vec![frag_reuse_entry(&dataset).await])
         };
-        new_indices.extend(saved);
+        new_indices.extend(saved.into_iter().map(|entry| entry.metadata));
 
         let result = commit(
             &dataset,

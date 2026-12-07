@@ -356,16 +356,16 @@ async fn fri_query_plan(
             // backtrack derives each member's sibling exclusions from the
             // stored provenance of the whole group in one pass, so
             // "direct coverage wins" is owned by one algorithm.
-            let mut filtered_by_uuid: HashMap<Uuid, &IndexMetadata> =
+            let mut filtered_by_uuid: HashMap<Uuid, &super::IndexEntry> =
                 HashMap::with_capacity(indices.len());
             let mut groups: HashMap<&str, Vec<Uuid>> = HashMap::new();
             for entry in indices.iter() {
-                filtered_by_uuid.insert(entry.uuid, entry);
-                if entry.name != FRAG_REUSE_INDEX_NAME {
+                filtered_by_uuid.insert(entry.metadata.uuid, entry);
+                if entry.metadata.name != FRAG_REUSE_INDEX_NAME {
                     groups
-                        .entry(entry.name.as_str())
+                        .entry(entry.metadata.name.as_str())
                         .or_default()
-                        .push(entry.uuid);
+                        .push(entry.metadata.uuid);
                 }
             }
             let mut parts_by_uuid: HashMap<Uuid, SegmentPlanParts> = HashMap::new();
@@ -375,7 +375,7 @@ async fn fri_query_plan(
                     .map(|uuid| {
                         stored_by_uuid
                             .get(uuid)
-                            .and_then(|source| source.fragment_bitmap.clone())
+                            .and_then(|source| source.fragment_bitmap.as_deref().cloned())
                             .unwrap_or_default()
                     })
                     .collect();
@@ -393,10 +393,10 @@ async fn fri_query_plan(
                     // An empty bitmap needs no translation, but its pages
                     // may still hold the withdrawn rows: never identity.
                     SegmentRemappingPlan::MissingCoverage(MissingCoverageReason::Withdrawn)
-                } else if !mapping.may_need_translation(source.fragment_bitmap.as_ref()) {
+                } else if !mapping.may_need_translation(source.fragment_bitmap.as_deref()) {
                     SegmentRemappingPlan::Identity
                 } else if let Some(entry) = filtered_by_uuid.get(&source.uuid)
-                    && let Some(bitmap) = &entry.fragment_bitmap
+                    && let Some(bitmap) = entry.derived_coverage.fragment_bitmap().as_ref()
                 {
                     let coverage = bitmap & dataset.table_state.fragment_bitmap.as_ref();
                     // Other selected segments own their direct coverage.
@@ -466,11 +466,14 @@ async fn fri_query_plan(
 /// coverage.
 pub(crate) async fn resolve_query_segment_coverages(
     dataset: &Dataset,
-    segments: &[&IndexMetadata],
+    segments: &[impl AsRef<IndexMetadata> + Sync],
 ) -> lance_core::Result<Vec<RoaringBitmap>> {
+    let segments = segments.iter().map(AsRef::as_ref).collect::<Vec<_>>();
     let direct = |segment: &IndexMetadata| {
         segment
-            .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+            .fragment_bitmap
+            .as_deref()
+            .map(|stored| stored & dataset.table_state.fragment_bitmap.as_ref())
             .ok_or_else(|| {
                 Error::invalid_input(format!(
                     "Index '{}' segment {} is missing fragment coverage",
@@ -487,7 +490,21 @@ pub(crate) async fn resolve_query_segment_coverages(
         return segments.iter().map(|segment| direct(segment)).collect();
     };
     if fri.index_version == 0 {
-        return segments.iter().map(|segment| direct(segment)).collect();
+        let history = dataset
+            .open_frag_reuse_index(&lance_index::metrics::NoOpMetricsCollector)
+            .await?;
+        return segments
+            .iter()
+            .map(|segment| {
+                let Some(mut bitmap) = segment.fragment_bitmap.as_deref().cloned() else {
+                    return direct(segment);
+                };
+                if let Some(history) = &history {
+                    history.remap_fragment_bitmap(&mut bitmap)?;
+                }
+                Ok(bitmap & dataset.table_state.fragment_bitmap.as_ref())
+            })
+            .collect();
     }
     if fri.index_version != 1 {
         return Err(Error::not_supported(format!(
@@ -629,7 +646,7 @@ pub(crate) async fn tagged_merge_claim(
             Some(SegmentRemappingPlan::Identity) => entry
                 .fragment_bitmap
                 .as_ref()
-                .map(|bitmap| bitmap & dataset.table_state.fragment_bitmap.as_ref()),
+                .map(|bitmap| &**(bitmap) & dataset.table_state.fragment_bitmap.as_ref()),
             Some(SegmentRemappingPlan::Translate { coverage, .. }) => Some(coverage.clone()),
             Some(SegmentRemappingPlan::MissingCoverage(MissingCoverageReason::Unverifiable)) => {
                 return Ok(Some(MergeClaim::Declined));
@@ -734,7 +751,7 @@ pub(crate) async fn plan_staged_segments(
     let provenance: Vec<RoaringBitmap> = segments
         .iter()
         .map(|segment| {
-            segment.fragment_bitmap.clone().ok_or_else(|| {
+            segment.fragment_bitmap.as_deref().cloned().ok_or_else(|| {
                 Error::invalid_input(format!(
                     "CreateIndex: segment {} is missing fragment coverage",
                     segment.uuid
@@ -746,11 +763,11 @@ pub(crate) async fn plan_staged_segments(
     let stored = super::loading::load_all_indices(dataset).await?;
     let manifest_bitmaps: HashMap<Uuid, &RoaringBitmap> = stored
         .iter()
-        .filter_map(|entry| Some((entry.uuid, entry.fragment_bitmap.as_ref()?)))
+        .filter_map(|entry| Some((entry.uuid, entry.fragment_bitmap.as_deref()?)))
         .collect();
     let mut plans = HashMap::with_capacity(segments.len());
     for (segment, parts) in segments.iter().zip(parts) {
-        let plan = if !mapping.may_need_translation(segment.fragment_bitmap.as_ref()) {
+        let plan = if !mapping.may_need_translation(segment.fragment_bitmap.as_deref()) {
             SegmentRemappingPlan::Identity
         } else {
             // A committed source owns what its manifest bitmap says, whichever
@@ -961,6 +978,7 @@ impl CompositionPlanner {
                     .fragment_bitmap
                     .clone()
                     .unwrap_or_default()
+                    .into_bitmap()
             })
             .collect();
         let mut coverage = vec![RoaringBitmap::new(); segments.len()];
@@ -1322,7 +1340,11 @@ mod tests {
             None => (Vec::new(), RoaringBitmap::new()),
             Some(entry) => (
                 load_raw_frag_reuse_content(dataset, entry).await.unwrap(),
-                entry.fragment_bitmap.clone().unwrap_or_default(),
+                entry
+                    .fragment_bitmap
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or_default(),
             ),
         };
         for transition in &transitions {
@@ -1344,7 +1366,7 @@ mod tests {
             fields: vec![],
             covering_fields: vec![],
             dataset_version: dataset.manifest.version,
-            fragment_bitmap: Some(bitmap),
+            fragment_bitmap: Some(bitmap.into()),
             index_details: Some(Arc::new(prost_types::Any {
                 type_url: "/lance.table.FragmentReuseIndexDetails".into(),
                 value: encode_length_delimited_field(1, &content),
@@ -1701,14 +1723,14 @@ mod tests {
             "the caller's entry is intent; the commit installs what it assembled"
         );
         assert_eq!(
-            entry.fragment_bitmap.as_ref().unwrap(),
+            entry.fragment_bitmap.as_deref().unwrap(),
             &RoaringBitmap::from_iter([0u32, 1, 10, 11])
         );
         // The scalar index keeps its retired source ids as provenance; the
         // tagged reader depends on the stored bitmaps staying untouched.
         let scalar = stored.iter().find(|idx| idx.name == "i_idx").unwrap();
         assert_eq!(
-            scalar.fragment_bitmap.as_ref().unwrap(),
+            scalar.fragment_bitmap.as_deref().unwrap(),
             &RoaringBitmap::from_iter([0u32, 1])
         );
         let ledger = decode_entry(&dataset, &entry).await;
@@ -1761,7 +1783,7 @@ mod tests {
         assert_eq!(ledger.transitions().len(), 2);
         let scalar = stored.iter().find(|idx| idx.name == "i_idx").unwrap();
         assert_eq!(
-            scalar.fragment_bitmap.as_ref().unwrap(),
+            scalar.fragment_bitmap.as_deref().unwrap(),
             &RoaringBitmap::from_iter([0u32, 1])
         );
         assert_eq!(sorted_values(&dataset).await, before);
@@ -1949,7 +1971,7 @@ mod tests {
             encode_length_delimited_field(2, &transition.encode_to_vec()).as_slice()
         );
         assert_eq!(
-            entry.fragment_bitmap.as_ref().unwrap(),
+            entry.fragment_bitmap.as_deref().unwrap(),
             &RoaringBitmap::from_iter([0u32, 1, 10, 11, 110])
         );
     }
@@ -2200,7 +2222,7 @@ mod tests {
         // Index provenance is still the original coverage.
         let scalar = stored.iter().find(|idx| idx.name == "i_idx").unwrap();
         assert_eq!(
-            scalar.fragment_bitmap.as_ref().unwrap(),
+            scalar.fragment_bitmap.as_deref().unwrap(),
             &RoaringBitmap::from_iter([0u32, 1])
         );
 
@@ -2239,7 +2261,7 @@ mod tests {
             fields: vec![],
             covering_fields: vec![],
             dataset_version: dataset.manifest.version,
-            fragment_bitmap: Some(RoaringBitmap::from_iter([0u32, 1])),
+            fragment_bitmap: Some((RoaringBitmap::from_iter([0u32, 1])).into()),
             index_details: Some(Arc::new(prost_types::Any {
                 type_url: "/lance.table.FragmentReuseIndexDetails".into(),
                 value: encode_length_delimited_field(1, &[]),
@@ -2700,7 +2722,7 @@ mod tests {
             fields: vec![],
             covering_fields: vec![],
             dataset_version: version,
-            fragment_bitmap: Some(RoaringBitmap::from_iter([0u32, 1])),
+            fragment_bitmap: Some((RoaringBitmap::from_iter([0u32, 1])).into()),
             index_details: Some(Arc::new(prost_types::Any {
                 type_url: "/lance.table.FragmentReuseIndexDetails".into(),
                 value: encode_length_delimited_field(1, &[]),
@@ -3032,15 +3054,27 @@ mod tests {
         // inference without failing the listing.
         let aux_file = std::path::Path::new(test_dir.as_str())
             .join("_indices")
-            .join(vec_idx(&legacy).uuid.to_string())
+            .join(
+                vec_idx(
+                    &legacy
+                        .iter()
+                        .map(|entry| entry.metadata.clone())
+                        .collect::<Vec<_>>(),
+                )
+                .uuid
+                .to_string(),
+            )
             .join(INDEX_AUXILIARY_FILE_NAME);
         let hidden = aux_file.with_extension("hidden");
         std::fs::rename(&aux_file, &hidden).unwrap();
 
         // Store the index without vector details, as one built before they were
         // recorded is. Inference fails, so the commit cannot migrate it.
-        for idx in legacy.iter_mut().filter(|idx| idx.name == "vec_idx") {
-            idx.index_details = Some(Arc::new(vector_index_details_default()));
+        for idx in legacy
+            .iter_mut()
+            .filter(|idx| idx.metadata.name == "vec_idx")
+        {
+            idx.metadata.index_details = Some(Arc::new(vector_index_details_default()));
         }
         let raw_key = IndexMetadataKey {
             version: dataset.manifest.version,
@@ -3049,7 +3083,10 @@ mod tests {
         };
         dataset
             .index_cache
-            .insert_with_key(&raw_key, Arc::new(legacy))
+            .insert_with_key(
+                &raw_key,
+                Arc::new(legacy.into_iter().map(|entry| entry.metadata).collect()),
+            )
             .await;
         dataset.delete("false").await.unwrap();
 
@@ -3060,14 +3097,32 @@ mod tests {
             .unwrap();
         let listing = dataset.load_indices().await.unwrap();
         assert!(
-            vec_idx(&listing).index_details.unwrap().value.is_empty(),
+            vec_idx(
+                &listing
+                    .iter()
+                    .map(|entry| entry.metadata.clone())
+                    .collect::<Vec<_>>()
+            )
+            .index_details
+            .unwrap()
+            .value
+            .is_empty(),
             "inference must fail while the auxiliary file is unreadable"
         );
 
         std::fs::rename(&hidden, &aux_file).unwrap();
         let listing = dataset.load_indices().await.unwrap();
         assert_eq!(
-            derive_vector_index_type(&vec_idx(&listing).index_details.unwrap()),
+            derive_vector_index_type(
+                &vec_idx(
+                    &listing
+                        .iter()
+                        .map(|entry| entry.metadata.clone())
+                        .collect::<Vec<_>>()
+                )
+                .index_details
+                .unwrap()
+            ),
             "IVF_SQ",
             "the tagged listing pinned the uninferred details"
         );

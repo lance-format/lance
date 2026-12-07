@@ -55,11 +55,13 @@ async fn test_segment_merge_is_stamped_with_the_version_it_was_built_from() {
         .await
         .unwrap()
         .expect("a deferred-remap compaction leaves a reuse index");
-    let reuse_details = load_frag_reuse_index_details(&dataset, &reuse_meta)
+    let reuse_details = load_frag_reuse_index_details(&dataset, &reuse_meta.metadata)
         .await
         .unwrap();
     assert_eq!(reuse_details.versions.len(), 1);
-    let base_version = dataset.load_indices_by_name("id_idx").await.unwrap()[0].dataset_version;
+    let base_version = dataset.load_indices_by_name("id_idx").await.unwrap()[0]
+        .metadata
+        .dataset_version;
     assert!(
         base_version < reuse_details.versions[0].dataset_version,
         "the base segment must predate the reuse version for the stamp to matter"
@@ -96,7 +98,7 @@ async fn test_segment_merge_is_stamped_with_the_version_it_was_built_from() {
         "the new rows must merge into the base segment"
     );
     assert_eq!(
-        merged[0].dataset_version, built_from,
+        merged[0].metadata.dataset_version, built_from,
         "a merged segment is caught up with the manifest it was built from"
     );
 
@@ -107,7 +109,7 @@ async fn test_segment_merge_is_stamped_with_the_version_it_was_built_from() {
         .await
         .unwrap()
         .expect("the reuse index survives cleanup, trimmed to zero versions");
-    let details = load_frag_reuse_index_details(&dataset, &reuse_meta)
+    let details = load_frag_reuse_index_details(&dataset, &reuse_meta.metadata)
         .await
         .unwrap();
     assert_eq!(
@@ -176,6 +178,7 @@ async fn test_ivf_pq_index_remap_after_compaction(#[case] index_remap_mode: Inde
         .await
         .unwrap()
         .unwrap()
+        .metadata
         .uuid;
 
     // Delete rows scattered across fragments so the remap must drop some old
@@ -244,6 +247,7 @@ async fn test_ivf_pq_index_remap_after_compaction(#[case] index_remap_mode: Inde
             .await
             .unwrap()
             .unwrap()
+            .metadata
             .uuid,
         original_uuid,
         "vector index must be physically remapped inline"
@@ -355,7 +359,10 @@ async fn test_read_ivf_pq_index_v3_with_defer_index_remap() {
         .await
         .unwrap();
     let indices = dataset.load_indices().await.unwrap();
-    let original_index = indices.iter().find(|idx| idx.name == "vec_idx").unwrap();
+    let original_index = indices
+        .iter()
+        .find(|idx| idx.metadata.name == "vec_idx")
+        .unwrap();
 
     // Run compaction with deferred index remapping
     let options = CompactionOptions {
@@ -372,7 +379,7 @@ async fn test_read_ivf_pq_index_v3_with_defer_index_remap() {
     let Some(current_index) = dataset.load_index_by_name("vec_idx").await.unwrap() else {
         panic!("vec index must be available");
     };
-    assert_eq!(current_index.uuid, original_index.uuid);
+    assert_eq!(current_index.metadata.uuid, original_index.metadata.uuid);
 
     // Verify that KNN searches still work correctly and return the same counts
     let mut scanner = dataset.scan();
@@ -670,7 +677,7 @@ async fn test_compaction_merges_compatible_vector_segments(
     for fragment in dataset.get_fragments() {
         let mut segment = template.clone();
         segment.uuid = Uuid::new_v4();
-        segment.fragment_bitmap = Some(RoaringBitmap::from_iter([fragment.id() as u32]));
+        segment.fragment_bitmap = Some((RoaringBitmap::from_iter([fragment.id() as u32])).into());
         for file in ["index.idx", "auxiliary.idx"] {
             dataset
                 .table_state
@@ -733,7 +740,11 @@ async fn test_compaction_merges_compatible_vector_segments(
     let indices = dataset.load_indices_by_name("vec_idx").await.unwrap();
     assert_eq!(indices.len(), 1);
     assert_eq!(
-        indices[0].fragment_bitmap.as_ref().unwrap(),
+        indices[0]
+            .derived_coverage
+            .fragment_bitmap()
+            .as_ref()
+            .unwrap(),
         &RoaringBitmap::from_iter([dataset.get_fragments()[0].id() as u32])
     );
     dataset.validate().await.unwrap();
@@ -801,7 +812,7 @@ async fn test_stale_vector_segment_merge_requires_replan() {
     for fragment_ids in [[0, 1], [2, 3]] {
         let mut segment = template.clone();
         segment.uuid = Uuid::new_v4();
-        segment.fragment_bitmap = Some(RoaringBitmap::from_iter(fragment_ids));
+        segment.fragment_bitmap = Some((RoaringBitmap::from_iter(fragment_ids)).into());
         for file in template.files.as_ref().unwrap() {
             dataset
                 .table_state
@@ -1422,7 +1433,10 @@ async fn test_read_ivf_rq_index_v3_with_defer_index_remap() {
         .await
         .unwrap();
     let indices = dataset.load_indices().await.unwrap();
-    let original_index = indices.iter().find(|idx| idx.name == "vec_idx").unwrap();
+    let original_index = indices
+        .iter()
+        .find(|idx| idx.metadata.name == "vec_idx")
+        .unwrap();
 
     let options = CompactionOptions {
         target_rows_per_fragment: 2_000,
@@ -1436,14 +1450,14 @@ async fn test_read_ivf_rq_index_v3_with_defer_index_remap() {
     let Some(current_index) = dataset.load_index_by_name("vec_idx").await.unwrap() else {
         panic!("vec index must be available");
     };
-    assert_eq!(current_index.uuid, original_index.uuid);
+    assert_eq!(current_index.metadata.uuid, original_index.metadata.uuid);
 
     let frag_reuse_present = dataset
         .load_indices()
         .await
         .unwrap()
         .iter()
-        .any(|idx| idx.name == FRAG_REUSE_INDEX_NAME);
+        .any(|idx| idx.metadata.name == FRAG_REUSE_INDEX_NAME);
     assert!(
         frag_reuse_present,
         "defer_index_remap must record a {} index",
@@ -1568,9 +1582,13 @@ async fn repack_columns_preserves_vector_index() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(after.uuid, before.uuid, "index must not be rebuilt");
     assert_eq!(
-        after.fragment_bitmap, before.fragment_bitmap,
+        after.metadata.uuid, before.metadata.uuid,
+        "index must not be rebuilt"
+    );
+    assert_eq!(
+        after.derived_coverage.fragment_bitmap().clone(),
+        before.derived_coverage.fragment_bitmap().clone(),
         "index coverage must be unchanged"
     );
     assert_eq!(
@@ -1686,6 +1704,7 @@ async fn hnsw_level0_neighbor_ids(dataset: &Dataset) -> HashMap<i32, Vec<i32>> {
         .await
         .unwrap()
         .unwrap()
+        .metadata
         .uuid;
     let index = dataset
         .open_vector_index("vec", &uuid, &NoOpMetricsCollector)
@@ -1951,7 +1970,7 @@ async fn test_vector_caches_follow_a_history_that_keeps_its_uuid(#[case] legacy:
         .await
         .unwrap()
         .iter()
-        .find(|index| index.name == FRAG_REUSE_INDEX_NAME)
+        .find(|index| index.metadata.name == FRAG_REUSE_INDEX_NAME)
         .cloned()
         .unwrap();
     let options = CompactionOptions {
@@ -1976,7 +1995,7 @@ async fn test_vector_caches_follow_a_history_that_keeps_its_uuid(#[case] legacy:
     for (fragment, id) in new_fragments.iter_mut().zip(first_id..) {
         fragment.id = id;
     }
-    let mut versions = load_frag_reuse_index_details(&dataset, &current)
+    let mut versions = load_frag_reuse_index_details(&dataset, &current.metadata)
         .await
         .unwrap()
         .versions
@@ -1998,12 +2017,18 @@ async fn test_vector_caches_follow_a_history_that_keeps_its_uuid(#[case] legacy:
         content: Some(Content::Inline((&details).into())),
     };
     let mut entry = current.clone();
-    entry.index_details = Some(Arc::new(prost_types::Any {
-        type_url: current.index_details.as_ref().unwrap().type_url.clone(),
+    entry.metadata.index_details = Some(Arc::new(prost_types::Any {
+        type_url: current
+            .metadata
+            .index_details
+            .as_ref()
+            .unwrap()
+            .type_url
+            .clone(),
         value: proto.encode_to_vec(),
     }));
-    entry.fragment_bitmap = Some(details.new_frag_bitmap());
-    entry.dataset_version = dataset.manifest.version;
+    entry.metadata.fragment_bitmap = Some(details.new_frag_bitmap().into());
+    entry.metadata.dataset_version = dataset.manifest.version;
     let rewrite = Transaction::new(
         dataset.manifest.version,
         Operation::Rewrite {
@@ -2012,7 +2037,7 @@ async fn test_vector_caches_follow_a_history_that_keeps_its_uuid(#[case] legacy:
                 new_fragments,
             }],
             rewritten_indices: vec![],
-            frag_reuse_index: Some(entry),
+            frag_reuse_index: Some(entry.metadata),
         },
         None,
     );
@@ -2022,7 +2047,7 @@ async fn test_vector_caches_follow_a_history_that_keeps_its_uuid(#[case] legacy:
         .unwrap();
     let version = published.manifest.version;
     let kept = published.frag_reuse_index().await.unwrap().unwrap();
-    assert_eq!(kept.uuid, current.uuid);
+    assert_eq!(kept.uuid, current.metadata.uuid);
 
     let open = async |session: Option<Arc<crate::session::Session>>| {
         let mut builder =

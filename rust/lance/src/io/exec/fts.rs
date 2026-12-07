@@ -190,7 +190,11 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(committed.len(), fragment_ids.len());
-        (Arc::new(dataset), committed, fragment_ids)
+        (
+            Arc::new(dataset),
+            committed.into_iter().map(|entry| entry.metadata).collect(),
+            fragment_ids,
+        )
     }
 
     async fn create_named_segment_selection_fixture() -> (
@@ -261,10 +265,23 @@ mod tests {
             .unwrap();
         let first = dataset.load_indices_by_name("simple_idx").await.unwrap();
         let mut second = dataset.load_indices_by_name("raw_idx").await.unwrap();
-        second.sort_by_key(|segment| segment.fragment_bitmap.as_ref().unwrap().min().unwrap());
+        second.sort_by_key(|segment| {
+            segment
+                .derived_coverage
+                .fragment_bitmap()
+                .as_ref()
+                .unwrap()
+                .min()
+                .unwrap()
+        });
         assert_eq!(first.len(), 1);
         assert_eq!(second.len(), 2);
-        (Arc::new(dataset), first, second, fragment_ids)
+        (
+            Arc::new(dataset),
+            first.into_iter().map(|entry| entry.metadata).collect(),
+            second.into_iter().map(|entry| entry.metadata).collect(),
+            fragment_ids,
+        )
     }
 
     #[rstest]
@@ -317,7 +334,11 @@ mod tests {
                         query.clone(),
                         params.clone(),
                         PreFilterSource::None,
-                        segments.to_vec(),
+                        segments
+                            .iter()
+                            .cloned()
+                            .map(crate::utils::test::index_entry)
+                            .collect(),
                     )
                     .unwrap(),
                 ),
@@ -337,7 +358,11 @@ mod tests {
                         query.clone(),
                         params.clone(),
                         PreFilterSource::None,
-                        segments.to_vec(),
+                        segments
+                            .iter()
+                            .cloned()
+                            .map(crate::utils::test::index_entry)
+                            .collect(),
                     )
                     .unwrap(),
                 ),
@@ -355,7 +380,11 @@ mod tests {
                     query.clone(),
                     params.clone(),
                     PreFilterSource::None,
-                    segments.to_vec(),
+                    segments
+                        .iter()
+                        .cloned()
+                        .map(crate::utils::test::index_entry)
+                        .collect(),
                 )),
                 _ => unreachable!("fixture covers Match, Phrase and Boolean queries"),
             }
@@ -416,7 +445,13 @@ mod tests {
         let selection = if use_uuids {
             FtsSegmentSelection::exact_uuids(segments.iter().map(|segment| segment.uuid).collect())
         } else {
-            FtsSegmentSelection::exact_resolved(Arc::from(segments.clone()))
+            FtsSegmentSelection::exact_resolved(Arc::from(
+                segments
+                    .iter()
+                    .cloned()
+                    .map(crate::utils::test::index_entry)
+                    .collect::<Vec<_>>(),
+            ))
         };
         let selection = selection.with_index_name(index_name.to_owned());
         if use_uuids && !index_name.is_empty() {
@@ -454,7 +489,7 @@ mod tests {
                 result
                     .unwrap()
                     .iter()
-                    .map(|segment| segment.uuid)
+                    .map(|segment| segment.metadata.uuid)
                     .collect::<Vec<_>>(),
                 segments
                     .iter()
@@ -546,9 +581,18 @@ mod tests {
             .with_document_granularity(DocumentGranularity::Row);
         let params = FtsSearchParams::default().with_limit(Some(10));
         let metrics = IndexMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
-        let indices = open_fts_segments(&dataset, "text", &segments, &metrics)
-            .await
-            .unwrap();
+        let indices = open_fts_segments(
+            &dataset,
+            "text",
+            &segments
+                .iter()
+                .cloned()
+                .map(crate::utils::test::index_entry)
+                .collect::<Vec<_>>(),
+            &metrics,
+        )
+        .await
+        .unwrap();
         let mut tokenizer = tokenizer_for_match_query(&indices[0], query.fuzziness);
         let tokens = try_collect_query_tokens(&query.terms, &mut tokenizer).unwrap();
         let prepared = Arc::new(
@@ -581,7 +625,11 @@ mod tests {
                         query.clone().into(),
                         params.clone(),
                         PreFilterSource::None,
-                        selected.to_vec(),
+                        selected
+                            .iter()
+                            .cloned()
+                            .map(crate::utils::test::index_entry)
+                            .collect(),
                     )
                 };
                 Arc::new(if with_prepared {
@@ -605,7 +653,11 @@ mod tests {
                         query.clone(),
                         params.clone(),
                         PreFilterSource::None,
-                        selected.to_vec(),
+                        selected
+                            .iter()
+                            .cloned()
+                            .map(crate::utils::test::index_entry)
+                            .collect(),
                     )
                     .unwrap()
                 };
@@ -679,9 +731,18 @@ mod tests {
         );
         let params = FtsSearchParams::default().with_limit(Some(limit));
         let metrics = IndexMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
-        let indices = open_fts_segments(&dataset, "text", &segments, &metrics)
-            .await
-            .unwrap();
+        let indices = open_fts_segments(
+            &dataset,
+            "text",
+            &segments
+                .iter()
+                .cloned()
+                .map(crate::utils::test::index_entry)
+                .collect::<Vec<_>>(),
+            &metrics,
+        )
+        .await
+        .unwrap();
         let tokens = Tokens::new(vec![term.to_string()], indices[0].tokenizer().doc_type());
         let scorer = Arc::new(
             build_global_bm25_scorer(&indices, &tokens, &params, None)
@@ -694,7 +755,11 @@ mod tests {
                 query.clone(),
                 params.clone(),
                 PreFilterSource::None,
-                segments.clone(),
+                segments
+                    .clone()
+                    .into_iter()
+                    .map(crate::utils::test::index_entry)
+                    .collect(),
             )
             .with_base_scorer(scorer.clone()),
         );
@@ -704,7 +769,10 @@ mod tests {
                 query,
                 params,
                 "text".to_string(),
-                segments,
+                segments
+                    .into_iter()
+                    .map(crate::utils::test::index_entry)
+                    .collect(),
                 residual,
             ),
             scorer,
@@ -957,7 +1025,7 @@ mod tests {
             selected.clone(),
             residual(fixture.dataset().clone()).await,
         )
-        .with_index_name(&selected[0].name)
+        .with_index_name(&selected[0].metadata.name)
         .unwrap();
         if has_indexed_input {
             original = original.with_indexed_input(indexed, committed).unwrap();
@@ -1794,7 +1862,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let index = dataset
-            .open_generic_index("text", &index_meta.uuid, &NoOpMetricsCollector)
+            .open_generic_index("text", &index_meta.metadata.uuid, &NoOpMetricsCollector)
             .await
             .unwrap();
         let inverted_index = index.as_any().downcast_ref::<InvertedIndex>().unwrap();
@@ -2301,11 +2369,15 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(segments.len(), 1);
-        let coverage = segments[0].fragment_bitmap.as_ref().unwrap();
+        let coverage = segments[0]
+            .derived_coverage
+            .fragment_bitmap()
+            .as_ref()
+            .unwrap();
         assert_eq!(coverage.len(), 158);
         assert!(!coverage.contains(new_fragment as u32));
         assert!(coverage.iter().all(|id| (101..259).contains(&id)));
-        let index_uuid = segments[0].uuid;
+        let index_uuid = segments[0].metadata.uuid;
         let expected_indexed = (202..518)
             .filter(|id| !has_surviving_deletion || *id != 202)
             .collect::<Vec<_>>();
@@ -2313,9 +2385,16 @@ mod tests {
             .filter(|id| !has_surviving_deletion || *id != 202)
             .collect::<Vec<_>>();
 
-        // A normal metadata commit persists the healed bitmap without rewriting
-        // postings. Warm the index while the original FRI mapping still exists.
+        // A normal metadata commit preserves direct coverage. Explicitly
+        // recommitting the segment withdraws sources whose partial rewrite
+        // cannot serve a complete live fragment, without rewriting postings.
         dataset.delete("false").await.unwrap();
+        let listed = dataset.load_indices_by_name("text_idx").await.unwrap();
+        assert_eq!(listed[0].metadata.fragment_bitmap, raw_fts.fragment_bitmap);
+        dataset
+            .commit_existing_index_segments("text_idx", "text", vec![listed[0].metadata.clone()])
+            .await
+            .unwrap();
         let stored = read_manifest_indexes(
             &dataset.table_state.object_store,
             &dataset.table_state.manifest_location,
@@ -2325,7 +2404,7 @@ mod tests {
         .unwrap();
         let stored_fts = stored.iter().find(|i| i.name == "text_idx").unwrap();
         assert_eq!(stored_fts.uuid, index_uuid);
-        assert_eq!(stored_fts.fragment_bitmap.as_ref(), Some(coverage));
+        assert_eq!(stored_fts.fragment_bitmap.as_deref(), Some(coverage));
         let before_cleanup = dataset.clone();
         let original_fri = dataset.frag_reuse_index().await.unwrap().unwrap();
         assert_eq!(original_fri.details.versions.len(), 1);
@@ -2798,9 +2877,18 @@ mod tests {
         let search_params = FtsSearchParams::default().with_limit(Some(10));
         let metrics_set = ExecutionPlanMetricsSet::new();
         let metrics = IndexMetrics::new(&metrics_set, 0);
-        let indices = open_fts_segments(&dataset, "text", &segments, &metrics)
-            .await
-            .unwrap();
+        let indices = open_fts_segments(
+            &dataset,
+            "text",
+            &segments
+                .iter()
+                .cloned()
+                .map(crate::utils::test::index_entry)
+                .collect::<Vec<_>>(),
+            &metrics,
+        )
+        .await
+        .unwrap();
 
         let query: FtsQuery = BooleanQuery::new([
             (
@@ -2823,7 +2911,11 @@ mod tests {
             query.clone(),
             search_params.clone(),
             PreFilterSource::None,
-            segments.clone(),
+            segments
+                .clone()
+                .into_iter()
+                .map(crate::utils::test::index_entry)
+                .collect(),
         );
         let baseline_results = execute_results(&baseline).await.unwrap();
 
@@ -2839,7 +2931,11 @@ mod tests {
             query.clone(),
             search_params.clone(),
             PreFilterSource::None,
-            segments.clone(),
+            segments
+                .clone()
+                .into_iter()
+                .map(crate::utils::test::index_entry)
+                .collect(),
         )
         .with_base_scorer(complete_scorer);
         assert_eq!(
@@ -2859,7 +2955,11 @@ mod tests {
             query,
             search_params.clone(),
             PreFilterSource::None,
-            segments.clone(),
+            segments
+                .clone()
+                .into_iter()
+                .map(crate::utils::test::index_entry)
+                .collect(),
         )
         .with_base_scorer(incomplete_scorer);
 
@@ -2898,7 +2998,10 @@ mod tests {
             fuzzy_query.into(),
             search_params,
             PreFilterSource::None,
-            segments,
+            segments
+                .into_iter()
+                .map(crate::utils::test::index_entry)
+                .collect(),
         )
         .with_base_scorer(scorer_without_fuzzy_expansion);
         let error = execute_results(&fuzzy_override).await.unwrap_err();
@@ -2935,7 +3038,14 @@ mod tests {
             query.clone(),
             params.clone(),
             PreFilterSource::None,
-            vec![("title".to_string(), segments.clone())],
+            vec![(
+                "title".to_string(),
+                segments
+                    .clone()
+                    .into_iter()
+                    .map(crate::utils::test::index_entry)
+                    .collect(),
+            )],
         )
         .unwrap_err();
         assert!(
@@ -2949,8 +3059,22 @@ mod tests {
             FtsSearchParams::default(),
             PreFilterSource::None,
             vec![
-                ("title".to_string(), segments.clone()),
-                ("body".to_string(), segments.clone()),
+                (
+                    "title".to_string(),
+                    segments
+                        .clone()
+                        .into_iter()
+                        .map(crate::utils::test::index_entry)
+                        .collect(),
+                ),
+                (
+                    "body".to_string(),
+                    segments
+                        .clone()
+                        .into_iter()
+                        .map(crate::utils::test::index_entry)
+                        .collect(),
+                ),
             ],
         )
         .unwrap_err();
@@ -2967,8 +3091,21 @@ mod tests {
             params,
             PreFilterSource::None,
             vec![
-                ("title".to_string(), segments.clone()),
-                ("body".to_string(), segments),
+                (
+                    "title".to_string(),
+                    segments
+                        .clone()
+                        .into_iter()
+                        .map(crate::utils::test::index_entry)
+                        .collect(),
+                ),
+                (
+                    "body".to_string(),
+                    segments
+                        .into_iter()
+                        .map(crate::utils::test::index_entry)
+                        .collect(),
+                ),
             ],
         )
         .unwrap();
@@ -3224,7 +3361,9 @@ mod tests {
             dataset.optimize_indices(&options).await.unwrap();
         } else {
             let merged = dataset
-                .merge_existing_index_segments(segments)
+                .merge_existing_index_segments(
+                    segments.into_iter().map(|entry| entry.metadata).collect(),
+                )
                 .await
                 .unwrap();
             dataset

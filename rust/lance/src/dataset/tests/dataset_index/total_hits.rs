@@ -316,8 +316,10 @@ async fn fts_total_hits_after_compaction_with_deferred_remap() {
             .is_some()
     );
     assert_eq!(
-        view.load_indices_by_name("text_idx").await.unwrap()[0].uuid,
-        index[0].uuid
+        view.load_indices_by_name("text_idx").await.unwrap()[0]
+            .metadata
+            .uuid,
+        index[0].metadata.uuid
     );
     let current = matching_row_ids(&view, "red").await;
     assert_eq!(current.len(), 2);

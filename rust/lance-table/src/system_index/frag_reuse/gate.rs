@@ -369,7 +369,7 @@ pub fn covered_bare_rewrite(
             Some(bitmap) if bitmap.is_disjoint(rewritten) => None,
             Some(bitmap) => Some(BareRewriteRefusal::Covered {
                 index: index.name.clone(),
-                overlap: bitmap & rewritten,
+                overlap: &**(bitmap) & rewritten,
             }),
             None => Some(BareRewriteRefusal::UnknownCoverage {
                 index: index.name.clone(),

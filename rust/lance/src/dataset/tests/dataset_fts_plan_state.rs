@@ -487,7 +487,7 @@ async fn named_fts_scanner_metadata(#[case] index_name: &str, #[case] count: u64
         corpus.segment_uuids,
         segments
             .iter()
-            .map(|segment| segment.uuid.as_bytes().to_vec())
+            .map(|segment| segment.metadata.uuid.as_bytes().to_vec())
             .collect::<Vec<_>>()
     );
     assert_eq!(corpus.terms.len(), 1);
@@ -969,7 +969,7 @@ async fn indexed_fts_state_list_granularity(
                     query,
                     FtsSearchParams::default(),
                     PreFilterSource::None,
-                    vec![segments[1].clone()],
+                    vec![crate::utils::test::index_entry(segments[1].clone())],
                     granularity,
                 ),
                 Selection::Uuids => <$ty>::new_with_segment_uuids_and_document_granularity(
@@ -1181,7 +1181,10 @@ async fn indexed_fts_state_prepared_canonical_vocabulary(
             query.clone(),
             params.clone(),
             PreFilterSource::None,
-            selected,
+            selected
+                .into_iter()
+                .map(crate::utils::test::index_entry)
+                .collect(),
             DocumentGranularity::Row,
         )
     };

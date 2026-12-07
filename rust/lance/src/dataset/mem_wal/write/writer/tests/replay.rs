@@ -148,7 +148,10 @@ async fn test_dictionary_capacity_survives_replay_and_flush() {
     let uri = format!("{base_uri}/_mem_wal/{shard_id}/{}", first.path);
     let generation = Dataset::open(&uri).await.unwrap();
     assert_eq!(generation.get_fragments().len(), 1);
-    assert_eq!(generation.load_indices().await.unwrap()[0].name, "id_btree");
+    assert_eq!(
+        generation.load_indices().await.unwrap()[0].metadata.name,
+        "id_btree"
+    );
     let mut scan = generation.scan();
     scan.filter("id = 0").unwrap().with_row_address();
     let plan = scan.explain_plan(false).await.unwrap();

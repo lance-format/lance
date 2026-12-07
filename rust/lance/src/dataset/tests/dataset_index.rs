@@ -153,13 +153,19 @@ async fn test_create_index(
         .await
         .unwrap();
     let indices = dataset.load_indices().await.unwrap();
-    let actual = indices.first().unwrap().dataset_version;
+    let actual = indices.first().unwrap().metadata.dataset_version;
     let expected = dataset.manifest.version - 2;
     assert_eq!(actual, expected);
     dataset.validate().await.unwrap();
     // Fragment bitmap should show the original fragments, and not include
     // the newly appended fragment.
-    let fragment_bitmap = indices.first().unwrap().fragment_bitmap.as_ref().unwrap();
+    let fragment_bitmap = indices
+        .first()
+        .unwrap()
+        .derived_coverage
+        .fragment_bitmap()
+        .as_ref()
+        .unwrap();
     assert_eq!(fragment_bitmap.len(), 1);
     assert!(fragment_bitmap.contains(0));
 
@@ -204,7 +210,13 @@ async fn test_create_index(
     assert!(dataset.load_indices().await.unwrap().is_empty());
     dataset.validate().await.unwrap();
 
-    let fragment_bitmap = indices.first().unwrap().fragment_bitmap.as_ref().unwrap();
+    let fragment_bitmap = indices
+        .first()
+        .unwrap()
+        .derived_coverage
+        .fragment_bitmap()
+        .as_ref()
+        .unwrap();
     assert_eq!(fragment_bitmap.len(), 1);
     assert!(fragment_bitmap.contains(0));
 }
@@ -329,8 +341,9 @@ async fn test_optimize_skips_a_covered_index_without_blocking_others(#[case] sta
         .await
         .unwrap()
         .iter()
-        .find(|idx| !idx.covering_fields.is_empty())
+        .find(|idx| !idx.metadata.covering_fields.is_empty())
         .expect("the covered index should exist")
+        .metadata
         .uuid;
 
     if stale {
@@ -346,17 +359,16 @@ async fn test_optimize_skips_a_covered_index_without_blocking_others(#[case] sta
 
     let after = dataset.load_indices().await.unwrap();
     assert!(
-        after
-            .iter()
-            .any(|idx| idx.uuid == covered_uuid && idx.covering_fields == vec![payload_id]),
+        after.iter().any(|idx| idx.metadata.uuid == covered_uuid
+            && idx.metadata.covering_fields == vec![payload_id]),
         "the covered index must be left exactly as it was"
     );
 
     if stale {
         let payload_idx = after
             .iter()
-            .filter(|idx| idx.name == "payload_idx")
-            .filter_map(|idx| idx.fragment_bitmap.as_ref())
+            .filter(|idx| idx.metadata.name == "payload_idx")
+            .filter_map(|idx| idx.derived_coverage.fragment_bitmap().as_ref())
             .fold(roaring::RoaringBitmap::new(), |mut acc, bitmap| {
                 acc |= bitmap;
                 acc
@@ -392,8 +404,9 @@ async fn test_optimize_skips_a_stale_covered_scalar_index() {
         .await
         .unwrap()
         .iter()
-        .find(|idx| !idx.covering_fields.is_empty())
+        .find(|idx| !idx.metadata.covering_fields.is_empty())
         .expect("the covered index should exist")
+        .metadata
         .uuid;
 
     // Both scalar groups now have an unindexed fragment, so the covered one
@@ -407,9 +420,8 @@ async fn test_optimize_skips_a_stale_covered_scalar_index() {
 
     let after = dataset.load_indices().await.unwrap();
     assert!(
-        after
-            .iter()
-            .any(|idx| idx.uuid == covered_uuid && idx.covering_fields == vec![carried_id]),
+        after.iter().any(|idx| idx.metadata.uuid == covered_uuid
+            && idx.metadata.covering_fields == vec![carried_id]),
         "the covered scalar index must be left exactly as it was, not rebuilt"
     );
     // The unrelated scalar index was still maintained, so the skip is scoped to
@@ -417,8 +429,8 @@ async fn test_optimize_skips_a_stale_covered_scalar_index() {
     let b_id = dataset.schema().field_id("b").unwrap();
     let b_coverage = after
         .iter()
-        .filter(|idx| idx.fields == vec![b_id])
-        .filter_map(|idx| idx.fragment_bitmap.as_ref())
+        .filter(|idx| idx.metadata.fields == vec![b_id])
+        .filter_map(|idx| idx.derived_coverage.fragment_bitmap().as_ref())
         .fold(roaring::RoaringBitmap::new(), |mut acc, bitmap| {
             acc |= bitmap;
             acc
@@ -450,8 +462,8 @@ async fn test_optimize_indices_rejects_a_covered_index() {
     covering::append_vector_payload_rows(&mut dataset, 256).await;
 
     let before = dataset.load_indices().await.unwrap();
-    let before_uuid = before[0].uuid;
-    let covered_name = before[0].name.clone();
+    let before_uuid = before[0].metadata.uuid;
+    let covered_name = before[0].metadata.name.clone();
 
     // Name the covered index: the refusal is reserved for a caller that targeted
     // it. An unfiltered call skips it instead, which
@@ -469,16 +481,18 @@ async fn test_optimize_indices_rejects_a_covered_index() {
     let after = dataset.load_indices().await.unwrap();
     assert_eq!(after.len(), 1);
     assert_eq!(
-        after[0].uuid, before_uuid,
+        after[0].metadata.uuid, before_uuid,
         "a refused optimize must not replace the index"
     );
-    assert_eq!(after[0].covering_fields, vec![payload_id]);
-    assert_eq!(after[0].fields, vec![vec_id, payload_id]);
+    assert_eq!(after[0].metadata.covering_fields, vec![payload_id]);
+    assert_eq!(after[0].metadata.fields, vec![vec_id, payload_id]);
 
     // The appended data above is unindexed, so this really is a case optimize
     // would otherwise have merged -- the refusal is not the no-op path.
     assert!(
-        after.iter().all(|idx| !idx.covering_fields.is_empty()),
+        after
+            .iter()
+            .all(|idx| !idx.metadata.covering_fields.is_empty()),
         "precondition: the only index is still the covered one"
     );
 }
@@ -522,9 +536,9 @@ async fn test_create_scalar_index(
     let indices = dataset.load_indices_by_name(&index_name).await.unwrap();
 
     assert_eq!(indices.len(), 1);
-    assert_eq!(indices[0].dataset_version, 1);
-    assert_eq!(indices[0].fields, vec![0]);
-    assert_eq!(indices[0].name, index_name);
+    assert_eq!(indices[0].metadata.dataset_version, 1);
+    assert_eq!(indices[0].metadata.fields, vec![0]);
+    assert_eq!(indices[0].metadata.name, index_name);
 
     dataset.index_statistics(&index_name).await.unwrap();
 }
@@ -840,13 +854,19 @@ async fn test_create_int8_index(
         .await
         .unwrap();
     let indices = dataset.load_indices().await.unwrap();
-    let actual = indices.first().unwrap().dataset_version;
+    let actual = indices.first().unwrap().metadata.dataset_version;
     let expected = dataset.manifest.version - 2;
     assert_eq!(actual, expected);
     dataset.validate().await.unwrap();
     // Fragment bitmap should show the original fragments, and not include
     // the newly appended fragment.
-    let fragment_bitmap = indices.first().unwrap().fragment_bitmap.as_ref().unwrap();
+    let fragment_bitmap = indices
+        .first()
+        .unwrap()
+        .derived_coverage
+        .fragment_bitmap()
+        .as_ref()
+        .unwrap();
     assert_eq!(fragment_bitmap.len(), 1);
     assert!(fragment_bitmap.contains(0));
 
@@ -878,7 +898,13 @@ async fn test_create_int8_index(
     assert!(dataset.load_indices().await.unwrap().is_empty());
     dataset.validate().await.unwrap();
 
-    let fragment_bitmap = indices.first().unwrap().fragment_bitmap.as_ref().unwrap();
+    let fragment_bitmap = indices
+        .first()
+        .unwrap()
+        .derived_coverage
+        .fragment_bitmap()
+        .as_ref()
+        .unwrap();
     assert_eq!(fragment_bitmap.len(), 1);
     assert!(fragment_bitmap.contains(0));
 }
@@ -1137,7 +1163,7 @@ async fn test_search_empty_after_delete(
     // // Verify the index has an empty effective fragment bitmap
     // let index = &indices[0];
     // let effective_bitmap = index
-    //     .effective_fragment_bitmap(&dataset.fragment_bitmap)
+    //     .fragment_bitmap.as_deref().map(|stored| stored & &dataset.fragment_bitmap)
     //     .unwrap();
     // assert!(effective_bitmap.is_empty());
 
@@ -3486,7 +3512,11 @@ async fn test_partial_compound_hybrid_prunes_same_path_different_base_rewrite() 
         .await
         .unwrap()
         .unwrap();
-    let coverage = committed.fragment_bitmap.as_ref().unwrap();
+    let coverage = committed
+        .derived_coverage
+        .fragment_bitmap()
+        .as_ref()
+        .unwrap();
     assert!(
         coverage.contains(0),
         "the unchanged physical file must remain covered"
@@ -4343,7 +4373,12 @@ async fn test_fts_on_nested_fields() {
     let indices = dataset.load_indices().await.unwrap();
     let indexed_fields = indices
         .iter()
-        .map(|index| dataset.schema().field_path(index.fields[0]).unwrap())
+        .map(|index| {
+            dataset
+                .schema()
+                .field_path(index.metadata.fields[0])
+                .unwrap()
+        })
         .collect::<HashSet<_>>();
     assert_eq!(
         indexed_fields,
@@ -6286,7 +6321,12 @@ async fn test_fts_v1_remains_queryable_after_append_optimize() {
         .create_index(&["text"], IndexType::Inverted, None, &params, true)
         .await
         .unwrap();
-    assert_eq!(dataset.load_indices().await.unwrap()[0].index_version, 1);
+    assert_eq!(
+        dataset.load_indices().await.unwrap()[0]
+            .metadata
+            .index_version,
+        1
+    );
 
     let appended = StringArray::from(vec!["alpha appended"]);
     let batch = RecordBatch::try_new(
@@ -6321,7 +6361,7 @@ async fn test_fts_v1_remains_queryable_after_append_optimize() {
             .await
             .unwrap()
             .iter()
-            .all(|index| index.index_version == 1)
+            .all(|index| index.metadata.index_version == 1)
     );
 }
 
@@ -9054,17 +9094,22 @@ async fn test_compaction_preserves_recorded_json_type() {
         .unwrap();
     let mut indices = dataset.load_indices_by_name("json_idx").await.unwrap();
     let old_segment = indices[0].clone();
-    let old_id = old_segment.uuid;
-    let mut details: lance_index::pb::JsonIndexDetails =
-        indices[0].index_details.as_ref().unwrap().to_msg().unwrap();
+    let old_id = old_segment.metadata.uuid;
+    let mut details: lance_index::pb::JsonIndexDetails = indices[0]
+        .metadata
+        .index_details
+        .as_ref()
+        .unwrap()
+        .to_msg()
+        .unwrap();
     details.target_data_type = lance_index::pb::JsonTargetDataType::Int64 as i32;
     let details = prost_types::Any::from_msg(&details).unwrap();
-    indices[0].index_details = Some(Arc::new(details.clone()));
+    indices[0].metadata.index_details = Some(Arc::new(details.clone()));
     let transaction = Transaction::new(
         dataset.manifest.version,
         Operation::CreateIndex {
-            new_indices: indices,
-            removed_indices: vec![old_segment],
+            new_indices: indices.into_iter().map(|entry| entry.metadata).collect(),
+            removed_indices: vec![old_segment.metadata],
         },
         None,
     );
@@ -9081,8 +9126,8 @@ async fn test_compaction_preserves_recorded_json_type() {
     .unwrap();
     assert_eq!(dataset.get_fragments().len(), 1);
     let indices = dataset.load_indices_by_name("json_idx").await.unwrap();
-    assert_eq!(indices[0].index_details.as_deref(), Some(&details));
-    assert_ne!(indices[0].uuid, old_id);
+    assert_eq!(indices[0].metadata.index_details.as_deref(), Some(&details));
+    assert_ne!(indices[0].metadata.uuid, old_id);
     for indexed in [false, true] {
         let mut scan = dataset.scan();
         scan.use_scalar_index(indexed)
@@ -9157,8 +9202,13 @@ async fn test_json_btree_infers_types_across_fragments() {
             .await
             .unwrap();
         let indices = dataset.load_indices_by_name(&name).await.unwrap();
-        let details: JsonIndexDetails =
-            indices[0].index_details.as_ref().unwrap().to_msg().unwrap();
+        let details: JsonIndexDetails = indices[0]
+            .metadata
+            .index_details
+            .as_ref()
+            .unwrap()
+            .to_msg()
+            .unwrap();
         assert_eq!(details.target_data_type, expected_type as i32);
     }
 
@@ -9526,7 +9576,14 @@ async fn test_optimize_json_btree_index(#[case] append_rebuild: bool) {
         .await
         .unwrap()
         .iter()
-        .flat_map(|index| index.fragment_bitmap.as_ref().unwrap().iter())
+        .flat_map(|index| {
+            index
+                .derived_coverage
+                .fragment_bitmap()
+                .as_ref()
+                .unwrap()
+                .iter()
+        })
         .collect::<HashSet<_>>();
     assert_eq!(indexed_fragments, HashSet::from([0, 1, 2]));
 
@@ -9543,7 +9600,7 @@ async fn test_optimize_json_btree_index(#[case] append_rebuild: bool) {
     // segments keep the pre-migration version older builds can read.
     for index in dataset.load_indices_by_name("json_idx").await.unwrap() {
         assert_eq!(
-            index.index_version,
+            index.metadata.index_version,
             lance_index::scalar::json::JSON_ROW_ID_DOMAIN_VERSION as i32
         );
     }
@@ -9626,10 +9683,10 @@ async fn test_json_btree_row_addr_domain_with_stable_row_ids() {
     let segments = dataset.load_indices_by_name("json_idx").await.unwrap();
     assert_eq!(segments.len(), 1);
     assert_eq!(
-        segments[0].index_version,
+        segments[0].metadata.index_version,
         lance_index::scalar::json::JSON_ROW_ADDR_DOMAIN_VERSION as i32
     );
-    assert!(segments[0].results_are_row_addrs());
+    assert!(segments[0].metadata.results_are_row_addrs());
 
     dataset
         .delete("json_get_int(json, 'val') = 5")
@@ -9648,7 +9705,7 @@ async fn test_json_btree_row_addr_domain_with_stable_row_ids() {
 
     let segments = dataset.load_indices_by_name("json_idx").await.unwrap();
     assert_eq!(segments.len(), 1, "{segments:?}");
-    assert!(segments[0].results_are_row_addrs());
+    assert!(segments[0].metadata.results_are_row_addrs());
     assert_json_index_matches_scan(&dataset, &[1, 5, 6, 9, 14]).await;
 }
 
@@ -9713,7 +9770,7 @@ async fn test_optimize_rebuilds_legacy_json_segment_with_stable_row_ids(
 
     let segments = dataset.load_indices_by_name("json_idx").await.unwrap();
     assert_eq!(segments.len(), 1, "{segments:?}");
-    assert!(segments[0].results_are_row_addrs());
+    assert!(segments[0].metadata.results_are_row_addrs());
     assert_json_index_matches_scan(&dataset, &[1, 6, 9, 14]).await;
 }
 
@@ -10648,7 +10705,10 @@ async fn test_sql_contains_tokens() {
     let reader = RecordBatchIterator::new(vec![Ok(appended.clone())], appended.schema());
     dataset.append(reader, None).await.unwrap();
 
-    let index_name = dataset.load_indices().await.unwrap()[0].name.clone();
+    let index_name = dataset.load_indices().await.unwrap()[0]
+        .metadata
+        .name
+        .clone();
     let mut scanner = dataset.scan();
     scanner
         .filter("contains_tokens(text, 'cat catch fish')")
@@ -10727,7 +10787,7 @@ async fn test_existing_ngram_index_with_positions_keeps_working(
     target.initialize_indices(&dataset).await.unwrap();
     let copied = target.load_indices().await.unwrap();
     assert_eq!(copied.len(), 1);
-    let copied_params = load_scalar_segment_params(&target, &copied[0])
+    let copied_params = load_scalar_segment_params(&target, &copied[0].metadata)
         .await
         .unwrap();
     let copied_params: serde_json::Value =
@@ -11308,7 +11368,7 @@ async fn test_load_scalar_segment_params(#[case] index_type: &str, #[case] zone_
 
     let mut dataset = Dataset::open(test_uri.as_str()).await.unwrap();
     let indices = dataset.load_indices().await.unwrap();
-    let recovered = load_scalar_segment_params(&dataset, &indices[0])
+    let recovered = load_scalar_segment_params(&dataset, &indices[0].metadata)
         .await
         .unwrap();
     assert_eq!(recovered.index_type, index_type);
@@ -11320,17 +11380,17 @@ async fn test_load_scalar_segment_params(#[case] index_type: &str, #[case] zone_
         assert_eq!(recovered.params, None);
     }
     let opened = dataset
-        .open_scalar_index("value", &indices[0].uuid, &NoOpMetricsCollector)
+        .open_scalar_index("value", &indices[0].metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     assert_eq!(recovered, opened.derive_index_params().unwrap());
 
     let mut covered = indices[0].clone();
     let payload_id = dataset.schema().field_id("payload").unwrap();
-    covered.fields.push(payload_id);
-    covered.covering_fields.push(payload_id);
+    covered.metadata.fields.push(payload_id);
+    covered.metadata.covering_fields.push(payload_id);
     assert_eq!(
-        load_scalar_segment_params(&dataset, &covered)
+        load_scalar_segment_params(&dataset, &covered.metadata)
             .await
             .unwrap(),
         recovered
@@ -11398,7 +11458,7 @@ async fn test_load_scalar_segment_params_json_rebuild_preserves_type() {
 
     let mut dataset = Dataset::open(test_uri.as_str()).await.unwrap();
     let segments = dataset.load_indices_by_name("json_idx").await.unwrap();
-    let recovered = load_scalar_segment_params(&dataset, &segments[0])
+    let recovered = load_scalar_segment_params(&dataset, &segments[0].metadata)
         .await
         .unwrap();
     assert_eq!(recovered.index_type, "json");
@@ -11425,17 +11485,21 @@ async fn test_load_scalar_segment_params_json_rebuild_preserves_type() {
     let segments = dataset.load_indices_by_name("json_idx").await.unwrap();
     assert_eq!(segments.len(), 1);
     assert_eq!(
-        segments[0].fragment_bitmap.as_ref().unwrap(),
+        segments[0]
+            .derived_coverage
+            .fragment_bitmap()
+            .as_ref()
+            .unwrap(),
         &roaring::RoaringBitmap::from_iter([1, 2])
     );
     assert_eq!(
-        load_scalar_segment_params(&dataset, &segments[0])
+        load_scalar_segment_params(&dataset, &segments[0].metadata)
             .await
             .unwrap(),
         recovered
     );
     let opened = dataset
-        .open_scalar_index("json", &segments[0].uuid, &NoOpMetricsCollector)
+        .open_scalar_index("json", &segments[0].metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     assert_eq!(opened.training_data_type(), Some(DataType::Int64));
@@ -11547,16 +11611,16 @@ async fn test_load_segment_params_full_fidelity(
         .expect("FTS index segments");
     dataset.session().index_cache.clear().await;
     let cache_entries = dataset.index_cache_entry_count().await;
-    let read = crate::index::scalar::load_segment_params(&dataset, &segments[0])
+    let read = crate::index::scalar::load_segment_params(&dataset, &segments[0].metadata)
         .await
         .unwrap();
-    let recovered = load_scalar_segment_params(&dataset, &segments[0])
+    let recovered = load_scalar_segment_params(&dataset, &segments[0].metadata)
         .await
         .unwrap();
     assert_eq!(dataset.index_cache_entry_count().await, cache_entries);
 
     let generic = dataset
-        .open_generic_index("text", &segments[0].uuid, &NoOpMetricsCollector)
+        .open_generic_index("text", &segments[0].metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     let opened = generic
@@ -11599,14 +11663,14 @@ async fn test_load_scalar_segment_params_legacy_fts(
     assert_eq!(indices.len(), 1);
     let mut segment = indices[0].clone();
     if omit_details {
-        segment.index_details = None;
+        segment.metadata.index_details = None;
     }
-    let recovered = load_scalar_segment_params(&dataset, &segment)
+    let recovered = load_scalar_segment_params(&dataset, &segment.metadata)
         .await
         .unwrap();
 
     let opened = dataset
-        .open_scalar_index("text", &indices[0].uuid, &NoOpMetricsCollector)
+        .open_scalar_index("text", &indices[0].metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     let derived = opened.derive_index_params().unwrap();
@@ -11667,14 +11731,14 @@ async fn test_compaction_withdraws_a_covered_index_without_failing() {
     let payload_id = dataset.schema().field_id("payload").unwrap();
     let current = dataset.load_indices().await.unwrap();
     let mut covered = current[0].clone();
-    covered.fields = vec![vec_id, payload_id];
-    covered.covering_fields = vec![payload_id];
+    covered.metadata.fields = vec![vec_id, payload_id];
+    covered.metadata.covering_fields = vec![payload_id];
 
     let transaction = Transaction::new(
         dataset.manifest.version,
         Operation::CreateIndex {
-            new_indices: vec![covered],
-            removed_indices: current.to_vec(),
+            new_indices: vec![covered.metadata],
+            removed_indices: current.iter().map(|entry| entry.metadata.clone()).collect(),
         },
         None,
     );
@@ -11705,12 +11769,16 @@ async fn test_compaction_withdraws_a_covered_index_without_failing() {
     // no query can be answered from a payload the storage never held.
     let after = dataset.load_indices().await.unwrap();
     assert_eq!(after.len(), 1);
-    assert_eq!(after[0].covering_fields, vec![payload_id]);
+    assert_eq!(after[0].metadata.covering_fields, vec![payload_id]);
     let live: roaring::RoaringBitmap = dataset.fragments().iter().map(|f| f.id as u32).collect();
-    let effective = after[0].effective_fragment_bitmap(&live);
+    let effective = after[0]
+        .metadata
+        .fragment_bitmap
+        .as_deref()
+        .map(|stored| stored & &live);
     assert!(
         effective.is_none_or(|bitmap| bitmap.is_empty()),
         "a withdrawn covered index must stop covering fragments, got {:?}",
-        after[0].fragment_bitmap
+        after[0].derived_coverage.fragment_bitmap().clone()
     );
 }

@@ -68,7 +68,7 @@ async fn test_merge_list_element_segments() {
     assert_eq!(merged.index_details, segments[0].index_details);
     assert_eq!(
         merged.fragment_bitmap,
-        Some(RoaringBitmap::from_iter([0, 1]))
+        Some(Into::into(RoaringBitmap::from_iter([0, 1])))
     );
     let err = dataset
         .merge_existing_index_segments(vec![segments.remove(0), reversed])
@@ -139,7 +139,7 @@ fn test_merged_covered_metadata_is_committable() {
         fields: vec![7, 11],
         covering_fields: vec![11],
         dataset_version: 1,
-        fragment_bitmap: Some(RoaringBitmap::from_iter([0u32])),
+        fragment_bitmap: Some((RoaringBitmap::from_iter([0u32])).into()),
         index_details: None,
         index_version: 0,
         created_at: None,

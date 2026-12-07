@@ -9,7 +9,7 @@
 //! [`Transaction::prepare_indices`](crate::transaction::Transaction::prepare_indices)
 //! reads the index list as it is, keeps that original list untouched, and
 //! derives a prepared list on which an in-place column rewrite has already
-//! withdrawn or pruned the coverage it invalidates (on a table with a tagged
+//! withdrawn or pruned the coverage it invalidates (on a table with a
 //! fragment reuse history along the lineage, on any other table by fragment
 //! id). The builder then applies the operation to the prepared list and
 //! publishes only the final list; the original list is what MemWAL coverage

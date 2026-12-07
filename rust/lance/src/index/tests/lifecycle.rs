@@ -49,7 +49,7 @@ async fn test_drop_index() {
     assert_eq!(dataset.load_indices().await.unwrap().len(), 1);
 
     // Even though we didn't give the scalar index a name it still has an auto-generated one we can use
-    let scalar_idx_name = &dataset.load_indices().await.unwrap()[0].name;
+    let scalar_idx_name = &dataset.load_indices().await.unwrap()[0].metadata.name;
     dataset.drop_index(scalar_idx_name).await.unwrap();
 
     assert_eq!(dataset.load_indices().await.unwrap().len(), 0);
@@ -162,7 +162,10 @@ async fn test_shallow_clone_with_index() {
     // Verify indices were created
     let indices = dataset.load_indices().await.unwrap();
     assert_eq!(indices.len(), 2, "Should have 2 indices");
-    let index_names: HashSet<String> = indices.iter().map(|idx| idx.name.clone()).collect();
+    let index_names: HashSet<String> = indices
+        .iter()
+        .map(|idx| idx.metadata.name.clone())
+        .collect();
     assert!(index_names.contains("vector_idx"));
     assert!(index_names.contains("category_idx"));
 
@@ -250,11 +253,11 @@ async fn test_shallow_clone_with_index() {
         let indices_before_optimize = round_cloned_dataset.load_indices().await.unwrap();
         let vector_idx_before = indices_before_optimize
             .iter()
-            .find(|idx| idx.name == "vector_idx")
+            .find(|idx| idx.metadata.name == "vector_idx")
             .unwrap();
         let category_idx_before = indices_before_optimize
             .iter()
-            .find(|idx| idx.name == "category_idx")
+            .find(|idx| idx.metadata.name == "category_idx")
             .unwrap();
 
         // Optimize indices
@@ -267,20 +270,20 @@ async fn test_shallow_clone_with_index() {
         let optimized_indices = round_cloned_dataset.load_indices().await.unwrap();
         let new_vector_idx = optimized_indices
             .iter()
-            .find(|idx| idx.name == "vector_idx")
+            .find(|idx| idx.metadata.name == "vector_idx")
             .unwrap();
         let new_category_idx = optimized_indices
             .iter()
-            .find(|idx| idx.name == "category_idx")
+            .find(|idx| idx.metadata.name == "category_idx")
             .unwrap();
 
         assert_ne!(
-            new_vector_idx.uuid, vector_idx_before.uuid,
+            new_vector_idx.metadata.uuid, vector_idx_before.metadata.uuid,
             "Round {}: Vector index should have a new UUID after optimization",
             round
         );
         assert_ne!(
-            new_category_idx.uuid, category_idx_before.uuid,
+            new_category_idx.metadata.uuid, category_idx_before.metadata.uuid,
             "Round {}: Category index should have a new UUID after optimization",
             round
         );
@@ -288,8 +291,8 @@ async fn test_shallow_clone_with_index() {
         // Verify the location of index files
         use std::path::PathBuf;
         let clone_indices_dir = PathBuf::from(round_cloned_uri).join("_indices");
-        let vector_index_dir = clone_indices_dir.join(new_vector_idx.uuid.to_string());
-        let category_index_dir = clone_indices_dir.join(new_category_idx.uuid.to_string());
+        let vector_index_dir = clone_indices_dir.join(new_vector_idx.metadata.uuid.to_string());
+        let category_index_dir = clone_indices_dir.join(new_category_idx.metadata.uuid.to_string());
 
         assert!(
             vector_index_dir.exists(),
@@ -306,20 +309,21 @@ async fn test_shallow_clone_with_index() {
 
         // Verify base id
         assert!(
-            new_vector_idx.base_id.is_none(),
+            new_vector_idx.metadata.base_id.is_none(),
             "Round {}: New vector index should not have base_id after optimization in cloned dataset",
             round
         );
         assert!(
-            new_category_idx.base_id.is_none(),
+            new_category_idx.metadata.base_id.is_none(),
             "Round {}: New category index should not have base_id after optimization in cloned dataset",
             round
         );
 
         // Verify the source location does NOT contain new data
         let original_indices_dir = PathBuf::from(current_dataset.uri()).join("_indices");
-        let wrong_vector_dir = original_indices_dir.join(new_vector_idx.uuid.to_string());
-        let wrong_category_dir = original_indices_dir.join(new_category_idx.uuid.to_string());
+        let wrong_vector_dir = original_indices_dir.join(new_vector_idx.metadata.uuid.to_string());
+        let wrong_category_dir =
+            original_indices_dir.join(new_category_idx.metadata.uuid.to_string());
 
         assert!(
             !wrong_vector_dir.exists(),
@@ -427,8 +431,10 @@ async fn test_shallow_clone_with_index() {
         2,
         "Final cloned dataset should have 2 indices"
     );
-    let cloned_index_names: HashSet<String> =
-        cloned_indices.iter().map(|idx| idx.name.clone()).collect();
+    let cloned_index_names: HashSet<String> = cloned_indices
+        .iter()
+        .map(|idx| idx.metadata.name.clone())
+        .collect();
     assert!(cloned_index_names.contains("vector_idx"));
     assert!(cloned_index_names.contains("category_idx"));
 
@@ -574,8 +580,14 @@ async fn test_initialize_indices() {
     );
 
     // Check index names match
-    let source_names: HashSet<String> = source_indices.iter().map(|idx| idx.name.clone()).collect();
-    let target_names: HashSet<String> = target_indices.iter().map(|idx| idx.name.clone()).collect();
+    let source_names: HashSet<String> = source_indices
+        .iter()
+        .map(|idx| idx.metadata.name.clone())
+        .collect();
+    let target_names: HashSet<String> = target_indices
+        .iter()
+        .map(|idx| idx.metadata.name.clone())
+        .collect();
     assert_eq!(
         source_names, target_names,
         "Index names should match between source and target"
@@ -697,7 +709,10 @@ async fn test_initialize_index_ignores_carried_columns() {
 
     // No creation API writes a covering declaration yet, so commit one.
     crate::utils::test::covering::declare_covering(&mut source, "a", "carried").await;
-    let index_name = source.load_indices().await.unwrap()[0].name.clone();
+    let index_name = source.load_indices().await.unwrap()[0]
+        .metadata
+        .name
+        .clone();
 
     // The target holds the keyed column only -- exactly what the rebuild
     // reads.
@@ -713,11 +728,11 @@ async fn test_initialize_index_ignores_carried_columns() {
     let initialized = target.load_indices().await.unwrap();
     assert_eq!(initialized.len(), 1);
     assert_eq!(
-        initialized[0].fields,
+        initialized[0].metadata.fields,
         vec![target.schema().field("a").unwrap().id]
     );
     assert!(
-        initialized[0].covering_fields.is_empty(),
+        initialized[0].metadata.covering_fields.is_empty(),
         "the rebuild carries nothing, so it must not claim to"
     );
 }
@@ -794,7 +809,7 @@ async fn test_initialize_single_index() {
     let target_indices = target_dataset.load_indices().await.unwrap();
     assert_eq!(target_indices.len(), 1, "Should have only 1 index");
     assert_eq!(
-        target_indices[0].name, "vector_index",
+        target_indices[0].metadata.name, "vector_index",
         "Should have the vector index"
     );
 
@@ -808,7 +823,10 @@ async fn test_initialize_single_index() {
     let target_indices = target_dataset.load_indices().await.unwrap();
     assert_eq!(target_indices.len(), 2, "Should have 2 indices");
 
-    let index_names: HashSet<String> = target_indices.iter().map(|idx| idx.name.clone()).collect();
+    let index_names: HashSet<String> = target_indices
+        .iter()
+        .map(|idx| idx.metadata.name.clone())
+        .collect();
     assert!(
         index_names.contains("vector_index"),
         "Should have vector index"
@@ -843,7 +861,7 @@ async fn test_staged_btree_row_domains_reject_partial_migration(
     assert!(
         legacy
             .iter()
-            .all(|segment| !segment.results_are_row_addrs())
+            .all(|segment| !segment.metadata.results_are_row_addrs())
     );
     let params = ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::BTree);
     let mut current = Vec::with_capacity(2);
@@ -876,10 +894,17 @@ async fn test_staged_btree_row_domains_reject_partial_migration(
     let incoming = if retain_row_addresses {
         legacy[0].clone()
     } else {
-        current[0].clone()
+        crate::utils::test::index_entry(current[0].clone())
     };
     let error = dataset
-        .commit_existing_index_segments("value_idx", "value", vec![incoming])
+        .commit_existing_index_segments(
+            "value_idx",
+            "value",
+            vec![incoming]
+                .into_iter()
+                .map(|entry| entry.metadata)
+                .collect(),
+        )
         .await
         .unwrap_err();
     assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
@@ -908,7 +933,7 @@ async fn test_staged_btree_row_domains_reject_partial_migration(
             .await
             .unwrap()
             .iter()
-            .all(|segment| segment.results_are_row_addrs())
+            .all(|segment| segment.metadata.results_are_row_addrs())
     );
     assert_eq!(
         dataset.count_rows(Some("value = 9".into())).await.unwrap(),
@@ -930,7 +955,14 @@ async fn test_staged_btree_row_domains_reject_mixed_incoming(
     let legacy = dataset.load_indices_by_name("value_idx").await.unwrap();
     let first = legacy
         .iter()
-        .find(|segment| segment.fragment_bitmap.as_ref().unwrap().contains(0))
+        .find(|segment| {
+            segment
+                .derived_coverage
+                .fragment_bitmap()
+                .as_ref()
+                .unwrap()
+                .contains(0)
+        })
         .unwrap()
         .clone();
     let params = ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::BTree);
@@ -942,7 +974,7 @@ async fn test_staged_btree_row_domains_reject_mixed_incoming(
         .execute_uncommitted()
         .await
         .unwrap();
-    let mut incoming = vec![first, current];
+    let mut incoming = vec![first, crate::utils::test::index_entry(current)];
     if reverse {
         incoming.reverse();
     }
@@ -953,8 +985,12 @@ async fn test_staged_btree_row_domains_reject_mixed_incoming(
                 Transaction::new(
                     version,
                     Operation::CreateIndex {
-                        new_indices: incoming,
-                        removed_indices: legacy.clone(),
+                        new_indices: incoming.into_iter().map(|entry| entry.metadata).collect(),
+                        removed_indices: legacy
+                            .clone()
+                            .into_iter()
+                            .map(|entry| entry.metadata)
+                            .collect(),
                     },
                     None,
                 ),
@@ -965,7 +1001,11 @@ async fn test_staged_btree_row_domains_reject_mixed_incoming(
             .unwrap_err()
     } else {
         dataset
-            .commit_existing_index_segments("value_idx", "value", incoming)
+            .commit_existing_index_segments(
+                "value_idx",
+                "value",
+                incoming.into_iter().map(|entry| entry.metadata).collect(),
+            )
             .await
             .unwrap_err()
     };
@@ -1038,7 +1078,10 @@ async fn test_commit_existing_index_segments_commits_multiple_segments() {
 
     let committed = dataset.load_indices_by_name("vector_idx").await.unwrap();
     assert_eq!(committed.len(), 2);
-    let committed_uuids = committed.iter().map(|idx| idx.uuid).collect::<HashSet<_>>();
+    let committed_uuids = committed
+        .iter()
+        .map(|idx| idx.metadata.uuid)
+        .collect::<HashSet<_>>();
     assert_eq!(
         committed_uuids, expected_uuids,
         "all committed segment uuids should be preserved"
@@ -1047,7 +1090,8 @@ async fn test_commit_existing_index_segments_commits_multiple_segments() {
         committed
             .iter()
             .map(|idx| idx
-                .fragment_bitmap
+                .derived_coverage
+                .fragment_bitmap()
                 .as_ref()
                 .unwrap()
                 .iter()
@@ -1057,9 +1101,11 @@ async fn test_commit_existing_index_segments_commits_multiple_segments() {
         "each committed segment should preserve its fragment coverage"
     );
     assert!(
-        committed
-            .iter()
-            .all(|idx| idx.files.as_ref().is_some_and(|files| !files.is_empty())),
+        committed.iter().all(|idx| idx
+            .metadata
+            .files
+            .as_ref()
+            .is_some_and(|files| !files.is_empty())),
         "committed segment metadata should capture on-disk file info"
     );
 }
@@ -1645,7 +1691,7 @@ async fn test_commit_existing_index_segments_validates_inverted_params(
         .unwrap();
     let indices = dataset.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1);
-    assert_eq!(indices[0].uuid, replacement_uuid);
+    assert_eq!(indices[0].metadata.uuid, replacement_uuid);
     let result = dataset
         .scan()
         .full_text_search(FullTextSearchQuery::new("shared".to_owned()))
@@ -1827,9 +1873,9 @@ async fn test_commit_existing_index_segments_replaces_different_index_type() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(committed.uuid, replacement_uuid);
+    assert_eq!(committed.metadata.uuid, replacement_uuid);
     assert_eq!(
-        committed.index_details.unwrap().type_url,
+        committed.metadata.index_details.unwrap().type_url,
         replacement_type_url
     );
 }
@@ -1906,6 +1952,7 @@ async fn test_commit_existing_index_segments_rejects_partial_index_type_change()
     assert_eq!(committed.len(), 2);
     assert!(committed.iter().all(|segment| {
         segment
+            .metadata
             .index_details
             .as_ref()
             .is_some_and(|details| details.type_url.ends_with("BTreeIndexDetails"))
@@ -1969,16 +2016,19 @@ async fn test_commit_existing_index_segments_recognizes_covered_index_by_name() 
         .iter()
         .cloned()
         .map(|mut idx| {
-            idx.fields = vec![id_field, extra_field];
-            idx.covering_fields = vec![extra_field];
+            idx.metadata.fields = vec![id_field, extra_field];
+            idx.metadata.covering_fields = vec![extra_field];
             idx
         })
         .collect::<Vec<_>>();
     let transaction = Transaction::new(
         dataset.manifest.version,
         Operation::CreateIndex {
-            new_indices: covered_segments,
-            removed_indices: current.to_vec(),
+            new_indices: covered_segments
+                .into_iter()
+                .map(|entry| entry.metadata)
+                .collect(),
+            removed_indices: current.iter().map(|entry| entry.metadata.clone()).collect(),
         },
         None,
     );
@@ -2045,15 +2095,15 @@ async fn test_partial_type_change_with_legacy_missing_details_is_rejected() {
 
     let current = dataset.load_indices_by_name(index_name).await.unwrap();
     assert_eq!(current.len(), 1);
-    let original_uuid = current[0].uuid;
+    let original_uuid = current[0].metadata.uuid;
     let mut legacy = current.clone();
-    legacy[0].index_details = None;
-    legacy[0].index_version = 0;
+    legacy[0].metadata.index_details = None;
+    legacy[0].metadata.index_version = 0;
     let transaction = Transaction::new(
         dataset.manifest.version,
         Operation::CreateIndex {
-            new_indices: legacy,
-            removed_indices: current,
+            new_indices: legacy.into_iter().map(|entry| entry.metadata).collect(),
+            removed_indices: current.into_iter().map(|entry| entry.metadata).collect(),
         },
         None,
     );
@@ -2102,9 +2152,9 @@ async fn test_partial_type_change_with_legacy_missing_details_is_rejected() {
 
     let committed = dataset.load_indices_by_name(index_name).await.unwrap();
     assert_eq!(committed.len(), 1);
-    assert_eq!(committed[0].uuid, original_uuid);
-    assert!(committed[0].index_details.is_none());
-    assert_eq!(committed[0].index_version, 0);
+    assert_eq!(committed[0].metadata.uuid, original_uuid);
+    assert!(committed[0].metadata.index_details.is_none());
+    assert_eq!(committed[0].metadata.index_version, 0);
 
     let field_id = dataset.schema().field("id").unwrap().id;
     let sentinel_segment = IndexSegment::new(
@@ -2135,9 +2185,9 @@ async fn test_partial_type_change_with_legacy_missing_details_is_rejected() {
 
     let committed = dataset.load_indices_by_name(index_name).await.unwrap();
     assert_eq!(committed.len(), 1);
-    assert_eq!(committed[0].uuid, original_uuid);
-    assert!(committed[0].index_details.is_none());
-    assert_eq!(committed[0].index_version, 0);
+    assert_eq!(committed[0].metadata.uuid, original_uuid);
+    assert!(committed[0].metadata.index_details.is_none());
+    assert_eq!(committed[0].metadata.index_version, 0);
 }
 
 #[tokio::test]
@@ -2189,7 +2239,10 @@ async fn test_commit_existing_index_segments_removes_empty_segment() {
     // The real segment covers the dataset, so the redundant empty one is removed.
     let committed = dataset.load_indices_by_name("vector_idx").await.unwrap();
     assert_eq!(
-        committed.iter().map(|i| i.uuid).collect::<HashSet<_>>(),
+        committed
+            .iter()
+            .map(|i| i.metadata.uuid)
+            .collect::<HashSet<_>>(),
         HashSet::from([seg.uuid]),
         "empty segment should be removed once a real segment covers the dataset",
     );
@@ -2217,7 +2270,7 @@ async fn test_unsupported_index_survives_an_unrelated_commit(#[case] kind: Unrea
             .await
             .unwrap()
             .iter()
-            .map(|idx| idx.name.as_str())
+            .map(|idx| idx.metadata.name.as_str())
             .collect::<Vec<_>>(),
         [READABLE_INDEX],
         "the filter must hide the index this build cannot read, and only it"
@@ -2321,7 +2374,7 @@ async fn test_reserved_field_index_does_not_break_queries_or_maintenance(#[case]
             .await
             .unwrap()
             .iter()
-            .map(|index| index.name.as_str())
+            .map(|index| index.metadata.name.as_str())
             .collect::<Vec<_>>(),
         [READABLE_INDEX]
     );
@@ -2615,7 +2668,7 @@ async fn test_committing_a_segment_beside_an_unsupported_index_replaces_it() {
     // overlap branch rather than the empty-bitmap shortcut. Set by hand
     // because training it would take 40 MB of the shared pool to sort ten
     // rows - see `dataset_with_an_index_from_a_newer_build`.
-    segment.fragment_bitmap = Some(dataset.table_state.fragment_bitmap.as_ref().clone());
+    segment.fragment_bitmap = Some((dataset.table_state.fragment_bitmap.as_ref().clone()).into());
     dataset
         .commit_existing_index_segments("id_idx", "id", vec![segment])
         .await
@@ -2656,7 +2709,7 @@ async fn test_committing_a_segment_on_disjoint_fragments_keeps_the_existing_one(
     // See `dataset_with_an_index_from_a_newer_build` for why nothing here trains.
     let untrained = manifest_index(&dataset, "id_idx").await;
     let mut existing = untrained.clone();
-    existing.fragment_bitmap = Some(dataset.table_state.fragment_bitmap.as_ref().clone());
+    existing.fragment_bitmap = Some((dataset.table_state.fragment_bitmap.as_ref().clone()).into());
     dataset
         .apply_commit(
             Transaction::new(
@@ -2685,7 +2738,7 @@ async fn test_committing_a_segment_on_disjoint_fragments_keeps_the_existing_one(
     )
     .await
     .unwrap();
-    let appended = dataset.table_state.fragment_bitmap.as_ref() - &covered;
+    let appended = dataset.table_state.fragment_bitmap.as_ref() - &*covered;
     assert!(!appended.is_empty());
 
     let mut segment = dataset
@@ -2697,7 +2750,7 @@ async fn test_committing_a_segment_on_disjoint_fragments_keeps_the_existing_one(
         .execute_uncommitted()
         .await
         .unwrap();
-    segment.fragment_bitmap = Some(appended);
+    segment.fragment_bitmap = Some((appended).into());
     assert_eq!(segment.fields, existing.fields);
     assert_eq!(segment.covering_fields, existing.covering_fields);
 
@@ -2769,7 +2822,7 @@ async fn test_committing_a_plain_segment_beside_a_covered_unsupported_one_is_rej
     )
     .await
     .unwrap();
-    let appended = dataset.table_state.fragment_bitmap.as_ref() - &covered_fragments;
+    let appended = dataset.table_state.fragment_bitmap.as_ref() - &*covered_fragments;
     assert!(!appended.is_empty());
 
     let btree_params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
@@ -2782,7 +2835,7 @@ async fn test_committing_a_plain_segment_beside_a_covered_unsupported_one_is_rej
         .execute_uncommitted()
         .await
         .unwrap();
-    plain.fragment_bitmap = Some(appended);
+    plain.fragment_bitmap = Some((appended).into());
     assert!(plain.covering_fields.is_empty());
 
     let err = dataset
@@ -3209,7 +3262,7 @@ async fn test_covering_bits_follow_the_committed_declarations(
 
     let transaction = redeclare_covering(
         &dataset,
-        &plain,
+        &plain.metadata,
         declaration.0.clone(),
         declaration.1.clone(),
     );
@@ -3236,7 +3289,7 @@ async fn test_covering_bits_follow_the_committed_declarations(
     );
     assert_eq!(stored[0].keyed_field(), Some(a));
 
-    dataset.drop_index(&plain.name).await.unwrap();
+    dataset.drop_index(&plain.metadata.name).await.unwrap();
     assert_eq!(covering_bits(&dataset), (0, 0));
     assert!(!row_addr_fence(&dataset));
 }
@@ -3435,12 +3488,12 @@ async fn test_retry_stores_the_winners_suffix_entry_as_its_keys() {
     let plain = |keyed: i32| {
         indices
             .iter()
-            .find(|index| index.fields == [keyed])
+            .find(|index| index.metadata.fields == [keyed])
             .unwrap()
             .clone()
     };
-    let winner = redeclare_covering(&dataset, &plain(a), vec![a, b], vec![b]);
-    let retried = redeclare_covering(&dataset, &plain(c), vec![c], vec![c, b]);
+    let winner = redeclare_covering(&dataset, &plain(a).metadata, vec![a, b], vec![b]);
+    let retried = redeclare_covering(&dataset, &plain(c).metadata, vec![c], vec![c, b]);
 
     dataset
         .apply_commit(winner, &Default::default(), &Default::default())
@@ -3470,7 +3523,7 @@ async fn test_retry_stores_the_winners_suffix_entry_as_its_keys() {
     let stored_winner = section
         .indices
         .iter()
-        .find(|entry| entry.name == plain(a).name)
+        .find(|entry| entry.name == plain(a).metadata.name)
         .unwrap();
     assert_eq!(
         (
@@ -3515,12 +3568,13 @@ async fn test_independent_bit_outlives_the_index_that_set_it(#[case] cold: bool)
     let plain = |keyed: i32| {
         indices
             .iter()
-            .find(|index| index.fields == [keyed])
+            .find(|index| index.metadata.fields == [keyed])
             .unwrap()
             .clone()
     };
     for (keyed, fields, covering_fields) in [(a, vec![a, b], vec![b]), (c, vec![c], vec![c, b])] {
-        let transaction = redeclare_covering(&dataset, &plain(keyed), fields, covering_fields);
+        let transaction =
+            redeclare_covering(&dataset, &plain(keyed).metadata, fields, covering_fields);
         dataset
             .apply_commit(transaction, &Default::default(), &Default::default())
             .await
@@ -3534,7 +3588,7 @@ async fn test_independent_bit_outlives_the_index_that_set_it(#[case] cold: bool)
             .unwrap();
     }
 
-    dataset.drop_index(&plain(c).name).await.unwrap();
+    dataset.drop_index(&plain(c).metadata.name).await.unwrap();
 
     let covering = FLAG_COVERED_INDEX_METADATA | FLAG_INDEPENDENT_COVERING_FIELDS;
     assert_eq!(covering_bits(&dataset), (covering, covering));
@@ -3543,12 +3597,15 @@ async fn test_independent_bit_outlives_the_index_that_set_it(#[case] cold: bool)
         .await
         .unwrap()
         .iter()
-        .find(|index| index.name == plain(a).name)
+        .find(|index| index.metadata.name == plain(a).metadata.name)
         .cloned()
         .unwrap();
-    assert_eq!((suffix.fields, suffix.covering_fields), (vec![a], vec![b]));
+    assert_eq!(
+        (suffix.metadata.fields, suffix.metadata.covering_fields),
+        (vec![a], vec![b])
+    );
 
-    dataset.drop_index(&plain(a).name).await.unwrap();
+    dataset.drop_index(&plain(a).metadata.name).await.unwrap();
     assert_eq!(covering_bits(&dataset), (0, 0));
 }
 
@@ -3561,7 +3618,7 @@ async fn test_shallow_clone_keeps_the_independent_covering_contract() {
     let a = dataset.schema().field_id("a").unwrap();
     let b = dataset.schema().field_id("b").unwrap();
     let plain = dataset.load_indices().await.unwrap()[0].clone();
-    let transaction = redeclare_covering(&dataset, &plain, vec![a], vec![a, b]);
+    let transaction = redeclare_covering(&dataset, &plain.metadata, vec![a], vec![a, b]);
     dataset
         .apply_commit(transaction, &Default::default(), &Default::default())
         .await

@@ -14,6 +14,7 @@ use crate::format::overlay::staleness::{collect_overlay_stale_frags, field_affec
 use crate::format::{Fragment, IndexMetadata};
 use crate::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use crate::system_index::frag_reuse::lineage::TaggedLineage;
+#[cfg(test)]
 use crate::system_index::frag_reuse::metadata::is_tagged;
 use crate::system_index::is_system_index;
 use crate::transaction::{
@@ -177,11 +178,11 @@ impl Transaction {
     /// new index over a committed rewrite (on the index being created).
     ///
     /// `rewrites` comes from [`Self::rewritten_physical_columns`]. With a
-    /// walkable tagged history (`lineage`), every rewritten field id is
+    /// walkable fragment reuse history (`lineage`), every rewritten field id is
     /// expanded to its descendants through `schema` (a packed struct is one
     /// physical column while an index on `s.x` records the child's id) and
     /// the coverage is withdrawn along the lineage
-    /// ([`Self::withdraw_rewritten_coverage`]). Without a tagged history the
+    /// ([`Self::withdraw_rewritten_coverage`]). Without a history the
     /// rewritten fragments are pruned from every index that depends on a
     /// rewritten field: the field itself, a field nested under it, or a field
     /// containing it ([`field_affects_index`]), so a rewrite reported against
@@ -423,7 +424,7 @@ impl Transaction {
             };
             let Some(bitmap) = index.fragment_bitmap.as_mut() else {
                 if rewritten_for_segment.is_none() {
-                    index.fragment_bitmap = Some(RoaringBitmap::new());
+                    index.fragment_bitmap = Some((RoaringBitmap::new()).into());
                     emptied.push(index.uuid);
                     log::warn!(
                         "index {} (segment {}): withdrew unknown coverage because {reason}; \
@@ -434,11 +435,11 @@ impl Transaction {
                 }
                 continue;
             };
-            let retired = &*bitmap - live;
+            let retired = &**bitmap - live;
             let mut withdrawn = if let Some(rewritten_for_segment) = rewritten_for_segment {
                 let rewritten_for_segment: RoaringBitmap =
                     rewritten_for_segment.into_iter().collect();
-                let mut withdrawn = &*bitmap & &rewritten_for_segment;
+                let mut withdrawn = &**bitmap & &rewritten_for_segment;
                 // Every retired source whose rows reach any rewritten fragment
                 // goes; the sources of one transition all reach the same
                 // destinations, so the transition is withdrawn whole. Each
@@ -466,7 +467,7 @@ impl Transaction {
             if withdrawn.is_empty() {
                 continue;
             }
-            *bitmap -= &withdrawn;
+            **bitmap -= &withdrawn;
             let withdrew_retired = !(&withdrawn & &retired).is_empty();
             if withdrew_retired && !bitmap.is_empty() {
                 // Would the reader still translate what is left? Only a
@@ -493,7 +494,7 @@ impl Transaction {
                         index.uuid,
                         bitmap.iter().collect::<Vec<_>>()
                     );
-                    withdrawn |= &*bitmap;
+                    withdrawn |= &**bitmap;
                     bitmap.clear();
                 }
             }
@@ -595,7 +596,7 @@ impl Transaction {
                 .any(|field_id| fields_modified_set.contains(&i64::from(*field_id)))
                 && let Some(fragment_bitmap) = &mut index.fragment_bitmap
             {
-                *fragment_bitmap -= fragment_ids;
+                **fragment_bitmap -= fragment_ids;
             }
         }
     }
@@ -750,7 +751,7 @@ impl Transaction {
             .map(|f| f.id as u32)
             .collect::<RoaringBitmap>();
 
-        // Under a tagged fragment reuse history a segment's stored bitmap is
+        // Under a fragment reuse history a segment's stored bitmap is
         // its provenance (the retired source fragments it was built from),
         // not the fragments it serves: its live coverage is derived at query
         // time by translating through the history, and is empty against the
@@ -758,10 +759,12 @@ impl Transaction {
         // Measuring such a segment here would drop it. Every segment is kept
         // instead; superseded segments are pruned by the tagged maintenance
         // path, which reasons on derived coverage.
-        let tagged = indices.iter().any(is_tagged);
+        let has_history = indices
+            .iter()
+            .any(|index| index.name == FRAG_REUSE_INDEX_NAME);
 
         for (_, same_name_indices) in indices_by_name {
-            if tagged {
+            if has_history {
                 for index in same_name_indices {
                     uuids_to_keep.insert(index.uuid);
                 }
@@ -781,7 +784,9 @@ impl Transaction {
                 let (empty_indices, non_empty_indices): (Vec<_>, Vec<_>) =
                     same_name_indices.iter().partition(|index| {
                         index
-                            .effective_fragment_bitmap(&existing_fragments)
+                            .fragment_bitmap
+                            .as_deref()
+                            .map(|stored| stored & &existing_fragments)
                             .as_ref()
                             .is_none_or(|bitmap| bitmap.is_empty())
                     });
@@ -972,7 +977,7 @@ impl Transaction {
 
             let mut old_fragment_bitmap = RoaringBitmap::new();
             for (_, source) in &source_indices {
-                old_fragment_bitmap |= source.fragment_bitmap.as_ref().ok_or_else(|| {
+                old_fragment_bitmap |= source.fragment_bitmap.as_deref().ok_or_else(|| {
                     Error::invalid_input(format!(
                         "Cannot rewrite index {} which did not store fragment bitmap",
                         source.uuid
@@ -981,10 +986,8 @@ impl Transaction {
             }
 
             let mut replacement = first_source.clone();
-            replacement.fragment_bitmap = Some(Self::recalculate_fragment_bitmap(
-                &old_fragment_bitmap,
-                groups,
-            )?);
+            replacement.fragment_bitmap =
+                Some((Self::recalculate_fragment_bitmap(&old_fragment_bitmap, groups)?).into());
             replacement.uuid = rewritten_index.new_id;
             if replacements
                 .iter()
@@ -1669,7 +1672,7 @@ mod tests {
         assert_eq!(indices.len(), 1);
         // Original bitmap should be unchanged
         assert_eq!(
-            indices[0].fragment_bitmap.as_ref().unwrap(),
+            indices[0].fragment_bitmap.as_deref().unwrap(),
             &RoaringBitmap::from_iter([1, 2, 3, 4])
         );
     }
@@ -1763,8 +1766,6 @@ mod tests {
         let fragments = vec![Fragment::new(1), Fragment::new(2)];
 
         let mut indices = vec![
-            // System index - should always be kept
-            legacy_frag_reuse_index(1),
             // Group "idx_a" - all empty scalars, keep oldest
             create_test_index("idx_a", 1, 3, Some(RoaringBitmap::new()), false),
             create_test_index("idx_a", 1, 1, Some(RoaringBitmap::new()), false), // Oldest
@@ -1784,12 +1785,9 @@ mod tests {
 
         Transaction::retain_relevant_indices(&mut indices, &schema, &fragments);
 
-        // Expected: frag_reuse, idx_a (oldest), vec_b (oldest), idx_c (2
-        // non-empty), idx_d = 6 total
-        assert_eq!(indices.len(), 6);
-
-        // Verify system index kept
-        assert!(indices.iter().any(|idx| idx.name == FRAG_REUSE_INDEX_NAME));
+        // Without reuse history: idx_a (oldest), vec_b (oldest), idx_c
+        // (2 non-empty), idx_d = 5 total.
+        assert_eq!(indices.len(), 5);
 
         // Verify idx_a kept oldest only
         let idx_a_indices: Vec<_> = indices.iter().filter(|idx| idx.name == "idx_a").collect();
@@ -1924,7 +1922,7 @@ mod tests {
         assert_eq!(indices[0].base_id, None);
         assert_eq!(indices[0].index_details.as_deref(), Some(&details));
         assert_eq!(
-            indices[0].fragment_bitmap.as_ref().unwrap(),
+            indices[0].fragment_bitmap.as_deref().unwrap(),
             &RoaringBitmap::from_iter([5])
         );
         assert_eq!(
@@ -2022,7 +2020,7 @@ mod tests {
         assert_eq!(indices[0].files, Some(vec![]));
         assert_eq!(
             indices[0].fragment_bitmap,
-            Some(RoaringBitmap::from_iter([3]))
+            Some(RoaringBitmap::from_iter([3]).into())
         );
     }
 
@@ -2161,7 +2159,7 @@ mod tests {
         Transaction::prune_overlay_stale_fields_from_indices(&mut indices, &groups, &schema);
 
         assert_eq!(
-            indices[0].fragment_bitmap.as_ref().unwrap(),
+            indices[0].fragment_bitmap.as_deref().unwrap(),
             &RoaringBitmap::from_iter([8u32]),
             "an overlay on a struct makes an index on its child stale"
         );
@@ -2170,7 +2168,7 @@ mod tests {
             "overlays on a struct or its child make an index on the struct stale"
         );
         assert_eq!(
-            indices[2].fragment_bitmap.as_ref().unwrap(),
+            indices[2].fragment_bitmap.as_deref().unwrap(),
             &RoaringBitmap::from_iter([7u32, 8]),
             "an index on an unrelated field is unaffected"
         );
@@ -2232,7 +2230,7 @@ mod tests {
         );
 
         assert_eq!(
-            indices[0].fragment_bitmap.as_ref().unwrap(),
+            indices[0].fragment_bitmap.as_deref().unwrap(),
             &RoaringBitmap::from_iter([5u32]),
             "a rewrite of a struct withdraws coverage from an index on its child"
         );
@@ -2241,7 +2239,7 @@ mod tests {
             "a rewrite of a struct or its child withdraws coverage from an index on the struct"
         );
         assert_eq!(
-            indices[2].fragment_bitmap.as_ref().unwrap(),
+            indices[2].fragment_bitmap.as_deref().unwrap(),
             &RoaringBitmap::from_iter([4u32, 5]),
             "an index on an unrelated field is unaffected"
         );
@@ -2276,7 +2274,7 @@ mod tests {
             covering_fields: vec![],
             name: name.to_string(),
             dataset_version,
-            fragment_bitmap,
+            fragment_bitmap: fragment_bitmap.map(Into::into),
             index_details,
             index_version: 1,
             created_at: None,
@@ -2287,20 +2285,21 @@ mod tests {
         }
     }
 
-    /// A version-0 fragment reuse entry: the pre-tagged history whose
-    /// presence leaves coverage-based retention as it always was.
+    /// A version-0 fragment reuse entry.
     fn legacy_frag_reuse_index(field_id: i32) -> IndexMetadata {
         let mut index = create_system_index(FRAG_REUSE_INDEX_NAME, field_id);
         index.index_version = 0;
         index
     }
 
-    /// Under a tagged history a translating segment's stored bitmap is its
+    /// Under a reuse history a translating segment's stored bitmap is its
     /// retired provenance, empty against the live fragments by construction,
     /// so retention must keep every segment: only a segment on a field that
     /// left the schema is dropped.
-    #[test]
-    fn test_retain_keeps_every_segment_under_tagged_history() {
+    #[rstest::rstest]
+    #[case::v0(0)]
+    #[case::tagged(1)]
+    fn test_retain_keeps_every_segment_under_reuse_history(#[case] history_version: i32) {
         let schema = create_test_schema(&[1, 2]);
         let fragments = vec![Fragment::new(10), Fragment::new(11)];
         let mut indices = vec![
@@ -2318,7 +2317,8 @@ mod tests {
             // Field left the schema: dropped as always.
             create_test_index("idx_e", 99, 1, Some(RoaringBitmap::from_iter([10])), false),
         ];
-        assert!(indices.iter().any(is_tagged));
+        indices[0].index_version = history_version;
+        assert_eq!(indices.iter().any(is_tagged), history_version == 1);
 
         Transaction::retain_relevant_indices(&mut indices, &schema, &fragments);
 
@@ -2339,7 +2339,7 @@ mod tests {
             covering_fields: vec![],
             name: name.to_string(),
             dataset_version: 1,
-            fragment_bitmap: Some(RoaringBitmap::from_iter([1, 2])),
+            fragment_bitmap: Some(RoaringBitmap::from_iter([1, 2]).into()),
             index_details: Some(Arc::new(Any {
                 type_url: "type.googleapis.com/lance.index.SystemIndexDetails".to_string(),
                 value: vec![],
@@ -2651,11 +2651,14 @@ mod withdrawal_tests {
         );
         assert_eq!(
             indices[0].fragment_bitmap,
-            Some(RoaringBitmap::from_iter(if is_modified {
-                vec![0, 2]
-            } else {
-                vec![0, 1, 2]
-            }))
+            Some(
+                RoaringBitmap::from_iter(if is_modified {
+                    vec![0, 2]
+                } else {
+                    vec![0, 1, 2]
+                })
+                .into()
+            )
         );
     }
 
@@ -2720,7 +2723,7 @@ mod withdrawal_tests {
             &[(4, vec![0])],
         );
         assert_eq!(
-            indices[0].fragment_bitmap.as_ref().unwrap(),
+            indices[0].fragment_bitmap.as_deref().unwrap(),
             &RoaringBitmap::from_iter([6u32])
         );
         // The entry itself is never touched.
@@ -2763,7 +2766,7 @@ mod withdrawal_tests {
             &[(4, vec![0])],
         );
         assert_eq!(
-            indices[0].fragment_bitmap.as_ref().unwrap(),
+            indices[0].fragment_bitmap.as_deref().unwrap(),
             &RoaringBitmap::from_iter([8u32])
         );
     }
@@ -2783,7 +2786,7 @@ mod withdrawal_tests {
             &[(4, vec![0])],
         );
         assert_eq!(
-            indices[0].fragment_bitmap.as_ref().unwrap(),
+            indices[0].fragment_bitmap.as_deref().unwrap(),
             &RoaringBitmap::from_iter([9u32])
         );
     }
@@ -2819,11 +2822,11 @@ mod withdrawal_tests {
             &[(4, vec![0])],
         );
         assert_eq!(
-            indices[0].fragment_bitmap.as_ref().unwrap(),
+            indices[0].fragment_bitmap.as_deref().unwrap(),
             &RoaringBitmap::from_iter([6u32])
         );
         assert_eq!(
-            indices[1].fragment_bitmap.as_ref().unwrap(),
+            indices[1].fragment_bitmap.as_deref().unwrap(),
             &RoaringBitmap::from_iter([1u32, 2])
         );
         assert!(indices[2].fragment_bitmap.is_none());
@@ -2874,7 +2877,7 @@ mod withdrawal_tests {
             &[(4, vec![0])],
         );
         assert_eq!(
-            indices[0].fragment_bitmap.as_ref().unwrap(),
+            indices[0].fragment_bitmap.as_deref().unwrap(),
             &RoaringBitmap::from_iter([9u32])
         );
     }
@@ -2903,6 +2906,7 @@ mod withdrawal_feasibility {
             .fragment_bitmap
             .clone()
             .unwrap()
+            .into_bitmap()
     }
 
     /// Direct case: S1 stores {F1, F2}; F1 is rewritten into F1'. F1 is still
@@ -2977,7 +2981,9 @@ mod withdrawal_feasibility {
         projected.remove(1);
         assert_eq!(
             projected,
-            [0u32].into_iter().collect::<RoaringBitmap>(),
+            [0u32]
+                .into_iter()
+                .collect::<crate::format::DirectCoverage>(),
             "the stored bitmap holds P, not F1, so removing F1 changes nothing"
         );
         let _ = walkable(&entry);

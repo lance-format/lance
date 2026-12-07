@@ -383,7 +383,7 @@ async fn model_digests(path: &Path, version: u64) -> Result<Vec<(Vec<u32>, i32, 
     let mut digests = Vec::new();
     for segment in reopened.load_indices_by_name("vectors").await? {
         let index = reopened
-            .open_vector_index("vector", &segment.uuid, &NoOpMetricsCollector)
+            .open_vector_index("vector", &segment.metadata.uuid, &NoOpMetricsCollector)
             .await?;
         let quantizer: RabitQuantizer = index.quantizer().try_into()?;
         let metadata = quantizer.metadata_ref();
@@ -406,8 +406,14 @@ async fn model_digests(path: &Path, version: u64) -> Result<Vec<(Vec<u32>, i32, 
             digest.update(value.to_bits().to_le_bytes());
         }
         digests.push((
-            segment.fragment_bitmap.as_ref().unwrap().iter().collect(),
-            segment.index_version,
+            segment
+                .metadata
+                .fragment_bitmap
+                .as_ref()
+                .unwrap()
+                .iter()
+                .collect(),
+            segment.metadata.index_version,
             format!("{:x}", digest.finalize()),
         ));
     }

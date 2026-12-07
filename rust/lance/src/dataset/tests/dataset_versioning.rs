@@ -2904,7 +2904,7 @@ async fn test_tag_checkout_branch_replacement_index_section(
         });
     let retained = reader.clone().load().await.unwrap();
     assert_eq!(
-        retained.load_indices().await.unwrap()[0].uuid,
+        retained.load_indices().await.unwrap()[0].metadata.uuid,
         original.uuid
     );
     if prefetched.is_none() {
@@ -2940,7 +2940,9 @@ async fn test_tag_checkout_branch_replacement_index_section(
     root.tags().update("pin", ("dev", 2)).await.unwrap();
     assert_ne!(original.uuid, replacement.uuid);
     assert_eq!(
-        reader.load().await.unwrap().load_indices().await.unwrap()[0].uuid,
+        reader.load().await.unwrap().load_indices().await.unwrap()[0]
+            .metadata
+            .uuid,
         replacement.uuid
     );
     let stale = retained.load_indices().await.unwrap_err();

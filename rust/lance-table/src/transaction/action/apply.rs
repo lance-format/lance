@@ -1552,14 +1552,14 @@ fn validate_index_segment_sets(
             let Some(bitmap) = &segment.fragment_bitmap else {
                 continue;
             };
-            if let Some(fragment) = (&covered & bitmap).min() {
+            if let Some(fragment) = (&*covered & &**bitmap).min() {
                 return Err(Error::invalid_input(format!(
                     "index '{name}' has segment {} covering fragment {fragment}, which another \
                      segment of the index already covers; its rows would be counted twice",
                     segment.uuid
                 )));
             }
-            covered |= bitmap;
+            *covered |= &**bitmap;
         }
     }
     Ok(())
@@ -1642,7 +1642,7 @@ mod tests {
         let shard = Uuid::from_u128(7);
         let existing = vec![
             IndexMetadata {
-                fragment_bitmap: Some(RoaringBitmap::from_iter([0u32, 1])),
+                fragment_bitmap: Some(RoaringBitmap::from_iter([0u32, 1]).into()),
                 ..sample_index_metadata("idx")
             },
             new_mem_wal_index_meta(
@@ -1714,7 +1714,7 @@ mod tests {
         let narrowed = indices.iter().find(|index| index.name == "idx").unwrap();
         assert_eq!(
             narrowed.fragment_bitmap,
-            Some(RoaringBitmap::from_iter([1u32])),
+            Some(RoaringBitmap::from_iter([1u32]).into()),
             "the replacement should have pruned fragment 0 from the index"
         );
 

@@ -243,7 +243,7 @@ async fn resident_fast_skips_plane_one_body_and_forced_whole_hits_seeded_tier(
 ) {
     let dir = TempStrDir::default();
     let (dataset, batch) = native_fixture(dir.as_str()).await;
-    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
     drop(dataset);
     let mut query = lazy_test_query(batch["vector"].as_fixed_size_list().value(0), 8, 1);
     query.approx_mode = ApproxMode::Fast;
@@ -364,7 +364,7 @@ async fn resident_fast_views_survive_cache_eviction_and_controlled_drop() {
     let dir = TempStrDir::default();
     let (source, batch) = one_row_partition_fixture(dir.as_str()).await;
     let metadata = source.load_indices().await.unwrap();
-    let uuid = metadata[0].uuid;
+    let uuid = metadata[0].metadata.uuid;
     drop(source);
     let (dataset, index) = open(
         dir.as_str(),
@@ -380,7 +380,7 @@ async fn resident_fast_views_survive_cache_eviction_and_controlled_drop() {
     assert_eq!(native.resident_attach(), ResidentAttach::Share);
     let file = aux_file_key(
         &dataset.table_state.object_store,
-        &dataset.indice_files_dir(&metadata[0]).unwrap(),
+        &dataset.indice_files_dir(&metadata[0].metadata).unwrap(),
         &uuid,
     );
     assert!(resident_store_is_live(&file));

@@ -75,7 +75,7 @@ impl ProbeStrategy {
         dataset: &Dataset,
         session: Session,
     ) -> (Dataset, Arc<dyn VectorIndex>) {
-        let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+        let uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
         let configured =
             open_with_session(uri, session.with_rabit_scan_factory(self.clone())).await;
         let index = configured
@@ -1146,12 +1146,12 @@ async fn default_resident_fast_falls_back_to_eager_weights(#[case] remap: bool) 
         let meta = dataset.load_indices().await.unwrap()[0].clone();
         let native = IVFIndex::<FlatIndex, RabitQuantizer>::try_new(
             dataset.table_state.object_store.clone(),
-            dataset.indice_files_dir(&meta).unwrap(),
-            meta.uuid,
+            dataset.indice_files_dir(&meta.metadata).unwrap(),
+            meta.metadata.uuid,
             None,
             &dataset.table_state.metadata_cache,
-            dataset.index_cache.for_index(&meta.uuid, None),
-            meta.file_size_map(),
+            dataset.index_cache.for_index(&meta.metadata.uuid, None),
+            meta.metadata.file_size_map(),
             super::super::super::IvfOpenContext {
                 rabit_scan_factory: Some(strategy.clone()),
                 file_cache: Some(dataset.session.index_cache.with_key_prefix("ivf-file")),

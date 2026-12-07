@@ -32,7 +32,7 @@ async fn test_read_fts_format_fixture(#[case] fixture_path: &str, #[case] expect
 
     let indices = dataset.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1);
-    assert_eq!(indices[0].index_version, expected_version as i32);
+    assert_eq!(indices[0].metadata.index_version, expected_version as i32);
 
     let match_ids = search_ids(
         &dataset,
@@ -53,7 +53,7 @@ async fn test_read_fts_format_fixture(#[case] fixture_path: &str, #[case] expect
     for _ in 0..2 {
         let wrapper = Arc::new(RequestIndexStoreWrapper::new(format!(
             "_indices/{}",
-            indices[0].uuid
+            indices[0].metadata.uuid
         )));
         let request =
             dataset.with_object_store_wrappers([wrapper.clone() as Arc<dyn WrappingObjectStore>]);
@@ -204,7 +204,7 @@ async fn test_index_metadata_cache_does_not_survive_drop_recreate_same_uri() {
         .await
         .unwrap();
     let first_indices = first_dataset.load_indices().await.unwrap();
-    let first_uuid = first_indices[0].uuid;
+    let first_uuid = first_indices[0].metadata.uuid;
     assert_eq!(first_dataset.version().version, 2);
     drop(first_dataset);
 
@@ -243,7 +243,7 @@ async fn test_index_metadata_cache_does_not_survive_drop_recreate_same_uri() {
 
     let cached_second_indices = second_dataset.load_indices().await.unwrap();
     assert_eq!(
-        cached_second_indices[0].uuid, raw_second_uuid,
+        cached_second_indices[0].metadata.uuid, raw_second_uuid,
         "load_indices should return index metadata from the recreated dataset, not the previous same-URI incarnation"
     );
 }
@@ -286,14 +286,14 @@ async fn test_recreated_branch_snapshot_does_not_list_new_incarnation_indices() 
     // The large schema metadata keeps the index section outside the tail block read
     // while opening, so the cold handle lists indices from the manifest path later.
     let old = branch_with_index(&mut main).await;
-    let old_uuid = old.load_indices().await.unwrap()[0].uuid;
+    let old_uuid = old.load_indices().await.unwrap()[0].metadata.uuid;
     let cold = main.checkout_branch("dev").await.unwrap();
     assert_eq!(cold.version_id(), old.version_id());
 
     main.delete_branch("dev").await.unwrap();
     let new = branch_with_index(&mut main).await;
     assert_eq!(new.version_id(), cold.version_id());
-    let new_uuid = new.load_indices().await.unwrap()[0].uuid;
+    let new_uuid = new.load_indices().await.unwrap()[0].metadata.uuid;
     assert_ne!(new_uuid, old_uuid);
 
     let err = cold.load_indices().await.unwrap_err();
@@ -303,7 +303,10 @@ async fn test_recreated_branch_snapshot_does_not_list_new_incarnation_indices() 
         "{err}"
     );
     let fresh = main.checkout_branch("dev").await.unwrap();
-    assert_eq!(fresh.load_indices().await.unwrap()[0].uuid, new_uuid);
+    assert_eq!(
+        fresh.load_indices().await.unwrap()[0].metadata.uuid,
+        new_uuid
+    );
 }
 
 #[tokio::test]
@@ -458,10 +461,10 @@ async fn test_legacy_vector_index_details_inferred_on_load_and_migration() {
     // Write a new manifest with empty VectorIndexDetails value bytes.
     let mut indices = dataset.load_indices().await.unwrap().as_ref().clone();
     for idx in &mut indices {
-        if let Some(details) = idx.index_details.as_ref()
+        if let Some(details) = idx.metadata.index_details.as_ref()
             && details.type_url.ends_with("VectorIndexDetails")
         {
-            idx.index_details = Some(Arc::new(vector_index_details_default()));
+            idx.metadata.index_details = Some(Arc::new(vector_index_details_default()));
         }
     }
     // Write back via a no-op commit that carries the cleared indices.
@@ -474,7 +477,10 @@ async fn test_legacy_vector_index_details_inferred_on_load_and_migration() {
     };
     dataset
         .index_cache
-        .insert_with_key(&metadata_key, Arc::new(indices))
+        .insert_with_key(
+            &metadata_key,
+            Arc::new(indices.into_iter().map(|entry| entry.metadata).collect()),
+        )
         .await;
     dataset.delete("false").await.unwrap();
 
@@ -489,7 +495,7 @@ async fn test_legacy_vector_index_details_inferred_on_load_and_migration() {
     // load_indices should detect empty details and infer from index files.
     let indices = dataset.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1);
-    let details = indices[0].index_details.as_ref().unwrap();
+    let details = indices[0].metadata.index_details.as_ref().unwrap();
     assert!(
         !details.value.is_empty(),
         "Details should have been inferred from index files"
@@ -536,7 +542,13 @@ async fn test_legacy_vector_index_details_inferred_on_load_and_migration() {
     let indices = dataset.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1);
     assert!(
-        !indices[0].index_details.as_ref().unwrap().value.is_empty(),
+        !indices[0]
+            .metadata
+            .index_details
+            .as_ref()
+            .unwrap()
+            .value
+            .is_empty(),
         "Migrated manifest should have non-empty details"
     );
     let descriptions = dataset.describe_indices(None).await.unwrap();
@@ -559,10 +571,10 @@ async fn test_load_indices_tolerates_fri_straddle() {
     dataset.validate().await.unwrap();
 }
 
-/// Any commit reseeds indices via `load_indices` → `build_manifest`,
-/// so a single no-op write persists the cleaned bitmap to disk.
+/// A metadata commit preserves stored coverage even when a historical
+/// segment's derived coverage differs from it.
 #[tokio::test]
-async fn test_auto_heal_persists_cleaned_bitmap() {
+async fn test_metadata_commit_preserves_direct_bitmap() {
     use lance_table::io::manifest::read_manifest_indexes;
 
     let tmp = copy_test_data_to_tmp("fri_straddle_pre_6610/fri_straddle_dataset").unwrap();
@@ -578,21 +590,20 @@ async fn test_auto_heal_persists_cleaned_bitmap() {
     .await
     .unwrap();
     let cleaned = pre.load_indices().await.unwrap();
-    let any_changed = raw_pre
-        .iter()
-        .zip(cleaned.iter())
-        .any(|(r, c)| r.fragment_bitmap != c.fragment_bitmap);
+    let any_changed = raw_pre.iter().zip(cleaned.iter()).any(|(r, c)| {
+        r.fragment_bitmap != c.derived_coverage.fragment_bitmap().clone().map(Into::into)
+    });
     assert!(
         any_changed,
         "fixture should have at least one segment whose bitmap is cleaned at load"
     );
     drop(pre);
 
-    // No-op delete commits a fresh manifest seeded from cleaned indices.
+    // A no-op delete must not publish the snapshot's derived coverage.
     let mut dataset = Dataset::open(&uri).await.unwrap();
     dataset.delete("false").await.unwrap();
 
-    // Reopen and read raw manifest indices: cleaned bitmaps now persisted.
+    // Reopen to compare the stored and derived coverage independently.
     let healed = Dataset::open(&uri).await.unwrap();
     let raw_post = read_manifest_indexes(
         &healed.table_state.object_store,
@@ -602,11 +613,16 @@ async fn test_auto_heal_persists_cleaned_bitmap() {
     .await
     .unwrap();
     let cleaned_post = healed.load_indices().await.unwrap();
-    for (r, c) in raw_post.iter().zip(cleaned_post.iter()) {
+    for ((before, after), listed) in raw_pre.iter().zip(&raw_post).zip(cleaned_post.iter()) {
+        assert_eq!(before.uuid, after.uuid);
+        assert_eq!(before.fragment_bitmap, after.fragment_bitmap);
         assert_eq!(
-            r.fragment_bitmap, c.fragment_bitmap,
-            "after auto-heal, raw on-disk bitmap should match cleaned bitmap"
+            after.fragment_bitmap, listed.metadata.fragment_bitmap,
+            "listing must preserve stored direct coverage"
         );
+    }
+    for (before, after) in cleaned.iter().zip(cleaned_post.iter()) {
+        assert_eq!(before.derived_coverage, after.derived_coverage);
     }
 }
 
@@ -720,7 +736,7 @@ async fn test_query_listing_changes_after_index_drop() {
     let historical = dataset.checkout_version(indexed_version).await.unwrap();
     let historical_indices = historical.load_indices().await.unwrap();
     assert_eq!(historical_indices.len(), 1);
-    assert_eq!(historical_indices[0].uuid, before[0].uuid);
+    assert_eq!(historical_indices[0].metadata.uuid, before[0].metadata.uuid);
 }
 
 #[tokio::test]
@@ -741,11 +757,11 @@ async fn test_query_listing_retries_failed_legacy_inference() {
         .await
         .unwrap();
     let mut indices = dataset.load_indices().await.unwrap().as_ref().clone();
-    indices[0].index_details = Some(Arc::new(vector_index_details_default()));
+    indices[0].metadata.index_details = Some(Arc::new(vector_index_details_default()));
     let index_file = directory
         .path()
         .join("_indices")
-        .join(indices[0].uuid.to_string())
+        .join(indices[0].metadata.uuid.to_string())
         .join(INDEX_FILE_NAME);
     let hidden_file = index_file.with_extension("hidden");
     std::fs::rename(&index_file, &hidden_file).unwrap();
@@ -757,12 +773,16 @@ async fn test_query_listing_retries_failed_legacy_inference() {
     };
     dataset
         .index_cache
-        .insert_with_key(&raw_key, Arc::new(indices))
+        .insert_with_key(
+            &raw_key,
+            Arc::new(indices.into_iter().map(|entry| entry.metadata).collect()),
+        )
         .await;
 
     let incomplete = dataset.load_indices().await.unwrap();
     assert!(
         incomplete[0]
+            .metadata
             .index_details
             .as_ref()
             .unwrap()
@@ -773,6 +793,7 @@ async fn test_query_listing_retries_failed_legacy_inference() {
     let recovered = dataset.load_indices().await.unwrap();
     assert!(
         !recovered[0]
+            .metadata
             .index_details
             .as_ref()
             .unwrap()
@@ -813,8 +834,8 @@ async fn test_query_listing_is_not_cached_without_a_generation_token() {
     let first = dataset.load_indices().await.unwrap();
     let second = dataset.load_indices().await.unwrap();
     assert_eq!(first.len(), 1);
-    assert_eq!(first[0].name, "value_idx");
-    assert_eq!(first[0].uuid, second[0].uuid);
+    assert_eq!(first[0].metadata.name, "value_idx");
+    assert_eq!(first[0].metadata.uuid, second[0].metadata.uuid);
     let query_key = QueryIndexListingKey(DerivedIndexListingKey {
         version: dataset.manifest.version,
         store_identity: &dataset.table_state.object_store.store_prefix,
@@ -825,8 +846,8 @@ async fn test_query_listing_is_not_cached_without_a_generation_token() {
         "an untagged snapshot must not publish a query listing"
     );
     assert_eq!(
-        dataset.load_indices().await.unwrap()[0].uuid,
-        first[0].uuid,
+        dataset.load_indices().await.unwrap()[0].metadata.uuid,
+        first[0].metadata.uuid,
         "repeated untagged loads must stay correct"
     );
 }
@@ -853,7 +874,7 @@ async fn test_query_listing_ignores_stale_entry_without_a_generation_token() {
         )
         .await
         .unwrap();
-    let expected_uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let expected_uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
     dataset.table_state.manifest_location.e_tag = None;
     // Warm the raw metadata layer so the entry count below isolates the query
     // listing: that lower cache is keyed independently and is not this test's
@@ -881,7 +902,7 @@ async fn test_query_listing_ignores_stale_entry_without_a_generation_token() {
 
     let listing = dataset.load_indices().await.unwrap();
     assert_eq!(listing.len(), 1);
-    assert_eq!(listing[0].uuid, expected_uuid);
+    assert_eq!(listing[0].metadata.uuid, expected_uuid);
     assert_eq!(
         dataset.index_cache_entry_count().await,
         entries_before,

@@ -275,7 +275,7 @@ async fn test_v0_8_14_invalid_index_fragment_bitmap(
     for idx in dataset.load_indices().await.unwrap().iter() {
         // The corrupt fragment_bitmap does not contain 0 but the
         // restored one should
-        assert!(idx.fragment_bitmap.as_ref().unwrap().contains(0));
+        assert!(idx.metadata.fragment_bitmap.as_ref().unwrap().contains(0));
     }
 
     let mut dataset = dataset.checkout_version(broken_version).await.unwrap();
@@ -288,7 +288,7 @@ async fn test_v0_8_14_invalid_index_fragment_bitmap(
         .unwrap();
 
     for idx in dataset.load_indices().await.unwrap().iter() {
-        assert!(idx.fragment_bitmap.as_ref().unwrap().contains(0));
+        assert!(idx.metadata.fragment_bitmap.as_ref().unwrap().contains(0));
     }
 
     let mut scan = dataset.scan();
@@ -329,7 +329,8 @@ async fn test_v0_8_14_invalid_index_fragment_bitmap_repair_is_not_lost() {
 
     for idx in dataset.load_indices().await.unwrap().iter() {
         assert_eq!(
-            idx.fragment_bitmap, None,
+            idx.derived_coverage.fragment_bitmap().clone(),
+            None,
             "a bitmap the migration could not verify must be recorded as unknown"
         );
     }
@@ -341,7 +342,7 @@ async fn test_v0_8_14_invalid_index_fragment_bitmap_repair_is_not_lost() {
 
     for idx in dataset.load_indices().await.unwrap().iter() {
         assert!(
-            idx.fragment_bitmap.as_ref().unwrap().contains(0),
+            idx.metadata.fragment_bitmap.as_ref().unwrap().contains(0),
             "the first build that can open the index must repair the coverage"
         );
     }
@@ -448,7 +449,10 @@ async fn test_fix_v0_21_0_corrupt_fragment_bitmap() {
 
     let validate_res = dataset.validate().await;
     assert!(validate_res.is_err());
-    assert_eq!(dataset.load_indices().await.unwrap()[0].name, "vector_idx");
+    assert_eq!(
+        dataset.load_indices().await.unwrap()[0].metadata.name,
+        "vector_idx"
+    );
 
     // Calling index statistics will force a migration
     let stats = dataset.index_statistics("vector_idx").await.unwrap();
@@ -463,8 +467,8 @@ async fn test_fix_v0_21_0_corrupt_fragment_bitmap() {
     fn get_bitmap(meta: &IndexMetadata) -> Vec<u32> {
         meta.fragment_bitmap.as_ref().unwrap().iter().collect()
     }
-    assert_eq!(get_bitmap(&indices[0]), vec![0]);
-    assert_eq!(get_bitmap(&indices[1]), vec![1]);
+    assert_eq!(get_bitmap(&indices[0].metadata), vec![0]);
+    assert_eq!(get_bitmap(&indices[1].metadata), vec![1]);
 }
 
 /// Unlike the pre-0.8.15 trigger, an overlap is re-derived from the index
@@ -500,12 +504,28 @@ async fn test_v0_21_0_corrupt_fragment_bitmap_kept_when_index_cannot_be_opened()
     }
 
     let mut dataset = Dataset::open(&test_uri).await.unwrap();
-    let before = coverage(&dataset.load_indices().await.unwrap());
+    let before = coverage(
+        &dataset
+            .load_indices()
+            .await
+            .unwrap()
+            .iter()
+            .map(|entry| entry.metadata.clone())
+            .collect::<Vec<_>>(),
+    );
 
     dataset.delete("false").await.unwrap();
 
     assert_eq!(
-        coverage(&dataset.load_indices().await.unwrap()),
+        coverage(
+            &dataset
+                .load_indices()
+                .await
+                .unwrap()
+                .iter()
+                .map(|entry| entry.metadata.clone())
+                .collect::<Vec<_>>()
+        ),
         before,
         "coverage the overlap check will ask about again must be left as it stands"
     );
@@ -600,16 +620,16 @@ async fn test_index_without_file_sizes() {
     let indices = dataset.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1);
     let index = &indices[0];
-    assert_eq!(index.name, "values_idx");
+    assert_eq!(index.metadata.name, "values_idx");
     assert!(
-        index.files.is_none() || index.files.as_ref().unwrap().is_empty(),
+        index.metadata.files.is_none() || index.metadata.files.as_ref().unwrap().is_empty(),
         "Index should not have file size info (created with old version)"
     );
     // A manifest predating `covering_fields` decodes it as empty, so the keyed
     // prefix is the whole of `fields` -- exactly what selection assumed before
     // covering existed.
     assert!(
-        index.covering_fields.is_empty(),
+        index.metadata.covering_fields.is_empty(),
         "Index from old version should declare no covered columns"
     );
 
@@ -622,7 +642,7 @@ async fn test_index_without_file_sizes() {
         .await
         .unwrap();
     assert_eq!(
-        selected.map(|idx| idx.name),
+        selected.map(|idx| idx.metadata.name),
         Some("values_idx".to_string()),
         "an old single-field index must still be selected for its column"
     );
@@ -658,7 +678,8 @@ async fn test_index_file_size_migration() {
     let dataset = Dataset::open(&test_uri).await.unwrap();
     let indices = dataset.load_indices().await.unwrap();
     assert!(
-        indices[0].files.is_none() || indices[0].files.as_ref().unwrap().is_empty(),
+        indices[0].metadata.files.is_none()
+            || indices[0].metadata.files.as_ref().unwrap().is_empty(),
         "Index should not have file size info before migration"
     );
 
@@ -681,12 +702,12 @@ async fn test_index_file_size_migration() {
     let indices = dataset.load_indices().await.unwrap();
     let index = &indices[0];
     assert!(
-        index.files.is_some() && !index.files.as_ref().unwrap().is_empty(),
+        index.metadata.files.is_some() && !index.metadata.files.as_ref().unwrap().is_empty(),
         "Index should have file size info after migration"
     );
 
     // Verify each file has a positive size
-    for file in index.files.as_ref().unwrap() {
+    for file in index.metadata.files.as_ref().unwrap() {
         assert!(
             file.size_bytes > 0,
             "File {} should have positive size after migration",
@@ -1651,7 +1672,7 @@ async fn test_migrate_to_stable_row_ids_ignores_system_indices() {
         .await
         .unwrap()
         .iter()
-        .map(|idx| idx.name.clone())
+        .map(|idx| idx.metadata.name.clone())
         .find(|name| name != FRAG_REUSE_INDEX_NAME)
         .expect("user index should exist after compaction");
     dataset.drop_index(&user_index_name).await.unwrap();
@@ -1660,7 +1681,7 @@ async fn test_migrate_to_stable_row_ids_ignores_system_indices() {
         .await
         .unwrap()
         .iter()
-        .map(|idx| idx.name.clone())
+        .map(|idx| idx.metadata.name.clone())
         .collect();
     assert_eq!(
         index_names,
@@ -1683,7 +1704,7 @@ async fn test_migrate_to_stable_row_ids_ignores_system_indices() {
         .await
         .unwrap()
         .iter()
-        .map(|idx| idx.name.clone())
+        .map(|idx| idx.metadata.name.clone())
         .collect();
     assert!(
         remaining.is_empty(),

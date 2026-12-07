@@ -7503,7 +7503,7 @@ mod test {
 
         let indices_before = dataset.load_indices().await?;
         assert_eq!(indices_before.len(), 1, "precondition: index exists");
-        let index_name = indices_before[0].name.clone();
+        let index_name = indices_before[0].metadata.name.clone();
 
         // Attempting to cast the indexed column must fail with a clear message
         // that names the offending index(es).
@@ -7536,7 +7536,7 @@ mod test {
         );
         let indices_after = dataset.load_indices().await?;
         assert_eq!(indices_after.len(), 1, "index should still exist");
-        assert_eq!(indices_after[0].name, index_name);
+        assert_eq!(indices_after[0].metadata.name, index_name);
 
         // Sanity check: after dropping the index, the same cast should succeed.
         dataset.drop_index(&index_name).await?;
@@ -7581,7 +7581,9 @@ mod test {
                 fields: fields.iter().map(|name| field_id(name)).collect(),
                 covering_fields: vec![field_id("carried")],
                 dataset_version: dataset.manifest.version,
-                fragment_bitmap: Some(dataset.table_state.fragment_bitmap.as_ref().clone()),
+                fragment_bitmap: Some(
+                    (dataset.table_state.fragment_bitmap.as_ref().clone()).into(),
+                ),
                 index_details: None,
                 index_version: 0,
                 created_at: None,

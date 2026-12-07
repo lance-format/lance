@@ -20,7 +20,9 @@ use jni::JNIEnv;
 use jni::objects::{JObject, JString, JValue};
 use jni::sys::{jboolean, jbyteArray, jint, jlong};
 use lance::dataset::Dataset;
-use lance::index::{DatasetIndexExt, IndexSegment, IndexSegmentStatistics, IntoIndexSegment};
+use lance::index::{
+    DatasetIndexExt, IndexEntry, IndexSegment, IndexSegmentStatistics, IntoIndexSegment,
+};
 use lance::table::format::IndexMetadata;
 use lance_index::IndexCriteria as RustIndexCriteria;
 use lance_index::optimize::OptimizeOptions;
@@ -33,7 +35,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 impl BlockingDataset {
-    pub fn list_indexes(&self) -> Result<Arc<Vec<IndexMetadata>>> {
+    pub fn list_indexes(&self) -> Result<Arc<Vec<IndexEntry>>> {
         let indexes = block_on(self.inner.load_indices())?;
         Ok(indexes)
     }
@@ -56,7 +58,7 @@ fn inner_list_indexes<'local>(
         let indexes = dataset.list_indexes()?;
         indexes
             .iter()
-            .map(|index| index.name.clone())
+            .map(|index| index.metadata.name.clone())
             .collect::<Vec<String>>()
     };
 
@@ -616,14 +618,20 @@ fn inner_commit_existing_index_segments<'local>(
     // Resolve fallback details outside the write guard so the inference probes
     // never run while the mutable dataset guard is held.
     let dataset = clone_dataset(env, &java_dataset)?;
-    let fallback_details = resolve_missing_index_details(&dataset.inner, &committed);
+    let fallback_details = resolve_missing_index_details(
+        &dataset.inner,
+        committed.iter().map(|entry| &entry.metadata),
+    );
 
     let array_list = env.new_object("java/util/ArrayList", "()V", &[])?;
     for index_meta in committed.iter() {
         let java_index = index_metadata_to_java(
             env,
-            index_meta,
-            fallback_details.get(&index_meta.uuid).map(Arc::as_ref),
+            &index_meta.metadata,
+            fallback_details
+                .get(&index_meta.metadata.uuid)
+                .map(Arc::as_ref),
+            index_meta.derived_coverage.fragment_bitmap().as_ref(),
         )?;
         env.call_method(
             &array_list,
@@ -718,15 +726,19 @@ fn inner_get_indexes<'local>(
 ) -> Result<JObject<'local>> {
     let dataset = clone_dataset(env, &java_dataset)?;
     let indexes = dataset.list_indexes()?;
-    let fallback_details = resolve_missing_index_details(&dataset.inner, &indexes);
+    let fallback_details =
+        resolve_missing_index_details(&dataset.inner, indexes.iter().map(|entry| &entry.metadata));
 
     let array_list = env.new_object("java/util/ArrayList", "()V", &[])?;
 
     for index_meta in indexes.iter() {
         let java_index = index_metadata_to_java(
             env,
-            index_meta,
-            fallback_details.get(&index_meta.uuid).map(Arc::as_ref),
+            &index_meta.metadata,
+            fallback_details
+                .get(&index_meta.metadata.uuid)
+                .map(Arc::as_ref),
+            index_meta.derived_coverage.fragment_bitmap().as_ref(),
         )?;
         env.call_method(
             &array_list,
@@ -976,15 +988,32 @@ fn inner_describe_indices<'local>(
             .iter()
             .flat_map(|desc| desc.metadata().iter().cloned())
             .collect();
-        resolve_missing_index_details(&dataset.inner, &all_segments)
+        resolve_missing_index_details(&dataset.inner, all_segments.iter())
     } else {
         HashMap::new()
     };
 
+    let entries = if include_metadata {
+        Some(dataset.list_indexes()?)
+    } else {
+        None
+    };
+    let derived_coverage: HashMap<_, _> = entries
+        .iter()
+        .flat_map(|entries| entries.iter())
+        .filter_map(|entry| {
+            entry
+                .derived_coverage
+                .fragment_bitmap()
+                .as_ref()
+                .map(|bitmap| (entry.metadata.uuid, bitmap))
+        })
+        .collect();
     if include_metadata {
         let array_list = env.new_object("java/util/ArrayList", "()V", &[])?;
         for desc in &descriptions {
-            let java_desc = index_description_to_java(desc, env, true, &fallback_details)?;
+            let java_desc =
+                index_description_to_java(desc, env, true, &fallback_details, &derived_coverage)?;
             env.call_method(
                 &array_list,
                 "add",
@@ -1199,14 +1228,16 @@ fn inner_get_zonemap_stats<'local>(
                         .await
                         .map_err(Error::from)?;
                     indices.sort_by_key(|idx| {
-                        idx.fragment_bitmap
+                        idx.metadata
+                            .fragment_bitmap
                             .as_ref()
                             .and_then(|bitmap| bitmap.iter().next())
                             .unwrap_or_default()
                     });
 
                     let mut batches = Vec::with_capacity(indices.len());
-                    for index in &indices {
+                    for entry in &indices {
+                        let index = &entry.metadata;
                         // Decode through the index's own reader (version check,
                         // invariants, typed bounds) but read only the zones:
                         // no null bitmap, no cache entry.

@@ -9225,8 +9225,8 @@ mod tests {
                 .unwrap()
                 .unwrap();
             // Writers leave base_id unset on tagged index entries.
-            assert_ne!(branch_entry.index_version, 0);
-            assert_eq!(branch_entry.base_id, None);
+            assert_ne!(branch_entry.metadata.index_version, 0);
+            assert_eq!(branch_entry.metadata.base_id, None);
             branch
                 .cleanup(expire_below(branch.version().version, true))
                 .execute()
@@ -9607,8 +9607,10 @@ mod tests {
                 .await
                 .unwrap()
                 .expect("the stable-partition commit installs the entry");
-            assert_eq!(entry.index_version, 1);
-            let ledger = decode_frag_reuse_ledger(&dataset, &entry).await.unwrap();
+            assert_eq!(entry.metadata.index_version, 1);
+            let ledger = decode_frag_reuse_ledger(&dataset, &entry.metadata)
+                .await
+                .unwrap();
             assert_eq!(ledger.transitions().len(), 1);
             let Mapping::StablePartition(partition) = ledger.transitions()[0].mapping() else {
                 panic!("expected a stable-partition transition");
@@ -9649,7 +9651,7 @@ mod tests {
                 .await
                 .unwrap()
                 .expect("rebuilt index");
-            assert_ne!(rebuilt.uuid, old_segment.uuid);
+            assert_ne!(rebuilt.metadata.uuid, old_segment.metadata.uuid);
 
             // Stage 4: the trim now deletes the fully drained entry.
             cleanup_frag_reuse_index(&mut dataset).await.unwrap();
@@ -9774,7 +9776,7 @@ mod tests {
             assert_eq!(merged.len(), 1, "{merged:?}");
             assert_eq!(
                 merged[0].fragment_bitmap.clone().unwrap(),
-                roaring::RoaringBitmap::from_iter([10u32, 11]),
+                (roaring::RoaringBitmap::from_iter([10u32, 11])).into(),
             );
 
             // The reader derives coverage of BOTH destinations, so nothing
@@ -9830,6 +9832,7 @@ mod tests {
             let before: Vec<(uuid::Uuid, Option<roaring::RoaringBitmap>)> = segments
                 .iter()
                 .map(|s| (s.uuid, s.fragment_bitmap.clone()))
+                .map(|(uuid, coverage)| (uuid, coverage.map(|coverage| coverage.into_bitmap())))
                 .collect();
 
             // New data so a one-segment merge has something to fold in.
@@ -9859,8 +9862,8 @@ mod tests {
             for (uuid, bitmap) in &before {
                 let kept = after.iter().find(|s| s.uuid == *uuid);
                 assert_eq!(
-                    kept.map(|s| &s.fragment_bitmap),
-                    Some(bitmap),
+                    kept.map(|s| s.fragment_bitmap.as_deref()),
+                    Some(bitmap.as_ref()),
                     "S1 and S2 stay as committed"
                 );
             }
@@ -9875,7 +9878,7 @@ mod tests {
                 .filter(|id| !(10..=11).contains(id))
                 .collect();
             assert_eq!(
-                added.fragment_bitmap.as_ref(),
+                added.fragment_bitmap.as_deref(),
                 Some(&appended_fragments),
                 "the new segment covers the appended data alone"
             );
@@ -9884,13 +9887,13 @@ mod tests {
             let derived = dataset.load_indices().await.unwrap();
             for segment in derived
                 .iter()
-                .filter(|s| s.name == "i_idx" && s.uuid != added.uuid)
+                .filter(|s| s.metadata.name == "i_idx" && s.metadata.uuid != added.uuid)
             {
-                let coverage = segment.fragment_bitmap.as_ref().unwrap();
+                let coverage = segment.derived_coverage.fragment_bitmap().as_ref().unwrap();
                 assert!(
                     coverage.contains(10) && coverage.contains(11),
                     "segment {} lost translated coverage: {coverage:?}",
-                    segment.uuid
+                    segment.metadata.uuid
                 );
             }
             assert_eq!(
@@ -9932,8 +9935,8 @@ mod tests {
                 .await
                 .unwrap()
                 .iter()
-                .filter(|s| s.name == name)
-                .filter_map(|s| s.fragment_bitmap.clone())
+                .filter(|s| s.metadata.name == name)
+                .filter_map(|s| s.derived_coverage.fragment_bitmap().clone())
                 .fold(roaring::RoaringBitmap::new(), |acc, b| acc | b)
         }
 

@@ -598,7 +598,11 @@ async fn test_safe_commit_survives_cleaned_history(
         let indices = result.load_indices().await.unwrap();
         assert_eq!(indices.len(), 1);
         assert_eq!(
-            indices[0].fragment_bitmap.as_ref().unwrap(),
+            indices[0]
+                .derived_coverage
+                .fragment_bitmap()
+                .as_ref()
+                .unwrap(),
             &RoaringBitmap::from_iter([0u32, 1])
         );
         assert_eq!(result.count_rows(Some("id = 3".into())).await.unwrap(), 1);
@@ -1270,11 +1274,14 @@ async fn test_concurrent_create_index() {
     // At this point, we have created two indices. If they are both for the same column,
     // it must be vector1 and not vector2.
     if indices.len() == 2 {
-        let mut fields: Vec<i32> = indices.iter().flat_map(|i| i.fields.clone()).collect();
+        let mut fields: Vec<i32> = indices
+            .iter()
+            .flat_map(|i| i.metadata.fields.clone())
+            .collect();
         fields.sort();
         assert_eq!(fields, vec![0, 1]);
     } else {
-        assert_eq!(indices[0].fields, vec![0]);
+        assert_eq!(indices[0].metadata.fields, vec![0]);
     }
 
     assert!(dataset.checkout_version(4).await.is_err());
@@ -1315,7 +1322,7 @@ async fn test_commit_survives_an_index_it_cannot_open() {
     dataset
         .table_state
         .object_store
-        .remove_dir_all(dataset.indices_dir().join(broken.uuid.to_string()))
+        .remove_dir_all(dataset.indices_dir().join(broken.metadata.uuid.to_string()))
         .await
         .unwrap();
 
@@ -1324,7 +1331,7 @@ async fn test_commit_survives_an_index_it_cannot_open() {
     let mut dataset = Dataset::open(test_uri).await.unwrap();
     assert!(
         dataset
-            .open_generic_index("id", &broken.uuid, &NoOpMetricsCollector)
+            .open_generic_index("id", &broken.metadata.uuid, &NoOpMetricsCollector)
             .await
             .is_err(),
         "the fixture is supposed to leave an index this build cannot open"
@@ -3008,16 +3015,16 @@ async fn test_covered_index_commit_recalculates_fragment_bitmap_without_panickin
     let b_id = dataset.schema().field("b").unwrap().id;
     let current = dataset.load_indices().await.unwrap();
     let mut covered = current[0].clone();
-    covered.fields.push(b_id);
-    covered.covering_fields = vec![b_id];
+    covered.metadata.fields.push(b_id);
+    covered.metadata.covering_fields = vec![b_id];
     // Force the fragment-bitmap recalculation branch this guard sits in.
-    covered.fragment_bitmap = None;
+    covered.metadata.fragment_bitmap = None;
 
     let transaction = Transaction::new(
         dataset.manifest.version,
         Operation::CreateIndex {
-            new_indices: vec![covered],
-            removed_indices: current.to_vec(),
+            new_indices: vec![covered.metadata],
+            removed_indices: current.iter().map(|entry| entry.metadata.clone()).collect(),
         },
         None,
     );
@@ -3029,7 +3036,7 @@ async fn test_covered_index_commit_recalculates_fragment_bitmap_without_panickin
     let recomputed = dataset.load_indices().await.unwrap();
     assert_eq!(recomputed.len(), 1);
     assert!(
-        recomputed[0].fragment_bitmap.is_some(),
+        recomputed[0].derived_coverage.fragment_bitmap().is_some(),
         "migrate_indices should have recalculated the fragment bitmap for the covered index"
     );
 }
@@ -3105,16 +3112,16 @@ async fn test_list_element_index_commit_recalculates_fragment_bitmap() {
     let dependency_fields = vec![root.id, root.children[0].children[0].id];
     let current = dataset.load_indices().await.unwrap();
     assert_eq!(current.len(), 1);
-    assert_eq!(current[0].fields, dependency_fields);
-    assert_eq!(current[0].keyed_field(), None);
+    assert_eq!(current[0].metadata.fields, dependency_fields);
+    assert_eq!(current[0].metadata.keyed_field(), None);
     let mut missing_coverage = current[0].clone();
-    missing_coverage.fragment_bitmap = None;
+    missing_coverage.metadata.fragment_bitmap = None;
 
     let transaction = Transaction::new(
         dataset.manifest.version,
         Operation::CreateIndex {
-            new_indices: vec![missing_coverage],
-            removed_indices: current.to_vec(),
+            new_indices: vec![missing_coverage.metadata],
+            removed_indices: current.iter().map(|entry| entry.metadata.clone()).collect(),
         },
         None,
     );
@@ -3125,8 +3132,11 @@ async fn test_list_element_index_commit_recalculates_fragment_bitmap() {
 
     let recomputed = dataset.load_indices().await.unwrap();
     assert_eq!(recomputed.len(), 1);
-    assert_eq!(recomputed[0].fields, dependency_fields);
-    assert_eq!(recomputed[0].fragment_bitmap, Some(trained_fragments));
+    assert_eq!(recomputed[0].metadata.fields, dependency_fields);
+    assert_eq!(
+        recomputed[0].derived_coverage.fragment_bitmap().clone(),
+        Some(trained_fragments)
+    );
 }
 
 fn index_segment(name: &str, fragment_bitmap: Option<RoaringBitmap>) -> IndexMetadata {
@@ -3136,7 +3146,7 @@ fn index_segment(name: &str, fragment_bitmap: Option<RoaringBitmap>) -> IndexMet
         fields: vec![0],
         covering_fields: vec![],
         dataset_version: 1,
-        fragment_bitmap,
+        fragment_bitmap: fragment_bitmap.map(Into::into),
         index_details: None,
         index_version: 0,
         created_at: None,
@@ -3348,7 +3358,7 @@ async fn test_cleanup_keeps_index_dir_referenced_by_latest_manifest() {
         .await
         .unwrap();
     let index = dataset.load_index_by_name("x_idx").await.unwrap().unwrap();
-    let index_dir = dataset.indices_dir().join(index.uuid.to_string());
+    let index_dir = dataset.indices_dir().join(index.metadata.uuid.to_string());
     assert!(
         !dataset
             .table_state
@@ -3362,7 +3372,7 @@ async fn test_cleanup_keeps_index_dir_referenced_by_latest_manifest() {
     let transaction = Transaction::new(
         dataset.manifest.version,
         Operation::CreateIndex {
-            new_indices: vec![index],
+            new_indices: vec![index.metadata],
             removed_indices: vec![],
         },
         None,

@@ -56,7 +56,7 @@ async fn test_cold_ivf_initialization_trace() {
     async {
         for _ in 0..2 {
             dataset
-                .open_vector_index_from_metadata("vec", &indices[0], &NoOpMetricsCollector)
+                .open_vector_index_from_metadata("vec", &indices[0].metadata, &NoOpMetricsCollector)
                 .await
                 .unwrap();
         }
@@ -354,7 +354,7 @@ async fn test_list_element_dependency_fields_preserve_single_input() {
     assert_eq!(described.len(), 1);
     assert_eq!(described[0].field_ids(), [fields[0] as u32]);
     let metadata = dataset.load_indices_by_name("objects_idx").await.unwrap();
-    assert_eq!(metadata[0].fields, fields);
+    assert_eq!(metadata[0].metadata.fields, fields);
     for detailed in [false, true] {
         let stats = dataset
             .index_scan_statistics(
@@ -365,9 +365,10 @@ async fn test_list_element_dependency_fields_preserve_single_input() {
             .unwrap();
         assert_eq!(stats.keyed_field_ids, [fields[0]]);
     }
-    let recovered = crate::index::scalar::load_scalar_segment_params(&dataset, &metadata[0])
-        .await
-        .unwrap();
+    let recovered =
+        crate::index::scalar::load_scalar_segment_params(&dataset, &metadata[0].metadata)
+            .await
+            .unwrap();
     assert!(recovered.index_type.eq_ignore_ascii_case("listelement"));
 
     let filter = "any_element(objects, 'key >= 0')";
@@ -413,7 +414,11 @@ async fn test_list_element_dependency_fields_preserve_single_input() {
         .unwrap();
     let maintained = dataset.load_indices_by_name("objects_idx").await.unwrap();
     assert!(!maintained.is_empty());
-    assert!(maintained.iter().all(|segment| segment.fields == fields));
+    assert!(
+        maintained
+            .iter()
+            .all(|segment| segment.metadata.fields == fields)
+    );
     // Default naming and explicit replacement still recognize the one input.
     let replaced = dataset
         .create_index(&["objects"], IndexType::Scalar, None, &params, true)
@@ -440,11 +445,14 @@ async fn test_initialize_list_element_uses_target_dependency_ids() {
     let root = target.schema().field("objects").unwrap();
     let target_fields = vec![root.id, root.children[0].children[0].id];
     let source_fields = source.load_indices_by_name("objects_idx").await.unwrap()[0]
+        .metadata
         .fields
         .clone();
     assert_ne!(source_fields, target_fields);
     assert_eq!(
-        target.load_indices_by_name("objects_idx").await.unwrap()[0].fields,
+        target.load_indices_by_name("objects_idx").await.unwrap()[0]
+            .metadata
+            .fields,
         target_fields,
     );
     assert!(
@@ -485,7 +493,7 @@ async fn dataset_with_legacy_list_element_index() -> Dataset {
         .iter()
         .map(|segment| IndexMetadata {
             fields: vec![list_field],
-            ..segment.clone()
+            ..segment.clone().metadata
         })
         .collect::<Vec<_>>();
     assert!(input_field_ids(&legacy[0]).is_err());
@@ -493,7 +501,7 @@ async fn dataset_with_legacy_list_element_index() -> Dataset {
         dataset.manifest.version,
         Operation::CreateIndex {
             new_indices: legacy,
-            removed_indices: current,
+            removed_indices: current.into_iter().map(|entry| entry.metadata).collect(),
         },
         None,
     );
@@ -606,7 +614,10 @@ async fn test_legacy_list_element_index_does_not_block_maintenance() {
         .load_scalar_index(lance_index::IndexCriteria::default().for_column("id"))
         .await
         .unwrap();
-    assert_eq!(id_index.map(|index| index.name), Some("id_idx".to_string()));
+    assert_eq!(
+        id_index.map(|index| index.metadata.name),
+        Some("id_idx".to_string())
+    );
 }
 
 #[tokio::test]
@@ -650,18 +661,19 @@ async fn test_resolve_index_column() {
     let index_meta = &indices[0];
 
     // Test 1: Pass the actual column name
-    let (field_path, field) = resolve_index_column(dataset.schema(), index_meta, "vector").unwrap();
+    let (field_path, field) =
+        resolve_index_column(dataset.schema(), &index_meta.metadata, "vector").unwrap();
     assert_eq!(field_path, "vector");
     assert_eq!(field.name, "vector");
 
     // Test 2: Pass the index name (should resolve to the actual column)
     let (field_path2, field2) =
-        resolve_index_column(dataset.schema(), index_meta, "my_vector_index").unwrap();
+        resolve_index_column(dataset.schema(), &index_meta.metadata, "my_vector_index").unwrap();
     assert_eq!(field_path2, "vector");
     assert_eq!(field2.name, "vector");
 
     // Test 3: Pass a non-existent column name (should fail)
-    let result = resolve_index_column(dataset.schema(), index_meta, "nonexistent");
+    let result = resolve_index_column(dataset.schema(), &index_meta.metadata, "nonexistent");
     assert!(result.is_err());
     assert!(
         result
@@ -711,7 +723,7 @@ async fn test_resolve_index_column_error_cases() {
     let index_meta = &indices[0];
 
     // Test: Pass a column that doesn't exist and is not the index name
-    let result = resolve_index_column(dataset.schema(), index_meta, "nonexistent_column");
+    let result = resolve_index_column(dataset.schema(), &index_meta.metadata, "nonexistent_column");
     assert!(result.is_err());
     let err_msg = result.unwrap_err().to_string();
     assert!(
@@ -807,13 +819,17 @@ async fn test_resolve_index_column_nested_field() {
 
     // Test 1: Pass the nested field path directly
     let (field_path, field) =
-        resolve_index_column(dataset.schema(), index_meta, "data.vector").unwrap();
+        resolve_index_column(dataset.schema(), &index_meta.metadata, "data.vector").unwrap();
     assert_eq!(field_path, "data.vector");
     assert_eq!(field.name, "vector");
 
     // Test 2: Pass the index name, should resolve to the nested field path
-    let (field_path2, field2) =
-        resolve_index_column(dataset.schema(), index_meta, "nested_vector_index").unwrap();
+    let (field_path2, field2) = resolve_index_column(
+        dataset.schema(),
+        &index_meta.metadata,
+        "nested_vector_index",
+    )
+    .unwrap();
     assert_eq!(field_path2, "data.vector");
     assert_eq!(field2.name, "vector");
 
@@ -925,12 +941,15 @@ async fn test_vector_cache_uses_current_object_store(#[case] index_version: Inde
 
     let frag_reuse_uuid = dataset_a.frag_reuse_index_uuid().await;
     let index_path = dataset_a
-        .indice_files_dir(&index_meta)
+        .indice_files_dir(&index_meta.metadata)
         .unwrap()
-        .join(index_meta.uuid.to_string())
+        .join(index_meta.metadata.uuid.to_string())
         .join(INDEX_FILE_NAME);
-    let state_cache_key =
-        IvfIndexStateCacheKey::new(&index_meta.uuid, &store_a.store_prefix, index_path.as_ref());
+    let state_cache_key = IvfIndexStateCacheKey::new(
+        &index_meta.metadata.uuid,
+        &store_a.store_prefix,
+        index_path.as_ref(),
+    );
     let cached_state = if matches!(index_version, IndexFileVersion::V3) {
         Some(
             dataset_a
@@ -942,7 +961,7 @@ async fn test_vector_cache_uses_current_object_store(#[case] index_version: Inde
     } else {
         None
     };
-    let index_path_fragment = format!("_indices/{}", index_meta.uuid);
+    let index_path_fragment = format!("_indices/{}", index_meta.metadata.uuid);
     let first_store_stats = store_a.io_stats_incremental();
     assert!(
         first_store_stats
@@ -953,7 +972,7 @@ async fn test_vector_cache_uses_current_object_store(#[case] index_version: Inde
     );
     let partition_keys = ivf_partition_cache_keys(
         dataset.uri(),
-        &index_meta.uuid,
+        &index_meta.metadata.uuid,
         frag_reuse_uuid.as_ref(),
         4,
         &index_version,
@@ -1379,21 +1398,21 @@ mod multi_column_planner {
             .unwrap();
 
         let mut ab_idx = dataset.load_indices().await.unwrap()[0].clone();
-        ab_idx.uuid = Uuid::new_v4();
-        ab_idx.name = "ab_idx".to_string();
-        ab_idx.fields = vec![
+        ab_idx.metadata.uuid = Uuid::new_v4();
+        ab_idx.metadata.name = "ab_idx".to_string();
+        ab_idx.metadata.fields = vec![
             dataset.schema().field("a").unwrap().id,
             dataset.schema().field("b").unwrap().id,
         ];
-        ab_idx.index_details = Some(Arc::new(prost_types::Any {
+        ab_idx.metadata.index_details = Some(Arc::new(prost_types::Any {
             type_url: PAIR_DETAILS_URL.to_string(),
             value: Vec::new(),
         }));
-        ab_idx.files = None;
+        ab_idx.metadata.files = None;
         let transaction = Transaction::new(
             dataset.manifest.version,
             Operation::CreateIndex {
-                new_indices: vec![ab_idx],
+                new_indices: vec![ab_idx.metadata],
                 removed_indices: vec![],
             },
             None,
@@ -1437,13 +1456,21 @@ mod multi_column_planner {
         // `load_indices` hides indices whose plugin this build lacks.
         let indices = load_all_indices(&dataset).await.unwrap();
         let info = dataset
-            .scalar_index_info_with_plugins(&indices, &HashSet::new(), |details: &IndexDetails| {
-                if details.0.type_url == PAIR_DETAILS_URL {
-                    Ok(&PairPlugin as &dyn ScalarIndexPlugin)
-                } else {
-                    details.get_plugin()
-                }
-            })
+            .scalar_index_info_with_plugins(
+                &indices
+                    .iter()
+                    .cloned()
+                    .map(crate::utils::test::index_entry)
+                    .collect::<Vec<_>>(),
+                &HashSet::new(),
+                |details: &IndexDetails| {
+                    if details.0.type_url == PAIR_DETAILS_URL {
+                        Ok(&PairPlugin as &dyn ScalarIndexPlugin)
+                    } else {
+                        details.get_plugin()
+                    }
+                },
+            )
             .await
             .unwrap();
 
@@ -1487,13 +1514,21 @@ mod multi_column_planner {
         let indices = load_all_indices(&dataset).await.unwrap();
         let ignored = HashSet::from(["ab_idx".to_string()]);
         let info = dataset
-            .scalar_index_info_with_plugins(&indices, &ignored, |details: &IndexDetails| {
-                if details.0.type_url == PAIR_DETAILS_URL {
-                    Ok(&PairPlugin as &dyn ScalarIndexPlugin)
-                } else {
-                    details.get_plugin()
-                }
-            })
+            .scalar_index_info_with_plugins(
+                &indices
+                    .iter()
+                    .cloned()
+                    .map(crate::utils::test::index_entry)
+                    .collect::<Vec<_>>(),
+                &ignored,
+                |details: &IndexDetails| {
+                    if details.0.type_url == PAIR_DETAILS_URL {
+                        Ok(&PairPlugin as &dyn ScalarIndexPlugin)
+                    } else {
+                        details.get_plugin()
+                    }
+                },
+            )
             .await
             .unwrap();
 
@@ -1607,15 +1642,18 @@ async fn portable_state_schema_change_does_not_promote_unqualified_state() {
         .unwrap()
         .pop()
         .unwrap();
-    let store = dataset.object_store_for_index(&meta).await.unwrap();
+    let store = dataset
+        .object_store_for_index(&meta.metadata)
+        .await
+        .unwrap();
     let path = dataset
-        .indice_files_dir(&meta)
+        .indice_files_dir(&meta.metadata)
         .unwrap()
-        .join(meta.uuid.to_string())
+        .join(meta.metadata.uuid.to_string())
         .join(INDEX_FILE_NAME);
-    let key = IvfIndexStateCacheKey::new(&meta.uuid, &store.store_prefix, path.as_ref());
+    let key = IvfIndexStateCacheKey::new(&meta.metadata.uuid, &store.store_prefix, path.as_ref());
     dataset
-        .open_vector_index("vector", &meta.uuid, &NoOpMetricsCollector)
+        .open_vector_index("vector", &meta.metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     let state = dataset.index_cache.get_with_key(&key).await.unwrap();
@@ -1628,12 +1666,12 @@ async fn portable_state_schema_change_does_not_promote_unqualified_state() {
     .index_cache
     .for_dataset(dataset.uri())
     .into();
-    let old_key = OldStateKey(&meta.uuid);
+    let old_key = OldStateKey(&meta.metadata.uuid);
     dataset.index_cache.insert_with_key(&old_key, state).await;
     assert!(dataset.index_cache.get_with_key(&key).await.is_none());
     let metrics = lance_index::metrics::LocalMetricsCollector::default();
     dataset
-        .open_vector_index("vector", &meta.uuid, &metrics)
+        .open_vector_index("vector", &meta.metadata.uuid, &metrics)
         .await
         .unwrap();
     assert_eq!(
@@ -1649,7 +1687,7 @@ async fn portable_state_schema_change_does_not_promote_unqualified_state() {
     );
     let metrics = lance_index::metrics::LocalMetricsCollector::default();
     dataset
-        .open_vector_index("vector", &meta.uuid, &metrics)
+        .open_vector_index("vector", &meta.metadata.uuid, &metrics)
         .await
         .unwrap();
     assert_eq!(
@@ -1686,11 +1724,11 @@ async fn live_query_index_handle_drops_on_cache_eviction_and_manifest_refresh() 
 
     // Repeated query opens reuse the same live handle.
     let h1 = dataset
-        .open_vector_index_for_query("vector", &meta1.uuid, &NoOpMetricsCollector)
+        .open_vector_index_for_query("vector", &meta1.metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     let h1_again = dataset
-        .open_vector_index_for_query("vector", &meta1.uuid, &NoOpMetricsCollector)
+        .open_vector_index_for_query("vector", &meta1.metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     assert!(Arc::ptr_eq(&h1, &h1_again));
@@ -1712,7 +1750,7 @@ async fn live_query_index_handle_drops_on_cache_eviction_and_manifest_refresh() 
     // second reader handle; the reader's per-snapshot cache resets cleanly.
     let mut reader = dataset.clone();
     let r1 = reader
-        .open_vector_index_for_query("vector", &meta1.uuid, &NoOpMetricsCollector)
+        .open_vector_index_for_query("vector", &meta1.metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     let weak_r1 = Arc::downgrade(&r1);
@@ -1789,18 +1827,21 @@ async fn ivf_rq_live_handle_drops_when_only_resident_entry_is_evicted() {
     );
 
     let h1 = dataset
-        .open_vector_index_for_query("vector", &meta.uuid, &NoOpMetricsCollector)
+        .open_vector_index_for_query("vector", &meta.metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     let h2 = dataset
-        .open_vector_index_for_query("vector", &meta.uuid, &NoOpMetricsCollector)
+        .open_vector_index_for_query("vector", &meta.metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     assert!(Arc::ptr_eq(&h1, &h2));
 
-    let object_store = dataset.object_store_for_index(&meta).await.unwrap();
-    let index_dir = dataset.indice_files_dir(&meta).unwrap();
-    let aux_key = aux_file_key(&object_store, &index_dir, &meta.uuid);
+    let object_store = dataset
+        .object_store_for_index(&meta.metadata)
+        .await
+        .unwrap();
+    let index_dir = dataset.indice_files_dir(&meta.metadata).unwrap();
+    let aux_key = aux_file_key(&object_store, &index_dir, &meta.metadata.uuid);
     let file_cache = dataset.session.index_cache.with_key_prefix("ivf-file");
     let res_key = ResidentColumnsKey::new(&aux_key);
     assert!(
@@ -1808,9 +1849,14 @@ async fn ivf_rq_live_handle_drops_when_only_resident_entry_is_evicted() {
         "expected IVF_RQ resident columns entry in file cache"
     );
 
-    let index_file = index_dir.join(meta.uuid.to_string()).join(INDEX_FILE_NAME);
-    let state_key =
-        IvfIndexStateCacheKey::new(&meta.uuid, &object_store.store_prefix, index_file.as_ref());
+    let index_file = index_dir
+        .join(meta.metadata.uuid.to_string())
+        .join(INDEX_FILE_NAME);
+    let state_key = IvfIndexStateCacheKey::new(
+        &meta.metadata.uuid,
+        &object_store.store_prefix,
+        index_file.as_ref(),
+    );
     assert!(
         dataset.index_cache.get_with_key(&state_key).await.is_some(),
         "expected IvfStateEntryBox in dataset.index_cache"
@@ -1843,7 +1889,7 @@ async fn ivf_rq_live_handle_drops_when_only_resident_entry_is_evicted() {
     // The drop hook on `IvfStateEntryBox` must unpin and drop the live handle
     // immediately so IVF centroids / `rq_search_cache` do not outlive eviction.
     let h3 = dataset
-        .open_vector_index_for_query("vector", &meta.uuid, &NoOpMetricsCollector)
+        .open_vector_index_for_query("vector", &meta.metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     assert!(file_cache.get_with_key(&res_key).await.is_some());
@@ -1895,9 +1941,12 @@ async fn test_opt_c_persists_metadata_size_cold_open_io_and_clears_retained_buff
 
     // 1. Persisted `file_metadata_size_bytes` must be present on both index.idx and auxiliary.idx.
     let indices = dataset.load_indices().await.unwrap();
-    let meta = indices.iter().find(|i| i.name == "vector_idx").unwrap();
-    let meta_sizes = meta.file_metadata_size_map();
-    let file_sizes = meta.file_size_map();
+    let meta = indices
+        .iter()
+        .find(|i| i.metadata.name == "vector_idx")
+        .unwrap();
+    let meta_sizes = meta.metadata.file_metadata_size_map();
+    let file_sizes = meta.metadata.file_size_map();
     assert!(
         meta_sizes.contains_key(INDEX_FILE_NAME),
         "index.idx must persist file_metadata_size_bytes"
@@ -1928,10 +1977,10 @@ async fn test_opt_c_persists_metadata_size_cold_open_io_and_clears_retained_buff
 
     let cold_meta = cold_indices
         .iter()
-        .find(|i| i.name == "vector_idx")
+        .find(|i| i.metadata.name == "vector_idx")
         .unwrap();
     let opened = cold_ds
-        .open_vector_index_for_query("vector", &cold_meta.uuid, &NoOpMetricsCollector)
+        .open_vector_index_for_query("vector", &cold_meta.metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     let open_stats = cold_ds.table_state.object_store.io_stats_incremental();
@@ -1978,24 +2027,24 @@ async fn test_opt_c_persists_metadata_size_cold_open_io_and_clears_retained_buff
         .await
         .unwrap()
         .iter()
-        .find(|i| i.name == "vector_idx")
+        .find(|i| i.metadata.name == "vector_idx")
         .unwrap()
         .clone();
     let _first = prod_ds
-        .open_vector_index_for_query("vector", &prod_meta.uuid, &NoOpMetricsCollector)
+        .open_vector_index_for_query("vector", &prod_meta.metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
 
     // Check cached FileMetadata in metadata_cache has empty retained_global_buffers.
     let idx_path = prod_ds
-        .indice_files_dir(&prod_meta)
+        .indice_files_dir(&prod_meta.metadata)
         .unwrap()
-        .join(prod_meta.uuid.to_string())
+        .join(prod_meta.metadata.uuid.to_string())
         .join(INDEX_FILE_NAME);
     let aux_path = prod_ds
-        .indice_files_dir(&prod_meta)
+        .indice_files_dir(&prod_meta.metadata)
         .unwrap()
-        .join(prod_meta.uuid.to_string())
+        .join(prod_meta.metadata.uuid.to_string())
         .join(INDEX_AUXILIARY_FILE_NAME);
     let cached_idx_meta = prod_ds
         .table_state
@@ -2025,7 +2074,7 @@ async fn test_opt_c_persists_metadata_size_cold_open_io_and_clears_retained_buff
         .await
         .unwrap();
     let reconstructed = prod_ds2
-        .open_vector_index_from_metadata("vector", &prod_meta, &NoOpMetricsCollector)
+        .open_vector_index_from_metadata("vector", &prod_meta.metadata, &NoOpMetricsCollector)
         .await
         .unwrap();
     let ivf_rec = reconstructed
@@ -2053,13 +2102,13 @@ async fn test_opt_c_persists_metadata_size_cold_open_io_and_clears_retained_buff
 
     // 4. Invalid oversize file_metadata_size_bytes (> file_size) must be ignored cleanly.
     let mut bad_hint_meta = cold_meta.clone();
-    if let Some(files) = bad_hint_meta.files.as_mut() {
+    if let Some(files) = bad_hint_meta.metadata.files.as_mut() {
         for f in files {
             f.file_metadata_size_bytes = Some(NonZero::new(f.size_bytes + 1_000_000).unwrap());
         }
     }
     let opened_bad_hint = cold_ds
-        .open_vector_index_from_metadata("vector", &bad_hint_meta, &NoOpMetricsCollector)
+        .open_vector_index_from_metadata("vector", &bad_hint_meta.metadata, &NoOpMetricsCollector)
         .await
         .unwrap();
     assert!(
@@ -2122,12 +2171,12 @@ async fn test_opt_c3_dot_lazy_oncelock_and_cosine_l2_zero_rotation() {
             .await
             .unwrap()
             .iter()
-            .find(|i| i.name == "vector_idx")
+            .find(|i| i.metadata.name == "vector_idx")
             .unwrap()
             .clone();
 
         let opened = mem_ds
-            .open_vector_index_for_query("vector", &meta.uuid, &NoOpMetricsCollector)
+            .open_vector_index_for_query("vector", &meta.metadata.uuid, &NoOpMetricsCollector)
             .await
             .unwrap();
         let ivf = opened
@@ -2228,9 +2277,9 @@ async fn test_opt_c_legacy_v0_11_v0_16_with_files_and_block_size_16_open_cleanly
         // `tokio::join!` where v2 `FileReader::try_open(auxiliary.idx)` fails with
         // VersionConflict and must be safely dropped on the V1 dispatch arm.
         let idx_dir = ds
-            .indice_files_dir(&meta)
+            .indice_files_dir(&meta.metadata)
             .unwrap()
-            .join(meta.uuid.to_string());
+            .join(meta.metadata.uuid.to_string());
         let mut files = Vec::new();
         for name in [INDEX_FILE_NAME, INDEX_AUXILIARY_FILE_NAME] {
             let p = idx_dir.clone().join(name);
@@ -2242,9 +2291,9 @@ async fn test_opt_c_legacy_v0_11_v0_16_with_files_and_block_size_16_open_cleanly
                 });
             }
         }
-        meta.files = Some(files);
+        meta.metadata.files = Some(files);
         let opened = ds
-            .open_vector_index_from_metadata(col, &meta, &NoOpMetricsCollector)
+            .open_vector_index_from_metadata(col, &meta.metadata, &NoOpMetricsCollector)
             .await;
         if expect_pre_025_unsupported {
             assert!(
@@ -2267,7 +2316,7 @@ async fn test_opt_c_legacy_v0_11_v0_16_with_files_and_block_size_16_open_cleanly
             .await
             .unwrap();
         let opened_small = ds_small_block
-            .open_vector_index_from_metadata(col, &meta, &NoOpMetricsCollector)
+            .open_vector_index_from_metadata(col, &meta.metadata, &NoOpMetricsCollector)
             .await;
         if expect_pre_025_unsupported {
             assert!(
@@ -2371,9 +2420,12 @@ async fn test_opt_c2_merge_existing_index_segments_persists_both_metadata_size_h
         .unwrap();
     let committed = dataset.load_indices_by_name("vector_idx").await.unwrap();
     assert_eq!(committed.len(), 1);
-    assert_eq!(committed[0].file_size_map(), merged.file_size_map());
     assert_eq!(
-        committed[0].file_metadata_size_map(),
+        committed[0].metadata.file_size_map(),
+        merged.file_size_map()
+    );
+    assert_eq!(
+        committed[0].metadata.file_metadata_size_map(),
         merged.file_metadata_size_map()
     );
 }

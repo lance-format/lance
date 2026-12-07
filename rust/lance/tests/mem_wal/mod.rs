@@ -90,9 +90,9 @@ async fn full_text_search_after_initialize_mem_wal_does_not_log_errors() {
     let indices = dataset.load_indices().await.unwrap();
     let mem_wal = indices
         .iter()
-        .find(|index| index.name == MEM_WAL_INDEX_NAME)
+        .find(|index| index.metadata.name == MEM_WAL_INDEX_NAME)
         .unwrap();
-    assert!(mem_wal.fields.is_empty());
+    assert!(mem_wal.metadata.fields.is_empty());
     INDEX_ERRORS.with_borrow_mut(Vec::clear);
     for _ in 0..2 {
         let result = dataset

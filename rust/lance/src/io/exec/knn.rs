@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Instant;
 
+use crate::index::IndexEntry;
 use arrow::array::{Float32Builder, Int32Builder};
 use arrow::datatypes::{Float32Type, UInt32Type, UInt64Type};
 use arrow_array::{Array, Float32Array, UInt32Array, UInt64Array};
@@ -68,7 +69,6 @@ use lance_index::vector::{
 use lance_linalg::distance::DistanceType;
 use lance_linalg::kernels::normalize_arrow;
 use lance_select::{RowAddrMask, RowAddrTreeMap};
-use lance_table::format::IndexMetadata;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
@@ -1250,7 +1250,7 @@ pub static KNN_PARTITION_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
 /// allow/block set (see [`ANNIvfSubIndexExec::with_external_mask`]).
 pub fn new_knn_exec(
     dataset: Arc<Dataset>,
-    indices: &[IndexMetadata],
+    indices: &[IndexEntry],
     query: &Query,
     prefilter_source: PreFilterSource,
     overlay_block: Option<RowAddrMask>,
@@ -1276,7 +1276,7 @@ type OpenedIndicesMap = Arc<std::sync::Mutex<HashMap<Uuid, Arc<dyn VectorIndex>>
 #[allow(clippy::too_many_arguments)]
 pub fn new_knn_exec_with_refinement_cache(
     dataset: Arc<Dataset>,
-    indices: &[IndexMetadata],
+    indices: &[IndexEntry],
     query: &Query,
     prefilter_source: PreFilterSource,
     overlay_block: Option<RowAddrMask>,
@@ -1288,7 +1288,7 @@ pub fn new_knn_exec_with_refinement_cache(
         Arc::new(std::sync::Mutex::new(HashMap::with_capacity(indices.len())));
     let mut ivf_node = ANNIvfPartitionExec::try_new(
         dataset.clone(),
-        indices.iter().map(|idx| idx.uuid).collect_vec(),
+        indices.iter().map(|idx| idx.metadata.uuid).collect_vec(),
         query.clone(),
     )?;
     ivf_node.opened_indices = Some(opened_indices.clone());
@@ -1595,7 +1595,7 @@ pub struct ANNIvfSubIndexExec {
 
     dataset: Arc<Dataset>,
 
-    indices: Vec<IndexMetadata>,
+    indices: Vec<IndexEntry>,
 
     /// Vector Query.
     query: Query,
@@ -1632,16 +1632,20 @@ impl ANNIvfSubIndexExec {
     pub(crate) fn is_filtered_ivf_rq(&self) -> bool {
         (!matches!(self.prefilter_source, PreFilterSource::None) || self.external_mask.is_some())
             && self.indices.iter().all(|index| {
-                index.index_details.as_ref().is_some_and(|details| {
-                    crate::index::vector::details::derive_vector_index_type(details) == "IVF_RQ"
-                })
+                index
+                    .metadata
+                    .index_details
+                    .as_ref()
+                    .is_some_and(|details| {
+                        crate::index::vector::details::derive_vector_index_type(details) == "IVF_RQ"
+                    })
             })
     }
 
     pub fn try_new(
         input: Arc<dyn ExecutionPlan>,
         dataset: Arc<Dataset>,
-        indices: Vec<IndexMetadata>,
+        indices: Vec<IndexEntry>,
         query: Query,
         prefilter_source: PreFilterSource,
     ) -> Result<Self> {
@@ -1709,7 +1713,7 @@ impl ANNIvfSubIndexExec {
     }
 
     /// Returns a reference to the index metadata.
-    pub fn indices(&self) -> &[IndexMetadata] {
+    pub fn indices(&self) -> &[IndexEntry] {
         &self.indices
     }
 
@@ -1746,7 +1750,7 @@ impl DisplayAs for ANNIvfSubIndexExec {
                 write!(
                     f,
                     "ANNSubIndex: name={}, k={}, deltas={}, metric={}",
-                    self.indices[0].name,
+                    self.indices[0].metadata.name,
                     self.query.k * self.query.refine_factor.unwrap_or(1) as usize,
                     self.indices.len(),
                     metric_str,
@@ -1760,7 +1764,7 @@ impl DisplayAs for ANNIvfSubIndexExec {
                 write!(
                     f,
                     "ANNSubIndex\nname={}\nk={}\ndeltas={}\nmetric={}",
-                    self.indices[0].name,
+                    self.indices[0].metadata.name,
                     self.query.k * self.query.refine_factor.unwrap_or(1) as usize,
                     self.indices.len(),
                     metric_str,
@@ -2015,13 +2019,13 @@ impl PreFilter for SegmentPreFilter {
 /// version; `None` when the segment needs no restriction.
 async fn segment_ownership_mask(
     dataset: &Arc<Dataset>,
-    index: &IndexMetadata,
+    index: &IndexEntry,
 ) -> Result<Option<Arc<RowAddrMask>>> {
-    let Some(owned_fragments) = index.fragment_bitmap.as_ref() else {
+    let Some(owned_fragments) = index.derived_coverage.fragment_bitmap().as_ref() else {
         return Ok(None);
     };
     let key = SegmentOwnershipMaskKey {
-        uuid: &index.uuid,
+        uuid: &index.metadata.uuid,
         version: dataset.manifest.version,
         store_identity: &dataset.table_state.object_store.store_prefix,
         e_tag: dataset.table_state.manifest_location.e_tag.as_deref(),
@@ -2055,7 +2059,7 @@ async fn segment_ownership_mask(
 /// without a recorded row count.
 fn delta_segment_efs(
     dataset: &Dataset,
-    indices: &[IndexMetadata],
+    indices: &[IndexEntry],
     query: &Query,
 ) -> DataFusionResult<HashMap<Uuid, usize>> {
     if indices.len() < 2 || query.segment_ef.policy == SegmentEfPolicy::Uniform {
@@ -2069,7 +2073,7 @@ fn delta_segment_efs(
         .collect();
     let mut segments = Vec::with_capacity(indices.len());
     for index in indices {
-        let Some(bitmap) = index.fragment_bitmap.as_ref() else {
+        let Some(bitmap) = index.derived_coverage.fragment_bitmap().as_ref() else {
             return Ok(HashMap::new());
         };
         let mut segment = SegmentRows {
@@ -2105,13 +2109,13 @@ fn delta_segment_efs(
         .iter()
         .zip(efs)
         .filter(|(_, segment_ef)| *segment_ef != ef)
-        .map(|(index, segment_ef)| (index.uuid, segment_ef))
+        .map(|(index, segment_ef)| (index.metadata.uuid, segment_ef))
         .collect())
 }
 
 async fn prefilter_for_segment(
     dataset: Arc<Dataset>,
-    index: &IndexMetadata,
+    index: &IndexEntry,
     base: Arc<DatasetPreFilter>,
 ) -> Result<Arc<dyn PreFilter>> {
     match segment_ownership_mask(&dataset, index).await? {
@@ -3598,12 +3602,16 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
         // fragment_bitmap, mirroring the `all_have_bitmaps` gate in
         // DatasetPreFilter::new so we never restrict more aggressively than the
         // shared prefilter's fallback.
-        let restricted_segments: Arc<HashSet<Uuid>> =
-            Arc::new(if indices.iter().all(|idx| idx.fragment_bitmap.is_some()) {
-                indices.iter().map(|idx| idx.uuid).collect()
+        let restricted_segments: Arc<HashSet<Uuid>> = Arc::new(
+            if indices
+                .iter()
+                .all(|idx| idx.derived_coverage.fragment_bitmap().is_some())
+            {
+                indices.iter().map(|idx| idx.metadata.uuid).collect()
             } else {
                 HashSet::new()
-            });
+            },
+        );
         let prefilter_source = self.prefilter_source.clone();
         let metrics = Arc::new(AnnIndexMetrics::new(&self.metrics, partition));
         let metrics_clone = metrics.clone();
@@ -3665,7 +3673,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
             indices
                 .iter()
                 .cloned()
-                .map(|index| (index.uuid, index))
+                .map(|index| (index.metadata.uuid, index))
                 .collect::<HashMap<_, _>>(),
         );
 
@@ -3713,7 +3721,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             ds.open_vector_index_for_query(&column, &index_uuid, &metrics.index_metrics).await?
                         };
                         let result_cache = if let Some(options) = cache_options.filter(|_| cache_eligible && matches!(raw_index.index_type(), IndexType::IvfRq | IndexType::IvfSq | IndexType::IvfHnswSq)) {
-                            QuantizedRefinementCache::for_segment(&ds, index_metadata, &query, options).await?
+                            QuantizedRefinementCache::for_segment(&ds, &index_metadata.metadata, &query, options).await?
                         } else { None };
                         query = normalize_query_for_index(raw_index.as_ref(), query)?;
                         let policy = AutoProbePolicy::from_env(&query, raw_index.as_ref(), pre_filter.as_ref(), segment_pre_filter.as_ref()).await?;
@@ -4043,6 +4051,7 @@ mod tests {
     use datafusion::physical_plan::StatisticsArgs;
     use datafusion::physical_plan::StatisticsContext;
     use lance_index::scalar::minhash_lsh::{MinHashHit, TopHits};
+    use lance_table::format::IndexMetadata;
 
     use std::any::Any;
 
@@ -4876,7 +4885,7 @@ mod tests {
             covering_fields: vec![],
             name: "test".to_string(),
             dataset_version: 1,
-            fragment_bitmap: Some(indexed_fragments),
+            fragment_bitmap: Some((indexed_fragments).into()),
             index_details: None,
             index_version: 0,
             created_at: None,
@@ -4885,7 +4894,8 @@ mod tests {
             clustering_id: None,
             metadata: Default::default(),
         };
-        let mut prefilter = DatasetPreFilter::new(dataset, &[index], None);
+        let mut prefilter =
+            DatasetPreFilter::new(dataset, &[crate::utils::test::index_entry(index)], None);
         if let Some(mask) = mask {
             prefilter = prefilter.with_overlay_block(mask);
         }
@@ -5045,12 +5055,12 @@ mod tests {
         let appended_fragments = dataset.table_state.fragment_bitmap.as_ref() - &first_fragments;
         let dataset = Arc::new(dataset);
         let old_segment = IndexMetadata {
-            uuid: first_index[0].uuid,
+            uuid: first_index[0].metadata.uuid,
             fields: vec![field_id],
             covering_fields: vec![],
             name: "vector_idx".to_string(),
             dataset_version: first_version,
-            fragment_bitmap: Some(first_fragments.clone()),
+            fragment_bitmap: Some((first_fragments.clone()).into()),
             index_details: None,
             index_version: 0,
             created_at: None,
@@ -5065,7 +5075,7 @@ mod tests {
             covering_fields: vec![],
             name: "vector_idx".to_string(),
             dataset_version: dataset.manifest.version,
-            fragment_bitmap: Some(appended_fragments.clone()),
+            fragment_bitmap: Some((appended_fragments.clone()).into()),
             index_details: None,
             index_version: 0,
             created_at: None,
@@ -5080,26 +5090,39 @@ mod tests {
         );
         let base = Arc::new(DatasetPreFilter::new(
             dataset.clone(),
-            &[old_segment.clone(), new_segment.clone()],
+            &[
+                crate::utils::test::index_entry(old_segment.clone()),
+                crate::utils::test::index_entry(new_segment.clone()),
+            ],
             None,
         ));
         base.wait_for_ready().await.unwrap();
         assert!(base.is_empty(), "the combined delta coverage is unfiltered");
-        let segment_prefilter = prefilter_for_segment(dataset.clone(), &old_segment, base)
-            .await
-            .unwrap();
+        let segment_prefilter = prefilter_for_segment(
+            dataset.clone(),
+            &crate::utils::test::index_entry(old_segment.clone()),
+            base,
+        )
+        .await
+        .unwrap();
         segment_prefilter.wait_for_ready().await.unwrap();
 
         // The ownership mask is derived from the manifest, so the same segment at
         // the same version serves the cached entry instead of walking the fragments.
-        let first_mask = segment_ownership_mask(&dataset, &old_segment)
-            .await
-            .unwrap()
-            .expect("a segment that owns a subset of the fragments is restricted");
-        let second_mask = segment_ownership_mask(&dataset, &old_segment)
-            .await
-            .unwrap()
-            .unwrap();
+        let first_mask = segment_ownership_mask(
+            &dataset,
+            &crate::utils::test::index_entry(old_segment.clone()),
+        )
+        .await
+        .unwrap()
+        .expect("a segment that owns a subset of the fragments is restricted");
+        let second_mask = segment_ownership_mask(
+            &dataset,
+            &crate::utils::test::index_entry(old_segment.clone()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert!(Arc::ptr_eq(&first_mask, &second_mask));
         let cached_mask = dataset
             .index_cache
@@ -5148,7 +5171,7 @@ mod tests {
         // partition must keep the fast path (#11166).
         let single_segment_base = Arc::new(DatasetPreFilter::new(
             dataset.clone(),
-            std::slice::from_ref(&old_segment),
+            std::slice::from_ref(&crate::utils::test::index_entry(old_segment.clone())),
             None,
         ));
         single_segment_base.wait_for_ready().await.unwrap();
@@ -5156,10 +5179,13 @@ mod tests {
             !single_segment_base.is_empty(),
             "one selected segment restricts the base to its fragments"
         );
-        let single_segment_prefilter =
-            prefilter_for_segment(dataset.clone(), &old_segment, single_segment_base)
-                .await
-                .unwrap();
+        let single_segment_prefilter = prefilter_for_segment(
+            dataset.clone(),
+            &crate::utils::test::index_entry(old_segment.clone()),
+            single_segment_base,
+        )
+        .await
+        .unwrap();
         single_segment_prefilter.wait_for_ready().await.unwrap();
         assert!(single_segment_prefilter.needs_partition_row_ids());
         assert!(
@@ -5236,15 +5262,19 @@ mod tests {
         let retired = Arc::new(retired);
         let retired_base = Arc::new(DatasetPreFilter::new(
             retired.clone(),
-            std::slice::from_ref(&new_segment),
+            std::slice::from_ref(&crate::utils::test::index_entry(new_segment.clone())),
             None,
         ));
         retired_base.wait_for_ready().await.unwrap();
         assert!(!retired_base.is_empty());
         assert!(retired_base.only_deletions());
-        let retired_segment = prefilter_for_segment(retired, &new_segment, retired_base)
-            .await
-            .unwrap();
+        let retired_segment = prefilter_for_segment(
+            retired,
+            &crate::utils::test::index_entry(new_segment.clone()),
+            retired_base,
+        )
+        .await
+        .unwrap();
         retired_segment.wait_for_ready().await.unwrap();
         let live_rows = (1..20_u64)
             .map(|offset| deleted_row | offset)
@@ -5265,8 +5295,15 @@ mod tests {
         assert!(!retired_segment.is_empty_for(&stale_rows));
 
         let ordinary_base = Arc::new(
-            DatasetPreFilter::new(dataset, &[old_segment, new_segment], None)
-                .with_overlay_block(RowAddrMask::allow_nothing()),
+            DatasetPreFilter::new(
+                dataset,
+                &[
+                    crate::utils::test::index_entry(old_segment),
+                    crate::utils::test::index_entry(new_segment),
+                ],
+                None,
+            )
+            .with_overlay_block(RowAddrMask::allow_nothing()),
         );
         let ordinary_segment =
             SegmentPreFilter::new(ordinary_base, Arc::new(RowAddrMask::all_rows()));
@@ -5316,7 +5353,7 @@ mod tests {
             covering_fields: vec![],
             name: "vector_idx".to_string(),
             dataset_version: dataset.manifest.version,
-            fragment_bitmap: Some(first_fragments.clone()),
+            fragment_bitmap: Some((first_fragments.clone()).into()),
             index_details: None,
             index_version: 0,
             created_at: None,
@@ -5341,7 +5378,7 @@ mod tests {
         // answer is cached like a mask is: deciding it also walks every fragment.
         let dataset = Arc::new(dataset);
         assert!(
-            segment_ownership_mask(&dataset, &segment)
+            segment_ownership_mask(&dataset, &crate::utils::test::index_entry(segment.clone()))
                 .await
                 .unwrap()
                 .is_none()
@@ -5361,10 +5398,11 @@ mod tests {
             .iter()
             .next()
             .unwrap();
-        let mask = segment_ownership_mask(&appended, &segment)
-            .await
-            .unwrap()
-            .expect("the new version restricts the segment to the fragments it owns");
+        let mask =
+            segment_ownership_mask(&appended, &crate::utils::test::index_entry(segment.clone()))
+                .await
+                .unwrap()
+                .expect("the new version restricts the segment to the fragments it owns");
         let owned_fragment = first_fragments.iter().next().unwrap();
         assert!(fixture_rows(owned_fragment, stable_row_ids).all(|row| mask.selected(row)));
         assert!(fixture_rows(new_fragment, stable_row_ids).all(|row| !mask.selected(row)));
@@ -6834,7 +6872,7 @@ mod tests {
             .dataset
             .open_vector_index(
                 "vector",
-                &indices[0].uuid,
+                &indices[0].metadata.uuid,
                 &lance_index::metrics::NoOpMetricsCollector,
             )
             .await
@@ -7197,7 +7235,7 @@ mod tests {
             covering_fields: vec![],
             name: "vector_idx".to_string(),
             dataset_version: dataset.manifest.version,
-            fragment_bitmap: fragments,
+            fragment_bitmap: fragments.map(Into::into),
             index_details: None,
             index_version: 0,
             created_at: None,
@@ -7242,44 +7280,73 @@ mod tests {
             scale_floor_by_dead: false,
         };
         // Live shares: 100 / 950 and 50 / 950 of the rows.
-        let efs = delta_segment_efs(&dataset, &indices, &query).unwrap();
+        let efs = delta_segment_efs(
+            &dataset,
+            &indices.clone().map(crate::utils::test::index_entry),
+            &query,
+        )
+        .unwrap();
         assert_eq!(efs, HashMap::from([(small.uuid, 54), (half_dead.uuid, 27)]));
 
         // The default ef (1.5 * k, floored) is what the deltas scale from.
         query.ef = None;
         let default_ef = HnswQueryParams::from(&query).ef;
-        let efs = delta_segment_efs(&dataset, &indices, &query).unwrap();
+        let efs = delta_segment_efs(
+            &dataset,
+            &indices.clone().map(crate::utils::test::index_entry),
+            &query,
+        )
+        .unwrap();
         assert!(efs.values().all(|ef| *ef < default_ef));
         assert!(!efs.contains_key(&base.uuid));
 
         // Nothing changes under the uniform policy or a single segment.
         query.segment_ef.policy = SegmentEfPolicy::Uniform;
         assert!(
-            delta_segment_efs(&dataset, &indices, &query)
-                .unwrap()
-                .is_empty()
+            delta_segment_efs(
+                &dataset,
+                &indices.clone().map(crate::utils::test::index_entry),
+                &query
+            )
+            .unwrap()
+            .is_empty()
         );
         query.segment_ef.policy = SegmentEfPolicy::Capped { divisor: 4 };
         assert!(
-            delta_segment_efs(&dataset, std::slice::from_ref(&base), &query)
-                .unwrap()
-                .is_empty()
+            delta_segment_efs(
+                &dataset,
+                std::slice::from_ref(&crate::utils::test::index_entry(base.clone())),
+                &query
+            )
+            .unwrap()
+            .is_empty()
         );
 
         // Without a fragment bitmap the segment's rows are unknown.
         let unknown = segment_over(&dataset, None);
         assert!(
-            delta_segment_efs(&dataset, &[base, unknown], &query)
-                .unwrap()
-                .is_empty()
+            delta_segment_efs(
+                &dataset,
+                &[
+                    crate::utils::test::index_entry(base),
+                    crate::utils::test::index_entry(unknown)
+                ],
+                &query
+            )
+            .unwrap()
+            .is_empty()
         );
         let mut uncounted = dataset.clone();
         Arc::make_mut(&mut Arc::make_mut(&mut uncounted.manifest).fragments)[8].physical_rows =
             None;
         assert!(
-            delta_segment_efs(&uncounted, &indices, &query)
-                .unwrap()
-                .is_empty()
+            delta_segment_efs(
+                &uncounted,
+                &indices.clone().map(crate::utils::test::index_entry),
+                &query
+            )
+            .unwrap()
+            .is_empty()
         );
     }
 
@@ -7940,7 +8007,7 @@ mod tests {
             .create_index(&["vector"], IndexType::Vector, None, &params, true)
             .await
             .unwrap();
-        let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+        let uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
         let index = dataset
             .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
             .await

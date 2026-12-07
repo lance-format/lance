@@ -126,7 +126,7 @@ impl AddIndexSegment {
             fields,
             covering_fields,
             dataset_version: self.reflected_version(state.read_version())?,
-            fragment_bitmap,
+            fragment_bitmap: fragment_bitmap.map(Into::into),
             index_details: self.index_details.clone(),
             index_version: self.index_version,
             created_at: self.created_at,
@@ -1145,7 +1145,7 @@ mod tests {
                 .clone()
         };
         assert_eq!(bitmap_of(MEM_WAL_INDEX_NAME), None);
-        assert_eq!(bitmap_of("empty"), Some(RoaringBitmap::new()));
+        assert_eq!(bitmap_of("empty"), Some(RoaringBitmap::new().into()));
     }
 
     /// Only the system indices go without recorded coverage. A user index
@@ -1256,7 +1256,10 @@ mod tests {
 
         let (_, indices) = apply_with_indices(&backed_manifest(), actions, Vec::new()).unwrap();
 
-        assert_eq!(indices[0].fragment_bitmap, expected_bitmap);
+        assert_eq!(
+            indices[0].fragment_bitmap.as_deref(),
+            expected_bitmap.as_ref()
+        );
     }
 
     #[test]

@@ -120,7 +120,7 @@ pub(super) async fn finish_built_manifest(
 /// Step one of a commit attempt (`Transaction::prepare_indices`): the index
 /// list as read from the manifest current at this attempt, and the prepared
 /// list an in-place column rewrite has already withdrawn or pruned. For such
-/// a rewrite on a table with a tagged fragment reuse history the entry's
+/// a rewrite on a table with a fragment reuse history the entry's
 /// history is decoded here, once per attempt, so the preparation can walk
 /// the lineage without guessing; other operations never interpret the
 /// entry: an append, or a merge that only adds columns, must carry a
@@ -157,10 +157,9 @@ pub(super) async fn prepare_attempt(
         FragReuseUpdate::Rewrite(assembly) if !assembly.undeferrable_segments.is_empty()
     );
     let ledger = if rewrites_in_place || withdraws_undeferrable {
-        match indices
-            .iter()
-            .find(|index| lance_table::system_index::frag_reuse::metadata::is_tagged(index))
-        {
+        match indices.iter().find(|index| {
+            index.name == lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME
+        }) {
             Some(entry) => Some(Arc::new(
                 crate::frag_reuse::decode_frag_reuse_ledger(dataset, entry).await?,
             )),
@@ -1285,7 +1284,7 @@ mod tests {
             covering_fields: vec![],
             name: "test_index".to_string(),
             dataset_version: 1,
-            fragment_bitmap: Some(RoaringBitmap::new()),
+            fragment_bitmap: Some(RoaringBitmap::new().into()),
             index_details: None,
             index_version: 0,
             created_at: None,

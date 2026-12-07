@@ -58,7 +58,15 @@ pub(super) async fn load_indices(
         // matches a fixed name set, so a new system index type must be added to
         // that classifier to be recognized here.)
         if lance_table::system_index::is_system_index(index) {
-            result[position] = Some(index.clone());
+            result[position] = Some(super::IndexEntry {
+                metadata: index.clone(),
+                derived_coverage: super::DerivedCoverage::new(
+                    index
+                        .fragment_bitmap
+                        .as_ref()
+                        .map(|bitmap| (**bitmap).clone()),
+                ),
+            });
         } else {
             groups
                 .entry(&index.name)
@@ -98,12 +106,16 @@ pub(super) async fn load_indices(
         let provenance: Vec<_> = supported
             .iter()
             .map(|(_, index)| {
-                index.fragment_bitmap.clone().ok_or_else(|| {
-                    Error::internal(format!(
-                        "query segment {} has no fragment coverage",
-                        index.uuid
-                    ))
-                })
+                index
+                    .fragment_bitmap
+                    .as_ref()
+                    .map(|bitmap| (**bitmap).clone())
+                    .ok_or_else(|| {
+                        Error::internal(format!(
+                            "query segment {} has no fragment coverage",
+                            index.uuid
+                        ))
+                    })
             })
             .collect::<Result<_>>()?;
         for ((position, index), coverage) in supported
@@ -114,9 +126,10 @@ pub(super) async fn load_indices(
                 empty_segments.insert(index.uuid);
                 continue;
             }
-            let mut index = index.clone();
-            index.fragment_bitmap = Some(coverage);
-            result[position] = Some(index);
+            result[position] = Some(super::IndexEntry {
+                metadata: index.clone(),
+                derived_coverage: super::DerivedCoverage::new(Some(coverage)),
+            });
         }
     }
     Ok(DerivedIndexListing {
@@ -174,7 +187,7 @@ pub(super) async fn coverage_membership(
     if mapping.ledger.has_unsupported_transitions() {
         return CoverageMembership::ExcludedUnsupportedHistory;
     }
-    if !mapping.may_need_translation(index.fragment_bitmap.as_ref()) {
+    if !mapping.may_need_translation(index.fragment_bitmap.as_deref()) {
         return CoverageMembership::Member;
     }
     match segment_supports_batch_remapping(dataset, index).await {
@@ -1008,7 +1021,7 @@ pub mod tests {
             clustering_id: None,
             metadata: Default::default(),
         };
-        indices.push(fri.clone());
+        indices.push(crate::utils::test::index_entry(fri.clone()));
         let manifest = Arc::make_mut(&mut dataset.manifest);
         manifest.reader_feature_flags |= lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
         manifest.writer_feature_flags |= lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
@@ -1029,7 +1042,10 @@ pub mod tests {
         };
         dataset
             .index_cache
-            .insert_with_key(&key, Arc::new(indices))
+            .insert_with_key(
+                &key,
+                Arc::new(indices.into_iter().map(|entry| entry.metadata).collect()),
+            )
             .await;
         fri
     }
@@ -1343,7 +1359,7 @@ pub mod tests {
                 .await
                 .unwrap()
                 .iter()
-                .any(|i| i.name == "i_idx")
+                .any(|i| i.metadata.name == "i_idx")
         );
         assert_eq!(dataset.count_rows(Some("i = 2".into())).await.unwrap(), 1);
     }
@@ -1633,9 +1649,9 @@ pub mod tests {
                     let indices = snapshot.load_indices().await.unwrap();
                     let fri = indices
                         .iter()
-                        .find(|i| i.name == FRAG_REUSE_INDEX_NAME)
+                        .find(|i| i.metadata.name == FRAG_REUSE_INDEX_NAME)
                         .unwrap();
-                    assert_eq!(fri.index_version, 0);
+                    assert_eq!(fri.metadata.index_version, 0);
                     assert_eq!(
                         snapshot.manifest.reader_feature_flags
                             & lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX,
@@ -1757,14 +1773,20 @@ pub mod tests {
         let listing = derived.indices;
 
         assert!(
-            listing.iter().any(|i| i.name == MEM_WAL_INDEX_NAME),
+            listing
+                .iter()
+                .any(|i| i.metadata.name == MEM_WAL_INDEX_NAME),
             "tagged FRI must not hide the MemWAL system index"
         );
-        assert!(listing.iter().any(|i| i.name == FRAG_REUSE_INDEX_NAME));
+        assert!(
+            listing
+                .iter()
+                .any(|i| i.metadata.name == FRAG_REUSE_INDEX_NAME)
+        );
         assert!(
             !listing
                 .iter()
-                .any(|i| i.name == "user_index_without_coverage"),
+                .any(|i| i.metadata.name == "user_index_without_coverage"),
             "a non-system index with no coverage must still be dropped"
         );
     }
@@ -1883,7 +1905,7 @@ pub mod tests {
         crate::index::scalar::open_scalar_index(
             &dataset,
             "text",
-            &index,
+            &index.metadata,
             &lance_index::metrics::NoOpMetricsCollector,
         )
         .await
@@ -2957,7 +2979,7 @@ pub mod tests {
             covering_fields: vec![],
             name: FRAG_REUSE_INDEX_NAME.into(),
             dataset_version: dataset.manifest.version,
-            fragment_bitmap: Some(RoaringBitmap::from_iter([901])),
+            fragment_bitmap: Some((RoaringBitmap::from_iter([901])).into()),
             index_details: Some(Arc::new(prost_types::Any {
                 type_url: "/lance.table.FragmentReuseIndexDetails".into(),
                 value: details,
@@ -2974,13 +2996,17 @@ pub mod tests {
         // version can produce an index_version-2 entry.
         let flag = lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
         let mut indices = dataset.load_indices().await.unwrap().as_ref().clone();
-        indices.push(fri.clone());
+        indices.push(crate::utils::test::index_entry(fri.clone()));
         {
             let manifest = Arc::make_mut(&mut dataset.manifest);
             manifest.reader_feature_flags |= flag;
             manifest.writer_feature_flags |= flag;
         }
-        persist_fixture(&mut dataset, indices).await;
+        persist_fixture(
+            &mut dataset,
+            indices.into_iter().map(|entry| entry.metadata).collect(),
+        )
+        .await;
         let version = dataset.manifest.version;
         assert_eq!(dataset.manifest.reader_feature_flags & flag, flag);
         assert_eq!(dataset.manifest.writer_feature_flags & flag, flag);

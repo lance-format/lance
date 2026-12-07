@@ -275,19 +275,20 @@ impl Dataset {
         let indices = self.load_indices().await?;
         let mut by_uuid = HashMap::with_capacity(indices.len());
         for index in indices.iter() {
-            by_uuid.entry(index.uuid).or_insert(index);
+            by_uuid.entry(index.metadata.uuid).or_insert(index);
         }
         let read = |uuid: Uuid| {
             let segment = by_uuid.get(&uuid).copied();
             async move {
                 let segment =
                     segment.ok_or_else(|| Error::index_not_found(format!("uuid={uuid}")))?;
-                if segment.fields.first() != Some(&field_id) {
+                if segment.metadata.fields.first() != Some(&field_id) {
                     return Err(Error::invalid_input(format!(
                         "Vector index segment {uuid} does not belong to column '{column}'"
                     )));
                 }
-                self.query_vector_segment_type(column, segment).await
+                self.query_vector_segment_type(column, &segment.metadata)
+                    .await
             }
         };
         // A legacy segment can require a full open. Limit the number of these a

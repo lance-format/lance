@@ -24,6 +24,7 @@ use lance_table::format::pb as table_pb;
 use uuid::Uuid;
 
 use crate::Dataset;
+use crate::index::{DatasetIndexExt, IndexEntry};
 use crate::pb;
 
 use super::knn::{ANNIvfPartitionExec, ANNIvfSubIndexExec};
@@ -299,8 +300,11 @@ pub async fn ann_ivf_sub_index_exec_to_proto(
     let table = table_identifier_from_dataset(exec.dataset()).await?;
     let query = query_to_proto(exec.query())?;
 
-    let indices: Vec<table_pb::IndexMetadata> =
-        exec.indices().iter().map(|idx| idx.into()).collect();
+    let indices: Vec<table_pb::IndexMetadata> = exec
+        .indices()
+        .iter()
+        .map(|entry| (&entry.metadata).into())
+        .collect();
 
     let prefilter_type = match exec.prefilter_source() {
         PreFilterSource::None => pb::ann_ivf_sub_index_exec_proto::PreFilterType::None as i32,
@@ -350,6 +354,29 @@ pub async fn ann_ivf_sub_index_exec_from_proto(
             "ANNIvfSubIndexExecProto contains no indices".into(),
         ));
     }
+
+    // Coverage belongs to the pinned snapshot, so rebuild it instead of
+    // treating the serialized direct bitmap as current query coverage.
+    let listing = dataset.load_indices().await?;
+    let indices = indices
+        .into_iter()
+        .map(|metadata| {
+            let entry = listing
+                .iter()
+                .find(|entry| entry.metadata.uuid == metadata.uuid)
+                .ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "ANNIvfSubIndexExecProto segment {} is not usable at dataset version {}",
+                        metadata.uuid,
+                        dataset.version().version
+                    ))
+                })?;
+            Ok(IndexEntry {
+                metadata,
+                derived_coverage: entry.derived_coverage.clone(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
 
     use pb::ann_ivf_sub_index_exec_proto::PreFilterType;
     let prefilter_type = PreFilterType::try_from(proto.prefilter_type).map_err(|_| {
@@ -645,7 +672,7 @@ mod tests {
 
         let exec = ANNIvfPartitionExec::try_new(
             dataset.clone(),
-            indices.iter().map(|idx| idx.uuid).collect(),
+            indices.iter().map(|idx| idx.metadata.uuid).collect(),
             query,
         )
         .unwrap();
@@ -727,10 +754,7 @@ mod tests {
         assert_eq!(back.query().refine_factor, Some(2));
         assert_eq!(back.indices().len(), indices.len());
         for (original, decoded) in indices.iter().zip(back.indices().iter()) {
-            assert_eq!(original.uuid, decoded.uuid);
-            assert_eq!(original.name, decoded.name);
-            assert_eq!(original.dataset_version, decoded.dataset_version);
-            assert_eq!(original.fields, decoded.fields);
+            assert_eq!(original, decoded);
         }
     }
 

@@ -227,7 +227,7 @@ pub(super) async fn build_index_metadata_from_segments(
                 fields: fields.clone(),
                 covering_fields: covering_fields.clone(),
                 dataset_version,
-                fragment_bitmap: Some(fragment_bitmap.clone()),
+                fragment_bitmap: Some((fragment_bitmap.clone()).into()),
                 index_details: Some(index_details.clone()),
                 index_version,
                 created_at: Some(chrono::Utc::now()),
@@ -258,7 +258,7 @@ pub(super) async fn build_index_metadata_from_segments(
             fields,
             covering_fields,
             dataset_version,
-            fragment_bitmap: Some(fragment_bitmap),
+            fragment_bitmap: Some((fragment_bitmap).into()),
             index_details: Some(index_details),
             index_version,
             created_at: Some(chrono::Utc::now()),
@@ -393,7 +393,7 @@ impl Dataset {
             frag_reuse::plan_staged_segments(self, &source_segments).await?
         };
         // Before the staleness pass, which drops the retired fragments this remaps.
-        let staged_coverage: Vec<Option<RoaringBitmap>> = source_segments
+        let staged_coverage: Vec<Option<lance_table::format::DirectCoverage>> = source_segments
             .iter()
             .map(|segment| segment.fragment_bitmap.clone())
             .collect();
@@ -422,7 +422,7 @@ impl Dataset {
             let exempt = remapped_fragments.unwrap_or_default();
             prune_stale_segment_coverage(self, &mut source_coverage, true, &exempt, true).await?;
             for (source, coverage) in source_segments.iter_mut().zip(source_coverage) {
-                source.fragment_bitmap = Some(coverage.fragment_bitmap().clone());
+                source.fragment_bitmap = Some((coverage.fragment_bitmap().clone()).into());
             }
         }
 
@@ -559,18 +559,42 @@ impl Dataset {
             .find(|idx| idx.name == FRAG_REUSE_INDEX_NAME)
             .map(|fri| fri.index_version);
         match tagged {
-            // Legacy FRI index version 0 already had its fragment coverage
-            // remapped in load_all_indices().
-            None | Some(0) => Ok(DerivedIndexListing {
-                indices: filter_unusable(indices),
-                unverifiable: BTreeSet::new(),
-                empty_segments: HashSet::new(),
-            }),
+            None | Some(0) => {
+                let history = if tagged == Some(0) {
+                    self.open_frag_reuse_index(&NoOpMetricsCollector).await?
+                } else {
+                    None
+                };
+                let mut entries = Vec::with_capacity(indices.len());
+                for metadata in indices.iter().filter(|idx| index_is_usable(idx)) {
+                    let mut coverage = metadata
+                        .fragment_bitmap
+                        .as_ref()
+                        .map(|bitmap| (**bitmap).clone());
+                    if !lance_table::system_index::is_system_index(metadata)
+                        && let Some(bitmap) = &mut coverage
+                    {
+                        if let Some(history) = &history {
+                            history.remap_fragment_bitmap(bitmap)?;
+                        }
+                        *bitmap &= self.fragment_bitmap().as_ref();
+                    }
+                    entries.push(super::IndexEntry {
+                        metadata: metadata.clone(),
+                        derived_coverage: super::DerivedCoverage::new(coverage),
+                    });
+                }
+                Ok(DerivedIndexListing {
+                    indices: Arc::new(entries),
+                    unverifiable: BTreeSet::new(),
+                    empty_segments: HashSet::new(),
+                })
+            }
             Some(1) => {
                 let fri = indices
                     .iter()
                     .find(|idx| idx.name == FRAG_REUSE_INDEX_NAME)
-                    .expect("the v1 FRI entry was just located");
+                    .ok_or_else(|| Error::internal("the v1 FRI entry is missing"))?;
                 frag_reuse_reader::load_indices(self, fri, &indices).await
             }
             Some(version) => Err(Error::not_supported(format!(
@@ -608,16 +632,17 @@ impl Dataset {
     pub(crate) async fn load_indices_with_verified_legacy_json_coverage(
         &self,
         name: &str,
-    ) -> Result<Vec<IndexMetadata>> {
+    ) -> Result<Vec<super::IndexEntry>> {
         let mut indices = self.load_indices_by_name(name).await?;
         for index in &mut indices {
-            if let Some(is_bloom_filter) = self.legacy_json_verification_uses_projected_bloom(index)
+            if let Some(is_bloom_filter) =
+                self.legacy_json_verification_uses_projected_bloom(&index.metadata)
             {
-                index.fragment_bitmap = Some(
-                    self.verify_legacy_json_coverage(index, is_bloom_filter)
+                index.derived_coverage = super::DerivedCoverage::new(Some(
+                    self.verify_legacy_json_coverage(&index.metadata, is_bloom_filter)
                         .await
                         .unwrap_or_default(),
-                );
+                ));
             }
         }
         Ok(indices)
@@ -640,7 +665,10 @@ impl Dataset {
         index: &IndexMetadata,
         is_bloom_filter: bool,
     ) -> Option<RoaringBitmap> {
-        let mut coverage = index.effective_fragment_bitmap(self.fragment_bitmap())?;
+        let mut coverage = index
+            .fragment_bitmap
+            .as_deref()
+            .map(|stored| stored & self.fragment_bitmap().as_ref())?;
         if coverage.is_empty() {
             return Some(coverage);
         }
@@ -688,28 +716,13 @@ impl Dataset {
 /// The index listing a snapshot's readers see, with what the caller needs to
 /// decide whether to cache it.
 pub struct DerivedIndexListing {
-    pub indices: Arc<Vec<IndexMetadata>>,
+    pub indices: Arc<Vec<super::IndexEntry>>,
     /// Usable segments omitted from the query listing after deriving empty coverage.
     pub empty_segments: HashSet<Uuid>,
     /// Logical indices with at least one segment whose format marker could not
     /// be read; empty when every segment was verified. Those indices' listings
     /// hold for this call alone.
     pub unverifiable: BTreeSet<String>,
-}
-
-/// Drop the segments no reader can open, keeping the input allocation when
-/// every segment is usable.
-fn filter_unusable(indices: Arc<Vec<IndexMetadata>>) -> Arc<Vec<IndexMetadata>> {
-    if indices.iter().all(index_is_usable) {
-        return indices;
-    }
-    Arc::new(
-        indices
-            .iter()
-            .filter(|idx| index_is_usable(idx))
-            .cloned()
-            .collect(),
-    )
 }
 
 /// A same-name segment a partial commit on a tagged history may keep whole
@@ -801,7 +814,9 @@ fn unresupplied_removals<'a>(
             .iter()
             .filter(|idx| admit(exclusion(idx)))
             .filter_map(|idx| idx.fragment_bitmap.as_ref())
-            .fold(RoaringBitmap::new(), |supplied, stored| supplied | stored)
+            .fold(RoaringBitmap::new(), |supplied, stored| {
+                supplied | &**stored
+            })
     };
     let by_members = stored_by(&|reason| reason.is_none());
     let by_members_or_no_remapper =
@@ -1009,7 +1024,7 @@ async fn decide_partial_composition(
     let removes_no_provenance = removed.iter().all(|idx| {
         idx.fragment_bitmap
             .as_ref()
-            .is_some_and(RoaringBitmap::is_empty)
+            .is_some_and(|bitmap| bitmap.is_empty())
     });
     if candidates.is_empty() && removes_no_provenance {
         return Ok(decided_without_coverage(false));
@@ -1149,7 +1164,7 @@ async fn decide_partial_composition(
                 let overlap = idx
                     .fragment_bitmap
                     .as_ref()
-                    .map(|stored| stored & live & incoming_fragments)
+                    .map(|stored| &**(stored) & live & incoming_fragments)
                     .unwrap_or_default();
                 format!(
                     "segment {} (live fragments the incoming segments overlap: {:?})",
@@ -1254,7 +1269,7 @@ pub(in crate::index) async fn decide_segment_commit(
     let mut incoming_fragments = RoaringBitmap::new();
     for segment in &new_indices {
         if let Some(fragment_bitmap) = &segment.fragment_bitmap {
-            incoming_fragments |= fragment_bitmap.clone();
+            incoming_fragments |= &**fragment_bitmap;
         }
     }
 
@@ -1341,7 +1356,7 @@ pub(in crate::index) async fn decide_segment_commit(
                 return Ok(Some(idx));
             }
 
-            let Some(existing_fragments) = idx.effective_fragment_bitmap(&dataset_fragments)
+            let Some(existing_fragments) = idx.fragment_bitmap.as_deref().map(|stored| stored & &dataset_fragments)
             else {
                 if incoming_fragments != dataset_fragments {
                     return Err(Error::invalid_input(format!(
@@ -1384,7 +1399,7 @@ pub(in crate::index) async fn decide_segment_commit(
                 let shared = idx
                     .fragment_bitmap
                     .as_ref()
-                    .map(|stored| stored & &incoming_fragments)
+                    .map(|stored| &**(stored) & &incoming_fragments)
                     .unwrap_or_default();
                 return Err(Error::invalid_input(format!(
                     "CreateIndex: existing segment {} for '{}' shares already-rewritten \
@@ -1714,8 +1729,8 @@ impl DatasetIndexExt for Dataset {
         let indices = self.load_indices().await?;
         let mut indices = if let Some(criteria) = criteria {
             indices.iter().filter(|idx| {
-                if idx.index_details.is_none() {
-                    log::warn!("The method describe_indices does not support indexes without index details.  Please retrain the index {}", idx.name);
+                if idx.metadata.index_details.is_none() {
+                    log::warn!("The method describe_indices does not support indexes without index details.  Please retrain the index {}", idx.metadata.name);
                     return false;
                 }
                 // Only query inputs. `index_matches_criteria` compares this
@@ -1723,14 +1738,14 @@ impl DatasetIndexExt for Dataset {
                 // passing the carried columns too would push its length past one
                 // and silently drop every covered index from a filtered
                 // describe.
-                let fields = described_field_ids(idx)
+                let fields = described_field_ids(&idx.metadata)
                     .iter()
                     .filter_map(|id| self.schema().field_by_id(*id))
                     .collect::<Vec<_>>();
-                match index_matches_criteria(idx, &criteria, &fields, false, self.schema()) {
+                match index_matches_criteria(&idx.metadata, &criteria, &fields, false, self.schema()) {
                     Ok(matched) => matched,
                     Err(err) => {
-                        log::warn!("Could not describe index {}: {}", idx.name, err);
+                        log::warn!("Could not describe index {}: {}", idx.metadata.name, err);
                         false
                     }
                 }
@@ -1738,11 +1753,11 @@ impl DatasetIndexExt for Dataset {
         } else {
             indices.iter().collect::<Vec<_>>()
         };
-        indices.sort_by_key(|idx| &idx.name);
+        indices.sort_by_key(|idx| &idx.metadata.name);
 
-        let grouped: Vec<Vec<IndexMetadata>> = indices
+        let grouped: Vec<Vec<super::IndexEntry>> = indices
             .into_iter()
-            .chunk_by(|idx| idx.name.clone())
+            .chunk_by(|idx| idx.metadata.name.clone())
             .into_iter()
             .map(|(_, segments)| segments.cloned().collect::<Vec<_>>())
             .collect();
@@ -1764,7 +1779,7 @@ impl DatasetIndexExt for Dataset {
             .await
     }
 
-    async fn load_indices(&self) -> Result<Arc<Vec<IndexMetadata>>> {
+    async fn load_indices(&self) -> Result<Arc<Vec<super::IndexEntry>>> {
         let derive = || async {
             let indices = load_all_indices(self).await?;
             // Best-effort inference and unreadable format markers must be
@@ -1910,7 +1925,7 @@ impl DatasetIndexExt for Dataset {
     async fn load_scalar_index<'a, 'b>(
         &'a self,
         criteria: IndexCriteria<'b>,
-    ) -> Result<Option<IndexMetadata>> {
+    ) -> Result<Option<super::IndexEntry>> {
         let indices = self.load_indices().await?;
 
         let mut indices = indices
@@ -1918,9 +1933,9 @@ impl DatasetIndexExt for Dataset {
             .filter(|idx| {
                 // System indices are fieldless by design. Report malformed user indices,
                 // but don't fail the operation (we might not be using that index).
-                if idx.fields.is_empty() {
-                    if !is_system_index(idx) {
-                        log::error!("Index {} has no fields", idx.name);
+                if idx.metadata.fields.is_empty() {
+                    if !is_system_index(&idx.metadata) {
+                        log::error!("Index {} has no fields", idx.metadata.name);
                     }
                     false
                 } else {
@@ -1934,8 +1949,8 @@ impl DatasetIndexExt for Dataset {
         //
         // TODO: At some point we should just fail if the index details are missing and ask the user to
         // retrain the index.
-        indices.sort_by_key(|idx| idx.fields[0]);
-        let indice_by_field = indices.into_iter().chunk_by(|idx| idx.fields[0]);
+        indices.sort_by_key(|idx| idx.metadata.fields[0]);
+        let indice_by_field = indices.into_iter().chunk_by(|idx| idx.metadata.fields[0]);
         for (field_id, indices) in &indice_by_field {
             let indices = indices.collect::<Vec<_>>();
             let has_multiple = indices.len() > 1;
@@ -1943,17 +1958,22 @@ impl DatasetIndexExt for Dataset {
                 let field = self.schema().field_by_id(field_id);
                 if let Some(field) = field
                     && index_matches_criteria(
-                        idx,
+                        &idx.metadata,
                         &criteria,
                         &[field],
                         has_multiple,
                         self.schema(),
                     )?
                 {
-                    let non_empty = idx.fragment_bitmap.as_ref().is_some_and(|bitmap| {
-                        bitmap.intersection_len(self.table_state.fragment_bitmap.as_ref()) > 0
-                    });
-                    let is_fts_index = if let Some(details) = &idx.index_details {
+                    let non_empty =
+                        idx.derived_coverage
+                            .fragment_bitmap()
+                            .as_ref()
+                            .is_some_and(|bitmap| {
+                                bitmap.intersection_len(self.table_state.fragment_bitmap.as_ref())
+                                    > 0
+                            });
+                    let is_fts_index = if let Some(details) = &idx.metadata.index_details {
                         IndexDetails(details.clone()).supports_fts()
                     } else {
                         false
@@ -1985,9 +2005,13 @@ impl DatasetIndexExt for Dataset {
             return index_statistics_mem_wal(self).boxed().await;
         }
 
-        index_statistics_scalar(self, index_name, metadatas)
-            .boxed()
-            .await
+        index_statistics_scalar(
+            self,
+            index_name,
+            metadatas.into_iter().map(|entry| entry.metadata).collect(),
+        )
+        .boxed()
+        .await
     }
 
     async fn index_segment_statistics(
@@ -2001,14 +2025,17 @@ impl DatasetIndexExt for Dataset {
             ));
         }
         let metadatas = self.load_indices_by_name(index_name).await?;
-        if metadatas.iter().any(is_system_index) {
+        if metadatas
+            .iter()
+            .any(|entry| is_system_index(&entry.metadata))
+        {
             return Err(Error::invalid_input(
                 "Segment statistics are not supported for system indexes".to_string(),
             ));
         }
         let metadata_by_uuid: HashMap<_, _> = metadatas
             .iter()
-            .map(|metadata| (metadata.uuid, metadata))
+            .map(|metadata| (metadata.metadata.uuid, metadata))
             .collect();
         let mut seen_uuids = HashSet::with_capacity(index_uuids.len());
         let mut statistics = Vec::with_capacity(index_uuids.len());
@@ -2021,11 +2048,13 @@ impl DatasetIndexExt for Dataset {
             let metadata = metadata_by_uuid.get(index_uuid).ok_or_else(|| {
                 Error::index_not_found(format!("name={index_name}, uuid={index_uuid}"))
             })?;
-            let field_id = metadata.fields.first().ok_or_else(|| {
+            let field_id = metadata.metadata.fields.first().ok_or_else(|| {
                 Error::index(format!("Index segment {index_uuid} has no indexed field"))
             })?;
             let field_path = self.schema().field_path(*field_id)?;
-            statistics.push(collect_index_segment_statistics(self, metadata, &field_path).await?);
+            statistics.push(
+                collect_index_segment_statistics(self, &metadata.metadata, &field_path).await?,
+            );
         }
         Ok(statistics)
     }
@@ -2036,7 +2065,10 @@ impl DatasetIndexExt for Dataset {
         segment_statistics: Vec<IndexSegmentStatistics>,
     ) -> Result<String> {
         let metadatas = self.load_indices_by_name(index_name).await?;
-        if metadatas.iter().any(is_system_index) {
+        if metadatas
+            .iter()
+            .any(|entry| is_system_index(&entry.metadata))
+        {
             return Err(Error::invalid_input(
                 "Segment statistics are not supported for system indexes".to_string(),
             ));
@@ -2044,14 +2076,22 @@ impl DatasetIndexExt for Dataset {
         if metadatas.is_empty() {
             return Err(Error::index_not_found(format!("name={index_name}")));
         }
-        serialize_regular_index_statistics(self, index_name, &metadatas, segment_statistics)
-            .await?
-            .ok_or_else(|| {
-                Error::index(format!(
-                    "Outdated fragment metadata for index {index_name}: collect index statistics \
+        serialize_regular_index_statistics(
+            self,
+            index_name,
+            &metadatas
+                .into_iter()
+                .map(|entry| entry.metadata)
+                .collect::<Vec<_>>(),
+            segment_statistics,
+        )
+        .await?
+        .ok_or_else(|| {
+            Error::index(format!(
+                "Outdated fragment metadata for index {index_name}: collect index statistics \
                      in non-distributed mode to migrate before retrying"
-                ))
-            })
+            ))
+        })
     }
 
     async fn read_index_partition(
@@ -2064,7 +2104,7 @@ impl DatasetIndexExt for Dataset {
         if indices.is_empty() {
             return Err(Error::index_not_found(format!("name={}", index_name)));
         }
-        let field_id = indices[0].fields[0];
+        let field_id = indices[0].metadata.fields[0];
         let field_path = self.schema().field_path(field_id)?;
         let logical_index = self
             .open_logical_vector_index(&field_path, index_name)
@@ -2520,7 +2560,7 @@ mod tests {
         // Without J, M is offered only K's {10, 12}, which cannot stand in for
         // a member.
         let k_over_both = IndexMetadata {
-            fragment_bitmap: Some(RoaringBitmap::from_iter([10u32, 12])),
+            fragment_bitmap: Some((RoaringBitmap::from_iter([10u32, 12])).into()),
             ..k
         };
         assert_eq!(

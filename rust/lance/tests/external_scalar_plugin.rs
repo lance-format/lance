@@ -236,7 +236,11 @@ async fn external_address_index_keeps_rewritten_rows_visible(#[case] compact: bo
 
     let reopened = Dataset::open(dataset.uri()).await.unwrap();
     let indices = reopened.load_indices().await.unwrap();
-    let coverage = indices[0].fragment_bitmap.as_ref().unwrap();
+    let coverage = indices[0]
+        .derived_coverage
+        .fragment_bitmap()
+        .as_ref()
+        .unwrap();
     assert!(coverage.iter().all(|fragment| fragment < 2));
     if compact {
         assert!(coverage.is_empty());
@@ -294,7 +298,7 @@ async fn legacy_external_plugin_can_remap_false_stays_on_fallback() {
 
     let before = dataset.load_indices().await.unwrap();
     let opened = dataset
-        .open_scalar_index("value", &before[0].uuid, &NoOpMetricsCollector)
+        .open_scalar_index("value", &before[0].metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     #[allow(deprecated)]
@@ -316,10 +320,19 @@ async fn legacy_external_plugin_can_remap_false_stays_on_fallback() {
     assert_eq!(after.len(), before.len());
     // `created_at` is re-encoded at a different subsecond precision on
     // Windows, so compare the stable fields that identify an untouched index.
-    assert_eq!(after[0].uuid, before[0].uuid);
-    assert_eq!(after[0].fragment_bitmap, before[0].fragment_bitmap);
-    assert_eq!(after[0].index_details, before[0].index_details);
-    assert_eq!(after[0].index_version, before[0].index_version);
+    assert_eq!(after[0].metadata.uuid, before[0].metadata.uuid);
+    assert_eq!(
+        after[0].derived_coverage.fragment_bitmap().clone(),
+        before[0].derived_coverage.fragment_bitmap().clone()
+    );
+    assert_eq!(
+        after[0].metadata.index_details,
+        before[0].metadata.index_details
+    );
+    assert_eq!(
+        after[0].metadata.index_version,
+        before[0].metadata.index_version
+    );
 
     let mut full_scan = dataset.scan();
     full_scan
@@ -366,16 +379,24 @@ async fn register_create_open_and_cache_external_index() {
     let indices = dataset.load_indices().await.unwrap();
     let metadata = &indices[0];
     assert_eq!(
-        metadata.index_details.as_ref().unwrap().type_url,
+        metadata.metadata.index_details.as_ref().unwrap().type_url,
         ExampleIndexDetails::type_url()
     );
-    assert_eq!(metadata.fragment_bitmap.as_ref().unwrap().len(), 2);
+    assert_eq!(
+        metadata
+            .derived_coverage
+            .fragment_bitmap()
+            .as_ref()
+            .unwrap()
+            .len(),
+        2
+    );
     let first = dataset
-        .open_scalar_index("value", &metadata.uuid, &NoOpMetricsCollector)
+        .open_scalar_index("value", &metadata.metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     let second = dataset
-        .open_scalar_index("value", &metadata.uuid, &NoOpMetricsCollector)
+        .open_scalar_index("value", &metadata.metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     assert!(Arc::ptr_eq(&first, &second));
@@ -386,12 +407,12 @@ async fn register_create_open_and_cache_external_index() {
     assert!(err.to_string().contains("before the first plugin registry"));
 
     let mut future_metadata = metadata.clone();
-    future_metadata.index_version += 1;
+    future_metadata.metadata.index_version += 1;
     let transaction = Transaction::new(
         dataset.version().version,
         Operation::CreateIndex {
-            new_indices: vec![future_metadata],
-            removed_indices: vec![metadata.clone()],
+            new_indices: vec![future_metadata.metadata],
+            removed_indices: vec![metadata.clone().metadata],
         },
         None,
     );
@@ -438,12 +459,19 @@ async fn register_only_external_index_can_be_reopened(#[case] rows: usize) {
     assert_eq!(indices.len(), 1);
     let metadata = &indices[0];
     assert_eq!(
-        metadata.index_details.as_ref().unwrap().type_url,
+        metadata.metadata.index_details.as_ref().unwrap().type_url,
         ExampleIndexDetails::type_url()
     );
-    assert!(metadata.fragment_bitmap.as_ref().unwrap().is_empty());
+    assert!(
+        metadata
+            .derived_coverage
+            .fragment_bitmap()
+            .as_ref()
+            .unwrap()
+            .is_empty()
+    );
     reopened
-        .open_scalar_index("value", &metadata.uuid, &NoOpMetricsCollector)
+        .open_scalar_index("value", &metadata.metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
 }
@@ -506,7 +534,14 @@ async fn append_collects_seeds_from_external_plugin() {
         .unwrap();
     assert!(!bytes.is_empty());
     let indices = dataset.load_indices().await.unwrap();
-    assert!(indices[0].fragment_bitmap.as_ref().unwrap().is_empty());
+    assert!(
+        indices[0]
+            .derived_coverage
+            .fragment_bitmap()
+            .as_ref()
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -548,8 +583,8 @@ async fn commit_external_segments_replaces_only_overlapping_coverage() {
         .unwrap();
     let indices = dataset.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1);
-    assert_eq!(indices[0].uuid, first.uuid);
-    assert_ne!(indices[0].uuid, placeholder.uuid);
+    assert_eq!(indices[0].metadata.uuid, first.uuid);
+    assert_ne!(indices[0].metadata.uuid, placeholder.uuid);
 
     let second = dataset
         .create_index_builder(&["value"], IndexType::Scalar, &params)
@@ -565,8 +600,16 @@ async fn commit_external_segments_replaces_only_overlapping_coverage() {
         .unwrap();
     let indices = dataset.load_indices().await.unwrap();
     assert_eq!(indices.len(), 2);
-    assert!(indices.iter().any(|index| index.uuid == first.uuid));
-    assert!(indices.iter().any(|index| index.uuid == second.uuid));
+    assert!(
+        indices
+            .iter()
+            .any(|index| index.metadata.uuid == first.uuid)
+    );
+    assert!(
+        indices
+            .iter()
+            .any(|index| index.metadata.uuid == second.uuid)
+    );
 
     let replacement = dataset
         .create_index_builder(&["value"], IndexType::Scalar, &params)
@@ -582,20 +625,36 @@ async fn commit_external_segments_replaces_only_overlapping_coverage() {
         .unwrap();
     let indices = dataset.load_indices().await.unwrap();
     assert_eq!(indices.len(), 2);
-    assert!(!indices.iter().any(|index| index.uuid == first.uuid));
-    assert!(indices.iter().any(|index| index.uuid == second.uuid));
+    assert!(
+        !indices
+            .iter()
+            .any(|index| index.metadata.uuid == first.uuid)
+    );
+    assert!(
+        indices
+            .iter()
+            .any(|index| index.metadata.uuid == second.uuid)
+    );
     let replaced = indices
         .iter()
-        .find(|index| index.uuid == replacement.uuid)
+        .find(|index| index.metadata.uuid == replacement.uuid)
         .unwrap();
-    assert_eq!(replaced.fragment_bitmap, replacement.fragment_bitmap);
-    assert_eq!(replaced.dataset_version, replacement.dataset_version);
     assert_eq!(
-        replaced.index_details.as_ref().unwrap().type_url,
+        replaced.derived_coverage.fragment_bitmap().clone(),
+        replacement
+            .fragment_bitmap
+            .map(|coverage| coverage.into_bitmap())
+    );
+    assert_eq!(
+        replaced.metadata.dataset_version,
+        replacement.dataset_version
+    );
+    assert_eq!(
+        replaced.metadata.index_details.as_ref().unwrap().type_url,
         ExampleIndexDetails::type_url()
     );
     dataset
-        .open_scalar_index("value", &replaced.uuid, &NoOpMetricsCollector)
+        .open_scalar_index("value", &replaced.metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
 }

@@ -230,7 +230,11 @@ async fn test_create_scalar_index() {
         .map(|transaction| transaction.uuid);
     assert_eq!(transaction_id, expected_transaction_id);
     let indices = dataset.load_indices().await.unwrap();
-    assert!(indices.iter().any(|index| index.name == "users_id_idx"));
+    assert!(
+        indices
+            .iter()
+            .any(|index| index.metadata.name == "users_id_idx")
+    );
 }
 
 #[tokio::test]
@@ -259,7 +263,11 @@ async fn test_create_vector_index() {
         .map(|transaction| transaction.uuid);
     assert_eq!(transaction_id, expected_transaction_id);
     let indices = dataset.load_indices().await.unwrap();
-    assert!(indices.iter().any(|index| index.name == "vector_idx"));
+    assert!(
+        indices
+            .iter()
+            .any(|index| index.metadata.name == "vector_idx")
+    );
 }
 
 #[tokio::test]
@@ -320,7 +328,7 @@ async fn test_list_table_indices() {
     assert_eq!(
         indices
             .iter()
-            .filter(|index| index.name == "users_id_idx")
+            .filter(|index| index.metadata.name == "users_id_idx")
             .count(),
         1
     );
@@ -508,7 +516,11 @@ async fn test_drop_table_index() {
         .map(|transaction| transaction.uuid);
     assert_eq!(drop_transaction_id, expected_drop_transaction_id);
     let indices = dataset.load_indices().await.unwrap();
-    assert!(!indices.iter().any(|index| index.name == "users_id_idx"));
+    assert!(
+        !indices
+            .iter()
+            .any(|index| index.metadata.name == "users_id_idx")
+    );
 
     let list_response = namespace
         .list_table_indices(ListTableIndicesRequest {

@@ -427,9 +427,9 @@ impl Workload {
         let mut index_segments = Vec::new();
         for index in observed.load_indices().await?.iter() {
             index_segments.push(json!({
-                "name": index.name, "version": index.index_version,
-                "row_address_domain": index.results_are_row_addrs(),
-                "covered_fragments": index.fragment_bitmap.as_ref().map(RoaringBitmap::len),
+                "name": index.metadata.name, "version": index.metadata.index_version,
+                "row_address_domain": index.metadata.results_are_row_addrs(),
+                "covered_fragments": index.derived_coverage.fragment_bitmap().as_ref().map(RoaringBitmap::len),
             }));
         }
         let hot = if hot && !shape.is_write() && !shape.after_append() {
@@ -645,8 +645,8 @@ impl Workload {
                 compaction = Some(json!({
                     "metrics": metrics,
                     "requested_deferred_remap": defer,
-                    "before_index_uuids": index_before.iter().map(|i| i.uuid).collect::<Vec<_>>(),
-                    "after_index_uuids": index_after.iter().map(|i| i.uuid).collect::<Vec<_>>(),
+                    "before_index_uuids": index_before.iter().map(|i| i.metadata.uuid).collect::<Vec<_>>(),
+                    "after_index_uuids": index_after.iter().map(|i| i.metadata.uuid).collect::<Vec<_>>(),
                 }));
                 after.live_rows()
             }

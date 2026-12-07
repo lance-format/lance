@@ -1845,17 +1845,23 @@ async fn test_merge_insert_on_label_list_key_index_without_details() {
     // A v0.19.2 manifest has no index details and records index version 0.
     let old_indices = ds.load_indices().await.unwrap().as_ref().clone();
     assert_eq!(old_indices.len(), 1);
-    let index_name = old_indices[0].name.clone();
+    let index_name = old_indices[0].metadata.name.clone();
     let mut new_indices = old_indices.clone();
     for index in &mut new_indices {
-        index.index_details = None;
-        index.index_version = 0;
+        index.metadata.index_details = None;
+        index.metadata.index_version = 0;
     }
     let transaction = Transaction::new(
         ds.manifest.version,
         Operation::CreateIndex {
-            new_indices,
-            removed_indices: old_indices,
+            new_indices: new_indices
+                .into_iter()
+                .map(|entry| entry.metadata)
+                .collect(),
+            removed_indices: old_indices
+                .into_iter()
+                .map(|entry| entry.metadata)
+                .collect(),
         },
         None,
     );
@@ -1864,7 +1870,7 @@ async fn test_merge_insert_on_label_list_key_index_without_details() {
         .unwrap();
     let indices = ds.load_indices_by_name(&index_name).await.unwrap();
     assert_eq!(indices.len(), 1);
-    assert!(indices[0].index_details.is_none());
+    assert!(indices[0].metadata.index_details.is_none());
 
     // An equal list updates its row, and a distinct list that shares the label
     // `a` is inserted.
@@ -1979,12 +1985,19 @@ async fn test_full_schema_upsert_fragment_bitmap() {
         .unwrap();
 
     let indices = dataset.load_indices().await.unwrap();
-    let value_index = indices.iter().find(|idx| idx.name == "value_idx").unwrap();
-    let vec_index = indices.iter().find(|idx| idx.name == "vec_idx").unwrap();
+    let value_index = indices
+        .iter()
+        .find(|idx| idx.metadata.name == "value_idx")
+        .unwrap();
+    let vec_index = indices
+        .iter()
+        .find(|idx| idx.metadata.name == "vec_idx")
+        .unwrap();
 
     assert_eq!(
         value_index
-            .fragment_bitmap
+            .derived_coverage
+            .fragment_bitmap()
             .as_ref()
             .unwrap()
             .iter()
@@ -1993,7 +2006,8 @@ async fn test_full_schema_upsert_fragment_bitmap() {
     );
     assert_eq!(
         vec_index
-            .fragment_bitmap
+            .derived_coverage
+            .fragment_bitmap()
             .as_ref()
             .unwrap()
             .iter()
@@ -2093,12 +2107,19 @@ async fn test_sub_schema_upsert_fragment_bitmap() {
         .unwrap();
 
     let indices = dataset.load_indices().await.unwrap();
-    let value_index = indices.iter().find(|idx| idx.name == "value_idx").unwrap();
-    let vec_index = indices.iter().find(|idx| idx.name == "vec_idx").unwrap();
+    let value_index = indices
+        .iter()
+        .find(|idx| idx.metadata.name == "value_idx")
+        .unwrap();
+    let vec_index = indices
+        .iter()
+        .find(|idx| idx.metadata.name == "vec_idx")
+        .unwrap();
 
     assert_eq!(
         value_index
-            .fragment_bitmap
+            .derived_coverage
+            .fragment_bitmap()
             .as_ref()
             .unwrap()
             .iter()
@@ -2107,7 +2128,8 @@ async fn test_sub_schema_upsert_fragment_bitmap() {
     );
     assert_eq!(
         vec_index
-            .fragment_bitmap
+            .derived_coverage
+            .fragment_bitmap()
             .as_ref()
             .unwrap()
             .iter()
@@ -2173,14 +2195,18 @@ async fn test_sub_schema_upsert_fragment_bitmap() {
     assert_eq!(updated_indices.len(), 2);
     let updated_value_index = updated_indices
         .iter()
-        .find(|idx| idx.name == "value_idx")
+        .find(|idx| idx.metadata.name == "value_idx")
         .unwrap();
 
     // The scalar index on `value` must still cover fragments 0 and 1 —
     // even though those fragments now carry deletion vectors, the
     // `value` column itself was not modified, so the existing index
     // entries remain valid for the rows that were not deleted.
-    let value_bitmap = updated_value_index.fragment_bitmap.as_ref().unwrap();
+    let value_bitmap = updated_value_index
+        .derived_coverage
+        .fragment_bitmap()
+        .as_ref()
+        .unwrap();
     assert!(value_bitmap.contains(0));
     assert!(value_bitmap.contains(1));
 }
@@ -2297,17 +2323,19 @@ async fn test_sub_schema_upsert_in_place_fragment_bitmap() {
     assert_eq!(updated_indices.len(), 2);
     let value_bitmap = updated_indices
         .iter()
-        .find(|idx| idx.name == "value_idx")
+        .find(|idx| idx.metadata.name == "value_idx")
         .unwrap()
-        .fragment_bitmap
+        .derived_coverage
+        .fragment_bitmap()
         .as_ref()
         .unwrap()
         .clone();
     let vec_bitmap = updated_indices
         .iter()
-        .find(|idx| idx.name == "vec_idx")
+        .find(|idx| idx.metadata.name == "vec_idx")
         .unwrap()
-        .fragment_bitmap
+        .derived_coverage
+        .fragment_bitmap()
         .as_ref()
         .unwrap()
         .clone();

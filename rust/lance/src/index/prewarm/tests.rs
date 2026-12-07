@@ -123,7 +123,7 @@ async fn test_scalar_cache_uses_current_object_store(#[case] request_wrappers: b
         .await
         .unwrap();
 
-    let index_path_fragment = format!("_indices/{}", index_meta.uuid);
+    let index_path_fragment = format!("_indices/{}", index_meta.metadata.uuid);
     let wrapper_a = Arc::new(RequestIndexStoreWrapper::new(index_path_fragment.clone()));
     let wrapper_b = Arc::new(RequestIndexStoreWrapper::new(index_path_fragment));
     let mut requests = Vec::with_capacity(2);
@@ -165,7 +165,7 @@ async fn test_scalar_cache_uses_current_object_store(#[case] request_wrappers: b
 
     let initial_metrics = LocalMetricsCollector::default();
     let initial = dataset_a
-        .open_scalar_index("text", &index_meta.uuid, &initial_metrics)
+        .open_scalar_index("text", &index_meta.metadata.uuid, &initial_metrics)
         .await
         .unwrap();
     assert_eq!(initial_metrics.index_loads.load(Ordering::Relaxed), 1);
@@ -180,7 +180,7 @@ async fn test_scalar_cache_uses_current_object_store(#[case] request_wrappers: b
 
     let same_binding_metrics = LocalMetricsCollector::default();
     let same_binding = dataset_a
-        .open_scalar_index("text", &index_meta.uuid, &same_binding_metrics)
+        .open_scalar_index("text", &index_meta.metadata.uuid, &same_binding_metrics)
         .await
         .unwrap();
     assert!(Arc::ptr_eq(&initial, &same_binding));
@@ -193,9 +193,9 @@ async fn test_scalar_cache_uses_current_object_store(#[case] request_wrappers: b
 
     wrapper_a.revoked.store(true, Ordering::Relaxed);
     let rotation_metrics = LocalMetricsCollector::default();
-    let opened = try_join_all(
-        (0..8).map(|_| dataset_b.open_scalar_index("text", &index_meta.uuid, &rotation_metrics)),
-    )
+    let opened = try_join_all((0..8).map(|_| {
+        dataset_b.open_scalar_index("text", &index_meta.metadata.uuid, &rotation_metrics)
+    }))
     .await
     .unwrap();
     assert_eq!(opened.len(), 8);
@@ -221,7 +221,7 @@ async fn test_scalar_cache_uses_current_object_store(#[case] request_wrappers: b
     let result = aggregate_fts_prewarm_results(
         dataset_a,
         vec![OpenedSegmentPrewarmResult {
-            index_uuid: index_meta.uuid,
+            index_uuid: index_meta.metadata.uuid,
             partition_count: initial
                 .as_any()
                 .downcast_ref::<InvertedIndex>()
@@ -241,7 +241,9 @@ async fn test_scalar_cache_uses_current_object_store(#[case] request_wrappers: b
         "a new request must serve the prewarmed index without opening partition files"
     );
 
-    let scalar_cache = dataset.index_cache.for_index(&index_meta.uuid, None);
+    let scalar_cache = dataset
+        .index_cache
+        .for_index(&index_meta.metadata.uuid, None);
     let cached = scalar_cache
         .get_unsized_with_key(&ScalarIndexCacheKey)
         .await
@@ -300,7 +302,7 @@ async fn test_request_wrappers_reload_legacy_fts_fixture() {
     let dataset = Dataset::open(&test_dir.path_str()).await.unwrap();
     let indices = dataset.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1);
-    let uuid = indices[0].uuid;
+    let uuid = indices[0].metadata.uuid;
 
     for _ in 0..2 {
         let wrapper = Arc::new(RequestIndexStoreWrapper::new(format!("_indices/{uuid}")));
@@ -420,7 +422,7 @@ async fn scoped_prewarm_retries_when_a_manifest_segment_format_cannot_be_read() 
         listing
             .indices
             .iter()
-            .any(|index| index.uuid == direct_uuid)
+            .any(|index| index.metadata.uuid == direct_uuid)
     );
     let error = dataset
         .prewarm_index_with_cache_budget("vector_idx")

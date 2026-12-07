@@ -23,7 +23,7 @@ use lance_index::{INDEX_FILE_NAME, Index, IndexType, metrics::NoOpMetricsCollect
 use lance_io::object_store::ObjectStore;
 use lance_linalg::distance::DistanceType;
 use lance_table::format::overlay::staleness::{
-    collect_overlay_stale_rows_for_segment, overlaid_fragments,
+    collect_overlay_stale_rows_with_coverage, overlaid_fragments,
 };
 use lance_table::format::{DataFile, Fragment, IndexMetadata};
 use lance_table::system_index::is_system_index;
@@ -358,7 +358,7 @@ impl Dataset {
         }
         let table = self.table_view().to_table();
         let registered = table.load_index_metadata().await?;
-        let groups = group_registered_indices(&registered, names)?;
+        let groups = group_registered_indices(registered.iter(), names)?;
         let has_reuse = registered
             .iter()
             .any(|segment| segment.name == FRAG_REUSE_INDEX_NAME);
@@ -371,9 +371,9 @@ impl Dataset {
             } else {
                 None
             };
-        let query_groups = listing
-            .as_ref()
-            .map(|listing| group_indices(&listing.indices, names));
+        let query_groups = listing.as_ref().map(|listing| {
+            group_indices(listing.indices.iter().map(|entry| &entry.metadata), names)
+        });
         let snapshot = SnapshotFacts::new(self, options.resolve_data_file_sizes).await?;
         let mut statistics: HashMap<&str, usize> = HashMap::with_capacity(groups.len());
         let mut results: Vec<IndexScanStatistics> = Vec::with_capacity(names.len());
@@ -439,6 +439,21 @@ impl Dataset {
                 .map(|(listing, _)| listing)
                 .filter(|listing| !listing.unverifiable.contains(index_name));
             ReuseCoverage {
+                coverage: verified
+                    .map(|listing| {
+                        listing
+                            .indices
+                            .iter()
+                            .filter_map(|entry| {
+                                entry
+                                    .derived_coverage
+                                    .fragment_bitmap()
+                                    .as_ref()
+                                    .map(|bitmap| (entry.metadata.uuid, bitmap))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
                 segments: if verified.is_some() {
                     &query_segments
                 } else {
@@ -531,7 +546,7 @@ fn validate_scan_group(segments: &[&IndexMetadata], context: &str) -> Result<()>
 }
 
 fn group_registered_indices<'a, 'n>(
-    registered: &'a [IndexMetadata],
+    registered: impl IntoIterator<Item = &'a IndexMetadata>,
     names: &[&'n str],
 ) -> Result<HashMap<&'n str, Vec<&'a IndexMetadata>>> {
     let groups = group_indices(registered, names);
@@ -549,7 +564,7 @@ fn group_registered_indices<'a, 'n>(
 }
 
 fn group_indices<'a, 'n>(
-    registered: &'a [IndexMetadata],
+    registered: impl IntoIterator<Item = &'a IndexMetadata>,
     names: &[&'n str],
 ) -> HashMap<&'n str, Vec<&'a IndexMetadata>> {
     let mut groups: HashMap<_, Vec<_>> = names.iter().map(|&name| (name, Vec::new())).collect();
@@ -597,8 +612,8 @@ fn overlapping_legacy_vector_segments(
     let mut seen = RoaringBitmap::new();
     let mut overlapping = RoaringBitmap::new();
     for (_, bitmap) in declared() {
-        overlapping |= &seen & bitmap;
-        seen |= bitmap;
+        overlapping |= &seen & &**bitmap;
+        seen |= &**bitmap;
     }
     overlapping &= dataset.fragment_bitmap().as_ref();
     declared()
@@ -608,6 +623,7 @@ fn overlapping_legacy_vector_segments(
 }
 
 struct ReuseCoverage<'a> {
+    coverage: HashMap<Uuid, &'a RoaringBitmap>,
     segments: &'a HashMap<Uuid, &'a IndexMetadata>,
     empty_segments: Option<&'a HashSet<Uuid>>,
 }
@@ -667,7 +683,16 @@ async fn collect_manifest_statistics(
             if derived_empty {
                 Some(RoaringBitmap::new())
             } else {
-                segment.effective_fragment_bitmap(dataset.fragment_bitmap())
+                match &reuse_coverage {
+                    Some(reuse) => reuse
+                        .coverage
+                        .get(&segment.uuid)
+                        .map(|bitmap| (*bitmap).clone()),
+                    None => segment
+                        .fragment_bitmap
+                        .as_deref()
+                        .map(|bitmap| bitmap & dataset.fragment_bitmap().as_ref()),
+                }
             }
         });
         // The scanner checks domains before verifying legacy JSON coverage.
@@ -716,18 +741,9 @@ async fn collect_manifest_statistics(
         let counts = if let (Some(metadata), Some(bitmap)) = (coverage_metadata, &bitmap) {
             covered |= bitmap;
             if !overlaid.is_empty() && !bitmap.is_empty() {
-                let scoped_metadata;
-                let metadata = if metadata.fragment_bitmap.as_ref() == Some(bitmap) {
-                    metadata
-                } else {
-                    scoped_metadata = IndexMetadata {
-                        fragment_bitmap: Some(bitmap.clone()),
-                        ..metadata.clone()
-                    };
-                    &scoped_metadata
-                };
-                collect_overlay_stale_rows_for_segment(
+                collect_overlay_stale_rows_with_coverage(
                     metadata,
+                    Some(bitmap),
                     overlaid,
                     &mut stale,
                     dataset.schema(),

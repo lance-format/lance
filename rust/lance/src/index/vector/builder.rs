@@ -2945,7 +2945,7 @@ mod tests {
 
         let indices = dataset.load_indices_by_name("idx").await.unwrap();
         let initial_index = dataset
-            .open_vector_index("vec", &indices[0].uuid, &NoOpMetricsCollector)
+            .open_vector_index("vec", &indices[0].metadata.uuid, &NoOpMetricsCollector)
             .await
             .unwrap();
         let initial_ivf = initial_index.ivf_model();
@@ -2975,7 +2975,7 @@ mod tests {
         let indices = dataset.load_indices_by_name("idx").await.unwrap();
         assert_eq!(indices.len(), 1, "expected merge-all on split");
         let optimized = dataset
-            .open_vector_index("vec", &indices[0].uuid, &NoOpMetricsCollector)
+            .open_vector_index("vec", &indices[0].metadata.uuid, &NoOpMetricsCollector)
             .await
             .unwrap();
         let ivf = optimized.ivf_model();
@@ -3814,7 +3814,7 @@ mod tests {
         let mut existing = Vec::new();
         for segment in dataset.load_indices_by_name("idx").await.unwrap() {
             let index = dataset
-                .open_vector_index("vec", &segment.uuid, &NoOpMetricsCollector)
+                .open_vector_index("vec", &segment.metadata.uuid, &NoOpMetricsCollector)
                 .await
                 .unwrap();
             existing.push(ExistingIndex::unfiltered(index));
@@ -3891,7 +3891,7 @@ mod tests {
             "expected the rebalance to merge into one segment"
         );
         dataset
-            .open_vector_index("vec", &indices[0].uuid, &NoOpMetricsCollector)
+            .open_vector_index("vec", &indices[0].metadata.uuid, &NoOpMetricsCollector)
             .await
             .unwrap()
     }
@@ -4062,7 +4062,7 @@ mod tests {
         for index in &indices {
             use crate::index::loading::DatasetIndexInternalExt;
             let opened = dataset
-                .open_vector_index("vec", &index.uuid, &NoOpMetricsCollector)
+                .open_vector_index("vec", &index.metadata.uuid, &NoOpMetricsCollector)
                 .await
                 .unwrap();
             assert_eq!(

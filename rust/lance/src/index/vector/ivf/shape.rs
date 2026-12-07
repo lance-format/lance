@@ -55,11 +55,11 @@ impl Dataset {
         let indices = self.load_indices().await?;
         let segment = indices
             .iter()
-            .find(|index| index.uuid == *uuid)
+            .find(|index| index.metadata.uuid == *uuid)
             .ok_or_else(|| Error::index_not_found(format!("uuid={uuid}")))?;
-        let store = self.object_store_for_index(segment).await?;
+        let store = self.object_store_for_index(&segment.metadata).await?;
         let path = self
-            .indice_files_dir(segment)?
+            .indice_files_dir(&segment.metadata)?
             .join(uuid.to_string())
             .join(INDEX_FILE_NAME);
         let cache = self
@@ -70,6 +70,7 @@ impl Dataset {
         let shape = cache
             .get_or_insert_with_key(IvfShapeKey, || async {
                 let size = segment
+                    .metadata
                     .files
                     .iter()
                     .flatten()
@@ -120,12 +121,13 @@ impl Dataset {
             return Ok(shape);
         }
         let field = segment
+            .metadata
             .fields
             .first()
             .ok_or_else(|| Error::index(format!("Segment {uuid} has no indexed field")))?;
         let column = self.schema().field_path(*field)?;
         let index = self
-            .open_vector_index_from_metadata(&column, segment, &NoOpMetricsCollector)
+            .open_vector_index_from_metadata(&column, &segment.metadata, &NoOpMetricsCollector)
             .await?;
         Ok((
             index.ivf_model().num_partitions(),

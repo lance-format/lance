@@ -84,7 +84,7 @@ async fn test_optimize_builds_merge_filters_only_when_merging(
 
     // `ExistingIndex` shares its coverage behind an `Arc`, so the sources handed to
     // the builder report what the builder actually did with them.
-    let sources = existing_index_sources(&dataset, &ivf_view);
+    let sources = existing_index_sources(&dataset, &ivf_view).await.unwrap();
     optimize_vector_indices_v2(
         &dataset,
         Some(new_data(unindexed.clone()).await),
@@ -100,7 +100,7 @@ async fn test_optimize_builds_merge_filters_only_when_merging(
         "a delta append reads no existing row, so it must build no filter"
     );
 
-    let sources = existing_index_sources(&dataset, &ivf_view);
+    let sources = existing_index_sources(&dataset, &ivf_view).await.unwrap();
     optimize_vector_indices_v2(
         &dataset,
         Some(new_data(unindexed).await),
@@ -226,12 +226,13 @@ async fn test_optimize_ivf_hnsw_records_actual_file_sizes() {
     let indices = dataset.load_indices().await.unwrap();
     let index = indices.first().expect("should have an index");
     let files = index
+        .metadata
         .files
         .as_ref()
         .expect("optimized index should record file sizes");
     assert!(!files.is_empty(), "index should record at least one file");
 
-    let indices_dir = dataset.indices_dir().join(index.uuid.to_string());
+    let indices_dir = dataset.indices_dir().join(index.metadata.uuid.to_string());
     for file in files {
         let actual = dataset
             .table_state
@@ -258,7 +259,7 @@ async fn test_optimize_legacy_hnsw_sq_refuses_before_writing() {
     let mut dataset = Dataset::open(&uri).await.unwrap();
     let segments = dataset.load_indices().await.unwrap();
     assert_eq!(segments.len(), 1);
-    let legacy_uuid = segments[0].uuid;
+    let legacy_uuid = segments[0].metadata.uuid;
     assert_eq!(
         index_file_version(&dataset, &legacy_uuid).await,
         (0, 2),
@@ -330,7 +331,10 @@ async fn test_optimize_legacy_hnsw_sq_refuses_before_writing() {
         version,
         "the rejected optimize must not publish a version"
     );
-    assert_eq!(dataset.load_indices().await.unwrap()[0].uuid, legacy_uuid);
+    assert_eq!(
+        dataset.load_indices().await.unwrap()[0].metadata.uuid,
+        legacy_uuid
+    );
     assert_eq!(
         index_file_version(&dataset, &legacy_uuid).await,
         (0, 2),
@@ -364,10 +368,10 @@ async fn test_optimize_legacy_hnsw_sq_refuses_before_writing() {
         .unwrap();
     let rebuilt = dataset.load_indices().await.unwrap();
     assert_eq!(rebuilt.len(), 1);
-    assert_ne!(rebuilt[0].uuid, legacy_uuid);
+    assert_ne!(rebuilt[0].metadata.uuid, legacy_uuid);
     assert!(
         matches!(
-            index_file_version(&dataset, &rebuilt[0].uuid).await,
+            index_file_version(&dataset, &rebuilt[0].metadata.uuid).await,
             (0, 3) | (2, _)
         ),
         "the rebuilt index must use the current file format"
@@ -393,7 +397,7 @@ async fn test_optimize_legacy_hnsw_sq_refuses_before_writing() {
     let reopened_segments = reopened.load_indices().await.unwrap();
     assert_eq!(reopened_segments.len(), 1);
     assert!(matches!(
-        index_file_version(&reopened, &reopened_segments[0].uuid).await,
+        index_file_version(&reopened, &reopened_segments[0].metadata.uuid).await,
         (0, 3) | (2, _)
     ));
     let appended_vector = vector_for_id(&reopened, 319).await;
@@ -462,7 +466,10 @@ async fn test_optimize_ivf_hnsw_binary_vectors() {
     // This used to panic with "unsupported index type: Hnsw, FlatBin"
     dataset.optimize_indices(&Default::default()).await.unwrap();
 
-    let index_name = dataset.load_indices().await.unwrap()[0].name.clone();
+    let index_name = dataset.load_indices().await.unwrap()[0]
+        .metadata
+        .name
+        .clone();
     assert!(
         dataset
             .unindexed_fragments(&index_name)
@@ -561,7 +568,7 @@ async fn test_optimize_ivf_pq_legacy_segments() {
     // The merged legacy index covers the appended rows and serves ANN.
     let indices = dataset.load_indices().await.unwrap();
     let index = dataset
-        .open_vector_index("vector", &indices[0].uuid, &NoOpMetricsCollector)
+        .open_vector_index("vector", &indices[0].metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     assert!(
@@ -570,7 +577,7 @@ async fn test_optimize_ivf_pq_legacy_segments() {
     );
     assert!(
         dataset
-            .unindexed_fragments(&indices[0].name)
+            .unindexed_fragments(&indices[0].metadata.name)
             .await
             .unwrap()
             .is_empty(),
@@ -624,7 +631,7 @@ async fn test_optimize_ivf_pq_legacy_segments() {
     let indices = dataset.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1);
     let index = dataset
-        .open_vector_index("vector", &indices[0].uuid, &NoOpMetricsCollector)
+        .open_vector_index("vector", &indices[0].metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     assert!(
@@ -706,7 +713,7 @@ async fn test_optimize_legacy_ivf_pq_with_stable_row_ids_skips_merge() {
     let indices = dataset.load_indices().await.unwrap();
     assert!(
         dataset
-            .unindexed_fragments(&indices[0].name)
+            .unindexed_fragments(&indices[0].metadata.name)
             .await
             .unwrap()
             .is_empty()
@@ -743,7 +750,7 @@ async fn test_optimize_legacy_ivf_pq_with_stable_row_ids_skips_merge() {
     let indices = dataset.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1);
     let index = dataset
-        .open_vector_index("vector", &indices[0].uuid, &NoOpMetricsCollector)
+        .open_vector_index("vector", &indices[0].metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     assert!(!index.as_any().is::<IVFIndex>());
@@ -800,7 +807,7 @@ async fn test_steady_state_splits_v3_segment_beside_legacy_segment() {
         )
         .await
         .unwrap();
-    let legacy_uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let legacy_uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
 
     // A current-format segment over a new fragment, as a per-fragment
     // build commits it. Values lie in [0, 1), so all 512 rows land in the
@@ -854,7 +861,10 @@ async fn test_steady_state_splits_v3_segment_beside_legacy_segment() {
         .unwrap();
     let segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
     assert_eq!(
-        segments.iter().map(|s| s.uuid).collect::<HashSet<_>>(),
+        segments
+            .iter()
+            .map(|s| s.metadata.uuid)
+            .collect::<HashSet<_>>(),
         HashSet::from([legacy_uuid, v3_uuid])
     );
 
@@ -872,11 +882,14 @@ async fn test_steady_state_splits_v3_segment_beside_legacy_segment() {
     dataset.optimize_indices(&Default::default()).await.unwrap();
     let segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
     assert_eq!(segments.len(), 2);
-    assert!(segments.iter().any(|s| s.uuid == legacy_uuid));
-    let rebuilt = segments.iter().find(|s| s.uuid != legacy_uuid).unwrap();
-    assert_ne!(rebuilt.uuid, v3_uuid);
+    assert!(segments.iter().any(|s| s.metadata.uuid == legacy_uuid));
+    let rebuilt = segments
+        .iter()
+        .find(|s| s.metadata.uuid != legacy_uuid)
+        .unwrap();
+    assert_ne!(rebuilt.metadata.uuid, v3_uuid);
     let rebuilt = dataset
-        .open_vector_index("vector", &rebuilt.uuid, &NoOpMetricsCollector)
+        .open_vector_index("vector", &rebuilt.metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     assert!(

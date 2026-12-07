@@ -772,13 +772,13 @@ pub async fn fetch_index_details(
 ///
 /// # async fn rebuild(dataset: &mut Dataset) -> Result<()> {
 /// let indices = dataset.load_indices().await?;
-/// if let Some(segment) = indices.iter().find(|index| index.name == "text_idx") {
-///     let params = load_scalar_segment_params(dataset, segment).await?;
+/// if let Some(segment) = indices.iter().find(|index| index.metadata.name == "text_idx") {
+///     let params = load_scalar_segment_params(dataset, &segment.metadata).await?;
 ///     dataset
 ///         .create_index(
 ///             &["text"],
 ///             IndexType::Scalar,
-///             Some(segment.name.clone()),
+///             Some(segment.metadata.name.clone()),
 ///             &params,
 ///             true,
 ///         )
@@ -1019,10 +1019,11 @@ pub(crate) async fn cached_scalar_index_container(
     uuid: &Uuid,
 ) -> Option<Arc<dyn ScalarIndex>> {
     let metadata = dataset.load_indices().await.ok()?;
-    let index = metadata.iter().find(|idx| idx.uuid == *uuid)?;
-    let resolved = super::frag_reuse::open_row_id_remapping(dataset, index, &NoOpMetricsCollector)
-        .await
-        .ok()?;
+    let index = metadata.iter().find(|idx| idx.metadata.uuid == *uuid)?;
+    let resolved =
+        super::frag_reuse::open_row_id_remapping(dataset, &index.metadata, &NoOpMetricsCollector)
+            .await
+            .ok()?;
     let cache_id = super::frag_reuse::fri_cache_id(&resolved);
     let index_cache =
         super::frag_reuse::scoped_index_cache(dataset, &resolved).for_index(uuid, cache_id);
@@ -1807,17 +1808,18 @@ mod tests {
             .await
             .unwrap()
             .iter()
-            .find(|idx| idx.fields == [id_field])
+            .find(|idx| idx.metadata.fields == [id_field])
             .cloned()
             .expect("btree index on `id`");
 
         // Eight concurrent cold opens; single-flight means the loader (which calls
         // `record_index_load`) runs exactly once, not once per open.
         let metrics = LocalMetricsCollector::default();
-        let indices =
-            try_join_all((0..8).map(|_| open_scalar_index(&ds, "id", &index_meta, &metrics)))
-                .await
-                .unwrap();
+        let indices = try_join_all(
+            (0..8).map(|_| open_scalar_index(&ds, "id", &index_meta.metadata, &metrics)),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(indices.len(), 8);
         assert_eq!(metrics.index_loads.load(Ordering::Relaxed), 1);
@@ -1992,7 +1994,7 @@ mod tests {
         let source_indices = source_dataset.load_indices().await.unwrap();
         let source_index = source_indices
             .iter()
-            .find(|idx| idx.name == "id_btree")
+            .find(|idx| idx.metadata.name == "id_btree")
             .unwrap();
 
         // Create target dataset with same schema
@@ -2005,26 +2007,35 @@ mod tests {
             .unwrap();
 
         // Initialize BTree index on target
-        super::initialize_scalar_index(&mut target_dataset, &source_dataset, source_index, &["id"])
-            .await
-            .unwrap();
+        super::initialize_scalar_index(
+            &mut target_dataset,
+            &source_dataset,
+            &source_index.metadata,
+            &["id"],
+        )
+        .await
+        .unwrap();
 
         // Verify index was created
         let target_indices = target_dataset.load_indices().await.unwrap();
         assert_eq!(target_indices.len(), 1, "Target should have 1 index");
         assert_eq!(
-            target_indices[0].name, "id_btree",
+            target_indices[0].metadata.name, "id_btree",
             "Index name should match"
         );
         assert_eq!(
-            target_indices[0].fields,
+            target_indices[0].metadata.fields,
             vec![0],
             "Index should be on field 0 (id)"
         );
 
         // Verify the index type is correct
         let target_scalar_index = target_dataset
-            .open_scalar_index("id", &target_indices[0].uuid, &NoOpMetricsCollector)
+            .open_scalar_index(
+                "id",
+                &target_indices[0].metadata.uuid,
+                &NoOpMetricsCollector,
+            )
             .await
             .unwrap();
 
@@ -2089,16 +2100,19 @@ mod tests {
         // Verify index was created
         let indices = dataset.load_indices().await.unwrap();
         assert_eq!(indices.len(), 1, "Target should have 1 index");
-        assert_eq!(indices[0].name, "id_btree", "Index name should match");
         assert_eq!(
-            indices[0].fields,
+            indices[0].metadata.name, "id_btree",
+            "Index name should match"
+        );
+        assert_eq!(
+            indices[0].metadata.fields,
             vec![0],
             "Index should be on field 0 (id)"
         );
 
         // Verify the index type is correct
         let scalar_index = dataset
-            .open_scalar_index("id", &indices[0].uuid, &NoOpMetricsCollector)
+            .open_scalar_index("id", &indices[0].metadata.uuid, &NoOpMetricsCollector)
             .await
             .unwrap();
 
@@ -2135,15 +2149,18 @@ mod tests {
         // Verify BTree parameters are same after optimization
         let indices = dataset.load_indices().await.unwrap();
         assert_eq!(indices.len(), 1, "Target should have 1 index");
-        assert_eq!(indices[0].name, "id_btree", "Index name should match");
         assert_eq!(
-            indices[0].fields,
+            indices[0].metadata.name, "id_btree",
+            "Index name should match"
+        );
+        assert_eq!(
+            indices[0].metadata.fields,
             vec![0],
             "Index should be on field 0 (id)"
         );
 
         let scalar_index = dataset
-            .open_scalar_index("id", &indices[0].uuid, &NoOpMetricsCollector)
+            .open_scalar_index("id", &indices[0].metadata.uuid, &NoOpMetricsCollector)
             .await
             .unwrap();
 
@@ -2203,7 +2220,7 @@ mod tests {
         let source_indices = source_dataset.load_indices().await.unwrap();
         let source_index = source_indices
             .iter()
-            .find(|idx| idx.name == "category_bitmap")
+            .find(|idx| idx.metadata.name == "category_bitmap")
             .unwrap();
 
         // Create target dataset with same schema
@@ -2222,7 +2239,7 @@ mod tests {
         super::initialize_scalar_index(
             &mut target_dataset,
             &source_dataset,
-            source_index,
+            &source_index.metadata,
             &["category"],
         )
         .await
@@ -2232,11 +2249,11 @@ mod tests {
         let target_indices = target_dataset.load_indices().await.unwrap();
         assert_eq!(target_indices.len(), 1, "Target should have 1 index");
         assert_eq!(
-            target_indices[0].name, "category_bitmap",
+            target_indices[0].metadata.name, "category_bitmap",
             "Index name should match"
         );
         assert_eq!(
-            target_indices[0].fields,
+            target_indices[0].metadata.fields,
             vec![0],
             "Index should be on field 0 (category)"
         );
@@ -2289,7 +2306,7 @@ mod tests {
         let source_indices = source_dataset.load_indices().await.unwrap();
         let source_index = source_indices
             .iter()
-            .find(|idx| idx.name == "text_fts")
+            .find(|idx| idx.metadata.name == "text_fts")
             .unwrap();
 
         // Create target dataset with same schema
@@ -2305,7 +2322,7 @@ mod tests {
         super::initialize_scalar_index(
             &mut target_dataset,
             &source_dataset,
-            source_index,
+            &source_index.metadata,
             &["text"],
         )
         .await
@@ -2315,18 +2332,22 @@ mod tests {
         let target_indices = target_dataset.load_indices().await.unwrap();
         assert_eq!(target_indices.len(), 1, "Target should have 1 index");
         assert_eq!(
-            target_indices[0].name, "text_fts",
+            target_indices[0].metadata.name, "text_fts",
             "Index name should match"
         );
         assert_eq!(
-            target_indices[0].fields,
+            target_indices[0].metadata.fields,
             vec![0],
             "Index should be on field 0 (text)"
         );
 
         // Verify the index type is correct
         let target_scalar_index = target_dataset
-            .open_scalar_index("text", &target_indices[0].uuid, &NoOpMetricsCollector)
+            .open_scalar_index(
+                "text",
+                &target_indices[0].metadata.uuid,
+                &NoOpMetricsCollector,
+            )
             .await
             .unwrap();
 
@@ -2423,7 +2444,7 @@ mod tests {
         let source_indices = source_dataset.load_indices().await.unwrap();
         let source_index = source_indices
             .iter()
-            .find(|idx| idx.name == "value_zonemap")
+            .find(|idx| idx.metadata.name == "value_zonemap")
             .unwrap();
 
         // Create target dataset with same schema
@@ -2439,7 +2460,7 @@ mod tests {
         super::initialize_scalar_index(
             &mut target_dataset,
             &source_dataset,
-            source_index,
+            &source_index.metadata,
             &["value"],
         )
         .await
@@ -2449,18 +2470,22 @@ mod tests {
         let target_indices = target_dataset.load_indices().await.unwrap();
         assert_eq!(target_indices.len(), 1, "Target should have 1 index");
         assert_eq!(
-            target_indices[0].name, "value_zonemap",
+            target_indices[0].metadata.name, "value_zonemap",
             "Index name should match"
         );
         assert_eq!(
-            target_indices[0].fields,
+            target_indices[0].metadata.fields,
             vec![0],
             "Index should be on field 0 (value)"
         );
 
         // Verify the index type is correct
         let target_scalar_index = target_dataset
-            .open_scalar_index("value", &target_indices[0].uuid, &NoOpMetricsCollector)
+            .open_scalar_index(
+                "value",
+                &target_indices[0].metadata.uuid,
+                &NoOpMetricsCollector,
+            )
             .await
             .unwrap();
 
@@ -3284,21 +3309,22 @@ mod tests {
                 .into_iter()
                 .next()
                 .unwrap();
-            idx.index_details = None;
+            idx.metadata.index_details = None;
 
             // 1. Infer using `idx.files` when present
-            let inferred = super::infer_scalar_index_details(&ds, col, &idx)
+            let inferred = super::infer_scalar_index_details(&ds, col, &idx.metadata)
                 .await
                 .unwrap();
             assert_eq!(inferred.type_url, expected_type_url);
 
             // 2. Infer via object store fallback when `idx.files` is absent (new UUID to bypass cache)
             let mut idx_no_files = idx.clone();
-            idx_no_files.files = None;
+            idx_no_files.metadata.files = None;
             ds.index_cache.clear().await;
-            let inferred_no_files = super::infer_scalar_index_details(&ds, col, &idx_no_files)
-                .await
-                .unwrap();
+            let inferred_no_files =
+                super::infer_scalar_index_details(&ds, col, &idx_no_files.metadata)
+                    .await
+                    .unwrap();
             assert_eq!(inferred_no_files.type_url, expected_type_url);
         }
     }

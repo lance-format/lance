@@ -191,7 +191,7 @@ async fn collect_indexed(
     let indices = dataset.load_indices_by_name("hybrid_fts").await.unwrap();
     assert_eq!(indices.len(), 1);
     assert_eq!(
-        indices[0].fields,
+        indices[0].metadata.fields,
         vec![dataset.schema().field("text").unwrap().id]
     );
     let residual = dataset.unindexed_fragments("hybrid_fts").await.unwrap();
@@ -211,7 +211,7 @@ async fn collect_indexed(
                 dataset.version().version
             );
             if let Some(selected) = search.explicit_segment_uuids() {
-                assert_eq!(selected, vec![indices[0].uuid]);
+                assert_eq!(selected, vec![indices[0].metadata.uuid]);
             }
             indexed.push(node.clone());
         }

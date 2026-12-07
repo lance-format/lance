@@ -821,7 +821,7 @@ fn opaque_segment(name: &str, fragment_bitmap: Option<RoaringBitmap>) -> IndexMe
         fields: vec![0],
         covering_fields: Vec::new(),
         dataset_version: 1,
-        fragment_bitmap,
+        fragment_bitmap: fragment_bitmap.map(Into::into),
         index_details: Some(Arc::new(prost_types::Any {
             type_url: "type.example/OtherWriterIndex".into(),
             value: vec![0x91, 0xff, 1],
@@ -910,10 +910,7 @@ async fn standalone_append_preserves_unknown_index_entries(#[case] has_v0_fri: b
         .iter()
         .find(|index| index.uuid == unknown.uuid)
         .unwrap();
-    assert_eq!(
-        computed.fragment_bitmap,
-        Some(RoaringBitmap::from_iter([0, 1]))
-    );
+    assert_eq!(computed.fragment_bitmap, unknown.fragment_bitmap);
     assert_eq!(
         indexed.load_index_metadata().await.unwrap().as_ref(),
         &stored

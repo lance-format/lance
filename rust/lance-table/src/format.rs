@@ -25,7 +25,7 @@ pub use clustering::{
 };
 pub use fragment::*;
 pub use index::{
-    IndexDetailsType, IndexFile, IndexMetadata, index_details_are_row_addrs,
+    DirectCoverage, IndexDetailsType, IndexFile, IndexMetadata, index_details_are_row_addrs,
     index_details_type_name, index_metadata_codec, list_index_files_with_sizes,
 };
 

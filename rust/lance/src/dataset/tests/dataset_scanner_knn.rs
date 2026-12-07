@@ -2131,11 +2131,11 @@ async fn test_batch_knn_indexed_exposes_plan_inputs(#[case] filter: Option<&str>
         batch_exec
             .indices()
             .iter()
-            .map(|index| index.uuid)
+            .map(|index| index.metadata.uuid)
             .collect::<Vec<_>>(),
         expected_indices
             .iter()
-            .map(|index| index.uuid)
+            .map(|index| index.metadata.uuid)
             .collect::<Vec<_>>()
     );
 
@@ -3465,7 +3465,7 @@ async fn test_knn_no_metric_uses_index_metric_outside_index_coverage(
     let indices = dataset.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1);
     assert_eq!(
-        indices[0].fragment_bitmap.as_ref(),
+        indices[0].derived_coverage.fragment_bitmap().as_ref(),
         Some(&RoaringBitmap::from_iter([0]))
     );
     assert_eq!(dataset.fragments().len(), 2);
@@ -3491,7 +3491,8 @@ async fn test_knn_no_metric_uses_index_metric_outside_index_coverage(
         .unwrap();
     scan.with_fragments(vec![dataset.fragments()[1].clone()]);
     if has_explicit_segments {
-        scan.with_index_segments(vec![indices[0].uuid]).unwrap();
+        scan.with_index_segments(vec![indices[0].metadata.uuid])
+            .unwrap();
     }
     let plan = scan.explain_plan(false).await.unwrap();
     assert!(
@@ -3715,7 +3716,7 @@ async fn test_quantized_refinement_cache_snapshot_identity(#[case] change: fn(&m
         .await
         .unwrap()
         .iter()
-        .find(|idx| idx.name == "idx")
+        .find(|idx| idx.metadata.name == "idx")
         .unwrap()
         .clone();
     let query = lance_index::vector::Query {
@@ -3741,20 +3742,21 @@ async fn test_quantized_refinement_cache_snapshot_identity(#[case] change: fn(&m
         result_count: 10,
         exact_factor: None,
     };
-    let first = QuantizedRefinementCache::for_segment(&fixture.dataset, &index, &query, options)
-        .await
-        .unwrap()
-        .unwrap();
+    let first =
+        QuantizedRefinementCache::for_segment(&fixture.dataset, &index.metadata, &query, options)
+            .await
+            .unwrap()
+            .unwrap();
     let mut changed = fixture.dataset.clone();
     change(&mut changed);
-    let second = QuantizedRefinementCache::for_segment(&changed, &index, &query, options)
+    let second = QuantizedRefinementCache::for_segment(&changed, &index.metadata, &query, options)
         .await
         .unwrap()
         .unwrap();
     assert_ne!(first.identity, second.identity);
     let exact = QuantizedRefinementCache::for_segment(
         &fixture.dataset,
-        &index,
+        &index.metadata,
         &query,
         QuantizedRefinementOptions {
             exact_factor: Some(1),
@@ -3845,7 +3847,7 @@ async fn check_hnsw_sq_candidates(
         None,
     ));
     let index = dataset
-        .open_vector_index("vec", &metadata.uuid, &NoOpMetricsCollector)
+        .open_vector_index("vec", &metadata.metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     let hnsw = index.as_any().downcast_ref::<IvfHnswSqIndex>().unwrap();
@@ -5049,12 +5051,12 @@ async fn test_sq_explicit_remap_persists_compact_storage(#[case] quantized: bool
 
     let fresh = Dataset::open(fixture.dataset.uri()).await.unwrap();
     let replacement = fresh.load_index_by_name("idx").await.unwrap().unwrap();
-    assert_ne!(original.uuid, replacement.uuid);
+    assert_ne!(original.metadata.uuid, replacement.metadata.uuid);
     // Open the replacement files directly, with no FRI or partition cache.
     let raw = IvfHnswSqIndex::try_new(
         fresh.object_store(None).await.unwrap(),
         fresh.indices_dir(),
-        replacement.uuid,
+        replacement.metadata.uuid,
         None,
         &LanceCache::no_cache(),
         LanceCache::no_cache(),
@@ -5135,7 +5137,7 @@ async fn test_sq_explicit_remap_persists_compact_storage(#[case] quantized: bool
             .delete(
                 &fresh
                     .indices_dir()
-                    .join(replacement.uuid.to_string())
+                    .join(replacement.metadata.uuid.to_string())
                     .join(INDEX_AUXILIARY_FILE_NAME),
             )
             .await
@@ -5543,7 +5545,7 @@ async fn test_fused_ivf_rq_quantized_refine_bit_exact_parity_and_concurrency() {
     let index_meta = dataset.load_indices_by_name("idx").await.unwrap();
     assert_eq!(index_meta.len(), 1);
     let raw_index = dataset
-        .open_vector_index("vec", &index_meta[0].uuid, &NoOpMetricsCollector)
+        .open_vector_index("vec", &index_meta[0].metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     let query_array: ArrayRef = Arc::new(query_vec.clone());
@@ -5808,9 +5810,10 @@ async fn test_fused_ivf_rq_quantized_refine_fri_remap_across_32_row_boundary() {
         .load_indices_by_name("vec_idx")
         .await
         .unwrap();
-    let pre_uuid = pre_index_meta[0].uuid;
+    let pre_uuid = pre_index_meta[0].metadata.uuid;
     let pre_frags = pre_index_meta[0]
-        .fragment_bitmap
+        .derived_coverage
+        .fragment_bitmap()
         .clone()
         .expect("index must have fragment_bitmap");
     let pre_live_frags: Vec<u64> = fixture.dataset.fragments().iter().map(|f| f.id).collect();
@@ -5835,7 +5838,7 @@ async fn test_fused_ivf_rq_quantized_refine_fri_remap_across_32_row_boundary() {
         .await
         .unwrap();
     assert_eq!(
-        post_index_meta[0].uuid, pre_uuid,
+        post_index_meta[0].metadata.uuid, pre_uuid,
         "defer_index_remap compaction must preserve the original index UUID"
     );
     assert!(
@@ -5866,7 +5869,7 @@ async fn test_fused_ivf_rq_quantized_refine_fri_remap_across_32_row_boundary() {
         .unwrap();
     let raw_index = fixture
         .dataset
-        .open_vector_index("vec", &index_meta[0].uuid, &NoOpMetricsCollector)
+        .open_vector_index("vec", &index_meta[0].metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     let query_array: ArrayRef = Arc::new(query_vec.clone());
@@ -5995,7 +5998,7 @@ async fn test_fused_ivf_rq_quantized_refine_late_search_stops_per_partition() {
     let index_meta = fixture.dataset.load_indices().await.unwrap();
     let raw_index = fixture
         .dataset
-        .open_vector_index("vec", &index_meta[0].uuid, &NoOpMetricsCollector)
+        .open_vector_index("vec", &index_meta[0].metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     let probe_q = Query {

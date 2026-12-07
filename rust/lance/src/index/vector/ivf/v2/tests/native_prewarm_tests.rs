@@ -92,7 +92,7 @@ impl CacheBackend for PausedPlaneCache {
 async fn native_plane_prewarm_overlaps_partitions(#[case] gated: bool) {
     let dir = TempStrDir::default();
     let (dataset, _) = native_fixture(dir.as_str()).await;
-    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
     let index = dataset
         .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
         .await
@@ -168,7 +168,7 @@ async fn native_plane_prewarm_preserves_rejected_sign_policy(
 ) {
     let dir = TempStrDir::default();
     let (dataset, _) = native_fixture(dir.as_str()).await;
-    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
     let index = dataset
         .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
         .await
@@ -228,7 +228,7 @@ async fn native_plane_prewarm_releases_loaders_and_can_retry(
 ) {
     let dir = TempStrDir::default();
     let (dataset, _) = native_fixture(dir.as_str()).await;
-    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
     let index = dataset
         .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
         .await

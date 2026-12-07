@@ -1071,7 +1071,7 @@ async fn cleanup_local_object_store_staging_files(
         .await
         .unwrap();
     assert_eq!(dataset.manifest.fragments.len(), 2);
-    let index_uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let index_uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
     let data_file = &dataset.manifest.fragments[0].files[0].path;
     let legacy_mem_wal = crate::dataset::mem_wal::util::mem_wal_dir_name("");
     let dynamic_mem_wal = crate::dataset::mem_wal::util::mem_wal_dir_name("0a1b2c3d");

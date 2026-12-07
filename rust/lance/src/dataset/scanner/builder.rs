@@ -41,7 +41,7 @@ use lance_index::vector::{
 };
 use lance_linalg::distance::MetricType;
 use lance_select::{RowAddrMask, RowAddrTreeMap};
-use lance_table::format::{Fragment, IndexMetadata};
+use lance_table::format::Fragment;
 use roaring::RoaringBitmap;
 use uuid::Uuid;
 
@@ -166,7 +166,7 @@ impl Scanner {
     pub(super) fn with_scalar_index_selection(
         &mut self,
         index_name: String,
-        segments: Vec<IndexMetadata>,
+        segments: Vec<crate::index::IndexEntry>,
         segment_uuids: Option<Arc<HashSet<Uuid>>>,
     ) -> &mut Self {
         self.scalar_index_selection = Some(ScalarIndexSelection {
@@ -2401,7 +2401,9 @@ mod tests {
                 .unwrap();
             let indices = dataset.load_indices().await.unwrap();
             assert_eq!(
-                crate::index::vector::details::metric_type_from_index_metadata(&indices[0]),
+                crate::index::vector::details::metric_type_from_index_metadata(
+                    &indices[0].metadata
+                ),
                 Some(DistanceType::L2)
             );
         }

@@ -1065,8 +1065,8 @@ async fn plant_unreadable_index(dataset: &mut Dataset, column: &str, covered: &[
             type_url: "type.googleapis.com/example.ForeignIndexDetails".to_string(),
             value: Vec::new(),
         })),
-        fragment_bitmap: Some(RoaringBitmap::from_iter(covered.iter().copied())),
-        ..current[0].clone()
+        fragment_bitmap: Some((RoaringBitmap::from_iter(covered.iter().copied())).into()),
+        ..current[0].clone().metadata
     };
     dataset
         .apply_commit(
@@ -1074,7 +1074,7 @@ async fn plant_unreadable_index(dataset: &mut Dataset, column: &str, covered: &[
                 dataset.manifest.version,
                 Operation::CreateIndex {
                     new_indices: vec![unknown],
-                    removed_indices: current.to_vec(),
+                    removed_indices: current.iter().map(|entry| entry.metadata.clone()).collect(),
                 },
                 None,
             ),
@@ -2439,7 +2439,7 @@ async fn test_compaction_planning_skips_ineligible_index_io(
     for fragment in 0..2 {
         let mut segment = template.clone();
         segment.uuid = Uuid::new_v4();
-        segment.fragment_bitmap = Some(RoaringBitmap::from_iter([fragment]));
+        segment.fragment_bitmap = Some((RoaringBitmap::from_iter([fragment])).into());
         for file in template.files.as_ref().unwrap() {
             dataset
                 .table_state

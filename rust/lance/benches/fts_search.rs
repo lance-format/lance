@@ -149,7 +149,7 @@ async fn build_partition_compare_dataset_with_memory_limit(
         assert_eq!(committed_segments.len(), partition_count);
         for segment in &committed_segments {
             assert_eq!(
-                count_partitions(segment),
+                count_partitions(&segment.metadata),
                 1,
                 "expected each segmented FTS segment to have exactly one partition"
             );
@@ -184,7 +184,7 @@ async fn build_partition_compare_dataset(partition_count: usize, segmented: bool
             .await
             .unwrap();
         let actual_partition_count = if committed_segments.len() == 1 {
-            count_partitions(&committed_segments[0])
+            count_partitions(&committed_segments[0].metadata)
         } else {
             0
         };

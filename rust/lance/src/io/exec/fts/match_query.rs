@@ -5,6 +5,7 @@
 
 use std::sync::{Arc, OnceLock};
 
+use crate::index::IndexEntry;
 use arrow_schema::SchemaRef;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
@@ -18,7 +19,6 @@ use futures::StreamExt;
 use futures::stream::{self};
 use lance_core::{Error, Result, utils::tracing::StreamTracingExt};
 use lance_select::RowAddrMask;
-use lance_table::format::IndexMetadata;
 
 use crate::Dataset;
 use crate::io::exec::PreFilterSource;
@@ -250,7 +250,7 @@ impl MatchQueryExec {
         query: MatchQuery,
         params: FtsSearchParams,
         prefilter_source: PreFilterSource,
-        segments: Vec<IndexMetadata>,
+        segments: Vec<IndexEntry>,
     ) -> Result<Self> {
         let document_granularity = query.document_granularity.ok_or_else(|| {
             Error::invalid_input("MatchQuery document granularity must be resolved".to_string())
@@ -270,7 +270,7 @@ impl MatchQueryExec {
         query: MatchQuery,
         params: FtsSearchParams,
         prefilter_source: PreFilterSource,
-        segments: Vec<IndexMetadata>,
+        segments: Vec<IndexEntry>,
         document_granularity: DocumentGranularity,
     ) -> Self {
         let schema = fts_schema(document_granularity);
@@ -507,7 +507,7 @@ impl MatchQueryExec {
         self.prepared_query.as_ref()
     }
 
-    pub fn preset_segments(&self) -> Option<&[IndexMetadata]> {
+    pub fn preset_segments(&self) -> Option<&[IndexEntry]> {
         self.segment_selection.preset_segments()
     }
 
@@ -961,10 +961,24 @@ mod tests {
             query.clone(),
             params.clone(),
             PreFilterSource::None,
-            segments.clone(),
+            segments
+                .clone()
+                .into_iter()
+                .map(crate::utils::test::index_entry)
+                .collect(),
         )
         .unwrap();
-        assert_eq!(exact_resolved.preset_segments(), Some(segments.as_slice()));
+        assert_eq!(
+            exact_resolved.preset_segments(),
+            Some(
+                segments
+                    .iter()
+                    .cloned()
+                    .map(crate::utils::test::index_entry)
+                    .collect::<Vec<_>>()
+                    .as_slice()
+            )
+        );
         assert_eq!(
             exact_resolved.explicit_segment_uuids(),
             Some(committed_uuids.clone())
@@ -980,7 +994,11 @@ mod tests {
             query.clone(),
             params.clone(),
             PreFilterSource::None,
-            segments.clone(),
+            segments
+                .clone()
+                .into_iter()
+                .map(crate::utils::test::index_entry)
+                .collect(),
             DocumentGranularity::ListElement,
         );
         assert_execution_error(
@@ -1076,7 +1094,7 @@ mod tests {
         assert_eq!(
             resolved
                 .iter()
-                .map(|segment| segment.uuid)
+                .map(|segment| segment.metadata.uuid)
                 .collect::<Vec<_>>(),
             deduplicated_uuids
         );
@@ -1185,7 +1203,7 @@ mod tests {
                 .with_document_granularity(DocumentGranularity::Row),
             FtsSearchParams::default(),
             PreFilterSource::None,
-            vec![first_segments[0].uuid, second_segments[0].uuid],
+            vec![first_segments[0].uuid, second_segments[0].metadata.uuid],
         )
         .unwrap();
         let error = execute_row_ids(&plan).await.unwrap_err();
@@ -1220,12 +1238,15 @@ mod tests {
             query.clone(),
             FtsSearchParams::default(),
             PreFilterSource::None,
-            vec![second[0].uuid],
+            vec![second[0].metadata.uuid],
         )
         .unwrap();
         let error = execute_row_ids(&plan).await.unwrap_err();
         let message = error.to_string();
-        assert!(message.contains(&second[0].uuid.to_string()), "{message}");
+        assert!(
+            message.contains(&second[0].metadata.uuid.to_string()),
+            "{message}"
+        );
         assert_execution_error(
             error,
             &format!(
@@ -1358,7 +1379,7 @@ mod tests {
             query.clone().with_document_granularity(requested),
             FtsSearchParams::default(),
             PreFilterSource::None,
-            vec![segments[0].uuid],
+            vec![segments[0].metadata.uuid],
         )
         .unwrap();
         assert_execution_error(
@@ -1370,7 +1391,7 @@ mod tests {
             query.with_document_granularity(indexed),
             FtsSearchParams::default(),
             PreFilterSource::None,
-            vec![segments[0].uuid],
+            vec![segments[0].metadata.uuid],
         )
         .unwrap();
         assert_eq!(execute_row_ids(&control).await.unwrap(), vec![0]);

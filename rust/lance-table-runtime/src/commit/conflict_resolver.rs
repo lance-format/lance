@@ -527,7 +527,7 @@ impl UntaggedReuse {
                     return false;
                 };
                 for fragment in &group.old_fragments {
-                    *bitmap -= self.compacted_from(fragment.id as u32);
+                    **bitmap -= self.compacted_from(fragment.id as u32);
                 }
             }
         }

@@ -231,7 +231,7 @@ fn code_reads(index: &RabitIndex, requests: &[IoRequestRecord], column: &str) ->
 async fn declined_fast_and_full_share_cold_planes_then_reload_after_drop_and_eviction() {
     let dir = TempStrDir::default();
     let (dataset, batch) = native_fixture(dir.as_str()).await;
-    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
     let (_ordinary, baseline) = open(dir.as_str(), uuid, session()).await;
     let strategy = Arc::new(DeclineScan::new(RabitCacheLayout::Planes));
     let (dataset, index) = open(
@@ -456,7 +456,7 @@ async fn declined_fast_reads_expected_code_columns(
 ) {
     let dir = TempStrDir::default();
     let (mut dataset, batch) = native_fixture(dir.as_str()).await;
-    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
     if tombstones {
         // Each explicit centroid is an indexed row in its own partition.
         dataset.delete("i < 4 OR i % 11 = 0").await.unwrap();
@@ -497,7 +497,11 @@ async fn declined_fast_reads_expected_code_columns(
     let filter = |dataset: &Dataset, indices: &[IndexMetadata]| {
         Arc::new(DatasetPreFilter::new(
             Arc::new(dataset.clone()),
-            indices,
+            &(indices)
+                .iter()
+                .cloned()
+                .map(crate::utils::test::index_entry)
+                .collect::<Vec<_>>(),
             None,
         ))
     };
@@ -505,7 +509,16 @@ async fn declined_fast_reads_expected_code_columns(
         .single_result(
             &baseline,
             &query,
-            filter(&ordinary, &ordinary.load_indices().await.unwrap()),
+            filter(
+                &ordinary,
+                &ordinary
+                    .load_indices()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|entry| entry.metadata.clone())
+                    .collect::<Vec<_>>(),
+            ),
             None,
         )
         .await;
@@ -516,7 +529,18 @@ async fn declined_fast_reads_expected_code_columns(
     assert!(!native.raw_cache.peek_resident_with_key(&ex_key).await);
     store.io_stats_incremental();
     let result = probes
-        .single_result(&index, &query, filter(&dataset, &indices), None)
+        .single_result(
+            &index,
+            &query,
+            filter(
+                &dataset,
+                &indices
+                    .iter()
+                    .map(|entry| entry.metadata.clone())
+                    .collect::<Vec<_>>(),
+            ),
+            None,
+        )
         .await;
     let requests = store.io_stats_incremental().requests;
     assert_eq!(strategy.shared_calls.load(Ordering::Relaxed), 1);
@@ -557,7 +581,7 @@ async fn declined_fast_reads_expected_code_columns(
 async fn filtered_planes_keep_eager_scheduling_charge_on_cold_and_warm_coverage() {
     let dir = TempStrDir::default();
     let (dataset, batch) = native_fixture(dir.as_str()).await;
-    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
     let (dataset, index) = open(
         dir.as_str(),
         uuid,

@@ -68,7 +68,7 @@ use lance_io::stream::RecordBatchStream;
 // type without depending on `lance-select` directly.
 pub use super::fragment_slice::FragmentSlice;
 pub use lance_select::{RowAddrMask, RowAddrTreeMap};
-use lance_table::format::{Fragment, IndexMetadata};
+use lance_table::format::Fragment;
 use prost::Message;
 use roaring::RoaringBitmap;
 use tracing::{Span, info_span, instrument};
@@ -481,7 +481,7 @@ impl ExprFilter {
 #[derive(Clone)]
 struct ScalarIndexSelection {
     index_name: String,
-    segments: Arc<Vec<IndexMetadata>>,
+    segments: Arc<Vec<crate::index::IndexEntry>>,
     segment_uuids: Option<Arc<HashSet<Uuid>>>,
 }
 
@@ -742,16 +742,16 @@ impl Dataset {
             for segment_uuid in segment_uuids {
                 let segment = all_indices
                     .iter()
-                    .find(|segment| segment.uuid == *segment_uuid)
+                    .find(|segment| segment.metadata.uuid == *segment_uuid)
                     .ok_or_else(|| {
                         Error::invalid_input(format!(
                             "Scalar index segment {segment_uuid} does not exist"
                         ))
                     })?;
-                if segment.name != index_name {
+                if segment.metadata.name != index_name {
                     return Err(Error::invalid_input(format!(
                         "Scalar index segment {segment_uuid} belongs to index '{}', not requested index '{index_name}'",
-                        segment.name
+                        segment.metadata.name
                     )));
                 }
             }
@@ -764,13 +764,13 @@ impl Dataset {
             for segment_uuid in segment_uuids {
                 let segment = effective_segments
                     .iter()
-                    .find(|segment| segment.uuid == *segment_uuid)
+                    .find(|segment| segment.metadata.uuid == *segment_uuid)
                     .ok_or_else(|| {
                         Error::invalid_input(format!(
                             "Scalar index segment {segment_uuid} does not exist"
                         ))
                     })?;
-                let Some(&field_id) = segment.keyed_fields().first() else {
+                let Some(&field_id) = segment.metadata.keyed_fields().first() else {
                     return Err(Error::invalid_input(format!(
                         "Scalar index '{index_name}' segment {segment_uuid} has no keyed field"
                     )));
@@ -790,18 +790,19 @@ impl Dataset {
                     } else {
                         field.name.clone()
                     };
-                let details = IndexDetails(fetch_index_details(self, &field_path, segment).await?);
+                let details =
+                    IndexDetails(fetch_index_details(self, &field_path, &segment.metadata).await?);
                 if details.is_vector() || details.get_plugin().is_err() {
                     return Err(Error::invalid_input(format!(
                         "Index '{index_name}' segment {segment_uuid} is not a usable scalar index segment"
                     )));
                 }
-                let coverage = segment.fragment_bitmap.as_ref().ok_or_else(|| {
+                let coverage = segment.derived_coverage.fragment_bitmap().as_ref().ok_or_else(|| {
                         Error::invalid_input(format!(
                             "Scalar index '{index_name}' segment {segment_uuid} is missing fragment coverage"
                         ))
                     })?;
-                let current_coverage = coverage & self.table_state.fragment_bitmap.as_ref();
+                let current_coverage = (coverage) & self.table_state.fragment_bitmap.as_ref();
                 if current_coverage.is_empty() {
                     return Err(Error::invalid_input(format!(
                         "Scalar index '{index_name}' segment {segment_uuid} does not cover any current dataset fragments"
@@ -838,7 +839,7 @@ impl Dataset {
         } else {
             let selected_segments = all_indices
                 .iter()
-                .filter(|segment| segment.name == index_name)
+                .filter(|segment| segment.metadata.name == index_name)
                 .cloned()
                 .collect::<Vec<_>>();
             if selected_segments.is_empty() {
@@ -874,25 +875,25 @@ impl Dataset {
 /// Reject a UUID selection whose covered fragments still depend on an unselected segment.
 fn reject_incomplete_segment_contributors(
     index_name: &str,
-    indices: &[IndexMetadata],
+    indices: &[crate::index::IndexEntry],
     selected_uuids: &HashSet<Uuid>,
     selected_coverage: &RoaringBitmap,
 ) -> Result<()> {
     let mut missing = Vec::new();
     let mut shared_fragments = RoaringBitmap::new();
     for segment in indices {
-        if segment.name != index_name || selected_uuids.contains(&segment.uuid) {
+        if segment.metadata.name != index_name || selected_uuids.contains(&segment.metadata.uuid) {
             continue;
         }
-        let Some(coverage) = segment.fragment_bitmap.as_ref() else {
+        let Some(coverage) = segment.derived_coverage.fragment_bitmap().as_ref() else {
             continue;
         };
-        let overlap = coverage & selected_coverage;
+        let overlap = (coverage) & selected_coverage;
         if overlap.is_empty() {
             continue;
         }
         shared_fragments |= overlap;
-        missing.push(segment.uuid);
+        missing.push(segment.metadata.uuid);
     }
     if missing.is_empty() {
         return Ok(());
@@ -910,15 +911,18 @@ fn reject_incomplete_segment_contributors(
 async fn fts_indexed_columns(dataset: Arc<Dataset>) -> Result<Vec<String>> {
     let mut indexed_columns = Vec::new();
     for index in dataset.load_indices().await?.iter() {
-        let Some(field_id) = index.fields.first().copied() else {
+        let Some(field_id) = index.metadata.fields.first().copied() else {
             continue;
         };
         let Ok(preliminary_path) = dataset.schema().field_path(field_id) else {
             continue;
         };
-        let details =
-            crate::index::scalar::fetch_index_details(dataset.as_ref(), &preliminary_path, index)
-                .await?;
+        let details = crate::index::scalar::fetch_index_details(
+            dataset.as_ref(),
+            &preliminary_path,
+            &index.metadata,
+        )
+        .await?;
         if !is_inverted_details_type(&details.type_url) {
             continue;
         }
@@ -1295,13 +1299,13 @@ mod tests {
                 .await
                 .unwrap();
             let mut sb_idx = dataset.load_indices().await.unwrap()[0].clone();
-            sb_idx.fields = ["s", "b"]
+            sb_idx.metadata.fields = ["s", "b"]
                 .map(|name| dataset.schema().field(name).unwrap().id)
                 .to_vec();
             let transaction = Transaction::new(
                 dataset.manifest.version,
                 Operation::CreateIndex {
-                    new_indices: vec![sb_idx],
+                    new_indices: vec![sb_idx.metadata],
                     removed_indices: vec![],
                 },
                 None,
@@ -1430,7 +1434,7 @@ mod tests {
         #[tokio::test]
         async fn selected_multi_key_segment_reaches_planning() {
             let (_test_dir, dataset) = sb_dataset(LanceFileVersion::Stable).await;
-            let segment = dataset.load_indices().await.unwrap()[0].uuid;
+            let segment = dataset.load_indices().await.unwrap()[0].metadata.uuid;
             let filter = "contains(s, 'abcd')";
             let whole = dataset
                 .count_indexed_rows("sb_idx", filter, None, None)

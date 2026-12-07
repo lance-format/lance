@@ -38,21 +38,22 @@ async fn test_historical_scalar_indices_support_remapping(
     for index in indices.iter() {
         assert_eq!(
             index
+                .metadata
                 .index_details
                 .as_ref()
                 .map(|details| details.type_url.as_str()),
             type_url
         );
-        if let Some(details) = &index.index_details {
+        if let Some(details) = &index.metadata.index_details {
             assert_eq!(
                 IndexDetails(details.clone()).get_plugin().unwrap().name(),
                 "BTree"
             );
         }
-        assert!(index_type_is_known(index));
+        assert!(index_type_is_known(&index.metadata));
         let result = remap_index(
             &dataset,
-            &index.uuid,
+            &index.metadata.uuid,
             &RowAddrTranslator::sync(RowAddrRemap::empty()),
             None,
         )
@@ -79,7 +80,7 @@ async fn test_remap_empty_chain() {
         .await
         .unwrap();
 
-    let index_uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let index_uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
     let row_count = dataset.count_all_rows().await.unwrap();
     let first_half = (0..row_count / 2)
         .map(|i| (i as u64, None))
@@ -122,7 +123,7 @@ async fn test_remap_partial_map_does_not_keep_index() {
     let index_meta = dataset.load_indices().await.unwrap()[0].clone();
     assert_eq!(dataset.count_all_rows().await.unwrap(), 256);
     assert_eq!(
-        index_meta.fragment_bitmap,
+        index_meta.derived_coverage.fragment_bitmap().clone(),
         Some(RoaringBitmap::from_iter([0u32]))
     );
 
@@ -131,13 +132,13 @@ async fn test_remap_partial_map_does_not_keep_index() {
 
     let result = remap_index(
         &dataset,
-        &index_meta.uuid,
+        &index_meta.metadata.uuid,
         &RowAddrTranslator::sync(remap.clone()),
         None,
     )
     .await
     .unwrap();
-    assert_ne!(result, RemapResult::Keep(index_meta.uuid));
+    assert_ne!(result, RemapResult::Keep(index_meta.metadata.uuid));
 
     let complete_remap = RowAddrRemap::direct((0u64..256).map(|offset| (offset, None)).collect());
     let mut legacy_dataset = dataset.clone();
@@ -146,7 +147,11 @@ async fn test_remap_partial_map_does_not_keep_index() {
     assert!(
         !remap_deletes_all_indexed_rows(
             &legacy_dataset,
-            index_meta.fragment_bitmap.as_ref().unwrap(),
+            index_meta
+                .derived_coverage
+                .fragment_bitmap()
+                .as_ref()
+                .unwrap(),
             &RowAddrTranslator::sync(complete_remap.clone()),
         )
         .await
@@ -187,14 +192,14 @@ async fn test_remap_index_rejects_composite_index() {
     let current = dataset.load_indices().await.unwrap();
     let mut composite = current[0].clone();
     // No covering declaration at all -- genuinely composite, not covered.
-    composite.fields = vec![a_id, b_id];
-    composite.covering_fields = vec![];
+    composite.metadata.fields = vec![a_id, b_id];
+    composite.metadata.covering_fields = vec![];
 
     let transaction = Transaction::new(
         dataset.manifest.version,
         Operation::CreateIndex {
-            new_indices: vec![composite],
-            removed_indices: current.to_vec(),
+            new_indices: vec![composite.metadata],
+            removed_indices: current.iter().map(|entry| entry.metadata.clone()).collect(),
         },
         None,
     );
@@ -203,7 +208,7 @@ async fn test_remap_index_rejects_composite_index() {
         .await
         .unwrap();
 
-    let index_uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let index_uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
     let error = remap_index(
         &dataset,
         &index_uuid,
@@ -247,7 +252,7 @@ async fn test_remap_index_rejects_malformed_covering_fields() {
         .await
         .unwrap();
 
-    let index_uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let index_uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
 
     // Malform the cached metadata directly: one carried field declared
     // twice. No commit and no manifest decode can produce this -- both
@@ -255,14 +260,14 @@ async fn test_remap_index_rejects_malformed_covering_fields() {
     // to stand on its own for metadata that reached it by neither route.
     let mut indices = dataset.load_indices().await.unwrap().as_ref().clone();
     for idx in &mut indices {
-        if idx.uuid == index_uuid {
-            idx.covering_fields = vec![999, 999];
+        if idx.metadata.uuid == index_uuid {
+            idx.metadata.covering_fields = vec![999, 999];
         }
     }
     assert!(
-        indices
-            .iter()
-            .any(|idx| idx.uuid == index_uuid && idx.covering_fields == [999, 999]),
+        indices.iter().any(
+            |idx| idx.metadata.uuid == index_uuid && idx.metadata.covering_fields == [999, 999]
+        ),
         "test setup should have produced a malformed entry"
     );
     dataset.index_cache.clear().await;
@@ -273,7 +278,10 @@ async fn test_remap_index_rejects_malformed_covering_fields() {
     };
     dataset
         .index_cache
-        .insert_with_key(&metadata_key, Arc::new(indices))
+        .insert_with_key(
+            &metadata_key,
+            Arc::new(indices.into_iter().map(|entry| entry.metadata).collect()),
+        )
         .await;
 
     // The validation runs first in `remap_index`, ahead of the withdrawal and
@@ -305,7 +313,7 @@ async fn test_remap_index_drops_a_covered_index(#[case] keys_only: bool) {
     let b = dataset.schema().field_id("b").unwrap();
     let plain = dataset.load_indices().await.unwrap()[0].clone();
     let fields = if keys_only { vec![a] } else { vec![a, b] };
-    let transaction = redeclare_covering(&dataset, &plain, fields, vec![b]);
+    let transaction = redeclare_covering(&dataset, &plain.metadata, fields, vec![b]);
     dataset
         .apply_commit(transaction, &Default::default(), &Default::default())
         .await
@@ -318,7 +326,7 @@ async fn test_remap_index_drops_a_covered_index(#[case] keys_only: bool) {
 
     let result = remap_index(
         &dataset,
-        &plain.uuid,
+        &plain.metadata.uuid,
         &RowAddrTranslator::sync(RowAddrRemap::empty()),
         None,
     )

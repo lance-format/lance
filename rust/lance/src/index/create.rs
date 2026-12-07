@@ -770,11 +770,11 @@ impl<'a> CreateIndexBuilder<'a> {
             fragment_bitmap: if train {
                 match &self.fragments {
                     Some(fragment_ids) => Some(fragment_ids.iter().collect()),
-                    None => Some(self.dataset.table_state.fragment_bitmap.as_ref().clone()),
+                    None => Some((self.dataset.table_state.fragment_bitmap.as_ref().clone()).into()),
                 }
             } else {
                 // Empty bitmap for untrained indices
-                Some(roaring::RoaringBitmap::new())
+                Some((roaring::RoaringBitmap::new()).into())
             },
             index_details: Some(Arc::new(created_index_details)),
             index_version: created_index_version as i32,
@@ -988,7 +988,7 @@ impl<'a> CreateIndexBuilder<'a> {
                 fields: vec![field.id],
                 covering_fields: vec![],
                 dataset_version: self.dataset.manifest.version,
-                fragment_bitmap: Some(roaring::RoaringBitmap::new()),
+                fragment_bitmap: Some((roaring::RoaringBitmap::new()).into()),
                 index_details: Some(Arc::new(created_index.index_details)),
                 index_version: created_index.index_version as i32,
                 created_at: Some(chrono::Utc::now()),
@@ -1034,7 +1034,7 @@ impl<'a> CreateIndexBuilder<'a> {
 
             let indices = self.dataset.load_indices_by_name(&index_name).await?;
             if let Some(index) = indices.into_iter().next() {
-                return Ok(index);
+                return Ok(index.metadata);
             }
             // A rebase can withdraw all query coverage and leave empty
             // definitions, which tagged query listings omit.
@@ -1129,7 +1129,7 @@ impl<'a> CreateIndexBuilder<'a> {
 
         let indices = self.dataset.load_indices_by_name(&index_name).await?;
         let committed = if let Some(index) = indices.into_iter().next() {
-            index
+            index.metadata
         } else {
             // A rebase can withdraw all query coverage and leave empty
             // definitions, which tagged query listings omit.
@@ -1464,7 +1464,9 @@ mod tests {
         assert_eq!(dataset.version().version, version);
         assert_eq!(index_dir_names(&dataset).await, directories);
         assert_eq!(
-            dataset.load_indices_by_name("text_idx").await.unwrap()[0].uuid,
+            dataset.load_indices_by_name("text_idx").await.unwrap()[0]
+                .metadata
+                .uuid,
             original.uuid
         );
         let result = dataset
@@ -2002,7 +2004,7 @@ mod tests {
             .unwrap();
         let indices = dataset.load_indices().await.unwrap();
         assert_eq!(indices.len(), 1);
-        assert_eq!(indices[0].name, "text_idx");
+        assert_eq!(indices[0].metadata.name, "text_idx");
     }
 
     /// The same guard shape, duplicated in `execute_multi_segment_fmindex`
@@ -2152,7 +2154,7 @@ mod tests {
         // under `text_idx_2` instead of adding `text_idx_3`.
         let btree = dataset.load_indices_by_name("text_idx").await.unwrap();
         assert_eq!(btree.len(), 1);
-        let btree_details = btree[0].index_details.as_ref().unwrap();
+        let btree_details = btree[0].metadata.index_details.as_ref().unwrap();
         assert!(btree_details.type_url.ends_with("BTreeIndexDetails"));
         let fm_segments = dataset.load_indices_by_name("text_idx_2").await.unwrap();
         assert_eq!(fm_segments.len(), 2);
@@ -2443,8 +2445,8 @@ mod tests {
 
         let latest_indices = reader1.load_indices_by_name("a_idx").await.unwrap();
         assert_eq!(latest_indices.len(), 1);
-        assert_eq!(latest_indices[0].uuid, replacement.uuid);
-        assert_ne!(latest_indices[0].uuid, original.uuid);
+        assert_eq!(latest_indices[0].metadata.uuid, replacement.uuid);
+        assert_ne!(latest_indices[0].metadata.uuid, original.uuid);
     }
 
     // Helper function to create test data with text field suitable for inverted index
@@ -2589,7 +2591,7 @@ mod tests {
             .await
             .unwrap()
             .iter()
-            .map(|idx| idx.name.clone())
+            .map(|idx| idx.metadata.name.clone())
             .collect::<Vec<_>>();
         assert_eq!(names, ["retry_idx"], "the retry must reuse the name");
     }
@@ -3586,7 +3588,7 @@ mod tests {
 
         let committed = dataset.load_indices_by_name("id_btree").await.unwrap();
         assert_eq!(committed.len(), 1);
-        assert_eq!(committed[0].uuid, segment_uuid);
+        assert_eq!(committed[0].metadata.uuid, segment_uuid);
 
         // Exactly one canonical data + one lookup, no shards.
         assert_canonical_btree_segment(&dataset, &segment_uuid).await;
@@ -3859,13 +3861,13 @@ mod tests {
         );
 
         let mut trimmed = staged.clone();
-        trimmed[0].fragment_bitmap = Some(RoaringBitmap::new());
+        trimmed[0].fragment_bitmap = Some((RoaringBitmap::new()).into());
         let trimmed_merged = dataset
             .merge_existing_index_segments(trimmed)
             .await
             .unwrap();
         assert_eq!(
-            trimmed_merged.fragment_bitmap.as_ref().unwrap(),
+            trimmed_merged.fragment_bitmap.as_deref().unwrap(),
             &RoaringBitmap::from_iter(fragments[1..].iter().map(|fragment| fragment.id() as u32))
         );
 
@@ -3904,7 +3906,7 @@ mod tests {
         let merged = dataset.merge_existing_index_segments(staged).await.unwrap();
         assert_eq!(merged.dataset_version, expected_dataset_version);
         assert_eq!(
-            merged.fragment_bitmap.as_ref().unwrap(),
+            merged.fragment_bitmap.as_deref().unwrap(),
             dataset.table_state.fragment_bitmap.as_ref()
         );
         assert!(
@@ -3923,7 +3925,10 @@ mod tests {
             .load_indices_by_name("value_bloom_merged")
             .await
             .unwrap();
-        assert_eq!(committed[0].dataset_version, expected_dataset_version);
+        assert_eq!(
+            committed[0].metadata.dataset_version,
+            expected_dataset_version
+        );
         let merged_logical = crate::index::scalar_logical::open_named_scalar_index(
             &dataset,
             "value",
@@ -4088,7 +4093,7 @@ mod tests {
                 .unwrap();
 
         assert_eq!(
-            segment.fragment_bitmap.as_ref().unwrap(),
+            segment.fragment_bitmap.as_deref().unwrap(),
             dataset.table_state.fragment_bitmap.as_ref()
         );
     }
@@ -4169,7 +4174,10 @@ mod tests {
                 .await
                 .unwrap();
 
-        assert_eq!(segment.fragment_bitmap.as_ref().unwrap(), &expected_bitmap);
+        assert_eq!(
+            segment.fragment_bitmap.as_deref().unwrap(),
+            &expected_bitmap
+        );
     }
 
     #[tokio::test]
@@ -4331,25 +4339,25 @@ mod tests {
         assert!(
             optimized
                 .iter()
-                .any(|segment| segment.uuid == independent_uuid),
+                .any(|segment| segment.metadata.uuid == independent_uuid),
             "the incompatible base segment must not participate in the requested suffix merge"
         );
         assert!(
-            tail_uuids
+            tail_uuids.iter().all(|uuid| optimized
                 .iter()
-                .all(|uuid| optimized.iter().all(|segment| segment.uuid != *uuid)),
+                .all(|segment| segment.metadata.uuid != *uuid)),
             "both compatible suffix segments must be replaced"
         );
         let merged = optimized
             .iter()
-            .find(|segment| segment.uuid != independent_uuid)
+            .find(|segment| segment.metadata.uuid != independent_uuid)
             .unwrap();
         assert_eq!(
-            merged.fragment_bitmap.as_ref().unwrap(),
+            merged.derived_coverage.fragment_bitmap().as_ref().unwrap(),
             &expected_merged_fragments
         );
         assert_eq!(
-            merged.index_details, expected_merged_details,
+            merged.metadata.index_details, expected_merged_details,
             "merged metadata must come from the selected suffix, not an incompatible base segment"
         );
     }
@@ -4460,7 +4468,8 @@ mod tests {
             .iter()
             .map(|metadata| {
                 metadata
-                    .fragment_bitmap
+                    .derived_coverage
+                    .fragment_bitmap()
                     .as_ref()
                     .unwrap()
                     .iter()
@@ -4543,7 +4552,12 @@ mod tests {
             .unwrap();
         let original_indices = dataset.load_indices_by_name("vector_idx").await.unwrap();
         let replacement = dataset
-            .merge_existing_index_segments(original_indices[1..].to_vec())
+            .merge_existing_index_segments(
+                original_indices[1..]
+                    .iter()
+                    .map(|entry| entry.metadata.clone())
+                    .collect(),
+            )
             .await
             .unwrap();
         let mut concurrent = dataset.clone();
@@ -4609,13 +4623,13 @@ mod tests {
         );
         let committed = indices
             .iter()
-            .find(|index| index.uuid == replacement.uuid)
+            .find(|index| index.metadata.uuid == replacement.uuid)
             .unwrap();
         assert_eq!(
-            committed.fragment_bitmap,
+            committed.derived_coverage.fragment_bitmap().clone(),
             Some(RoaringBitmap::from_iter([1]))
         );
-        assert_eq!(committed.files, replacement.files);
+        assert_eq!(committed.metadata.files, replacement.files);
         let expected_rows = if partial_deletion { 9 } else { 11 };
         let mut flat = concurrent.scan();
         flat.nearest("vector", query.as_ref(), expected_rows)
@@ -4799,10 +4813,11 @@ mod tests {
         assert_eq!(indices.len(), input_segments.len());
         let finalized_segment = indices
             .iter()
-            .find(|index| index.uuid == input_segments[0].uuid)
+            .find(|index| index.metadata.uuid == input_segments[0].uuid)
             .expect("finalized segment should be committed");
         assert!(
             finalized_segment
+                .metadata
                 .files
                 .as_ref()
                 .expect("committed segment should track files")
@@ -4923,11 +4938,11 @@ mod tests {
 
         let coverage = merged
             .fragment_bitmap
-            .as_ref()
+            .as_deref()
             .expect("a merged segment records its coverage");
         assert_eq!(
             coverage,
-            &(&staged_coverage & dataset.table_state.fragment_bitmap.as_ref()),
+            &(&*staged_coverage & dataset.table_state.fragment_bitmap.as_ref()),
             "with no applicable mapping the claim is exactly the staged fragments still live"
         );
         assert!(
@@ -5437,7 +5452,7 @@ mod tests {
         assert_eq!(
             merged
                 .fragment_bitmap
-                .as_ref()
+                .as_deref()
                 .expect("merged FTS segment should have fragment coverage"),
             &expected_fragments
         );
@@ -5549,11 +5564,19 @@ mod tests {
         // into a single canonical segment covering both fragments, and a range
         // spanning both (ids 50..100) returns every matching row.
         let merged = dataset
-            .merge_existing_index_segments(dataset.load_indices_by_name("id_btree").await.unwrap())
+            .merge_existing_index_segments(
+                dataset
+                    .load_indices_by_name("id_btree")
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|entry| entry.metadata)
+                    .collect(),
+            )
             .await
             .unwrap();
         assert_eq!(
-            merged.fragment_bitmap.as_ref().unwrap(),
+            merged.fragment_bitmap.as_deref().unwrap(),
             &roaring::RoaringBitmap::from_iter([0u32, 1])
         );
         assert!(
@@ -5592,7 +5615,15 @@ mod tests {
         // live one, and the merged page data does not leak the retired row ids
         // (ids < 16 lived only in frag 0, so the range now returns nothing).
         let merged = dataset
-            .merge_existing_index_segments(dataset.load_indices_by_name("id_btree").await.unwrap())
+            .merge_existing_index_segments(
+                dataset
+                    .load_indices_by_name("id_btree")
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|entry| entry.metadata)
+                    .collect(),
+            )
             .await
             .unwrap();
         let coverage = merged.fragment_bitmap.as_ref().unwrap();
@@ -5690,12 +5721,18 @@ mod tests {
         // Merge the two per-fragment segments into a single segment covering both.
         let merged = dataset
             .merge_existing_index_segments(
-                dataset.load_indices_by_name("labels_idx").await.unwrap(),
+                dataset
+                    .load_indices_by_name("labels_idx")
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|entry| entry.metadata)
+                    .collect(),
             )
             .await
             .unwrap();
         assert_eq!(
-            merged.fragment_bitmap.as_ref().unwrap(),
+            merged.fragment_bitmap.as_deref().unwrap(),
             &roaring::RoaringBitmap::from_iter([0u32, 1])
         );
         assert!(
@@ -5811,11 +5848,19 @@ mod tests {
         dataset.delete("id < 4").await.unwrap();
 
         let merged = dataset
-            .merge_existing_index_segments(dataset.load_indices_by_name("cat_idx").await.unwrap())
+            .merge_existing_index_segments(
+                dataset
+                    .load_indices_by_name("cat_idx")
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|entry| entry.metadata)
+                    .collect(),
+            )
             .await
             .unwrap();
         assert_eq!(
-            merged.fragment_bitmap.as_ref(),
+            merged.fragment_bitmap.as_deref(),
             Some(&(1..4u32).collect::<RoaringBitmap>()),
             "the merged segment must cover every fragment the sources did, minus the one emptied"
         );
@@ -5943,7 +5988,10 @@ mod tests {
                 dataset
                     .load_indices_by_name("labels_retired_idx")
                     .await
-                    .unwrap(),
+                    .unwrap()
+                    .into_iter()
+                    .map(|entry| entry.metadata)
+                    .collect(),
             )
             .await
             .unwrap();
@@ -6061,7 +6109,7 @@ mod tests {
         let index = crate::index::scalar::open_scalar_index(
             &dataset,
             "labels",
-            &segments[0],
+            &segments[0].metadata,
             &NoOpMetricsCollector,
         )
         .await
@@ -6137,12 +6185,16 @@ mod tests {
 
         let indices = dataset.load_indices_by_name("vector_idx").await.unwrap();
         assert_eq!(indices.len(), 1);
-        assert_eq!(indices[0].uuid, uuid);
+        assert_eq!(indices[0].metadata.uuid, uuid);
         assert_eq!(
-            indices[0].fragment_bitmap.as_ref().unwrap(),
+            indices[0]
+                .derived_coverage
+                .fragment_bitmap()
+                .as_ref()
+                .unwrap(),
             dataset.table_state.fragment_bitmap.as_ref()
         );
-        assert_eq!(indices[0].dataset_version, source_dataset_version);
+        assert_eq!(indices[0].metadata.dataset_version, source_dataset_version);
 
         let err = dataset
             .commit_existing_index_segments(
@@ -6203,9 +6255,10 @@ mod tests {
 
         let loaded = dataset.load_indices_by_name(&committed.name).await.unwrap();
         assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].uuid, committed.uuid);
+        assert_eq!(loaded[0].metadata.uuid, committed.uuid);
         assert!(
             loaded[0]
+                .metadata
                 .files
                 .as_ref()
                 .is_some_and(|files| !files.is_empty()),
@@ -6252,7 +6305,7 @@ mod tests {
 
         let loaded = dataset.load_indices_by_name(&committed.name).await.unwrap();
         assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].index_version, index_type.version());
+        assert_eq!(loaded[0].metadata.index_version, index_type.version());
     }
 
     #[tokio::test]
@@ -6288,9 +6341,24 @@ mod tests {
 
         let indices = dataset.load_indices().await.unwrap();
         assert_eq!(indices.len(), 1, "Should have 1 index");
-        assert_eq!(indices[0].name, "vector_idx");
-        assert_eq!(indices[0].fragment_bitmap.as_ref().unwrap().len(), 1);
-        assert!(indices[0].fragment_bitmap.as_ref().unwrap().contains(0));
+        assert_eq!(indices[0].metadata.name, "vector_idx");
+        assert_eq!(
+            indices[0]
+                .derived_coverage
+                .fragment_bitmap()
+                .as_ref()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            indices[0]
+                .derived_coverage
+                .fragment_bitmap()
+                .as_ref()
+                .unwrap()
+                .contains(0)
+        );
 
         // create again with replace=false
         let res = dataset
@@ -6317,9 +6385,24 @@ mod tests {
             .unwrap();
         let indices = dataset.load_indices().await.unwrap();
         assert_eq!(indices.len(), 1, "Should have 1 index");
-        assert_eq!(indices[0].name, "vector_idx");
-        assert_eq!(indices[0].fragment_bitmap.as_ref().unwrap().len(), 1);
-        assert!(indices[0].fragment_bitmap.as_ref().unwrap().contains(0));
+        assert_eq!(indices[0].metadata.name, "vector_idx");
+        assert_eq!(
+            indices[0]
+                .derived_coverage
+                .fragment_bitmap()
+                .as_ref()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            indices[0]
+                .derived_coverage
+                .fragment_bitmap()
+                .as_ref()
+                .unwrap()
+                .contains(0)
+        );
 
         let scalar_params =
             ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::BTree);
@@ -6386,26 +6469,42 @@ mod tests {
         assert_eq!(indices_after.len(), 4, "{:?}", indices_after);
         let id_indices = indices_after
             .iter()
-            .filter(|idx| idx.name == "id_idx")
+            .filter(|idx| idx.metadata.name == "id_idx")
             .collect::<Vec<_>>();
         let vector_indices = indices_after
             .iter()
-            .filter(|idx| idx.name == "vector_idx")
+            .filter(|idx| idx.metadata.name == "vector_idx")
             .collect::<Vec<_>>();
         for indices in [&id_indices, &vector_indices] {
             assert_eq!(indices.len(), 2);
-            assert!(
-                indices
-                    .iter()
-                    .any(|idx| idx.fragment_bitmap.as_ref().unwrap().contains(0)
-                        && idx.fragment_bitmap.as_ref().unwrap().len() == 1)
-            );
-            assert!(
-                indices
-                    .iter()
-                    .any(|idx| idx.fragment_bitmap.as_ref().unwrap().contains(1)
-                        && idx.fragment_bitmap.as_ref().unwrap().len() == 1)
-            );
+            assert!(indices.iter().any(|idx| {
+                idx.derived_coverage
+                    .fragment_bitmap()
+                    .as_ref()
+                    .unwrap()
+                    .contains(0)
+                    && idx
+                        .derived_coverage
+                        .fragment_bitmap()
+                        .as_ref()
+                        .unwrap()
+                        .len()
+                        == 1
+            }));
+            assert!(indices.iter().any(|idx| {
+                idx.derived_coverage
+                    .fragment_bitmap()
+                    .as_ref()
+                    .unwrap()
+                    .contains(1)
+                    && idx
+                        .derived_coverage
+                        .fragment_bitmap()
+                        .as_ref()
+                        .unwrap()
+                        .len()
+                        == 1
+            }));
         }
     }
 }

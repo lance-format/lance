@@ -146,7 +146,11 @@ async fn compound_leaf_state_masks_and_scorer(
             query,
             params,
             prefilter,
-            selected.clone(),
+            selected
+                .clone()
+                .into_iter()
+                .map(crate::utils::test::index_entry)
+                .collect(),
         ),
         Selection::Uuids => CompoundQueryExec::new_with_segment_uuids(
             dataset.clone(),
@@ -185,7 +189,11 @@ async fn compound_leaf_state_masks_and_scorer(
             alpha,
             FtsSearchParams::default(),
             PreFilterSource::None,
-            selected.clone(),
+            selected
+                .clone()
+                .into_iter()
+                .map(crate::utils::test::index_entry)
+                .collect(),
             DocumentGranularity::Row,
         )
         .with_base_scorer(scorer.clone()),
@@ -198,7 +206,10 @@ async fn compound_leaf_state_masks_and_scorer(
                 phrase,
                 FtsSearchParams::default(),
                 PreFilterSource::None,
-                selected,
+                selected
+                    .into_iter()
+                    .map(crate::utils::test::index_entry)
+                    .collect(),
                 DocumentGranularity::Row,
             )
             .with_base_scorer(scorer),
@@ -210,7 +221,10 @@ async fn compound_leaf_state_masks_and_scorer(
                 beta,
                 FtsSearchParams::default(),
                 PreFilterSource::None,
-                selected,
+                selected
+                    .into_iter()
+                    .map(crate::utils::test::index_entry)
+                    .collect(),
                 DocumentGranularity::Row,
             )
             .with_base_scorer(scorer),
@@ -285,7 +299,10 @@ async fn compound_leaf_state_prepared_match(
             query.clone(),
             params.clone(),
             PreFilterSource::None,
-            chosen,
+            chosen
+                .into_iter()
+                .map(crate::utils::test::index_entry)
+                .collect(),
         )
     };
     let original = leaf(segments.clone()).with_prepared_match(prepared.clone());
@@ -409,7 +426,10 @@ async fn compound_leaf_state_rejects_non_match_preparation() {
         query,
         FtsSearchParams::default(),
         PreFilterSource::None,
-        segments,
+        segments
+            .into_iter()
+            .map(crate::utils::test::index_entry)
+            .collect(),
     )
     .with_prepared_match(Arc::new(prepared));
     let error = execute_plan(Arc::new(restore(&original)), Default::default())

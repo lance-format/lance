@@ -129,7 +129,7 @@ pub(in crate::index) async fn open_and_merge_segments(
     // with stale addresses against filters expressed in the translated
     // domain. Refuse instead of silently emptying the merge; the segment
     // keeps translating at query time and a rebuild catches it up.
-    if crate::index::append::tagged_segment_coverage(dataset, segments, staged)
+    if crate::index::append::translated_segment_coverage(dataset, segments, staged)
         .await?
         .is_some()
         && let Some(segment) = segments.iter().find(|segment| {

@@ -107,14 +107,17 @@ impl Scanner {
                     query.column
                 ))
             })?;
-        let segments = self.dataset.load_indices_by_name(&index.name).await?;
+        let segments = self
+            .dataset
+            .load_indices_by_name(&index.metadata.name)
+            .await?;
         let details = segments
             .first()
-            .and_then(|segment| segment.index_details.as_deref())
+            .and_then(|segment| segment.metadata.index_details.as_deref())
             .ok_or_else(|| {
                 Error::invalid_input(format!(
                     "MinHash LSH index {} on column {} has no segment with index details",
-                    index.name, query.column
+                    index.metadata.name, query.column
                 ))
             })?;
         let params = MinHashLshIndexParams::from_details_any(details)?;
@@ -126,8 +129,11 @@ impl Scanner {
         if target_fragments.is_empty() {
             return Ok(Arc::new(EmptyExec::new(knn_empty_result_schema(false))));
         }
-        let unindexed_fragments =
-            self.retain_target_fragments(self.dataset.unindexed_fragments(&index.name).await?);
+        let unindexed_fragments = self.retain_target_fragments(
+            self.dataset
+                .unindexed_fragments(&index.metadata.name)
+                .await?,
+        );
         let all_unindexed = unindexed_fragments.len() == target_fragments.len();
 
         // Rows whose value was replaced by a data overlay newer than the index

@@ -48,8 +48,8 @@ async fn append_partitioned_fts_without_reading_old_partitions() {
     for index in old_indices.iter() {
         let root = Path::new(dir.as_str())
             .join("_indices")
-            .join(index.uuid.to_string());
-        for file in index.files.as_ref().unwrap() {
+            .join(index.metadata.uuid.to_string());
+        for file in index.metadata.files.as_ref().unwrap() {
             if file.path != METADATA_FILE {
                 let path = root.join(&file.path);
                 let away = path.with_extension("hidden");
@@ -69,15 +69,24 @@ async fn append_partitioned_fts_without_reading_old_partitions() {
     }
 
     let indices = dataset.load_indices().await.unwrap();
-    let ids: HashSet<_> = indices.iter().map(|index| index.uuid).collect();
+    let ids: HashSet<_> = indices.iter().map(|index| index.metadata.uuid).collect();
     assert_eq!(ids.len(), 3);
-    assert!(old_indices.iter().all(|index| ids.contains(&index.uuid)));
+    assert!(
+        old_indices
+            .iter()
+            .all(|index| ids.contains(&index.metadata.uuid))
+    );
     let new = indices
         .iter()
-        .find(|index| !old_indices.iter().any(|old| old.uuid == index.uuid))
+        .find(|index| {
+            !old_indices
+                .iter()
+                .any(|old| old.metadata.uuid == index.metadata.uuid)
+        })
         .unwrap();
     assert_eq!(
-        new.fragment_bitmap
+        new.derived_coverage
+            .fragment_bitmap()
             .as_ref()
             .unwrap()
             .iter()

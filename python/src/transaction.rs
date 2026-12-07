@@ -104,7 +104,7 @@ impl FromPyObject<'_, '_> for PyLance<IndexMetadata> {
         let fragment_ids = ob.getattr("fragment_ids")?;
         let created_at = ob.getattr("created_at")?.extract()?;
 
-        let fragment_bitmap = Some(extract_fragment_bitmap(&fragment_ids)?);
+        let fragment_bitmap = Some(extract_fragment_bitmap(&fragment_ids)?.into());
         let base_id: Option<u32> = ob
             .getattr("base_id")?
             .extract::<Option<i64>>()?
@@ -172,7 +172,13 @@ impl<'py> IntoPyObject<'py> for PyLance<&IndexMetadata> {
         let covering_fields = &self.0.covering_fields;
         let dataset_version = self.0.dataset_version;
         let index_version = self.0.index_version;
-        let fragment_ids = PyBitmap::new(self.0.fragment_bitmap.clone().unwrap_or_default());
+        let fragment_ids = PyBitmap::new(
+            self.0
+                .fragment_bitmap
+                .clone()
+                .unwrap_or_default()
+                .into_bitmap(),
+        );
         let created_at = self.0.created_at;
         let base_id = self.0.base_id.map(|id| id as i64);
         let files = self

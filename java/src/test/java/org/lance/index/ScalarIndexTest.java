@@ -16,10 +16,12 @@ package org.lance.index;
 import org.lance.CommitBuilder;
 import org.lance.Dataset;
 import org.lance.Fragment;
+import org.lance.FragmentOperation;
 import org.lance.LockManager;
 import org.lance.TestUtils;
 import org.lance.Transaction;
 import org.lance.WriteParams;
+import org.lance.compaction.CompactionOptions;
 import org.lance.index.scalar.FmIndexParams;
 import org.lance.index.scalar.InvertedIndexParams;
 import org.lance.index.scalar.MinHashLshIndexParams;
@@ -2394,6 +2396,60 @@ public class ScalarIndexTest {
   }
 
   @Test
+  public void testListedCoveragePreservesRetiredFragments(@TempDir Path tempDir) {
+    String path = tempDir.resolve("direct_coverage").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset fixture = new TestUtils.SimpleTestDataset(allocator, path);
+      fixture
+          .createDatasetWithWriteParams(
+              new WriteParams.Builder().withEnableStableRowIds(false).build())
+          .close();
+      try (Dataset dataset =
+          Dataset.commit(
+              allocator,
+              path,
+              new FragmentOperation.Append(fixture.createNewFragment(16, 4)),
+              Optional.of(1L))) {
+        dataset.createIndex(
+            Collections.singletonList("id"),
+            IndexType.ZONEMAP,
+            Optional.of("id_idx"),
+            IndexParams.builder().setScalarIndexParams(ScalarIndexParams.create("zonemap")).build(),
+            false);
+        List<Integer> direct = dataset.getIndexes().get(0).fragments().get();
+        assertEquals(4, direct.size());
+        dataset.compact(
+            CompactionOptions.builder()
+                .withTargetRowsPerFragment(100)
+                .withDeferIndexRemap(true)
+                .build());
+        List<Integer> live = new ArrayList<>();
+        for (Fragment fragment : dataset.getFragments()) {
+          live.add(fragment.getId());
+        }
+        assertTrue(Collections.disjoint(direct, live));
+        Index listed =
+            dataset.getIndexes().stream()
+                .filter(index -> index.name().equals("id_idx"))
+                .findFirst()
+                .get();
+        Index described =
+            dataset.describeIndices().stream()
+                .filter(index -> index.getName().equals("id_idx"))
+                .findFirst()
+                .get()
+                .getMetadata()
+                .get(0);
+        for (Index segment : Arrays.asList(listed, described)) {
+          assertEquals(direct, segment.fragments().get());
+          assertEquals(live, segment.getDerivedFragments().get());
+        }
+        assertEquals(16, dataset.countRows());
+      }
+    }
+  }
+
+  @Test
   public void testGetIndexesInfersTypeWhenIndexDetailsAbsent(@TempDir Path tempDir)
       throws Exception {
     String datasetPath = tempDir.resolve("index_type_without_details").toString();
@@ -2475,6 +2531,10 @@ public class ScalarIndexTest {
             for (IndexDescription desc : committed.describeIndices()) {
               Index segment = desc.getMetadata().get(0);
               assertEquals(byName.get(desc.getName()).indexType(), segment.indexType());
+              assertEquals(segment.fragments(), segment.getDerivedFragments());
+              assertEquals(
+                  byName.get(desc.getName()).fragments(),
+                  byName.get(desc.getName()).getDerivedFragments());
             }
           }
         }

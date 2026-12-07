@@ -31,12 +31,13 @@ async fn test_segmented_optimize_rebalances_only_one_segment() {
         .iter()
         .map(|metadata| {
             let fragments = metadata
-                .fragment_bitmap
+                .derived_coverage
+                .fragment_bitmap()
                 .as_ref()
                 .unwrap()
                 .iter()
                 .collect::<Vec<_>>();
-            (fragments, metadata.uuid)
+            (fragments, metadata.metadata.uuid)
         })
         .collect::<HashMap<_, _>>();
     assert_eq!(before_by_fragment.len(), 2);
@@ -52,12 +53,13 @@ async fn test_segmented_optimize_rebalances_only_one_segment() {
         .iter()
         .map(|metadata| {
             let fragments = metadata
-                .fragment_bitmap
+                .derived_coverage
+                .fragment_bitmap()
                 .as_ref()
                 .unwrap()
                 .iter()
                 .collect::<Vec<_>>();
-            (fragments, metadata.uuid)
+            (fragments, metadata.metadata.uuid)
         })
         .collect::<HashMap<_, _>>();
     assert_eq!(after_by_fragment.len(), 2);
@@ -161,8 +163,9 @@ async fn test_optimize_delta_indices() {
             .await
             .unwrap()
             .iter()
-            .filter(|m| m.name == name)
+            .filter(|m| m.metadata.name == name)
             .cloned()
+            .map(|entry| entry.metadata)
             .collect()
     }
     fn get_bitmap(meta: &IndexMetadata) -> Vec<u32> {
@@ -399,10 +402,10 @@ async fn test_optimize_fts(#[values(false, true)] with_position: bool) {
             .await
             .unwrap()
             .iter()
-            .filter(|metadata| metadata.name == "text_idx")
+            .filter(|metadata| metadata.metadata.name == "text_idx")
         {
             let index = dataset
-                .open_scalar_index("text", &metadata.uuid, &NoOpMetricsCollector)
+                .open_scalar_index("text", &metadata.metadata.uuid, &NoOpMetricsCollector)
                 .await
                 .unwrap();
             let live_index = Arc::downgrade(&index);
@@ -724,6 +727,7 @@ async fn test_optimize_keeps_trained_partitions(
         .unwrap();
     assert_eq!(trained_partitions(&dataset).await, vec![20]);
     let details = dataset.load_indices().await.unwrap()[0]
+        .metadata
         .index_details
         .clone()
         .unwrap();
@@ -754,7 +758,7 @@ async fn test_degraded_index_trains_on_optimize_once_data_arrives() {
 
     // Degraded: 100 rows cannot train a 256-code quantizer.
     let indices = dataset.load_indices().await.unwrap();
-    assert!(segment_covers_nothing(&indices[0]));
+    assert!(segment_covers_nothing(&indices[0].metadata));
 
     // 100 -> 500 across two fragments, clearing the floor.
     let mut dataset = append_vectors(test_dir.path(), 400).await;
@@ -769,7 +773,11 @@ async fn test_degraded_index_trains_on_optimize_once_data_arrives() {
     // Trained and covering: both fragments, nothing left unindexed.
     let indices = dataset.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1);
-    let covered = indices[0].fragment_bitmap.as_ref().unwrap();
+    let covered = indices[0]
+        .derived_coverage
+        .fragment_bitmap()
+        .as_ref()
+        .unwrap();
     assert_eq!(
         covered.len() as usize,
         dataset.get_fragments().len(),
@@ -934,14 +942,21 @@ async fn test_optimize_empty_code_fts_index_preserves_params(#[case] block_size:
 
     let indices = dataset.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1);
-    assert_eq!(indices[0].index_version, INVERTED_INDEX_VERSION_V3 as i32);
+    assert_eq!(
+        indices[0].metadata.index_version,
+        INVERTED_INDEX_VERSION_V3 as i32
+    );
 
     dataset.optimize_indices(&Default::default()).await.unwrap();
 
     let indices = dataset.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1);
-    assert_eq!(indices[0].index_version, INVERTED_INDEX_VERSION_V3 as i32);
+    assert_eq!(
+        indices[0].metadata.index_version,
+        INVERTED_INDEX_VERSION_V3 as i32
+    );
     let details = indices[0]
+        .metadata
         .index_details
         .as_ref()
         .expect("optimized FTS index should retain index details")
@@ -1013,15 +1028,15 @@ async fn test_optimize_reports_segment_open_errors(
     if has_036_type_url {
         let original = dataset.load_indices_by_name("test_idx").await.unwrap();
         let mut segment = original[0].clone();
-        Arc::make_mut(segment.index_details.as_mut().unwrap()).type_url =
+        Arc::make_mut(segment.metadata.index_details.as_mut().unwrap()).type_url =
             "type.googleapis.com/lance.index.pb.InvertedIndexDetails".into();
         dataset
             .apply_commit(
                 Transaction::new(
                     dataset.manifest.version,
                     Operation::CreateIndex {
-                        new_indices: vec![segment],
-                        removed_indices: original,
+                        new_indices: vec![segment.metadata],
+                        removed_indices: original.into_iter().map(|entry| entry.metadata).collect(),
                     },
                     None,
                 ),
@@ -1063,6 +1078,7 @@ async fn test_optimize_reports_segment_open_errors(
     let segment = &original[usize::from(second_segment)];
     if is_missing_file {
         let file = segment
+            .metadata
             .files
             .as_ref()
             .unwrap()
@@ -1071,7 +1087,7 @@ async fn test_optimize_reports_segment_open_errors(
             .unwrap();
         let path = dataset
             .indices_dir()
-            .join(segment.uuid.to_string())
+            .join(segment.metadata.uuid.to_string())
             .join(file.path.as_str());
         dataset
             .table_state
@@ -1091,7 +1107,7 @@ async fn test_optimize_reports_segment_open_errors(
         assert!(message.contains("index 'test_idx'"), "{message}");
         assert!(message.contains(&format!("column '{column}'")), "{message}");
         assert!(
-            message.contains(&format!("segment {}", segment.uuid)),
+            message.contains(&format!("segment {}", segment.metadata.uuid)),
             "{message}"
         );
         assert!(message.contains(file_suffix), "{message}");
@@ -1105,7 +1121,14 @@ async fn test_optimize_reports_segment_open_errors(
         result.unwrap();
         let covered: RoaringBitmap = indices
             .iter()
-            .flat_map(|index| index.fragment_bitmap.as_ref().unwrap().iter())
+            .flat_map(|index| {
+                index
+                    .derived_coverage
+                    .fragment_bitmap()
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+            })
             .collect();
         assert_eq!(covered, RoaringBitmap::from_iter([0, 1]));
     }
@@ -1174,11 +1197,13 @@ async fn fm_optimize_under_tagged_history_preserves_usable_coverage() {
     let before = dataset.load_indices_by_name("text_idx").await.unwrap();
     assert_eq!(before.len(), 1);
     assert_eq!(
-        before[0].fragment_bitmap,
+        before[0].derived_coverage.fragment_bitmap().clone(),
         Some(RoaringBitmap::from_iter([2, 3]))
     );
     assert_eq!(
-        segment_coverage_reason(&dataset, &before[0]).await.unwrap(),
+        segment_coverage_reason(&dataset, &before[0].metadata)
+            .await
+            .unwrap(),
         None
     );
     assert_eq!(
@@ -1222,14 +1247,9 @@ async fn fm_optimize_under_tagged_history_preserves_usable_coverage() {
 
     // Retaining history must not block a rebuild once its destinations are gone.
     dataset.delete("i < 4").await.unwrap();
-    assert!(
-        dataset
-            .load_indices()
-            .await
-            .unwrap()
-            .iter()
-            .any(lance_table::system_index::frag_reuse::metadata::is_tagged)
-    );
+    assert!(dataset.load_indices().await.unwrap().iter().any(|entry| {
+        lance_table::system_index::frag_reuse::metadata::is_tagged(&entry.metadata)
+    }));
     let appended = gen_batch()
         .col("i", array::step::<Int32Type>())
         .col(
@@ -1529,9 +1549,13 @@ async fn test_optimize_trains_vector_definition_under_tagged_history() {
         .unwrap();
     let after = dataset.load_indices_by_name("vec_idx").await.unwrap();
     assert_eq!(after.len(), 1);
-    assert_ne!(after[0].uuid, before[0].uuid);
+    assert_ne!(after[0].metadata.uuid, before[0].uuid);
     assert_eq!(
-        after[0].fragment_bitmap.as_ref().unwrap(),
+        after[0]
+            .derived_coverage
+            .fragment_bitmap()
+            .as_ref()
+            .unwrap(),
         dataset.table_state.fragment_bitmap.as_ref()
     );
     dataset.validate().await.unwrap();
@@ -1771,6 +1795,7 @@ async fn test_optimize_fts_with_legacy_tokenizer_details() {
     assert_eq!(original.len(), 1);
     assert!(
         original[0]
+            .metadata
             .index_details
             .as_ref()
             .unwrap()
@@ -1791,7 +1816,7 @@ async fn test_optimize_fts_with_legacy_tokenizer_details() {
     dataset.optimize_indices(&options).await.unwrap();
     assert!(
         dataset
-            .unindexed_fragments(&original[0].name)
+            .unindexed_fragments(&original[0].metadata.name)
             .await
             .unwrap()
             .is_empty()
@@ -1814,7 +1839,7 @@ async fn test_optimize_skips_an_index_with_an_unsupported_segment() {
     let readable_sibling = IndexMetadata {
         uuid: Uuid::new_v4(),
         index_version: hidden.index_version - 1,
-        fragment_bitmap: Some(RoaringBitmap::new()),
+        fragment_bitmap: Some((RoaringBitmap::new()).into()),
         ..hidden
     };
     let transaction = Transaction::new(
@@ -1907,7 +1932,10 @@ async fn test_optimize_rebuilds_dormant_vector_index_instead_of_merging_stale_ro
     assert_eq!(retained.len(), 1);
     assert!(
         retained[0]
-            .effective_fragment_bitmap(&updated.table_state.fragment_bitmap)
+            .derived_coverage
+            .fragment_bitmap()
+            .as_ref()
+            .map(|stored| stored & updated.table_state.fragment_bitmap.as_ref())
             .unwrap()
             .is_empty()
     );
@@ -1919,7 +1947,10 @@ async fn test_optimize_rebuilds_dormant_vector_index_instead_of_merging_stale_ro
     assert_eq!(rebuilt.len(), 1);
     assert!(
         !rebuilt[0]
-            .effective_fragment_bitmap(&updated.table_state.fragment_bitmap)
+            .derived_coverage
+            .fragment_bitmap()
+            .as_ref()
+            .map(|stored| stored & updated.table_state.fragment_bitmap.as_ref())
             .unwrap()
             .is_empty()
     );

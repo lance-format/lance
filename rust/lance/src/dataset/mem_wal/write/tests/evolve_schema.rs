@@ -351,7 +351,8 @@ mod evolve {
             .unwrap()
             .remove(0);
         let resolved =
-            FtsMemIndexPlugin::resolve_from_metadata("text_fts", dataset.schema(), &meta).unwrap();
+            FtsMemIndexPlugin::resolve_from_metadata("text_fts", dataset.schema(), &meta.metadata)
+                .unwrap();
         vec![MemIndexSpec {
             name: "text_fts".to_string(),
             field_ids: resolved.field_ids.unwrap(),
@@ -436,9 +437,14 @@ mod evolve {
         assert!(generation.schema().field("body").is_none());
         let indices = generation.load_indices().await.unwrap();
         assert!(
-            indices.iter().any(|index| index.name == "text_fts"),
+            indices
+                .iter()
+                .any(|index| index.metadata.name == "text_fts"),
             "the generation carries the index its memtable was built with: {:?}",
-            indices.iter().map(|index| &index.name).collect::<Vec<_>>()
+            indices
+                .iter()
+                .map(|index| &index.metadata.name)
+                .collect::<Vec<_>>()
         );
         writer.close().await.unwrap();
     }

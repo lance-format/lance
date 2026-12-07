@@ -238,7 +238,7 @@ impl MergeInsertJob {
                 )
                 .await?
             {
-                indexed.push((col.clone(), idx));
+                indexed.push((col.clone(), idx.metadata));
             }
         }
         Ok(indexed)

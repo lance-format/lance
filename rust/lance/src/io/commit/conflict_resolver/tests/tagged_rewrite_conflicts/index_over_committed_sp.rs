@@ -99,6 +99,7 @@ fn stored_bitmap(indices: &[IndexMetadata]) -> RoaringBitmap {
         .fragment_bitmap
         .clone()
         .unwrap()
+        .into_bitmap()
 }
 
 enum IndexCommitMode {
@@ -404,7 +405,7 @@ async fn multi_segment_fmindex_after_cleanup_returns_empty_definition_and_scans(
         committed
             .fragment_bitmap
             .as_ref()
-            .is_some_and(RoaringBitmap::is_empty),
+            .is_some_and(|bitmap| bitmap.is_empty()),
         "all retired coverage must be withdrawn"
     );
     assert!(
@@ -423,7 +424,7 @@ async fn multi_segment_fmindex_after_cleanup_returns_empty_definition_and_scans(
         index
             .fragment_bitmap
             .as_ref()
-            .is_some_and(RoaringBitmap::is_empty)
+            .is_some_and(|bitmap| bitmap.is_empty())
     }));
     assert!(definitions.iter().any(|index| index.uuid == committed.uuid));
 
@@ -475,7 +476,11 @@ async fn index_built_before_a_stable_partition_lands_translating() {
     );
     let derived = dataset.load_indices().await.unwrap();
     assert_eq!(
-        stored_bitmap(&derived),
+        derived
+            .iter()
+            .filter(|entry| entry.metadata.name == "idx")
+            .filter_map(|entry| entry.derived_coverage.fragment_bitmap().as_ref())
+            .fold(RoaringBitmap::new(), |all, bitmap| all | bitmap),
         RoaringBitmap::from_iter([10u32, 11]),
         "it translates to both destinations"
     );
@@ -508,8 +513,8 @@ async fn index_covering_part_of_a_partition_lands_claiming_nothing() {
     assert!(
         derived
             .iter()
-            .find(|idx| idx.name == "idx")
-            .and_then(|idx| idx.fragment_bitmap.as_ref())
+            .find(|idx| idx.metadata.name == "idx")
+            .and_then(|idx| idx.derived_coverage.fragment_bitmap().as_ref())
             .is_none_or(|bitmap| bitmap.is_empty()),
         "nothing claimed for the partition"
     );
@@ -594,7 +599,14 @@ async fn index_off_the_rewritten_fragments_lands_directly() {
         .unwrap();
     assert_eq!(stored_bitmap(&stored), RoaringBitmap::from_iter([2u32]));
     let derived = dataset.load_indices().await.unwrap();
-    assert_eq!(stored_bitmap(&derived), RoaringBitmap::from_iter([2u32]));
+    assert_eq!(
+        derived
+            .iter()
+            .filter(|entry| entry.metadata.name == "idx")
+            .filter_map(|entry| entry.derived_coverage.fragment_bitmap().as_ref())
+            .fold(RoaringBitmap::new(), |all, bitmap| all | bitmap),
+        RoaringBitmap::from_iter([2u32])
+    );
     assert_eq!(assert_index_serves(&dataset, "i = 9").await, vec![9]);
 }
 
@@ -671,7 +683,11 @@ async fn index_built_before_a_stable_partition_and_a_column_rewrite_preserves_va
     if !withdrawn {
         let derived = dataset.load_indices().await.unwrap();
         assert_eq!(
-            stored_bitmap(&derived),
+            derived
+                .iter()
+                .filter(|entry| entry.metadata.name == "idx")
+                .filter_map(|entry| entry.derived_coverage.fragment_bitmap().as_ref())
+                .fold(RoaringBitmap::new(), |all, bitmap| all | bitmap),
             RoaringBitmap::from_iter([10u32, 11])
         );
         assert_eq!(assert_index_serves(&dataset, "i = 3").await, vec![3]);
@@ -694,8 +710,8 @@ async fn index_built_before_a_stable_partition_and_a_column_rewrite_preserves_va
     assert_eq!(
         derived
             .iter()
-            .filter(|idx| idx.name == "idx")
-            .filter_map(|idx| idx.fragment_bitmap.clone())
+            .filter(|idx| idx.metadata.name == "idx")
+            .filter_map(|idx| idx.derived_coverage.fragment_bitmap().clone())
             .fold(RoaringBitmap::new(), |acc, b| acc | b),
         RoaringBitmap::from_iter([10u32, 11])
     );

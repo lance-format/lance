@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use crate::index::IndexEntry;
 use arrow::datatypes::UInt64Type;
 use arrow_array::cast::AsArray;
 use arrow_schema::DataType;
@@ -21,7 +22,6 @@ use lance_index::scalar::inverted::query::{
     FtsQuery, MatchQuery, Operator, try_collect_query_tokens,
 };
 use lance_select::{RowAddrMask, RowAddrTreeMap};
-use lance_table::format::IndexMetadata;
 use roaring::RoaringBitmap;
 
 use super::{MetadataExecutionError, Scanner, TotalHits, TrackTotalHits};
@@ -140,7 +140,7 @@ impl Scanner {
         column: &str,
         terms: &Arc<BTreeSet<String>>,
         mut tokenizer: Box<dyn LanceTokenizer>,
-        segments: &[IndexMetadata],
+        segments: &[IndexEntry],
         mode: TrackTotalHits,
         context: Arc<TaskContext>,
     ) -> Result<u64> {
@@ -162,7 +162,7 @@ impl Scanner {
             && !segments.is_empty()
             && segments
                 .iter()
-                .all(|segment| segment.fragment_bitmap.is_some())
+                .all(|segment| segment.derived_coverage.fragment_bitmap().is_some())
         {
             let refs = segments.iter().collect::<Vec<_>>();
             let coverages = resolve_query_segment_coverages(&self.dataset, &refs).await?;

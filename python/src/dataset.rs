@@ -4150,11 +4150,12 @@ impl Dataset {
             let idx_metas = self.ds.load_indices().await.infer_error()?;
             let idx_meta = idx_metas
                 .iter()
-                .find(|idx| idx.name == index_name)
+                .find(|idx| idx.metadata.name == index_name)
                 .ok_or_else(|| {
                     PyValueError::new_err(format!("Index \"{}\" not found", index_name))
                 })?;
 
+            let idx_meta = &idx_meta.metadata;
             if idx_meta.fields.is_empty() {
                 return Err(PyValueError::new_err("Index has no fields"));
             }
@@ -4213,12 +4214,27 @@ impl Dataset {
     #[pyo3(signature=())]
     fn describe_indices(&self, py: Python<'_>) -> PyResult<Vec<PyIndexDescription>> {
         let new_self = self.ds.as_ref().clone();
-        let indices = rt()
-            .block_on(Some(py), new_self.describe_indices(None))?
+        let (indices, entries) = rt()
+            .block_on(Some(py), async {
+                Ok::<_, lance::Error>((
+                    new_self.describe_indices(None).await?,
+                    new_self.load_indices().await?,
+                ))
+            })?
             .infer_error()?;
+        let coverage_by_uuid = entries
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .derived_coverage
+                    .fragment_bitmap()
+                    .as_ref()
+                    .map(|bitmap| (entry.metadata.uuid, bitmap))
+            })
+            .collect();
         Ok(indices
             .into_iter()
-            .map(|desc| PyIndexDescription::new(desc.as_ref(), self.ds.as_ref()))
+            .map(|desc| PyIndexDescription::new(desc.as_ref(), self.ds.as_ref(), &coverage_by_uuid))
             .collect())
     }
 

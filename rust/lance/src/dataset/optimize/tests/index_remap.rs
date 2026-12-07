@@ -38,7 +38,7 @@ async fn compaction_propagates_index_open_error(#[case] fail_after_planning: boo
     };
     assert_eq!(
         index.fragment_bitmap,
-        Some(RoaringBitmap::from_iter([0, 1]))
+        Some(Into::into(RoaringBitmap::from_iter([0, 1])))
     );
 
     let failing = Arc::new(FailingProxyStore::new());
@@ -138,10 +138,11 @@ async fn test_stable_row_indices() {
     async fn index_by_name(dataset: &Dataset) -> HashMap<String, Uuid> {
         let mut by_name = HashMap::new();
         for index in dataset.load_indices().await.unwrap().iter() {
-            if let Some(existing) = by_name.insert(index.name.clone(), index.uuid) {
+            if let Some(existing) = by_name.insert(index.metadata.name.clone(), index.metadata.uuid)
+            {
                 panic!(
                     "index name {:?} is not unique: segments {existing} and {} share it",
-                    index.name, index.uuid
+                    index.metadata.name, index.metadata.uuid
                 );
             }
         }
@@ -196,11 +197,11 @@ async fn test_stable_row_indices() {
         .await
         .unwrap()
         .iter()
-        .find(|index| index.name == "scalar")
+        .find(|index| index.metadata.name == "scalar")
         .unwrap()
         .clone();
     assert_eq!(
-        scalar_index.effective_fragment_bitmap(&live_fragments),
+        scalar_index.derived_coverage.fragment_bitmap().clone(),
         Some(live_fragments)
     );
 
@@ -282,10 +283,10 @@ async fn test_addr_domain_index_after_compaction_with_stable_row_ids(
         .await
         .unwrap()
         .iter()
-        .find(|index| index.name == "addr_idx")
+        .find(|index| index.metadata.name == "addr_idx")
         .expect("index must survive compaction")
         .clone();
-    let covered = index.effective_fragment_bitmap(&live_fragments);
+    let covered = index.derived_coverage.fragment_bitmap().clone();
     if defer_index_remap || index_type == IndexType::Fm {
         // Deferred indices translate on read; eager FM remaps the stored addresses.
         assert_eq!(covered, Some(live_fragments));
@@ -380,13 +381,16 @@ async fn test_remap_index_after_compaction() {
     else {
         panic!("Fragment reuse index must be available");
     };
-    let frag_reuse_details = load_frag_reuse_index_details(&dataset, &frag_reuse_index_meta)
-        .await
-        .unwrap();
-    let frag_reuse_index =
-        open_frag_reuse_index(frag_reuse_index_meta.uuid, frag_reuse_details.as_ref())
+    let frag_reuse_details =
+        load_frag_reuse_index_details(&dataset, &frag_reuse_index_meta.metadata)
             .await
             .unwrap();
+    let frag_reuse_index = open_frag_reuse_index(
+        frag_reuse_index_meta.metadata.uuid,
+        frag_reuse_details.as_ref(),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(frag_reuse_index.details.versions.len(), plan.tasks().len());
 
@@ -400,7 +404,11 @@ async fn test_remap_index_after_compaction() {
         panic!("scalar index must be available");
     };
     assert_eq!(
-        scalar_index_before_remap.fragment_bitmap.unwrap(),
+        scalar_index_before_remap
+            .derived_coverage
+            .fragment_bitmap()
+            .clone()
+            .unwrap(),
         all_fragment_bitmap
     );
 
@@ -420,10 +428,10 @@ async fn test_remap_index_after_compaction() {
     let Some(remapped_scalar_index) = indices.into_iter().find(|idx| idx.name == "scalar") else {
         panic!("scalar index must be available");
     };
-    assert_ne!(remapped_scalar_index.uuid, scalar_index.uuid);
+    assert_ne!(remapped_scalar_index.uuid, scalar_index.metadata.uuid);
     assert_eq!(
         remapped_scalar_index.fragment_bitmap.unwrap(),
-        all_fragment_bitmap
+        (all_fragment_bitmap).into()
     );
 }
 #[tokio::test]
@@ -471,7 +479,7 @@ async fn test_read_bitmap_index_with_defer_index_remap() {
     let indices = dataset.load_indices().await.unwrap();
     let original_index = indices
         .iter()
-        .find(|idx| idx.name == "category_idx")
+        .find(|idx| idx.metadata.name == "category_idx")
         .unwrap();
 
     // Run compaction with deferred index remapping
@@ -489,7 +497,7 @@ async fn test_read_bitmap_index_with_defer_index_remap() {
     let Some(current_index) = dataset.load_index_by_name("category_idx").await.unwrap() else {
         panic!("category index must be available");
     };
-    assert_eq!(current_index.uuid, original_index.uuid);
+    assert_eq!(current_index.metadata.uuid, original_index.metadata.uuid);
 
     // Verify that scans still work correctly and return the same counts
     assert_eq!(
@@ -608,7 +616,7 @@ async fn test_eager_compaction_remaps_btree_and_drops_zonemap_coverage_together(
     let id_idx_after = dataset.load_indices_by_name("id_idx").await.unwrap();
     assert_eq!(id_idx_after.len(), 1);
     assert_ne!(
-        id_idx_before[0].uuid, id_idx_after[0].uuid,
+        id_idx_before[0].metadata.uuid, id_idx_after[0].metadata.uuid,
         "the BTree must be remapped onto the rewritten fragments"
     );
     assert!(
@@ -697,7 +705,15 @@ async fn test_read_address_index_with_defer_index_remap(
     assert_index_answers(&dataset, &address_index.cases(false)).await;
 
     let merged = dataset
-        .merge_existing_index_segments(dataset.load_indices_by_name("addr_idx").await.unwrap())
+        .merge_existing_index_segments(
+            dataset
+                .load_indices_by_name("addr_idx")
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.metadata)
+                .collect(),
+        )
         .await
         .unwrap();
     dataset
@@ -812,7 +828,7 @@ async fn test_read_fm_index_with_defer_index_remap(#[values(false, true)] has_de
         .await
         .unwrap()
         .expect("deferred compaction must record a fragment reuse index");
-    assert_eq!(fri.index_version, 0);
+    assert_eq!(fri.metadata.index_version, 0);
     assert_index_answers(&dataset, &cases).await;
 
     let reopened = Dataset::open(dir.as_str()).await.unwrap();
@@ -859,7 +875,10 @@ async fn test_read_btree_index_with_defer_index_remap() {
         .await
         .unwrap();
     let indices = dataset.load_indices().await.unwrap();
-    let original_index = indices.iter().find(|idx| idx.name == "id_idx").unwrap();
+    let original_index = indices
+        .iter()
+        .find(|idx| idx.metadata.name == "id_idx")
+        .unwrap();
 
     // Run compaction with deferred index remapping
     let options = CompactionOptions {
@@ -876,7 +895,7 @@ async fn test_read_btree_index_with_defer_index_remap() {
     let Some(current_index) = dataset.load_index_by_name("id_idx").await.unwrap() else {
         panic!("id index must be available");
     };
-    assert_eq!(current_index.uuid, original_index.uuid);
+    assert_eq!(current_index.metadata.uuid, original_index.metadata.uuid);
 
     // Verify that scans still work correctly and return the same counts
     assert_eq!(
@@ -1028,6 +1047,7 @@ async fn test_inverted_index_remap_after_compaction(#[case] index_remap_mode: In
         .await
         .unwrap()
         .unwrap()
+        .metadata
         .uuid;
 
     // Sample a few words from a real document to drive full-text searches.
@@ -1092,6 +1112,7 @@ async fn test_inverted_index_remap_after_compaction(#[case] index_remap_mode: In
             .await
             .unwrap()
             .unwrap()
+            .metadata
             .uuid,
         original_uuid,
         "inverted index must be physically remapped inline (mode {index_remap_mode:?})"
@@ -1177,7 +1198,10 @@ async fn test_read_inverted_index_with_defer_index_remap() {
         .await
         .unwrap();
     let indices = dataset.load_indices().await.unwrap();
-    let original_index = indices.iter().find(|idx| idx.name == "doc_idx").unwrap();
+    let original_index = indices
+        .iter()
+        .find(|idx| idx.metadata.name == "doc_idx")
+        .unwrap();
 
     // Run compaction with deferred index remapping
     let options = CompactionOptions {
@@ -1194,7 +1218,7 @@ async fn test_read_inverted_index_with_defer_index_remap() {
     let Some(current_index) = dataset.load_index_by_name("doc_idx").await.unwrap() else {
         panic!("doc index must be available");
     };
-    assert_eq!(current_index.uuid, original_index.uuid);
+    assert_eq!(current_index.metadata.uuid, original_index.metadata.uuid);
 
     // Initial scan
     let mut scanner = dataset.scan();
@@ -1444,7 +1468,10 @@ async fn test_read_ngram_index_with_defer_index_remap() {
         .await
         .unwrap();
     let indices = dataset.load_indices().await.unwrap();
-    let original_index = indices.iter().find(|idx| idx.name == "doc_idx").unwrap();
+    let original_index = indices
+        .iter()
+        .find(|idx| idx.metadata.name == "doc_idx")
+        .unwrap();
 
     // Initial scan
     let count1 = dataset
@@ -1475,7 +1502,7 @@ async fn test_read_ngram_index_with_defer_index_remap() {
     let Some(current_index) = dataset.load_index_by_name("doc_idx").await.unwrap() else {
         panic!("doc index must be available");
     };
-    assert_eq!(current_index.uuid, original_index.uuid);
+    assert_eq!(current_index.metadata.uuid, original_index.metadata.uuid);
 
     // Verify that scans still work correctly and return the same counts
     assert_eq!(
@@ -1520,7 +1547,7 @@ async fn test_compaction_preserves_legacy_nullable_label_list_version() {
     let mut dataset = Dataset::open(&dir.path_str()).await.unwrap();
     assert_eq!(dataset.get_fragments().len(), 2);
     let original = dataset.load_indices_by_name("labels_idx").await.unwrap();
-    assert_eq!(original[0].index_version, 0);
+    assert_eq!(original[0].metadata.index_version, 0);
     let predicate = "NOT array_has_any(labels, [1])";
     // Version 0 cannot recover list-level NULLs. Keep its existing reader
     // behavior rather than advertise the current NULL-aware format.
@@ -1530,9 +1557,12 @@ async fn test_compaction_preserves_legacy_nullable_label_list_version() {
         .unwrap();
     assert_eq!(dataset.get_fragments().len(), 1);
     let remapped = dataset.load_indices_by_name("labels_idx").await.unwrap();
-    assert_eq!(remapped[0].index_version, 0);
-    assert_eq!(remapped[0].index_details, original[0].index_details);
-    assert_ne!(remapped[0].uuid, original[0].uuid);
+    assert_eq!(remapped[0].metadata.index_version, 0);
+    assert_eq!(
+        remapped[0].metadata.index_details,
+        original[0].metadata.index_details
+    );
+    assert_ne!(remapped[0].metadata.uuid, original[0].metadata.uuid);
     assert_eq!(
         dataset.count_rows(Some(predicate.into())).await.unwrap(),
         legacy_count
@@ -1591,7 +1621,10 @@ async fn test_read_label_list_index_with_defer_index_remap() {
         .await
         .unwrap();
     let indices = dataset.load_indices().await.unwrap();
-    let original_index = indices.iter().find(|idx| idx.name == "labels_idx").unwrap();
+    let original_index = indices
+        .iter()
+        .find(|idx| idx.metadata.name == "labels_idx")
+        .unwrap();
 
     // Run compaction with deferred index remapping
     let options = CompactionOptions {
@@ -1605,8 +1638,11 @@ async fn test_read_label_list_index_with_defer_index_remap() {
 
     // Verify that the index UUID remains unchanged
     let indices = dataset.load_indices().await.unwrap();
-    let current_index = indices.iter().find(|idx| idx.name == "labels_idx").unwrap();
-    assert_eq!(current_index.uuid, original_index.uuid);
+    let current_index = indices
+        .iter()
+        .find(|idx| idx.metadata.name == "labels_idx")
+        .unwrap();
+    assert_eq!(current_index.metadata.uuid, original_index.metadata.uuid);
 
     // Verify that scans still work correctly and return the same counts
     assert_eq!(
@@ -1686,7 +1722,7 @@ async fn test_bitmap_index_defer_compaction_with_deletions() {
             .await
             .unwrap()
             .iter()
-            .any(|idx| idx.name == FRAG_REUSE_INDEX_NAME),
+            .any(|idx| idx.metadata.name == FRAG_REUSE_INDEX_NAME),
         "deferred compaction must record a frag-reuse index"
     );
 

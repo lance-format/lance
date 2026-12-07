@@ -151,7 +151,14 @@ pub(super) fn empty_fragment_bitmap_has_unknown_coverage(metadata: &IndexMetadat
 }
 
 impl IndexDescriptionImpl {
-    pub(super) async fn try_new(segments: Vec<IndexMetadata>, dataset: &Dataset) -> Result<Self> {
+    pub(super) async fn try_new(
+        entries: Vec<crate::index::IndexEntry>,
+        dataset: &Dataset,
+    ) -> Result<Self> {
+        let (segments, coverages): (Vec<_>, Vec<_>) = entries
+            .into_iter()
+            .map(|entry| (entry.metadata, entry.derived_coverage))
+            .unzip();
         if segments.is_empty() {
             return Err(Error::index("Index metadata is empty".to_string()));
         }
@@ -252,14 +259,15 @@ impl IndexDescriptionImpl {
         let mut indexed_fragment_refs = 0u64;
         let mut missing_fragment_refs = 0u64;
         let mut indexed_fragments = RoaringBitmap::new();
+        let mut stored_fragments = RoaringBitmap::new();
         let mut fragment_bitmap_size_bytes = 0u64;
         let mut fragment_coverage_unknown = false;
         // System-index bitmaps have index-specific meanings (for example,
         // fragment-reuse participation), not data-index coverage.
         let reports_fragment_coverage = !is_system_index(example_metadata);
 
-        for shard in &segments {
-            let Some(fragment_bitmap) = shard.fragment_bitmap.as_ref() else {
+        for (shard, coverage) in segments.iter().zip(&coverages) {
+            let Some(fragment_bitmap) = coverage.fragment_bitmap().as_ref() else {
                 // A system index (e.g. __mem_wal) indexes no fragments, so a
                 // missing bitmap means zero indexed rows. For a data index it
                 // means unknown coverage — reject rather than fabricate a count.
@@ -277,6 +285,9 @@ impl IndexDescriptionImpl {
                     fragment_coverage_unknown = true;
                 }
                 indexed_fragments |= fragment_bitmap;
+                if let Some(stored) = shard.fragment_bitmap.as_deref() {
+                    stored_fragments |= stored;
+                }
                 let serialized_size = shard.fragment_bitmap_serialized_size().ok_or_else(|| {
                     Error::index("Fragment bitmap disappeared while describing index".to_string())
                 })?;
@@ -312,7 +323,7 @@ impl IndexDescriptionImpl {
                 covered_fragment_count: indexed_fragments.intersection_len(&current_fragments),
                 current_fragment_count: current_fragments.len(),
                 missing_fragment_count: current_fragments.difference_len(&indexed_fragments),
-                stale_fragment_count: indexed_fragments.difference_len(&current_fragments),
+                stale_fragment_count: stored_fragments.difference_len(&current_fragments),
                 fragment_bitmap_size_bytes,
             })
         } else {
@@ -580,7 +591,7 @@ pub(super) async fn collect_index_segment_statistics(
         && metadata
             .fragment_bitmap
             .as_ref()
-            .is_some_and(RoaringBitmap::is_empty)
+            .is_some_and(|bitmap| bitmap.is_empty())
     {
         return Ok(IndexSegmentStatistics {
             read_version: ds.manifest.version,

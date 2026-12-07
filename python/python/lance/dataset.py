@@ -527,6 +527,8 @@ class LanceDataset(pa.dataset.Dataset):
         richer per-index information.
 
         Each returned :class:`IndexInformation` describes one index segment.
+        `fragment_ids` contains its stored direct coverage; `derived_fragment_ids`
+        contains its current coverage after fragment reuse and liveness are applied.
         """
         warnings.warn(
             "The 'list_indices' method is deprecated. It may be removed in a future "
@@ -542,6 +544,7 @@ class LanceDataset(pa.dataset.Dataset):
                 "fields": desc.field_names,
                 "version": segment.dataset_version_at_last_update,
                 "fragment_ids": segment.fragment_ids,
+                "derived_fragment_ids": segment.derived_fragment_ids,
                 "base_id": segment.base_id,
             }
             for desc in self.describe_indices()

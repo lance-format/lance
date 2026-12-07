@@ -269,7 +269,7 @@ async fn test_deferred_compaction_recognizes_ambiguous_commit_as_own() {
         .await
         .unwrap()
         .expect("the deferred compaction installs the frag reuse entry");
-    assert_eq!(fri.index_version, 0);
+    assert_eq!(fri.metadata.index_version, 0);
     assert_eq!(dataset.count_rows(None).await.unwrap(), 600);
 
     // The landed manifest references its transaction file; it must not
@@ -680,7 +680,10 @@ async fn test_index_built_before_the_rewrite_publishes_is_retained_and_caught_up
     let watermark = frag_reuse.details.versions[0].dataset_version;
     let second = stored_index(&dataset, "second").await;
     assert!(second.dataset_version < watermark);
-    let coverage = second.fragment_bitmap.as_ref().unwrap();
+    let listed = dataset.load_index_by_name("second").await.unwrap().unwrap();
+    assert_eq!(listed.metadata.fragment_bitmap, second.fragment_bitmap);
+    assert_eq!(listed.metadata.dataset_version, second.dataset_version);
+    let coverage = listed.derived_coverage.fragment_bitmap().as_ref().unwrap();
     for new_frag in frag_reuse.details.versions[0].new_frag_ids() {
         assert!(coverage.contains(new_frag as u32));
     }
@@ -694,7 +697,7 @@ async fn test_index_built_before_the_rewrite_publishes_is_retained_and_caught_up
 
     catch_up_index(&mut dataset, "second", catch_up).await;
     let caught_up = dataset.load_index_by_name("second").await.unwrap().unwrap();
-    assert_ne!(caught_up.uuid, second.uuid);
+    assert_ne!(caught_up.metadata.uuid, second.uuid);
     cleanup_frag_reuse_index(&mut dataset).await.unwrap();
     assert!(frag_reuse_watermarks(&dataset).await.is_empty());
     assert_eq!(rows_found_through_index(&dataset).await, 11);
@@ -779,7 +782,7 @@ async fn test_index_at_the_watermark_boundary(
     if is_at_watermark {
         catch_up_index(&mut dataset, "second", catch_up).await;
         let caught_up = dataset.load_index_by_name("second").await.unwrap().unwrap();
-        assert_ne!(caught_up.uuid, second.uuid);
+        assert_ne!(caught_up.metadata.uuid, second.uuid);
         cleanup_frag_reuse_index(&mut dataset).await.unwrap();
         assert!(frag_reuse_watermarks(&dataset).await.is_empty());
         assert_eq!(rows_found_through_index(&dataset).await, 11);

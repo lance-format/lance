@@ -202,12 +202,13 @@ async fn test_overlay_compaction_reconciles_stale_index(#[case] defer_index_rema
         .await
         .unwrap()
         .iter()
-        .find(|i| i.fields == vec![1])
+        .find(|i| i.metadata.fields == vec![1])
         .expect("val index present")
         .clone();
     assert!(
         val_index_before
-            .fragment_bitmap
+            .derived_coverage
+            .fragment_bitmap()
             .as_ref()
             .unwrap()
             .contains(0)
@@ -226,7 +227,7 @@ async fn test_overlay_compaction_reconciles_stale_index(#[case] defer_index_rema
     let indices = dataset.load_indices().await.unwrap();
     let val_index = indices
         .iter()
-        .find(|i| i.fields == vec![1])
+        .find(|i| i.metadata.fields == vec![1])
         .expect("val index present");
     let compacted_id = dataset
         .get_fragments()
@@ -236,14 +237,20 @@ async fn test_overlay_compaction_reconciles_stale_index(#[case] defer_index_rema
         .unwrap();
     assert!(
         !val_index
-            .fragment_bitmap
+            .derived_coverage
+            .fragment_bitmap()
             .as_ref()
             .unwrap()
             .contains(compacted_id),
         "stale index must drop the compacted fragment from its coverage"
     );
     assert!(
-        !val_index.fragment_bitmap.as_ref().unwrap().contains(0),
+        !val_index
+            .derived_coverage
+            .fragment_bitmap()
+            .as_ref()
+            .unwrap()
+            .contains(0),
         "stale index must drop the source fragment from its coverage"
     );
 

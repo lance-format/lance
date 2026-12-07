@@ -20,7 +20,7 @@ pub(super) async fn open_with_session(uri: &str, session: Session) -> Dataset {
 async fn native_resident_store_is_ready_after_open_and_reconstruction() {
     let dir = TempStrDir::default();
     let (dataset, _) = native_fixture(dir.as_str()).await;
-    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
     let backend = Arc::new(QuickCacheBackend::with_capacity(4 * 1024 * 1024));
     for _ in 0..2 {
         let session =

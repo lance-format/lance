@@ -130,7 +130,7 @@ async fn controlled_native_strategy_preserves_partition_batches(
 ) {
     let dir = TempStrDir::default();
     let (mut dataset, batch) = native_fixture(dir.as_str()).await;
-    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
     if compact {
         dataset.delete("i % 7 = 0").await.unwrap();
         compact_files(
@@ -447,7 +447,7 @@ async fn test_rabit_raw_cache_survives_fragment_reuse(
 ) {
     let dir = TempStrDir::default();
     let (dataset, batch) = native_fixture(dir.as_str()).await;
-    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
     let query = lazy_test_query(batch["vector"].as_fixed_size_list().value(7), 8, 4);
     let session = Session::default()
         .with_index_resident_columns(if resident {
@@ -715,7 +715,7 @@ async fn eager_rq_filtered_scores_follow_stable_ids_after_compaction() {
     );
     let indices = dataset.load_indices().await.unwrap();
     let index = dataset
-        .open_vector_index("vector", &indices[0].uuid, &NoOpMetricsCollector)
+        .open_vector_index("vector", &indices[0].metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
 
@@ -789,7 +789,7 @@ async fn test_native_strategy_scoring_through_fragment_reuse(
     let dir = TempStrDir::default();
     let session = Arc::new(Session::default().with_rabit_scan_factory(Arc::new(factory)));
     let (mut dataset, batch) = native_fixture(dir.as_str()).await;
-    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
     // Search for a deleted row: admitting its stale entry into the heap would
     // both return the wrong address and tighten the pruning threshold.
     let key = batch["vector"].as_fixed_size_list().value(7);
@@ -1096,7 +1096,7 @@ async fn fast_plane_search_matches_native_scores(
 ) {
     let dir = TempStrDir::default();
     let (mut dataset, batch) = native_fixture(dir.as_str()).await;
-    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
     if compact {
         dataset.delete("i % 11 = 0").await.unwrap();
         compact_files(
@@ -1195,7 +1195,7 @@ async fn test_whole_scoring_reuses_selected_prewarm(#[case] layout: RabitCacheLa
     }
     let dir = TempStrDir::default();
     let (dataset, batch) = native_fixture(dir.as_str()).await;
-    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
     let query = lazy_test_query(batch["vector"].as_fixed_size_list().value(0), 8, 4);
     let ordinary = dataset
         .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
@@ -1284,7 +1284,7 @@ async fn test_native_strategy_scoring_preserves_refinement_candidates(
 ) {
     let dir = TempStrDir::default();
     let (dataset, batch) = native_fixture(dir.as_str()).await;
-    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
     let mut query = lazy_test_query(batch["vector"].as_fixed_size_list().value(0), 8, 4);
     query.refine_factor = refine_factor;
     let ordinary = dataset
@@ -1383,7 +1383,7 @@ async fn test_rabit_scan_factory_rebinds_from_current_session(
     let dir = TempStrDir::default();
     let (dataset, batch) = native_fixture(dir.as_str()).await;
     let vectors = batch["vector"].as_fixed_size_list();
-    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
     let query = lazy_test_query(vectors.value(0), 8, 4);
     let truth =
         super::ground_truth(&dataset, "vector", query.key.as_ref(), 8, DistanceType::L2).await;
@@ -1549,7 +1549,7 @@ async fn test_partition_survivors_preserve_native_batches(
             .await
             .unwrap();
     }
-    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
     if compact {
         dataset.delete("i % 17 = 0").await.unwrap();
         compact_files(
@@ -1703,7 +1703,7 @@ async fn portable_state_survives_remapping(#[case] tagged: bool, #[case] seriali
             )))
     };
     let mut dataset = open_with_session(dir.as_str(), make_session(backend)).await;
-    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
     let query = lazy_test_query(batch["vector"].as_fixed_size_list().value(7), 16, 4);
     dataset.delete("i % 17 = 7").await.unwrap();
     // Keep two outputs so the next compaction actually moves their rows.
@@ -1727,12 +1727,15 @@ async fn portable_state_survives_remapping(#[case] tagged: bool, #[case] seriali
         .await
         .unwrap()
         .iter()
-        .find(|meta| meta.uuid == uuid)
+        .find(|meta| meta.metadata.uuid == uuid)
         .unwrap()
         .clone();
-    let store = dataset.object_store_for_index(&index_meta).await.unwrap();
+    let store = dataset
+        .object_store_for_index(&index_meta.metadata)
+        .await
+        .unwrap();
     let index_dir = dataset
-        .indice_files_dir(&index_meta)
+        .indice_files_dir(&index_meta.metadata)
         .unwrap()
         .join(uuid.to_string());
     let index_path = index_dir.join(lance_index::INDEX_FILE_NAME);
@@ -1803,8 +1806,8 @@ async fn portable_state_survives_remapping(#[case] tagged: bool, #[case] seriali
     let mut v0_id = None;
     for (view_id, view) in [&old, &dataset].into_iter().enumerate() {
         let metadata = view.load_indices().await.unwrap();
-        let meta = metadata.iter().find(|m| m.uuid == uuid).unwrap();
-        let mapping = open_row_id_remapping(view, meta, &NoOpMetricsCollector)
+        let meta = metadata.iter().find(|m| m.metadata.uuid == uuid).unwrap();
+        let mapping = open_row_id_remapping(view, &meta.metadata, &NoOpMetricsCollector)
             .await
             .unwrap();
         if view_id == 0 {
@@ -1984,7 +1987,7 @@ async fn portable_state_survives_remapping(#[case] tagged: bool, #[case] seriali
             .unwrap();
         let filter: Arc<dyn PreFilter> = Arc::new(DatasetPreFilter::new_with_filter_future(
             Arc::new(dataset.clone()),
-            std::slice::from_ref(&meta),
+            std::slice::from_ref(&crate::utils::test::index_entry(meta.clone())),
             None,
         ));
         let identity_query = lazy_test_query(query.key.clone(), query.k, 1);

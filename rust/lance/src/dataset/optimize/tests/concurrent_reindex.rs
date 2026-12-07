@@ -172,7 +172,7 @@ async fn assert_covers_all_but_the_fragment_of(uri: &str, id: Option<i32>) {
 async fn coverage(uri: &str, name: &str) -> RoaringBitmap {
     let dataset = open_in_new_session(uri).await;
     let index = dataset.load_index_by_name(name).await.unwrap().unwrap();
-    index.fragment_bitmap.unwrap()
+    index.derived_coverage.fragment_bitmap().clone().unwrap()
 }
 
 /// How many rows hold each `val` among those `filter` selects, through
@@ -676,11 +676,12 @@ async fn test_remap_publication_races_overlay() {
                 // passes this overlay, it must withdraw the fragment.
                 assert!(
                     !index
-                        .fragment_bitmap
+                        .derived_coverage
+                        .fragment_bitmap()
                         .as_ref()
                         .unwrap()
                         .contains(fragment.id as u32)
-                        || index.dataset_version < overlay.committed_version
+                        || index.metadata.dataset_version < overlay.committed_version
                 );
             }
         }

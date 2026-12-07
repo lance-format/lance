@@ -13,7 +13,7 @@ use lance_index::vector::storage::{ResidentAttach, shares_resident_store};
 async fn native_query_views_share_but_exported_partitions_own_resident_rows() {
     let dir = TempStrDir::default();
     let (dataset, _) = native_fixture(dir.as_str()).await;
-    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
     let opened = open_with_session(
         dir.as_str(),
         Session::default().with_index_resident_columns(ResidentColumnsSetting::On),
@@ -64,7 +64,7 @@ async fn hnsw_rabit_partition_row_ids_match_full_export() {
         .create_index(&["vector"], IndexType::IvfHnswRq, None, &params, true)
         .await
         .unwrap();
-    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
     let index = dataset
         .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
         .await

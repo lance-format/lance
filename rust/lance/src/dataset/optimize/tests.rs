@@ -443,7 +443,15 @@ async fn catch_up_index(dataset: &mut Dataset, name: &str, catch_up: CatchUp) {
         }
         CatchUp::MergeSegments => {
             let merged = dataset
-                .merge_existing_index_segments(dataset.load_indices_by_name(name).await.unwrap())
+                .merge_existing_index_segments(
+                    dataset
+                        .load_indices_by_name(name)
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .map(|entry| entry.metadata)
+                        .collect(),
+                )
                 .await
                 .unwrap();
             dataset
@@ -954,7 +962,7 @@ async fn assert_index_serves_every_fragment(uri: &str) {
         .await
         .unwrap()
         .iter()
-        .filter_map(|index| index.fragment_bitmap.clone())
+        .filter_map(|index| index.derived_coverage.fragment_bitmap().clone())
         .fold(RoaringBitmap::new(), |coverage, bitmap| coverage | bitmap);
     for fragment in dataset.get_fragments() {
         assert!(
@@ -1097,7 +1105,7 @@ async fn zonemap_coverage(dataset: &Dataset) -> RoaringBitmap {
         .await
         .unwrap()
         .iter()
-        .filter_map(|idx| idx.fragment_bitmap.clone())
+        .filter_map(|idx| idx.derived_coverage.fragment_bitmap().clone())
         .fold(RoaringBitmap::new(), |mut acc, bm| {
             acc |= bm;
             acc
@@ -1292,7 +1300,7 @@ async fn assert_vector_index_coverage(dataset: &Dataset) {
     let indices = dataset.load_indices_by_name("vec_idx").await.unwrap();
     for metadata in indices {
         let index = dataset
-            .open_vector_index("vec", &metadata.uuid, &NoOpMetricsCollector)
+            .open_vector_index("vec", &metadata.metadata.uuid, &NoOpMetricsCollector)
             .await
             .unwrap();
         for partition in 0..index.ivf_model().num_partitions() {
@@ -1389,6 +1397,7 @@ async fn check_vector_defer_compaction(
         .await
         .unwrap()
         .unwrap()
+        .metadata
         .uuid;
 
     if let Some(pred) = delete_predicate {
@@ -1448,7 +1457,7 @@ async fn check_vector_defer_compaction(
             .await
             .unwrap()
             .iter()
-            .any(|idx| idx.name == FRAG_REUSE_INDEX_NAME),
+            .any(|idx| idx.metadata.name == FRAG_REUSE_INDEX_NAME),
         "deferred compaction must record a frag-reuse index"
     );
     assert_eq!(
@@ -1457,6 +1466,7 @@ async fn check_vector_defer_compaction(
             .await
             .unwrap()
             .unwrap()
+            .metadata
             .uuid,
         original_uuid,
         "index must not be physically remapped yet (FRI window)"
@@ -1533,7 +1543,7 @@ async fn check_vector_remap_and_trim(
         .await
         .unwrap()
         .unwrap();
-    let original_uuid = original.uuid;
+    let original_uuid = original.metadata.uuid;
 
     // Sample queries from stored vectors + capture the pre-compaction answer.
     let mut rows: Vec<Vec<f32>> = Vec::new();
@@ -1581,6 +1591,7 @@ async fn check_vector_remap_and_trim(
             .await
             .unwrap()
             .unwrap()
+            .metadata
             .uuid,
         original_uuid,
         "index must not be physically remapped yet (FRI window)"
@@ -1606,11 +1617,11 @@ async fn check_vector_remap_and_trim(
         .unwrap()
         .unwrap();
     assert_ne!(
-        remapped.uuid, original_uuid,
+        remapped.metadata.uuid, original_uuid,
         "index should have been physically remapped"
     );
     assert_eq!(
-        remapped.index_details, original.index_details,
+        remapped.metadata.index_details, original.metadata.index_details,
         "a remap keeps the index's details"
     );
     if let Some(meta) = dataset
@@ -1618,7 +1629,7 @@ async fn check_vector_remap_and_trim(
         .await
         .unwrap()
     {
-        let versions = load_frag_reuse_index_details(&dataset, &meta)
+        let versions = load_frag_reuse_index_details(&dataset, &meta.metadata)
             .await
             .unwrap()
             .versions

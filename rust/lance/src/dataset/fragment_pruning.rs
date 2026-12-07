@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::index::IndexEntry;
 use arrow_schema::DataType;
 use async_recursion::async_recursion;
 use datafusion::common::DFSchema;
@@ -13,7 +14,6 @@ use lance_datafusion::planner::Planner;
 use lance_file::version::ConcreteFileVersion;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::scalar::expression::{ScalarIndexExpr, ScalarIndexSearch, create_filter_plan};
-use lance_table::format::IndexMetadata;
 use lance_table::format::overlay::staleness::{overlaid_fragments, overlay_affects_index};
 use roaring::RoaringBitmap;
 use tokio::sync::OnceCell;
@@ -76,17 +76,21 @@ impl Dataset {
         self.evaluate_fragment_filter(&expr, &OnceCell::new()).await
     }
 
-    async fn fragment_pruning_index_info(&self) -> Result<(Vec<IndexMetadata>, ScalarIndexInfo)> {
+    async fn fragment_pruning_index_info(&self) -> Result<(Vec<IndexEntry>, ScalarIndexInfo)> {
         let indices = self.load_indices().await?;
         let pruning_indices: Vec<_> = indices
             .iter()
             .filter(|index| {
-                index.fragment_bitmap.is_some()
-                    && index.index_details.as_ref().is_some_and(|details| {
-                        IndexDetails(details.clone())
-                            .get_plugin()
-                            .is_ok_and(|plugin| plugin.supports_fragment_pruning())
-                    })
+                index.derived_coverage.fragment_bitmap().is_some()
+                    && index
+                        .metadata
+                        .index_details
+                        .as_ref()
+                        .is_some_and(|details| {
+                            IndexDetails(details.clone())
+                                .get_plugin()
+                                .is_ok_and(|plugin| plugin.supports_fragment_pruning())
+                        })
             })
             .cloned()
             .collect();
@@ -100,7 +104,7 @@ impl Dataset {
     async fn evaluate_fragment_filter(
         &self,
         expr: &Expr,
-        indices: &OnceCell<(Vec<IndexMetadata>, ScalarIndexInfo)>,
+        indices: &OnceCell<(Vec<IndexEntry>, ScalarIndexInfo)>,
     ) -> Result<RoaringBitmap> {
         let all_fragments = self.fragment_bitmap().as_ref();
         let columns = expr.column_refs();
@@ -157,7 +161,7 @@ impl Dataset {
     async fn evaluate_fragment_query(
         &self,
         query: &ScalarIndexExpr,
-        indices: &[IndexMetadata],
+        indices: &[IndexEntry],
     ) -> Result<RoaringBitmap> {
         Ok(match query {
             ScalarIndexExpr::Query(search) => {
@@ -185,31 +189,37 @@ impl Dataset {
     async fn fragment_candidates_for_search(
         &self,
         search: &ScalarIndexSearch,
-        indices: &[IndexMetadata],
+        indices: &[IndexEntry],
     ) -> Result<RoaringBitmap> {
         let segments: Vec<_> = indices
             .iter()
-            .filter(|index| index.name == search.index_name)
+            .filter(|index| index.metadata.name == search.index_name)
             .collect();
         let all_fragments = self.fragment_bitmap().as_ref();
         let overlaid = overlaid_fragments(self.fragments());
         let mut covered = RoaringBitmap::new();
         let mut hits = RoaringBitmap::new();
         let mut unknown = RoaringBitmap::new();
-        for (segment, coverage) in segments
-            .iter()
-            .zip(resolve_query_segment_coverages(self, &segments).await?)
-        {
+        for (segment, coverage) in segments.iter().zip(
+            resolve_query_segment_coverages(
+                self,
+                &segments
+                    .iter()
+                    .map(|entry| &entry.metadata)
+                    .collect::<Vec<_>>(),
+            )
+            .await?,
+        ) {
             let coverage = coverage & all_fragments;
             let mut fresh_coverage = coverage;
-            let fields = segment.dependency_fields();
+            let fields = segment.metadata.dependency_fields();
             for (&id, fragment) in &overlaid {
                 if fresh_coverage.contains(id)
                     && fragment.overlays.iter().any(|overlay| {
                         overlay_affects_index(
                             overlay,
                             &fields,
-                            segment.dataset_version,
+                            segment.metadata.dataset_version,
                             self.schema(),
                         )
                     })
@@ -222,7 +232,11 @@ impl Dataset {
                 continue;
             }
             let index = self
-                .open_scalar_index(&search.column, &segment.uuid, &NoOpMetricsCollector)
+                .open_scalar_index(
+                    &search.column,
+                    &segment.metadata.uuid,
+                    &NoOpMetricsCollector,
+                )
                 .await?;
             if let Some(matches) = index
                 .candidate_fragment_ids(search.query.as_ref(), &NoOpMetricsCollector)

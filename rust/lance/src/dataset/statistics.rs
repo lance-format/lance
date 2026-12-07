@@ -17,9 +17,11 @@ use lance_index::scalar::zonemap::ZoneMapIndex;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use roaring::RoaringBitmap;
 
-use super::overlay::{collect_overlay_stale_frags, overlaid_fragments};
 use super::{Dataset, fragment::FileFragment, versions};
 use crate::index::{DatasetIndexExt, loading::DatasetIndexInternalExt};
+use lance_table::format::overlay::staleness::{
+    collect_overlay_stale_rows_with_coverage, overlaid_fragments,
+};
 
 /// Statistics about a single field in the dataset
 pub struct FieldStatistics {
@@ -157,10 +159,11 @@ impl<'a> DatasetStatistics<'a> {
                 // A covered index still answers for its keyed column; only
                 // the keyed prefix decides whether this index matches, not
                 // the full `fields` vector including carried columns.
-                idx.keyed_field() == Some(field_id)
+                idx.metadata.keyed_field() == Some(field_id)
             })
             .filter(|idx| {
-                idx.index_details
+                idx.metadata
+                    .index_details
                     .as_ref()
                     .is_some_and(|d| d.type_url.ends_with("ZoneMapIndexDetails"))
             })
@@ -174,7 +177,7 @@ impl<'a> DatasetStatistics<'a> {
         // appended after the index was built). Extra dead fragments are harmless.
         let mut covered = RoaringBitmap::new();
         for idx in &segments {
-            let Some(bitmap) = idx.fragment_bitmap.as_ref() else {
+            let Some(bitmap) = idx.derived_coverage.fragment_bitmap().as_ref() else {
                 return Ok(None);
             };
             covered |= bitmap.clone();
@@ -194,11 +197,20 @@ impl<'a> DatasetStatistics<'a> {
         // reading the overlay, so report "unknown" instead.
         let overlaid = overlaid_fragments(&dataset.manifest.fragments);
         if !overlaid.is_empty() {
-            let mut stale = RoaringBitmap::new();
+            let mut stale = HashMap::new();
             for idx in &segments {
-                collect_overlay_stale_frags(idx, &overlaid, &mut stale, dataset.schema())?;
+                collect_overlay_stale_rows_with_coverage(
+                    &idx.metadata,
+                    idx.derived_coverage.fragment_bitmap().as_ref(),
+                    &overlaid,
+                    &mut stale,
+                    dataset.schema(),
+                )?;
             }
-            if !stale.is_disjoint(dataset.table_state.fragment_bitmap.as_ref()) {
+            if stale
+                .keys()
+                .any(|id| dataset.table_state.fragment_bitmap.contains(*id))
+            {
                 return Ok(None);
             }
         }
@@ -209,7 +221,7 @@ impl<'a> DatasetStatistics<'a> {
         for idx in &segments {
             opened.push(
                 dataset
-                    .open_generic_index(&field_path, &idx.uuid, &NoOpMetricsCollector)
+                    .open_generic_index(&field_path, &idx.metadata.uuid, &NoOpMetricsCollector)
                     .await?,
             );
         }
@@ -256,15 +268,16 @@ impl<'a> DatasetStatistics<'a> {
         let indices = dataset.load_indices().await?;
         let segments: Vec<_> = indices
             .iter()
-            .filter(|idx| idx.name == index_name)
+            .filter(|idx| idx.metadata.name == index_name)
             .filter(|idx| {
-                idx.index_details
+                idx.metadata
+                    .index_details
                     .as_ref()
                     .is_some_and(|details| details.type_url.ends_with("ZoneMapIndexDetails"))
             })
             .collect();
         if segments.is_empty() {
-            if indices.iter().any(|idx| idx.name == index_name) {
+            if indices.iter().any(|idx| idx.metadata.name == index_name) {
                 return Err(Error::invalid_input(format!(
                     "zone_statistics: index '{index_name}' is not a ZoneMap index"
                 )));
@@ -277,20 +290,20 @@ impl<'a> DatasetStatistics<'a> {
         let mut batches = Vec::with_capacity(segments.len());
         let mut rows_per_zone = Vec::with_capacity(segments.len());
         for idx in &segments {
-            let Some(field_id) = idx.keyed_field() else {
+            let Some(field_id) = idx.metadata.keyed_field() else {
                 return Err(Error::invalid_input(format!(
                     "zone_statistics: index '{index_name}' segment {} has no keyed field",
-                    idx.uuid
+                    idx.metadata.uuid
                 )));
             };
             let field_path = dataset.schema().field_path(field_id)?;
             let opened = dataset
-                .open_generic_index(&field_path, &idx.uuid, &NoOpMetricsCollector)
+                .open_generic_index(&field_path, &idx.metadata.uuid, &NoOpMetricsCollector)
                 .await?;
             let Some(zonemap) = opened.as_any().downcast_ref::<ZoneMapIndex>() else {
                 return Err(Error::invalid_input(format!(
                     "zone_statistics: index '{index_name}' segment {} is not a ZoneMapIndex",
-                    idx.uuid
+                    idx.metadata.uuid
                 )));
             };
             rows_per_zone.push(zonemap.rows_per_zone());

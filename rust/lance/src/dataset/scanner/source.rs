@@ -37,7 +37,7 @@ use lance_datafusion::expr::safe_coerce_scalar;
 use lance_index::scalar::expression::ScalarIndexExpr;
 use lance_select::result::IndexExprResultWireFormat;
 use lance_select::{IndexExprResult, RowAddrMask, RowAddrTreeMap};
-use lance_table::format::{Fragment, IndexMetadata};
+use lance_table::format::Fragment;
 use roaring::RoaringBitmap;
 
 use crate::dataset::rowids::{
@@ -940,7 +940,7 @@ impl Scanner {
     /// Resolve stale vector entries within the requested fragment scope.
     pub(super) fn overlay_stale_vector_rows(
         &self,
-        segments: &[IndexMetadata],
+        segments: &[crate::index::IndexEntry],
     ) -> Result<IndexVisibility> {
         let fragments = self
             .fragments

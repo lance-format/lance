@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -180,9 +180,10 @@ async fn do_get_ivf_model(dataset: &Dataset, index_name: &str) -> PyResult<IvfMo
     // Find the index by name
     let idx_meta = idx_metas
         .iter()
-        .find(|idx| idx.name == index_name)
+        .find(|idx| idx.metadata.name == index_name)
         .ok_or_else(|| PyValueError::new_err(format!("Index \"{}\" not found", index_name)))?;
 
+    let idx_meta = &idx_meta.metadata;
     if idx_meta.fields.is_empty() {
         return Err(PyValueError::new_err("Index has no fields"));
     }
@@ -693,8 +694,10 @@ pub struct PyIndexSegmentDescription {
     pub uuid: String,
     /// The dataset version at which the index segment was last updated
     pub dataset_version_at_last_update: u64,
-    /// The fragment ids that are covered by the index segment
+    /// Direct fragment IDs encoded in the segment's files; safe to save and commit again.
     pub fragment_ids: crate::bitmap::PyBitmap,
+    /// Current coverage after applying fragment reuse history and live fragments.
+    pub derived_fragment_ids: Option<crate::bitmap::PyBitmap>,
     /// The version of the index
     pub index_version: i32,
     /// The timestamp when the index segment was created
@@ -711,14 +714,20 @@ pub struct PyIndexSegmentDescription {
 
 impl PyIndexSegmentDescription {
     pub fn from_metadata(segment: &lance_table::format::IndexMetadata) -> Self {
-        let fragment_ids =
-            crate::bitmap::PyBitmap::new(segment.fragment_bitmap.clone().unwrap_or_default());
+        let fragment_ids = crate::bitmap::PyBitmap::new(
+            segment
+                .fragment_bitmap
+                .clone()
+                .unwrap_or_default()
+                .into_bitmap(),
+        );
         let size_bytes = segment.total_size_bytes();
 
         Self {
             uuid: segment.uuid.to_string(),
             dataset_version_at_last_update: segment.dataset_version,
             fragment_ids,
+            derived_fragment_ids: None,
             index_version: segment.index_version,
             created_at: segment.created_at,
             size_bytes,
@@ -767,7 +776,11 @@ pub struct PyIndexDescription {
 }
 
 impl PyIndexDescription {
-    pub fn new(index: &dyn IndexDescription, dataset: &LanceDataset) -> Self {
+    pub fn new(
+        index: &dyn IndexDescription,
+        dataset: &LanceDataset,
+        coverage_by_uuid: &HashMap<uuid::Uuid, &roaring::RoaringBitmap>,
+    ) -> Self {
         let field_names = index
             .field_ids()
             .iter()
@@ -782,7 +795,15 @@ impl PyIndexDescription {
         let segments = index
             .metadata()
             .iter()
-            .map(PyIndexSegmentDescription::from_metadata)
+            .map(|metadata| {
+                let mut segment = PyIndexSegmentDescription::from_metadata(metadata);
+                segment.derived_fragment_ids = coverage_by_uuid
+                    .get(&metadata.uuid)
+                    .copied()
+                    .cloned()
+                    .map(crate::bitmap::PyBitmap::new);
+                segment
+            })
             .collect();
 
         let details = index.details().unwrap_or_else(|_| "{}".to_string());

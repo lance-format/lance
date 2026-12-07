@@ -40,7 +40,8 @@ pub mod vector;
 pub(crate) mod visibility;
 
 pub use crate::index::api::{
-    DatasetIndexExt, IndexSegment, IndexSegmentStatistics, IntoIndexSegment,
+    DatasetIndexExt, DerivedCoverage, IndexEntry, IndexSegment, IndexSegmentStatistics,
+    IntoIndexSegment,
 };
 pub use crate::index::loading::DatasetIndexInternalExt;
 pub use crate::index::prefilter::{FilterLoader, PreFilter};
@@ -49,6 +50,7 @@ pub use create::CreateIndexBuilder;
 pub use lance_index::IndexDescription;
 pub use lance_index::IndexParams;
 pub use lance_index::progress::{IndexBuildProgress, NoopIndexBuildProgress};
+pub use lance_table::format::DirectCoverage;
 pub use scan_statistics::{
     IndexLabelStatistics, IndexNGramStatistics, IndexScanCoverage, IndexScanEntryCount,
     IndexScanEntryUnit, IndexScanFtsStatistics, IndexScanIvfStatistics, IndexScanScalarStatistics,

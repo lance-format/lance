@@ -105,7 +105,10 @@ async fn test_zone_map_seed_harvest_after_repeated_column_replacement(
             .is_some(),
         use_seeds
     );
-    let index_name = dataset.load_indices().await.unwrap()[0].name.clone();
+    let index_name = dataset.load_indices().await.unwrap()[0]
+        .metadata
+        .name
+        .clone();
     if !seed_current_file {
         dataset.drop_index(&index_name).await.unwrap();
     }
@@ -1995,8 +1998,9 @@ async fn test_binary_copy_partial_column_coverage() {
         .await
         .unwrap()
         .iter()
-        .find(|index| index.fields == vec![id])
+        .find(|index| index.metadata.fields == vec![id])
         .unwrap()
+        .metadata
         .name
         .clone();
     dataset.drop_index(&id_index).await.unwrap();
@@ -2324,7 +2328,10 @@ async fn test_zone_seed_flags_follow_explicit_opt_in_and_stay_sticky() {
         .unwrap();
     assert!(seed_flags_set(&cloned), "sticky into a shallow clone");
 
-    let index_name = dataset.load_indices().await.unwrap()[0].name.clone();
+    let index_name = dataset.load_indices().await.unwrap()[0]
+        .metadata
+        .name
+        .clone();
     dataset.drop_index(&index_name).await.unwrap();
     assert!(
         seed_flags_set(&dataset),
@@ -2372,7 +2379,10 @@ async fn test_zone_seed_flags_follow_explicit_opt_in_and_stay_sticky() {
 async fn test_zone_seed_flags_staged_append_committed_after_index_drop() {
     let v0_dir = TempStrDir::default();
     let unflagged = Arc::new(dataset_with_v0_seeded_index(v0_dir.as_str()).await);
-    let index_name = unflagged.load_indices().await.unwrap()[0].name.clone();
+    let index_name = unflagged.load_indices().await.unwrap()[0]
+        .metadata
+        .name
+        .clone();
     let staged = serialized_round_trip(&stage_append(&unflagged, 8..16).await);
     let mut dropped = (*unflagged).clone();
     dropped.drop_index(&index_name).await.unwrap();
@@ -2389,7 +2399,10 @@ async fn test_zone_seed_flags_staged_append_committed_after_index_drop() {
     let flagged_dir = TempStrDir::default();
     let flagged = Arc::new(dataset_with_seeded_index(flagged_dir.as_str()).await);
     assert!(seed_flags_set(&flagged));
-    let index_name = flagged.load_indices().await.unwrap()[0].name.clone();
+    let index_name = flagged.load_indices().await.unwrap()[0]
+        .metadata
+        .name
+        .clone();
     let staged = serialized_round_trip(&stage_append(&flagged, 8..16).await);
     let mut dropped = (*flagged).clone();
     dropped.drop_index(&index_name).await.unwrap();
@@ -2560,7 +2573,10 @@ async fn test_zone_seed_flags_distributed_publication() {
     // keeps its V0 seed and the flag remains clear.
     let v0_dir = TempStrDir::default();
     let unflagged = Arc::new(dataset_with_v0_seeded_index(v0_dir.as_str()).await);
-    let index_name = unflagged.load_indices().await.unwrap()[0].name.clone();
+    let index_name = unflagged.load_indices().await.unwrap()[0]
+        .metadata
+        .name
+        .clone();
     let staged = serialized_round_trip(&stage_append(&unflagged, 8..16).await);
     let mut dropped = (*unflagged).clone();
     dropped.drop_index(&index_name).await.unwrap();
@@ -2626,7 +2642,10 @@ async fn test_zone_seed_flags_execute_batch_mixed_snapshots() {
     activate_v1_seeds(&mut activated).await;
     let activated = Arc::new(activated);
     let staged_v1 = stage_append(&activated, 400..408).await;
-    let index_name = activated.load_indices().await.unwrap()[0].name.clone();
+    let index_name = activated.load_indices().await.unwrap()[0]
+        .metadata
+        .name
+        .clone();
     let mut dropped = (*activated).clone();
     dropped.drop_index(&index_name).await.unwrap();
     assert!(seed_flags_set(&dropped));
@@ -2685,7 +2704,10 @@ async fn test_zone_seed_flags_detached_commit_with_newer_handle() {
     let dir = TempStrDir::default();
     let unflagged = Arc::new(dataset_with_v0_seeded_index(dir.as_str()).await);
     let staged = stage_append(&unflagged, 8..16).await;
-    let index_name = unflagged.load_indices().await.unwrap()[0].name.clone();
+    let index_name = unflagged.load_indices().await.unwrap()[0]
+        .metadata
+        .name
+        .clone();
     let mut dropped = (*unflagged).clone();
     dropped.drop_index(&index_name).await.unwrap();
     assert!(!seed_flags_set(&dropped));
@@ -3972,17 +3994,18 @@ async fn assert_boundary_zone_statistics(
     let indices = dataset.load_indices().await.unwrap();
     let segments: Vec<_> = indices
         .iter()
-        .filter(|index| index.fields == vec![val])
+        .filter(|index| index.metadata.fields == vec![val])
         .collect();
     assert!(!segments.is_empty(), "{context}: no index on val");
 
     let mut batches = Vec::new();
     let mut stored: Vec<BoundaryZone> = Vec::new();
     for segment in segments {
-        let store = LanceIndexStore::from_dataset_for_existing(dataset, segment)
+        let store = LanceIndexStore::from_dataset_for_existing(dataset, &segment.metadata)
             .await
             .unwrap();
-        let version = ZoneMapIndexVersion::from_metadata(segment.index_version as u32).unwrap();
+        let version =
+            ZoneMapIndexVersion::from_metadata(segment.metadata.index_version as u32).unwrap();
         let batch = ZoneMapIndex::load_zone_statistics(&store, version)
             .await
             .unwrap();
@@ -4334,11 +4357,15 @@ async fn test_config_seed_boundary_per_type(
     let indices = dataset.load_indices().await.unwrap();
     let mut batches = Vec::new();
     let mut stored: Vec<TypedZone> = Vec::new();
-    for segment in indices.iter().filter(|index| index.fields == vec![col]) {
-        let store = LanceIndexStore::from_dataset_for_existing(&dataset, segment)
+    for segment in indices
+        .iter()
+        .filter(|index| index.metadata.fields == vec![col])
+    {
+        let store = LanceIndexStore::from_dataset_for_existing(&dataset, &segment.metadata)
             .await
             .unwrap();
-        let version = ZoneMapIndexVersion::from_metadata(segment.index_version as u32).unwrap();
+        let version =
+            ZoneMapIndexVersion::from_metadata(segment.metadata.index_version as u32).unwrap();
         let batch = ZoneMapIndex::load_zone_statistics(&store, version)
             .await
             .unwrap();

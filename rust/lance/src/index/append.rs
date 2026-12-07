@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -31,7 +30,9 @@ use lance_index::{
 };
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_select::{RowAddrTreeMap, RowSetOps};
-use lance_table::format::overlay::staleness::field_affects_index;
+use lance_table::format::overlay::staleness::{
+    collect_overlay_stale_rows_with_coverage, field_affects_index,
+};
 use lance_table::format::{Fragment, IndexMetadata};
 use prost::Message;
 use roaring::RoaringBitmap;
@@ -46,7 +47,7 @@ use super::vector::{LogicalVectorIndex, VectorIndexParams, details, fresh_vector
 use super::{CreateIndexBuilder, loading::DatasetIndexInternalExt};
 use crate::dataset::Dataset;
 use crate::dataset::index::LanceIndexStoreExt;
-use crate::dataset::overlay::{collect_overlay_stale_rows_for_segment, overlaid_fragments};
+use crate::dataset::overlay::overlaid_fragments;
 use crate::dataset::rowids::{load_row_id_sequences, translate_addr_treemap_to_row_ids};
 use crate::index::frag_reuse::{MergeClaim, tagged_merge_claim};
 use crate::index::scalar::segment_merge::open_source;
@@ -79,7 +80,7 @@ impl IndexMergeResults<'_> {
             fields: template.fields.clone(),
             covering_fields: template.covering_fields.clone(),
             dataset_version: self.new_dataset_version,
-            fragment_bitmap: Some(self.new_fragment_bitmap),
+            fragment_bitmap: Some((self.new_fragment_bitmap).into()),
             index_details: Some(Arc::new(self.new_index_details)),
             index_version: self.new_index_version,
             created_at: Some(chrono::Utc::now()),
@@ -222,12 +223,12 @@ pub async fn build_old_data_filter(
     }
 }
 
-/// On a table with a tagged fragment reuse history, the fragments each segment
-/// ANSWERS FOR right now: its coverage as derived by the tagged reader (live
+/// On a table with a fragment reuse history, the fragments each segment
+/// answers for right now: its coverage translated through the history (live
 /// destinations reached through the ledger plus directly covered live
-/// fragments). `None` on every other table.
+/// fragments). `None` on a table without fragment reuse history.
 ///
-/// A tagged segment's stored bitmap is provenance, not coverage: it names the
+/// A segment's stored bitmap is provenance: it names the
 /// fragments the segment was built from, which a rewrite may have retired,
 /// while the segment's addresses are translated to live fragments when it is
 /// opened. Maintenance that reads a segment through the translating loader
@@ -243,7 +244,7 @@ pub async fn build_old_data_filter(
 /// verdict about coverage, and the caller replaces (removes) a segment it reads
 /// as uncovered. Another logical index being unverifiable says nothing about
 /// the segments asked about here.
-pub async fn tagged_segment_coverage(
+pub async fn translated_segment_coverage(
     dataset: &Dataset,
     segments: &[&IndexMetadata],
     staged: Option<&crate::index::frag_reuse::StagedRemappingPlans>,
@@ -251,11 +252,29 @@ pub async fn tagged_segment_coverage(
     use crate::index::frag_reuse::SegmentRemappingPlan;
 
     let stored = crate::index::loading::load_all_indices(dataset).await?;
-    if !stored
+    let Some(history) = stored
         .iter()
-        .any(lance_table::system_index::frag_reuse::metadata::is_tagged)
-    {
+        .find(|entry| entry.name == lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME)
+    else {
         return Ok(None);
+    };
+    if history.index_version == 0 {
+        let reuse = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
+        let mut coverage = HashMap::with_capacity(segments.len());
+        for segment in segments {
+            let mut bitmap = segment.fragment_bitmap.as_deref().cloned().ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "Index '{}' segment {} is missing fragment coverage",
+                    segment.name, segment.uuid
+                ))
+            })?;
+            if let Some(reuse) = &reuse {
+                reuse.remap_fragment_bitmap(&mut bitmap)?;
+            }
+            bitmap &= dataset.table_state.fragment_bitmap.as_ref();
+            coverage.insert(segment.uuid, bitmap);
+        }
+        return Ok(Some(coverage));
     }
     // A segment the reader dropped because its format marker could not be
     // read is absent from the derived listing, and the empty coverage below
@@ -281,7 +300,7 @@ pub async fn tagged_segment_coverage(
                 SegmentRemappingPlan::Identity => segment
                     .fragment_bitmap
                     .as_ref()
-                    .map(|bitmap| bitmap & dataset.table_state.fragment_bitmap.as_ref())
+                    .map(|bitmap| &**(bitmap) & dataset.table_state.fragment_bitmap.as_ref())
                     .unwrap_or_default(),
                 SegmentRemappingPlan::Translate { coverage, .. } => coverage.clone(),
                 SegmentRemappingPlan::MissingCoverage(_) => {
@@ -306,8 +325,8 @@ pub async fn tagged_segment_coverage(
         // fail, the loader reports the precise reason if it is actually opened.
         let bitmap = derived
             .iter()
-            .find(|entry| entry.uuid == segment.uuid)
-            .and_then(|entry| entry.fragment_bitmap.clone())
+            .find(|entry| entry.metadata.uuid == segment.uuid)
+            .and_then(|entry| entry.derived_coverage.fragment_bitmap().clone())
             .unwrap_or_default();
         coverage.insert(segment.uuid, bitmap);
     }
@@ -324,7 +343,11 @@ pub fn split_segment_coverage<'a>(
     let mut effective = RoaringBitmap::new();
     let mut deleted = RoaringBitmap::new();
     for segment in segments {
-        if let Some(eff) = segment.effective_fragment_bitmap(&dataset.table_state.fragment_bitmap) {
+        if let Some(eff) = segment
+            .fragment_bitmap
+            .as_deref()
+            .map(|stored| stored & dataset.table_state.fragment_bitmap.as_ref())
+        {
             effective |= eff;
         }
         if let Some(del) = segment.deleted_fragment_bitmap(&dataset.table_state.fragment_bitmap) {
@@ -374,7 +397,7 @@ pub fn fragment_reuse_affects_segment(
 /// Build one [`OldIndexDataFilter`] per segment and return their effective coverage.
 ///
 /// `staged` carries the plans of segments the manifest does not list (see
-/// [`tagged_segment_coverage`]); committed merges pass `None`.
+/// [`translated_segment_coverage`]); committed merges pass `None`.
 ///
 /// See [`build_old_data_filter`] for the meaning of `address_domain`.
 pub async fn build_per_segment_filters(
@@ -383,7 +406,7 @@ pub async fn build_per_segment_filters(
     staged: Option<&crate::index::frag_reuse::StagedRemappingPlans>,
     address_domain: bool,
 ) -> Result<(RoaringBitmap, Vec<Option<OldIndexDataFilter>>)> {
-    if let Some(coverage) = tagged_segment_coverage(dataset, segments, staged).await? {
+    if let Some(coverage) = translated_segment_coverage(dataset, segments, staged).await? {
         // Translated addresses live in the derived coverage; retired source
         // fragments never appear in them, so there is nothing to remove.
         let mut effective_union = RoaringBitmap::new();
@@ -408,7 +431,9 @@ pub async fn build_per_segment_filters(
         let mut filters = Vec::with_capacity(segments.len());
         for segment in segments {
             let effective = segment
-                .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+                .fragment_bitmap
+                .as_deref()
+                .map(|stored| stored & dataset.table_state.fragment_bitmap.as_ref())
                 .ok_or_else(|| {
                     Error::invalid_input(format!(
                         "CreateIndex: segment {} is missing fragment coverage",
@@ -434,7 +459,9 @@ pub async fn build_per_segment_filters(
             )));
         }
         let effective = segment
-            .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+            .fragment_bitmap
+            .as_deref()
+            .map(|stored| stored & dataset.table_state.fragment_bitmap.as_ref())
             .unwrap_or_default();
         let deleted = segment
             .deleted_fragment_bitmap(&dataset.table_state.fragment_bitmap)
@@ -460,7 +487,7 @@ pub async fn build_per_segment_filters(
 async fn overlay_rescan(
     dataset: &Dataset,
     selected_old_indices: &[&IndexMetadata],
-    tagged_coverage: Option<&HashMap<Uuid, RoaringBitmap>>,
+    translated_coverage: Option<&HashMap<Uuid, RoaringBitmap>>,
     effective_old_frags: &RoaringBitmap,
     unindexed: &[Fragment],
     address_domain: bool,
@@ -469,20 +496,19 @@ async fn overlay_rescan(
     let overlaid = overlaid_fragments(&dataset.manifest.fragments);
     let mut stale_offsets: HashMap<u32, RoaringBitmap> = HashMap::new();
     for segment in selected_old_indices {
-        let mut segment = Cow::Borrowed(*segment);
-        if let Some(coverage) = tagged_coverage {
-            // Tagged bitmaps name retired sources. Match overlays against each
-            // segment's live coverage, retaining its own fields and version gate.
-            let bitmap = coverage.get(&segment.uuid).ok_or_else(|| {
+        let coverage = if let Some(coverage) = translated_coverage {
+            Some(coverage.get(&segment.uuid).ok_or_else(|| {
                 Error::internal(format!(
-                    "tagged coverage missing for segment {}",
+                    "translated coverage missing for segment {}",
                     segment.uuid
                 ))
-            })?;
-            segment.to_mut().fragment_bitmap = Some(bitmap.clone());
-        }
-        collect_overlay_stale_rows_for_segment(
-            segment.as_ref(),
+            })?)
+        } else {
+            segment.fragment_bitmap.as_deref()
+        };
+        collect_overlay_stale_rows_with_coverage(
+            segment,
+            coverage,
             &overlaid,
             &mut stale_offsets,
             dataset.schema(),
@@ -909,7 +935,9 @@ pub fn select_segments_to_merge<'a>(
     let mut selected = Vec::new();
     for (i, idx) in old_indices.iter().enumerate() {
         let covers_deleted = idx
-            .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+            .fragment_bitmap
+            .as_deref()
+            .map(|stored| stored & dataset.table_state.fragment_bitmap.as_ref())
             .is_some_and(|eff| !eff.is_disjoint(&deleted_frags));
         if i >= tail_start || covers_deleted {
             selected.push(*idx);
@@ -1073,12 +1101,12 @@ async fn merge_scalar_indices<'a>(
     let update_criteria = reference_index.update_criteria();
 
     // Effective = bitmap ∩ live fragments; deleted = bitmap \ live fragments.
-    // On a tagged table the selected segments' old data is instead the coverage
-    // the tagged reader derives for them (translated, live), and retired source
+    // With fragment reuse the selected segments' old data is the coverage
+    // the translating reader derives for them (translated, live), and retired source
     // fragments are not something to remove from translated addresses.
-    let tagged_coverage =
-        tagged_segment_coverage(dataset.as_ref(), &selected_old_indices, None).await?;
-    let (effective_old_frags, deleted_old_frags) = match &tagged_coverage {
+    let translated_coverage =
+        translated_segment_coverage(dataset.as_ref(), &selected_old_indices, None).await?;
+    let (effective_old_frags, deleted_old_frags) = match &translated_coverage {
         Some(coverage) => (
             selected_old_indices
                 .iter()
@@ -1119,7 +1147,7 @@ async fn merge_scalar_indices<'a>(
         overlay_rescan(
             dataset.as_ref(),
             &selected_old_indices,
-            tagged_coverage.as_ref(),
+            translated_coverage.as_ref(),
             &effective_old_frags,
             unindexed,
             address_domain,
@@ -1156,10 +1184,10 @@ async fn merge_scalar_indices<'a>(
             .iter()
             .any(|segment| migrated_to_row_addrs(segment) && !segment.results_are_row_addrs());
 
-    // Leave tagged and pending-remap maintenance on the existing update/rebuild path.
+    // Leave translating and pending-remap maintenance on the existing update/rebuild path.
     let zonemap_merges_by_zones = index_type == IndexType::ZoneMap
         && !is_remappable
-        && tagged_coverage.is_none()
+        && translated_coverage.is_none()
         && !effective_old_frags.is_empty()
         && selected_old_indices
             .iter()
@@ -1205,7 +1233,7 @@ async fn merge_scalar_indices<'a>(
     let is_bloomfilter_mergeable = if index_type == IndexType::BloomFilter
         && selected_old_indices.len() >= 2
         && !is_remappable
-        && tagged_coverage.is_none()
+        && translated_coverage.is_none()
         && selected_old_indices
             .iter()
             .all(|segment| segment.fragment_bitmap.is_some())
@@ -1275,13 +1303,13 @@ async fn merge_scalar_indices<'a>(
         // keyed by the fragments they were built on, retired sources
         // included, so on a tagged history the bitmap stays that provenance
         // and keeps the transitions those zones need retained.
-        if tagged_coverage.is_some()
+        if translated_coverage.is_some()
             && matches!(index_type, IndexType::ZoneMap | IndexType::BloomFilter)
         {
             frag_bitmap = base_unindexed_bitmap.clone();
             for index in &selected_old_indices {
                 if let Some(stored) = &index.fragment_bitmap {
-                    frag_bitmap |= stored;
+                    frag_bitmap |= &**stored;
                 }
             }
         }
@@ -1593,7 +1621,7 @@ pub fn is_definition_only_segment(metadata: &IndexMetadata) -> bool {
     let covers_nothing = metadata
         .fragment_bitmap
         .as_ref()
-        .is_some_and(RoaringBitmap::is_empty);
+        .is_some_and(|bitmap| bitmap.is_empty());
     no_files_recorded && covers_nothing
 }
 
@@ -1679,7 +1707,7 @@ fn fresh_vector_segment_result<'a>(
         return Ok(IndexMergeResults {
             new_uuid: segment.uuid,
             removed_indices,
-            new_fragment_bitmap: fragment_bitmap,
+            new_fragment_bitmap: fragment_bitmap.into_bitmap(),
             new_dataset_version: segment.dataset_version,
             new_index_version: segment.index_version,
             new_index_details: segment
@@ -1694,7 +1722,7 @@ fn fresh_vector_segment_result<'a>(
             files: Vec::new(),
         });
     }
-    if fragment_bitmap != *expected_fragment_bitmap {
+    if fragment_bitmap != expected_fragment_bitmap.clone().into() {
         return Err(Error::index(format!(
             "Optimize vector index: newly built segment covers fragments {:?}, expected {:?}",
             fragment_bitmap, expected_fragment_bitmap
@@ -1710,7 +1738,7 @@ fn fresh_vector_segment_result<'a>(
     Ok(IndexMergeResults {
         new_uuid: segment.uuid,
         removed_indices,
-        new_fragment_bitmap: fragment_bitmap,
+        new_fragment_bitmap: fragment_bitmap.into_bitmap(),
         new_dataset_version: segment.dataset_version,
         new_index_version: segment.index_version,
         new_index_details: index_details.as_ref().clone(),
@@ -1835,26 +1863,28 @@ pub async fn append_vector_segment<'a>(
 /// live coverage. A segment the reader excludes (derived coverage empty) is
 /// the dormant one.
 ///
-/// `tagged_coverage` is [`tagged_segment_coverage`] of `segments`.
+/// `translated_coverage` is [`translated_segment_coverage`] of `segments`.
 pub fn partition_dormant_vector_segments<'a>(
     dataset: &Dataset,
     segments: &[&'a IndexMetadata],
-    tagged_coverage: Option<&HashMap<Uuid, RoaringBitmap>>,
+    translated_coverage: Option<&HashMap<Uuid, RoaringBitmap>>,
 ) -> (Vec<&'a IndexMetadata>, Vec<&'a IndexMetadata>) {
     segments.iter().copied().partition(|idx| {
-        let has_stored_rows = match tagged_coverage {
+        let has_stored_rows = match translated_coverage {
             Some(_) => !is_definition_only_segment(idx),
             None => idx
                 .fragment_bitmap
                 .as_ref()
                 .is_some_and(|bitmap| !bitmap.is_empty()),
         };
-        let has_live_coverage = match tagged_coverage {
+        let has_live_coverage = match translated_coverage {
             Some(coverage) => coverage
                 .get(&idx.uuid)
                 .is_some_and(|bitmap| !bitmap.is_empty()),
             None => idx
-                .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+                .fragment_bitmap
+                .as_deref()
+                .map(|stored| stored & dataset.table_state.fragment_bitmap.as_ref())
                 .is_none_or(|bitmap| !bitmap.is_empty()),
         };
         !has_stored_rows || has_live_coverage
@@ -1902,12 +1932,12 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
 
     let (new_uuid, removed_indices, new_fragment_bitmap, created_index, new_dataset_version) =
         if first_is_vector_index {
-            let tagged_coverage =
-                tagged_segment_coverage(dataset.as_ref(), old_indices, None).await?;
+            let translated_coverage =
+                translated_segment_coverage(dataset.as_ref(), old_indices, None).await?;
             let (live_segments, dormant_segments) = partition_dormant_vector_segments(
                 dataset.as_ref(),
                 old_indices,
-                tagged_coverage.as_ref(),
+                translated_coverage.as_ref(),
             );
             if !dormant_segments.is_empty() && !live_segments.is_empty() && !options.retrain {
                 // Optimize the live segments as usual; the dormant segments
@@ -2120,17 +2150,24 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                     return Ok(None);
                 }
 
-                // The rebalanced file was read through the translating
-                // loader, so on a tagged table it holds live addresses under
-                // the segment's stored provenance: publish that provenance,
-                // as a merge does, not stored ∩ live, which is empty for
-                // retired sources and would turn indexed rows into scans.
-                let new_fragment_bitmap = if tagged_coverage.is_some() {
-                    removed_segment.fragment_bitmap.clone().unwrap_or_default()
+                // Rebalancing materializes the translated addresses, so its
+                // direct coverage is the live coverage of the source.
+                let new_fragment_bitmap = if let Some(coverage) = &translated_coverage {
+                    coverage
+                        .get(&removed_segment.uuid)
+                        .cloned()
+                        .unwrap_or_default()
                 } else {
                     removed_segment
-                        .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
-                        .or_else(|| removed_segment.fragment_bitmap.clone())
+                        .fragment_bitmap
+                        .as_deref()
+                        .map(|stored| stored & dataset.table_state.fragment_bitmap.as_ref())
+                        .or_else(|| {
+                            removed_segment
+                                .fragment_bitmap
+                                .clone()
+                                .map(|coverage| coverage.into_bitmap())
+                        })
                         .unwrap_or_default()
                 };
 
@@ -2209,17 +2246,25 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                         )
                     })?;
                 for removed in &removed_indices {
+                    if let Some(coverage) = &translated_coverage {
+                        frag_bitmap |= coverage.get(&removed.uuid).ok_or_else(|| {
+                            Error::internal(format!(
+                                "Missing translated coverage for vector segment {}",
+                                removed.uuid
+                            ))
+                        })?;
+                        continue;
+                    }
                     let stored = removed.fragment_bitmap.as_ref().ok_or_else(|| {
                         Error::index(format!(
                             "Vector index merge: segment {} is missing fragment coverage",
                             removed.uuid
                         ))
                     })?;
-                    frag_bitmap |= stored;
+                    frag_bitmap |= &**stored;
                 }
-                // Tagged histories need the source IDs for translation. Legacy IVF_PQ
-                // copies retired row addresses, so its bitmap must still reserve those IDs.
-                if tagged_coverage.is_none() && !reference_index.as_any().is::<IVFIndex>() {
+                // Without a remap, legacy IVF_PQ copies retired addresses too.
+                if translated_coverage.is_none() && !reference_index.as_any().is::<IVFIndex>() {
                     frag_bitmap &= dataset.table_state.fragment_bitmap.as_ref();
                 }
                 let index_details = removed_indices
@@ -2521,23 +2566,22 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                     // and the merged segment commits the admitted live claim,
                     // exactly as the scalar merge does; stored ∩ live would
                     // be empty for retired sources and drop indexed rows.
-                    let tagged_coverage =
-                        tagged_segment_coverage(dataset.as_ref(), &selected_old_indices, None)
+                    let translated_coverage =
+                        translated_segment_coverage(dataset.as_ref(), &selected_old_indices, None)
                             .await?;
                     if let Some(claim) = &live_claim {
                         frag_bitmap |= claim;
                     }
                     for idx in &selected_old_indices {
-                        let effective_old_frags = match &tagged_coverage {
+                        let effective_old_frags = match &translated_coverage {
                             Some(coverage) => coverage.get(&idx.uuid).cloned().unwrap_or_default(),
-                            None => {
-                                let effective = idx
-                                    .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
-                                    .unwrap_or_default();
-                                frag_bitmap |= &effective;
-                                effective
-                            }
+                            None => idx
+                                .fragment_bitmap
+                                .as_deref()
+                                .map(|stored| stored & dataset.table_state.fragment_bitmap.as_ref())
+                                .unwrap_or_default(),
                         };
+                        frag_bitmap |= &effective_old_frags;
                         let filter = build_old_data_filter(
                             dataset.as_ref(),
                             &effective_old_frags,
@@ -2723,7 +2767,7 @@ mod tests {
             fields: vec![0],
             covering_fields: vec![],
             dataset_version: 5,
-            fragment_bitmap: Some(RoaringBitmap::from_iter([1u32])),
+            fragment_bitmap: Some((RoaringBitmap::from_iter([1u32])).into()),
             index_details: None,
             index_version: 0,
             created_at: None,
@@ -2762,7 +2806,7 @@ mod tests {
 
         let rebuilt_segment = IndexMetadata {
             dataset_version: 6,
-            fragment_bitmap: Some(RoaringBitmap::from_iter([2u32])),
+            fragment_bitmap: Some((RoaringBitmap::from_iter([2u32])).into()),
             ..segment
         };
         assert!(!fragment_reuse_affects_segments(
@@ -2921,13 +2965,13 @@ mod tests {
                     .await
                     .unwrap();
             let mut segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
-            segments.push(second);
+            segments.push(crate::utils::test::index_entry(second));
             let old_segment = segments[0].clone();
             let txn = Transaction::new(
                 dataset.manifest.version,
                 Operation::CreateIndex {
-                    new_indices: segments,
-                    removed_indices: vec![old_segment],
+                    new_indices: segments.into_iter().map(|entry| entry.metadata).collect(),
+                    removed_indices: vec![old_segment.metadata],
                 },
                 None,
             );
@@ -2943,13 +2987,16 @@ mod tests {
             let mut segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
             assert_eq!(segments.len(), 2);
             let old_segments = segments.clone();
-            assert_ne!(segments[0].index_version, 0);
-            segments[0].index_version = 0;
+            assert_ne!(segments[0].metadata.index_version, 0);
+            segments[0].metadata.index_version = 0;
             let txn = Transaction::new(
                 dataset.manifest.version,
                 Operation::CreateIndex {
-                    new_indices: segments,
-                    removed_indices: old_segments,
+                    new_indices: segments.into_iter().map(|entry| entry.metadata).collect(),
+                    removed_indices: old_segments
+                        .into_iter()
+                        .map(|entry| entry.metadata)
+                        .collect(),
                 },
                 None,
             );
@@ -3017,11 +3064,15 @@ mod tests {
                 "default optimize must consolidate shared models"
             );
             assert_eq!(
-                segments[0].fragment_bitmap.as_ref().unwrap(),
+                segments[0]
+                    .derived_coverage
+                    .fragment_bitmap()
+                    .as_ref()
+                    .unwrap(),
                 dataset.table_state.fragment_bitmap.as_ref()
             );
             let index = dataset
-                .open_vector_index("vector", &segments[0].uuid, &NoOpMetricsCollector)
+                .open_vector_index("vector", &segments[0].metadata.uuid, &NoOpMetricsCollector)
                 .await
                 .unwrap();
             let mut stored_rows = roaring::RoaringTreemap::new();
@@ -3188,7 +3239,7 @@ mod tests {
             let segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
             assert_eq!(segments.len(), 2, "each append must replace only the tail");
             assert_eq!(
-                segments[0].uuid, first_uuid,
+                segments[0].metadata.uuid, first_uuid,
                 "earlier segments must not change"
             );
             assert!(
@@ -3366,7 +3417,7 @@ mod tests {
         for old in &old_segments {
             let retained = committed
                 .iter()
-                .find(|segment| segment.uuid == old.uuid)
+                .find(|segment| segment.metadata.uuid == old.metadata.uuid)
                 .expect("old physical segment UUID must remain committed");
             assert_eq!(retained, old, "old physical segment metadata changed");
         }
@@ -3376,11 +3427,15 @@ mod tests {
             .find(|segment| {
                 old_segments
                     .iter()
-                    .all(|old_segment| old_segment.uuid != segment.uuid)
+                    .all(|old_segment| old_segment.metadata.uuid != segment.metadata.uuid)
             })
             .expect("one new physical segment must be committed");
         assert_eq!(
-            new_segment.fragment_bitmap.as_ref().unwrap(),
+            new_segment
+                .derived_coverage
+                .fragment_bitmap()
+                .as_ref()
+                .unwrap(),
             &RoaringBitmap::from_iter([appended_fragment_id]),
             "the appended segment must cover only the new fragment"
         );
@@ -3389,7 +3444,7 @@ mod tests {
             .open_logical_vector_index("vector", INDEX_NAME)
             .await
             .unwrap();
-        let latest_old_uuid = old_segments.last().unwrap().uuid;
+        let latest_old_uuid = old_segments.last().unwrap().metadata.uuid;
         let latest_old_centroids = logical_index
             .iter()
             .find(|(metadata, _)| metadata.uuid == latest_old_uuid)
@@ -3401,7 +3456,7 @@ mod tests {
             .to_data();
         let new_centroids = logical_index
             .iter()
-            .find(|(metadata, _)| metadata.uuid == new_segment.uuid)
+            .find(|(metadata, _)| metadata.uuid == new_segment.metadata.uuid)
             .unwrap()
             .1
             .ivf_model()
@@ -3415,7 +3470,7 @@ mod tests {
 
         let mut covered = RoaringBitmap::new();
         for segment in &committed {
-            let segment_coverage = segment.fragment_bitmap.as_ref().unwrap();
+            let segment_coverage = segment.derived_coverage.fragment_bitmap().as_ref().unwrap();
             assert!(
                 covered.is_disjoint(segment_coverage),
                 "physical vector segment coverage must be pairwise disjoint"
@@ -3478,13 +3533,14 @@ mod tests {
         assert!(
             merged_suffix
                 .iter()
-                .any(|segment| segment.uuid == old_segments[0].uuid),
+                .any(|segment| segment.metadata.uuid == old_segments[0].metadata.uuid),
             "the incompatible base segment must remain unchanged"
         );
         assert!(
             merged_suffix
                 .iter()
-                .all(|segment| segment.uuid != latest_old_uuid && segment.uuid != new_segment.uuid),
+                .all(|segment| segment.metadata.uuid != latest_old_uuid
+                    && segment.metadata.uuid != new_segment.metadata.uuid),
             "the compatible suffix segments must be replaced"
         );
 
@@ -3495,7 +3551,11 @@ mod tests {
         let retrained = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
         assert_eq!(retrained.len(), 1);
         assert_eq!(
-            retrained[0].fragment_bitmap.as_ref().unwrap(),
+            retrained[0]
+                .derived_coverage
+                .fragment_bitmap()
+                .as_ref()
+                .unwrap(),
             dataset.table_state.fragment_bitmap.as_ref(),
             "explicit retrain must source-rebuild one segment over all current fragments"
         );
@@ -3669,7 +3729,7 @@ mod tests {
         let mut segments_after = latest.load_indices_by_name(INDEX_NAME).await.unwrap();
         let mut segments_before = segments_before;
         for segment in segments_after.iter_mut().chain(segments_before.iter_mut()) {
-            segment.created_at = None;
+            segment.metadata.created_at = None;
         }
         assert_eq!(
             segments_after, segments_before,
@@ -3727,7 +3787,9 @@ mod tests {
             )
             .await
             .unwrap();
-        let old_uuid = dataset.load_indices_by_name(INDEX_NAME).await.unwrap()[0].uuid;
+        let old_uuid = dataset.load_indices_by_name(INDEX_NAME).await.unwrap()[0]
+            .metadata
+            .uuid;
 
         let (first_append, _) = clustered_vector_batch(
             schema.clone(),
@@ -3767,7 +3829,9 @@ mod tests {
         let committed = latest.load_indices_by_name(INDEX_NAME).await.unwrap();
         assert_eq!(committed.len(), 2);
         assert!(
-            committed.iter().any(|segment| segment.uuid == old_uuid),
+            committed
+                .iter()
+                .any(|segment| segment.metadata.uuid == old_uuid),
             "the successful concurrent optimize must retain the old segment"
         );
         assert_eq!(
@@ -3823,7 +3887,7 @@ mod tests {
         let index = &dataset.load_indices().await.unwrap()[0];
         assert!(
             !dataset
-                .unindexed_fragments(&index.name)
+                .unindexed_fragments(&index.metadata.name)
                 .await
                 .unwrap()
                 .is_empty()
@@ -3852,7 +3916,7 @@ mod tests {
 
         assert!(
             dataset
-                .unindexed_fragments(&index.name)
+                .unindexed_fragments(&index.metadata.name)
                 .await
                 .unwrap()
                 .is_empty()
@@ -3886,7 +3950,7 @@ mod tests {
         let mut num_rows = 0;
         for index in indices.iter() {
             let index = dataset
-                .open_vector_index("vector", &index.uuid, &NoOpMetricsCollector)
+                .open_vector_index("vector", &index.metadata.uuid, &NoOpMetricsCollector)
                 .await
                 .unwrap();
             num_rows += index.num_rows();
@@ -3971,7 +4035,10 @@ mod tests {
         let batches = RecordBatchIterator::new(std::iter::once(Ok(appended_batch)), schema);
         dataset.append(batches, None).await.unwrap();
 
-        let index_name = dataset.load_indices().await.unwrap()[0].name.clone();
+        let index_name = dataset.load_indices().await.unwrap()[0]
+            .metadata
+            .name
+            .clone();
         assert!(
             !dataset
                 .unindexed_fragments(&index_name)
@@ -4228,9 +4295,9 @@ mod tests {
         assert_eq!(stats["num_unindexed_fragments"], 0);
         let appended_segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
         assert!(
-            appended_segments
-                .iter()
-                .all(|segment| segment.index_version == index_params.index_type().version()),
+            appended_segments.iter().all(
+                |segment| segment.metadata.index_version == index_params.index_type().version()
+            ),
             "append must preserve the storage type's index version"
         );
         let logical_index = dataset
@@ -4279,7 +4346,8 @@ mod tests {
 
         for segment in &appended_segments {
             let fragment_bitmap = segment
-                .fragment_bitmap
+                .derived_coverage
+                .fragment_bitmap()
                 .as_ref()
                 .expect("vector segment must record fragment coverage");
             let expected_appended_row = fragment_bitmap.contains(appended_fragment_id);
@@ -4292,7 +4360,7 @@ mod tests {
                 .minimum_nprobes(2)
                 .maximum_nprobes(2)
                 .refine(1)
-                .with_index_segments(vec![segment.uuid])
+                .with_index_segments(vec![segment.metadata.uuid])
                 .unwrap();
             let segment_result = segment_scanner.try_into_batch().await.unwrap();
             assert_eq!(segment_result.num_rows(), 1);
@@ -4301,7 +4369,7 @@ mod tests {
                 id >= INITIAL_ROWS as u32,
                 expected_appended_row,
                 "segment {} returned row {id} outside its fragment coverage {:?}",
-                segment.uuid,
+                segment.metadata.uuid,
                 fragment_bitmap
             );
         }
@@ -4317,12 +4385,16 @@ mod tests {
             "the reference-compatible append segment must merge with its source"
         );
         assert_eq!(
-            merged[0].index_version,
+            merged[0].metadata.index_version,
             index_params.index_type().version(),
             "merge must preserve the storage type's index version"
         );
         assert_eq!(
-            merged[0].fragment_bitmap.as_ref().unwrap(),
+            merged[0]
+                .derived_coverage
+                .fragment_bitmap()
+                .as_ref()
+                .unwrap(),
             dataset.table_state.fragment_bitmap.as_ref(),
             "the compatible merge must preserve exact fragment coverage"
         );
@@ -4369,7 +4441,7 @@ mod tests {
         // Load initial index metadata
         let initial_indices = dataset.load_indices().await.unwrap();
         assert_eq!(initial_indices.len(), 1);
-        let index_name = initial_indices[0].name.clone();
+        let index_name = initial_indices[0].metadata.name.clone();
 
         // Prepare new data for merge insert (updates to existing rows)
         let new_batch = lance_datagen::gen_batch()
@@ -4416,7 +4488,8 @@ mod tests {
             .load_indices_by_name(&index_name)
             .await
             .unwrap();
-        let old_indices_refs: Vec<&IndexMetadata> = old_indices.iter().collect();
+        let old_indices_refs: Vec<&IndexMetadata> =
+            old_indices.iter().map(|entry| &entry.metadata).collect();
 
         let merge_result = merge_indices_with_unindexed_frags(
             updated_dataset.clone(),
@@ -4518,7 +4591,7 @@ mod tests {
             .unwrap();
         assert_eq!(stored.len(), 1);
         assert_eq!(
-            stored[0].fragment_bitmap.as_ref(),
+            stored[0].fragment_bitmap.as_deref(),
             Some(&RoaringBitmap::from_iter([1, 2]))
         );
         let result = dataset
@@ -4560,9 +4633,9 @@ mod tests {
             .unwrap();
         let after = dataset.load_indices_by_name("vector_idx").await.unwrap();
         assert_eq!(after.len(), 1);
-        assert_ne!(after[0].uuid, before[0].uuid);
+        assert_ne!(after[0].metadata.uuid, before[0].metadata.uuid);
         assert_eq!(
-            after[0].fragment_bitmap.as_ref(),
+            after[0].metadata.fragment_bitmap.as_deref(),
             Some(&RoaringBitmap::from_iter([0, 1]))
         );
     }
@@ -4762,10 +4835,13 @@ mod tests {
 
         let indices = dataset.load_indices_by_name("vector_idx").await.unwrap();
         assert_eq!(indices.len(), 2);
-        let subset = vec![&indices[1]];
+        let subset = [&indices[1]];
         let merge_result = merge_indices_with_unindexed_frags(
             Arc::new(dataset),
-            &subset,
+            &subset
+                .iter()
+                .map(|entry| &entry.metadata)
+                .collect::<Vec<_>>(),
             &[],
             &OptimizeOptions::merge(1),
         )
@@ -4900,7 +4976,8 @@ mod tests {
         let mut covered = RoaringBitmap::new();
         for segment in &segments_after {
             let bitmap = segment
-                .fragment_bitmap
+                .derived_coverage
+                .fragment_bitmap()
                 .as_ref()
                 .expect("each segment should carry fragment coverage");
             assert!(
@@ -4995,7 +5072,8 @@ mod tests {
         assert_eq!(committed.len(), 1);
         assert_eq!(
             committed[0]
-                .fragment_bitmap
+                .derived_coverage
+                .fragment_bitmap()
                 .as_ref()
                 .expect("FMIndex segment should carry fragment coverage")
                 .len(),
@@ -5215,7 +5293,7 @@ mod tests {
         // exactly one new segment covering only the newly appended fragments.
         let committed = dataset.load_indices_by_name("id_idx").await.unwrap();
         let committed_uuids: std::collections::HashSet<_> =
-            committed.iter().map(|idx| idx.uuid).collect();
+            committed.iter().map(|idx| idx.metadata.uuid).collect();
         for original in &original_segment_uuids {
             assert!(
                 committed_uuids.contains(original),
@@ -5230,10 +5308,11 @@ mod tests {
         );
         let new_segment = committed
             .iter()
-            .find(|idx| !original_segment_uuids.contains(&idx.uuid))
+            .find(|idx| !original_segment_uuids.contains(&idx.metadata.uuid))
             .expect("append() must add a new delta segment");
         let new_segment_frags: Vec<_> = new_segment
-            .fragment_bitmap
+            .derived_coverage
+            .fragment_bitmap()
             .as_ref()
             .unwrap()
             .iter()
@@ -5364,7 +5443,7 @@ mod tests {
              not left beside it: {committed:?}"
         );
         assert!(
-            committed[0].results_are_row_addrs(),
+            committed[0].metadata.results_are_row_addrs(),
             "the rebuilt segment must be address-domain"
         );
 
@@ -5448,7 +5527,7 @@ mod tests {
             .unwrap();
         let legacy = dataset.load_indices_by_name("body_idx").await.unwrap();
         assert_eq!(legacy.len(), 1);
-        assert!(!legacy[0].results_are_row_addrs());
+        assert!(!legacy[0].metadata.results_are_row_addrs());
 
         // A second fragment, left unindexed, then append-mode optimize: the
         // case that selects zero old segments to merge.
@@ -5478,7 +5557,7 @@ mod tests {
              beside it: {committed:?}"
         );
         assert!(
-            committed[0].results_are_row_addrs(),
+            committed[0].metadata.results_are_row_addrs(),
             "the rebuilt segment must be address-domain"
         );
 
@@ -5507,7 +5586,11 @@ mod tests {
         assert!(dataset.manifest.uses_stable_row_ids());
         let legacy = dataset.load_indices_by_name("value_idx").await.unwrap();
         assert_eq!(legacy.len(), 2);
-        assert!(legacy.iter().all(|index| !index.results_are_row_addrs()));
+        assert!(
+            legacy
+                .iter()
+                .all(|index| !index.metadata.results_are_row_addrs())
+        );
 
         let batch = arrow_array::record_batch!(("value", Int32, [Some(20), None])).unwrap();
         let schema = batch.schema();
@@ -5531,8 +5614,16 @@ mod tests {
             1,
             "the legacy segment outside the merge window must join the rebuild: {committed:?}"
         );
-        assert!(committed[0].results_are_row_addrs());
-        assert_eq!(committed[0].fragment_bitmap.as_ref().unwrap().len(), 3);
+        assert!(committed[0].metadata.results_are_row_addrs());
+        assert_eq!(
+            committed[0]
+                .derived_coverage
+                .fragment_bitmap()
+                .as_ref()
+                .unwrap()
+                .len(),
+            3
+        );
 
         // Check both original fragments and the appended rows, including NULLs.
         for (filter, expected) in [
@@ -5618,7 +5709,7 @@ mod tests {
             .unwrap();
         let legacy = dataset.load_indices_by_name("value_idx").await.unwrap();
         assert_eq!(legacy.len(), 1);
-        assert!(!legacy[0].results_are_row_addrs());
+        assert!(!legacy[0].metadata.results_are_row_addrs());
 
         let appended = RecordBatchIterator::new(vec![Ok(make_batch(4..6))], schema.clone());
         let mut dataset = Dataset::write(
@@ -5936,7 +6027,7 @@ mod tests {
         let original_uuid = {
             let committed = dataset.load_indices_by_name("cat_idx").await.unwrap();
             assert_eq!(committed.len(), 1);
-            committed[0].uuid
+            committed[0].metadata.uuid
         };
 
         // Append a second fragment, leave it unindexed, then optimize with
@@ -5971,15 +6062,18 @@ mod tests {
             "Bitmap optimize append() must add a delta segment, not merge, got {committed:?}"
         );
         assert!(
-            committed.iter().any(|idx| idx.uuid == original_uuid),
+            committed
+                .iter()
+                .any(|idx| idx.metadata.uuid == original_uuid),
             "append() must preserve the pre-existing segment {original_uuid}, got {committed:?}"
         );
         let new_segment = committed
             .iter()
-            .find(|idx| idx.uuid != original_uuid)
+            .find(|idx| idx.metadata.uuid != original_uuid)
             .expect("append() must add a new delta segment");
         let new_segment_frags: std::collections::BTreeSet<u32> = new_segment
-            .fragment_bitmap
+            .derived_coverage
+            .fragment_bitmap()
             .as_ref()
             .expect("delta Bitmap should carry fragment coverage")
             .iter()
@@ -6138,7 +6232,7 @@ mod tests {
             .await
             .unwrap()
             .iter()
-            .filter(|index| index.name == "docs_text")
+            .filter(|index| index.metadata.name == "docs_text")
             .count();
         assert_eq!(segments, 2, "optimization should add one FTS delta segment");
     }
@@ -6591,7 +6685,7 @@ mod tests {
         let segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
         assert_eq!(segments.len(), 1, "merge must leave a single segment");
         let partitions_after = dataset
-            .open_vector_index("vector", &segments[0].uuid, &NoOpMetricsCollector)
+            .open_vector_index("vector", &segments[0].metadata.uuid, &NoOpMetricsCollector)
             .await
             .unwrap()
             .ivf_model()
@@ -6921,7 +7015,11 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let index = dataset
-                .open_scalar_index_for_maintenance("body", &metadata.uuid, &NoOpMetricsCollector)
+                .open_scalar_index_for_maintenance(
+                    "body",
+                    &metadata.metadata.uuid,
+                    &NoOpMetricsCollector,
+                )
                 .await
                 .unwrap();
             assert_eq!(
@@ -7194,7 +7292,7 @@ mod tests {
 
         let before = dataset.load_indices_by_name("id_idx").await.unwrap();
         assert_eq!(before.len(), 1);
-        let original_uuid = before[0].uuid;
+        let original_uuid = before[0].metadata.uuid;
         let original_version = dataset.manifest.version;
 
         // `merge(1)` would historically rebuild the single existing segment
@@ -7208,7 +7306,7 @@ mod tests {
         let after = dataset.load_indices_by_name("id_idx").await.unwrap();
         assert_eq!(after.len(), 1, "no new segment should be produced");
         assert_eq!(
-            after[0].uuid, original_uuid,
+            after[0].metadata.uuid, original_uuid,
             "no-op optimize must not churn the index UUID"
         );
         assert_eq!(
@@ -7223,7 +7321,7 @@ mod tests {
             .await
             .unwrap();
         let after_default = dataset.load_indices_by_name("id_idx").await.unwrap();
-        assert_eq!(after_default[0].uuid, original_uuid);
+        assert_eq!(after_default[0].metadata.uuid, original_uuid);
         assert_eq!(dataset.manifest.version, original_version);
     }
 
@@ -7494,7 +7592,7 @@ mod tests {
         assert_eq!(dataset.get_fragments().len(), 4, "the rewrite is in place");
         let segment = &dataset.load_indices_by_name("value_idx").await.unwrap()[0];
         assert_eq!(
-            segment.fragment_bitmap.as_ref().unwrap(),
+            segment.derived_coverage.fragment_bitmap().as_ref().unwrap(),
             &RoaringBitmap::from_iter([0, 2, 3])
         );
 
@@ -7538,7 +7636,7 @@ mod tests {
                 >> 32) as u32;
             let segment = &dataset.load_indices_by_name("value_idx").await.unwrap()[0];
             assert_eq!(
-                segment.fragment_bitmap.as_ref().unwrap(),
+                segment.derived_coverage.fragment_bitmap().as_ref().unwrap(),
                 &RoaringBitmap::from_iter([0, 2, fragment_3_moved_to])
             );
         }
@@ -7720,7 +7818,7 @@ mod tests {
             .await
             .unwrap()
             .iter()
-            .filter_map(|segment| segment.fragment_bitmap.clone())
+            .filter_map(|segment| segment.derived_coverage.fragment_bitmap().clone())
             .fold(RoaringBitmap::new(), |covered, bitmap| covered | bitmap);
         let files = dataset
             .get_fragments()
@@ -7963,7 +8061,7 @@ mod tests {
             .map(|frag| frag.id() as u32)
             .collect::<RoaringBitmap>();
         assert_eq!(
-            segments[0].fragment_bitmap.as_ref(),
+            segments[0].derived_coverage.fragment_bitmap().as_ref(),
             Some(&expected_coverage),
             "merged bitmap segment must cover every dataset fragment"
         );
@@ -8030,7 +8128,7 @@ mod tests {
             .map(|frag| frag.id() as u32)
             .collect::<RoaringBitmap>();
         assert_eq!(
-            segments[0].fragment_bitmap.as_ref(),
+            segments[0].derived_coverage.fragment_bitmap().as_ref(),
             Some(&expected_coverage)
         );
 
@@ -8294,10 +8392,10 @@ mod tests {
             .await
             .unwrap()
             .iter()
-            .find(|index| index.fields == [c_id])
+            .find(|index| index.metadata.fields == [c_id])
             .unwrap()
             .clone();
-        let seeds = try_harvest_seeds(&dataset, &fragments, &index)
+        let seeds = try_harvest_seeds(&dataset, &fragments, &index.metadata)
             .await
             .unwrap();
         assert!(seeds.is_some(), "the seed in the repacked file is found");

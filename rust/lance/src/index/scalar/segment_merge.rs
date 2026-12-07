@@ -140,7 +140,7 @@ impl<'a> SegmentMerge<'a> {
     pub(in crate::index) fn stored_coverage_union(&self) -> Result<RoaringBitmap> {
         let mut coverage = RoaringBitmap::new();
         for segment in &self.segments {
-            coverage |= segment.fragment_bitmap.as_ref().cloned().ok_or_else(|| {
+            coverage |= &**segment.fragment_bitmap.as_ref().ok_or_else(|| {
                 Error::invalid_input(format!(
                     "CreateIndex: segment {} is missing fragment coverage",
                     segment.uuid
@@ -172,7 +172,7 @@ impl<'a> SegmentMerge<'a> {
             fields: template.fields.clone(),
             covering_fields: template.covering_fields.clone(),
             dataset_version,
-            fragment_bitmap: Some(fragment_bitmap),
+            fragment_bitmap: Some((fragment_bitmap).into()),
             index_details: Some(Arc::new(created_index.index_details)),
             index_version: created_index.index_version as i32,
             created_at: Some(chrono::Utc::now()),
@@ -194,7 +194,9 @@ pub(in crate::index) fn effective_coverage(
         .iter()
         .map(|segment| {
             segment
-                .effective_fragment_bitmap(dataset_fragments)
+                .fragment_bitmap
+                .as_deref()
+                .map(|stored| stored & dataset_fragments)
                 .ok_or_else(|| {
                     Error::invalid_input(format!(
                         "CreateIndex: segment {} is missing fragment coverage",

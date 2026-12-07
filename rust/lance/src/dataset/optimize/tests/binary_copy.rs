@@ -598,10 +598,11 @@ async fn do_binary_copy_preserves_stable_row_ids(version: LanceFileVersion) {
     async fn index_by_name(dataset: &Dataset) -> HashMap<String, Uuid> {
         let mut by_name = HashMap::new();
         for index in dataset.load_indices().await.unwrap().iter() {
-            if let Some(existing) = by_name.insert(index.name.clone(), index.uuid) {
+            if let Some(existing) = by_name.insert(index.metadata.name.clone(), index.metadata.uuid)
+            {
                 panic!(
                     "index name {:?} is not unique: segments {existing} and {} share it",
-                    index.name, index.uuid
+                    index.metadata.name, index.metadata.uuid
                 );
             }
         }
@@ -660,11 +661,15 @@ async fn do_binary_copy_preserves_stable_row_ids(version: LanceFileVersion) {
         .await
         .unwrap()
         .iter()
-        .find(|index| index.name == "scalar")
+        .find(|index| index.metadata.name == "scalar")
         .unwrap()
         .clone();
     assert_eq!(
-        scalar_index.effective_fragment_bitmap(&live_fragments),
+        scalar_index
+            .metadata
+            .fragment_bitmap
+            .as_deref()
+            .map(|stored| stored & &live_fragments),
         Some(live_fragments)
     );
 

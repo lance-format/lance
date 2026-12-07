@@ -182,7 +182,7 @@ pub async fn commit_synthetic_covered_index(
         fields: vec![keyed_id, carried_id],
         covering_fields: vec![carried_id],
         dataset_version: dataset.manifest.version,
-        fragment_bitmap: Some(dataset.table_state.fragment_bitmap.as_ref().clone()),
+        fragment_bitmap: Some((dataset.table_state.fragment_bitmap.as_ref().clone()).into()),
         index_details: None,
         index_version: 0,
         created_at: Some(chrono::Utc::now()),
@@ -238,14 +238,14 @@ pub async fn declare_covering(dataset: &mut Dataset, keyed: &str, carried: &str)
     let current = dataset.load_indices().await.unwrap();
     let plain = current
         .iter()
-        .find(|idx| idx.fields == vec![keyed_id])
+        .find(|idx| idx.metadata.fields == vec![keyed_id])
         .cloned()
         .unwrap_or_else(|| panic!("no index keyed on '{keyed}' to declare covering on"));
 
     let covered = lance_table::format::IndexMetadata {
         fields: vec![keyed_id, carried_id],
         covering_fields: vec![carried_id],
-        ..plain.clone()
+        ..plain.clone().metadata
     };
 
     dataset
@@ -254,7 +254,7 @@ pub async fn declare_covering(dataset: &mut Dataset, keyed: &str, carried: &str)
                 dataset.manifest.version,
                 Operation::CreateIndex {
                     new_indices: vec![covered],
-                    removed_indices: vec![plain],
+                    removed_indices: vec![plain.metadata],
                 },
                 None,
             ),

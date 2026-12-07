@@ -6,6 +6,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::index::IndexEntry;
 use arrow::array::{Float32Builder, Int32Builder, UInt64Builder};
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
@@ -26,7 +27,6 @@ use lance_index::metrics::{IndexTimer, IndexTiming};
 use lance_index::prefilter::PreFilter;
 use lance_index::scalar::minhash_lsh::{MinHashHit, TopHits};
 use lance_index::vector::Query;
-use lance_table::format::IndexMetadata;
 
 use super::super::utils::{PreFilterMasks, PreFilterSource, build_prefilter};
 use super::{
@@ -43,7 +43,7 @@ use crate::{Error, Result};
 /// `query.key` must hold all `query_count` query vectors concatenated.
 pub fn new_knn_batch_exec(
     dataset: Arc<Dataset>,
-    indices: &[IndexMetadata],
+    indices: &[IndexEntry],
     query: &Query,
     query_count: usize,
     prefilter_source: PreFilterSource,
@@ -83,7 +83,7 @@ pub fn new_knn_batch_exec(
 #[derive(Debug)]
 pub struct ANNIvfBatchExec {
     dataset: Arc<Dataset>,
-    indices: Vec<IndexMetadata>,
+    indices: Vec<IndexEntry>,
     /// Vector query whose `key` holds all `query_count` vectors concatenated.
     query: Query,
     query_count: usize,
@@ -95,7 +95,7 @@ pub struct ANNIvfBatchExec {
 impl ANNIvfBatchExec {
     pub fn try_new(
         dataset: Arc<Dataset>,
-        indices: Vec<IndexMetadata>,
+        indices: Vec<IndexEntry>,
         query: Query,
         query_count: usize,
         prefilter_source: PreFilterSource,
@@ -145,7 +145,7 @@ impl ANNIvfBatchExec {
     }
 
     /// Returns a reference to the index metadata.
-    pub fn indices(&self) -> &[IndexMetadata] {
+    pub fn indices(&self) -> &[IndexEntry] {
         &self.indices
     }
 
@@ -279,7 +279,9 @@ impl ExecutionPlan for ANNIvfBatchExec {
 
         // Same per-segment ownership gate as `ANNIvfSubIndexExec`: only restrict
         // when every segment has a fragment_bitmap.
-        let has_segment_bitmaps = indices.iter().all(|idx| idx.fragment_bitmap.is_some());
+        let has_segment_bitmaps = indices
+            .iter()
+            .all(|idx| idx.derived_coverage.fragment_bitmap().is_some());
 
         let result_schema = schema.clone();
         let fut = async move {
@@ -310,14 +312,14 @@ impl ExecutionPlan for ANNIvfBatchExec {
                         IndexTimer::new(&metrics.index_metrics, IndexTiming::IndexOpen);
                     ds.open_vector_index_for_query(
                         &column,
-                        &index_meta.uuid,
+                        &index_meta.metadata.uuid,
                         &metrics.index_metrics,
                     )
                     .await?
                 };
                 check_segment_contract(
                     &mut first_contract,
-                    index_meta.uuid,
+                    index_meta.metadata.uuid,
                     VectorQueryContract::of_index(index.as_ref()),
                 )?;
                 // The scanner's `batch_index_search_supported` gate decides which
@@ -328,7 +330,7 @@ impl ExecutionPlan for ANNIvfBatchExec {
                     return Err(DataFusionError::Internal(format!(
                         "ANNIvfBatchExec reached for index {} that does not support batch \
                          partition search",
-                        index_meta.uuid
+                        index_meta.metadata.uuid
                     )));
                 }
                 // Normalize each query vector independently (cosine only)

@@ -1399,7 +1399,7 @@ mod tests {
         built.unwrap();
         let indices = dataset.load_indices().await.unwrap();
         let index = dataset
-            .open_vector_index("vector", &indices[0].uuid, &NoOpMetricsCollector)
+            .open_vector_index("vector", &indices[0].metadata.uuid, &NoOpMetricsCollector)
             .await
             .unwrap();
         assert_eq!(index.ivf_model().num_partitions(), 3);
@@ -1486,7 +1486,7 @@ mod tests {
             .unwrap();
         let indices = dataset.load_indices().await.unwrap();
         let index = dataset
-            .open_vector_index("vector", &indices[0].uuid, &NoOpMetricsCollector)
+            .open_vector_index("vector", &indices[0].metadata.uuid, &NoOpMetricsCollector)
             .await
             .unwrap();
         for partition in 0..2 {

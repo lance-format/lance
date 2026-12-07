@@ -231,7 +231,7 @@ impl ApplyState<'_> {
             fields: Vec::new(),
             covering_fields: Vec::new(),
             dataset_version: self.current_manifest.version,
-            fragment_bitmap: Some(lineage_fragments(&ledger)),
+            fragment_bitmap: Some((lineage_fragments(&ledger)).into()),
             index_details: Some(Arc::new(prost_types::Any {
                 type_url: DETAILS_TYPE_URL.into(),
                 value: {

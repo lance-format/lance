@@ -133,7 +133,7 @@ pub(in crate::index) async fn segments_hold_rewritten_fragments(
         let mut outside = read_bloomfilter_zone_fragments(&store).await?;
         outside &= &answering;
         if let Some(covered) = &segment.fragment_bitmap {
-            outside -= covered;
+            outside -= &**covered;
         }
         if !outside.is_empty() {
             return Ok(true);

@@ -158,8 +158,9 @@ async fn index_metadata(dataset: &Dataset, column: &str) -> Vec<IndexMetadata> {
         .await
         .unwrap()
         .iter()
-        .filter(|index| index.name == index_name(column))
+        .filter(|index| index.metadata.name == index_name(column))
         .cloned()
+        .map(|entry| entry.metadata)
         .collect()
 }
 
@@ -173,7 +174,7 @@ fn details(segment: &IndexMetadata) -> pbold::ZoneMapIndexDetails {
 }
 
 fn coverage(segment: &IndexMetadata) -> RoaringBitmap {
-    segment.fragment_bitmap.clone().unwrap()
+    segment.fragment_bitmap.clone().unwrap().into_bitmap()
 }
 
 /// Ids matching `filter`, through the index or through a plain scan. With
@@ -1139,8 +1140,9 @@ async fn test_two_zone_maps_on_one_column_share_the_finer_seed() {
             .await
             .unwrap()
             .iter()
-            .filter(|i| i.name == name)
+            .filter(|i| i.metadata.name == name)
             .cloned()
+            .map(|entry| entry.metadata)
             .collect();
         assert_eq!(segments.len(), 1);
         let index = dataset
@@ -1454,7 +1456,7 @@ async fn test_historical_index_without_bitmap_still_collects_seed_positions() {
         covering_fields: vec![],
         name: index_name("val"),
         dataset_version: dataset.version().version,
-        fragment_bitmap: Some(RoaringBitmap::from_iter([0u32])),
+        fragment_bitmap: Some((RoaringBitmap::from_iter([0u32])).into()),
         index_details: Some(Arc::new(legacy_details)),
         index_version: 0,
         created_at: Some(chrono::Utc::now()),

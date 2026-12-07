@@ -7,6 +7,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
+use crate::index::IndexEntry;
 use arrow::array::AsArray;
 use arrow::datatypes::{Float32Type, UInt64Type};
 use arrow_array::{Array, Float32Array, RecordBatch, UInt64Array};
@@ -30,7 +31,6 @@ use lance_core::{
     },
 };
 use lance_select::RowAddrMask;
-use lance_table::format::IndexMetadata;
 use rustc_hash::FxHashSet;
 
 use crate::Dataset;
@@ -171,7 +171,7 @@ impl CompoundQueryExec {
         query: FtsQuery,
         params: FtsSearchParams,
         prefilter_source: PreFilterSource,
-        segments: Vec<IndexMetadata>,
+        segments: Vec<IndexEntry>,
     ) -> Self {
         Self::new_inner(
             dataset,
@@ -323,7 +323,7 @@ impl CompoundQueryExec {
     /// UUID selection; use [`Self::explicit_segment_uuids`] in that case.
     /// An empty resolved selection remains explicit and must not widen to all
     /// committed segments. See [`Self`] for a reconstruction example.
-    pub fn preset_segments(&self) -> Option<&[IndexMetadata]> {
+    pub fn preset_segments(&self) -> Option<&[IndexEntry]> {
         self.segment_selection.preset_segments()
     }
 
@@ -534,7 +534,7 @@ pub struct HybridCompoundQueryExec {
     params: FtsSearchParams,
     column: String,
     index_name: Option<String>,
-    segments: Arc<[IndexMetadata]>,
+    segments: Arc<[IndexEntry]>,
     residual_input: Arc<dyn ExecutionPlan>,
     indexed_input: Option<(Arc<dyn ExecutionPlan>, Arc<MemBM25Scorer>)>,
     properties: Arc<PlanProperties>,
@@ -577,7 +577,7 @@ impl HybridCompoundQueryExec {
         query: FtsQuery,
         params: FtsSearchParams,
         column: String,
-        segments: Vec<IndexMetadata>,
+        segments: Vec<IndexEntry>,
         residual_input: Arc<dyn ExecutionPlan>,
     ) -> Self {
         Self {
@@ -619,7 +619,7 @@ impl HybridCompoundQueryExec {
     /// [`Self::residual_input`], [`Self::indexed_input`] and [`Self::new`], this
     /// lets a caller rebuild the node. The FTS top-k lives in [`Self::params`], not in a
     /// fetch node, so changing it means reconstruction.
-    pub fn segments(&self) -> &[IndexMetadata] {
+    pub fn segments(&self) -> &[IndexEntry] {
         &self.segments
     }
 
@@ -1696,7 +1696,7 @@ impl ExecutionPlan for CompoundQueryExec {
 #[derive(Debug, Clone)]
 struct CompoundColumnSelection {
     column: String,
-    segments: Arc<[IndexMetadata]>,
+    segments: Arc<[IndexEntry]>,
 }
 
 /// One DataFusion boundary around a cross-column posting-backed scorer tree.
@@ -1725,7 +1725,7 @@ impl CrossColumnCompoundQueryExec {
         query: FtsQuery,
         params: FtsSearchParams,
         prefilter_source: PreFilterSource,
-        columns: Vec<(String, Vec<IndexMetadata>)>,
+        columns: Vec<(String, Vec<IndexEntry>)>,
     ) -> Result<Self> {
         if params.limit.is_none() {
             return Err(Error::invalid_input(
@@ -1844,7 +1844,7 @@ impl CrossColumnCompoundQueryExec {
     /// )?.with_external_mask(exec.external_mask().cloned()))
     /// # }
     /// ```
-    pub fn column_segments(&self) -> impl ExactSizeIterator<Item = (&str, &[IndexMetadata])> {
+    pub fn column_segments(&self) -> impl ExactSizeIterator<Item = (&str, &[IndexEntry])> {
         self.columns
             .iter()
             .map(|selection| (selection.column.as_str(), selection.segments.as_ref()))

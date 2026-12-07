@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
+use crate::index::IndexEntry;
 use lance_index::IndexCriteria;
 use lance_index::scalar::inverted::DocumentGranularity;
 use lance_index::scalar::inverted::query::{CombinedFieldsQuery, FtsQuery, fill_fts_query_column};
-use lance_table::format::IndexMetadata;
 use roaring::RoaringBitmap;
 use tokio::sync::OnceCell;
 
@@ -82,7 +82,7 @@ impl Scanner {
         &self,
         column: &str,
         document_granularity: DocumentGranularity,
-    ) -> Result<Option<IndexMetadata>> {
+    ) -> Result<Option<IndexEntry>> {
         if let Some(index) = self.named_fts_index().await? {
             index.validate_target(&self.dataset, column, document_granularity)?;
             return Ok(index.segments.first().cloned());
@@ -101,7 +101,7 @@ impl Scanner {
         &self,
         column: &str,
         document_granularity: DocumentGranularity,
-    ) -> Result<Option<Vec<IndexMetadata>>> {
+    ) -> Result<Option<Vec<IndexEntry>>> {
         if let Some(index) = self.named_fts_index().await? {
             index.validate_target(&self.dataset, column, document_granularity)?;
             return Ok(Some(index.segments.to_vec()));
@@ -123,7 +123,7 @@ impl Scanner {
         Ok(segments
             .iter()
             .try_fold(RoaringBitmap::new(), |mut coverage, segment| {
-                coverage |= segment.fragment_bitmap.as_ref()?;
+                coverage |= segment.derived_coverage.fragment_bitmap().as_ref()?;
                 Some(coverage)
             }))
     }
@@ -167,7 +167,7 @@ impl Scanner {
                 if !index.details.with_position {
                     return Err(Error::invalid_input(format!(
                         "FTS index '{}' has no positions required by the phrase query on column '{column}'",
-                        index.segments[0].name
+                        index.segments[0].metadata.name
                     )));
                 }
                 query.column = Some(index.field.canonical_path.clone());
@@ -205,7 +205,7 @@ impl Scanner {
                 if query.column_names().len() != 1 {
                     return Err(Error::invalid_input(format!(
                         "FTS index '{}' requires one field, but combined_fields targets {} fields",
-                        index.segments[0].name,
+                        index.segments[0].metadata.name,
                         query.column_names().len()
                     )));
                 }

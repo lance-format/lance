@@ -5,6 +5,7 @@
 
 use std::sync::{Arc, OnceLock};
 
+use crate::index::IndexEntry;
 use arrow_schema::SchemaRef;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
@@ -18,7 +19,6 @@ use futures::stream::{self};
 use futures::{FutureExt, StreamExt};
 use lance_core::{Error, Result, utils::tracing::StreamTracingExt};
 use lance_select::RowAddrMask;
-use lance_table::format::IndexMetadata;
 
 use crate::Dataset;
 use crate::io::exec::PreFilterSource;
@@ -209,7 +209,7 @@ impl PhraseQueryExec {
         query: PhraseQuery,
         params: FtsSearchParams,
         prefilter_source: PreFilterSource,
-        segments: Vec<IndexMetadata>,
+        segments: Vec<IndexEntry>,
     ) -> Result<Self> {
         let document_granularity = query.document_granularity.ok_or_else(|| {
             Error::invalid_input("PhraseQuery document granularity must be resolved".to_string())
@@ -229,7 +229,7 @@ impl PhraseQueryExec {
         query: PhraseQuery,
         params: FtsSearchParams,
         prefilter_source: PreFilterSource,
-        segments: Vec<IndexMetadata>,
+        segments: Vec<IndexEntry>,
         document_granularity: DocumentGranularity,
     ) -> Self {
         let schema = fts_schema(document_granularity);
@@ -426,7 +426,7 @@ impl PhraseQueryExec {
         self.external_mask.as_ref()
     }
 
-    pub fn preset_segments(&self) -> Option<&[IndexMetadata]> {
+    pub fn preset_segments(&self) -> Option<&[IndexEntry]> {
         self.segment_selection.preset_segments()
     }
 
@@ -795,10 +795,24 @@ mod tests {
             query.clone(),
             params.clone(),
             PreFilterSource::None,
-            segments.clone(),
+            segments
+                .clone()
+                .into_iter()
+                .map(crate::utils::test::index_entry)
+                .collect(),
         )
         .unwrap();
-        assert_eq!(exact_resolved.preset_segments(), Some(segments.as_slice()));
+        assert_eq!(
+            exact_resolved.preset_segments(),
+            Some(
+                segments
+                    .iter()
+                    .cloned()
+                    .map(crate::utils::test::index_entry)
+                    .collect::<Vec<_>>()
+                    .as_slice()
+            )
+        );
         assert_eq!(
             exact_resolved.explicit_segment_uuids(),
             Some(committed_uuids)
@@ -897,7 +911,7 @@ mod tests {
         assert_eq!(
             resolved
                 .iter()
-                .map(|segment| segment.uuid)
+                .map(|segment| segment.metadata.uuid)
                 .collect::<Vec<_>>(),
             deduplicated_uuids
         );

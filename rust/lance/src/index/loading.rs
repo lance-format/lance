@@ -333,8 +333,8 @@ pub struct ScalarIndexInfo {
     /// because by the time the optimizer needs the bitmap the index name is
     /// already pinned in the parsed leaf.
     indexed_columns: HashMap<String, (DataType, Box<MultiQueryParser>)>,
-    /// `(column, index_name) → fragment_bitmap` taken straight off each
-    /// [`IndexMetadata`] at construction time. Used by the optimizer rule for
+    /// `(column, index_name) → fragment_bitmap` derived for the current
+    /// snapshot at construction time. Used by the optimizer rule for
     /// aggregate pushdown to reason about index coverage synchronously.
     /// Indices that omit `fragment_bitmap` (legacy or unsupported) simply
     /// don't appear here and so report coverage as unknown.
@@ -554,7 +554,7 @@ pub trait DatasetIndexInternalExt: DatasetIndexExt {
     /// Loads scalar-index planning information from an explicitly selected metadata set.
     async fn scalar_index_info_for_segments(
         &self,
-        segments: &[IndexMetadata],
+        segments: &[crate::index::IndexEntry],
     ) -> Result<ScalarIndexInfo>;
 
     /// Return the fragments that are not covered by any of the deltas of the index.
@@ -607,7 +607,7 @@ type IndexedFieldParser = (String, (DataType, Box<dyn ScalarQueryParser>));
 struct PendingQueryParser<'a> {
     field_path: String,
     column_type: DataType,
-    index: &'a IndexMetadata,
+    index: &'a crate::index::IndexEntry,
     index_details: IndexDetails,
     parser: Option<Box<dyn ScalarQueryParser>>,
     /// The domain the details declare, which is free to read. `None` leaves it
@@ -621,18 +621,21 @@ struct PendingQueryParser<'a> {
 fn union_fragment_bitmap(
     fragment_bitmaps: &mut HashMap<(String, String), Option<RoaringBitmap>>,
     field_path: &str,
-    index: &IndexMetadata,
+    index: &crate::index::IndexEntry,
 ) {
     fragment_bitmaps
-        .entry((field_path.to_string(), index.name.clone()))
+        .entry((field_path.to_string(), index.metadata.name.clone()))
         .and_modify(|entry| {
-            if let (Some(acc), Some(seg)) = (entry.as_mut(), index.fragment_bitmap.as_ref()) {
+            if let (Some(acc), Some(seg)) = (
+                entry.as_mut(),
+                index.derived_coverage.fragment_bitmap().as_ref(),
+            ) {
                 *acc |= seg;
             } else {
                 *entry = None;
             }
         })
-        .or_insert_with(|| index.fragment_bitmap.clone());
+        .or_insert_with(|| index.derived_coverage.fragment_bitmap().clone());
 }
 
 /// Resolve the single-key query parsers of one planning call, per index name.
@@ -666,7 +669,7 @@ async fn resolve_query_parsers(
     let mut groups: Vec<Vec<usize>> = Vec::new();
     for (position, pending) in pending.iter().enumerate() {
         let group_id = *group_ids
-            .entry(pending.index.name.as_str())
+            .entry(pending.index.metadata.name.as_str())
             .or_insert_with(|| {
                 groups.push(Vec::new());
                 groups.len() - 1
@@ -701,7 +704,7 @@ async fn resolve_query_parsers(
                 "Not routing queries to index '{}': its segments do not establish one query \
                  domain (value types {:?}). Queries on its columns will fall back to a full \
                  scan.",
-                pending[members[0]].index.name,
+                pending[members[0]].index.metadata.name,
                 declared,
             );
             continue;
@@ -721,7 +724,10 @@ async fn resolve_query_parsers(
             continue;
         };
         if dataset.manifest().uses_stable_row_ids()
-            && pending.index.legacy_json_coverage_requires_verification()
+            && pending
+                .index
+                .metadata
+                .legacy_json_coverage_requires_verification()
         {
             if let Some(filter) = filter
                 && !filter.exists(|expr| {
@@ -733,14 +739,14 @@ async fn resolve_query_parsers(
                 continue;
             }
             let coverage = dataset
-                .verified_legacy_json_query_fragments(pending.index)
+                .verified_legacy_json_query_fragments(&pending.index.metadata)
                 .await
                 .unwrap_or_default();
             if coverage.is_empty() {
                 continue;
             }
             let mut segment = pending.index.clone();
-            segment.fragment_bitmap = Some(coverage);
+            segment.derived_coverage = super::DerivedCoverage::new(Some(coverage));
             union_fragment_bitmap(fragment_bitmaps, &pending.field_path, &segment);
         } else {
             union_fragment_bitmap(fragment_bitmaps, &pending.field_path, pending.index);
@@ -765,8 +771,13 @@ async fn recover_missing_parsers(
         let segment = &pending[position];
         let recovered = match plugin_for(&segment.index_details) {
             Ok(plugin) => {
-                recover_scalar_query_domain(dataset, segment.index, &segment.index_details, plugin)
-                    .await
+                recover_scalar_query_domain(
+                    dataset,
+                    &segment.index.metadata,
+                    &segment.index_details,
+                    plugin,
+                )
+                .await
             }
             Err(error) => Err(error),
         };
@@ -783,7 +794,7 @@ async fn recover_missing_parsers(
                 log::debug!(
                     "No persisted value domain for index '{}' on column '{}'; queries on \
                      this column will fall back to a full scan.",
-                    segment.index.name,
+                    segment.index.metadata.name,
                     segment.field_path,
                 );
             }
@@ -792,7 +803,7 @@ async fn recover_missing_parsers(
                 log::warn!(
                     "Could not read the persisted value domain of index '{}' on column \
                      '{}': {}. Queries on this column will fall back to a full scan.",
-                    segment.index.name,
+                    segment.index.metadata.name,
                     segment.field_path,
                     error,
                 );
@@ -825,7 +836,7 @@ impl Dataset {
     pub(crate) async fn scalar_index_info_for_filter(
         &self,
         expr: &Expr,
-        selected_segments: Option<&[IndexMetadata]>,
+        selected_segments: Option<&[crate::index::IndexEntry]>,
         ignored_names: &HashSet<String>,
         use_scalar_index: bool,
     ) -> Result<ScalarIndexInfo> {
@@ -845,11 +856,16 @@ impl Dataset {
         let json_names: HashSet<_> = indices
             .iter()
             .filter(|index| {
-                index.index_details.as_ref().is_some_and(|details| {
-                    IndexDetailsType::from_url(&details.type_url) == Some(IndexDetailsType::Json)
-                })
+                index
+                    .metadata
+                    .index_details
+                    .as_ref()
+                    .is_some_and(|details| {
+                        IndexDetailsType::from_url(&details.type_url)
+                            == Some(IndexDetailsType::Json)
+                    })
             })
-            .map(|index| &index.name)
+            .map(|index| &index.metadata.name)
             .collect();
         if json_names.is_empty() {
             return self
@@ -863,8 +879,8 @@ impl Dataset {
         let referenced_names = indices
             .iter()
             .filter(|index| {
-                json_names.contains(&index.name)
-                    && index.keyed_fields().iter().any(|field| {
+                json_names.contains(&index.metadata.name)
+                    && index.metadata.keyed_fields().iter().any(|field| {
                         let root = self.schema().field_ancestry_by_id(*field);
                         let path = self.schema().field_path(*field).ok();
                         columns.iter().any(|column| {
@@ -874,7 +890,7 @@ impl Dataset {
                         })
                     })
             })
-            .map(|index| &index.name)
+            .map(|index| &index.metadata.name)
             .collect();
         let mut ignored = ignored_names.clone();
         ignored.extend(
@@ -893,8 +909,10 @@ impl Dataset {
     ) -> Result<ScalarIndexInfo> {
         let indices = self.load_indices().await?;
         if !ignored_index_names.is_empty() && log::log_enabled!(log::Level::Debug) {
-            let available_names: HashSet<&str> =
-                indices.iter().map(|index| index.name.as_str()).collect();
+            let available_names: HashSet<&str> = indices
+                .iter()
+                .map(|index| index.metadata.name.as_str())
+                .collect();
             let mut unmatched_names: Vec<&str> = ignored_index_names
                 .iter()
                 .map(String::as_str)
@@ -912,7 +930,7 @@ impl Dataset {
     #[instrument(level = "trace", skip_all)]
     pub(crate) async fn scalar_index_info_for_segments_ignoring(
         &self,
-        indices: &[IndexMetadata],
+        indices: &[crate::index::IndexEntry],
         ignored_index_names: &HashSet<String>,
     ) -> Result<ScalarIndexInfo> {
         self.scalar_index_info_with_plugins(indices, ignored_index_names, IndexDetails::get_plugin)
@@ -923,7 +941,7 @@ impl Dataset {
     // while keeping the process-wide registry shared across tests.
     pub(crate) async fn scalar_index_info_with_plugins(
         &self,
-        indices: &[IndexMetadata],
+        indices: &[crate::index::IndexEntry],
         ignored_index_names: &HashSet<String>,
         plugin_for: impl Fn(&IndexDetails) -> Result<&dyn ScalarIndexPlugin>,
     ) -> Result<ScalarIndexInfo> {
@@ -933,7 +951,7 @@ impl Dataset {
 
     async fn build_scalar_index_info(
         &self,
-        indices: &[IndexMetadata],
+        indices: &[crate::index::IndexEntry],
         ignored_index_names: &HashSet<String>,
         plugin_for: impl Fn(&IndexDetails) -> Result<&dyn ScalarIndexPlugin>,
         filter: Option<&Expr>,
@@ -956,13 +974,13 @@ impl Dataset {
         // every segment of the name a parser reports and asks all of them.
         let mut pending_parsers = Vec::new();
         for index in indices {
-            if ignored_index_names.contains(&index.name) {
+            if ignored_index_names.contains(&index.metadata.name) {
                 continue;
             }
-            let input_fields = match input_field_ids(index) {
+            let input_fields = match input_field_ids(&index.metadata) {
                 Ok(fields) => fields,
                 Err(error) => {
-                    log::warn!("Skipping index '{}': {error}", index.name);
+                    log::warn!("Skipping index '{}': {error}", index.metadata.name);
                     continue;
                 }
             };
@@ -971,7 +989,7 @@ impl Dataset {
             }
 
             // Check if this is an FTS index by looking at index details
-            let is_fts_index = if let Some(details) = &index.index_details {
+            let is_fts_index = if let Some(details) = &index.metadata.index_details {
                 IndexDetails(details.clone()).supports_fts()
             } else {
                 false
@@ -979,10 +997,14 @@ impl Dataset {
 
             // Only include indices with non-empty fragment bitmaps, except for FTS indices
             // which need to be discoverable even when empty
-            let has_non_empty_bitmap = index.fragment_bitmap.as_ref().is_some_and(|bitmap| {
-                !bitmap.is_empty()
-                    && !(bitmap & self.table_state.fragment_bitmap.as_ref()).is_empty()
-            });
+            let has_non_empty_bitmap = index
+                .derived_coverage
+                .fragment_bitmap()
+                .as_ref()
+                .is_some_and(|bitmap| {
+                    !bitmap.is_empty()
+                        && !((bitmap) & self.table_state.fragment_bitmap.as_ref()).is_empty()
+                });
 
             // Dependencies and carried columns do not add query inputs.
             if input_fields.is_empty() || !(has_non_empty_bitmap || is_fts_index) {
@@ -1016,7 +1038,7 @@ impl Dataset {
             let field_path = keys[0].name().clone();
 
             let mut index_details =
-                IndexDetails(fetch_index_details(self, &field_path, index).await?);
+                IndexDetails(fetch_index_details(self, &field_path, &index.metadata).await?);
             if index_details.is_vector() {
                 continue;
             }
@@ -1030,7 +1052,7 @@ impl Dataset {
                             "Skipping index '{}' on column '{}': a key field was dropped or \
                              changed type since it was built. Queries on this column will \
                              fall back to a full scan; drop and recreate the index.",
-                            index.name,
+                            index.metadata.name,
                             field_path,
                         );
                         continue;
@@ -1039,7 +1061,7 @@ impl Dataset {
                         log::warn!(
                             "Skipping index '{}' on column '{}': {err}. Queries on this column \
                              will fall back to a full scan.",
-                            index.name,
+                            index.metadata.name,
                             field_path,
                         );
                         continue;
@@ -1053,7 +1075,7 @@ impl Dataset {
                     log::warn!(
                         "Skipping index '{}' on column '{}': {}. \
                          Queries on this column will fall back to a full scan.",
-                        index.name,
+                        index.metadata.name,
                         field_path,
                         e
                     );
@@ -1061,19 +1083,20 @@ impl Dataset {
                 }
             };
             if keys.len() > 1 {
-                if !planners.contains_key(&index.name) {
-                    let planner = plugin.new_planner(index.name.clone(), &index_details.0, &keys);
+                if !planners.contains_key(&index.metadata.name) {
+                    let planner =
+                        plugin.new_planner(index.metadata.name.clone(), &index_details.0, &keys);
                     let Some(planner) = planner else {
                         continue;
                     };
-                    planners.insert(index.name.clone(), planner);
+                    planners.insert(index.metadata.name.clone(), planner);
                 }
                 union_fragment_bitmap(&mut fragment_bitmaps, &field_path, index);
             } else {
-                let parser = plugin.new_query_parser(index.name.clone(), &index_details.0);
+                let parser = plugin.new_query_parser(index.metadata.name.clone(), &index_details.0);
                 let domain = plugin.recorded_query_domain(
                     &index_details.0,
-                    u32::try_from(index.index_version).unwrap_or(0),
+                    u32::try_from(index.metadata.index_version).unwrap_or(0),
                 );
                 pending_parsers.push(PendingQueryParser {
                     field_path,
@@ -1142,9 +1165,9 @@ impl Dataset {
             .load_indices()
             .await?
             .iter()
-            .find(|idx| idx.uuid == *uuid)
+            .find(|idx| idx.metadata.uuid == *uuid)
         {
-            return Ok(Some(index.clone()));
+            return Ok(Some(index.clone().metadata));
         }
         if purpose == frag_reuse::OpenPurpose::Query {
             return Ok(None);
@@ -2258,20 +2281,20 @@ impl DatasetIndexInternalExt for Dataset {
         let field_id = self.schema().field_id(column)?;
         if let Some(invalid_metadata) = metadatas
             .iter()
-            .find(|metadata| metadata.fields.first() != Some(&field_id))
+            .find(|metadata| metadata.metadata.fields.first() != Some(&field_id))
         {
             return Err(Error::invalid_input(format!(
                 "Logical vector index '{}' contains segment {} that does not belong to column '{}'",
-                name, invalid_metadata.uuid, column
+                name, invalid_metadata.metadata.uuid, column
             )));
         }
 
         let mut segments = Vec::with_capacity(metadatas.len());
         for metadata in metadatas {
             let index = self
-                .open_vector_index(column, &metadata.uuid, &NoOpMetricsCollector)
+                .open_vector_index(column, &metadata.metadata.uuid, &NoOpMetricsCollector)
                 .await?;
-            segments.push((metadata, index));
+            segments.push((metadata.metadata, index));
         }
 
         LogicalVectorIndex::try_new(name.to_string(), column.to_string(), segments)
@@ -2282,9 +2305,8 @@ impl DatasetIndexInternalExt for Dataset {
         column: &str,
         name: &str,
     ) -> Result<LogicalVectorIndex> {
-        // Every segment of the name the manifest registers, each with the
-        // metadata its open sees: the listed one (derived coverage) for a
-        // listed segment, the stored one for a segment the reader excludes.
+        // Maintenance includes registered segments the query reader excludes,
+        // preserving each segment's stored coverage when opening its files.
         let registered: Vec<Uuid> = load_all_indices(self)
             .await?
             .iter()
@@ -2379,13 +2401,16 @@ impl DatasetIndexInternalExt for Dataset {
         };
 
         let frag_reuse_uuid = frag_reuse_cache_scope(self).await;
-        let cache_key = MemWalCacheKey::new(&mem_wal_meta.uuid, frag_reuse_uuid.as_ref());
+        let cache_key = MemWalCacheKey::new(&mem_wal_meta.metadata.uuid, frag_reuse_uuid.as_ref());
         if let Some(index) = self.index_cache.get_with_key(&cache_key).await {
-            log::debug!("Found MemWAL index in cache uuid: {}", mem_wal_meta.uuid);
+            log::debug!(
+                "Found MemWAL index in cache uuid: {}",
+                mem_wal_meta.metadata.uuid
+            );
             return Ok(Some(index));
         }
 
-        let uuid = mem_wal_meta.uuid;
+        let uuid = mem_wal_meta.metadata.uuid;
 
         let index_meta = self
             .load_index(&uuid)
@@ -2425,7 +2450,7 @@ impl DatasetIndexInternalExt for Dataset {
     #[instrument(level = "trace", skip_all)]
     async fn scalar_index_info_for_segments(
         &self,
-        segments: &[IndexMetadata],
+        segments: &[crate::index::IndexEntry],
     ) -> Result<ScalarIndexInfo> {
         self.scalar_index_info_for_segments_ignoring(segments, &HashSet::new())
             .await
@@ -2437,9 +2462,13 @@ impl DatasetIndexInternalExt for Dataset {
             .await?;
         let mut total_fragment_bitmap = RoaringBitmap::new();
         for idx in indices.iter() {
-            total_fragment_bitmap |= idx.fragment_bitmap.as_ref().ok_or(Error::index(
-                "Please upgrade lance to 0.8+ to use this function".to_string(),
-            ))?;
+            total_fragment_bitmap |=
+                idx.derived_coverage
+                    .fragment_bitmap()
+                    .as_ref()
+                    .ok_or(Error::index(
+                        "Please upgrade lance to 0.8+ to use this function".to_string(),
+                    ))?;
         }
         Ok(self
             .fragments()
@@ -2456,9 +2485,14 @@ impl DatasetIndexInternalExt for Dataset {
         indices
             .iter()
             .map(|index| {
-                let fragment_bitmap = index.fragment_bitmap.as_ref().ok_or(Error::index(
-                    "Please upgrade lance to 0.8+ to use this function".to_string(),
-                ))?;
+                let fragment_bitmap =
+                    index
+                        .derived_coverage
+                        .fragment_bitmap()
+                        .as_ref()
+                        .ok_or(Error::index(
+                            "Please upgrade lance to 0.8+ to use this function".to_string(),
+                        ))?;
                 let mut indexed_frags = Vec::with_capacity(fragment_bitmap.len() as usize);
                 for frag in self.fragments().iter() {
                     if fragment_bitmap.contains(frag.id as u32) {
@@ -2482,7 +2516,7 @@ impl DatasetIndexInternalExt for Dataset {
 
         let source_index = source_indices
             .iter()
-            .min_by_key(|idx| idx.created_at)
+            .min_by_key(|idx| idx.metadata.created_at)
             .ok_or_else(|| {
                 Error::index(format!(
                     "Could not determine oldest index for '{}'",
@@ -2492,7 +2526,7 @@ impl DatasetIndexInternalExt for Dataset {
 
         // Rebuild from the query inputs. The target build records its own field
         // IDs for additional dependencies and does not read carried columns.
-        let keyed_fields = input_field_ids(source_index)?;
+        let keyed_fields = input_field_ids(&source_index.metadata)?;
         let mut field_paths = Vec::with_capacity(keyed_fields.len());
         for field_id in keyed_fields.iter() {
             let source_field = source_dataset
@@ -2533,20 +2567,30 @@ impl DatasetIndexInternalExt for Dataset {
         }
 
         let field_names = field_paths.iter().map(String::as_str).collect::<Vec<_>>();
-        if let Some(index_details) = &source_index.index_details {
+        if let Some(index_details) = &source_index.metadata.index_details {
             let index_details_wrapper = IndexDetails(index_details.clone());
 
             if index_details_wrapper.is_vector() {
-                vector::initialize_vector_index(self, source_dataset, source_index, &field_names)
-                    .await?;
+                vector::initialize_vector_index(
+                    self,
+                    source_dataset,
+                    &source_index.metadata,
+                    &field_names,
+                )
+                .await?;
             } else {
-                scalar::initialize_scalar_index(self, source_dataset, source_index, &field_names)
-                    .await?;
+                scalar::initialize_scalar_index(
+                    self,
+                    source_dataset,
+                    &source_index.metadata,
+                    &field_names,
+                )
+                .await?;
             }
         } else {
             log::warn!(
                 "Index '{}' has no index_details, skipping",
-                source_index.name
+                source_index.metadata.name
             );
         }
 
@@ -2557,7 +2601,7 @@ impl DatasetIndexInternalExt for Dataset {
         let source_indices = source_dataset.load_indices().await?;
         let non_system_indices: Vec<_> = source_indices
             .iter()
-            .filter(|idx| !lance_index::is_system_index(idx))
+            .filter(|idx| !lance_index::is_system_index(&idx.metadata))
             .collect();
 
         if non_system_indices.is_empty() {
@@ -2566,7 +2610,7 @@ impl DatasetIndexInternalExt for Dataset {
 
         let mut unique_index_names = HashSet::new();
         for index in non_system_indices.iter() {
-            unique_index_names.insert(index.name.clone());
+            unique_index_names.insert(index.metadata.name.clone());
         }
 
         for index_name in unique_index_names {

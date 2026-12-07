@@ -61,12 +61,12 @@ async fn test_bitmap_index_statistics_minimal_io_via_dataset() {
     let indices = dataset.load_indices().await.unwrap();
     let index_meta = indices
         .iter()
-        .find(|idx| idx.name == "status_idx")
+        .find(|idx| idx.metadata.name == "status_idx")
         .expect("status_idx should exist");
     let lookup_path = dataset
-        .indice_files_dir(index_meta)
+        .indice_files_dir(&index_meta.metadata)
         .unwrap()
-        .join(index_meta.uuid.to_string())
+        .join(index_meta.metadata.uuid.to_string())
         .join(BITMAP_LOOKUP_NAME);
     let meta = dataset
         .table_state
@@ -181,11 +181,14 @@ async fn test_index_created_at_timestamp() {
 
     // Get index metadata
     let indices = dataset.load_indices().await.unwrap();
-    let test_index = indices.iter().find(|idx| idx.name == "test_idx").unwrap();
+    let test_index = indices
+        .iter()
+        .find(|idx| idx.metadata.name == "test_idx")
+        .unwrap();
 
     // Verify created_at is set and within reasonable bounds
-    assert!(test_index.created_at.is_some());
-    let created_at = test_index.created_at.unwrap();
+    assert!(test_index.metadata.created_at.is_some());
+    let created_at = test_index.metadata.created_at.unwrap();
     assert!(created_at >= before_index);
     assert!(created_at <= after_index);
 }
@@ -234,8 +237,11 @@ async fn test_index_statistics_updated_at() {
 
     // Get the index metadata to compare with created_at
     let indices = dataset.load_indices().await.unwrap();
-    let test_index = indices.iter().find(|idx| idx.name == "test_idx").unwrap();
-    let created_at = test_index.created_at.unwrap().timestamp_millis() as u64;
+    let test_index = indices
+        .iter()
+        .find(|idx| idx.metadata.name == "test_idx")
+        .unwrap();
+    let created_at = test_index.metadata.created_at.unwrap().timestamp_millis() as u64;
 
     // For a single index, updated_at should equal created_at
     assert_eq!(updated_at, created_at);
@@ -351,13 +357,13 @@ async fn test_index_statistics_updated_at_none_when_no_created_at() {
     // Verify that the index created with old version has no created_at
     for index in indices.iter() {
         assert!(
-            index.created_at.is_none(),
+            index.metadata.created_at.is_none(),
             "Index from old version should have created_at = None"
         );
     }
 
     // Get index statistics - should work even with old indices
-    let index_name = &indices[0].name;
+    let index_name = &indices[0].metadata.name;
     let stats_str = dataset.index_statistics(index_name).await.unwrap();
     let stats: serde_json::Value = serde_json::from_str(&stats_str).unwrap();
 
@@ -399,9 +405,10 @@ async fn test_describe_indices_tolerates_missing_index_details() {
         metadata: Default::default(),
     };
 
-    let desc = IndexDescriptionImpl::try_new(vec![metadata], &dataset)
-        .await
-        .unwrap();
+    let desc =
+        IndexDescriptionImpl::try_new(vec![crate::utils::test::index_entry(metadata)], &dataset)
+            .await
+            .unwrap();
     assert_eq!(desc.index_type(), "Unknown");
     assert_eq!(desc.type_url(), "");
     assert_eq!(desc.details().unwrap(), "{}");
@@ -451,9 +458,15 @@ async fn test_describe_indices_fragment_coverage_unions_segments() {
     let expected_bitmap_size = u64::try_from(first.fragment_bitmap_serialized_size().unwrap())
         .unwrap()
         + u64::try_from(second.fragment_bitmap_serialized_size().unwrap()).unwrap();
-    let description = IndexDescriptionImpl::try_new(vec![first, second], &dataset)
-        .await
-        .unwrap();
+    let description = IndexDescriptionImpl::try_new(
+        vec![
+            crate::utils::test::index_entry(first),
+            crate::utils::test::index_entry(second),
+        ],
+        &dataset,
+    )
+    .await
+    .unwrap();
 
     assert_eq!(
         description.fragment_coverage(),
@@ -501,9 +514,10 @@ async fn test_describe_indices_derives_type_from_url_without_plugin() {
         metadata: Default::default(),
     };
 
-    let desc = IndexDescriptionImpl::try_new(vec![metadata], &dataset)
-        .await
-        .unwrap();
+    let desc =
+        IndexDescriptionImpl::try_new(vec![crate::utils::test::index_entry(metadata)], &dataset)
+            .await
+            .unwrap();
     assert_eq!(desc.index_type(), "Mystery");
     assert_eq!(desc.type_url(), "/lance.index.pb.MysteryIndexDetails");
     let error = desc.details().unwrap_err();
@@ -529,7 +543,7 @@ async fn test_describe_indices_unknown_type_empty_bitmap_has_unknown_coverage() 
         fields: vec![field_id],
         covering_fields: vec![],
         dataset_version: dataset.manifest.version,
-        fragment_bitmap: Some(RoaringBitmap::new()),
+        fragment_bitmap: Some((RoaringBitmap::new()).into()),
         index_details: Some(Arc::new(prost_types::Any {
             type_url: "/lance.index.pb.MysteryIndexDetails".to_string(),
             value: Vec::new(),
@@ -542,9 +556,10 @@ async fn test_describe_indices_unknown_type_empty_bitmap_has_unknown_coverage() 
         metadata: Default::default(),
     };
 
-    let description = IndexDescriptionImpl::try_new(vec![metadata], &dataset)
-        .await
-        .unwrap();
+    let description =
+        IndexDescriptionImpl::try_new(vec![crate::utils::test::index_entry(metadata)], &dataset)
+            .await
+            .unwrap();
     assert_eq!(description.index_type(), "Mystery");
     assert!(
         description.fragment_coverage().is_none(),
@@ -565,7 +580,7 @@ async fn test_describe_indices_empty_vector_bitmap_has_known_zero_coverage() {
         fields: vec![field_id],
         covering_fields: vec![],
         dataset_version: dataset.manifest.version,
-        fragment_bitmap: Some(RoaringBitmap::new()),
+        fragment_bitmap: Some((RoaringBitmap::new()).into()),
         index_details: Some(Arc::new(vector_index_details_default())),
         index_version: IndexType::Vector.version(),
         created_at: None,
@@ -577,9 +592,10 @@ async fn test_describe_indices_empty_vector_bitmap_has_known_zero_coverage() {
     let expected_bitmap_size =
         u64::try_from(metadata.fragment_bitmap_serialized_size().unwrap()).unwrap();
 
-    let description = IndexDescriptionImpl::try_new(vec![metadata], &dataset)
-        .await
-        .unwrap();
+    let description =
+        IndexDescriptionImpl::try_new(vec![crate::utils::test::index_entry(metadata)], &dataset)
+            .await
+            .unwrap();
     assert_eq!(
         description.fragment_coverage(),
         Some(&IndexFragmentCoverage {
@@ -627,9 +643,10 @@ async fn test_index_description_reports_only_keyed_fields() {
     metadata.fields = vec![vector_field_id, id_field_id];
     metadata.covering_fields = vec![id_field_id];
 
-    let description = IndexDescriptionImpl::try_new(vec![metadata], &dataset)
-        .await
-        .unwrap();
+    let description =
+        IndexDescriptionImpl::try_new(vec![crate::utils::test::index_entry(metadata)], &dataset)
+            .await
+            .unwrap();
 
     assert_eq!(
         description.field_ids(),
@@ -662,13 +679,16 @@ async fn test_scalar_index_file_sizes_captured() {
 
     // Get index metadata and verify files are populated
     let indices = dataset.load_indices().await.unwrap();
-    let test_index = indices.iter().find(|idx| idx.name == "test_idx").unwrap();
+    let test_index = indices
+        .iter()
+        .find(|idx| idx.metadata.name == "test_idx")
+        .unwrap();
 
     assert!(
-        test_index.files.is_some(),
+        test_index.metadata.files.is_some(),
         "Index should have files populated"
     );
-    let files = test_index.files.as_ref().unwrap();
+    let files = test_index.metadata.files.as_ref().unwrap();
     assert!(!files.is_empty(), "Index should have at least one file");
 
     // Verify each file has a positive size
@@ -681,7 +701,7 @@ async fn test_scalar_index_file_sizes_captured() {
     }
 
     // Verify total_size_bytes works
-    let total_size = test_index.total_size_bytes();
+    let total_size = test_index.metadata.total_size_bytes();
     assert!(total_size.is_some(), "total_size_bytes should return Some");
     assert!(total_size.unwrap() > 0, "Total size should be positive");
 }
@@ -716,14 +736,14 @@ async fn test_vector_index_file_sizes_captured() {
     let indices = dataset.load_indices().await.unwrap();
     let test_index = indices
         .iter()
-        .find(|idx| idx.name == "test_vec_idx")
+        .find(|idx| idx.metadata.name == "test_vec_idx")
         .unwrap();
 
     assert!(
-        test_index.files.is_some(),
+        test_index.metadata.files.is_some(),
         "Index should have files populated"
     );
-    let files = test_index.files.as_ref().unwrap();
+    let files = test_index.metadata.files.as_ref().unwrap();
     assert!(!files.is_empty(), "Index should have at least one file");
 
     // Verify each file has a positive size
@@ -736,7 +756,7 @@ async fn test_vector_index_file_sizes_captured() {
     }
 
     // Verify total_size_bytes works
-    let total_size = test_index.total_size_bytes();
+    let total_size = test_index.metadata.total_size_bytes();
     assert!(total_size.is_some(), "total_size_bytes should return Some");
     assert!(total_size.unwrap() > 0, "Total size should be positive");
 }
@@ -1737,7 +1757,7 @@ async fn test_index_statistics_from_segments(#[case] is_empty_first: bool) {
         .await
         .unwrap()
         .iter()
-        .map(|metadata| metadata.uuid)
+        .map(|metadata| metadata.metadata.uuid)
         .collect();
     statistics.retain(|statistics| index_uuids.contains(&statistics.index_uuid));
     assert_eq!(statistics.len(), 4);
@@ -1823,7 +1843,7 @@ async fn test_index_statistics_from_segments_rejects_system_index() {
         .unwrap()
         .unwrap();
     let error = dataset
-        .index_segment_statistics(FRAG_REUSE_INDEX_NAME, &[metadata.uuid])
+        .index_segment_statistics(FRAG_REUSE_INDEX_NAME, &[metadata.metadata.uuid])
         .await
         .unwrap_err();
     assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
@@ -1838,7 +1858,7 @@ async fn test_index_statistics_from_segments_rejects_system_index() {
             FRAG_REUSE_INDEX_NAME,
             vec![IndexSegmentStatistics {
                 read_version: dataset.manifest.version,
-                index_uuid: metadata.uuid,
+                index_uuid: metadata.metadata.uuid,
                 index_type_uri: String::new(),
                 statistics: json!({}),
             }],
@@ -1861,7 +1881,10 @@ async fn test_index_statistics_from_segments_requires_migration() {
     let mut dataset = Dataset::open(&test_uri).await.unwrap();
     let original_version = dataset.manifest.version;
     let metadata = dataset.load_indices_by_name("vector_idx").await.unwrap();
-    let index_uuids: Vec<_> = metadata.iter().map(|metadata| metadata.uuid).collect();
+    let index_uuids: Vec<_> = metadata
+        .iter()
+        .map(|metadata| metadata.metadata.uuid)
+        .collect();
     let statistics = dataset
         .index_segment_statistics("vector_idx", &index_uuids)
         .await
@@ -1884,11 +1907,11 @@ async fn test_index_statistics_from_segments_requires_migration() {
     assert_eq!(
         reopened_metadata
             .iter()
-            .map(|metadata| &metadata.fragment_bitmap)
+            .map(|metadata| metadata.derived_coverage.fragment_bitmap())
             .collect::<Vec<_>>(),
         metadata
             .iter()
-            .map(|metadata| &metadata.fragment_bitmap)
+            .map(|metadata| metadata.derived_coverage.fragment_bitmap())
             .collect::<Vec<_>>()
     );
 
@@ -1927,16 +1950,23 @@ async fn test_index_description_reads_segments_in_either_layout(
     let first = IndexMetadata {
         fields: if first_keys_only { vec![a] } else { vec![a, b] },
         covering_fields: vec![b],
-        ..plain.clone()
+        ..plain.clone().metadata
     };
     let keys_only = IndexMetadata {
         uuid: Uuid::new_v4(),
         fields: vec![a],
         covering_fields: vec![carried],
-        ..plain
+        ..plain.metadata
     };
 
-    let description = IndexDescriptionImpl::try_new(vec![first, keys_only], &dataset).await;
+    let description = IndexDescriptionImpl::try_new(
+        vec![
+            crate::utils::test::index_entry(first),
+            crate::utils::test::index_entry(keys_only),
+        ],
+        &dataset,
+    )
+    .await;
 
     if !describes {
         let Err(error) = description else {
@@ -2377,7 +2407,7 @@ async fn test_index_scan_statistics_reads_only_pinned_manifest(
         let bitmap: RoaringBitmap = ids.iter().copied().collect();
         original
             .iter()
-            .find(|index| index.fragment_bitmap.as_ref() == Some(&bitmap))
+            .find(|index| index.fragment_bitmap.as_deref() == Some(&bitmap))
             .unwrap()
             .uuid
     };
@@ -2473,7 +2503,7 @@ async fn test_index_scan_statistics_tagged_empty_segment(
         );
     }
     if withdrawn {
-        segments[0].fragment_bitmap = Some(RoaringBitmap::new());
+        segments[0].fragment_bitmap = Some((RoaringBitmap::new()).into());
     }
     if unsupported {
         segments[0].index_version = i32::MAX;
@@ -2577,8 +2607,8 @@ async fn test_index_scan_statistics_tagged_empty_segment(
         assert_eq!(first_stats.index_type.as_deref(), Some("BTree"));
         if detailed {
             let query = tracked.load_indices().await.unwrap();
-            assert!(query.iter().all(|index| index.uuid != first));
-            assert!(query.iter().any(|index| index.uuid == sibling));
+            assert!(query.iter().all(|index| index.metadata.uuid != first));
+            assert!(query.iter().any(|index| index.metadata.uuid == sibling));
             assert_eq!(
                 sibling_stats.covered_fragment_ids,
                 Some([2].into_iter().collect())
@@ -2629,7 +2659,9 @@ async fn test_index_scan_statistics_released_vector_marker() {
     for warm in [false, true] {
         if warm {
             assert_eq!(
-                dataset.load_indices_by_name("vec_idx").await.unwrap()[0].uuid,
+                dataset.load_indices_by_name("vec_idx").await.unwrap()[0]
+                    .metadata
+                    .uuid,
                 index.uuid
             );
         }
@@ -2650,7 +2682,10 @@ async fn test_index_scan_statistics_released_vector_marker() {
         assert!(stats.segments[0].ivf.is_none());
         assert_eq!(
             stats.segments[0].covered_fragment_ids,
-            index.fragment_bitmap
+            index
+                .fragment_bitmap
+                .clone()
+                .map(|coverage| coverage.into_bitmap())
         );
     }
     let detailed = tracked
@@ -2722,11 +2757,18 @@ async fn test_index_scan_statistics_fragment_reuse(#[case] unsupported_version: 
     assert_eq!(detailed.segments[0].uuid, metadata_only.segments[0].uuid);
     assert!(detailed.segments[0].ivf.is_none());
     let query = dataset.derived_index_listing().await.unwrap();
-    let query_segment = query.indices.iter().find(|index| index.name == "i_idx");
+    let query_segment = query
+        .indices
+        .iter()
+        .find(|index| index.metadata.name == "i_idx");
     if unsupported_version == 0 {
         let expected: RoaringBitmap = [1, 10, 11].into_iter().collect();
         assert_eq!(
-            query_segment.unwrap().fragment_bitmap.as_ref(),
+            query_segment
+                .unwrap()
+                .derived_coverage
+                .fragment_bitmap()
+                .as_ref(),
             Some(&expected)
         );
         assert_eq!(detailed.segments[0].covered_fragment_ids, Some(expected));
@@ -2758,7 +2800,7 @@ async fn test_index_scan_statistics_partial_configuration_and_open_failure() {
         fields: vec![field],
         covering_fields: vec![],
         dataset_version: dataset.manifest.version,
-        fragment_bitmap: Some(RoaringBitmap::new()),
+        fragment_bitmap: Some((RoaringBitmap::new()).into()),
         index_details: Some(Arc::new(vector_index_details(
             &VectorIndexParams::ivf_flat(1, metric),
             target,
@@ -3279,7 +3321,7 @@ async fn test_index_scan_statistics_json_target_agreement() {
         "empty_sibling",
         wrapper(btree.clone(), Some(0), JsonTargetDataType::Utf8 as i32),
     );
-    empty.fragment_bitmap = Some(RoaringBitmap::new());
+    empty.fragment_bitmap = Some((RoaringBitmap::new()).into());
     let empty_uuid = empty.uuid;
     persist_fixture(
         &mut dataset,
@@ -3675,7 +3717,10 @@ async fn test_index_scan_statistics_minhash_registered_identity() {
             assert_eq!(stats.segments[0].uuid, original.uuid);
             assert_eq!(
                 stats.segments[0].covered_fragment_ids,
-                original.fragment_bitmap
+                original
+                    .fragment_bitmap
+                    .clone()
+                    .map(|coverage| coverage.into_bitmap())
             );
         }
         let mut scan = dataset.scan();
@@ -4133,7 +4178,7 @@ async fn test_index_scan_statistics_btree_without_value_bounds(
     if is_definition_only {
         segment.uuid = Uuid::new_v4();
         segment.files = None;
-        segment.fragment_bitmap = Some(RoaringBitmap::new());
+        segment.fragment_bitmap = Some((RoaringBitmap::new()).into());
     }
     persist_fixture(&mut dataset, vec![segment]).await;
     let stats = dataset
@@ -4657,7 +4702,7 @@ async fn test_index_scan_statistics_keyed_postings_across_segments() {
     }
     let mut definition = segments[0].clone();
     definition.uuid = Uuid::new_v4();
-    definition.fragment_bitmap = Some(RoaringBitmap::new());
+    definition.fragment_bitmap = Some((RoaringBitmap::new()).into());
     definition.files = Some(Vec::new());
     segments.push(definition);
     persist_fixture(&mut dataset, segments.clone()).await;

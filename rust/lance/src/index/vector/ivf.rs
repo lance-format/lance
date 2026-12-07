@@ -768,22 +768,36 @@ fn shared_quantizer_model(left: &Quantizer, right: &Quantizer) -> bool {
 /// row it holds. Turning coverage into a filter is deferred to the first partition
 /// that actually reads the segment, because under stable row ids it costs a row-id
 /// sequence load per covered fragment and most passes only append a delta.
-fn existing_index_sources(
+async fn existing_index_sources(
     dataset: &Dataset,
     logical_index: &LogicalIvfView<'_>,
-) -> Vec<ExistingIndex> {
-    logical_index
+) -> Result<Vec<ExistingIndex>> {
+    let metadata = logical_index
+        .segments()
+        .map(|(metadata, _)| metadata)
+        .collect::<Vec<_>>();
+    let translated =
+        crate::index::append::translated_segment_coverage(dataset, &metadata, None).await?;
+    Ok(logical_index
         .segments()
         .map(|(metadata, index)| {
             let (Some(effective), Some(deleted)) = (
-                metadata.effective_fragment_bitmap(&dataset.table_state.fragment_bitmap),
+                translated
+                    .as_ref()
+                    .and_then(|coverage| coverage.get(&metadata.uuid).cloned())
+                    .or_else(|| {
+                        metadata
+                            .fragment_bitmap
+                            .as_deref()
+                            .map(|stored| stored & dataset.table_state.fragment_bitmap.as_ref())
+                    }),
                 metadata.deleted_fragment_bitmap(&dataset.table_state.fragment_bitmap),
             ) else {
                 return ExistingIndex::unfiltered(index.clone());
             };
             ExistingIndex::from_dataset(index.clone(), dataset.clone(), effective, deleted)
         })
-        .collect()
+        .collect())
 }
 
 // TODO: move to `lance-index` crate.
@@ -808,7 +822,7 @@ pub(crate) async fn optimize_vector_indices(
     // try cast to v1 IVFIndex,
     // fallback to v2 IVFIndex if it's not v1 IVFIndex
     if !existing_indices[0].as_any().is::<IVFIndex>() {
-        let sources = existing_index_sources(&dataset, logical_index);
+        let sources = existing_index_sources(&dataset, logical_index).await?;
         let target_partition_size = logical_index
             .segments()
             .next()
@@ -2853,7 +2867,7 @@ pub(crate) async fn merge_segments_with_progress(
                 ))
             })?;
             Ok(lance_index::scalar::OldIndexDataFilter::Fragments {
-                to_keep,
+                to_keep: to_keep.into_bitmap(),
                 to_remove: RoaringBitmap::new(),
             })
         })
@@ -2891,7 +2905,7 @@ async fn merge_segments_inner(
                 segment.uuid
             ))
         })?;
-        fragment_bitmap |= source_fragment_bitmap.clone();
+        fragment_bitmap |= &**source_fragment_bitmap;
     }
     let mut index_details = crate::index::vector::details::vector_index_details_default();
     for segment in &segments {
@@ -2919,7 +2933,7 @@ async fn merge_segments_inner(
     .await?;
     merged_segment = TableIndexMetadata {
         uuid: segment_uuid,
-        fragment_bitmap: Some(fragment_bitmap),
+        fragment_bitmap: Some((fragment_bitmap).into()),
         index_details: Some(Arc::new(index_details)),
         index_version,
         created_at: Some(chrono::Utc::now()),
@@ -6758,7 +6772,7 @@ mod tests {
             fields: vec![field.id],
             covering_fields: vec![],
             name: INDEX_NAME.to_string(),
-            fragment_bitmap: Some(dataset.table_state.fragment_bitmap.as_ref().clone()),
+            fragment_bitmap: Some((dataset.table_state.fragment_bitmap.as_ref().clone()).into()),
             index_details: Some(Arc::new(vector_index_details_default())),
             index_version: VECTOR_INDEX_VERSION as i32,
             created_at: Some(chrono::Utc::now()),
@@ -6810,7 +6824,11 @@ mod tests {
             metadata: Default::default(),
         };
 
-        let prefilter = Arc::new(DatasetPreFilter::new(dataset.clone(), &[index_meta], None));
+        let prefilter = Arc::new(DatasetPreFilter::new(
+            dataset.clone(),
+            &[crate::utils::test::index_entry(index_meta)],
+            None,
+        ));
 
         let is_not_remapped = Some;
         let is_remapped = |row_id| Some(row_id + BIG_OFFSET);
@@ -6862,7 +6880,9 @@ mod tests {
             fields: vec![field.id],
             covering_fields: vec![],
             name: format!("{}_remapped", INDEX_NAME),
-            fragment_bitmap: Some(dataset_mut.table_state.fragment_bitmap.as_ref().clone()),
+            fragment_bitmap: Some(
+                (dataset_mut.table_state.fragment_bitmap.as_ref().clone()).into(),
+            ),
             index_details: Some(Arc::new(vector_index_details_default())),
             index_version: VECTOR_INDEX_VERSION as i32,
             created_at: Some(chrono::Utc::now()),
@@ -8485,7 +8505,7 @@ mod tests {
         let indices = dataset.load_indices().await.unwrap();
         assert_eq!(indices.len(), 1);
         let index = dataset
-            .open_vector_index("vector", &indices[0].uuid, &NoOpMetricsCollector)
+            .open_vector_index("vector", &indices[0].metadata.uuid, &NoOpMetricsCollector)
             .await
             .unwrap();
         let model = index.ivf_model();
@@ -8619,7 +8639,7 @@ mod tests {
         let indices = dataset.load_indices().await.unwrap();
         assert_eq!(indices.len(), 1);
         let index = dataset
-            .open_vector_index("vector", &indices[0].uuid, &NoOpMetricsCollector)
+            .open_vector_index("vector", &indices[0].metadata.uuid, &NoOpMetricsCollector)
             .await
             .unwrap();
         let model = index.ivf_model();
@@ -9948,7 +9968,7 @@ mod tests {
 
         let indices = dataset.load_indices().await.unwrap();
         let index = dataset
-            .open_vector_index("vector", &indices[0].uuid, &NoOpMetricsCollector)
+            .open_vector_index("vector", &indices[0].metadata.uuid, &NoOpMetricsCollector)
             .await
             .unwrap();
         let centroids = index.ivf_model().centroids.as_ref().unwrap();
@@ -10362,7 +10382,7 @@ mod tests {
             .unwrap();
         let indices = dataset.load_indices().await.unwrap();
         let idx = dataset
-            .open_generic_index("vector", &indices[0].uuid, &NoOpMetricsCollector)
+            .open_generic_index("vector", &indices[0].metadata.uuid, &NoOpMetricsCollector)
             .await
             .unwrap();
         let ivf_idx = idx.as_any().downcast_ref::<v2::IvfPq>().unwrap();
@@ -10673,7 +10693,7 @@ mod tests {
         let dataset = Dataset::open(test_uri).await.unwrap();
         let indices = dataset.load_indices_by_name("vector_idx").await.unwrap();
         assert_eq!(indices.len(), 2, "expected two index deltas for vector_idx");
-        let unique_uuids: HashSet<_> = indices.iter().map(|meta| meta.uuid).collect();
+        let unique_uuids: HashSet<_> = indices.iter().map(|meta| meta.metadata.uuid).collect();
         assert_eq!(unique_uuids.len(), 2, "expected two unique index UUIDs");
 
         let sample_batch = dataset

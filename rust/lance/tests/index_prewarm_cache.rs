@@ -174,7 +174,7 @@ async fn resident_file(dataset: &Dataset) -> IndexFileKey {
     let [segment] = indices.as_slice() else {
         panic!("expected a single RaBitQ index segment, got {indices:?}");
     };
-    let uuid = segment.uuid.to_string();
+    let uuid = segment.metadata.uuid.to_string();
     let store = dataset.object_store(None).await.unwrap();
     let path = dataset
         .indices_dir()

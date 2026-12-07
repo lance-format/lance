@@ -270,7 +270,7 @@ impl<'a> ReuseVersionReachIndex<'a> {
 /// #         fields: vec![0],
 /// #         covering_fields: vec![],
 /// #         dataset_version,
-/// #         fragment_bitmap: Some(RoaringBitmap::from_iter(frags.iter().copied())),
+/// #         fragment_bitmap: Some(RoaringBitmap::from_iter(frags.iter().copied()).into()),
 /// #         index_details: None,
 /// #         index_version: 0,
 /// #         created_at: None,
@@ -365,7 +365,7 @@ pub fn stable_v0_trimmable_versions<'a>(
 /// #         fields: vec![0],
 /// #         covering_fields: vec![],
 /// #         dataset_version,
-/// #         fragment_bitmap: Some(RoaringBitmap::from_iter(frags.iter().copied())),
+/// #         fragment_bitmap: Some(RoaringBitmap::from_iter(frags.iter().copied()).into()),
 /// #         index_details: None,
 /// #         index_version: 0,
 /// #         created_at: None,
@@ -819,9 +819,9 @@ pub fn compute_tagged_retention(
         let group = index_groups.entry(index.name.as_str()).or_default();
         match &index.fragment_bitmap {
             Some(bitmap) => {
-                group.provenance |= bitmap;
+                group.provenance |= &**bitmap;
                 if is_usable(index) {
-                    group.direct |= bitmap;
+                    group.direct |= &**bitmap;
                 }
             }
             None => warn!(

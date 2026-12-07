@@ -132,12 +132,12 @@ async fn native_index(
     let index = dataset.load_indices().await.unwrap()[0].clone();
     IvfRq::try_new(
         dataset.table_state.object_store.clone(),
-        dataset.indice_files_dir(&index).unwrap(),
-        index.uuid,
+        dataset.indice_files_dir(&index.metadata).unwrap(),
+        index.metadata.uuid,
         None,
         &dataset.table_state.metadata_cache,
-        dataset.index_cache.for_index(&index.uuid, None),
-        index.file_size_map(),
+        dataset.index_cache.for_index(&index.metadata.uuid, None),
+        index.metadata.file_size_map(),
         IvfOpenContext::default(),
     )
     .await

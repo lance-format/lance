@@ -108,6 +108,7 @@ async fn stored_segments(dataset: &Dataset) -> Vec<(String, Uuid, RoaringBitmap)
                 index.fragment_bitmap.clone().unwrap_or_default(),
             )
         })
+        .map(|(name, uuid, coverage)| (name, uuid, coverage.into_bitmap()))
         .collect()
 }
 
@@ -127,9 +128,14 @@ async fn derived_coverage(dataset: &Dataset, name: &str) -> RoaringBitmap {
         .await
         .unwrap()
         .iter()
-        .filter(|index| index.name == name)
+        .filter(|index| index.metadata.name == name)
         .fold(RoaringBitmap::new(), |coverage, index| {
-            coverage | index.fragment_bitmap.clone().unwrap_or_default()
+            coverage
+                | index
+                    .derived_coverage
+                    .fragment_bitmap()
+                    .clone()
+                    .unwrap_or_default()
         })
 }
 
@@ -458,7 +464,7 @@ async fn a_compaction_off_the_undeferrable_coverage_withdraws_nothing() {
         .iter()
         .filter(|index| !is_system_index(index))
         .filter_map(|index| index.fragment_bitmap.clone())
-        .fold(RoaringBitmap::new(), |covered, bitmap| covered | bitmap);
+        .fold(RoaringBitmap::new(), |covered, bitmap| covered | &*bitmap);
     let unindexed: Vec<u32> = dataset
         .fragments()
         .iter()
@@ -629,7 +635,8 @@ async fn unknown_index_details_are_refused_rather_than_withdrawn() {
 
     let after = coverage_of(&stored_segments(&dataset).await, BTREE_INDEX);
     assert_eq!(
-        after, coverage_before,
+        after,
+        coverage_before.into_bitmap(),
         "an unclassifiable segment's coverage is left alone, not withdrawn"
     );
     // The reader refuses it instead: no derived coverage, so queries scan.
@@ -744,7 +751,7 @@ async fn an_undeferrable_index_rebased_over_a_committed_rewrite_drops_retired_co
             .unwrap()
     };
     assert_eq!(
-        segment.fragment_bitmap.as_ref().unwrap(),
+        segment.fragment_bitmap.as_deref().unwrap(),
         &pre_rewrite_fragments,
         "the staged segment must cover the pre-rewrite fragments"
     );
@@ -829,7 +836,7 @@ async fn an_undeferrable_index_rebased_over_a_committed_delete_keeps_its_coverag
             .await
             .unwrap()
     };
-    assert_eq!(segment.fragment_bitmap.as_ref().unwrap(), &covered);
+    assert_eq!(segment.fragment_bitmap.as_deref().unwrap(), &covered);
 
     // A concurrent writer deletes one fragment's rows WHOLE, so the fragment
     // leaves the manifest without any transition recording it.
@@ -938,7 +945,7 @@ async fn a_create_index_at_the_current_version_withdraws_nothing() {
             .unwrap()
     };
     let staged = &live | RoaringBitmap::from_iter([retired]);
-    segment.fragment_bitmap = Some(staged.clone());
+    segment.fragment_bitmap = Some((staged.clone()).into());
 
     let committed = CommitBuilder::new(Arc::new(dataset.clone()))
         .execute(Transaction::new(
@@ -1068,7 +1075,7 @@ async fn partial_rewrite_coverage_from(handle: CommittingHandle) -> RoaringBitma
             .unwrap()
     };
     assert_eq!(
-        segment.fragment_bitmap.as_ref().unwrap(),
+        segment.fragment_bitmap.as_deref().unwrap(),
         &covered,
         "the staged segment must cover every fragment live at its read version"
     );
@@ -1260,7 +1267,7 @@ async fn an_emptied_create_index_segment_is_kept_beside_its_sibling() {
     let sibling_uuid = sibling.uuid;
     {
         let mut sibling = sibling;
-        sibling.fragment_bitmap = Some(sibling_coverage.clone());
+        sibling.fragment_bitmap = Some((sibling_coverage.clone()).into());
         let mut indices = load_all_indices(&dataset).await.unwrap().to_vec();
         indices.push(sibling);
         crate::index::frag_reuse_reader::tests::persist_fixture(&mut dataset, indices).await;
@@ -1271,7 +1278,7 @@ async fn an_emptied_create_index_segment_is_kept_beside_its_sibling() {
     // its coverage is withdrawn, so it lands emptied.
     let stale = dataset.clone();
     let mut segment = template;
-    segment.fragment_bitmap = Some(recorded.clone());
+    segment.fragment_bitmap = Some((recorded.clone()).into());
     segment.dataset_version = dataset.manifest.version;
     assert_ne!(segment.uuid, sibling_uuid, "it must be a second segment");
 
@@ -1680,7 +1687,7 @@ async fn fts_metadata_suffix(dataset: &Dataset, name: &str) -> String {
         .expect("the index must exist");
     format!(
         "{}/{}",
-        index.uuid,
+        index.metadata.uuid,
         lance_index::scalar::inverted::METADATA_FILE
     )
 }
@@ -1801,7 +1808,7 @@ async fn a_read_failure_does_not_classify_an_inverted_index_as_legacy() {
         .await
         .unwrap()
         .expect("the FTS index definition must survive");
-    let covered = index.fragment_bitmap.clone().unwrap();
+    let covered = index.derived_coverage.fragment_bitmap().clone().unwrap();
     assert!(
         crate::index::frag_reuse::undeferrable_rewrite_segments(&dataset, &covered)
             .await
@@ -1870,7 +1877,7 @@ async fn a_missing_inverted_metadata_file_is_the_legacy_verdict() {
         .unwrap();
     let metadata_path = dataset
         .indices_dir()
-        .join(index.uuid.to_string())
+        .join(index.metadata.uuid.to_string())
         .join(lance_index::scalar::inverted::METADATA_FILE);
     dataset
         .table_state
@@ -2639,7 +2646,11 @@ async fn a_retired_source_reached_by_the_rewrite_is_withdrawn_one_hop_away() {
         .unwrap()
         .expect("the FTS index must exist");
     assert_eq!(
-        fts_entry.fragment_bitmap.as_ref().unwrap(),
+        fts_entry
+            .derived_coverage
+            .fragment_bitmap()
+            .as_ref()
+            .unwrap(),
         &indexed_sources,
         "the FTS segment must cover every source fragment"
     );
@@ -2703,7 +2714,7 @@ async fn a_retired_source_reached_by_the_rewrite_is_withdrawn_one_hop_away() {
         .map(|index| {
             let mut index = index.clone();
             if index.name == FTS_INDEX {
-                index.fragment_bitmap = Some(retired_only.clone());
+                index.fragment_bitmap = Some((retired_only.clone()).into());
             }
             index
         })
@@ -2718,6 +2729,7 @@ async fn a_retired_source_reached_by_the_rewrite_is_withdrawn_one_hop_away() {
         .await
         .unwrap()
         .unwrap()
+        .metadata
         .uuid;
     let metadata_path = dataset
         .indices_dir()
@@ -3272,7 +3284,7 @@ async fn a_read_failure_refuses_to_prune_a_superseded_segment() {
     // optimizer replaces a segment by. An unreadable marker must refuse here
     // too, rather than report the segment as covering nothing.
     let coverage_error =
-        crate::index::append::tagged_segment_coverage(&dataset, &[&superseded], None)
+        crate::index::append::translated_segment_coverage(&dataset, &[&superseded], None)
             .await
             .expect_err("an unverifiable listing must not report empty coverage");
     let coverage_message = coverage_error.to_string();
@@ -3291,7 +3303,7 @@ async fn a_read_failure_refuses_to_prune_a_superseded_segment() {
         .expect("the fixture must hold the healthy delta segment")
         .clone();
     let sibling_error =
-        crate::index::append::tagged_segment_coverage(&dataset, &[&healthy_sibling], None)
+        crate::index::append::translated_segment_coverage(&dataset, &[&healthy_sibling], None)
             .await
             .expect_err(
                 "a healthy sibling of an unverifiable segment shares its logical \
@@ -3330,16 +3342,17 @@ async fn a_read_failure_refuses_to_prune_a_superseded_segment() {
     // makes it superseded -- and is exactly what an unreadable marker must
     // not be mistaken for.
     failing.store(false, Ordering::SeqCst);
-    let coverage = crate::index::append::tagged_segment_coverage(&dataset, &[&superseded], None)
-        .await
-        .expect("the coverage must resolve once the marker is readable")
-        .expect("a tagged table must report derived coverage");
+    let coverage =
+        crate::index::append::translated_segment_coverage(&dataset, &[&superseded], None)
+            .await
+            .expect("the coverage must resolve once the marker is readable")
+            .expect("a tagged table must report derived coverage");
     assert!(
         coverage.contains_key(&superseded.uuid),
         "every queried segment must be accounted for: {coverage:?}"
     );
     let sibling_coverage =
-        crate::index::append::tagged_segment_coverage(&dataset, &[&healthy_sibling], None)
+        crate::index::append::translated_segment_coverage(&dataset, &[&healthy_sibling], None)
             .await
             .expect("the sibling's coverage must resolve once the marker is readable")
             .expect("a tagged table must report derived coverage");
@@ -3597,10 +3610,11 @@ async fn an_unreadable_index_does_not_block_maintenance_of_another_index() {
     );
 
     // (b) The same listing answers the BTree segment's coverage.
-    let coverage = crate::index::append::tagged_segment_coverage(&dataset, &[&btree_segment], None)
-        .await
-        .expect("a verified index's coverage must resolve during another index's fault")
-        .expect("a tagged table must report derived coverage");
+    let coverage =
+        crate::index::append::translated_segment_coverage(&dataset, &[&btree_segment], None)
+            .await
+            .expect("a verified index's coverage must resolve during another index's fault")
+            .expect("a tagged table must report derived coverage");
     assert!(
         coverage.contains_key(&btree_segment.uuid),
         "every queried segment must be accounted for: {coverage:?}"
@@ -3621,7 +3635,7 @@ async fn an_unreadable_index_does_not_block_maintenance_of_another_index() {
         "the error must name the index that could not be verified: {remap_error}"
     );
     let coverage_error =
-        crate::index::append::tagged_segment_coverage(&dataset, &[&fts_segment], None)
+        crate::index::append::translated_segment_coverage(&dataset, &[&fts_segment], None)
             .await
             .expect_err("an unverifiable segment must not report empty coverage");
     assert!(
@@ -3663,7 +3677,7 @@ async fn an_unreadable_index_does_not_block_maintenance_of_another_index() {
         .expect("the fixture must hold an FTS segment")
         .clone();
     let fts_coverage =
-        crate::index::append::tagged_segment_coverage(&dataset, &[&fts_segment], None)
+        crate::index::append::translated_segment_coverage(&dataset, &[&fts_segment], None)
             .await
             .expect("the coverage must resolve once the marker is readable")
             .expect("a tagged table must report derived coverage");
@@ -3963,9 +3977,14 @@ async fn partially_covered_fts_delta(path: &str) -> (Uuid, String, usize) {
         .await
         .unwrap()
         .iter()
-        .filter(|index| index.name == FTS_INDEX && index.uuid != delta_uuid)
+        .filter(|index| index.metadata.name == FTS_INDEX && index.metadata.uuid != delta_uuid)
         .fold(RoaringBitmap::new(), |coverage, index| {
-            coverage | index.fragment_bitmap.clone().unwrap_or_default()
+            coverage
+                | index
+                    .derived_coverage
+                    .fragment_bitmap()
+                    .clone()
+                    .unwrap_or_default()
         });
     assert!(
         !older_derived.is_empty(),

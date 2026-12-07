@@ -238,7 +238,7 @@ async fn test_create_index_revived_rows(
         .unwrap();
     assert_eq!(
         staged.fragment_bitmap,
-        Some(RoaringBitmap::from_iter([0, 1]))
+        Some(Into::into(RoaringBitmap::from_iter([0, 1])))
     );
 
     let mut current = if has_revived_rows {
@@ -319,9 +319,12 @@ async fn test_create_index_revived_rows(
     assert_eq!(ids_matching(&committed, "id = 7").await, vec![7]);
     assert_eq!(ids_matching(&committed, "id = 12").await, vec![12]);
     let indices = committed.load_indices().await.unwrap();
-    let index = indices.iter().find(|index| index.name == "staged").unwrap();
+    let index = indices
+        .iter()
+        .find(|index| index.metadata.name == "staged")
+        .unwrap();
     assert_eq!(
-        index.fragment_bitmap,
+        index.derived_coverage.fragment_bitmap().clone(),
         Some(if has_revived_rows {
             RoaringBitmap::from_iter([1])
         } else {
@@ -680,8 +683,8 @@ async fn test_btree_merge_drops_a_fragment_updated_in_place_since_the_compaction
         .await
         .unwrap()
         .iter()
-        .filter(|index| index.name == "age_staged")
-        .map(|index| index.fragment_bitmap.clone().unwrap())
+        .filter(|index| index.metadata.name == "age_staged")
+        .map(|index| index.derived_coverage.fragment_bitmap().clone().unwrap())
         .fold(RoaringBitmap::new(), |covered, bitmap| covered | bitmap);
     assert!(!covered.contains(rewritten as u32));
 }
@@ -780,7 +783,7 @@ async fn test_btree_merge_drops_a_fragment_whose_creation_manifest_was_cleaned_u
         .await
         .unwrap();
     assert_eq!(
-        kept.fragment_bitmap.as_ref().unwrap(),
+        kept.fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([rewritten as u32]),
         "with its history intact the merge follows the rows through the compaction"
     );
@@ -1156,6 +1159,10 @@ impl Workload {
 /// `fragments` fragments of `id`, `val = id * 10` and `spare`, on disk, with a
 /// committed index on `id` so a deferred compaction records its groups.
 async fn val_table(uri: &str, fragments: i32) -> Dataset {
+    val_table_with_row_ids(uri, fragments, false).await
+}
+
+async fn val_table_with_row_ids(uri: &str, fragments: i32, enable_stable_row_ids: bool) -> Dataset {
     let rows = fragments * ROWS;
     let batch = RecordBatch::try_new(
         Arc::new(ArrowSchema::new(vec![
@@ -1173,6 +1180,7 @@ async fn val_table(uri: &str, fragments: i32) -> Dataset {
     let reader = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
     let params = WriteParams {
         max_rows_per_file: ROWS as usize,
+        enable_stable_row_ids,
         ..Default::default()
     };
     let mut dataset = Dataset::write(reader, uri, Some(params)).await.unwrap();
@@ -1270,7 +1278,7 @@ async fn val_idx_coverage(dataset: &Dataset) -> RoaringBitmap {
         .await
         .unwrap()
         .unwrap();
-    index.fragment_bitmap.unwrap()
+    index.derived_coverage.fragment_bitmap().clone().unwrap()
 }
 
 /// Older inputs and a later segment directly covering their output can index
@@ -1748,12 +1756,12 @@ async fn test_merge_follows_coverage_through_chained_compactions(
 
     let segments = dataset.load_indices_by_name("val_idx").await.unwrap();
     let merged = dataset
-        .merge_existing_index_segments(segments)
+        .merge_existing_index_segments(segments.into_iter().map(|entry| entry.metadata).collect())
         .await
         .unwrap();
     assert_eq!(
         merged.fragment_bitmap.clone().unwrap(),
-        RoaringBitmap::from_iter([2, second])
+        (RoaringBitmap::from_iter([2, second])).into()
     );
     dataset
         .commit_existing_index_segments("val_idx", "val", vec![merged])
@@ -1783,7 +1791,7 @@ async fn segment_saved_behind_a_trimmed_link(uri: &str) -> (Vec<IndexMetadata>, 
     let second = compact_deferred(&mut dataset, &[3, first]).await;
     let saved = dataset.load_indices_by_name("val_idx").await.unwrap();
     assert_eq!(
-        saved[0].fragment_bitmap.clone().unwrap(),
+        saved[0].derived_coverage.fragment_bitmap().clone().unwrap(),
         RoaringBitmap::from_iter([2, second])
     );
     dataset.drop_index("val_idx").await.unwrap();
@@ -1794,7 +1802,10 @@ async fn segment_saved_behind_a_trimmed_link(uri: &str) -> (Vec<IndexMetadata>, 
         history.details.versions[0].new_frag_ids(),
         vec![second as u64]
     );
-    (saved, second)
+    (
+        saved.into_iter().map(|entry| entry.metadata).collect(),
+        second,
+    )
 }
 
 /// The history can no longer translate the rows a saved segment reaches its
@@ -1810,7 +1821,7 @@ async fn test_merge_does_not_cover_a_fragment_behind_a_trimmed_link() {
     let merged = dataset.merge_existing_index_segments(saved).await.unwrap();
     assert_eq!(
         merged.fragment_bitmap.clone().unwrap(),
-        RoaringBitmap::from_iter([2])
+        (RoaringBitmap::from_iter([2])).into()
     );
     dataset
         .commit_existing_index_segments("val_idx", "val", vec![merged])
@@ -1843,10 +1854,13 @@ async fn test_merge_does_not_cover_a_chain_whose_data_changed_between_compaction
     .await;
     compact_deferred(&mut dataset, &[3, first]).await;
 
-    let merged = dataset.merge_existing_index_segments(saved).await.unwrap();
+    let merged = dataset
+        .merge_existing_index_segments(saved.into_iter().map(|entry| entry.metadata).collect())
+        .await
+        .unwrap();
     assert_eq!(
         merged.fragment_bitmap.clone().unwrap(),
-        RoaringBitmap::from_iter([2])
+        (RoaringBitmap::from_iter([2])).into()
     );
     dataset
         .commit_existing_index_segments("val_idx", "val", vec![merged])
@@ -1878,7 +1892,7 @@ async fn segment_saved_over_shared_sources(
     assert_eq!([first, second, third].concat(), [4, 5, 6, 7, 8, 9]);
     let saved = dataset.load_indices_by_name("val_idx").await.unwrap();
     assert_eq!(
-        saved[0].fragment_bitmap.clone().unwrap(),
+        saved[0].derived_coverage.fragment_bitmap().clone().unwrap(),
         RoaringBitmap::from_iter([4, 7, 8, 9])
     );
     dataset.drop_index("val_idx").await.unwrap();
@@ -1887,7 +1901,7 @@ async fn segment_saved_over_shared_sources(
         let kept = dataset.frag_reuse_index().await.unwrap().unwrap();
         assert_eq!(kept.details.versions.len(), 2);
     }
-    saved
+    saved.into_iter().map(|entry| entry.metadata).collect()
 }
 
 /// Merged while every record is kept, the saved segment covers each current
@@ -1909,7 +1923,10 @@ async fn test_merge_covers_shared_sources_only_through_kept_links(
 
     let mut dataset = Dataset::open(uri).await.unwrap();
     let merged = dataset.merge_existing_index_segments(saved).await.unwrap();
-    assert_eq!(merged.fragment_bitmap.clone().unwrap(), covered);
+    assert_eq!(
+        merged.fragment_bitmap.clone().unwrap(),
+        (covered.clone()).into()
+    );
     dataset
         .commit_existing_index_segments("val_idx", "val", vec![merged])
         .await
@@ -1965,7 +1982,10 @@ async fn test_merge_covers_a_shared_group_only_when_every_input_was_covered(
         .await
         .unwrap();
     let covered = RoaringBitmap::from_iter(covered);
-    assert_eq!(merged.fragment_bitmap.clone().unwrap(), covered);
+    assert_eq!(
+        merged.fragment_bitmap.clone().unwrap(),
+        (covered.clone()).into()
+    );
     dataset
         .commit_existing_index_segments("val_idx", "val", vec![merged])
         .await
@@ -1975,22 +1995,21 @@ async fn test_merge_covers_a_shared_group_only_when_every_input_was_covered(
     assert_val_lookups_match_scan(&dataset, (0..24).map(|id| id * 10), "").await;
 }
 
-/// How 8 leaves the coverage of [`segment_beside_a_broken_chain`].
+/// How a source leaves the coverage of [`segment_beside_a_broken_chain`].
 #[derive(Debug, Clone, Copy)]
 enum Uncovered {
     /// An in-place rewrite of its indexed column prunes it from the index.
     Rewritten,
-    /// The segment is published without it; its data is unchanged.
+    /// The segment is published without source 0; its data is unchanged.
     Unclaimed,
 }
 
 /// The shared-sources history of [`segment_saved_over_shared_sources`], with
-/// `val_idx` committed, then 8 taken out of its coverage while 9 stays and the
-/// segment stays dated at its build. The segment is saved, the index dropped,
-/// and the first compaction's record trimmed: the group that produced 8 and 9
-/// then has one input, 6, that traces to the build, and one, 5, that no longer
-/// does. Returns the saved segment, covering 4, 7 and 9, and the values to
-/// look up.
+/// `val_idx` committed, then either source 0 unclaimed or output 8 rewritten.
+/// Unclaiming 0 also withdraws 4, 8 and 9 because their groups need every source.
+/// Rewriting 8 withdraws every original source: each contributes to 8 through
+/// shared outputs, so the segment can no longer answer for any fragment.
+/// The index is then dropped and the first compaction's record trimmed.
 async fn segment_beside_a_broken_chain(
     uri: &str,
     uncovered: Uncovered,
@@ -2006,35 +2025,55 @@ async fn segment_beside_a_broken_chain(
     let third = compact_into_two(&mut dataset, &[first[1], second[0]]).await;
     assert_eq!([first, second, third].concat(), [4, 5, 6, 7, 8, 9]);
     let mut probes = (0..24).map(|id| id * 10).collect::<Vec<_>>();
-    let saved = match uncovered {
+    match uncovered {
         Uncovered::Rewritten => {
             let replaced =
                 Arc::new(Int32Array::from_iter_values((0..ROWS).map(|_| 999))) as ArrayRef;
             dataset = replace_column(dataset, 8, "val", replaced).await;
             probes.push(999);
-            dataset.load_indices_by_name("val_idx").await.unwrap()
         }
         Uncovered::Unclaimed => {
             let mut saved = dataset.load_indices_by_name("val_idx").await.unwrap();
-            saved[0].fragment_bitmap.as_mut().unwrap().remove(8);
-            saved
+            saved[0]
+                .metadata
+                .fragment_bitmap
+                .as_mut()
+                .unwrap()
+                .remove(0);
+            dataset
+                .commit_existing_index_segments(
+                    "val_idx",
+                    "val",
+                    saved.into_iter().map(|entry| entry.metadata).collect(),
+                )
+                .await
+                .unwrap();
         }
+    }
+    let saved = dataset.load_indices_by_name("val_idx").await.unwrap();
+    let covered = match uncovered {
+        Uncovered::Rewritten => RoaringBitmap::new(),
+        Uncovered::Unclaimed => RoaringBitmap::from_iter([7]),
     };
     assert_eq!(
-        saved[0].fragment_bitmap.clone().unwrap(),
-        RoaringBitmap::from_iter([4, 7, 9])
+        saved[0].derived_coverage.fragment_bitmap().clone().unwrap(),
+        covered
     );
-    assert_eq!(saved[0].dataset_version, built);
+    assert_eq!(saved[0].metadata.dataset_version, built);
     dataset.drop_index("val_idx").await.unwrap();
     cleanup_frag_reuse_index(&mut dataset).await.unwrap();
     let kept = dataset.frag_reuse_index().await.unwrap().unwrap();
     assert_eq!(kept.details.versions.len(), 2);
-    (dataset, saved, probes)
+    (
+        dataset,
+        saved.into_iter().map(|entry| entry.metadata).collect(),
+        probes,
+    )
 }
 
-/// Merged, the segment of [`segment_beside_a_broken_chain`] covers 7 alone: 9
-/// is dated by the broken chain, and 8 is not claimed back, since the merge
-/// claims only what the history remaps the segment's own coverage onto.
+/// Merging after history cleanup cannot restore withdrawn source coverage.
+/// Unchanged output 7 is still covered when only source 0 was unclaimed;
+/// rewriting shared output 8 requires scanning every fragment instead.
 #[rstest]
 #[tokio::test]
 async fn test_merge_does_not_cover_an_output_beside_one_whose_chain_is_broken(
@@ -2044,14 +2083,27 @@ async fn test_merge_does_not_cover_an_output_beside_one_whose_chain_is_broken(
     let (mut dataset, saved, probes) = segment_beside_a_broken_chain(dir.as_str(), uncovered).await;
 
     let merged = dataset.merge_existing_index_segments(saved).await.unwrap();
-    let covered = RoaringBitmap::from_iter([7]);
-    assert_eq!(merged.fragment_bitmap.clone().unwrap(), covered);
+    let covered = match uncovered {
+        Uncovered::Rewritten => RoaringBitmap::new(),
+        Uncovered::Unclaimed => RoaringBitmap::from_iter([7]),
+    };
+    assert_eq!(
+        merged.fragment_bitmap.clone().unwrap(),
+        (covered.clone()).into()
+    );
     dataset
         .commit_existing_index_segments("val_idx", "val", vec![merged])
         .await
         .unwrap();
     assert_eq!(val_idx_coverage(&dataset).await, covered);
-    assert_uses_val_idx(&dataset, "val >= 180").await;
+    if covered.is_empty() {
+        let mut scan = dataset.scan();
+        scan.filter("val >= 180").unwrap();
+        let plan = scan.explain_plan(false).await.unwrap();
+        assert!(!plan.contains("@val_idx("), "{plan}");
+    } else {
+        assert_uses_val_idx(&dataset, "val >= 180").await;
+    }
     assert_val_lookups_match_scan(&dataset, probes, "").await;
 }
 
@@ -2088,7 +2140,10 @@ async fn test_merge_covers_a_chain_only_when_its_segments_indexed_every_source(
 
     let merged = dataset.merge_existing_index_segments(staged).await.unwrap();
     let covered = RoaringBitmap::from_iter(covered);
-    assert_eq!(merged.fragment_bitmap.clone().unwrap(), covered);
+    assert_eq!(
+        merged.fragment_bitmap.clone().unwrap(),
+        (covered.clone()).into()
+    );
     dataset
         .commit_existing_index_segments("val_idx", "val", vec![merged])
         .await
@@ -2171,7 +2226,7 @@ async fn test_covering_dependency(#[case] check: SegmentFreshnessCheck) {
                 fields: fields.clone(),
                 covering_fields: vec![carried_id],
                 dataset_version: built_at,
-                fragment_bitmap: Some(RoaringBitmap::from([0])),
+                fragment_bitmap: Some((RoaringBitmap::from([0])).into()),
                 index_details: Some(Arc::new(vector_index_details_default())),
                 index_version: IndexType::Vector.version(),
                 created_at: None,
@@ -2188,4 +2243,147 @@ async fn test_covering_dependency(#[case] check: SegmentFreshnessCheck) {
             );
         }
     }
+}
+
+/// Saving a listing must preserve the address domain even after its translating
+/// history is no longer retained. Re-registering it then leaves the rows to scan.
+#[rstest]
+#[case::physical_ids(false)]
+#[case::stable_ids(true)]
+#[tokio::test]
+async fn listed_direct_coverage_survives_trimmed_v0_history(#[case] stable_ids: bool) {
+    let dir = TempStrDir::default();
+    let mut dataset = val_table_with_row_ids(dir.as_str(), 4, stable_ids).await;
+    commit_val_idx(&mut dataset, IndexType::ZoneMap).await;
+    let original: RoaringBitmap = fragment_ids(&dataset).into_iter().collect();
+    let destination = compact_deferred(&mut dataset, &[0, 1, 2, 3]).await;
+    let entries = dataset.load_indices_by_name("val_idx").await.unwrap();
+    assert_eq!(
+        entries[0].metadata.fragment_bitmap.as_deref(),
+        Some(&original)
+    );
+    assert_eq!(
+        entries[0].derived_coverage.fragment_bitmap().as_ref(),
+        Some(&RoaringBitmap::from_iter([destination]))
+    );
+    let saved = entries
+        .into_iter()
+        .map(|entry| entry.metadata)
+        .collect::<Vec<_>>();
+
+    dataset
+        .update_config([("coverage_test", "true")])
+        .await
+        .unwrap();
+    let raw = crate::index::loading::load_all_indices(&dataset)
+        .await
+        .unwrap();
+    assert_eq!(
+        raw.iter()
+            .find(|index| index.name == "val_idx")
+            .unwrap()
+            .fragment_bitmap
+            .as_deref(),
+        Some(&original)
+    );
+    dataset.drop_index("val_idx").await.unwrap();
+    dataset.drop_index("id_idx").await.unwrap();
+    cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+    assert!(
+        dataset
+            .frag_reuse_index()
+            .await
+            .unwrap()
+            .is_none_or(|history| history.details.versions.is_empty())
+    );
+
+    dataset
+        .commit_existing_index_segments("val_idx", "val", saved)
+        .await
+        .unwrap();
+    let dataset = Dataset::open(dir.as_str()).await.unwrap();
+    assert_val_lookups_match_scan(
+        &dataset,
+        (0..24).map(|id| id * 10),
+        "recommitted without history",
+    )
+    .await;
+    let entries = dataset.load_indices_by_name("val_idx").await.unwrap();
+    assert!(
+        entries.is_empty()
+            || entries.iter().all(|entry| entry
+                .derived_coverage
+                .fragment_bitmap()
+                .as_ref()
+                .is_some_and(|coverage| coverage.is_empty()))
+    );
+}
+
+/// A rewrite of a deferred compaction output invalidates the retired sources,
+/// while the segment can still serve another, unchanged compaction group.
+#[rstest]
+#[case::physical_ids(false)]
+#[case::stable_ids(true)]
+#[tokio::test]
+async fn listed_direct_coverage_withdraws_rewritten_v0_sources(#[case] stable_ids: bool) {
+    let dir = TempStrDir::default();
+    let mut dataset = val_table_with_row_ids(dir.as_str(), 4, stable_ids).await;
+    commit_val_idx(&mut dataset, IndexType::BTree).await;
+    let rewritten = compact_deferred(&mut dataset, &[0, 1]).await;
+    let unchanged = compact_deferred(&mut dataset, &[2, 3]).await;
+    let replacement = Arc::new(Int32Array::from(vec![999; (2 * ROWS) as usize])) as ArrayRef;
+    dataset = replace_column(dataset, rewritten as u64, "val", replacement).await;
+    assert_eq!(
+        val_idx_coverage(&dataset).await,
+        RoaringBitmap::from_iter([unchanged])
+    );
+    let dataset = Dataset::open(dir.as_str()).await.unwrap();
+    assert_val_lookups_match_scan(
+        &dataset,
+        (0..24).map(|id| id * 10).chain([999]),
+        "rewritten v0 output",
+    )
+    .await;
+}
+
+#[rstest]
+#[case::physical_ids(false)]
+#[case::stable_ids(true)]
+#[tokio::test]
+async fn listed_direct_coverage_survives_explicit_remap_after_deferral(#[case] stable_ids: bool) {
+    let dir = TempStrDir::default();
+    let mut dataset = val_table_with_row_ids(dir.as_str(), 4, stable_ids).await;
+    commit_val_idx(&mut dataset, IndexType::BTree).await;
+    compact_deferred(&mut dataset, &[0, 1]).await;
+    compact_deferred(&mut dataset, &[2, 3]).await;
+    for column in ["id", "val"] {
+        remap_column_index(&mut dataset, &[column], None)
+            .await
+            .unwrap();
+    }
+    cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 100,
+            defer_index_remap: false,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let live = fragment_ids(&dataset)
+        .into_iter()
+        .collect::<RoaringBitmap>();
+    assert_eq!(live.len(), 1);
+    assert_eq!(val_idx_coverage(&dataset).await, live);
+    cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+    let dataset = Dataset::open(dir.as_str()).await.unwrap();
+    assert_val_lookups_match_scan(
+        &dataset,
+        (0..24).map(|id| id * 10),
+        "eager remap after deferral",
+    )
+    .await;
 }

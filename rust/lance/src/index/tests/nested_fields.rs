@@ -58,7 +58,7 @@ async fn test_initialize_index_on_nested_field(
     assert_eq!(
         target_dataset
             .schema()
-            .field_path(target_indices[0].fields[0])
+            .field_path(target_indices[0].metadata.fields[0])
             .unwrap(),
         nested_field_path
     );
@@ -168,10 +168,10 @@ async fn test_vector_index_on_nested_field_with_dots() {
     // Verify index was created
     let indices = dataset.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1);
-    assert_eq!(indices[0].name, "vec_v1_idx");
+    assert_eq!(indices[0].metadata.name, "vec_v1_idx");
 
     // Verify the correct field was indexed
-    let field_id = indices[0].fields[0];
+    let field_id = indices[0].metadata.fields[0];
     let field_path = dataset.schema().field_path(field_id).unwrap();
     assert_eq!(field_path, "embedding_data.`vector.v1`");
 
@@ -332,10 +332,10 @@ async fn test_vector_index_on_simple_nested_field() {
     // Verify index was created
     let indices = dataset.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1);
-    assert_eq!(indices[0].name, "vec_idx");
+    assert_eq!(indices[0].metadata.name, "vec_idx");
 
     // Verify the correct field was indexed
-    let field_id = indices[0].fields[0];
+    let field_id = indices[0].metadata.fields[0];
     let field_path = dataset.schema().field_path(field_id).unwrap();
     assert_eq!(field_path, "data.embedding");
 
@@ -440,10 +440,10 @@ async fn test_btree_index_on_nested_field_with_dots() {
     // Verify index was created
     let indices = dataset.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1);
-    assert_eq!(indices[0].name, "btree_v1_idx");
+    assert_eq!(indices[0].metadata.name, "btree_v1_idx");
 
     // Verify the correct field was indexed
-    let field_id = indices[0].fields[0];
+    let field_id = indices[0].metadata.fields[0];
     let field_path = dataset.schema().field_path(field_id).unwrap();
     assert_eq!(field_path, "data.`value.v1`");
 
@@ -547,10 +547,10 @@ async fn test_bitmap_index_on_nested_field_with_dots() {
     // Verify index was created
     let indices = dataset.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1);
-    assert_eq!(indices[0].name, "bitmap_status_idx");
+    assert_eq!(indices[0].metadata.name, "bitmap_status_idx");
 
     // Verify the correct field was indexed
-    let field_id = indices[0].fields[0];
+    let field_id = indices[0].metadata.fields[0];
     let field_path = dataset.schema().field_path(field_id).unwrap();
     assert_eq!(field_path, "metadata.`status.code`");
 
@@ -661,10 +661,10 @@ async fn test_inverted_index_on_nested_field_with_dots() {
     // Verify index was created
     let indices = dataset.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1);
-    assert_eq!(indices[0].name, "inverted_content_idx");
+    assert_eq!(indices[0].metadata.name, "inverted_content_idx");
 
     // Verify the correct field was indexed
-    let field_id = indices[0].fields[0];
+    let field_id = indices[0].metadata.fields[0];
     let field_path = dataset.schema().field_path(field_id).unwrap();
     assert_eq!(field_path, "document.`content.text`");
 

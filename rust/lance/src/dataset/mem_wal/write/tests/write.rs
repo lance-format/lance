@@ -517,7 +517,7 @@ async fn test_sstable_is_indexed() {
     let dataset = crate::Dataset::open(&gen_uri).await.unwrap();
     let indices = dataset.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1, "SSTable should have one index");
-    assert_eq!(indices[0].name, "id_idx");
+    assert_eq!(indices[0].metadata.name, "id_idx");
 
     // A PK filter over it must resolve through the index, not a full scan.
     let mut scan = dataset.scan();

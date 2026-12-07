@@ -32,7 +32,6 @@ use lance_linalg::distance::{
     extract_binary_hashes_from_fixed_list, pairwise_hamming_distance_binary_parallel,
     pairwise_hamming_distance_parallel,
 };
-use lance_table::format::IndexMetadata;
 use rand::rng;
 use rand::seq::index::sample;
 use uuid::Uuid;
@@ -46,7 +45,7 @@ use super::ivf::v2::IVFIndex;
 
 /// One opened physical segment of a logical IVF_FLAT binary index.
 struct HashIndexSegment {
-    metadata: IndexMetadata,
+    metadata: crate::index::IndexEntry,
     index: Arc<dyn VectorIndex>,
 }
 
@@ -170,21 +169,21 @@ async fn open_hash_index_segments(
         }
     };
 
-    let fields = metadatas[0].fields.clone();
+    let fields = metadatas[0].metadata.fields.clone();
     if let Some(mismatched) = metadatas
         .iter()
-        .find(|meta| !meta.declares_same_fields(&metadatas[0]))
+        .find(|meta| !meta.metadata.declares_same_fields(&metadatas[0].metadata))
     {
         return Err(Error::invalid_input(format!(
             "Index '{}' segments cover different fields: segment {} covers {:?} \
              (carried {:?}) while segment {} covers {:?} (carried {:?})",
             index_name,
-            metadatas[0].uuid,
+            metadatas[0].metadata.uuid,
             fields,
-            metadatas[0].covering_fields,
-            mismatched.uuid,
-            mismatched.fields,
-            mismatched.covering_fields
+            metadatas[0].metadata.covering_fields,
+            mismatched.metadata.uuid,
+            mismatched.metadata.fields,
+            mismatched.metadata.covering_fields
         )));
     }
 
@@ -203,7 +202,7 @@ async fn open_hash_index_segments(
     let mut segments = Vec::with_capacity(metadatas.len());
     for metadata in metadatas {
         let index = dataset
-            .open_vector_index(&field.name, &metadata.uuid, &NoOpMetricsCollector)
+            .open_vector_index(&field.name, &metadata.metadata.uuid, &NoOpMetricsCollector)
             .await?;
         if index
             .as_any()
@@ -212,7 +211,7 @@ async fn open_hash_index_segments(
         {
             return Err(Error::invalid_input(format!(
                 "Index '{}' segment {} is not an IVF_FLAT index for binary data",
-                index_name, metadata.uuid
+                index_name, metadata.metadata.uuid
             )));
         }
         segments.push(HashIndexSegment { metadata, index });
@@ -220,9 +219,12 @@ async fn open_hash_index_segments(
 
     validate_shared_centroids(
         index_name,
-        segments
-            .iter()
-            .map(|segment| (segment.metadata.uuid, segment.ivf_flat_bin().ivf_model())),
+        segments.iter().map(|segment| {
+            (
+                segment.metadata.metadata.uuid,
+                segment.ivf_flat_bin().ivf_model(),
+            )
+        }),
     )?;
 
     Ok(segments)
@@ -273,7 +275,7 @@ async fn hamming_clustering_for_ivf_partition_impl(
             return Err(Error::internal(format!(
                 "Index '{}' segment {} partition {}: row id count {} does not match hash count {}",
                 index_name,
-                segment.metadata.uuid,
+                segment.metadata.metadata.uuid,
                 partition_id,
                 all_row_ids.len(),
                 num_hashes
@@ -894,7 +896,7 @@ mod tests {
         // Load and test
         let dataset = crate::Dataset::open(uri).await.unwrap();
         let indices = dataset.load_indices().await.unwrap();
-        let index_name = &indices[0].name;
+        let index_name = &indices[0].metadata.name;
 
         // Test clustering on partition 0
         let reader = hamming_clustering_for_ivf_partition(&dataset, index_name, 0, 10)
@@ -1100,14 +1102,20 @@ mod tests {
         // Selecting only the original segment reproduces the single-segment scope.
         let first_segment = segments
             .iter()
-            .find(|meta| meta.fragment_bitmap.as_ref().unwrap().contains(0))
+            .find(|meta| {
+                meta.derived_coverage
+                    .fragment_bitmap()
+                    .as_ref()
+                    .unwrap()
+                    .contains(0)
+            })
             .unwrap();
         let mut old_clusters = Vec::new();
         for partition_id in 0..4 {
             let reader = hamming_clustering_for_ivf_partition_segments(
                 &dataset,
                 "hash_idx",
-                &[first_segment.uuid],
+                &[first_segment.metadata.uuid],
                 partition_id,
                 0,
             )
@@ -1121,9 +1129,10 @@ mod tests {
             assert!(*representative < FRAG1_START);
             assert!(duplicates.iter().all(|row_id| *row_id < FRAG1_START));
         }
-        let infos = get_ivf_partition_info_segments(&dataset, "hash_idx", &[first_segment.uuid])
-            .await
-            .unwrap();
+        let infos =
+            get_ivf_partition_info_segments(&dataset, "hash_idx", &[first_segment.metadata.uuid])
+                .await
+                .unwrap();
         assert_eq!(infos.iter().map(|info| info.size).sum::<usize>(), 50);
 
         // Invalid segment selections are rejected.

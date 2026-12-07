@@ -5,6 +5,7 @@
 
 use std::sync::{Arc, OnceLock};
 
+use crate::index::IndexEntry;
 use arrow_array::{Float32Array, RecordBatch, UInt64Array};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
@@ -18,7 +19,6 @@ use futures::stream::{self};
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use lance_core::utils::tracing::StreamTracingExt;
 use lance_select::RowAddrMask;
-use lance_table::format::IndexMetadata;
 use roaring::RoaringBitmap;
 
 use crate::Dataset;
@@ -367,7 +367,7 @@ pub(super) struct CombinedFieldsScan {
     pub(super) columns: Vec<CombinedFieldColumn>,
     /// Every segment opened across all target columns, for the indexed side's
     /// prefilter.
-    segments: Vec<IndexMetadata>,
+    segments: Vec<IndexEntry>,
     pub(super) tokens: Tokens,
     pub(super) tokenizer: Box<dyn LanceTokenizer>,
 }
@@ -425,14 +425,14 @@ pub(super) async fn open_combined_fields_scan(
         };
         let (indices, omitted_segments) = match segments {
             Some(segments) => {
-                let (selected, omitted): (Vec<IndexMetadata>, Vec<IndexMetadata>) =
+                let (selected, omitted): (Vec<IndexEntry>, Vec<IndexEntry>) =
                     match selected_fragments {
                         None => (segments.iter().cloned().collect(), Vec::new()),
                         Some(fragments) if fragments.is_empty() => {
                             (Vec::new(), segments.iter().cloned().collect())
                         }
                         Some(fragments) => {
-                            let refs: Vec<&IndexMetadata> = segments.iter().collect();
+                            let refs: Vec<&IndexEntry> = segments.iter().collect();
                             match resolve_query_segment_coverages(dataset, &refs).await {
                                 Ok(coverages) => {
                                     let mut selected = Vec::new();
@@ -471,7 +471,7 @@ pub(super) async fn open_combined_fields_scan(
         }
         if !omitted_segments.is_empty() {
             let omitted_loaded: Vec<InvertedIndexParams> = stream::iter(omitted_segments)
-                .map(|segment| async move { load_segment_params(dataset, &segment).await })
+                .map(|segment| async move { load_segment_params(dataset, &segment.metadata).await })
                 .buffered(dataset.table_state.object_store.io_parallelism())
                 .try_collect()
                 .await?;

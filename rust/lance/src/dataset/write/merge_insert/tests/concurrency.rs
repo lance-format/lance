@@ -614,7 +614,10 @@ async fn test_merge_insert_updates_indices() {
             let id_frags_bitmap = RoaringBitmap::from_iter(id_frags.iter().copied());
             // Check the effective bitmap (raw bitmap intersected with existing fragments)
             let effective_bitmap = id_index
-                .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+                .derived_coverage
+                .fragment_bitmap()
+                .as_ref()
+                .map(|stored| stored & dataset.table_state.fragment_bitmap.as_ref())
                 .unwrap();
             assert_eq!(effective_bitmap, id_frags_bitmap);
         }
@@ -631,7 +634,10 @@ async fn test_merge_insert_updates_indices() {
             let value_frags_bitmap = RoaringBitmap::from_iter(value_frags.iter().copied());
             // Check the effective bitmap (raw bitmap intersected with existing fragments)
             let effective_bitmap = value_index
-                .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+                .derived_coverage
+                .fragment_bitmap()
+                .as_ref()
+                .map(|stored| stored & dataset.table_state.fragment_bitmap.as_ref())
                 .unwrap();
             assert_eq!(effective_bitmap, value_frags_bitmap);
         }
@@ -645,15 +651,22 @@ async fn test_merge_insert_updates_indices() {
         // The other_value index retains its original bitmap [0,1,2,3] since
         // partial merges that don't modify other_value won't prune it.
         let effective_bitmap = other_value_index
-            .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+            .derived_coverage
+            .fragment_bitmap()
+            .as_ref()
+            .map(|stored| stored & dataset.table_state.fragment_bitmap.as_ref())
             .unwrap();
 
         // The effective bitmap is the intersection of the index's original bitmap
         // and the current dataset fragments. Since other_value is not modified by
         // partial merges, it retains its validity for fragments it was originally trained on
         // that still exist in the dataset.
-        let index_bitmap = other_value_index.fragment_bitmap.as_ref().unwrap();
-        let expected_bitmap = index_bitmap & dataset.table_state.fragment_bitmap.as_ref();
+        let index_bitmap = other_value_index
+            .derived_coverage
+            .fragment_bitmap()
+            .as_ref()
+            .unwrap();
+        let expected_bitmap = (index_bitmap) & dataset.table_state.fragment_bitmap.as_ref();
         assert_eq!(
             effective_bitmap, expected_bitmap,
             "other_value index effective bitmap should be intersection. index_bitmap: {:?}, dataset_fragments: {:?}, effective_bitmap: {:?}",
@@ -2032,10 +2045,29 @@ async fn test_compaction_after_invalidated_fragment() {
 
     // Verify pre-compaction state
     let indices = ds.load_indices().await.unwrap();
-    let idx = indices.iter().find(|i| i.name == "value_a_idx").unwrap();
-    assert!(!idx.fragment_bitmap.as_ref().unwrap().contains(2));
-    let key_idx = indices.iter().find(|i| i.name == "id_idx").unwrap();
-    assert!(key_idx.fragment_bitmap.as_ref().unwrap().contains(2));
+    let idx = indices
+        .iter()
+        .find(|i| i.metadata.name == "value_a_idx")
+        .unwrap();
+    assert!(
+        !idx.derived_coverage
+            .fragment_bitmap()
+            .as_ref()
+            .unwrap()
+            .contains(2)
+    );
+    let key_idx = indices
+        .iter()
+        .find(|i| i.metadata.name == "id_idx")
+        .unwrap();
+    assert!(
+        key_idx
+            .derived_coverage
+            .fragment_bitmap()
+            .as_ref()
+            .unwrap()
+            .contains(2)
+    );
 
     // Run compaction with a target that forces merging of the small fragments.
     let mut ds = (*ds).clone();
@@ -2049,8 +2081,11 @@ async fn test_compaction_after_invalidated_fragment() {
     // Fragment 2 (unindexed) may or may not be compacted on its own.
     // Either way, the old fragment IDs in the bitmap should be replaced.
     let indices = ds.load_indices().await.unwrap();
-    let idx = indices.iter().find(|i| i.name == "value_a_idx").unwrap();
-    let bitmap = idx.fragment_bitmap.as_ref().unwrap();
+    let idx = indices
+        .iter()
+        .find(|i| i.metadata.name == "value_a_idx")
+        .unwrap();
+    let bitmap = idx.derived_coverage.fragment_bitmap().as_ref().unwrap();
     for &old_id in &[0u32, 1, 3, 4] {
         assert!(
             !bitmap.contains(old_id),

@@ -346,7 +346,7 @@ async fn test_mem_wal_maintained_fts_v1_flush_preserves_format() {
         .expect("Failed to create v1 FTS index");
     let base_indices = dataset.load_indices().await.unwrap();
     assert_eq!(base_indices.len(), 1);
-    assert_eq!(base_indices[0].index_version, 1);
+    assert_eq!(base_indices[0].metadata.index_version, 1);
 
     dataset
         .initialize_mem_wal()
@@ -394,9 +394,9 @@ async fn test_mem_wal_maintained_fts_v1_flush_preserves_format() {
         .expect("Failed to open SSTable");
     let sstable_indices = sstable.load_indices().await.unwrap();
     assert_eq!(sstable_indices.len(), 1);
-    assert_eq!(sstable_indices[0].name, "text_fts");
+    assert_eq!(sstable_indices[0].metadata.name, "text_fts");
     assert_eq!(
-        sstable_indices[0].index_version, 1,
+        sstable_indices[0].metadata.index_version, 1,
         "maintained v1 FTS index must flush as v1"
     );
 

@@ -1351,10 +1351,10 @@ mod tests {
             .pop()
             .unwrap();
         let vidx = dataset
-            .open_vector_index("vector", &meta.uuid, &NoOpMetricsCollector)
+            .open_vector_index("vector", &meta.metadata.uuid, &NoOpMetricsCollector)
             .await
             .unwrap();
-        (dataset, meta.uuid, vidx)
+        (dataset, meta.metadata.uuid, vidx)
     }
 
     fn make_query(dim: usize, k: usize, approx_mode: ApproxMode, parallelism: i32) -> Query {

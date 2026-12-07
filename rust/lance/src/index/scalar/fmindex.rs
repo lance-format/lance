@@ -39,7 +39,9 @@ pub(in crate::index) async fn merge_segments(
     // segments' stored bitmaps are provenance; the FM merge rebuilds from the
     // dataset, so it rebuilds over the live coverage the tagged reader derives
     // for them instead.
-    match crate::index::append::tagged_segment_coverage(dataset, merge.segments(), staged).await? {
+    match crate::index::append::translated_segment_coverage(dataset, merge.segments(), staged)
+        .await?
+    {
         Some(coverage) => {
             fragment_bitmap = coverage
                 .values()
@@ -75,7 +77,7 @@ pub(in crate::index) async fn merge_segments(
 
     if !is_rebuild_required
         && segments.len() == 1
-        && segments[0].fragment_bitmap.as_ref() == Some(&fragment_bitmap)
+        && segments[0].fragment_bitmap.as_deref() == Some(&fragment_bitmap)
     {
         return Ok(segments[0].clone());
     }

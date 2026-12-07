@@ -386,10 +386,10 @@ mod test {
         assert_eq!(idx.len(), 1);
         // get the index uuid
         let metadata = idx.first().unwrap();
-        let index_uuid = metadata.uuid;
+        let index_uuid = metadata.metadata.uuid;
         let options = IndexScanStatisticsOptions::default();
         let stats = ds_with_extension
-            .index_scan_statistics(&metadata.name, options)
+            .index_scan_statistics(&metadata.metadata.name, options)
             .await
             .unwrap();
         assert_eq!(stats.segments[0].uuid, index_uuid);
@@ -403,7 +403,7 @@ mod test {
         );
 
         let detailed = ds_with_extension
-            .index_scan_statistics(&metadata.name, options.with_segment_stats(true))
+            .index_scan_statistics(&metadata.metadata.name, options.with_segment_stats(true))
             .await
             .unwrap();
         assert_eq!(detailed.segments[0].uuid, index_uuid);
@@ -520,7 +520,7 @@ mod test {
             uuid,
             files: None,
             fragment_bitmap: Some([extension_fragment].into_iter().collect()),
-            ..first.clone()
+            ..first.clone().metadata
         };
         let mut dataset = commit(&dataset, second).await.unwrap();
         assert_eq!(dataset.load_indices_by_name("ext").await.unwrap().len(), 2);
@@ -560,7 +560,7 @@ mod test {
         let err = commit(&without_extension, flat).await.unwrap_err();
         assert!(
             matches!(err, lance_core::Error::IO { .. })
-                && err.to_string().contains(&first.uuid.to_string()),
+                && err.to_string().contains(&first.metadata.uuid.to_string()),
             "{err:?}"
         );
     }

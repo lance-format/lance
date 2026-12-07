@@ -17,6 +17,68 @@ use uuid::Uuid;
 
 use crate::{Error, Result};
 
+/// A segment's coverage in one dataset snapshot, after history and liveness are applied.
+///
+/// This value cannot be committed as stored coverage. Save [`IndexEntry::metadata`]
+/// to register the same physical segment again.
+///
+/// ```compile_fail
+/// # use lance::index::{DerivedCoverage, DirectCoverage};
+/// fn cannot_commit(coverage: DerivedCoverage) -> DirectCoverage {
+///     coverage.into()
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub struct DerivedCoverage(Option<RoaringBitmap>);
+
+impl DerivedCoverage {
+    pub(crate) fn new(fragments: Option<RoaringBitmap>) -> Self {
+        Self(fragments)
+    }
+
+    /// Current fragment IDs, or `None` when coverage is unknown.
+    pub fn fragment_bitmap(&self) -> &Option<RoaringBitmap> {
+        &self.0
+    }
+}
+
+/// A usable index segment and its coverage in the listed dataset version.
+///
+/// ```
+/// # use lance::{Dataset, Result, index::DatasetIndexExt};
+/// # async fn example(dataset: &Dataset) -> Result<()> {
+/// for entry in dataset.load_indices().await?.iter() {
+///     let stored = &entry.metadata;
+///     let current_fragments = entry.derived_coverage.fragment_bitmap();
+/// }
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndexEntry {
+    /// Stored metadata, including direct coverage. Safe to save and commit again.
+    pub metadata: IndexMetadata,
+    /// Coverage derived for this dataset version. Never stored in a manifest.
+    pub derived_coverage: DerivedCoverage,
+}
+
+impl AsRef<IndexMetadata> for IndexEntry {
+    fn as_ref(&self) -> &IndexMetadata {
+        &self.metadata
+    }
+}
+
+impl lance_core::deepsize::DeepSizeOf for IndexEntry {
+    fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+        self.metadata.deep_size_of_children(context)
+            + self
+                .derived_coverage
+                .fragment_bitmap()
+                .as_ref()
+                .map_or(0, RoaringBitmap::serialized_size)
+    }
+}
+
 /// Statistics for one physical index segment, collected at a dataset read version.
 ///
 /// The payload is opaque to the aggregation API: callers may serialize it, move it
@@ -265,7 +327,7 @@ impl IndexSegment {
             covering_fields: self.covering_fields,
             name: name.to_string(),
             dataset_version: self.dataset_version,
-            fragment_bitmap: Some(self.fragment_bitmap),
+            fragment_bitmap: Some(self.fragment_bitmap.into()),
             index_details: Some(self.index_details),
             index_version: self.index_version,
             created_at: None,
@@ -425,28 +487,35 @@ pub trait DatasetIndexExt {
     /// manifest should say must not use this
     /// list - it would drop what it omits.
     ///
+    /// Each entry preserves direct coverage in its metadata and reports current
+    /// coverage separately in [`IndexEntry::derived_coverage`]. Save the metadata
+    /// when committing an existing segment again.
+    ///
     /// The indices are lazy loaded and cached in memory within the `Dataset` instance.
     /// The cache is invalidated when the dataset version (Manifest) is changed.
-    async fn load_indices(&self) -> Result<Arc<Vec<IndexMetadata>>>;
+    async fn load_indices(&self) -> Result<Arc<Vec<IndexEntry>>>;
 
     /// Loads all the indices of a given UUID.
     ///
     /// Note that it is possible to have multiple indices with the same UUID,
     /// as they are the deltas of the same index.
     async fn load_index(&self, uuid: &Uuid) -> Result<Option<IndexMetadata>> {
-        self.load_indices()
-            .await
-            .map(|indices| indices.iter().find(|idx| idx.uuid == *uuid).cloned())
+        self.load_indices().await.map(|indices| {
+            indices
+                .iter()
+                .find(|idx| idx.metadata.uuid == *uuid)
+                .map(|idx| idx.metadata.clone())
+        })
     }
 
     /// Loads a specific index with the given index name.
     ///
     /// Returns `Ok(vec![])` if the index does not exist.
-    async fn load_indices_by_name(&self, name: &str) -> Result<Vec<IndexMetadata>> {
+    async fn load_indices_by_name(&self, name: &str) -> Result<Vec<IndexEntry>> {
         self.load_indices().await.map(|indices| {
             indices
                 .iter()
-                .filter(|idx| idx.name == name)
+                .filter(|idx| idx.metadata.name == name)
                 .cloned()
                 .collect()
         })
@@ -455,7 +524,7 @@ pub trait DatasetIndexExt {
     /// Loads a specific index with the given index name.
     /// This function only works for indices that are unique.
     /// If there are multiple indices sharing the same name, please use [`Self::load_indices_by_name`].
-    async fn load_index_by_name(&self, name: &str) -> Result<Option<IndexMetadata>> {
+    async fn load_index_by_name(&self, name: &str) -> Result<Option<IndexEntry>> {
         let indices = self.load_indices_by_name(name).await?;
         if indices.is_empty() {
             Ok(None)
@@ -464,7 +533,10 @@ pub trait DatasetIndexExt {
         } else {
             Err(Error::index(format!(
                 "Found multiple indices of the same name: {:?}, please use load_indices_by_name",
-                indices.iter().map(|idx| &idx.name).collect::<Vec<_>>()
+                indices
+                    .iter()
+                    .map(|idx| &idx.metadata.name)
+                    .collect::<Vec<_>>()
             )))
         }
     }
@@ -481,7 +553,7 @@ pub trait DatasetIndexExt {
     async fn load_scalar_index<'a, 'b>(
         &'a self,
         criteria: lance_index::IndexCriteria<'b>,
-    ) -> Result<Option<IndexMetadata>>;
+    ) -> Result<Option<IndexEntry>>;
 
     /// Optimize indices.
     ///
@@ -515,7 +587,7 @@ pub trait DatasetIndexExt {
     /// # use lance::{Dataset, Result, index::DatasetIndexExt};
     /// # async fn collect(dataset: &Dataset) -> Result<()> {
     /// let segments = dataset.load_indices_by_name("vector_idx").await?;
-    /// let uuids: Vec<_> = segments.iter().map(|segment| segment.uuid).collect();
+    /// let uuids: Vec<_> = segments.iter().map(|segment| segment.metadata.uuid).collect();
     /// let statistics = dataset.index_segment_statistics("vector_idx", &uuids).await?;
     /// let json = dataset
     ///     .index_statistics_from_segments("vector_idx", statistics)
@@ -620,7 +692,7 @@ mod tests {
             fields: vec![3, 7],
             covering_fields: vec![],
             dataset_version: 42,
-            fragment_bitmap: Some(RoaringBitmap::from_iter([1, 2])),
+            fragment_bitmap: Some((RoaringBitmap::from_iter([1, 2])).into()),
             index_details: Some(Arc::new(prost_types::Any {
                 type_url: "example.IndexDetails".to_string(),
                 value: vec![1, 2, 3],
@@ -678,7 +750,7 @@ mod tests {
             fields: vec![7, 11],
             covering_fields: vec![11],
             dataset_version: 1,
-            fragment_bitmap: Some(RoaringBitmap::from_iter([0u32])),
+            fragment_bitmap: Some((RoaringBitmap::from_iter([0u32])).into()),
             index_details: Some(Arc::new(prost_types::Any {
                 type_url: "test".to_string(),
                 value: vec![],
@@ -718,6 +790,9 @@ mod tests {
         let restored = committed.into_index_segment().unwrap();
         assert_eq!(restored.clustering_id(), Some(4));
         assert_eq!(restored.metadata(), &metadata);
-        assert_eq!(restored.fragment_bitmap(), segment.fragment_bitmap());
+        assert_eq!(
+            restored.fragment_bitmap().clone(),
+            segment.fragment_bitmap().clone()
+        );
     }
 }

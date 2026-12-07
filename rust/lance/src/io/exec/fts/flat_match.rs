@@ -6,6 +6,7 @@
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
+use crate::index::IndexEntry;
 use arrow::array::BooleanBuilder;
 use arrow_array::{Array, BooleanArray};
 use arrow_schema::SchemaRef;
@@ -25,7 +26,6 @@ use futures::stream::{self};
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use lance_arrow::iter_str_array;
 use lance_core::{Error, Result, utils::tracing::StreamTracingExt};
-use lance_table::format::IndexMetadata;
 
 use crate::Dataset;
 use crate::index::scalar::inverted::{
@@ -114,7 +114,7 @@ pub struct FlatMatchFilterExec {
     /// [`MatchQueryExec::new_with_segments`]. `FlatMatchFilterExec` only
     /// uses the first segment's tokenizer, but the full list is preserved so
     /// the field round-trips through `with_new_children`.
-    preset_segments: Option<Vec<IndexMetadata>>,
+    preset_segments: Option<Vec<IndexEntry>>,
     index_name: Option<String>,
     document_column: String,
     resolved_field: Option<ResolvedFtsField>,
@@ -127,7 +127,7 @@ struct FlatMatchFilterStreamOptions {
     query: MatchQuery,
     tokenized_query: Arc<OnceLock<TokenizedQuery>>,
     document_column: String,
-    preset_segments: Option<Vec<IndexMetadata>>,
+    preset_segments: Option<Vec<IndexEntry>>,
     index_name: Option<String>,
     resolved_field: Option<ResolvedFtsField>,
     metrics_set: ExecutionPlanMetricsSet,
@@ -224,7 +224,7 @@ impl FlatMatchFilterExec {
         query: MatchQuery,
         params: FtsSearchParams,
         binding: FtsFilterDocumentBinding,
-        preset_segments: Option<Vec<IndexMetadata>>,
+        preset_segments: Option<Vec<IndexEntry>>,
     ) -> Result<Self> {
         let input_schema = input.schema();
         let mut result = match binding {
@@ -314,7 +314,7 @@ impl FlatMatchFilterExec {
     async fn load_tokenizer_from_preset_segments(
         dataset: &Dataset,
         column: &str,
-        segments: &[IndexMetadata],
+        segments: &[IndexEntry],
         metrics: &IndexMetrics,
     ) -> DataFusionResult<Box<dyn LanceTokenizer>> {
         let index_meta = segments.first().ok_or_else(|| {
@@ -385,7 +385,7 @@ impl FlatMatchFilterExec {
         dataset: Arc<Dataset>,
         query: MatchQuery,
         params: FtsSearchParams,
-        segments: Vec<IndexMetadata>,
+        segments: Vec<IndexEntry>,
     ) -> Self {
         let document_column = query.column.clone().unwrap_or_default();
         Self {
@@ -414,7 +414,7 @@ impl FlatMatchFilterExec {
         &self.dataset
     }
 
-    pub fn preset_segments(&self) -> Option<&[IndexMetadata]> {
+    pub fn preset_segments(&self) -> Option<&[IndexEntry]> {
         self.preset_segments.as_deref()
     }
 
@@ -715,7 +715,7 @@ pub struct FlatMatchQueryExec {
     shared_scorer: Option<Arc<SharedFtsScorer>>,
     /// Optional pre-resolved segment list. See
     /// [`MatchQueryExec::new_with_segments`].
-    preset_segments: Option<Vec<IndexMetadata>>,
+    preset_segments: Option<Vec<IndexEntry>>,
     index_name: Option<String>,
     document_granularity: DocumentGranularity,
     document_column: String,
@@ -833,7 +833,7 @@ impl FlatMatchQueryExec {
         query: MatchQuery,
         params: FtsSearchParams,
         unindexed_input: Arc<dyn ExecutionPlan>,
-        segments: Vec<IndexMetadata>,
+        segments: Vec<IndexEntry>,
     ) -> Result<Self> {
         let document_column = query.column.clone().unwrap_or_default();
         let document_granularity = query.document_granularity.ok_or_else(|| {
@@ -855,7 +855,7 @@ impl FlatMatchQueryExec {
         query: MatchQuery,
         params: FtsSearchParams,
         unindexed_input: Arc<dyn ExecutionPlan>,
-        segments: Vec<IndexMetadata>,
+        segments: Vec<IndexEntry>,
         document_granularity: DocumentGranularity,
         document_column: String,
     ) -> Self {
@@ -996,7 +996,7 @@ impl FlatMatchQueryExec {
         self.prepared_query.as_ref()
     }
 
-    pub fn preset_segments(&self) -> Option<&[IndexMetadata]> {
+    pub fn preset_segments(&self) -> Option<&[IndexEntry]> {
         self.preset_segments.as_deref()
     }
 
@@ -1174,7 +1174,7 @@ impl ExecutionPlan for FlatMatchQueryExec {
                                 let segment = metadata.first().ok_or_else(|| {
                                     Error::internal("FTS tokenizer metadata has no segment")
                                 })?;
-                                load_segment_params(&ds, segment).await?.build()?
+                                load_segment_params(&ds, &segment.metadata).await?.build()?
                             }
                             None => default_text_tokenizer(),
                         };
@@ -1460,12 +1460,12 @@ mod tests {
             .unwrap()
             .unwrap();
         let mut legacy_index_meta = index_meta.clone();
-        legacy_index_meta.index_details = None;
+        legacy_index_meta.metadata.index_details = None;
         let transaction = TransactionBuilder::new(
             dataset.manifest.version,
             Operation::CreateIndex {
-                new_indices: vec![legacy_index_meta],
-                removed_indices: vec![index_meta],
+                new_indices: vec![legacy_index_meta.metadata],
+                removed_indices: vec![index_meta.metadata],
             },
         )
         .build();
@@ -1530,7 +1530,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let index = dataset
-            .open_generic_index("text", &index_meta.uuid, &NoOpMetricsCollector)
+            .open_generic_index("text", &index_meta.metadata.uuid, &NoOpMetricsCollector)
             .await
             .unwrap();
         let inverted_index = index.as_any().downcast_ref::<InvertedIndex>().unwrap();

@@ -898,7 +898,7 @@ async fn test_shallow_clone_base_artifacts_use_base_object_store() {
     assert!(tracker.incremental_stats().read_iops > 0);
 
     let indices = cloned.load_indices().await.unwrap();
-    assert_eq!(indices[0].base_id, Some(base.id));
+    assert_eq!(indices[0].metadata.base_id, Some(base.id));
 
     let _ = tracker.incremental_stats();
     cloned.index_statistics("id_idx").await.unwrap();
@@ -2697,7 +2697,7 @@ async fn test_deep_clone(
     // Validate index exists in cloned dataset
     let cloned_indices = cloned_dataset.load_indices().await.unwrap();
     assert!(!cloned_indices.is_empty());
-    assert_eq!(cloned_indices.first().unwrap().name, "id_idx");
+    assert_eq!(cloned_indices.first().unwrap().metadata.name, "id_idx");
 
     // Verify base_id cleared in cloned manifest and indices
     for frag in cloned_dataset.manifest().fragments.iter() {
@@ -2709,7 +2709,7 @@ async fn test_deep_clone(
         }
     }
     for idx in cloned_indices.iter() {
-        assert!(idx.base_id.is_none());
+        assert!(idx.metadata.base_id.is_none());
     }
 
     // Attempt cloning again to the same target should error
@@ -2827,7 +2827,7 @@ async fn test_deep_clone_copies_blob_v2_sidecars() {
     );
     let cloned_indices = cloned.load_indices().await.unwrap();
     assert_eq!(cloned_indices.len(), 1);
-    assert_eq!(cloned_indices[0].name, "id_idx");
+    assert_eq!(cloned_indices[0].metadata.name, "id_idx");
     assert_eq!(
         count_files(
             cloned.table_state.object_store.as_ref(),
@@ -3056,8 +3056,12 @@ async fn test_deep_clone_cross_store(
     // base reference normalized to local (no external base_paths).
     let cloned_indices = reopened.load_indices().await.unwrap();
     assert_eq!(cloned_indices.len(), 1);
-    assert_eq!(cloned_indices.first().unwrap().name, "id_idx");
-    assert!(cloned_indices.iter().all(|idx| idx.base_id.is_none()));
+    assert_eq!(cloned_indices.first().unwrap().metadata.name, "id_idx");
+    assert!(
+        cloned_indices
+            .iter()
+            .all(|idx| idx.metadata.base_id.is_none())
+    );
 }
 
 #[rstest]
@@ -3891,7 +3895,13 @@ async fn test_chained_shallow_clone_keeps_index_base() {
         .await
         .unwrap();
     let b_indices = dataset_b.load_indices().await.unwrap();
-    let (b_base_id, b_base_paths) = index_base(&dataset_b, &b_indices);
+    let (b_base_id, b_base_paths) = index_base(
+        &dataset_b,
+        &b_indices
+            .iter()
+            .map(|entry| entry.metadata.clone())
+            .collect::<Vec<_>>(),
+    );
     assert_eq!(b_base_id, Some(0));
     assert_eq!(b_base_paths.len(), 1);
     assert_eq!(b_base_paths[&0].path, a_uri);
@@ -3911,7 +3921,13 @@ async fn test_chained_shallow_clone_keeps_index_base() {
         .await
         .unwrap();
     let c_indices = dataset_c.load_indices().await.unwrap();
-    let (c_base_id, c_base_paths) = index_base(&dataset_c, &c_indices);
+    let (c_base_id, c_base_paths) = index_base(
+        &dataset_c,
+        &c_indices
+            .iter()
+            .map(|entry| entry.metadata.clone())
+            .collect::<Vec<_>>(),
+    );
     assert_eq!(c_base_id, Some(0));
     assert_eq!(c_base_paths.len(), 2);
     assert_eq!(c_base_paths[&0].path, a_uri);
@@ -6055,7 +6071,8 @@ async fn forge_legacy_nullable_primary_key(uri: &str, with_mem_wal: bool) -> Dat
         .commit_handler
         .commit(
             &mut manifest,
-            (!indices.is_empty()).then_some(indices),
+            (!indices.is_empty())
+                .then_some(indices.into_iter().map(|entry| entry.metadata).collect()),
             &dataset.table_state.base,
             dataset.table_state.object_store.as_ref(),
             lance_table::io::commit::write_manifest_file_to_path,
@@ -6221,7 +6238,7 @@ async fn a_legacy_nullable_primary_key_can_be_repaired_under_mem_wal() {
             .await
             .unwrap()
             .iter()
-            .any(|index| index.name == lance_index::mem_wal::MEM_WAL_INDEX_NAME),
+            .any(|index| index.metadata.name == lance_index::mem_wal::MEM_WAL_INDEX_NAME),
         "the fixture must really have MemWAL initialised"
     );
 

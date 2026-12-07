@@ -239,7 +239,7 @@ async fn flat_filter_binding_preserves_first_tokenizer(
     if folded_first {
         segments.reverse();
     }
-    let expected_segments = segments.iter().map(|s| s.uuid).collect::<Vec<_>>();
+    let expected_segments = segments.iter().map(|s| s.metadata.uuid).collect::<Vec<_>>();
     let text = StringArray::from(vec![
         Some("hello"),
         Some("HELLO"),
@@ -272,7 +272,7 @@ async fn flat_filter_binding_preserves_first_tokenizer(
             .preset_segments()
             .unwrap()
             .iter()
-            .map(|s| s.uuid)
+            .map(|s| s.metadata.uuid)
             .collect::<Vec<_>>(),
         expected_segments
     );

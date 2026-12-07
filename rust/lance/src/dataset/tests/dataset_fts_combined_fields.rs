@@ -778,7 +778,7 @@ async fn test_fts_combined_fields_on_released_format_fixture(
     let dataset = Dataset::open(&test_dir.path_str()).await.unwrap();
     let indices = dataset.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1);
-    assert_eq!(indices[0].index_version, expected_version);
+    assert_eq!(indices[0].metadata.index_version, expected_version);
 
     // `test_data/{v3.0.1,v4.0.1}/datagen.py` writes 300 rows of
     // "lance database compatibility shared" for id % 3 == 0 and
@@ -2771,7 +2771,7 @@ async fn legacy_row_id_segment(
 
     let meta = ds.load_index_by_name(index_name).await.unwrap().unwrap();
     let index = ds
-        .open_scalar_index(column, &meta.uuid, &NoOpMetricsCollector)
+        .open_scalar_index(column, &meta.metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     let uuid = uuid::Uuid::new_v4();
@@ -2791,7 +2791,7 @@ async fn legacy_row_id_segment(
         index_version: 3,
         index_details: Some(Arc::new(created.index_details)),
         files: Some(index_files_to_table(created.files)),
-        ..meta
+        ..meta.metadata
     };
     // The rewrite changed the files, so the recorded sizes have to follow.
     match crate::index::scalar::inverted::finalize_segment_files_if_needed(ds, &segment)
@@ -2921,11 +2921,11 @@ async fn test_fts_mixed_domain_within_one_index_is_rejected_at_commit() {
     // fixture's two fragments between the address-domain original and the
     // row-id-domain copy.
     let address_segment = lance_table::format::IndexMetadata {
-        fragment_bitmap: Some(roaring::RoaringBitmap::from_iter([0u32])),
-        ..current
+        fragment_bitmap: Some((roaring::RoaringBitmap::from_iter([0u32])).into()),
+        ..current.metadata
     };
     let row_id_segment = lance_table::format::IndexMetadata {
-        fragment_bitmap: Some(roaring::RoaringBitmap::from_iter([1u32])),
+        fragment_bitmap: Some((roaring::RoaringBitmap::from_iter([1u32])).into()),
         ..legacy
     };
     let mut ds = ds;
@@ -3269,14 +3269,14 @@ async fn test_fts_docs_identity_column_matches_index_version(
     // without them `build_scalar_index` relabels it down to whichever legacy
     // version its posting format implies.
     assert_eq!(
-        meta.results_are_row_addrs(),
+        meta.metadata.results_are_row_addrs(),
         stable_row_ids,
         "index_version {} does not match the expected domain",
-        meta.index_version
+        meta.metadata.index_version
     );
 
     // Read the committed docs file's schema straight off disk.
-    let store = LanceIndexStore::from_dataset_for_existing(&ds, &meta)
+    let store = LanceIndexStore::from_dataset_for_existing(&ds, &meta.metadata)
         .await
         .unwrap();
     let mut docs = None;
@@ -3306,7 +3306,7 @@ async fn test_fts_docs_identity_column_matches_index_version(
         columns.iter().any(|name| name == expected_column),
         "docs.lance for index_version {} must name its identity column \
          {expected_column}, got {columns:?}",
-        meta.index_version
+        meta.metadata.index_version
     );
     let unexpected = if expected_column == "_rowaddr" {
         "_rowid"
@@ -3337,7 +3337,7 @@ async fn test_fts_docs_identity_column_matches_index_version(
         .await
         .unwrap();
     let merged = ds.load_index_by_name("title_idx").await.unwrap().unwrap();
-    let merged_store = LanceIndexStore::from_dataset_for_existing(&ds, &merged)
+    let merged_store = LanceIndexStore::from_dataset_for_existing(&ds, &merged.metadata)
         .await
         .unwrap();
     let mut merged_docs = None;
@@ -3362,8 +3362,8 @@ async fn test_fts_docs_identity_column_matches_index_version(
             && !merged_columns.iter().any(|name| name == unexpected),
         "a merge must keep the identity column name, got {merged_columns:?} \
          (merged index_version {}, addr-domain {})",
-        merged.index_version,
-        merged.results_are_row_addrs()
+        merged.metadata.index_version,
+        merged.metadata.results_are_row_addrs()
     );
 
     // And the index still answers, read back through the resolved name.
@@ -3550,7 +3550,7 @@ async fn test_fts_identity_column_survives_a_batch_remapped_merge() {
     create_inverted_indices(&mut ds, &["title"], &combined_fields_test_params()).await;
     let meta = ds.load_index_by_name("title_idx").await.unwrap().unwrap();
     assert!(
-        docs_columns(&ds, &meta)
+        docs_columns(&ds, &meta.metadata)
             .await
             .iter()
             .any(|c| c == "_rowaddr"),
@@ -3558,14 +3558,14 @@ async fn test_fts_identity_column_survives_a_batch_remapped_merge() {
     );
 
     // Open through the batch-remapping loader, then rewrite via a merge.
-    let store = LanceIndexStore::from_dataset_for_existing(&ds, &meta)
+    let store = LanceIndexStore::from_dataset_for_existing(&ds, &meta.metadata)
         .await
         .unwrap();
     let opened = InvertedIndexPlugin
         .load_index_with_remapping(
             Arc::new(store),
-            meta.index_details.as_ref().unwrap().as_ref(),
-            meta.index_version as u32,
+            meta.metadata.index_details.as_ref().unwrap().as_ref(),
+            meta.metadata.index_version as u32,
             Some(Arc::new(IdentityRemapper)),
             &LanceCache::no_cache(),
         )
@@ -3601,7 +3601,7 @@ async fn test_fts_identity_column_survives_a_batch_remapped_merge() {
         uuid,
         index_details: Some(Arc::new(created.index_details)),
         files: Some(lance_index::scalar::index_files_to_table(created.files)),
-        ..meta
+        ..meta.metadata
     };
     let columns = docs_columns(&ds, &rewritten).await;
     assert!(

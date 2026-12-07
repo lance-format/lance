@@ -456,7 +456,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            merged.fragment_bitmap.as_ref().unwrap(),
+            merged.fragment_bitmap.as_deref().unwrap(),
             dataset.table_state.fragment_bitmap.as_ref()
         );
         assert!(
@@ -533,10 +533,18 @@ mod tests {
         assert_eq!(segments.len(), 2);
         let merged = segments
             .iter()
-            .find(|segment| segment.fragment_bitmap.as_ref().unwrap().len() == 2)
+            .find(|segment| {
+                segment
+                    .derived_coverage
+                    .fragment_bitmap()
+                    .as_ref()
+                    .unwrap()
+                    .len()
+                    == 2
+            })
             .unwrap();
         let index = dataset
-            .open_scalar_index("text", &merged.uuid, &NoOpMetricsCollector)
+            .open_scalar_index("text", &merged.metadata.uuid, &NoOpMetricsCollector)
             .await
             .unwrap();
         let index = index.as_any().downcast_ref::<MinHashLshIndex>().unwrap();
@@ -645,7 +653,12 @@ mod tests {
         assert_eq!(
             segments
                 .iter()
-                .flat_map(|segment| segment.fragment_bitmap.as_ref().unwrap().iter())
+                .flat_map(|segment| segment
+                    .derived_coverage
+                    .fragment_bitmap()
+                    .as_ref()
+                    .unwrap()
+                    .iter())
                 .collect::<RoaringBitmap>(),
             *dataset.table_state.fragment_bitmap
         );
@@ -756,11 +769,13 @@ mod tests {
 
         let mut dataset = DatasetBuilder::from_uri(uri).load().await.unwrap();
         let segments = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
-        let old_uuid = segments[0].uuid;
+        let old_uuid = segments[0].metadata.uuid;
         if !bounded {
             // An explicit merge of the deferred segment
             let merged = dataset
-                .merge_existing_index_segments(segments)
+                .merge_existing_index_segments(
+                    segments.into_iter().map(|entry| entry.metadata).collect(),
+                )
                 .await
                 .unwrap();
             dataset
@@ -807,12 +822,21 @@ mod tests {
         let segments = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
         assert_eq!(segments.len(), if bounded { 3 } else { 1 });
         if bounded {
-            assert!(segments.iter().any(|segment| segment.uuid == old_uuid));
+            assert!(
+                segments
+                    .iter()
+                    .any(|segment| segment.metadata.uuid == old_uuid)
+            );
         }
         assert_eq!(
             segments
                 .iter()
-                .flat_map(|segment| segment.fragment_bitmap.as_ref().unwrap().iter())
+                .flat_map(|segment| segment
+                    .derived_coverage
+                    .fragment_bitmap()
+                    .as_ref()
+                    .unwrap()
+                    .iter())
                 .collect::<RoaringBitmap>(),
             *dataset.table_state.fragment_bitmap
         );
@@ -863,14 +887,21 @@ mod tests {
         let sources = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
         assert_eq!(sources.len(), 2);
         if shallow_clone {
-            assert!(sources.iter().all(|source| source.base_id.is_some()));
+            assert!(
+                sources
+                    .iter()
+                    .all(|source| source.metadata.base_id.is_some())
+            );
         } else {
             let remap = dataset
                 .open_frag_reuse_index(&NoOpMetricsCollector)
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(fragment_reuse_affects_segments(&remap, sources.iter()));
+            assert!(fragment_reuse_affects_segments(
+                &remap,
+                sources.iter().map(|entry| &entry.metadata)
+            ));
         }
 
         let data_files: Vec<_> = dataset
@@ -898,9 +929,9 @@ mod tests {
 
         let segments = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
         assert_eq!(segments.len(), 1);
-        assert!(segments[0].base_id.is_none());
+        assert!(segments[0].metadata.base_id.is_none());
         assert_eq!(
-            segments[0].fragment_bitmap.as_ref(),
+            segments[0].derived_coverage.fragment_bitmap().as_ref(),
             Some(dataset.table_state.fragment_bitmap.as_ref())
         );
         for id in (0..8).filter(|&id| id != 1) {
@@ -947,7 +978,11 @@ mod tests {
         let segments = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
         assert_eq!(segments.len(), 1);
         assert_eq!(
-            segments[0].fragment_bitmap.as_ref().unwrap(),
+            segments[0]
+                .derived_coverage
+                .fragment_bitmap()
+                .as_ref()
+                .unwrap(),
             dataset.table_state.fragment_bitmap.as_ref()
         );
         for id in [0, 3, 5] {
@@ -985,10 +1020,15 @@ mod tests {
         assert_eq!(segments.len(), 2);
         if let Some(alias) = alias {
             for segment in &mut segments {
-                Arc::make_mut(segment.index_details.as_mut().unwrap()).type_url = alias.into();
+                Arc::make_mut(segment.metadata.index_details.as_mut().unwrap()).type_url =
+                    alias.into();
             }
             dataset
-                .commit_existing_index_segments(INDEX_NAME, "text", segments)
+                .commit_existing_index_segments(
+                    INDEX_NAME,
+                    "text",
+                    segments.into_iter().map(|entry| entry.metadata).collect(),
+                )
                 .await
                 .unwrap();
         }
@@ -997,7 +1037,9 @@ mod tests {
         assert_eq!(search_ids(&dataset, 2, 1).await, vec![2]);
         let segments = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
         let mut merged = dataset
-            .merge_existing_index_segments(segments)
+            .merge_existing_index_segments(
+                segments.into_iter().map(|entry| entry.metadata).collect(),
+            )
             .await
             .unwrap();
         assert_eq!(merged.index_version, MINHASH_LSH_INDEX_VERSION as i32);
@@ -1105,7 +1147,11 @@ mod tests {
         assert!(before.contains(&2), "before merge: {before:?}");
 
         let segments = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
-        let merged = dataset.merge_existing_index_segments(segments).await;
+        let merged = dataset
+            .merge_existing_index_segments(
+                segments.into_iter().map(|entry| entry.metadata).collect(),
+            )
+            .await;
         if enable_stable_row_ids {
             // Merging must be refused outright, not silently corrupt the ids.
             let err = merged.unwrap_err();
@@ -1143,7 +1189,10 @@ mod tests {
             dataset.optimize_indices(&options).await.unwrap();
             let segments = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
             assert_eq!(segments.len(), 1);
-            assert_eq!(segments[0].index_version, MINHASH_LSH_INDEX_VERSION as i32);
+            assert_eq!(
+                segments[0].metadata.index_version,
+                MINHASH_LSH_INDEX_VERSION as i32
+            );
             for id in 0..8 {
                 assert_eq!(
                     search_text_ids(dataset.scan().fast_search(), row_text(id), 1).await,

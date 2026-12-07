@@ -186,11 +186,11 @@ async fn usable_vector_index(
 
     let column_id = dataset.schema().field_id(column)?;
     Ok(dataset.load_indices().await?.iter().find_map(|index| {
-        (index.fields.first() == Some(&column_id)
-            && crate::index::segment::index_type_is_known(index)
-            && crate::index::vector::details::metric_type_from_index_metadata(index)
+        (index.metadata.fields.first() == Some(&column_id)
+            && crate::index::segment::index_type_is_known(&index.metadata)
+            && crate::index::vector::details::metric_type_from_index_metadata(&index.metadata)
                 .is_none_or(|metric| metric == distance_type))
-        .then(|| index.name.clone())
+        .then(|| index.metadata.name.clone())
     }))
 }
 
@@ -212,7 +212,7 @@ async fn index_covers_all_fragments(dataset: &Dataset, name: &str) -> Result<boo
         .load_indices_by_name(name)
         .await?
         .iter()
-        .any(|segment| segment.fragment_bitmap.is_none());
+        .any(|segment| segment.derived_coverage.fragment_bitmap().is_none());
     if unknown_coverage {
         return Ok(true);
     }
@@ -3987,7 +3987,8 @@ mod tests {
                 .load_indices_by_name("vector_idx")
                 .await
                 .unwrap()[0]
-                .fragment_bitmap
+                .derived_coverage
+                .fragment_bitmap()
                 .as_ref()
                 .unwrap()
                 .is_empty(),

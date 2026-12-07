@@ -61,7 +61,7 @@ pub(crate) fn validate_segment_metadata(
                 index_name
             )));
         }
-        covered_fragments |= fragment_bitmap;
+        covered_fragments |= &**fragment_bitmap;
     }
 
     Ok(covered_fragments)

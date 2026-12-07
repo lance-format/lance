@@ -51,9 +51,16 @@ pub(super) async fn forget_json_index_target_type(dataset: &mut Dataset, name: &
         .unwrap()
         .into_iter()
         .map(|segment| {
-            let details =
-                JsonIndexDetails::decode(segment.index_details.as_ref().unwrap().value.as_slice())
-                    .unwrap();
+            let details = JsonIndexDetails::decode(
+                segment
+                    .metadata
+                    .index_details
+                    .as_ref()
+                    .unwrap()
+                    .value
+                    .as_slice(),
+            )
+            .unwrap();
             assert_ne!(
                 details.target_data_type,
                 JsonTargetDataType::Unspecified as i32,
@@ -65,7 +72,7 @@ pub(super) async fn forget_json_index_target_type(dataset: &mut Dataset, name: &
             };
             IndexMetadata {
                 index_details: Some(Arc::new(prost_types::Any::from_msg(&details).unwrap())),
-                ..segment
+                ..segment.metadata
             }
         })
         .collect::<Vec<_>>();
@@ -242,7 +249,7 @@ async fn test_legacy_btree_index_reports_key_type_from_metadata() {
     let dataset = Dataset::open(&test_dir.path_str()).await.unwrap();
     let indices = dataset.load_indices().await.unwrap();
     let index = indices.last().unwrap().clone();
-    let details = index.index_details.clone().unwrap();
+    let details = index.metadata.index_details.clone().unwrap();
     let index_details = IndexDetails(details.clone());
     let plugin = index_details.get_plugin().unwrap();
     assert_eq!(plugin.name(), "BTree");
@@ -254,7 +261,7 @@ async fn test_legacy_btree_index_reports_key_type_from_metadata() {
         .io_tracker()
         .clone();
     let store = Arc::new(
-        LanceIndexStore::from_dataset_for_existing(&dataset, &index)
+        LanceIndexStore::from_dataset_for_existing(&dataset, &index.metadata)
             .await
             .unwrap(),
     );
@@ -694,11 +701,18 @@ async fn assert_json_scan_coverage(
             let segment = stats
                 .segments
                 .iter()
-                .find(|segment| segment.uuid == metadata.uuid)
+                .find(|segment| segment.uuid == metadata.metadata.uuid)
                 .unwrap();
-            let wrapper =
-                JsonIndexDetails::decode(metadata.index_details.as_ref().unwrap().value.as_slice())
-                    .unwrap();
+            let wrapper = JsonIndexDetails::decode(
+                metadata
+                    .metadata
+                    .index_details
+                    .as_ref()
+                    .unwrap()
+                    .value
+                    .as_slice(),
+            )
+            .unwrap();
             let target = wrapper.target_details.as_ref().unwrap();
             let type_needs_recovery = wrapper.target_data_type
                 == JsonTargetDataType::Unspecified as i32
@@ -707,11 +721,11 @@ async fn assert_json_scan_coverage(
             all_covered &= expected.is_some();
             assert_eq!(
                 segment.covered_fragment_ids.as_ref(),
-                expected.and(metadata.fragment_bitmap.as_ref())
+                expected.and(metadata.derived_coverage.fragment_bitmap().as_ref())
             );
             assert_eq!(segment.covered_fragment_live_rows, expected);
             assert!(segment.details.is_some());
-            assert_eq!(segment.size_bytes, metadata.total_size_bytes());
+            assert_eq!(segment.size_bytes, metadata.metadata.total_size_bytes());
         }
         assert_eq!(
             stats.coverage.is_some(),
@@ -757,9 +771,9 @@ async fn test_json_unreadable_target_type_falls_back_to_scan(
         .pop()
         .unwrap();
     let lookup_path = dataset
-        .indice_files_dir(&index)
+        .indice_files_dir(&index.metadata)
         .unwrap()
-        .join(index.uuid.to_string())
+        .join(index.metadata.uuid.to_string())
         .join("page_lookup.lance");
     dataset
         .table_state
@@ -1005,9 +1019,17 @@ async fn test_json_multi_segment_same_type_different_path_is_not_routed(
     let paths = committed
         .iter()
         .map(|segment| {
-            JsonIndexDetails::decode(segment.index_details.as_ref().unwrap().value.as_slice())
-                .unwrap()
-                .path
+            JsonIndexDetails::decode(
+                segment
+                    .metadata
+                    .index_details
+                    .as_ref()
+                    .unwrap()
+                    .value
+                    .as_slice(),
+            )
+            .unwrap()
+            .path
         })
         .collect::<Vec<_>>();
     assert_eq!(paths, vec!["a", "b"]);
@@ -1106,11 +1128,19 @@ async fn test_json_multi_segment_requires_one_target_kind_and_config(
     let target_types = committed
         .iter()
         .map(|segment| {
-            JsonIndexDetails::decode(segment.index_details.as_ref().unwrap().value.as_slice())
-                .unwrap()
-                .target_details
-                .unwrap()
-                .type_url
+            JsonIndexDetails::decode(
+                segment
+                    .metadata
+                    .index_details
+                    .as_ref()
+                    .unwrap()
+                    .value
+                    .as_slice(),
+            )
+            .unwrap()
+            .target_details
+            .unwrap()
+            .type_url
         })
         .collect::<Vec<_>>();
     assert_eq!(target_types.len(), 2);
@@ -1196,9 +1226,16 @@ async fn test_json_multi_segment_requires_one_target_config(
         .unwrap()
         .iter()
         .map(|segment| {
-            let details =
-                JsonIndexDetails::decode(segment.index_details.as_ref().unwrap().value.as_slice())
-                    .unwrap();
+            let details = JsonIndexDetails::decode(
+                segment
+                    .metadata
+                    .index_details
+                    .as_ref()
+                    .unwrap()
+                    .value
+                    .as_slice(),
+            )
+            .unwrap();
             details
                 .target_details
                 .unwrap()
@@ -1357,9 +1394,9 @@ async fn test_json_unrecorded_ngram_target_type_recovers(
         .pop()
         .unwrap();
     let postings_path = dataset
-        .indice_files_dir(&index)
+        .indice_files_dir(&index.metadata)
         .unwrap()
-        .join(index.uuid.to_string())
+        .join(index.metadata.uuid.to_string())
         .join(lance_index::scalar::ngram::POSTINGS_FILENAME);
     dataset
         .table_state
@@ -1420,11 +1457,25 @@ async fn test_json_malformed_details_fall_back_to_scan_without_panicking(
         .unwrap()
         .pop()
         .unwrap();
-    let details =
-        JsonIndexDetails::decode(segment.index_details.as_ref().unwrap().value.as_slice()).unwrap();
+    let details = JsonIndexDetails::decode(
+        segment
+            .metadata
+            .index_details
+            .as_ref()
+            .unwrap()
+            .value
+            .as_slice(),
+    )
+    .unwrap();
     let rewritten = match variant {
         "undecodable" => prost_types::Any {
-            type_url: segment.index_details.as_ref().unwrap().type_url.clone(),
+            type_url: segment
+                .metadata
+                .index_details
+                .as_ref()
+                .unwrap()
+                .type_url
+                .clone(),
             value: b"not a protobuf message".to_vec(),
         },
         "missing_target" => {
@@ -1445,12 +1496,19 @@ async fn test_json_malformed_details_fall_back_to_scan_without_panicking(
         }
         other => panic!("unknown fixture variant {other}"),
     };
-    segment = IndexMetadata {
+    segment = crate::utils::test::index_entry(IndexMetadata {
         index_details: Some(Arc::new(rewritten)),
-        ..segment
-    };
+        ..segment.metadata
+    });
     dataset
-        .commit_existing_index_segments("json_p_idx", "json", vec![segment])
+        .commit_existing_index_segments(
+            "json_p_idx",
+            "json",
+            vec![segment]
+                .into_iter()
+                .map(|entry| entry.metadata)
+                .collect(),
+        )
         .await
         .unwrap();
 
@@ -1521,12 +1579,19 @@ async fn test_json_missing_segment_with_recorded_sibling_declines_name(
         .await
         .unwrap()
         .into_iter()
-        .find(|segment| segment.fragment_bitmap.as_ref().unwrap().contains(1))
+        .find(|segment| {
+            segment
+                .derived_coverage
+                .fragment_bitmap()
+                .as_ref()
+                .unwrap()
+                .contains(1)
+        })
         .unwrap();
     let lookup_path = dataset
-        .indice_files_dir(&unrecoverable)
+        .indice_files_dir(&unrecoverable.metadata)
         .unwrap()
-        .join(unrecoverable.uuid.to_string())
+        .join(unrecoverable.metadata.uuid.to_string())
         .join("page_lookup.lance");
     dataset
         .table_state
@@ -1651,9 +1716,9 @@ async fn test_json_type_recovery_planning_reads_only_index_metadata(
         .pop()
         .unwrap();
     let lookup_path = dataset
-        .indice_files_dir(&index)
+        .indice_files_dir(&index.metadata)
         .unwrap()
-        .join(index.uuid.to_string())
+        .join(index.metadata.uuid.to_string())
         .join("page_lookup.lance");
     let lookup_size = dataset
         .table_state
@@ -1667,7 +1732,7 @@ async fn test_json_type_recovery_planning_reads_only_index_metadata(
         lookup_size > 8 * 1024,
         "the fixture needs a lookup file whose rows are distinguishable from its metadata, \
          got {lookup_size} bytes at {lookup_path} for index {}",
-        index.uuid
+        index.metadata.uuid
     );
 
     // A fresh session, so planning starts with no cached index metadata.
@@ -1883,9 +1948,9 @@ async fn test_json_zonemap_type_recovery_planning_reads_only_metadata(
         .pop()
         .unwrap();
     let zonemap_path = dataset
-        .indice_files_dir(&index)
+        .indice_files_dir(&index.metadata)
         .unwrap()
-        .join(index.uuid.to_string())
+        .join(index.metadata.uuid.to_string())
         .join("zonemap.lance");
     let zonemap_size = dataset
         .table_state
@@ -2169,12 +2234,13 @@ async fn test_json_backing_query_eligibility(
             .remove(0);
         let outer = JsonIndexDetails {
             path: "p".into(),
-            target_details: segment.index_details.as_deref().cloned(),
-            target_index_version: Some(segment.index_version as u32),
+            target_details: segment.metadata.index_details.as_deref().cloned(),
+            target_index_version: Some(segment.metadata.index_version as u32),
             target_data_type: JsonTargetDataType::Utf8 as i32,
         };
-        segment.index_details = Some(Arc::new(prost_types::Any::from_msg(&outer).unwrap()));
-        persist_fixture(&mut dataset, vec![segment]).await;
+        segment.metadata.index_details =
+            Some(Arc::new(prost_types::Any::from_msg(&outer).unwrap()));
+        persist_fixture(&mut dataset, vec![segment.metadata]).await;
     }
     assert_json_scan_coverage(&dataset, "json_p_idx", routes.then_some(4), routes).await;
     let dataset = DatasetBuilder::from_uri(uri.as_str()).load().await.unwrap();

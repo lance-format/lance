@@ -169,7 +169,7 @@ async fn write_v0_segment(
     IndexMetadata {
         uuid,
         dataset_version: dataset.manifest.version,
-        fragment_bitmap: Some(RoaringBitmap::from_iter(fragments.iter().copied())),
+        fragment_bitmap: Some((RoaringBitmap::from_iter(fragments.iter().copied())).into()),
         index_version: ZoneMapIndexVersion::V0 as i32,
         files: Some(index_files_to_table(files)),
         created_at: None,
@@ -223,13 +223,13 @@ async fn dataset_with_v0_coverage(uri: &str, extra_fragments: &[[Option<f64>; 4]
         .unwrap();
     let current = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
     assert_eq!(current.len(), 1);
-    assert_eq!(current[0].index_version, 1);
-    let v0 = write_v0_segment(&dataset, &current[0], &[0, 1], &values).await;
+    assert_eq!(current[0].metadata.index_version, 1);
+    let v0 = write_v0_segment(&dataset, &current[0].metadata, &[0, 1], &values).await;
     let transaction = Transaction::new(
         dataset.manifest.version,
         Operation::CreateIndex {
             new_indices: vec![v0],
-            removed_indices: current,
+            removed_indices: current.into_iter().map(|entry| entry.metadata).collect(),
         },
         None,
     );
@@ -350,7 +350,7 @@ async fn test_v8_zonemap_segment_is_rebuilt_as_version_1(#[case] task_limit: Opt
     assert_eq!(after[0].index_version, 1);
     assert_ne!(after[0].uuid, before[0].uuid);
     assert_eq!(
-        after[0].fragment_bitmap.as_ref().unwrap(),
+        after[0].fragment_bitmap.as_deref().unwrap(),
         dataset.table_state.fragment_bitmap.as_ref(),
         "the rebuilt segment covers every fragment"
     );
@@ -379,7 +379,16 @@ async fn test_version_0_float_segment_is_read_then_rebuilt() {
     let v0 = only_segment(&raw_manifest_indices(&dataset).await).clone();
     assert_eq!(v0.index_version, 0);
     assert_eq!(
-        only_segment(&dataset.load_indices().await.unwrap()).uuid,
+        only_segment(
+            &dataset
+                .load_indices()
+                .await
+                .unwrap()
+                .iter()
+                .map(|entry| entry.metadata.clone())
+                .collect::<Vec<_>>()
+        )
+        .uuid,
         v0.uuid,
         "a version 0 segment is usable"
     );
@@ -459,7 +468,7 @@ async fn test_version_0_float_segment_is_read_then_rebuilt() {
         "the version 0 file is not updated in place"
     );
     assert_eq!(
-        v1.fragment_bitmap.as_ref().unwrap(),
+        v1.fragment_bitmap.as_deref().unwrap(),
         dataset.table_state.fragment_bitmap.as_ref()
     );
     // Appended rows: 8:20.0 9:NaN 10:-NaN 11:2.5.
@@ -513,12 +522,16 @@ async fn test_unsupported_zonemap_version_is_hidden_but_preserved() {
     let current = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
     assert_eq!(current.len(), 1);
     let mut future = current.clone();
-    future[0].index_version = ZoneMapIndexVersion::CURRENT as i32 + 1;
+    future[0].metadata.index_version = ZoneMapIndexVersion::CURRENT as i32 + 1;
     let transaction = Transaction::new(
         dataset.manifest.version,
         Operation::CreateIndex {
-            new_indices: future.clone(),
-            removed_indices: current,
+            new_indices: future
+                .clone()
+                .into_iter()
+                .map(|entry| entry.metadata)
+                .collect(),
+            removed_indices: current.into_iter().map(|entry| entry.metadata).collect(),
         },
         None,
     );
@@ -559,7 +572,7 @@ async fn test_unsupported_zonemap_version_is_hidden_but_preserved() {
     };
     assert_eq!(
         without_created_at(raw_manifest_indices(&reopened).await),
-        without_created_at(future)
+        without_created_at(future.into_iter().map(|entry| entry.metadata).collect())
     );
     assert_eq!(
         assert_query_agrees(&reopened, "val > 2.0", false).await,
@@ -611,7 +624,7 @@ async fn test_staged_version_1_intermediates_merge_beside_version_0_coverage() {
         .unwrap();
     assert_eq!(merged.index_version, 1);
     assert_eq!(
-        merged.fragment_bitmap.as_ref().unwrap(),
+        merged.fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([2u32, 3])
     );
     dataset
@@ -628,7 +641,15 @@ async fn test_staged_version_1_intermediates_merge_beside_version_0_coverage() {
     assert_eq!(segments[0].index_version, 0);
     assert_eq!(segments[1].uuid, merged.uuid);
     assert_eq!(segments[1].index_version, 1);
-    let usable = segments_named(&dataset.load_indices().await.unwrap());
+    let usable = segments_named(
+        &dataset
+            .load_indices()
+            .await
+            .unwrap()
+            .iter()
+            .map(|entry| entry.metadata.clone())
+            .collect::<Vec<_>>(),
+    );
     assert_eq!(usable.len(), 2, "both versions serve queries");
 
     // Rows 8..16: 8:20.0 9:NaN 10:-NaN 11:2.5 12:30.0 13:null 14:31.0 15:0.5.
@@ -665,7 +686,16 @@ async fn test_staged_version_1_intermediates_merge_beside_version_0_coverage() {
     assert_eq!(raw_manifest_indices(&dataset).await, before);
     let reopened = Dataset::open(dir.as_str()).await.unwrap();
     assert_eq!(
-        segments_named(&reopened.load_indices().await.unwrap()).len(),
+        segments_named(
+            &reopened
+                .load_indices()
+                .await
+                .unwrap()
+                .iter()
+                .map(|entry| entry.metadata.clone())
+                .collect::<Vec<_>>()
+        )
+        .len(),
         2
     );
     assert_eq!(
@@ -689,7 +719,7 @@ async fn test_staged_version_1_intermediates_merge_beside_version_0_coverage() {
     assert_eq!(upgraded.len(), 1);
     assert_eq!(upgraded[0].index_version, 1);
     assert_eq!(
-        upgraded[0].fragment_bitmap.as_ref().unwrap(),
+        upgraded[0].fragment_bitmap.as_deref().unwrap(),
         dataset.table_state.fragment_bitmap.as_ref()
     );
     assert_eq!(
@@ -756,7 +786,7 @@ async fn test_split_zonemap_appends_with_dormant_v0_reference() {
     assert_eq!(segments[0].uuid, v1_uuid);
     assert_eq!(segments[1].index_version, 1);
     assert_eq!(
-        segments[1].fragment_bitmap.as_ref().unwrap(),
+        segments[1].fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter([2])
     );
     assert_eq!(

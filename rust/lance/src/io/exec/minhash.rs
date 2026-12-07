@@ -10,6 +10,7 @@
 
 use std::sync::Arc;
 
+use crate::index::IndexEntry;
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use arrow_array::{ArrayRef, Float32Array, RecordBatch, UInt64Array};
@@ -41,7 +42,6 @@ use lance_index::scalar::minhash_lsh::{
 use lance_index::vector::DIST_COL;
 use lance_index::vector::graph::OrderedFloat;
 use lance_select::RowAddrMask;
-use lance_table::format::IndexMetadata;
 use tracing::instrument;
 
 use super::PreFilterSource;
@@ -54,16 +54,16 @@ use crate::index::{loading::DatasetIndexInternalExt, segment::validate_segment_p
 async fn open_minhash_segment(
     dataset: &Dataset,
     column: &str,
-    segment: &IndexMetadata,
+    segment: &IndexEntry,
     metrics: &IndexMetrics,
 ) -> Result<Arc<dyn ScalarIndex>> {
     let index = dataset
-        .open_scalar_index(column, &segment.uuid, metrics)
+        .open_scalar_index(column, &segment.metadata.uuid, metrics)
         .await?;
     if index.as_any().downcast_ref::<MinHashLshIndex>().is_none() {
         return Err(Error::invalid_input(format!(
             "Index segment {} on column {column} is a {} index, not a MinHash LSH index",
-            segment.uuid,
+            segment.metadata.uuid,
             index.index_type()
         )));
     }
@@ -87,7 +87,7 @@ pub struct MinHashSearchExec {
     dataset: Arc<Dataset>,
     query: MinHashQuery,
     limit: usize,
-    segments: Arc<[IndexMetadata]>,
+    segments: Arc<[IndexEntry]>,
     prefilter_source: PreFilterSource,
     /// Rows whose indexed value was replaced by a data overlay after the
     /// index was built; they are excluded from the results.
@@ -102,7 +102,7 @@ impl MinHashSearchExec {
         dataset: Arc<Dataset>,
         query: MinHashQuery,
         limit: usize,
-        segments: Vec<IndexMetadata>,
+        segments: Vec<IndexEntry>,
         prefilter_source: PreFilterSource,
         overlay_block: Option<RowAddrMask>,
         external_mask: Option<Arc<RowAddrMask>>,
@@ -233,7 +233,13 @@ impl ExecutionPlan for MinHashSearchExec {
             // Signatures are only comparable across segments built with the
             // same parameters; guard against segments that bypassed the
             // commit-time validation (for example written by external tools).
-            validate_segment_params_compatible(&[], &segments)?;
+            validate_segment_params_compatible(
+                &[],
+                &segments
+                    .iter()
+                    .map(|entry| entry.metadata.clone())
+                    .collect::<Vec<_>>(),
+            )?;
             let indices = try_join_all(segments.iter().map(|segment| {
                 open_minhash_segment(&dataset, &query.column, segment, &index_metrics)
             }))
@@ -354,12 +360,12 @@ fn rank_order() -> LexOrdering {
 async fn segment_row_addr_to_row_id(
     dataset: &Dataset,
     index: &dyn ScalarIndex,
-    segment: &IndexMetadata,
+    segment: &IndexEntry,
 ) -> Result<Option<Arc<RowAddrToRowId>>> {
     if !index.results_are_row_addresses() || !dataset.manifest.uses_stable_row_ids() {
         return Ok(None);
     }
-    let fragment_ids = match &segment.fragment_bitmap {
+    let fragment_ids = match &segment.derived_coverage.fragment_bitmap() {
         Some(fragment_bitmap) => fragment_bitmap.iter().collect::<Vec<_>>(),
         None => dataset
             .manifest

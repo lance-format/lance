@@ -620,7 +620,7 @@ pub use lance_table_runtime::caches::DerivedIndexListingKey;
 /// Query-visible metadata and whether a later call should retry derivation.
 #[derive(Debug)]
 pub(crate) struct QueryIndexListing {
-    pub(crate) indices: Arc<Vec<IndexMetadata>>,
+    pub(crate) indices: Arc<Vec<crate::index::IndexEntry>>,
     pub(crate) retry_derivation: bool,
 }
 

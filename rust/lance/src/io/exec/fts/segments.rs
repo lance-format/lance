@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use crate::index::IndexEntry;
 use futures::TryStreamExt;
 use futures::future::try_join_all;
 use futures::stream::{self, StreamExt};
@@ -18,7 +19,6 @@ use lance_index::prefilter::PreFilter;
 use lance_index::scalar::inverted::builder::ScoredDoc;
 use lance_index::scalar::inverted::query::{FtsSearchParams, Operator, Tokens};
 use lance_index::scalar::inverted::{CombinedFieldColumn, InvertedIndex, MemBM25Scorer};
-use lance_table::format::IndexMetadata;
 
 use super::matches::PreparedMatch;
 use super::selection::FtsIndexMetrics;
@@ -62,7 +62,7 @@ pub(super) type RowAddrToRowId = dyn Fn(u64) -> Option<u64> + Send + Sync;
 /// point that sees every index a query reads.
 pub(super) fn fts_segments_are_address_domain(
     dataset: &Dataset,
-    segments: &[IndexMetadata],
+    segments: &[IndexEntry],
 ) -> Result<bool> {
     if !dataset.manifest.uses_stable_row_ids() {
         return Ok(true);
@@ -80,22 +80,22 @@ pub(super) fn fts_segments_are_address_domain(
 /// -- the columns of one multi-column query -- nothing refuses it at write
 /// time and nothing could: rebuilding one column's index is a legitimate
 /// commit on its own, and only a query spanning both makes the pair wrong.
-fn shared_segment_domain(segments: &[IndexMetadata]) -> Result<bool> {
+fn shared_segment_domain(segments: &[IndexEntry]) -> Result<bool> {
     let Some(first) = segments.first() else {
         return Ok(true);
     };
-    let first_is_row_addrs = first.results_are_row_addrs();
+    let first_is_row_addrs = first.metadata.results_are_row_addrs();
     if let Some(other) = segments
         .iter()
-        .find(|segment| segment.results_are_row_addrs() != first_is_row_addrs)
+        .find(|segment| segment.metadata.results_are_row_addrs() != first_is_row_addrs)
     {
-        let describe = |segment: &IndexMetadata| {
+        let describe = |segment: &IndexEntry| {
             format!(
                 "'{}' ({}, index_version {}) stores row {}",
-                segment.name,
-                segment.uuid,
-                segment.index_version,
-                if segment.results_are_row_addrs() {
+                segment.metadata.name,
+                segment.metadata.uuid,
+                segment.metadata.index_version,
+                if segment.metadata.results_are_row_addrs() {
                     "addresses"
                 } else {
                     "ids"
@@ -121,13 +121,13 @@ fn shared_segment_domain(segments: &[IndexMetadata]) -> Result<bool> {
 pub(super) async fn open_fts_segment(
     dataset: &Dataset,
     column: &str,
-    segment: &IndexMetadata,
+    segment: &IndexEntry,
     coverage: Option<(&SegmentCoverage, usize)>,
     metrics: &dyn MetricsCollector,
 ) -> Result<Arc<InvertedIndex>> {
     let open = async {
         let index = dataset
-            .open_scalar_index(column, &segment.uuid, metrics)
+            .open_scalar_index(column, &segment.metadata.uuid, metrics)
             .await?;
         index
             .as_any()
@@ -136,7 +136,7 @@ pub(super) async fn open_fts_segment(
             .ok_or_else(|| {
                 Error::invalid_input(format!(
                     "Index for column {} and segment {} is not an inverted index",
-                    column, segment.uuid
+                    column, segment.metadata.uuid
                 ))
             })
     };
@@ -166,7 +166,7 @@ pub(super) async fn open_fts_segment(
 pub(super) async fn open_fts_segments(
     dataset: &Dataset,
     column: &str,
-    segments: &[IndexMetadata],
+    segments: &[IndexEntry],
     metrics: &dyn MetricsCollector,
 ) -> Result<Vec<Arc<InvertedIndex>>> {
     let segment_refs = segments.iter().collect::<Vec<_>>();
@@ -188,7 +188,7 @@ pub(super) async fn open_fts_segments(
     // and a row address are the same value, so coverage resolves identically
     // either way.
     let row_domain = match segments.first() {
-        Some(first) if first.results_are_row_addrs() => SegmentRowDomain::RowAddress,
+        Some(first) if first.metadata.results_are_row_addrs() => SegmentRowDomain::RowAddress,
         _ => SegmentRowDomain::RowId,
     };
     let coverage = SegmentCoverage::resolve(dataset, &segment_refs, row_domain).await?;
@@ -408,7 +408,7 @@ pub(super) fn translate_row_ids_and_scores(
 pub async fn open_fts_segments_without_coverage(
     dataset: &Dataset,
     column: &str,
-    segments: &[IndexMetadata],
+    segments: &[IndexEntry],
     metrics: &dyn MetricsCollector,
 ) -> Result<Vec<Arc<InvertedIndex>>> {
     try_join_all(
@@ -433,7 +433,7 @@ pub async fn open_fts_segments_without_coverage(
 pub(super) async fn segments_the_prefilter_may_match(
     dataset: &Dataset,
     indices: &[Arc<InvertedIndex>],
-    segments: &[IndexMetadata],
+    segments: &[IndexEntry],
     pre_filter: &dyn PreFilter,
     address_domain: bool,
     metrics: &FtsIndexMetrics,
@@ -441,7 +441,7 @@ pub(super) async fn segments_the_prefilter_may_match(
     if indices.len() != segments.len() {
         return indices.to_vec();
     }
-    let segment_refs: Vec<&IndexMetadata> = segments.iter().collect();
+    let segment_refs: Vec<&IndexEntry> = segments.iter().collect();
     let coverages = if address_domain {
         match crate::index::frag_reuse::resolve_query_segment_coverages(dataset, &segment_refs)
             .await
@@ -479,7 +479,7 @@ pub(super) async fn segments_the_prefilter_may_match(
 pub(super) async fn combined_columns_the_prefilter_may_match(
     dataset: &Dataset,
     columns: Vec<CombinedFieldColumn>,
-    segments: &[IndexMetadata],
+    segments: &[IndexEntry],
     pre_filter: &dyn PreFilter,
     address_domain: bool,
     metrics: &FtsIndexMetrics,
@@ -710,6 +710,7 @@ pub(super) async fn search_segments(
 
 #[cfg(test)]
 mod tests {
+    use lance_table::format::IndexMetadata;
     /// The cheap gate never hides a tie the full check would have found: for
     /// every shape of (count, requested, searched), `cutoff_tie_unresolved`
     /// implies `cutoff_may_be_tied`. Callers skip materializing scores on the
@@ -797,15 +798,15 @@ mod tests {
         assert!(shared_segment_domain(&[]).unwrap());
         assert!(
             shared_segment_domain(&[
-                segment("title_idx", ADDR_VERSION),
-                segment("title_idx", ADDR_VERSION),
+                crate::utils::test::index_entry(segment("title_idx", ADDR_VERSION)),
+                crate::utils::test::index_entry(segment("title_idx", ADDR_VERSION)),
             ])
             .unwrap()
         );
         assert!(
             !shared_segment_domain(&[
-                segment("title_idx", LEGACY_VERSION),
-                segment("title_idx", LEGACY_VERSION),
+                crate::utils::test::index_entry(segment("title_idx", LEGACY_VERSION)),
+                crate::utils::test::index_entry(segment("title_idx", LEGACY_VERSION)),
             ])
             .unwrap()
         );
@@ -819,8 +820,8 @@ mod tests {
     fn disagreeing_segments_are_rejected_and_both_are_named() {
         for (left, right) in [("title_idx", "body_idx"), ("title_idx", "title_idx")] {
             let error = shared_segment_domain(&[
-                segment(left, ADDR_VERSION),
-                segment(right, LEGACY_VERSION),
+                crate::utils::test::index_entry(segment(left, ADDR_VERSION)),
+                crate::utils::test::index_entry(segment(right, LEGACY_VERSION)),
             ])
             .expect_err("disagreeing segments should be rejected");
             let message = error.to_string();
@@ -844,8 +845,8 @@ mod tests {
     fn a_legacy_segment_first_is_rejected_too() {
         assert!(
             shared_segment_domain(&[
-                segment("title_idx", LEGACY_VERSION),
-                segment("body_idx", ADDR_VERSION),
+                crate::utils::test::index_entry(segment("title_idx", LEGACY_VERSION)),
+                crate::utils::test::index_entry(segment("body_idx", ADDR_VERSION)),
             ])
             .is_err()
         );

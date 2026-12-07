@@ -365,7 +365,8 @@ impl Scanner {
             None => (None, None),
             Some(search)
                 if indices.iter().any(|index| {
-                    index.name == search.index_name && index.keyed_field() == Some(field.id)
+                    index.metadata.name == search.index_name
+                        && index.metadata.keyed_field() == Some(field.id)
                 }) =>
             {
                 (Some(search.index_name.clone()), Some(search.query.clone()))
@@ -388,32 +389,38 @@ impl Scanner {
         let mut checked = HashSet::new();
         let mut ignored = Vec::new();
         for index in indices.iter() {
-            if index.keyed_field() != Some(field.id)
-                || index_name.as_ref().is_some_and(|name| *name != index.name)
-                || !checked.insert(index.name.as_str())
+            if index.metadata.keyed_field() != Some(field.id)
+                || index_name
+                    .as_ref()
+                    .is_some_and(|name| *name != index.metadata.name)
+                || !checked.insert(index.metadata.name.as_str())
             {
                 continue;
             }
-            if self.ignored_scalar_index_names.contains(&index.name) {
+            if self
+                .ignored_scalar_index_names
+                .contains(&index.metadata.name)
+            {
                 ignored.push(index);
                 continue;
             }
-            let unreadable =
-                |source| OrderedIndexDecline::unreadable(column, Some(&index.name), source);
+            let unreadable = |source| {
+                OrderedIndexDecline::unreadable(column, Some(&index.metadata.name), source)
+            };
             if !self
-                .is_ordered_index(column, index)
+                .is_ordered_index(column, &index.metadata)
                 .await
                 .map_err(unreadable)?
             {
                 continue;
             }
-            let segments = load_named_scalar_segments(&self.dataset, column, &index.name)
+            let segments = load_named_scalar_segments(&self.dataset, column, &index.metadata.name)
                 .await
                 .map_err(unreadable)?;
             let indexed_fragments = segments
                 .iter()
                 .try_fold(RoaringBitmap::new(), |indexed, segment| {
-                    Some(indexed | segment.fragment_bitmap.as_ref()?)
+                    Some(indexed | segment.derived_coverage.fragment_bitmap().as_ref()?)
                 })
                 .map(|indexed| {
                     fragments
@@ -423,12 +430,13 @@ impl Scanner {
                 });
             if segments.is_empty() || indexed_fragments != Some(fragments.len()) {
                 // `segments` leaves out the segments that record no fragment coverage.
-                let is_coverage_unknown = indices
-                    .iter()
-                    .any(|segment| segment.name == index.name && segment.fragment_bitmap.is_none());
+                let is_coverage_unknown = indices.iter().any(|segment| {
+                    segment.metadata.name == index.metadata.name
+                        && segment.derived_coverage.fragment_bitmap().is_none()
+                });
                 decline = OrderedIndexDecline::PartialCoverage {
                     column: column.clone(),
-                    index: index.name.clone(),
+                    index: index.metadata.name.clone(),
                     indexed_fragments: indexed_fragments.filter(|_| !is_coverage_unknown),
                     fragments: fragments.len(),
                 };
@@ -457,8 +465,12 @@ impl Scanner {
             for index in ignored {
                 // The scan never reads an ignored index, so an error loading one
                 // only leaves it out of the reason.
-                if self.is_ordered_index(column, index).await.unwrap_or(false) {
-                    ignored_indices.push(index.name.clone());
+                if self
+                    .is_ordered_index(column, &index.metadata)
+                    .await
+                    .unwrap_or(false)
+                {
+                    ignored_indices.push(index.metadata.name.clone());
                 }
             }
             if !ignored_indices.is_empty() {
@@ -1252,7 +1264,7 @@ mod tests {
         let segments = dataset.load_indices_by_name(INDEX).await.unwrap();
         let covered = segments
             .iter()
-            .filter(|segment| segment.fields == [ts_id, id_id]);
+            .filter(|segment| segment.metadata.fields == [ts_id, id_id]);
         assert_eq!(covered.count(), covered_segments);
         let configure = |scanner: &mut Scanner| {
             order_by_ts(scanner.project(&["id", "ts"]).unwrap());
@@ -1383,9 +1395,16 @@ mod tests {
                     .await
                     .unwrap()
                     .into_iter()
-                    .find(|segment| segment.fragment_bitmap.as_ref().unwrap().contains(2))
+                    .find(|segment| {
+                        segment
+                            .derived_coverage
+                            .fragment_bitmap()
+                            .as_ref()
+                            .unwrap()
+                            .contains(2)
+                    })
                     .unwrap();
-                recommit_segment(&mut dataset, last, Some(&[1, 2])).await;
+                recommit_segment(&mut dataset, last.metadata, Some(&[1, 2])).await;
                 (dataset, 2)
             }
         };
@@ -1510,7 +1529,7 @@ mod tests {
             .iter()
             .map(|fragment| fragment.id as u32)
             .collect::<Vec<_>>();
-        recommit_segment(&mut dataset, index, Some(&fragments)).await;
+        recommit_segment(&mut dataset, index.metadata, Some(&fragments)).await;
         dataset
     }
 
@@ -1563,17 +1582,28 @@ mod tests {
                     .await
                     .unwrap()
                     .into_iter()
-                    .find(|segment| segment.fragment_bitmap.as_ref().unwrap().contains(2))
+                    .find(|segment| {
+                        segment
+                            .derived_coverage
+                            .fragment_bitmap()
+                            .as_ref()
+                            .unwrap()
+                            .contains(2)
+                    })
                     .unwrap();
                 // A commit recomputes a missing bitmap from any segment it can open.
                 dataset
                     .table_state
                     .object_store
-                    .remove_dir_all(dataset.indices_dir().join(segment.uuid.to_string()))
+                    .remove_dir_all(
+                        dataset
+                            .indices_dir()
+                            .join(segment.metadata.uuid.to_string()),
+                    )
                     .await
                     .unwrap();
                 let mut dataset = Dataset::open(tempdir.as_str()).await.unwrap();
-                recommit_segment(&mut dataset, segment, None).await;
+                recommit_segment(&mut dataset, segment.metadata, None).await;
                 dataset
             }
             IndexShape::SegmentWithNewerKeyOverlay => {
@@ -1636,7 +1666,11 @@ mod tests {
                 dataset
                     .table_state
                     .object_store
-                    .remove_dir_all(dataset.indices_dir().join(segment.uuid.to_string()))
+                    .remove_dir_all(
+                        dataset
+                            .indices_dir()
+                            .join(segment.metadata.uuid.to_string()),
+                    )
                     .await
                     .unwrap();
                 Dataset::open(tempdir.as_str()).await.unwrap()

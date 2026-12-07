@@ -129,9 +129,9 @@ impl CompactionIndexHook for LanceCompactionHooks<'_> {
             return Ok(false);
         };
         Ok(!table.manifest().uses_stable_row_ids()
-            || indices
-                .iter()
-                .any(|index| !is_system_index(index) && index.supports_eager_remap()))
+            || indices.iter().any(|entry| {
+                !is_system_index(&entry.metadata) && entry.metadata.supports_eager_remap()
+            }))
     }
 
     fn validate_stable_row_id_recording(&self, indices: &[IndexMetadata]) -> Result<()> {

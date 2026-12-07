@@ -261,6 +261,7 @@ def test_list_indices_characterization(indexed_dataset: lance.LanceDataset):
         "fields",
         "version",
         "fragment_ids",
+        "derived_fragment_ids",
         "base_id",
     }
     for idx in indices:
@@ -274,6 +275,7 @@ def test_list_indices_characterization(indexed_dataset: lance.LanceDataset):
         assert isinstance(idx["fragment_ids"], collections.abc.Set)
         assert idx["fragment_ids"] & {0} == {0}
         assert idx["fragment_ids"] - {0} == set()
+        assert idx["derived_fragment_ids"] == idx["fragment_ids"]
         assert isinstance(idx["version"], int)
         assert idx["type"] != "Unknown"
         assert idx["base_id"] is None
@@ -8071,3 +8073,29 @@ def test_decimal32_and_decimal64_scalar_index(tmp_path, index_type, width):
     scanner = ds.scanner(filter="value = -2")
     assert "ScalarIndexQuery" in scanner.explain_plan()
     assert scanner.to_table()["value"].to_pylist() == [Decimal("-2.00")]
+
+
+def test_listed_segment_preserves_direct_coverage_after_compaction(tmp_path):
+    ds = lance.write_dataset(
+        pa.table({"value": range(16)}),
+        tmp_path / "coverage",
+        max_rows_per_file=4,
+        enable_stable_row_ids=False,
+    )
+    ds.create_scalar_index("value", "ZONEMAP", name="value_idx")
+    direct = {fragment.fragment_id for fragment in ds.get_fragments()}
+    ds.optimize.compact_files(target_rows_per_fragment=100, defer_index_remap=True)
+    live = {fragment.fragment_id for fragment in ds.get_fragments()}
+    assert direct.isdisjoint(live)
+    segment = next(
+        index for index in ds.describe_indices() if index.name == "value_idx"
+    ).segments[0]
+    assert segment.fragment_ids == direct
+    assert segment.derived_fragment_ids == live
+    with pytest.warns(DeprecationWarning):
+        listed = next(
+            index for index in ds.list_indices() if index["name"] == "value_idx"
+        )
+    assert listed["fragment_ids"] == direct
+    assert listed["derived_fragment_ids"] == live
+    assert ds.count_rows("value >= 0") == 16

@@ -1114,7 +1114,7 @@ async fn test_scan_limit_offset_with_uncovered_first_fragment() {
         .unwrap();
     let index = dataset.load_indices_by_name("value_idx").await.unwrap();
     assert_eq!(
-        index[0].fragment_bitmap,
+        index[0].derived_coverage.fragment_bitmap().clone(),
         Some(RoaringBitmap::from_iter([1]))
     );
 

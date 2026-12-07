@@ -36,6 +36,16 @@ mod throttle_store;
 pub use failing_store::FailingProxyStore;
 pub use throttle_store::ThrottledStoreWrapper;
 
+/// A synthetic segment whose direct fragments are already live, for query fixtures.
+#[cfg_attr(coverage, coverage(off))]
+pub fn index_entry(metadata: lance_table::format::IndexMetadata) -> crate::index::IndexEntry {
+    let coverage = metadata.fragment_bitmap.as_deref().cloned();
+    crate::index::IndexEntry {
+        metadata,
+        derived_coverage: crate::index::DerivedCoverage::new(coverage),
+    }
+}
+
 /// A dataset generator that can generate random layouts. This is used to test
 /// dataset operations are robust to different layouts.
 ///

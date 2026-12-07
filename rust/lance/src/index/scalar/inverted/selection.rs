@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
+use crate::index::IndexEntry;
 use lance_index::IndexCriteria;
 use lance_index::pbold::InvertedIndexDetails;
 use lance_index::scalar::inverted::{DocumentGranularity, is_inverted_details_type};
-use lance_table::format::IndexMetadata;
 
 use super::{
     ResolvedFtsField, load_segment_details, load_segments, resolve_fts_field,
@@ -21,7 +21,7 @@ use crate::{Dataset, Error, Result};
 #[derive(Debug)]
 pub(crate) struct ResolvedFtsIndex {
     pub field: ResolvedFtsField,
-    pub segments: Arc<[IndexMetadata]>,
+    pub segments: Arc<[IndexEntry]>,
     pub details: InvertedIndexDetails,
 }
 
@@ -39,7 +39,7 @@ impl ResolvedFtsIndex {
             return Err(Error::invalid_input(format!(
                 "FTS index '{}' at dataset version {} indexes column '{}' with {:?} document \
                  granularity, but the query requests column '{column}' with {document_granularity:?}",
-                self.segments[0].name,
+                self.segments[0].metadata.name,
                 dataset.version_id(),
                 self.field.canonical_path,
                 self.field.document_granularity,
@@ -64,22 +64,22 @@ pub(crate) async fn resolve_named_fts_index(
         ))
     })?;
     for segment in &segments {
-        if let Some(details) = &segment.index_details
+        if let Some(details) = &segment.metadata.index_details
             && !is_inverted_details_type(&details.type_url)
         {
             return Err(Error::invalid_input(format!(
                 "Index '{index_name}' segment {} is not an FTS index (details type {})",
-                segment.uuid, details.type_url
+                segment.metadata.uuid, details.type_url
             )));
         }
-        if !segment.declares_same_fields(first) {
+        if !segment.metadata.declares_same_fields(&first.metadata) {
             return Err(Error::invalid_input(format!(
                 "FTS index '{index_name}' has inconsistent fields across segments {} and {}",
-                first.uuid, segment.uuid
+                first.metadata.uuid, segment.metadata.uuid
             )));
         }
     }
-    let inputs = input_field_ids(first)?;
+    let inputs = input_field_ids(&first.metadata)?;
     let [field_id] = inputs.as_ref() else {
         return Err(Error::invalid_input(format!(
             "FTS index '{index_name}' must have one input field, got {inputs:?}"
@@ -87,11 +87,12 @@ pub(crate) async fn resolve_named_fts_index(
     };
     let field = resolve_fts_field_by_id(dataset.schema(), *field_id, DocumentGranularity::Row)?;
     for segment in &segments {
-        let details = fetch_index_details(dataset, &field.canonical_path, segment).await?;
+        let details =
+            fetch_index_details(dataset, &field.canonical_path, &segment.metadata).await?;
         if !is_inverted_details_type(&details.type_url) {
             return Err(Error::invalid_input(format!(
                 "Index '{index_name}' segment {} is not an FTS index (details type {})",
-                segment.uuid, details.type_url
+                segment.metadata.uuid, details.type_url
             )));
         }
     }
@@ -145,7 +146,7 @@ pub async fn load_segments_with_index_name(
     column: &str,
     document_granularity: DocumentGranularity,
     index_name: Option<&str>,
-) -> Result<Option<Vec<IndexMetadata>>> {
+) -> Result<Option<Vec<IndexEntry>>> {
     match index_name {
         None => load_segments(dataset, column, document_granularity).await,
         Some(index_name) => {

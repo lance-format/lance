@@ -4,6 +4,7 @@
 use super::column_width::MeasuredWidths;
 use crate::datatypes::Field as LanceField;
 use crate::datatypes::Schema as LanceSchema;
+use crate::index::IndexEntry;
 use lance_datafusion::utils::{
     BYTES_READ_METRIC, ExecutionPlanMetricsSetExt, INDEX_CACHE_HITS_METRIC,
     INDEX_CACHE_MISSES_METRIC, INDEX_COMPARISONS_METRIC, INDICES_LOADED_METRIC, IOPS_METRIC,
@@ -12,7 +13,6 @@ use lance_datafusion::utils::{
 use lance_encoding::decoder::estimate_bytes_per_row;
 use lance_index::metrics::{IndexTiming, MetricsCollector};
 use lance_io::scheduler::{IoStats, ScanScheduler, ScanStats};
-use lance_table::format::IndexMetadata;
 use pin_project::pin_project;
 use roaring::RoaringBitmap;
 use std::collections::{BTreeSet, HashMap};
@@ -495,7 +495,7 @@ pub(crate) fn build_prefilter(
     partition: usize,
     prefilter_source: &PreFilterSource,
     ds: Arc<Dataset>,
-    index_meta: &[IndexMetadata],
+    index_meta: &[IndexEntry],
     masks: PreFilterMasks,
     metrics: &ExecutionPlanMetricsSet,
 ) -> Result<Arc<DatasetPreFilter>> {
@@ -635,7 +635,7 @@ pub(crate) async fn build_prefilter_in_domain(
     partition: usize,
     prefilter_source: &PreFilterSource,
     ds: Arc<Dataset>,
-    index_meta: &[IndexMetadata],
+    index_meta: &[IndexEntry],
     masks: PreFilterMasks,
     metrics: &ExecutionPlanMetricsSet,
     address_domain: bool,

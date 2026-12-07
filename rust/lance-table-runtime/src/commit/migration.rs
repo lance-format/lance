@@ -365,9 +365,8 @@ pub(super) async fn migrate_indices(
         // Migration is skipped for an index this build has no reader for: every
         // branch below would have to open it to recalculate anything, which is
         // exactly what this build cannot do, and failing here would fail an
-        // unrelated commit. Skipped, not untouched - `load_all_indices` still
-        // remaps its `fragment_bitmap` through the fragment-reuse index, which
-        // is what keeps its coverage pointing at the fragments its rows live in.
+        // unrelated commit. Its direct coverage remains unchanged; readers
+        // derive the fragments it serves through the fragment-reuse history.
         if !index_is_usable(index) {
             continue;
         }
@@ -394,10 +393,10 @@ pub(super) async fn migrate_indices(
             let recalculated = index_hook.recover_coverage(dataset, index).await;
             match recalculated {
                 Ok(fragment_bitmap) => {
-                    if index.fragment_bitmap.as_ref() != Some(&fragment_bitmap) {
+                    if index.fragment_bitmap.as_deref() != Some(&fragment_bitmap) {
                         recovered_coverage.push(index.name.clone());
                     }
-                    index.fragment_bitmap = Some(fragment_bitmap);
+                    index.fragment_bitmap = Some((fragment_bitmap).into());
                 }
                 Err(e) => {
                     // Recalculating means opening the index, and failing here fails

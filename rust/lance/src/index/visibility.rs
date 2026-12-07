@@ -16,10 +16,10 @@ use futures::FutureExt;
 use futures::future::{BoxFuture, ready};
 use lance_core::Result;
 use lance_select::{RowAddrMask, RowAddrTreeMap};
+use lance_table::format::Fragment;
 use lance_table::format::overlay::staleness::{
-    collect_overlay_stale_rows_for_segment, overlaid_fragments,
+    collect_overlay_stale_rows_with_coverage, overlaid_fragments,
 };
-use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 use tokio::sync::OnceCell;
 use uuid::Uuid;
@@ -47,7 +47,7 @@ enum ResultRows {
 impl IndexVisibility {
     pub(crate) fn from_segments(
         dataset: Arc<Dataset>,
-        segments: &[IndexMetadata],
+        segments: &[crate::index::IndexEntry],
         fragments: &[Fragment],
     ) -> Result<Self> {
         let overlaid = overlaid_fragments(fragments);
@@ -59,17 +59,18 @@ impl IndexVisibility {
     // Construction only: the result-domain selection has not been initialized.
     fn collect_segments(
         &mut self,
-        segments: &[IndexMetadata],
+        segments: &[crate::index::IndexEntry],
         overlaid: &HashMap<u32, &Fragment>,
     ) -> Result<()> {
         if overlaid.is_empty() {
             return Ok(());
         }
         for segment in segments {
-            if segment.fragment_bitmap.is_none() {
+            if segment.derived_coverage.fragment_bitmap().is_none() {
                 let mut stale = HashMap::new();
-                collect_overlay_stale_rows_for_segment(
-                    segment,
+                collect_overlay_stale_rows_with_coverage(
+                    &segment.metadata,
+                    segment.derived_coverage.fragment_bitmap().as_ref(),
                     overlaid,
                     &mut stale,
                     self.dataset.schema(),
@@ -79,8 +80,9 @@ impl IndexVisibility {
                     *self.physical_rows.entry(fragment).or_default() |= offsets;
                 }
             } else {
-                collect_overlay_stale_rows_for_segment(
-                    segment,
+                collect_overlay_stale_rows_with_coverage(
+                    &segment.metadata,
+                    segment.derived_coverage.fragment_bitmap().as_ref(),
                     overlaid,
                     &mut self.physical_rows,
                     self.dataset.schema(),
@@ -130,17 +132,17 @@ impl IndexVisibility {
         for &(column, name) in indices {
             let mut segments = load_named_scalar_segments(&plan.dataset, column, name).await?;
             if let Some(segment_uuids) = segment_uuids {
-                segments.retain(|segment| segment_uuids.contains(&segment.uuid));
+                segments.retain(|segment| segment_uuids.contains(&segment.metadata.uuid));
             }
             // Unknown historical coverage remains conservative, rather than
             // being interpreted as an empty fragment set.
             if segments
                 .iter()
-                .all(|segment| segment.fragment_bitmap.is_some())
+                .all(|segment| segment.derived_coverage.fragment_bitmap().is_some())
             {
                 let mut leaf_coverage = RoaringBitmap::new();
                 for segment in &segments {
-                    if let Some(coverage) = &segment.fragment_bitmap {
+                    if let Some(coverage) = &segment.derived_coverage.fragment_bitmap() {
                         leaf_coverage |= coverage;
                     }
                 }
@@ -230,6 +232,7 @@ impl IndexVisibility {
 
 #[cfg(test)]
 mod tests {
+    use lance_table::format::IndexMetadata;
     use std::task::Poll;
 
     use arrow_array::types::UInt32Type;
@@ -364,7 +367,7 @@ mod tests {
             fields: vec![0],
             covering_fields: vec![],
             dataset_version: 1,
-            fragment_bitmap: coverage.clone(),
+            fragment_bitmap: coverage.clone().map(Into::into),
             index_details: None,
             index_version: 0,
             created_at: None,
@@ -373,7 +376,12 @@ mod tests {
             clustering_id: None,
             metadata: Default::default(),
         };
-        let plan = IndexVisibility::from_segments(dataset, &[segment], &fragments).unwrap();
+        let plan = IndexVisibility::from_segments(
+            dataset,
+            &[crate::utils::test::index_entry(segment)],
+            &fragments,
+        )
+        .unwrap();
         assert_eq!(plan.has_stale_unknown_coverage(), is_unknown);
         assert_eq!(plan.is_empty(), coverage.is_some_and(|c| c.is_empty()));
     }

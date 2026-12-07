@@ -133,7 +133,7 @@ impl PreFilter for GatedEmptyFilter {
 async fn accepting_rabit_scan_empty_prefilter_skips_all_reads(#[case] strategy: NativeScanFactory) {
     let dir = TempStrDir::default();
     let (dataset, batch) = native_fixture(dir.as_str()).await;
-    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
     let session = Session::default().with_rabit_scan_factory(Arc::new(strategy));
     let dataset = open_with_session(dir.as_str(), session).await;
     let index = dataset
@@ -193,7 +193,7 @@ async fn rabit_scan_empty_prefilter_preserves_invalid_budget_errors(
 ) {
     let dir = TempStrDir::default();
     let (dataset, batch) = native_fixture(dir.as_str()).await;
-    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
     let strategy = NativeScanFactory::Survivors(ExIndex::Compact, RabitScanScope::Query);
     let session = Session::default().with_rabit_scan_factory(Arc::new(strategy));
     let dataset = open_with_session(dir.as_str(), session).await;
@@ -240,7 +240,7 @@ async fn rabit_scan_empty_prefilter_preserves_invalid_budget_errors(
 async fn rabit_scan_prepare_partition_empty_prefilter_skips_reads_and_validates_id() {
     let dir = TempStrDir::default();
     let (dataset, batch) = native_fixture(dir.as_str()).await;
-    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
     let index = dataset
         .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
         .await
@@ -360,7 +360,7 @@ async fn rabit_scan_prepare_partition_empty_prefilter_skips_reads_and_validates_
 async fn search_partitions_and_batch_empty_prefilter_zero_reads_and_validates_ids() {
     let dir = TempStrDir::default();
     let (dataset, batch) = native_fixture(dir.as_str()).await;
-    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
     let dataset = open_with_session(dir.as_str(), Session::default()).await;
     let index = dataset
         .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
@@ -598,7 +598,7 @@ async fn hnsw_quantized_candidates_empty_prefilter_preserves_ef_validation() {
         .create_index(&["vector"], IndexType::Vector, None, &params, true)
         .await
         .unwrap();
-    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
     let index = dataset
         .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
         .await
@@ -628,7 +628,7 @@ async fn hnsw_quantized_candidates_empty_prefilter_preserves_ef_validation() {
 async fn legacy_hnsw_sq_empty_prefilter_preserves_ef_validation() {
     let test_dir = copy_test_data_to_tmp("v0.11.0/legacy_hnsw_sq").unwrap();
     let dataset = Dataset::open(&test_dir.path_str()).await.unwrap();
-    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
     let index = dataset
         .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
         .await

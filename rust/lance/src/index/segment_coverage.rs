@@ -102,7 +102,7 @@ impl SegmentCoverage {
     /// still leaves them unrestricted (#6283).
     pub(crate) async fn resolve(
         dataset: &Dataset,
-        segments: &[&IndexMetadata],
+        segments: &[impl AsRef<IndexMetadata> + Sync],
         row_domain: SegmentRowDomain,
     ) -> Result<Option<Self>> {
         if segments.len() <= 1 {
@@ -265,7 +265,7 @@ mod tests {
             fields: vec![0],
             covering_fields: vec![],
             dataset_version: 1,
-            fragment_bitmap,
+            fragment_bitmap: fragment_bitmap.map(Into::into),
             index_details: None,
             index_version: 0,
             created_at: None,

@@ -113,7 +113,7 @@ pub async fn undeferrable_segments_covering<'a>(
         };
         let covers_directly = !bitmap.is_disjoint(fragments);
         let covers_through_history = !covers_directly
-            && (bitmap - live).iter().any(|source| {
+            && (&**(bitmap) - live).iter().any(|source| {
                 // Same-name segments routinely share retired sources, and the
                 // walk is transitive; memoize it for this call.
                 *reaches.entry(source).or_insert_with(|| {

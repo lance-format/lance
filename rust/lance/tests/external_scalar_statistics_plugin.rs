@@ -251,14 +251,24 @@ async fn assert_external_index(dataset: &Dataset, rows: u64, coverage: RoaringBi
     assert_eq!(indices.len(), 1);
     let metadata = &indices[0];
     assert_eq!(
-        metadata.index_details.as_ref().unwrap().type_url,
+        metadata.metadata.index_details.as_ref().unwrap().type_url,
         ExampleIndexDetails::type_url()
     );
-    assert_eq!(metadata.fragment_bitmap.as_ref().unwrap(), &coverage);
-    assert_eq!(metadata.index_version, 1);
-    assert_eq!(metadata.files.as_ref().unwrap()[0].path, "statistics.lance");
+    assert_eq!(
+        metadata
+            .derived_coverage
+            .fragment_bitmap()
+            .as_ref()
+            .unwrap(),
+        &coverage
+    );
+    assert_eq!(metadata.metadata.index_version, 1);
+    assert_eq!(
+        metadata.metadata.files.as_ref().unwrap()[0].path,
+        "statistics.lance"
+    );
     let first = dataset
-        .open_scalar_index("value", &metadata.uuid, &NoOpMetricsCollector)
+        .open_scalar_index("value", &metadata.metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     assert!(first.as_any().is::<ExampleIndex>());
@@ -267,12 +277,12 @@ async fn assert_external_index(dataset: &Dataset, rows: u64, coverage: RoaringBi
         serde_json::json!({ "rows": rows })
     );
     let second = dataset
-        .open_scalar_index("value", &metadata.uuid, &NoOpMetricsCollector)
+        .open_scalar_index("value", &metadata.metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     assert!(Arc::ptr_eq(&first, &second));
     let segment_statistics = dataset
-        .index_segment_statistics(&metadata.name, &[metadata.uuid])
+        .index_segment_statistics(&metadata.metadata.name, &[metadata.metadata.uuid])
         .await
         .unwrap();
     assert_eq!(segment_statistics.len(), 1);
@@ -288,11 +298,16 @@ async fn assert_external_index(dataset: &Dataset, rows: u64, coverage: RoaringBi
         segment_statistics[0].statistics,
         serde_json::json!({ "rows": rows })
     );
-    let expected: serde_json::Value =
-        serde_json::from_str(&dataset.index_statistics(&metadata.name).await.unwrap()).unwrap();
+    let expected: serde_json::Value = serde_json::from_str(
+        &dataset
+            .index_statistics(&metadata.metadata.name)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     let actual: serde_json::Value = serde_json::from_str(
         &dataset
-            .index_statistics_from_segments(&metadata.name, segment_statistics)
+            .index_statistics_from_segments(&metadata.metadata.name, segment_statistics)
             .await
             .unwrap(),
     )
@@ -399,7 +414,7 @@ async fn commit_and_reopen_external_segment(#[case] empty_coverage: bool) {
     // An externally built statistics payload can cover rows without claiming
     // fragment coverage for filtering or row-ID remapping.
     if empty_coverage {
-        segment.fragment_bitmap = Some(RoaringBitmap::new());
+        segment.fragment_bitmap = Some((RoaringBitmap::new()).into());
     }
     let coverage = segment.fragment_bitmap.clone().unwrap();
     let uuid = segment.uuid;
@@ -408,8 +423,11 @@ async fn commit_and_reopen_external_segment(#[case] empty_coverage: bool) {
         .await
         .unwrap();
     let reopened = Dataset::open(dataset.uri()).await.unwrap();
-    assert_eq!(reopened.load_indices().await.unwrap()[0].uuid, uuid);
-    assert_external_index(&reopened, 4, coverage.clone()).await;
+    assert_eq!(
+        reopened.load_indices().await.unwrap()[0].metadata.uuid,
+        uuid
+    );
+    assert_external_index(&reopened, 4, coverage.clone().into_bitmap()).await;
     let descriptions = reopened.describe_indices(None).await.unwrap();
     assert_eq!(descriptions.len(), 1);
     if empty_coverage {
@@ -452,7 +470,7 @@ async fn reopen_in_another_process() {
         .execute_uncommitted()
         .await
         .unwrap();
-    segment.fragment_bitmap = Some(RoaringBitmap::new());
+    segment.fragment_bitmap = Some((RoaringBitmap::new()).into());
     dataset
         .commit_existing_index_segments("example_index", "value", vec![segment])
         .await
@@ -497,7 +515,7 @@ async fn dataset_with_example_index(stable_row_ids: bool, columns: &[&str]) -> (
         .execute_uncommitted()
         .await
         .unwrap();
-    segment.fragment_bitmap = Some(RoaringBitmap::new());
+    segment.fragment_bitmap = Some((RoaringBitmap::new()).into());
     segment.fields = columns
         .iter()
         .map(|column| dataset.schema().field(column).unwrap().id)
@@ -578,8 +596,19 @@ async fn externally_maintained_index_does_not_block_builtin_optimization() {
     let indices = dataset.load_indices().await.unwrap();
     assert_eq!(indices.len(), 2);
     assert!(indices.iter().any(|index| index == &profile));
-    let lookup = indices.iter().find(|index| index.name == "lookup").unwrap();
-    assert_eq!(lookup.fragment_bitmap.as_ref().unwrap().len(), 3);
+    let lookup = indices
+        .iter()
+        .find(|index| index.metadata.name == "lookup")
+        .unwrap();
+    assert_eq!(
+        lookup
+            .derived_coverage
+            .fragment_bitmap()
+            .as_ref()
+            .unwrap()
+            .len(),
+        3
+    );
     assert_eq!(
         dataset
             .scan()
@@ -611,12 +640,12 @@ async fn empty_coverage_survives_compaction(
     assert_eq!(dataset.load_indices().await.unwrap(), before);
     let reopened = Dataset::open(dataset.uri()).await.unwrap();
     let index = reopened
-        .open_scalar_index(columns[0], &before[0].uuid, &NoOpMetricsCollector)
+        .open_scalar_index(columns[0], &before[0].metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     assert!(
         !ExampleIndexPlugin
-            .can_remap(before[0].index_details.as_ref().unwrap())
+            .can_remap(before[0].metadata.index_details.as_ref().unwrap())
             .unwrap()
     );
     assert_eq!(index.statistics().unwrap()["rows"], 4);
@@ -724,7 +753,7 @@ async fn multi_field_scope_preserves_order_on_reopen_rename_and_replace() {
         dataset.schema().field("other").unwrap().id,
         dataset.schema().field("value").unwrap().id,
     ];
-    assert_eq!(before[0].fields, fields);
+    assert_eq!(before[0].metadata.fields, fields);
     let descriptions = dataset.describe_indices(None).await.unwrap();
     assert_eq!(
         descriptions[0].field_ids(),
@@ -736,7 +765,7 @@ async fn multi_field_scope_preserves_order_on_reopen_rename_and_replace() {
     assert_eq!(statistics["indices"][0]["rows"], 4);
     assert_eq!(statistics["num_indexed_rows"], 0);
     let segment_statistics = dataset
-        .index_segment_statistics("profile", &[before[0].uuid])
+        .index_segment_statistics("profile", &[before[0].metadata.uuid])
         .await
         .unwrap();
     assert_eq!(segment_statistics[0].statistics["rows"], 4);
@@ -762,21 +791,38 @@ async fn multi_field_scope_preserves_order_on_reopen_rename_and_replace() {
     let mut reopened = Dataset::open(dataset.uri()).await.unwrap();
     assert_eq!(reopened.load_indices().await.unwrap(), before);
     let index = reopened
-        .open_scalar_index("group", &before[0].uuid, &NoOpMetricsCollector)
+        .open_scalar_index("group", &before[0].metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     assert_eq!(index.statistics().unwrap()["rows"], 4);
     reopened
-        .commit_existing_index_segments("profile", "group", vec![before[0].clone()])
+        .commit_existing_index_segments(
+            "profile",
+            "group",
+            vec![before[0].clone()]
+                .into_iter()
+                .map(|entry| entry.metadata)
+                .collect(),
+        )
         .await
         .unwrap();
-    assert_eq!(reopened.load_indices().await.unwrap()[0].fields, fields);
+    assert_eq!(
+        reopened.load_indices().await.unwrap()[0].metadata.fields,
+        fields
+    );
 
     let mut reversed = before[0].clone();
-    reversed.fields.reverse();
+    reversed.metadata.fields.reverse();
     let version = reopened.version().version;
     let error = reopened
-        .commit_existing_index_segments("profile", "input", vec![reversed])
+        .commit_existing_index_segments(
+            "profile",
+            "input",
+            vec![reversed]
+                .into_iter()
+                .map(|entry| entry.metadata)
+                .collect(),
+        )
         .await
         .unwrap_err();
     assert!(matches!(error, Error::Index { .. }));
@@ -824,13 +870,20 @@ async fn multi_field_scope_rejects_invalid_declarations(
     let (_directory, mut dataset) = dataset_with_example_index(false, &["value"]).await;
     let before = dataset.load_indices().await.unwrap();
     let mut segment = before[0].clone();
-    segment.fields = fields;
+    segment.metadata.fields = fields;
     if has_coverage {
-        segment.fragment_bitmap = Some([0].into_iter().collect());
+        segment.metadata.fragment_bitmap = Some([0].into_iter().collect());
     }
     let version = dataset.version().version;
     let error = dataset
-        .commit_existing_index_segments("multi", "value", vec![segment])
+        .commit_existing_index_segments(
+            "multi",
+            "value",
+            vec![segment]
+                .into_iter()
+                .map(|entry| entry.metadata)
+                .collect(),
+        )
         .await
         .unwrap_err();
     assert!(matches!(error, Error::InvalidInput { .. }));
@@ -845,10 +898,17 @@ async fn multi_field_scope_rejects_mixed_segment_order() {
         dataset_with_example_index(false, &["value", "other", "keep"]).await;
     let before = dataset.load_indices().await.unwrap();
     let mut second = before[0].clone();
-    second.uuid = uuid::Uuid::new_v4();
-    second.fields.swap(1, 2);
+    second.metadata.uuid = uuid::Uuid::new_v4();
+    second.metadata.fields.swap(1, 2);
     let error = dataset
-        .commit_existing_index_segments("multi", "value", vec![before[0].clone(), second.clone()])
+        .commit_existing_index_segments(
+            "multi",
+            "value",
+            vec![before[0].clone(), second.clone()]
+                .into_iter()
+                .map(|entry| entry.metadata)
+                .collect(),
+        )
         .await
         .unwrap_err();
     assert!(matches!(error, Error::InvalidInput { .. }));
@@ -856,9 +916,16 @@ async fn multi_field_scope_rejects_mixed_segment_order() {
     assert_eq!(dataset.load_indices().await.unwrap(), before);
 
     // Keeping the first field does not permit changing the rest of the scope.
-    second.uuid = before[0].uuid;
+    second.metadata.uuid = before[0].metadata.uuid;
     let error = dataset
-        .commit_existing_index_segments("profile", "value", vec![second])
+        .commit_existing_index_segments(
+            "profile",
+            "value",
+            vec![second]
+                .into_iter()
+                .map(|entry| entry.metadata)
+                .collect(),
+        )
         .await
         .unwrap_err();
     assert!(matches!(error, Error::Index { .. }));
@@ -884,7 +951,11 @@ async fn staged_multi_field_scope_rejects_removed_dependency(#[case] cast: bool)
     }
     let version = dataset.version().version;
     let error = dataset
-        .commit_existing_index_segments("profile", "value", segments)
+        .commit_existing_index_segments(
+            "profile",
+            "value",
+            segments.into_iter().map(|entry| entry.metadata).collect(),
+        )
         .await
         .unwrap_err();
     assert!(matches!(error, Error::InvalidInput { .. }));
@@ -915,7 +986,7 @@ async fn builtin_segments_and_builders_still_require_one_keyed_field() {
     segment
         .fields
         .push(dataset.schema().field("other").unwrap().id);
-    segment.fragment_bitmap = Some(RoaringBitmap::new());
+    segment.fragment_bitmap = Some((RoaringBitmap::new()).into());
     let error = dataset
         .commit_existing_index_segments("builtin", "value", vec![segment])
         .await

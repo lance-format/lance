@@ -556,33 +556,34 @@ pub(crate) async fn indexed_fts_document_granularities(
         // A covered FTS index still answers for its keyed column; only the
         // keyed prefix decides whether this index matches, not the full
         // `fields` vector including carried columns.
-        if index.keyed_field() != Some(resolved.final_field_id) {
+        if index.metadata.keyed_field() != Some(resolved.final_field_id) {
             continue;
         }
-        let details_any = fetch_index_details(dataset, &resolved.canonical_path, index).await?;
+        let details_any =
+            fetch_index_details(dataset, &resolved.canonical_path, &index.metadata).await?;
         if !is_inverted_details_type(&details_any.type_url) {
             continue;
         }
         let details =
             InvertedIndexDetails::decode(details_any.value.as_slice()).map_err(|error| {
                 Error::corrupt_file(
-                    dataset.indices_dir().join(index.uuid.to_string()),
+                    dataset.indices_dir().join(index.metadata.uuid.to_string()),
                     format!(
                         "failed to decode InvertedIndexDetails for FTS index '{}': {error}",
-                        index.name
+                        index.metadata.name
                     ),
                 )
             })?;
         let document_granularity = DocumentGranularity::try_from(details.document_granularity)?;
-        if let Some(existing) = by_name.insert(index.name.clone(), document_granularity)
+        if let Some(existing) = by_name.insert(index.metadata.name.clone(), document_granularity)
             && existing != document_granularity
         {
             return Err(Error::corrupt_file(
-                dataset.indices_dir().join(index.uuid.to_string()),
+                dataset.indices_dir().join(index.metadata.uuid.to_string()),
                 format!(
                     "FTS index '{}' has inconsistent document granularity across segments: \
                      {existing:?} and {document_granularity:?}",
-                    index.name
+                    index.metadata.name
                 ),
             ));
         }
@@ -614,20 +615,21 @@ pub(crate) async fn indexed_fts_index_params(
     let resolved = resolve_fts_field(dataset.schema(), column, DocumentGranularity::Row)?;
     let mut found = Vec::new();
     for index in dataset.load_indices().await?.iter() {
-        if index.keyed_field() != Some(resolved.final_field_id) {
+        if index.metadata.keyed_field() != Some(resolved.final_field_id) {
             continue;
         }
-        let details_any = fetch_index_details(dataset, &resolved.canonical_path, index).await?;
+        let details_any =
+            fetch_index_details(dataset, &resolved.canonical_path, &index.metadata).await?;
         if !is_inverted_details_type(&details_any.type_url) {
             continue;
         }
         let details =
             InvertedIndexDetails::decode(details_any.value.as_slice()).map_err(|error| {
                 Error::corrupt_file(
-                    dataset.indices_dir().join(index.uuid.to_string()),
+                    dataset.indices_dir().join(index.metadata.uuid.to_string()),
                     format!(
                         "failed to decode InvertedIndexDetails for FTS index '{}': {error}",
-                        index.name
+                        index.metadata.name
                     ),
                 )
             })?;
@@ -1218,7 +1220,7 @@ pub async fn load_segments(
     dataset: &Dataset,
     column: &str,
     document_granularity: DocumentGranularity,
-) -> Result<Option<Vec<IndexMetadata>>> {
+) -> Result<Option<Vec<crate::index::IndexEntry>>> {
     let Some(index_meta) = dataset
         .load_scalar_index(
             lance_index::IndexCriteria::default()
@@ -1231,16 +1233,18 @@ pub async fn load_segments(
         return Ok(None);
     };
 
-    let indices = dataset.load_indices_by_name(&index_meta.name).await?;
+    let indices = dataset
+        .load_indices_by_name(&index_meta.metadata.name)
+        .await?;
     if indices.is_empty() {
         return Ok(None);
     }
 
     for meta in &indices {
-        if !meta.declares_same_fields(&indices[0]) {
+        if !meta.metadata.declares_same_fields(&indices[0].metadata) {
             return Err(Error::invalid_input(format!(
                 "FTS index {} has inconsistent fields across segments",
-                index_meta.name
+                index_meta.metadata.name
             )));
         }
     }
@@ -1267,7 +1271,7 @@ pub(crate) async fn fts_index_fragment_bitmap(
         segments
             .iter()
             .try_fold(RoaringBitmap::new(), |mut coverage, segment| {
-                coverage |= segment.fragment_bitmap.as_ref()?.clone();
+                coverage |= segment.derived_coverage.fragment_bitmap().as_ref()?.clone();
                 Some(coverage)
             });
 
@@ -1288,10 +1292,11 @@ pub(crate) async fn fts_index_fragment_bitmap(
 pub async fn load_segment_details(
     dataset: &Dataset,
     column: &str,
-    segments: &[IndexMetadata],
+    segments: &[impl AsRef<IndexMetadata> + Sync],
 ) -> Result<InvertedIndexDetails> {
     let mut expected_details: Option<InvertedIndexDetails> = None;
     for meta in segments {
+        let meta = meta.as_ref();
         let details_any = fetch_index_details(dataset, column, meta).await?;
         let details =
             InvertedIndexDetails::decode(details_any.value.as_slice()).map_err(|err| {
@@ -1423,7 +1428,9 @@ mod tests {
             .object_store
             .io_stats_snapshot()
             .read_iops;
-        let first = load_segment_params(&dataset, &old_segment).await.unwrap();
+        let first = load_segment_params(&dataset, &old_segment.metadata)
+            .await
+            .unwrap();
         let after_first = dataset
             .table_state
             .object_store
@@ -1436,7 +1443,9 @@ mod tests {
             index_entries_before,
             "load_segment_params must not populate the index cache"
         );
-        let repeated = load_segment_params(&dataset, &old_segment).await.unwrap();
+        let repeated = load_segment_params(&dataset, &old_segment.metadata)
+            .await
+            .unwrap();
         assert_eq!(first, repeated);
         let after_repeat = dataset
             .table_state
@@ -1456,7 +1465,9 @@ mod tests {
             .io_stats_snapshot()
             .read_iops;
         assert_eq!(
-            load_segment_params(&dataset, &old_segment).await.unwrap(),
+            load_segment_params(&dataset, &old_segment.metadata)
+                .await
+                .unwrap(),
             first
         );
         assert!(
@@ -1482,12 +1493,14 @@ mod tests {
             .await
             .unwrap();
         let new_segment = dataset.load_indices().await.unwrap()[0].clone();
-        assert_ne!(old_segment.uuid, new_segment.uuid);
-        let replacement = load_segment_params(&dataset, &new_segment).await.unwrap();
+        assert_ne!(old_segment.metadata.uuid, new_segment.metadata.uuid);
+        let replacement = load_segment_params(&dataset, &new_segment.metadata)
+            .await
+            .unwrap();
         assert!(replacement.same_tokenization(&text_params));
         assert!(!replacement.same_tokenization(&first));
         assert_eq!(
-            load_segment_params(&old_snapshot, &old_segment)
+            load_segment_params(&old_snapshot, &old_segment.metadata)
                 .await
                 .unwrap(),
             first
@@ -2007,7 +2020,9 @@ mod tests {
         assert_eq!(index_file_contents(&dataset, uuid).await, published);
         let reopened = Dataset::open(&dir).await.unwrap();
         assert_eq!(
-            reopened.load_indices_by_name("text_idx").await.unwrap()[0].uuid,
+            reopened.load_indices_by_name("text_idx").await.unwrap()[0]
+                .metadata
+                .uuid,
             uuid
         );
         let mut scan = reopened.scan();
@@ -2137,7 +2152,7 @@ mod tests {
             .unwrap();
         let committed = dataset.load_indices().await.unwrap();
         assert_eq!(committed.len(), 1);
-        assert_eq!(committed[0].uuid, segment.uuid);
+        assert_eq!(committed[0].metadata.uuid, segment.uuid);
 
         // Reference: the same column indexed in one committed build.
         let reference_dir = TempStrDir::default();

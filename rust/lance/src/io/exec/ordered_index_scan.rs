@@ -22,6 +22,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::index::IndexEntry;
 use arrow_array::{Array, RecordBatch, UInt32Array, cast::AsArray, types::UInt64Type};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, SortOptions};
 use arrow_select::take::take_record_batch;
@@ -48,7 +49,6 @@ use lance_datafusion::utils::{ExecutionPlanMetricsSetExt, ROWS_SCANNED_METRIC};
 use lance_index::metrics::{MetricsCollector, NoOpMetricsCollector};
 use lance_index::scalar::{AnyQuery, ScalarIndex};
 use lance_select::{RowAddrTreeMap, RowSetOps};
-use lance_table::format::IndexMetadata;
 use lance_table::format::overlay::staleness::overlay_exclusion_offsets;
 use roaring::RoaringBitmap;
 
@@ -104,7 +104,7 @@ pub struct OrderedIndexScanExec {
 
 #[derive(Clone, Debug)]
 struct SegmentScan {
-    metadata: IndexMetadata,
+    metadata: IndexEntry,
     index: Arc<dyn ScalarIndex>,
     scope: RoaringBitmap,
 }
@@ -160,7 +160,7 @@ impl OrderedIndexScanExec {
     /// ```
     pub async fn try_new(
         dataset: Arc<Dataset>,
-        segment: IndexMetadata,
+        segment: IndexEntry,
         query: Option<Arc<dyn AnyQuery>>,
         options: SortOptions,
         fragments: Option<&RoaringBitmap>,
@@ -220,7 +220,7 @@ impl OrderedIndexScanExec {
     /// ```
     pub async fn try_new_with_segments(
         dataset: Arc<Dataset>,
-        segments: Vec<IndexMetadata>,
+        segments: Vec<IndexEntry>,
         query: Option<Arc<dyn AnyQuery>>,
         options: SortOptions,
         fragments: Option<&RoaringBitmap>,
@@ -230,13 +230,13 @@ impl OrderedIndexScanExec {
                 "ordered index scan needs at least one index segment",
             ));
         };
-        let Some(field_id) = first.keyed_field() else {
+        let Some(field_id) = first.metadata.keyed_field() else {
             return Err(Error::invalid_input(format!(
                 "ordered index scan reads a single-column index, but segment {} of index '{}' \
                  is keyed on field ids {:?}",
-                first.uuid,
-                first.name,
-                first.keyed_fields()
+                first.metadata.uuid,
+                first.metadata.name,
+                first.metadata.keyed_fields()
             )));
         };
         let schema = dataset.schema();
@@ -245,7 +245,7 @@ impl OrderedIndexScanExec {
             return Err(Error::invalid_input(format!(
                 "ordered index scan reads field id {field_id}, but segment {} of index '{}' \
                  names a field the dataset schema does not have",
-                first.uuid, first.name
+                first.metadata.uuid, first.metadata.name
             )));
         };
         let column = schema.field_path_minimal(field_id)?;
@@ -265,45 +265,47 @@ impl OrderedIndexScanExec {
         let mut scanned = RoaringBitmap::new();
         let mut scopes = Vec::with_capacity(segments.len());
         for segment in &segments {
-            if segment.name != first.name || segment.keyed_fields() != first.keyed_fields() {
+            if segment.metadata.name != first.metadata.name
+                || segment.metadata.keyed_fields() != first.metadata.keyed_fields()
+            {
                 return Err(Error::invalid_input(format!(
                     "ordered index scan merges the segments of one index, but segment {} is of \
                      index '{}' keyed on field ids {:?} and segment {} is of index '{}' keyed on \
                      field ids {:?}",
-                    first.uuid,
-                    first.name,
-                    first.keyed_fields(),
-                    segment.uuid,
-                    segment.name,
-                    segment.keyed_fields()
+                    first.metadata.uuid,
+                    first.metadata.name,
+                    first.metadata.keyed_fields(),
+                    segment.metadata.uuid,
+                    segment.metadata.name,
+                    segment.metadata.keyed_fields()
                 )));
             }
-            let Some(coverage) = &segment.fragment_bitmap else {
+            let Some(coverage) = &segment.derived_coverage.fragment_bitmap() else {
                 return Err(Error::invalid_input(format!(
                     "ordered index scan needs fragment coverage, but segment {} of index '{}' \
                      records none",
-                    segment.uuid, segment.name
+                    segment.metadata.uuid, segment.metadata.name
                 )));
             };
             let ids_are_addresses =
-                !dataset.manifest.uses_stable_row_ids() || segment.results_are_row_addrs();
+                !dataset.manifest.uses_stable_row_ids() || segment.metadata.results_are_row_addrs();
             if !ids_are_addresses {
                 return Err(Error::not_supported(format!(
                     "ordered index scan needs row addresses, but segment {} of index '{}' stores \
                      stable row ids; rebuild the index to read it in order",
-                    segment.uuid, segment.name
+                    segment.metadata.uuid, segment.metadata.name
                 )));
             }
             let scope = match fragments {
-                Some(fragments) => coverage & fragments,
+                Some(fragments) => (coverage) & fragments,
                 None => coverage.clone(),
             };
             if !scanned.is_disjoint(&scope) {
                 return Err(Error::not_supported(format!(
                     "ordered index scan cannot merge segment {} of index '{}': it indexes \
                      fragments {:?} that another segment also indexes",
-                    segment.uuid,
-                    segment.name,
+                    segment.metadata.uuid,
+                    segment.metadata.name,
                     (&scanned & &scope).iter().collect::<Vec<_>>()
                 )));
             }
@@ -317,7 +319,7 @@ impl OrderedIndexScanExec {
                      data overlay committed at version {version} changed column '{column}' in \
                      fragment {fragment_id} after the segment was built at version {}; sort \
                      the rows instead",
-                    segment.uuid, segment.name, segment.dataset_version
+                    segment.metadata.uuid, segment.metadata.name, segment.metadata.dataset_version
                 )));
             }
             scopes.push(scope);
@@ -327,7 +329,7 @@ impl OrderedIndexScanExec {
             let (dataset, column) = (&dataset, &column);
             async move {
                 let index = dataset
-                    .open_scalar_index(column, &metadata.uuid, &NoOpMetricsCollector)
+                    .open_scalar_index(column, &metadata.metadata.uuid, &NoOpMetricsCollector)
                     .await?;
                 Result::Ok(SegmentScan {
                     metadata,
@@ -364,8 +366,8 @@ impl OrderedIndexScanExec {
             return Err(Error::not_supported(format!(
                 "ordered index scan cannot read segment {} of index '{}' in key order: its {} \
                  index on column '{}' cannot stream rows in key order",
-                segment.metadata.uuid,
-                segment.metadata.name,
+                segment.metadata.metadata.uuid,
+                segment.metadata.metadata.name,
                 segment.index.index_type(),
                 self.column
             )));
@@ -384,8 +386,8 @@ impl OrderedIndexScanExec {
             return Err(Error::index(format!(
                 "ordered index scan expects segment {} of index '{}' to return column '{}' as \
                  {key_type} and row ids as UInt64, but it returned [{}]",
-                segment.metadata.uuid,
-                segment.metadata.name,
+                segment.metadata.metadata.uuid,
+                segment.metadata.metadata.name,
                 self.column,
                 returned_fields.join(", ")
             )));
@@ -416,7 +418,7 @@ impl OrderedIndexScanExec {
                     loaded_fragments: RoaringBitmap::new(),
                     deleted: RowAddrTreeMap::new(),
                     remaining: plan.fetch,
-                    index_name: segment.metadata.name.clone(),
+                    index_name: segment.metadata.metadata.name.clone(),
                     metrics,
                 }
                 .into_stream()
@@ -452,13 +454,18 @@ impl OrderedIndexScanExec {
 /// after `segment` and changes indexed rows in a fragment in `scope`.
 fn newer_key_overlay(
     dataset: &Dataset,
-    segment: &IndexMetadata,
+    segment: &IndexEntry,
     scope: &RoaringBitmap,
 ) -> Result<Option<(u64, u32)>> {
     let mut overlaid = overlaid_fragments(dataset.fragments());
     overlaid.retain(|fragment_id, _| scope.contains(*fragment_id));
     let mut stale = HashMap::new();
-    collect_overlay_stale_rows_for_segment(segment, &overlaid, &mut stale, dataset.schema())?;
+    collect_overlay_stale_rows_for_segment(
+        &segment.metadata,
+        &overlaid,
+        &mut stale,
+        dataset.schema(),
+    )?;
     let mut newest = None;
     for (&fragment_id, fragment) in &overlaid {
         if !stale.contains_key(&fragment_id) {
@@ -471,8 +478,8 @@ fn newer_key_overlay(
             // whole; this check asks only whether the key order changed.
             let changed_rows = overlay_exclusion_offsets(
                 std::slice::from_ref(overlay),
-                segment.keyed_fields(),
-                segment.dataset_version,
+                segment.metadata.keyed_fields(),
+                segment.metadata.dataset_version,
                 dataset.schema(),
             )?;
             if !changed_rows.is_empty() {
@@ -649,7 +656,7 @@ impl DisplayAs for OrderedIndexScanExec {
                 "\n"
             }
         };
-        write!(f, "index={}", self.segments[0].metadata.name)?;
+        write!(f, "index={}", self.segments[0].metadata.metadata.name)?;
         if self.segments.len() > 1 {
             write!(f, "{separator}segments={}", self.segments.len())?;
         }
@@ -746,6 +753,7 @@ impl ExecutionPlan for OrderedIndexScanExec {
 
 #[cfg(test)]
 mod tests {
+    use lance_table::format::IndexMetadata;
     use std::cmp::Ordering;
     use std::collections::{HashMap, HashSet};
     use std::iter::StepBy;
@@ -868,6 +876,7 @@ mod tests {
             .await
             .unwrap()
             .remove(0)
+            .metadata
     }
 
     async fn live_keys(dataset: &Dataset) -> HashMap<u64, Option<i32>> {
@@ -968,7 +977,7 @@ mod tests {
         });
         let plan = OrderedIndexScanExec::try_new(
             dataset.clone(),
-            key_segment(&dataset).await,
+            crate::utils::test::index_entry(key_segment(&dataset).await),
             query,
             options,
             allowed.as_ref(),
@@ -1044,7 +1053,7 @@ mod tests {
         let plan = || async {
             OrderedIndexScanExec::try_new(
                 dataset.clone(),
-                segment.clone(),
+                crate::utils::test::index_entry(segment.clone()),
                 None,
                 ASC_NULLS_LAST,
                 None,
@@ -1103,9 +1112,15 @@ mod tests {
         let dataset = fixture(false, false, None).await;
         let segment = key_segment(&dataset).await;
         let plan: Arc<dyn ExecutionPlan> = Arc::new(
-            OrderedIndexScanExec::try_new(dataset.clone(), segment.clone(), None, options, None)
-                .await
-                .unwrap(),
+            OrderedIndexScanExec::try_new(
+                dataset.clone(),
+                crate::utils::test::index_entry(segment.clone()),
+                None,
+                options,
+                None,
+            )
+            .await
+            .unwrap(),
         );
         let ordering = LexOrdering::new([PhysicalSortExpr::new(
             Arc::new(Column::new("key", 0)),
@@ -1133,10 +1148,15 @@ mod tests {
             Bound::Included(ScalarValue::Int32(Some(40))),
             Bound::Excluded(ScalarValue::Int32(Some(120))),
         );
-        let filtered =
-            OrderedIndexScanExec::try_new(dataset, segment, Some(Arc::new(range)), options, None)
-                .await
-                .unwrap();
+        let filtered = OrderedIndexScanExec::try_new(
+            dataset,
+            crate::utils::test::index_entry(segment),
+            Some(Arc::new(range)),
+            options,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             displayable(&filtered).one_line().to_string().trim(),
             format!(
@@ -1154,10 +1174,15 @@ mod tests {
         let dataset = fixture(false, false, None).await;
         let mut segment = key_segment(&dataset).await;
         malform(&mut segment);
-        let error =
-            OrderedIndexScanExec::try_new(dataset, segment.clone(), None, ASC_NULLS_FIRST, None)
-                .await
-                .unwrap_err();
+        let error = OrderedIndexScanExec::try_new(
+            dataset,
+            crate::utils::test::index_entry(segment.clone()),
+            None,
+            ASC_NULLS_FIRST,
+            None,
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
         assert!(error.to_string().contains("index 'key_idx'"), "{error}");
         assert!(
@@ -1198,7 +1223,7 @@ mod tests {
         let plan = |dataset: Arc<Dataset>| async move {
             OrderedIndexScanExec::try_new(
                 dataset.clone(),
-                key_segment(&dataset).await,
+                crate::utils::test::index_entry(key_segment(&dataset).await),
                 None,
                 ASC_NULLS_LAST,
                 None,
@@ -1249,10 +1274,15 @@ mod tests {
         let mut segment = key_segment(&dataset).await;
         segment.fields = vec![dataset.schema().field("name").unwrap().id];
 
-        let error =
-            OrderedIndexScanExec::try_new(dataset, segment.clone(), None, ASC_NULLS_FIRST, None)
-                .await
-                .unwrap_err();
+        let error = OrderedIndexScanExec::try_new(
+            dataset,
+            crate::utils::test::index_entry(segment.clone()),
+            None,
+            ASC_NULLS_FIRST,
+            None,
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(error, Error::Index { .. }), "{error}");
         for expected in [
             "index 'key_idx'",
@@ -1305,7 +1335,7 @@ mod tests {
 
         let error = OrderedIndexScanExec::try_new(
             Arc::new(dataset),
-            segment.clone(),
+            crate::utils::test::index_entry(segment.clone()),
             None,
             ASC_NULLS_FIRST,
             None,
@@ -1384,10 +1414,15 @@ mod tests {
             .unwrap();
 
         let segment = key_segment(&dataset).await;
-        let error =
-            OrderedIndexScanExec::try_new(Arc::new(dataset), segment, None, ASC_NULLS_LAST, None)
-                .await
-                .unwrap_err();
+        let error = OrderedIndexScanExec::try_new(
+            Arc::new(dataset),
+            crate::utils::test::index_entry(segment),
+            None,
+            ASC_NULLS_LAST,
+            None,
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(error, Error::NotSupported { .. }), "{error}");
         assert!(
             error.to_string().contains("previous max above current min"),
@@ -1459,7 +1494,7 @@ mod tests {
         );
         let error = OrderedIndexScanExec::try_new(
             dataset.clone(),
-            segment.clone(),
+            crate::utils::test::index_entry(segment.clone()),
             Some(Arc::new(range)),
             ASC_NULLS_LAST,
             None,
@@ -1490,7 +1525,7 @@ mod tests {
         allowed.remove(overlaid);
         let plan = OrderedIndexScanExec::try_new(
             dataset.clone(),
-            key_segment(&dataset).await,
+            crate::utils::test::index_entry(key_segment(&dataset).await),
             None,
             ASC_NULLS_LAST,
             Some(&allowed),
@@ -1548,7 +1583,7 @@ mod tests {
         let dataset = Arc::new(dataset);
         let plan = OrderedIndexScanExec::try_new(
             dataset.clone(),
-            key_segment(&dataset).await,
+            crate::utils::test::index_entry(key_segment(&dataset).await),
             None,
             ASC_NULLS_LAST,
             None,
@@ -1585,7 +1620,7 @@ mod tests {
         let dataset = Arc::new(indexed_dataset(batch, "parent.key", false).await);
         let plan = OrderedIndexScanExec::try_new(
             dataset.clone(),
-            key_segment(&dataset).await,
+            crate::utils::test::index_entry(key_segment(&dataset).await),
             None,
             options,
             None,
@@ -1621,7 +1656,7 @@ mod tests {
         let dataset = Arc::new(indexed_dataset(batch, "my-col", false).await);
         let plan = OrderedIndexScanExec::try_new(
             dataset.clone(),
-            key_segment(&dataset).await,
+            crate::utils::test::index_entry(key_segment(&dataset).await),
             None,
             ASC_NULLS_LAST,
             None,
@@ -1675,7 +1710,7 @@ mod tests {
         let plan = || async {
             OrderedIndexScanExec::try_new(
                 dataset.clone(),
-                segment.clone(),
+                crate::utils::test::index_entry(segment.clone()),
                 None,
                 ASC_NULLS_LAST,
                 None,
@@ -1727,7 +1762,7 @@ mod tests {
         let dataset = Arc::new(dataset);
         let plan = OrderedIndexScanExec::try_new(
             dataset.clone(),
-            key_segment(&dataset).await,
+            crate::utils::test::index_entry(key_segment(&dataset).await),
             None,
             ASC_NULLS_LAST,
             None,
@@ -1810,7 +1845,7 @@ mod tests {
         let allowed = allowed.map(RoaringBitmap::from_iter);
         let plan = OrderedIndexScanExec::try_new(
             dataset.clone(),
-            key_segment(&dataset).await,
+            crate::utils::test::index_entry(key_segment(&dataset).await),
             None,
             ASC_NULLS_LAST,
             allowed.as_ref(),
@@ -2132,8 +2167,18 @@ mod tests {
         #[case] message: &str,
     ) {
         let dataset = Arc::new(segmented_fixture(Keys::OverlappingRanges, 2).await);
-        let mut segments = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
+        let mut segments = dataset
+            .load_indices_by_name(INDEX_NAME)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.metadata)
+            .collect::<Vec<_>>();
         malform(&mut segments);
+        let segments = segments
+            .into_iter()
+            .map(crate::utils::test::index_entry)
+            .collect();
         let error = OrderedIndexScanExec::try_new_with_segments(
             dataset,
             segments,
@@ -2151,9 +2196,24 @@ mod tests {
     async fn segments_overlapping_outside_the_allow_list_merge() {
         let dataset = Arc::new(segmented_fixture(Keys::OverlappingRanges, 2).await);
         let mut segments = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
-        let first_fragments = segments[0].fragment_bitmap.clone().unwrap();
-        *segments[1].fragment_bitmap.as_mut().unwrap() |= &first_fragments;
-        let allowed = segments[1].fragment_bitmap.as_ref().unwrap() - &first_fragments;
+        let first_fragments = segments[0]
+            .derived_coverage
+            .fragment_bitmap()
+            .clone()
+            .unwrap();
+        let mut coverage = segments[1]
+            .derived_coverage
+            .fragment_bitmap()
+            .clone()
+            .unwrap();
+        coverage |= &first_fragments;
+        segments[1].derived_coverage = crate::index::DerivedCoverage::new(Some(coverage));
+        let allowed = segments[1]
+            .derived_coverage
+            .fragment_bitmap()
+            .as_ref()
+            .unwrap()
+            - &first_fragments;
         let plan = OrderedIndexScanExec::try_new_with_segments(
             dataset.clone(),
             segments,

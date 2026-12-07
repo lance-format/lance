@@ -2600,20 +2600,23 @@ async fn load_index_fragmaps(
 /// legacy segment that predates the bitmap from the dataset it was written
 /// against.
 async fn index_fragment_coverage(dataset: &Table, index: &IndexMetadata) -> Result<RoaringBitmap> {
-    if let Some(fragment_bitmap) = index.fragment_bitmap.as_ref() {
-        return Ok(fragment_bitmap.clone());
-    }
-
-    let dataset_at_index = dataset.checkout_version(index.dataset_version).await?;
-    let mut coverage = RoaringBitmap::new();
-    if let Some(max) = dataset_at_index.manifest.max_fragment_id {
-        coverage.insert_range(0..=max);
-    }
-    // Stored bitmaps are already translated by load_all_indices. The legacy
-    // fallback reconstructs an old bitmap, so project it through v0 history.
+    let mut coverage = match index.fragment_bitmap.as_deref() {
+        Some(bitmap) => bitmap.clone(),
+        None => {
+            let dataset_at_index = dataset.checkout_version(index.dataset_version).await?;
+            let mut bitmap = RoaringBitmap::new();
+            if let Some(max) = dataset_at_index.manifest.max_fragment_id {
+                bitmap.insert_range(0..=max);
+            }
+            bitmap
+        }
+    };
+    // Planning follows the fragments served now; the commit listing retains
+    // the source ids against which the segment's files were written.
     if let Some(history) = legacy_frag_reuse_index(dataset).await? {
         history.remap_fragment_bitmap(&mut coverage)?;
     }
+    coverage &= dataset.fragment_bitmap().as_ref();
     Ok(coverage)
 }
 

@@ -135,7 +135,9 @@ pub fn collect_overlay_stale_frags(
     let coverage = segment.fragment_bitmap.as_ref();
     let fields = segment.dependency_fields();
     for (&frag_id, fragment) in overlaid_frags {
-        if stale.contains(frag_id) || !covers_fragment(coverage, frag_id) {
+        if stale.contains(frag_id)
+            || !covers_fragment(coverage.map(|coverage| &**coverage), frag_id)
+        {
             continue;
         }
         if !stale_offsets_for_fragment(fragment, &fields, segment.dataset_version, schema)?
@@ -160,7 +162,42 @@ pub fn collect_overlay_stale_rows_for_segment(
     stale: &mut HashMap<u32, RoaringBitmap>,
     schema: &Schema,
 ) -> Result<()> {
-    let coverage = segment.fragment_bitmap.as_ref();
+    collect_overlay_stale_rows_with_coverage(
+        segment,
+        segment.fragment_bitmap.as_deref(),
+        overlaid_frags,
+        stale,
+        schema,
+    )
+}
+
+/// Collect stale rows using explicitly resolved current coverage.
+///
+/// Query callers translate coverage through fragment reuse history before calling
+/// this function; the segment's stored metadata remains unchanged. A missing
+/// coverage bitmap conservatively includes every overlaid fragment; an empty
+/// bitmap includes none.
+///
+/// ```
+/// # use std::collections::HashMap;
+/// # use lance_core::{datatypes::Schema, Result};
+/// # use lance_table::format::{Fragment, IndexMetadata};
+/// # use lance_table::format::overlay::staleness::collect_overlay_stale_rows_with_coverage;
+/// # use roaring::RoaringBitmap;
+/// # fn example(segment: &IndexMetadata, fragments: &HashMap<u32, &Fragment>, schema: &Schema,
+/// # coverage: &RoaringBitmap) -> Result<()> {
+/// let mut stale = HashMap::new();
+/// collect_overlay_stale_rows_with_coverage(segment, Some(coverage), fragments, &mut stale, schema)?;
+/// # Ok(())
+/// # }
+/// ```
+pub fn collect_overlay_stale_rows_with_coverage(
+    segment: &IndexMetadata,
+    coverage: Option<&RoaringBitmap>,
+    overlaid_frags: &HashMap<u32, &Fragment>,
+    stale: &mut HashMap<u32, RoaringBitmap>,
+    schema: &Schema,
+) -> Result<()> {
     let fields = segment.dependency_fields();
     for (&frag_id, fragment) in overlaid_frags {
         if !covers_fragment(coverage, frag_id) {
@@ -365,7 +402,7 @@ mod tests {
             fields,
             covering_fields: vec![],
             dataset_version,
-            fragment_bitmap,
+            fragment_bitmap: fragment_bitmap.map(Into::into),
             index_details: None,
             index_version: 0,
             created_at: None,

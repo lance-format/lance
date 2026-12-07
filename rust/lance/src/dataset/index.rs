@@ -15,9 +15,9 @@ use std::sync::Arc;
 use crate::Dataset;
 use crate::dataset::optimize::RemappedIndex;
 use crate::dataset::optimize::remapping::RemapResult;
-use crate::index::DatasetIndexExt;
 use crate::index::remap::remap_index;
 use crate::index::scalar::{IndexDetails, infer_scalar_index_details};
+use crate::index::{DatasetIndexExt, DerivedCoverage, IndexEntry};
 use arrow_schema::DataType;
 use async_trait::async_trait;
 use lance_core::{Error, Result};
@@ -43,13 +43,15 @@ pub struct DatasetIndexRemapperOptions {}
 /// non-system indices.
 pub(crate) async fn load_indices_for_remapping(
     dataset: &Dataset,
-) -> Result<Option<Arc<Vec<IndexMetadata>>>> {
+) -> Result<Option<Arc<Vec<IndexEntry>>>> {
     if dataset.manifest.index_section.is_none() {
         return Ok(None);
     }
 
     let indices = dataset.load_indices().await?;
-    let has_remappable_index = indices.iter().any(|index| !is_system_index(index));
+    let has_remappable_index = indices
+        .iter()
+        .any(|index| !is_system_index(&index.metadata));
     Ok(has_remappable_index.then_some(indices))
 }
 
@@ -63,6 +65,16 @@ impl IndexRemapperOptions for DatasetIndexRemapperOptions {
         let Some(indices) = load_indices_for_remapping(dataset).await? else {
             return Ok(None);
         };
+        let coverages = indices
+            .iter()
+            .map(|entry| (entry.metadata.uuid, entry.derived_coverage.clone()))
+            .collect();
+        let indices = Arc::new(
+            indices
+                .iter()
+                .map(|entry| entry.metadata.clone())
+                .collect::<Vec<_>>(),
+        );
         if !needs_index_remap(dataset, &indices) {
             return Ok(None);
         }
@@ -70,6 +82,7 @@ impl IndexRemapperOptions for DatasetIndexRemapperOptions {
         Ok(Some(Box::new(DatasetIndexRemapper {
             dataset: Arc::new(dataset.clone()),
             indices,
+            coverages,
         })))
     }
 }
@@ -105,6 +118,7 @@ fn needs_index_remap(dataset: &Dataset, indices: &[IndexMetadata]) -> bool {
 struct DatasetIndexRemapper {
     dataset: Arc<Dataset>,
     indices: Arc<Vec<IndexMetadata>>,
+    coverages: HashMap<Uuid, DerivedCoverage>,
 }
 
 impl DatasetIndexRemapper {
@@ -191,7 +205,9 @@ impl DatasetIndexRemapper {
                 &self.dataset,
                 &segment.uuid,
                 mapping,
-                segment.fragment_bitmap.as_ref(),
+                self.coverages
+                    .get(&segment.uuid)
+                    .and_then(|coverage| coverage.fragment_bitmap().as_ref()),
             ))
             .await?;
             segment_results.push((*segment, result));
@@ -314,7 +330,11 @@ impl IndexRemapper for DatasetIndexRemapper {
         for index in self.indices.iter() {
             let needs_remapped = !is_system_index(index)
                 && (!uses_stable_row_ids || index.supports_eager_remap())
-                && match &index.fragment_bitmap {
+                && match self
+                    .coverages
+                    .get(&index.uuid)
+                    .and_then(|coverage| coverage.fragment_bitmap().as_ref())
+                {
                     None => true,
                     Some(fragment_bitmap) => fragment_bitmap
                         .iter()
@@ -339,13 +359,25 @@ impl IndexRemapper for DatasetIndexRemapper {
             }
 
             let mut merge_groups = Vec::new();
-            for component in rewrite_connected_segments(segments, rewrite_groups) {
+            for component in rewrite_connected_segments(segments, rewrite_groups, |segment| {
+                self.coverages
+                    .get(&segment.uuid)
+                    .and_then(|coverage| coverage.fragment_bitmap().as_ref())
+            }) {
                 for compatible in
                     vector_segment_merge_groups_for_compaction(&self.dataset, &component).await
                 {
                     // Recompute connectivity within the exact model: an incompatible
                     // segment must not connect two otherwise independent sources.
-                    merge_groups.extend(rewrite_connected_segments(&compatible, rewrite_groups));
+                    merge_groups.extend(rewrite_connected_segments(
+                        &compatible,
+                        rewrite_groups,
+                        |segment| {
+                            self.coverages
+                                .get(&segment.uuid)
+                                .and_then(|coverage| coverage.fragment_bitmap().as_ref())
+                        },
+                    ));
                 }
             }
             for merge_group in merge_groups {
@@ -484,9 +516,14 @@ mod tests {
 
         let indices = dataset.load_indices().await.unwrap();
         assert_eq!(indices.len(), 1);
-        assert_eq!(indices[0].name, FRAG_REUSE_INDEX_NAME);
+        assert_eq!(indices[0].metadata.name, FRAG_REUSE_INDEX_NAME);
         assert_eq!(
-            indices[0].fragment_bitmap.as_ref().unwrap().len(),
+            indices[0]
+                .derived_coverage
+                .fragment_bitmap()
+                .as_ref()
+                .unwrap()
+                .len(),
             1,
             "the regression requires a bitmap-bearing system index"
         );
@@ -526,13 +563,13 @@ mod tests {
                 value: Vec::new(),
             })),
             fragment_bitmap: None,
-            ..current[0].clone()
+            ..current[0].clone().metadata
         };
         let transaction = Transaction::new(
             dataset.manifest.version,
             Operation::CreateIndex {
                 new_indices: vec![unknown],
-                removed_indices: current.to_vec(),
+                removed_indices: current.iter().map(|entry| entry.metadata.clone()).collect(),
             },
             None,
         );
@@ -639,25 +676,29 @@ mod tests {
         let committed = dataset.load_indices_by_name("vector_idx").await.unwrap();
         let committed_ids = committed
             .iter()
-            .map(|segment| segment.uuid)
+            .map(|segment| segment.metadata.uuid)
             .collect::<Vec<_>>();
         let unaffected_segment_id = committed
             .iter()
             .find(|segment| {
                 segment
-                    .fragment_bitmap
+                    .derived_coverage
+                    .fragment_bitmap()
                     .as_ref()
                     .is_some_and(|bitmap| bitmap.contains(target_fragments[1].id() as u32))
             })
-            .map(|segment| segment.uuid)
+            .map(|segment| segment.metadata.uuid)
             .expect("expected one committed segment to cover the unaffected fragment");
 
         // Both files store all fragments, but metadata assigns each only one.
         // Independent remaps retain stored rows; staging remaps enforce ownership.
-        for owned_fragments in [None, committed[0].fragment_bitmap.as_ref()] {
+        for owned_fragments in [
+            None,
+            committed[0].derived_coverage.fragment_bitmap().as_ref(),
+        ] {
             let result = crate::index::remap::remap_index(
                 &dataset,
-                &committed[0].uuid,
+                &committed[0].metadata.uuid,
                 &RowAddrTranslator::sync(RowAddrRemap::empty()),
                 owned_fragments,
             )
@@ -667,13 +708,13 @@ mod tests {
                 panic!("expected a remapped segment");
             };
             let mut metadata = committed[0].clone();
-            metadata.uuid = remapped.new_id;
-            metadata.files = remapped.files;
-            metadata.base_id = None;
+            metadata.metadata.uuid = remapped.new_id;
+            metadata.metadata.files = remapped.files;
+            metadata.metadata.base_id = None;
             let index = dataset
                 .open_vector_index_from_metadata(
                     "vector",
-                    &metadata,
+                    &metadata.metadata,
                     &lance_index::metrics::NoOpMetricsCollector,
                 )
                 .await
@@ -738,21 +779,21 @@ mod tests {
         let b_id = dataset.schema().field("b").unwrap().id;
         let current = dataset.load_indices().await.unwrap();
         let mut legacy_covered = current[0].clone();
-        legacy_covered.fields = vec![a_id, b_id];
-        legacy_covered.covering_fields = vec![b_id];
+        legacy_covered.metadata.fields = vec![a_id, b_id];
+        legacy_covered.metadata.covering_fields = vec![b_id];
         // Force the legacy migration path this fix touches. A real
         // `index_details: None` entry predates every version bump too (it was
         // written before `index_details` existed at all), so `index_version`
         // must go back to 0 along with it -- otherwise `unsupported_index_version`
         // reads it as a too-new version of an unrecognized type and hides it.
-        legacy_covered.index_details = None;
-        legacy_covered.index_version = 0;
+        legacy_covered.metadata.index_details = None;
+        legacy_covered.metadata.index_version = 0;
 
         let transaction = Transaction::new(
             dataset.manifest.version,
             Operation::CreateIndex {
-                new_indices: vec![legacy_covered],
-                removed_indices: current.to_vec(),
+                new_indices: vec![legacy_covered.metadata],
+                removed_indices: current.iter().map(|entry| entry.metadata.clone()).collect(),
             },
             None,
         );
@@ -761,7 +802,7 @@ mod tests {
             .await
             .unwrap();
 
-        let index_uuid = dataset.load_indices().await.unwrap()[0].uuid;
+        let index_uuid = dataset.load_indices().await.unwrap()[0].metadata.uuid;
 
         // Fully delete every row so `remap_index` returns `RemapResult::Keep`,
         // landing in the `index_details: None` migration branch this fix touches.
@@ -821,10 +862,10 @@ mod tests {
         if !has_details {
             // Missing details predate versioned indices; preserve that
             // legacy case alongside the current ZoneMap case.
-            index.index_details = None;
-            index.index_version = 0;
+            index.metadata.index_details = None;
+            index.metadata.index_version = 0;
         }
-        index.covering_fields = vec![999, 999];
+        index.metadata.covering_fields = vec![999, 999];
         dataset.index_cache.clear().await;
         let metadata_key = crate::session::index_caches::IndexMetadataKey {
             version: dataset.version().version,
@@ -833,7 +874,10 @@ mod tests {
         };
         dataset
             .index_cache
-            .insert_with_key(&metadata_key, Arc::new(indices))
+            .insert_with_key(
+                &metadata_key,
+                Arc::new(indices.into_iter().map(|entry| entry.metadata).collect()),
+            )
             .await;
 
         let remap_to_empty = (0..dataset.count_all_rows().await.unwrap())

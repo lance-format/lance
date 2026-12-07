@@ -13,6 +13,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use crate::index::IndexEntry;
 use arrow_array::{Array, ArrayRef};
 use arrow_schema::{DataType, SortOptions};
 use async_recursion::async_recursion;
@@ -43,7 +44,7 @@ use lance_index::vector::warp::DEFAULT_WARP_NPROBE;
 use lance_index::vector::{DIST_COL, Query};
 use lance_linalg::distance::MetricType;
 use lance_select::RowAddrMask;
-use lance_table::format::{Fragment, IndexMetadata};
+use lance_table::format::Fragment;
 use roaring::RoaringBitmap;
 
 use crate::index::DatasetIndexExt;
@@ -78,12 +79,18 @@ const FLAT_SEARCH_WARN_BYTES: u64 = 1024 * 1024 * 1024;
 /// The multiple of the exact distance a vector index ranks by. Lance indexes
 /// cosine on SQ, PQ, and RQ as L2 over normalized vectors, twice `1 - cos`;
 /// FLAT ranks it, and every other metric, on its own scale.
-fn index_distance_scale(metric: MetricType, segments: &[IndexMetadata]) -> f32 {
+fn index_distance_scale(metric: MetricType, segments: &[IndexEntry]) -> f32 {
     let quantized_as_l2 = segments.iter().any(|segment| {
-        segment.index_details.as_ref().is_some_and(|details| {
-            let index_type = crate::index::vector::details::derive_vector_index_type(details);
-            index_type.ends_with("PQ") || index_type.ends_with("SQ") || index_type.ends_with("RQ")
-        })
+        segment
+            .metadata
+            .index_details
+            .as_ref()
+            .is_some_and(|details| {
+                let index_type = crate::index::vector::details::derive_vector_index_type(details);
+                index_type.ends_with("PQ")
+                    || index_type.ends_with("SQ")
+                    || index_type.ends_with("RQ")
+            })
     });
     if metric == MetricType::Cosine && quantized_as_l2 {
         2.0
@@ -194,14 +201,14 @@ impl Scanner {
                     requested_segments.iter().copied().collect::<HashSet<_>>();
                 let requested_index_segments = indices
                     .iter()
-                    .filter(|idx| requested_segment_set.contains(&idx.uuid))
+                    .filter(|idx| requested_segment_set.contains(&idx.metadata.uuid))
                     .cloned()
                     .collect::<Vec<_>>();
 
                 if requested_index_segments.len() != requested_segment_set.len() {
                     let found_segment_set = requested_index_segments
                         .iter()
-                        .map(|idx| idx.uuid)
+                        .map(|idx| idx.metadata.uuid)
                         .collect::<HashSet<_>>();
                     let missing_segments = requested_segment_set
                         .difference(&found_segment_set)
@@ -214,7 +221,7 @@ impl Scanner {
 
                 if requested_index_segments
                     .iter()
-                    .any(|idx| idx.fields.first() != Some(&column_id))
+                    .any(|idx| idx.metadata.fields.first() != Some(&column_id))
                 {
                     return Err(Error::invalid_input(format!(
                         "with_index_segments contained a segment that does not belong to vector column '{}'",
@@ -222,10 +229,10 @@ impl Scanner {
                     )));
                 }
 
-                let index_name = requested_index_segments[0].name.clone();
+                let index_name = requested_index_segments[0].metadata.name.clone();
                 if requested_index_segments
                     .iter()
-                    .any(|idx| idx.name != index_name)
+                    .any(|idx| idx.metadata.name != index_name)
                 {
                     return Err(Error::invalid_input(
                         "with_index_segments must reference segments from a single logical index"
@@ -235,28 +242,30 @@ impl Scanner {
 
                 // From the details alone: opening a segment the scope may exclude would add
                 // I/O and a failure mode to what can end as a flat search.
-                chosen_index_metric = requested_index_segments
-                    .iter()
-                    .find_map(crate::index::vector::details::metric_type_from_index_metadata);
+                chosen_index_metric = requested_index_segments.iter().find_map(|entry| {
+                    crate::index::vector::details::metric_type_from_index_metadata(&entry.metadata)
+                });
                 let selected_index_segments =
                     self.retain_relevant_index_segments(requested_index_segments);
                 if selected_index_segments.is_empty() {
                     None
                 } else {
-                    let index_metric = if is_definition_only_segment(&selected_index_segments[0]) {
+                    let index_metric = if is_definition_only_segment(
+                        &selected_index_segments[0].metadata,
+                    ) {
                         // A definition-only index has no files to open.
                         crate::index::vector::details::metric_type_from_index_metadata(
-                            &selected_index_segments[0],
+                            &selected_index_segments[0].metadata,
                         ).ok_or_else(|| Error::not_supported(format!(
                             "vector search requires current vector index details for definition-only segment {}",
-                            selected_index_segments[0].uuid
+                            selected_index_segments[0].metadata.uuid
                         )))?
                     } else {
                         let idx = self
                             .dataset
                             .open_vector_index(
                                 q.column.as_str(),
-                                &selected_index_segments[0].uuid,
+                                &selected_index_segments[0].metadata.uuid,
                                 &NoOpMetricsCollector,
                             )
                             .await?;
@@ -289,8 +298,8 @@ impl Scanner {
                 // older writers drop, so it would widen to the carried columns exactly
                 // when the declaration is lost.
                 let candidates = indices.iter().filter(|i| {
-                    i.fields.first() == Some(&column_id)
-                        && crate::index::segment::index_type_is_known(i)
+                    i.metadata.fields.first() == Some(&column_id)
+                        && crate::index::segment::index_type_is_known(&i.metadata)
                 });
 
                 // A column may carry several vector indices with different metrics. The
@@ -298,21 +307,22 @@ impl Scanner {
                 // first candidate: picking the first keyed index and then rejecting it on
                 // a metric mismatch brute-forced the whole column even when another index
                 // on it had exactly the requested metric (issue #9873).
-                let mut selected: Option<(&IndexMetadata, MetricType)> = None;
+                let mut selected: Option<(&IndexEntry, MetricType)> = None;
                 let mut saw_candidate = false;
                 for index in candidates {
                     saw_candidate = true;
                     // Resolve the metric from index metadata first (fast path for newer
                     // indices); open the index only for legacy candidates without details.
                     let index_metric = if let Some(metric) =
-                        crate::index::vector::details::metric_type_from_index_metadata(index)
-                    {
+                        crate::index::vector::details::metric_type_from_index_metadata(
+                            &index.metadata,
+                        ) {
                         metric
                     } else {
                         self.dataset
                             .open_vector_index(
                                 q.column.as_str(),
-                                &index.uuid,
+                                &index.metadata.uuid,
                                 &NoOpMetricsCollector,
                             )
                             .await?
@@ -337,7 +347,9 @@ impl Scanner {
                     Some((index, index_metric)) => {
                         chosen_index_metric = Some(index_metric);
                         let index_segments = self.retain_relevant_index_segments(
-                            self.dataset.load_indices_by_name(&index.name).await?,
+                            self.dataset
+                                .load_indices_by_name(&index.metadata.name)
+                                .await?,
                         );
                         let index_frags = self.get_indexed_frags(&index_segments);
                         if !index_segments.is_empty()
@@ -345,7 +357,7 @@ impl Scanner {
                                 || (self.quantized_refine_factor.is_some()
                                     && self.dataset.fragments().is_empty()))
                         {
-                            Some((index.name.clone(), index_segments, index_metric))
+                            Some((index.metadata.name.clone(), index_segments, index_metric))
                         } else {
                             None
                         }
@@ -398,18 +410,22 @@ impl Scanner {
         // Segment-only search intentionally permits partial results and is unchanged.
         if self.index_segments.is_some()
             && self.fragments.is_some()
-            && indices
-                .iter()
-                .any(lance_table::system_index::frag_reuse::metadata::is_tagged)
+            && indices.iter().any(|entry| {
+                lance_table::system_index::frag_reuse::metadata::is_tagged(&entry.metadata)
+            })
             && let Some((name, segments, _)) = &index_and_segments
         {
-            let selected: HashSet<_> = segments.iter().map(|segment| segment.uuid).collect();
+            let selected: HashSet<_> = segments
+                .iter()
+                .map(|segment| segment.metadata.uuid)
+                .collect();
             let covered = self.get_indexed_frags(segments);
             let missing_contributor = indices.iter().any(|index| {
-                index.name == *name
-                    && !selected.contains(&index.uuid)
+                index.metadata.name == *name
+                    && !selected.contains(&index.metadata.uuid)
                     && index
-                        .fragment_bitmap
+                        .derived_coverage
+                        .fragment_bitmap()
                         .as_ref()
                         .is_some_and(|bitmap| !bitmap.is_disjoint(&covered))
             });
@@ -437,16 +453,18 @@ impl Scanner {
                         Error::not_supported(format!(
                             "quantized refinement requires an IVF_RQ flat, IVF_SQ, or IVF_HNSW_SQ index, got {} (segment {})",
                             segment
+                                .metadata
                                 .index_details
                                 .as_ref()
                                 .map(|details| {
                                     crate::index::vector::details::derive_vector_index_type(details)
                                 })
                                 .unwrap_or_else(|| "legacy index".to_string()),
-                            segment.uuid
+                            segment.metadata.uuid
                         ))
                     };
                     let raw_details = segment
+                        .metadata
                         .index_details
                         .as_ref()
                         .ok_or_else(unsupported_index)?;
@@ -455,7 +473,7 @@ impl Scanner {
                         .map_err(|error| {
                             Error::index(format!(
                                 "invalid vector index details for segment {}: {error}",
-                                segment.uuid
+                                segment.metadata.uuid
                             ))
                         })?;
                     match &details.compression {
@@ -490,7 +508,9 @@ impl Scanner {
                 ));
             }
             // A definition-only index has no files or candidates, even on a populated table.
-            if index_segments.iter().all(is_definition_only_segment)
+            if index_segments
+                .iter()
+                .all(|entry| is_definition_only_segment(&entry.metadata))
                 || (self.quantized_refine_factor.is_some() && self.dataset.fragments().is_empty())
             {
                 return Ok(Arc::new(EmptyExec::new(knn_empty_result_schema(
@@ -739,7 +759,7 @@ impl Scanner {
     async fn batch_index_search_supported(
         &self,
         index_name: &str,
-        index_segments: &[IndexMetadata],
+        index_segments: &[IndexEntry],
         q: &Query,
     ) -> Result<bool> {
         // Quantized refinement uses the per-query candidate/scoring path.
@@ -785,6 +805,7 @@ impl Scanner {
         // the trait as a defensive invariant. Legacy segments without details fall back.
         let all_support_batch_search = index_segments.iter().all(|index| {
             index
+                .metadata
                 .index_details
                 .as_ref()
                 .filter(|details| !details.value.is_empty())
@@ -844,7 +865,7 @@ impl Scanner {
     async fn fragments_missing_from_index_segments(
         &self,
         index_name: &str,
-        index_segments: &[IndexMetadata],
+        index_segments: &[IndexEntry],
     ) -> Result<Vec<Fragment>> {
         if let Some(target_fragments) = &self.fragments {
             let indexed_fragments = self.get_indexed_frags(index_segments);
@@ -867,7 +888,7 @@ impl Scanner {
         filter_plan: &ExprFilterPlan,
         q: &Query,
         index_name: &str,
-        index_segments: &[IndexMetadata],
+        index_segments: &[IndexEntry],
         index_metric: MetricType,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         // Fast path: when every index segment is an IVF index with a flat-style
@@ -1019,7 +1040,7 @@ impl Scanner {
         &self,
         q: &Query,
         fallback_fragments: Vec<Fragment>,
-        indexed_segments: &[IndexMetadata],
+        indexed_segments: &[IndexEntry],
         stale_rows: &IndexVisibility,
         mut knn_node: Arc<dyn ExecutionPlan>,
         filter_plan: &ExprFilterPlan,
@@ -1295,16 +1316,16 @@ impl Scanner {
             let column_id = self.dataset.schema().field_id(&q.column)?;
             let indices = self.dataset.load_indices().await?;
             if let Some(index) = indices.iter().find(|index| {
-                index.fields.first() == Some(&column_id)
-                    && crate::index::segment::index_type_is_known(index)
+                index.metadata.fields.first() == Some(&column_id)
+                    && crate::index::segment::index_type_is_known(&index.metadata)
             }) {
                 let index_metric = if let Some(metric) =
-                    crate::index::vector::details::metric_type_from_index_metadata(index)
+                    crate::index::vector::details::metric_type_from_index_metadata(&index.metadata)
                 {
                     metric
                 } else {
                     self.dataset
-                        .open_vector_index(&q.column, &index.uuid, &NoOpMetricsCollector)
+                        .open_vector_index(&q.column, &index.metadata.uuid, &NoOpMetricsCollector)
                         .await?
                         .metric_type()
                 };
@@ -1461,18 +1482,16 @@ impl Scanner {
         }
     }
 
-    fn retain_relevant_index_segments(
-        &self,
-        index_segments: Vec<IndexMetadata>,
-    ) -> Vec<IndexMetadata> {
+    fn retain_relevant_index_segments(&self, index_segments: Vec<IndexEntry>) -> Vec<IndexEntry> {
         if let Some(fragments) = &self.fragments {
             let target_fragments = RoaringBitmap::from_iter(fragments.iter().map(|f| f.id as u32));
             index_segments
                 .into_iter()
                 .filter(|idx| {
-                    idx.fragment_bitmap
+                    idx.derived_coverage
+                        .fragment_bitmap()
                         .as_ref()
-                        .is_some_and(|fragmap| !(fragmap & &target_fragments).is_empty())
+                        .is_some_and(|fragmap| !((fragmap) & &target_fragments).is_empty())
                 })
                 .collect()
         } else {
@@ -1490,12 +1509,12 @@ impl Scanner {
         fragments
     }
 
-    pub(super) fn get_indexed_frags(&self, index: &[IndexMetadata]) -> RoaringBitmap {
+    pub(super) fn get_indexed_frags(&self, index: &[IndexEntry]) -> RoaringBitmap {
         let all_fragments = self.get_fragments_as_bitmap();
 
         let mut all_indexed_frags = RoaringBitmap::new();
         for idx in index {
-            if let Some(fragmap) = idx.fragment_bitmap.as_ref() {
+            if let Some(fragmap) = idx.derived_coverage.fragment_bitmap().as_ref() {
                 all_indexed_frags |= fragmap;
             } else {
                 // If any index is missing the fragment bitmap it is safest to just assume we
@@ -1523,14 +1542,15 @@ impl Scanner {
     async fn ann_prefilter_source(
         &self,
         filter_plan: &ExprFilterPlan,
-        indices: &[IndexMetadata],
+        indices: &[IndexEntry],
     ) -> Result<PreFilterSource> {
         if filter_plan.is_empty() && !indices.is_empty() {
             let excluded_fragments =
                 self.dataset.table_state.fragment_bitmap.as_ref() - &self.get_fragments_as_bitmap();
             let has_full_index_coverage = indices.iter().all(|index| {
                 index
-                    .fragment_bitmap
+                    .derived_coverage
+                    .fragment_bitmap()
                     .as_ref()
                     .is_some_and(|fragments| fragments.is_disjoint(&excluded_fragments))
             });
@@ -1546,7 +1566,7 @@ impl Scanner {
     async fn ann(
         &self,
         q: &Query,
-        index: &[IndexMetadata],
+        index: &[IndexEntry],
         filter_plan: &ExprFilterPlan,
         overlay_block: Option<RowAddrMask>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -1605,7 +1625,7 @@ impl Scanner {
     async fn multivec_warp_ann(
         &self,
         q: &Query,
-        index: &[IndexMetadata],
+        index: &[IndexEntry],
         filter_plan: &ExprFilterPlan,
         overlay_block: Option<RowAddrMask>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -1638,7 +1658,7 @@ impl Scanner {
     async fn multivec_ann(
         &self,
         q: &Query,
-        index: &[IndexMetadata],
+        index: &[IndexEntry],
         filter_plan: &ExprFilterPlan,
         overlay_block: Option<RowAddrMask>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -1932,7 +1952,9 @@ mod tests {
             .into_iter()
             .map(|fragments| {
                 let mut index = metadata[0].clone();
-                index.fragment_bitmap = fragments.map(|ids| ids.into_iter().collect());
+                index.derived_coverage = crate::index::DerivedCoverage::new(
+                    fragments.map(|ids| ids.into_iter().collect()),
+                );
                 index
             })
             .collect();

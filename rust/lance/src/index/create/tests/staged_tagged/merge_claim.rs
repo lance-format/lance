@@ -241,14 +241,15 @@ async fn derived_bitmaps(dataset: &Dataset, name: &str) -> BTreeMap<Uuid, Vec<u3
         .await
         .unwrap()
         .iter()
-        .filter(|idx| idx.name == name)
+        .filter(|idx| idx.metadata.name == name)
         .map(|idx| {
             let bitmap = idx
-                .fragment_bitmap
+                .derived_coverage
+                .fragment_bitmap()
                 .as_ref()
                 .map(|bitmap| bitmap.iter().collect())
                 .unwrap_or_default();
-            (idx.uuid, bitmap)
+            (idx.metadata.uuid, bitmap)
         })
         .collect()
 }

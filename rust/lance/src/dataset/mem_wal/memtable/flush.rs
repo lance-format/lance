@@ -1938,7 +1938,7 @@ mod tests {
         // Index half of the combined manifest.
         let indices = dataset.load_indices().await.unwrap();
         assert_eq!(indices.len(), 1);
-        assert_eq!(indices[0].name, "name_btree");
+        assert_eq!(indices[0].metadata.name, "name_btree");
 
         // Deletion-vector half: scan returns newest-per-PK.
         let batches: Vec<RecordBatch> = dataset
@@ -2066,7 +2066,7 @@ mod tests {
         let indices = dataset.load_indices().await.unwrap();
 
         assert_eq!(indices.len(), 1);
-        assert_eq!(indices[0].name, "id_btree");
+        assert_eq!(indices[0].metadata.name, "id_btree");
 
         // Verify query results are correct
         // The test data has ids 0-9, so querying for id = 5 should return 1 row
@@ -2203,7 +2203,7 @@ mod tests {
         let indices = dataset.load_indices().await.unwrap();
 
         assert_eq!(indices.len(), 1);
-        assert_eq!(indices[0].name, "vector_hnsw");
+        assert_eq!(indices[0].metadata.name, "vector_hnsw");
 
         // End-to-end query: pick a row from the SSTable dataset, query for
         // it, and verify the index path returns it as the nearest neighbor.
@@ -2477,8 +2477,11 @@ mod tests {
         let indices = dataset.load_indices().await.unwrap();
 
         assert_eq!(indices.len(), 1);
-        assert_eq!(indices[0].name, "text_fts");
-        assert_eq!(indices[0].index_version, INVERTED_INDEX_VERSION_V2 as i32);
+        assert_eq!(indices[0].metadata.name, "text_fts");
+        assert_eq!(
+            indices[0].metadata.index_version,
+            INVERTED_INDEX_VERSION_V2 as i32
+        );
 
         // Verify FTS query returns correct results
         // Searching for "hello" should find the first document
@@ -2545,7 +2548,14 @@ mod tests {
         use crate::index::DatasetIndexExt;
 
         let (generation, _dir) = flush_generation(spec, batch).await?;
-        Ok(generation.load_indices().await?.as_ref().clone())
+        Ok(generation
+            .load_indices()
+            .await?
+            .as_ref()
+            .clone()
+            .into_iter()
+            .map(|entry| entry.metadata)
+            .collect())
     }
 
     /// The generation written by flushing `batch` with the index `spec`, and the
@@ -2759,10 +2769,10 @@ mod tests {
         let indices = generation.load_indices().await.unwrap();
         let built = indices
             .iter()
-            .find(|index| index.name == "id_btree")
+            .find(|index| index.metadata.name == "id_btree")
             .expect("the flush built the index");
         let derived = generation
-            .open_scalar_index("id", &built.uuid, &NoOpMetricsCollector)
+            .open_scalar_index("id", &built.metadata.uuid, &NoOpMetricsCollector)
             .await
             .unwrap()
             .derive_index_params()

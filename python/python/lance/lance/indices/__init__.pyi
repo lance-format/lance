@@ -78,6 +78,7 @@ class IndexSegmentDescription:
     uuid: str
     dataset_version_at_last_update: int
     fragment_ids: Bitmap
+    derived_fragment_ids: Optional[Bitmap]
     index_version: int
     created_at: Optional[datetime]
     size_bytes: Optional[int]

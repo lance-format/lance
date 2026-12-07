@@ -2118,12 +2118,19 @@ mod tests {
             .unwrap();
 
         let indices = dataset.load_indices().await.unwrap();
-        let str_index = indices.iter().find(|idx| idx.name == "str_idx").unwrap();
-        let vec_index = indices.iter().find(|idx| idx.name == "vec_idx").unwrap();
+        let str_index = indices
+            .iter()
+            .find(|idx| idx.metadata.name == "str_idx")
+            .unwrap();
+        let vec_index = indices
+            .iter()
+            .find(|idx| idx.metadata.name == "vec_idx")
+            .unwrap();
 
         assert_eq!(
             str_index
-                .fragment_bitmap
+                .derived_coverage
+                .fragment_bitmap()
                 .as_ref()
                 .unwrap()
                 .iter()
@@ -2132,7 +2139,8 @@ mod tests {
         );
         assert_eq!(
             vec_index
-                .fragment_bitmap
+                .derived_coverage
+                .fragment_bitmap()
                 .as_ref()
                 .unwrap()
                 .iter()
@@ -2155,18 +2163,26 @@ mod tests {
         let updated_indices = updated_dataset.load_indices().await.unwrap();
         let updated_str_index = updated_indices
             .iter()
-            .find(|idx| idx.name == "str_idx")
+            .find(|idx| idx.metadata.name == "str_idx")
             .unwrap();
         let updated_vec_index = updated_indices
             .iter()
-            .find(|idx| idx.name == "vec_idx")
+            .find(|idx| idx.metadata.name == "vec_idx")
             .unwrap();
 
-        let str_bitmap = updated_str_index.fragment_bitmap.as_ref().unwrap();
+        let str_bitmap = updated_str_index
+            .derived_coverage
+            .fragment_bitmap()
+            .as_ref()
+            .unwrap();
         assert_eq!(str_bitmap.len(), 3);
         assert_eq!(str_bitmap.iter().collect::<Vec<_>>(), vec![0, 1, 2]);
 
-        let vec_bitmap = updated_vec_index.fragment_bitmap.as_ref().unwrap();
+        let vec_bitmap = updated_vec_index
+            .derived_coverage
+            .fragment_bitmap()
+            .as_ref()
+            .unwrap();
         assert_eq!(vec_bitmap.len(), 2);
         assert_eq!(vec_bitmap.iter().collect::<Vec<_>>(), vec![0, 1]);
 
@@ -2256,11 +2272,12 @@ mod tests {
         let indices = dataset.load_indices().await.unwrap();
         let index = indices
             .iter()
-            .find(|index| index.name == "addr_idx")
+            .find(|index| index.metadata.name == "addr_idx")
             .unwrap();
         assert_eq!(
             index
-                .fragment_bitmap
+                .derived_coverage
+                .fragment_bitmap()
                 .as_ref()
                 .unwrap()
                 .iter()
@@ -2420,16 +2437,17 @@ mod tests {
         let initial_indices = dataset.load_indices().await.unwrap();
         let str_index = initial_indices
             .iter()
-            .find(|idx| idx.name == "str_idx")
+            .find(|idx| idx.metadata.name == "str_idx")
             .unwrap();
         let vec_index = initial_indices
             .iter()
-            .find(|idx| idx.name == "vec_idx")
+            .find(|idx| idx.metadata.name == "vec_idx")
             .unwrap();
 
         assert_eq!(
             str_index
-                .fragment_bitmap
+                .derived_coverage
+                .fragment_bitmap()
                 .as_ref()
                 .unwrap()
                 .iter()
@@ -2438,7 +2456,8 @@ mod tests {
         );
         assert_eq!(
             vec_index
-                .fragment_bitmap
+                .derived_coverage
+                .fragment_bitmap()
                 .as_ref()
                 .unwrap()
                 .iter()
@@ -2474,16 +2493,17 @@ mod tests {
         let indices_after_insert = dataset.load_indices().await.unwrap();
         let str_index_after_insert = indices_after_insert
             .iter()
-            .find(|idx| idx.name == "str_idx")
+            .find(|idx| idx.metadata.name == "str_idx")
             .unwrap();
         let vec_index_after_insert = indices_after_insert
             .iter()
-            .find(|idx| idx.name == "vec_idx")
+            .find(|idx| idx.metadata.name == "vec_idx")
             .unwrap();
 
         assert_eq!(
             str_index_after_insert
-                .fragment_bitmap
+                .derived_coverage
+                .fragment_bitmap()
                 .as_ref()
                 .unwrap()
                 .len(),
@@ -2491,14 +2511,16 @@ mod tests {
         );
         assert!(
             !str_index_after_insert
-                .fragment_bitmap
+                .derived_coverage
+                .fragment_bitmap()
                 .as_ref()
                 .unwrap()
                 .contains(2)
         );
         assert_eq!(
             vec_index_after_insert
-                .fragment_bitmap
+                .derived_coverage
+                .fragment_bitmap()
                 .as_ref()
                 .unwrap()
                 .len(),
@@ -2506,7 +2528,8 @@ mod tests {
         );
         assert!(
             !vec_index_after_insert
-                .fragment_bitmap
+                .derived_coverage
+                .fragment_bitmap()
                 .as_ref()
                 .unwrap()
                 .contains(2)
@@ -2529,15 +2552,23 @@ mod tests {
         let updated_indices = updated_dataset.load_indices().await.unwrap();
         let updated_str_index = updated_indices
             .iter()
-            .find(|idx| idx.name == "str_idx")
+            .find(|idx| idx.metadata.name == "str_idx")
             .unwrap();
         let updated_vec_index = updated_indices
             .iter()
-            .find(|idx| idx.name == "vec_idx")
+            .find(|idx| idx.metadata.name == "vec_idx")
             .unwrap();
 
-        let str_bitmap = updated_str_index.fragment_bitmap.as_ref().unwrap();
-        let vec_bitmap = updated_vec_index.fragment_bitmap.as_ref().unwrap();
+        let str_bitmap = updated_str_index
+            .derived_coverage
+            .fragment_bitmap()
+            .as_ref()
+            .unwrap();
+        let vec_bitmap = updated_vec_index
+            .derived_coverage
+            .fragment_bitmap()
+            .as_ref()
+            .unwrap();
 
         assert!(updated_dataset.get_fragments().len() > 3);
         assert_eq!(str_bitmap.len(), 2);

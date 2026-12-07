@@ -70,12 +70,16 @@ async fn test_segment_prefilter_execution(
         test_ds.make_segmented_vector_index().await.unwrap()
     } else {
         test_ds.make_vector_index().await.unwrap();
-        vec![test_ds.dataset.load_indices().await.unwrap()[0].uuid]
+        vec![
+            test_ds.dataset.load_indices().await.unwrap()[0]
+                .metadata
+                .uuid,
+        ]
     };
     let indices = test_ds.dataset.load_indices().await.unwrap();
     let selected_segment = indices
         .iter()
-        .find(|index| index.uuid == segments[0])
+        .find(|index| index.metadata.uuid == segments[0])
         .unwrap();
     // The unsegmented index spans both fragments; selecting only fragment 0 must
     // retain the prefilter even without a predicate or unindexed fallback.
@@ -83,7 +87,7 @@ async fn test_segment_prefilter_execution(
         .into_iter()
         .collect();
     assert_eq!(
-        selected_segment.fragment_bitmap.as_ref(),
+        selected_segment.derived_coverage.fragment_bitmap().as_ref(),
         Some(&expected_coverage)
     );
     test_ds.dataset.delete("i = 7").await.unwrap();
@@ -182,7 +186,9 @@ async fn test_full_snapshot_prefilter_preserves_deleted_and_unindexed_rows(
         scanner.nprobes(2);
         if pin_segment {
             let indices = dataset.load_indices().await.unwrap();
-            scanner.with_index_segments(vec![indices[0].uuid]).unwrap();
+            scanner
+                .with_index_segments(vec![indices[0].metadata.uuid])
+                .unwrap();
         }
         let batch = scanner.try_into_batch().await.unwrap();
         let actual: BTreeSet<i32> = batch["i"]
@@ -409,7 +415,10 @@ async fn test_ann_btree_prefilter_caches_repeated_result() {
         .unwrap();
     let btree = dataset.load_indices_by_name("id_btree").await.unwrap();
     assert_eq!(btree.len(), 1);
-    assert_eq!(btree[0].index_version, BTREE_ROW_ADDR_DOMAIN_VERSION as i32);
+    assert_eq!(
+        btree[0].metadata.index_version,
+        BTREE_ROW_ADDR_DOMAIN_VERSION as i32
+    );
     dataset
         .create_index(
             &["vec"],
@@ -812,12 +821,19 @@ async fn test_vector_prefilter_prunes_scalar_segments(
         .await
         .unwrap()
         .into_iter()
-        .find(|segment| segment.fragment_bitmap.as_ref().unwrap().contains(0))
+        .find(|segment| {
+            segment
+                .derived_coverage
+                .fragment_bitmap()
+                .as_ref()
+                .unwrap()
+                .contains(0)
+        })
         .unwrap();
     let excluded_path = test_ds
         .dataset
         .indices_dir()
-        .join(excluded_segment.uuid.to_string());
+        .join(excluded_segment.metadata.uuid.to_string());
     let tracker = Arc::new(IOTracker::default());
     test_ds.dataset = crate::dataset::builder::DatasetBuilder::from_uri(test_ds.tmp_dir.as_str())
         .with_store_params(ObjectStoreParams {
@@ -2188,9 +2204,12 @@ impl FragmentVectorFixture {
         let metadata = dataset.load_indices().await.unwrap();
         assert_eq!(metadata.len(), segments.len());
         for (uuid, coverage) in segments.iter().zip([vec![0, 1], vec![2]]) {
-            let segment = metadata.iter().find(|index| index.uuid == *uuid).unwrap();
+            let segment = metadata
+                .iter()
+                .find(|index| index.metadata.uuid == *uuid)
+                .unwrap();
             assert_eq!(
-                segment.fragment_bitmap.as_ref(),
+                segment.derived_coverage.fragment_bitmap().as_ref(),
                 Some(&coverage.into_iter().collect::<RoaringBitmap>())
             );
         }

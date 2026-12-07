@@ -75,7 +75,10 @@ impl IndexRemapperOptions for IgnoreRemap {
 /// If the frag reuse index exists but is empty, the operation succeeds without a commit.
 async fn remap_index(dataset: &mut Dataset, index_id: &Uuid) -> Result<()> {
     let indices = dataset.load_indices().await?;
-    let frag_reuse_index_meta = match indices.iter().find(|idx| idx.name == FRAG_REUSE_INDEX_NAME) {
+    let frag_reuse_index_meta = match indices
+        .iter()
+        .find(|idx| idx.metadata.name == FRAG_REUSE_INDEX_NAME)
+    {
         None => Err(Error::not_supported_source(
             "Fragment reuse index not found, cannot remap an index post compaction".into(),
         )),
@@ -85,13 +88,17 @@ async fn remap_index(dataset: &mut Dataset, index_id: &Uuid) -> Result<()> {
     // Hard fork by index_version: a tagged history remaps per-segment through
     // compaction-only chains in fresh code below, while the v0 path stays
     // exactly as it was.
-    if frag_reuse_index_meta.index_version != 0 {
+    if frag_reuse_index_meta.metadata.index_version != 0 {
         return remap_index_tagged(dataset, index_id).await;
     }
 
-    let frag_reuse_details = load_frag_reuse_index_details(dataset, frag_reuse_index_meta).await?;
-    let frag_reuse_index =
-        open_frag_reuse_index(frag_reuse_index_meta.uuid, frag_reuse_details.as_ref()).await?;
+    let frag_reuse_details =
+        load_frag_reuse_index_details(dataset, &frag_reuse_index_meta.metadata).await?;
+    let frag_reuse_index = open_frag_reuse_index(
+        frag_reuse_index_meta.metadata.uuid,
+        frag_reuse_details.as_ref(),
+    )
+    .await?;
 
     if frag_reuse_index.is_empty() {
         return Ok(());
@@ -859,8 +866,11 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
         // The narrowing reads the same listing the guard above verified, so a
         // read outage between the two steps cannot change the published
         // ownership.
-        if let Some(listed) = listing.indices.iter().find(|idx| idx.uuid == *index_id)
-            && let Some(servable) = &listed.fragment_bitmap
+        if let Some(listed) = listing
+            .indices
+            .iter()
+            .find(|idx| idx.metadata.uuid == *index_id)
+            && let Some(servable) = &listed.derived_coverage.fragment_bitmap()
         {
             coverage &= servable;
         }
@@ -933,7 +943,7 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
             fields: curr_index_meta.fields.clone(),
             covering_fields: curr_index_meta.covering_fields.clone(),
             dataset_version: dataset.manifest.version,
-            fragment_bitmap: Some(coverage),
+            fragment_bitmap: Some((coverage).into()),
             index_details: curr_index_meta.index_details.clone(),
             index_version: curr_index_meta.index_version,
             created_at: curr_index_meta.created_at,
@@ -953,7 +963,7 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
             fields: curr_index_meta.fields.clone(),
             covering_fields: curr_index_meta.covering_fields.clone(),
             dataset_version: dataset.manifest.version,
-            fragment_bitmap: Some(coverage),
+            fragment_bitmap: Some((coverage).into()),
             index_details: Some(Arc::new(remapped_index.index_details)),
             index_version: remapped_index.index_version as i32,
             created_at: curr_index_meta.created_at,
@@ -1026,8 +1036,8 @@ pub async fn remap_column_index(
             .load_indices()
             .await?
             .iter()
-            .filter(|idx| idx.name == index_name)
-            .cloned()
+            .filter(|idx| idx.metadata.name == index_name)
+            .map(|idx| idx.metadata.clone())
             .collect()
     };
     if segments.is_empty() {
@@ -2181,7 +2191,7 @@ mod tests {
             .destinations()[0]
                 .id as u32;
             assert_eq!(
-                i_after.fragment_bitmap.as_ref().unwrap(),
+                i_after.fragment_bitmap.as_deref().unwrap(),
                 &RoaringBitmap::from_iter([i_destination])
             );
 
@@ -2203,7 +2213,7 @@ mod tests {
             .destinations()[0]
                 .id as u32;
             assert_eq!(
-                b_after.fragment_bitmap.as_ref().unwrap(),
+                b_after.fragment_bitmap.as_deref().unwrap(),
                 &RoaringBitmap::from_iter([destination])
             );
 
@@ -2255,7 +2265,7 @@ mod tests {
             assert_ne!(after.uuid, before.uuid);
             assert!(after.dataset_version > before.dataset_version);
             assert_eq!(
-                after.fragment_bitmap.as_ref().unwrap(),
+                after.fragment_bitmap.as_deref().unwrap(),
                 &RoaringBitmap::from_iter([10u32, 11]),
                 "the swapped bitmap must claim exactly the SP destinations"
             );
@@ -2287,7 +2297,7 @@ mod tests {
             let after = stored_index(&dataset, "i_idx").await;
             assert_ne!(after.uuid, before.uuid);
             assert_eq!(
-                after.fragment_bitmap.as_ref().unwrap(),
+                after.fragment_bitmap.as_deref().unwrap(),
                 &RoaringBitmap::from_iter([10u32, 11])
             );
             assert_eq!(sorted_values(&dataset, None).await, all_values);
@@ -2360,7 +2370,7 @@ mod tests {
                 .unwrap();
             let after = stored_index(&dataset, "i_idx").await;
             assert_eq!(
-                after.fragment_bitmap.as_ref().unwrap(),
+                after.fragment_bitmap.as_deref().unwrap(),
                 &RoaringBitmap::from_iter([11u32]),
                 "the remapped segment claims only the surviving destination"
             );
@@ -2527,7 +2537,7 @@ mod tests {
             let mut dataset = rewrite_in_place(dataset, 3, 333).await;
             let withdrawn = stored_index(&dataset, "i_idx").await;
             assert_eq!(
-                withdrawn.fragment_bitmap.as_ref().unwrap(),
+                withdrawn.fragment_bitmap.as_deref().unwrap(),
                 &RoaringBitmap::from_iter([2u32, 3]),
                 "the partition's sources are withdrawn, the compaction's kept"
             );
@@ -2541,7 +2551,7 @@ mod tests {
             let after = stored_index(&dataset, "i_idx").await;
             assert_ne!(after.uuid, withdrawn.uuid);
             assert_eq!(
-                after.fragment_bitmap.as_ref().unwrap(),
+                after.fragment_bitmap.as_deref().unwrap(),
                 &RoaringBitmap::from_iter([12u32])
             );
             assert_eq!(sorted_values(&dataset, None).await, expected);
@@ -2635,7 +2645,7 @@ mod tests {
                     .await
                     .unwrap()
                     .iter()
-                    .any(|idx| idx.uuid == superseded.uuid),
+                    .any(|idx| idx.metadata.uuid == superseded.uuid),
                 "the direct sibling supersedes the translating segment"
             );
             let version = dataset.manifest.version;
@@ -2705,7 +2715,7 @@ mod tests {
                     .await
                     .unwrap()
                     .iter()
-                    .any(|idx| idx.uuid == legacy.uuid),
+                    .any(|idx| idx.metadata.uuid == legacy.uuid),
                 "excluded: this build cannot translate a legacy-format segment"
             );
             let version = dataset.manifest.version;
@@ -2744,7 +2754,7 @@ mod tests {
                 .collect();
             assert_eq!(appended.len(), 2);
             assert_eq!(
-                merged.fragment_bitmap.as_ref().unwrap(),
+                merged.fragment_bitmap.as_deref().unwrap(),
                 &RoaringBitmap::from_iter([10u32, 11].into_iter().chain(appended.iter().copied())),
                 "the merge commits its live coverage"
             );
@@ -2761,7 +2771,7 @@ mod tests {
             let after = stored_index(&dataset, "i_idx").await;
             assert_ne!(after.uuid, merged.uuid);
             assert_eq!(
-                after.fragment_bitmap.as_ref().unwrap(),
+                after.fragment_bitmap.as_deref().unwrap(),
                 &RoaringBitmap::from_iter([20u32].into_iter().chain(appended.iter().copied()))
             );
             let expected: Vec<i32> = (0..16).collect();
@@ -2805,7 +2815,7 @@ mod tests {
                 .unwrap();
             let restamped = stored_index(&dataset, "i_idx").await;
             assert_eq!(
-                restamped.fragment_bitmap.as_ref().unwrap(),
+                restamped.fragment_bitmap.as_deref().unwrap(),
                 &RoaringBitmap::from_iter([10u32, 11])
             );
             let dataset = commit_ordered_compaction(dataset, &[11], 20).await;
@@ -2813,7 +2823,7 @@ mod tests {
             let mut dataset = rewrite_in_place(dataset, 0, 100).await;
             let withdrawn = stored_index(&dataset, "i_idx").await;
             assert_eq!(
-                withdrawn.fragment_bitmap.as_ref().unwrap(),
+                withdrawn.fragment_bitmap.as_deref().unwrap(),
                 &RoaringBitmap::from_iter([11u32])
             );
             let expected: Vec<i32> = (1..8).chain([100]).collect();
@@ -2825,7 +2835,7 @@ mod tests {
             let after = stored_index(&dataset, "i_idx").await;
             assert_ne!(after.uuid, withdrawn.uuid);
             assert_eq!(
-                after.fragment_bitmap.as_ref().unwrap(),
+                after.fragment_bitmap.as_deref().unwrap(),
                 &RoaringBitmap::from_iter([20u32])
             );
             assert_eq!(sorted_values(&dataset, None).await, expected);
@@ -2973,7 +2983,7 @@ mod tests {
             .collect();
             assert_eq!(remapped.len(), 1);
             assert_eq!(
-                remapped[0].fragment_bitmap.as_ref().unwrap(),
+                remapped[0].fragment_bitmap.as_deref().unwrap(),
                 &RoaringBitmap::from_iter([kept]),
                 "the swapped bitmap must not claim the ceded destination"
             );
@@ -3122,7 +3132,7 @@ mod tests {
                 "the storage base must travel with the reused files"
             );
             assert_eq!(
-                after.fragment_bitmap.as_ref().unwrap(),
+                after.fragment_bitmap.as_deref().unwrap(),
                 &RoaringBitmap::from_iter([2u32])
             );
 
@@ -3275,7 +3285,7 @@ mod tests {
                 let segment = IndexMetadata {
                     fields: field_ids.clone(),
                     covering_fields: field_ids[1..].to_vec(),
-                    fragment_bitmap: Some(RoaringBitmap::from_iter([0u32, 2])),
+                    fragment_bitmap: Some((RoaringBitmap::from_iter([0u32, 2])).into()),
                     ..original.clone()
                 };
                 dataset
@@ -3425,18 +3435,15 @@ mod tests {
             version.groups[0].new_fragments[0].id as u32
         }
 
-        /// The bitmap of `name` as `load_all_indices` serves it: on a v0
-        /// table the bitmap a deferred compaction swapped in memory.
+        /// The current coverage of the named index, derived for this snapshot.
         async fn loaded_bitmap(dataset: &Dataset, name: &str) -> RoaringBitmap {
-            crate::index::loading::load_all_indices(dataset)
+            dataset
+                .load_indices_by_name(name)
                 .await
                 .unwrap()
-                .iter()
-                .find(|idx| idx.name == name)
-                .unwrap()
-                .fragment_bitmap
-                .clone()
-                .unwrap()
+                .into_iter()
+                .map(|entry| entry.derived_coverage.fragment_bitmap().clone().unwrap())
+                .fold(RoaringBitmap::new(), |coverage, bitmap| coverage | bitmap)
         }
 
         /// Every stored segment of `name`, in manifest order.
@@ -3573,18 +3580,16 @@ mod tests {
             let destination = v0_destination(&legacy[0]);
             let stamp = legacy[0].dataset_version;
             let segment = stored_index(&dataset, "i_idx").await;
-            // v0 swaps the segment's bitmap to the destination as it loads
-            // the indices (the manifest still says the sources until the
-            // next commit persists the swap) ...
+            // Listing preserves the sources and derives the live destination separately.
             assert_eq!(
                 segment.fragment_bitmap.clone().unwrap(),
-                RoaringBitmap::from_iter([0, 1, 2, 3])
+                (RoaringBitmap::from_iter([0, 1, 2, 3])).into()
             );
             assert_eq!(
                 loaded_bitmap(&dataset, "i_idx").await,
                 RoaringBitmap::from_iter([0, 1, destination])
             );
-            // ... while the file still addresses the sources, and the
+            // The file still addresses the sources, and the
             // segment predates the compaction's stamp.
             assert_eq!(
                 raw_file_fragments_for(&dataset, &segment, 100).await,
@@ -3596,12 +3601,12 @@ mod tests {
             );
             assert!(segment.dataset_version < stamp);
 
-            // The upgrade's commits persist the swap; the file is unchanged.
+            // The upgrade preserves both the stored sources and the file.
             let (dataset, _) = Box::pin(upgrade_via_unindexed_partition(dataset)).await;
             let segment = stored_index(&dataset, "i_idx").await;
             assert_eq!(
                 segment.fragment_bitmap.clone().unwrap(),
-                RoaringBitmap::from_iter([0, 1, destination])
+                (RoaringBitmap::from_iter([0, 1, 2, 3])).into()
             );
             assert_eq!(
                 raw_file_fragments_for(&dataset, &segment, 100).await,
@@ -3684,7 +3689,10 @@ mod tests {
             assert_ne!(after.uuid, before.uuid);
             assert!(after.dataset_version > before.dataset_version);
             assert!(after.dataset_version >= stamp);
-            assert_eq!(after.fragment_bitmap, before.fragment_bitmap);
+            assert_eq!(
+                after.fragment_bitmap.as_deref(),
+                Some(&RoaringBitmap::from_iter([0, 1, destination]))
+            );
             assert_eq!(
                 raw_file_fragments_for(&dataset, &after, 100).await,
                 vec![destination]
@@ -3737,7 +3745,7 @@ mod tests {
             let new = segments[1].clone();
             assert_eq!(
                 new.fragment_bitmap.clone().unwrap(),
-                RoaringBitmap::from_iter([10, 11, appended])
+                (RoaringBitmap::from_iter([10, 11, appended])).into()
             );
 
             // The v0 destination is partitioned: {D} -> {20, 21} by parity.
@@ -3763,7 +3771,7 @@ mod tests {
             assert!(old_after.dataset_version >= stamp);
             assert_eq!(
                 old_after.fragment_bitmap.clone().unwrap(),
-                RoaringBitmap::from_iter([0, 1, 20, 21])
+                (RoaringBitmap::from_iter([0, 1, 20, 21])).into()
             );
             assert_eq!(
                 raw_file_fragments_for(&dataset, &old_after, 100).await,
@@ -3828,7 +3836,7 @@ mod tests {
             let before = stored_index(&dataset, "i_idx").await;
             assert_eq!(
                 before.fragment_bitmap.clone().unwrap(),
-                RoaringBitmap::from_iter([second])
+                (RoaringBitmap::from_iter([0, 1, 2, 3])).into()
             );
             assert!(before.dataset_version < legacy[0].dataset_version);
             // The file still holds the original addresses of both rounds.
@@ -3851,7 +3859,7 @@ mod tests {
             assert!(after.dataset_version >= legacy[1].dataset_version);
             assert_eq!(
                 after.fragment_bitmap.clone().unwrap(),
-                RoaringBitmap::from_iter([20, 21])
+                (RoaringBitmap::from_iter([20, 21])).into()
             );
             assert_eq!(
                 raw_file_fragments_for(&dataset, &after, 100).await,
@@ -3899,8 +3907,8 @@ mod tests {
             let destination = dataset.fragments().last().unwrap().id as u32;
             let before = stored_index(&dataset, "i_idx").await;
             assert_eq!(
-                before.fragment_bitmap.clone().unwrap(),
-                RoaringBitmap::from_iter([0, 1, destination])
+                before.fragment_bitmap.as_deref(),
+                Some(&RoaringBitmap::from_iter([0, 1, destination]))
             );
             assert_eq!(
                 raw_file_fragments_for(&dataset, &before, 100).await,
@@ -4048,7 +4056,7 @@ mod tests {
             let original = stored_index(&dataset, "vec_idx").await;
             assert_eq!(
                 original.fragment_bitmap.clone().unwrap(),
-                RoaringBitmap::from_iter([0, 1, 2, 3])
+                (RoaringBitmap::from_iter([0, 1, 2, 3])).into()
             );
 
             // Deferred v0 compaction of the pair.
@@ -4089,10 +4097,7 @@ mod tests {
             let dataset = commit_stable_partition(dataset, &pair, 10).await;
             let before = stored_index(&dataset, "vec_idx").await;
             assert_eq!(before.uuid, original.uuid);
-            assert_eq!(
-                before.fragment_bitmap.clone().unwrap(),
-                RoaringBitmap::from_iter([0, 1, destination])
-            );
+            assert_eq!(before.fragment_bitmap, original.fragment_bitmap);
             let mut dataset = commit_stable_partition(dataset, &[destination as u64], 20).await;
 
             remap_column_index(&mut dataset, &["vec"], Some("vec_idx".into()))
@@ -4103,7 +4108,7 @@ mod tests {
             assert!(after.dataset_version >= stamp);
             assert_eq!(
                 after.fragment_bitmap.clone().unwrap(),
-                RoaringBitmap::from_iter([0, 1, 20, 21])
+                (RoaringBitmap::from_iter([0, 1, 20, 21])).into()
             );
             cleanup_frag_reuse_index(&mut dataset).await.unwrap();
             assert!(legacy_versions(&dataset).await.is_empty());
@@ -4231,11 +4236,11 @@ mod tests {
             assert_eq!(segments.len(), 2);
             assert_eq!(
                 segments[0].fragment_bitmap.clone().unwrap(),
-                RoaringBitmap::from_iter([0, 1])
+                (RoaringBitmap::from_iter([0, 1])).into()
             );
             assert_eq!(
                 segments[1].fragment_bitmap.clone().unwrap(),
-                RoaringBitmap::from_iter([appended])
+                (RoaringBitmap::from_iter([appended])).into()
             );
             (dataset, appended)
         }
@@ -4258,7 +4263,7 @@ mod tests {
             let (a_before, b_before) = (&before[0], &before[1]);
             assert_eq!(
                 b_before.fragment_bitmap.clone().unwrap(),
-                RoaringBitmap::from_iter([appended])
+                (RoaringBitmap::from_iter([appended])).into()
             );
             let version_before = dataset.manifest.version;
 
@@ -4287,7 +4292,7 @@ mod tests {
             assert!(b_after.dataset_version > b_before.dataset_version);
             assert_eq!(
                 b_after.fragment_bitmap.clone().unwrap(),
-                RoaringBitmap::from_iter([10, 11]),
+                (RoaringBitmap::from_iter([10, 11])).into(),
                 "B's bitmap is restamped onto the partition destinations"
             );
             assert_eq!(
@@ -4329,11 +4334,11 @@ mod tests {
             assert_eq!(before.len(), 2);
             assert_eq!(
                 before[0].fragment_bitmap.clone().unwrap(),
-                RoaringBitmap::from_iter([0, 1])
+                (RoaringBitmap::from_iter([0, 1])).into()
             );
             assert_eq!(
                 before[1].fragment_bitmap.clone().unwrap(),
-                RoaringBitmap::from_iter([appended]),
+                (RoaringBitmap::from_iter([appended])).into(),
                 "the delta covers only the appended fragment"
             );
             let mut dataset = commit_stable_partition(dataset, &[appended as u64], 20).await;
@@ -4362,6 +4367,7 @@ mod tests {
             let bitmaps: Vec<RoaringBitmap> = after
                 .iter()
                 .map(|segment| segment.fragment_bitmap.clone().unwrap())
+                .map(|coverage| coverage.into_bitmap())
                 .collect();
             assert_eq!(
                 bitmaps,
@@ -4430,11 +4436,11 @@ mod tests {
             let (a_before, b_before) = (&before[0], &before[1]);
             assert_eq!(
                 a_before.fragment_bitmap.clone().unwrap(),
-                RoaringBitmap::from_iter([0, 1])
+                (RoaringBitmap::from_iter([0, 1])).into()
             );
             assert_eq!(
                 b_before.fragment_bitmap.clone().unwrap(),
-                RoaringBitmap::from_iter([2])
+                (RoaringBitmap::from_iter([2])).into()
             );
             let version_before = dataset.manifest.version;
 
@@ -4463,7 +4469,7 @@ mod tests {
             assert!(b_after.dataset_version > b_before.dataset_version);
             assert_eq!(
                 b_after.fragment_bitmap.clone().unwrap(),
-                RoaringBitmap::from_iter([30, 31])
+                (RoaringBitmap::from_iter([30, 31])).into()
             );
             assert_eq!(
                 raw_file_fragments_for(&dataset, b_after, 100).await,
@@ -4502,8 +4508,8 @@ mod tests {
         /// A over fragments {0,1} (i 0..8) and the delta B over the two-row
         /// pair {2,3} (i 100..104). A v0 deferred compaction of the pair at
         /// target 4 leaves A disjoint from the reuse chain (caught up) and B
-        /// holding the pair's addresses behind its swapped bitmap. Returns the
-        /// table and the compaction's destination fragment.
+        /// retaining the pair's direct coverage while serving the destination.
+        /// Returns the table and the compaction's destination fragment.
         async fn v0_two_segment_table(uri: &str) -> (Dataset, u32) {
             let mut dataset = lance_datagen::gen_batch()
                 .col("i", lance_datagen::array::step::<Int32Type>())
@@ -4530,11 +4536,11 @@ mod tests {
             assert_eq!(segments.len(), 2);
             assert_eq!(
                 segments[0].fragment_bitmap.clone().unwrap(),
-                RoaringBitmap::from_iter([0, 1])
+                (RoaringBitmap::from_iter([0, 1])).into()
             );
             assert_eq!(
                 segments[1].fragment_bitmap.clone().unwrap(),
-                RoaringBitmap::from_iter([2, 3])
+                (RoaringBitmap::from_iter([2, 3])).into()
             );
             compact_files(
                 &mut dataset,
@@ -4552,10 +4558,27 @@ mod tests {
             let legacy = legacy_versions(&dataset).await;
             assert_eq!(legacy.len(), 1);
             let destination = v0_destination(&legacy[0]);
+            let entries = dataset.load_indices_by_name("i_idx").await.unwrap();
             assert_eq!(
-                loaded_bitmap(&dataset, "i_idx").await,
-                RoaringBitmap::from_iter([0, 1]),
+                entries
+                    .iter()
+                    .find(|entry| entry.metadata.uuid == segments[0].uuid)
+                    .unwrap()
+                    .derived_coverage
+                    .fragment_bitmap()
+                    .as_ref(),
+                Some(&RoaringBitmap::from_iter([0, 1])),
                 "the first segment of the name is served as it is"
+            );
+            assert_eq!(
+                entries
+                    .iter()
+                    .find(|entry| entry.metadata.uuid == segments[1].uuid)
+                    .unwrap()
+                    .derived_coverage
+                    .fragment_bitmap()
+                    .as_ref(),
+                Some(&RoaringBitmap::from_iter([destination]))
             );
             (dataset, destination)
         }
@@ -4608,7 +4631,7 @@ mod tests {
             assert!(b_after.dataset_version > b_before.dataset_version);
             assert_eq!(
                 b_after.fragment_bitmap.clone().unwrap(),
-                RoaringBitmap::from_iter([destination])
+                (RoaringBitmap::from_iter([destination])).into()
             );
             assert_eq!(
                 raw_file_fragments_for(&dataset, b_after, 100).await,
@@ -4693,7 +4716,7 @@ mod tests {
             assert_eq!(b_kept.dataset_version, b_before.dataset_version);
             assert_eq!(
                 b_kept.fragment_bitmap.clone().unwrap(),
-                RoaringBitmap::from_iter([appended])
+                (RoaringBitmap::from_iter([appended])).into()
             );
             let a_after = partial
                 .iter()
@@ -4702,7 +4725,7 @@ mod tests {
             assert_ne!(a_after.uuid, a_before.uuid, "A is replaced");
             assert_eq!(
                 a_after.fragment_bitmap.clone().unwrap(),
-                RoaringBitmap::from_iter([10, 11])
+                (RoaringBitmap::from_iter([10, 11])).into()
             );
 
             // The store has recovered: a session without the fault finishes
@@ -4724,6 +4747,7 @@ mod tests {
             let bitmaps: Vec<RoaringBitmap> = after
                 .iter()
                 .map(|segment| segment.fragment_bitmap.clone().unwrap())
+                .map(|coverage| coverage.into_bitmap())
                 .collect();
             assert_eq!(
                 bitmaps,
@@ -4901,7 +4925,7 @@ mod tests {
             let suffix = dataset.load_indices().await.unwrap()[0].clone();
             let keys_only = IndexMetadata {
                 fields: vec![vec_field_id],
-                ..suffix.clone()
+                ..suffix.clone().metadata
             };
             dataset
                 .apply_commit(
@@ -4909,7 +4933,7 @@ mod tests {
                         dataset.manifest.version,
                         Operation::CreateIndex {
                             new_indices: vec![keys_only],
-                            removed_indices: vec![suffix],
+                            removed_indices: vec![suffix.metadata],
                         },
                         None,
                     ),
@@ -4919,7 +4943,10 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let index_name = dataset.load_indices().await.unwrap()[0].name.clone();
+        let index_name = dataset.load_indices().await.unwrap()[0]
+            .metadata
+            .name
+            .clone();
 
         // Delete some (not all) rows so the remap has real work to do and does
         // not take the all-fragments-deleted `RemapResult::Keep` shortcut.
@@ -4953,15 +4980,15 @@ mod tests {
             .await
             .unwrap()
             .iter()
-            .find(|idx| idx.name == index_name)
+            .find(|idx| idx.metadata.name == index_name)
             .cloned()
             .expect("precondition: the covered index exists");
         assert_eq!(
-            before.requires_independent_contract(),
+            before.metadata.requires_independent_contract(),
             keys_only,
             "precondition: the committed layout survived compaction"
         );
-        assert_eq!(before.keyed_field(), Some(vec_field_id));
+        assert_eq!(before.metadata.keyed_field(), Some(vec_field_id));
 
         // `remap_column_index` is user-directed -- the caller named this index --
         // so it must refuse rather than no-op. Refusing is also what makes this
@@ -4982,15 +5009,18 @@ mod tests {
             .await
             .unwrap()
             .iter()
-            .find(|idx| idx.name == index_name)
+            .find(|idx| idx.metadata.name == index_name)
             .cloned()
             .expect("a refused remap must leave the index in place");
         assert_eq!(
-            after.uuid, before.uuid,
+            after.metadata.uuid, before.metadata.uuid,
             "a refused remap replaced the index"
         );
-        assert_eq!(after.covering_fields, vec![id_field_id]);
-        assert_eq!(after.fragment_bitmap, before.fragment_bitmap);
+        assert_eq!(after.metadata.covering_fields, vec![id_field_id]);
+        assert_eq!(
+            after.derived_coverage.fragment_bitmap().clone(),
+            before.derived_coverage.fragment_bitmap().clone()
+        );
     }
 
     #[tokio::test]
@@ -5024,7 +5054,7 @@ mod tests {
             .await
             .unwrap();
         let cloned_index = clone.load_index_by_name("i_idx").await.unwrap().unwrap();
-        assert!(cloned_index.base_id.is_some());
+        assert!(cloned_index.metadata.base_id.is_some());
 
         // Dropping every indexed row makes `index::remap::remap_index` return `Keep`.
         let mut no_survivors = Vec::new();
@@ -5067,11 +5097,11 @@ mod tests {
 
         let reopened = Dataset::open(&clone_uri).await.unwrap();
         let kept = reopened.load_index_by_name("i_idx").await.unwrap().unwrap();
-        assert_eq!(kept.uuid, cloned_index.uuid);
-        assert!(kept.dataset_version > cloned_index.dataset_version);
-        assert_eq!(kept.base_id, cloned_index.base_id);
+        assert_eq!(kept.metadata.uuid, cloned_index.metadata.uuid);
+        assert!(kept.metadata.dataset_version > cloned_index.metadata.dataset_version);
+        assert_eq!(kept.metadata.base_id, cloned_index.metadata.base_id);
         reopened
-            .open_scalar_index("i", &kept.uuid, &NoOpMetricsCollector)
+            .open_scalar_index("i", &kept.metadata.uuid, &NoOpMetricsCollector)
             .await
             .unwrap();
     }

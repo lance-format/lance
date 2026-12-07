@@ -203,7 +203,7 @@ pub async fn build_frag_reuse_index_metadata(
         fields: vec![],
         covering_fields: vec![],
         dataset_version: dataset.manifest.version,
-        fragment_bitmap: Some(new_fragment_bitmap),
+        fragment_bitmap: Some((new_fragment_bitmap).into()),
         index_details: Some(Arc::new(prost_types::Any::from_msg(&proto)?)),
         index_version: index_meta.map_or(0, |index_meta| index_meta.index_version),
         created_at: Some(chrono::Utc::now()),
@@ -407,7 +407,11 @@ pub async fn frag_reuse_entry_appending(
             }
             (
                 load_raw_frag_reuse_content(dataset, entry).await?,
-                entry.fragment_bitmap.clone().unwrap_or_default(),
+                entry
+                    .fragment_bitmap
+                    .clone()
+                    .unwrap_or_default()
+                    .into_bitmap(),
             )
         }
     };
@@ -452,7 +456,7 @@ pub async fn frag_reuse_entry_appending(
         fields: vec![],
         covering_fields: vec![],
         dataset_version: dataset.manifest.version,
-        fragment_bitmap: Some(fragment_bitmap),
+        fragment_bitmap: Some((fragment_bitmap).into()),
         index_details: Some(Arc::new(details)),
         index_version: 1,
         created_at: Some(chrono::Utc::now()),
@@ -505,7 +509,7 @@ pub async fn build_tagged_frag_reuse_entry(
         fields: vec![],
         covering_fields: vec![],
         dataset_version: dataset.manifest.version,
-        fragment_bitmap: Some(fragment_bitmap),
+        fragment_bitmap: Some((fragment_bitmap).into()),
         index_details: Some(Arc::new(prost_types::Any {
             type_url: "/lance.table.FragmentReuseIndexDetails".into(),
             value: details_value,

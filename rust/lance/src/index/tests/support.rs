@@ -408,7 +408,7 @@ pub fn segment_covers_nothing(index: &IndexMetadata) -> bool {
     index
         .fragment_bitmap
         .as_ref()
-        .is_some_and(roaring::RoaringBitmap::is_empty)
+        .is_some_and(|bitmap| bitmap.is_empty())
 }
 
 pub async fn trained_partitions(dataset: &Dataset) -> Vec<usize> {
@@ -596,7 +596,10 @@ pub async fn validate_indices_after_clone(
         "Round {}: Cloned dataset should have 2 indices",
         round
     );
-    let index_names: HashSet<String> = indices.iter().map(|idx| idx.name.clone()).collect();
+    let index_names: HashSet<String> = indices
+        .iter()
+        .map(|idx| idx.metadata.name.clone())
+        .collect();
     assert!(
         index_names.contains("vector_idx"),
         "Round {}: Should contain vector_idx",
@@ -660,30 +663,30 @@ pub async fn assert_all_indices_have_files(dataset: &Dataset, context: &str) {
     let indices = dataset.load_indices().await.unwrap();
     for index in indices.iter() {
         // Skip system indices (mem_wal, frag_reuse) which don't have files
-        if index.name == lance_index::mem_wal::MEM_WAL_INDEX_NAME
-            || index.name == lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME
+        if index.metadata.name == lance_index::mem_wal::MEM_WAL_INDEX_NAME
+            || index.metadata.name == lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME
         {
             continue;
         }
         assert!(
-            index.files.is_some(),
+            index.metadata.files.is_some(),
             "{}: Index '{}' should have files field populated",
             context,
-            index.name
+            index.metadata.name
         );
-        let files = index.files.as_ref().unwrap();
+        let files = index.metadata.files.as_ref().unwrap();
         assert!(
             !files.is_empty(),
             "{}: Index '{}' should have at least one file",
             context,
-            index.name
+            index.metadata.name
         );
         for file in files {
             assert!(
                 file.size_bytes > 0,
                 "{}: Index '{}' file '{}' should have positive size",
                 context,
-                index.name,
+                index.metadata.name,
                 file.path
             );
         }
@@ -719,28 +722,31 @@ pub async fn hide_index_as(dataset: &mut Dataset, index_name: &str, kind: Unread
             // stable row ids (see BTREE_ROW_ID_DOMAIN_VERSION), so
             // `current + 1` no longer reliably lands past what this
             // build can read.
-            let max_supported =
-                crate::index::scalar::IndexDetails(current[0].index_details.clone().unwrap())
-                    .index_version()
-                    .unwrap();
-            unreadable[0].index_version = (max_supported + 1) as i32;
+            let max_supported = crate::index::scalar::IndexDetails(
+                current[0].metadata.index_details.clone().unwrap(),
+            )
+            .index_version()
+            .unwrap();
+            unreadable[0].metadata.index_version = (max_supported + 1) as i32;
         }
         UnreadableIndexKind::UnknownType => {
-            unreadable[0].index_details = Some(Arc::new(prost_types::Any {
+            unreadable[0].metadata.index_details = Some(Arc::new(prost_types::Any {
                 type_url: "type.googleapis.com/example.ForeignIndexDetails".to_string(),
                 value: Vec::new(),
             }));
         }
         UnreadableIndexKind::ReservedField => {
-            unreadable[0].fields = vec![lance_table::format::ROW_ID_FIELD_ID];
+            unreadable[0].metadata.fields = vec![lance_table::format::ROW_ID_FIELD_ID];
         }
     }
-    unreadable[0].fragment_bitmap = Some(dataset.table_state.fragment_bitmap.as_ref().clone());
+    unreadable[0].metadata.fragment_bitmap = Some(Into::into(
+        dataset.table_state.fragment_bitmap.as_ref().clone(),
+    ));
     let transaction = Transaction::new(
         dataset.manifest.version,
         Operation::CreateIndex {
-            new_indices: unreadable,
-            removed_indices: current,
+            new_indices: unreadable.into_iter().map(|entry| entry.metadata).collect(),
+            removed_indices: current.into_iter().map(|entry| entry.metadata).collect(),
         },
         None,
     );

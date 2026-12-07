@@ -2850,7 +2850,7 @@ pub async fn initialize_vector_index(
         fields: vec![field.id],
         covering_fields: vec![],
         dataset_version: target_dataset.manifest.version,
-        fragment_bitmap,
+        fragment_bitmap: fragment_bitmap.map(Into::into),
         index_details: source_index.index_details.clone(),
         index_version: source_index.index_version,
         created_at: Some(chrono::Utc::now()),
@@ -3825,8 +3825,11 @@ mod tests {
             .unwrap();
 
         let indices = dataset.load_indices().await.unwrap();
-        let index = indices.iter().find(|idx| idx.name == "hnsw").unwrap();
-        let file_sizes = index.file_size_map();
+        let index = indices
+            .iter()
+            .find(|idx| idx.metadata.name == "hnsw")
+            .unwrap();
+        let file_sizes = index.metadata.file_size_map();
 
         assert!(
             file_sizes.get(INDEX_FILE_NAME).copied().unwrap_or(0) > 0,
@@ -3875,7 +3878,7 @@ mod tests {
         let source_indices = source_dataset.load_indices().await.unwrap();
         let source_index = source_indices
             .iter()
-            .find(|idx| idx.name == "vector_ivf_pq")
+            .find(|idx| idx.metadata.name == "vector_ivf_pq")
             .unwrap();
 
         // Create target dataset with same schema
@@ -3891,7 +3894,7 @@ mod tests {
         initialize_vector_index(
             &mut target_dataset,
             &source_dataset,
-            source_index,
+            &source_index.metadata,
             &["vector"],
         )
         .await
@@ -3901,18 +3904,22 @@ mod tests {
         let target_indices = target_dataset.load_indices().await.unwrap();
         assert_eq!(target_indices.len(), 1, "Target should have 1 index");
         assert_eq!(
-            target_indices[0].name, "vector_ivf_pq",
+            target_indices[0].metadata.name, "vector_ivf_pq",
             "Index name should match"
         );
         assert_eq!(
-            target_indices[0].fields,
+            target_indices[0].metadata.fields,
             vec![1],
             "Index should be on field 1 (vector)"
         );
 
         // Verify the index type and parameters match
         let target_vector_index = target_dataset
-            .open_vector_index("vector", &target_indices[0].uuid, &NoOpMetricsCollector)
+            .open_vector_index(
+                "vector",
+                &target_indices[0].metadata.uuid,
+                &NoOpMetricsCollector,
+            )
             .await
             .unwrap();
         let stats = target_vector_index.statistics().unwrap();
@@ -3940,7 +3947,7 @@ mod tests {
 
         // Verify centroids are shared between source and target indices
         let source_vector_index = source_dataset
-            .open_vector_index("vector", &source_index.uuid, &NoOpMetricsCollector)
+            .open_vector_index("vector", &source_index.metadata.uuid, &NoOpMetricsCollector)
             .await
             .unwrap();
 
@@ -4205,7 +4212,7 @@ mod tests {
         let source_indices = source_dataset.load_indices().await.unwrap();
         let source_index = source_indices
             .iter()
-            .find(|idx| idx.name == "vector_ivf_flat")
+            .find(|idx| idx.metadata.name == "vector_ivf_flat")
             .unwrap();
 
         // Create target dataset with same schema
@@ -4221,7 +4228,7 @@ mod tests {
         initialize_vector_index(
             &mut target_dataset,
             &source_dataset,
-            source_index,
+            &source_index.metadata,
             &["vector"],
         )
         .await
@@ -4231,18 +4238,22 @@ mod tests {
         let target_indices = target_dataset.load_indices().await.unwrap();
         assert_eq!(target_indices.len(), 1, "Target should have 1 index");
         assert_eq!(
-            target_indices[0].name, "vector_ivf_flat",
+            target_indices[0].metadata.name, "vector_ivf_flat",
             "Index name should match"
         );
         assert_eq!(
-            target_indices[0].fields,
+            target_indices[0].metadata.fields,
             vec![1],
             "Index should be on field 1 (vector)"
         );
 
         // Verify the index type and parameters match
         let target_vector_index = target_dataset
-            .open_vector_index("vector", &target_indices[0].uuid, &NoOpMetricsCollector)
+            .open_vector_index(
+                "vector",
+                &target_indices[0].metadata.uuid,
+                &NoOpMetricsCollector,
+            )
             .await
             .unwrap();
         let stats = target_vector_index.statistics().unwrap();
@@ -4274,7 +4285,7 @@ mod tests {
 
         // Verify centroids are shared between source and target indices
         let source_vector_index = source_dataset
-            .open_vector_index("vector", &source_index.uuid, &NoOpMetricsCollector)
+            .open_vector_index("vector", &source_index.metadata.uuid, &NoOpMetricsCollector)
             .await
             .unwrap();
 
@@ -4717,7 +4728,7 @@ mod tests {
         let source_indices = source_dataset.load_indices().await.unwrap();
         let source_index = source_indices
             .iter()
-            .find(|idx| idx.name == "vector_ivf_pq")
+            .find(|idx| idx.metadata.name == "vector_ivf_pq")
             .unwrap();
 
         // Create EMPTY target dataset with same schema
@@ -4733,7 +4744,7 @@ mod tests {
         initialize_vector_index(
             &mut target_dataset,
             &source_dataset,
-            source_index,
+            &source_index.metadata,
             &["vector"],
         )
         .await
@@ -4743,18 +4754,22 @@ mod tests {
         let target_indices = target_dataset.load_indices().await.unwrap();
         assert_eq!(target_indices.len(), 1, "Empty target should have 1 index");
         assert_eq!(
-            target_indices[0].name, "vector_ivf_pq",
+            target_indices[0].metadata.name, "vector_ivf_pq",
             "Index name should match"
         );
 
         // Open both indices to compare centroids
         let source_vector_index = source_dataset
-            .open_vector_index("vector", &source_index.uuid, &NoOpMetricsCollector)
+            .open_vector_index("vector", &source_index.metadata.uuid, &NoOpMetricsCollector)
             .await
             .unwrap();
 
         let target_vector_index = target_dataset
-            .open_vector_index("vector", &target_indices[0].uuid, &NoOpMetricsCollector)
+            .open_vector_index(
+                "vector",
+                &target_indices[0].metadata.uuid,
+                &NoOpMetricsCollector,
+            )
             .await
             .unwrap();
 
@@ -4868,7 +4883,11 @@ mod tests {
         // Verify that the optimized index still shares centroids with the source
         let target_indices = target_dataset.load_indices().await.unwrap();
         let target_vector_index = target_dataset
-            .open_vector_index("vector", &target_indices[0].uuid, &NoOpMetricsCollector)
+            .open_vector_index(
+                "vector",
+                &target_indices[0].metadata.uuid,
+                &NoOpMetricsCollector,
+            )
             .await
             .unwrap();
 
@@ -4937,7 +4956,7 @@ mod tests {
         let source_indices = source_dataset.load_indices().await.unwrap();
         let source_index = source_indices
             .iter()
-            .find(|idx| idx.name == "vector_ivf_sq")
+            .find(|idx| idx.metadata.name == "vector_ivf_sq")
             .unwrap();
 
         // Create target dataset with same schema
@@ -4953,7 +4972,7 @@ mod tests {
         initialize_vector_index(
             &mut target_dataset,
             &source_dataset,
-            source_index,
+            &source_index.metadata,
             &["vector"],
         )
         .await
@@ -4963,18 +4982,22 @@ mod tests {
         let target_indices = target_dataset.load_indices().await.unwrap();
         assert_eq!(target_indices.len(), 1, "Target should have 1 index");
         assert_eq!(
-            target_indices[0].name, "vector_ivf_sq",
+            target_indices[0].metadata.name, "vector_ivf_sq",
             "Index name should match"
         );
         assert_eq!(
-            target_indices[0].fields,
+            target_indices[0].metadata.fields,
             vec![1],
             "Index should be on field 1 (vector)"
         );
 
         // Verify the index type and parameters match
         let target_vector_index = target_dataset
-            .open_vector_index("vector", &target_indices[0].uuid, &NoOpMetricsCollector)
+            .open_vector_index(
+                "vector",
+                &target_indices[0].metadata.uuid,
+                &NoOpMetricsCollector,
+            )
             .await
             .unwrap();
         let stats = target_vector_index.statistics().unwrap();
@@ -5006,7 +5029,7 @@ mod tests {
 
         // Verify centroids are shared between source and target indices
         let source_vector_index = source_dataset
-            .open_vector_index("vector", &source_index.uuid, &NoOpMetricsCollector)
+            .open_vector_index("vector", &source_index.metadata.uuid, &NoOpMetricsCollector)
             .await
             .unwrap();
 
@@ -5164,7 +5187,7 @@ mod tests {
         let source_indices = source_dataset.load_indices().await.unwrap();
         let source_index = source_indices
             .iter()
-            .find(|idx| idx.name == "vector_ivf_hnsw_pq")
+            .find(|idx| idx.metadata.name == "vector_ivf_hnsw_pq")
             .unwrap();
 
         // Create target dataset with same schema
@@ -5180,7 +5203,7 @@ mod tests {
         initialize_vector_index(
             &mut target_dataset,
             &source_dataset,
-            source_index,
+            &source_index.metadata,
             &["vector"],
         )
         .await
@@ -5190,13 +5213,17 @@ mod tests {
         let target_indices = target_dataset.load_indices().await.unwrap();
         assert_eq!(target_indices.len(), 1, "Target should have 1 index");
         assert_eq!(
-            target_indices[0].name, "vector_ivf_hnsw_pq",
+            target_indices[0].metadata.name, "vector_ivf_hnsw_pq",
             "Index name should match"
         );
 
         // Verify the index type and parameters match
         let target_vector_index = target_dataset
-            .open_vector_index("vector", &target_indices[0].uuid, &NoOpMetricsCollector)
+            .open_vector_index(
+                "vector",
+                &target_indices[0].metadata.uuid,
+                &NoOpMetricsCollector,
+            )
             .await
             .unwrap();
         let stats = target_vector_index.statistics().unwrap();
@@ -5224,7 +5251,7 @@ mod tests {
 
         // Verify centroids are shared between source and target indices
         let source_vector_index = source_dataset
-            .open_vector_index("vector", &source_index.uuid, &NoOpMetricsCollector)
+            .open_vector_index("vector", &source_index.metadata.uuid, &NoOpMetricsCollector)
             .await
             .unwrap();
 
@@ -5414,7 +5441,7 @@ mod tests {
         let source_indices = source_dataset.load_indices().await.unwrap();
         let source_index = source_indices
             .iter()
-            .find(|idx| idx.name == "vector_ivf_hnsw_sq")
+            .find(|idx| idx.metadata.name == "vector_ivf_hnsw_sq")
             .unwrap();
 
         // Create target dataset with same schema
@@ -5430,7 +5457,7 @@ mod tests {
         initialize_vector_index(
             &mut target_dataset,
             &source_dataset,
-            source_index,
+            &source_index.metadata,
             &["vector"],
         )
         .await
@@ -5440,13 +5467,17 @@ mod tests {
         let target_indices = target_dataset.load_indices().await.unwrap();
         assert_eq!(target_indices.len(), 1, "Target should have 1 index");
         assert_eq!(
-            target_indices[0].name, "vector_ivf_hnsw_sq",
+            target_indices[0].metadata.name, "vector_ivf_hnsw_sq",
             "Index name should match"
         );
 
         // Verify the index type and parameters match
         let target_vector_index = target_dataset
-            .open_vector_index("vector", &target_indices[0].uuid, &NoOpMetricsCollector)
+            .open_vector_index(
+                "vector",
+                &target_indices[0].metadata.uuid,
+                &NoOpMetricsCollector,
+            )
             .await
             .unwrap();
         let stats = target_vector_index.statistics().unwrap();
@@ -5474,7 +5505,7 @@ mod tests {
 
         // Verify centroids are shared between source and target indices
         let source_vector_index = source_dataset
-            .open_vector_index("vector", &source_index.uuid, &NoOpMetricsCollector)
+            .open_vector_index("vector", &source_index.metadata.uuid, &NoOpMetricsCollector)
             .await
             .unwrap();
 

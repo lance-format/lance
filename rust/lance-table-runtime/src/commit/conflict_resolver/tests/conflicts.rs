@@ -1306,7 +1306,7 @@ fn test_create_index_rebase_prunes_updated_field_coverage(
         fields: vec![0],
         covering_fields: vec![],
         dataset_version: 1,
-        fragment_bitmap: Some(RoaringBitmap::from_iter([0, 1])),
+        fragment_bitmap: Some(RoaringBitmap::from_iter([0, 1]).into()),
         index_details: None,
         index_version: 0,
         created_at: None,
@@ -1362,7 +1362,7 @@ fn test_create_index_rebase_prunes_updated_field_coverage(
         panic!("expected CreateIndex operation");
     };
     assert_eq!(
-        new_indices[0].fragment_bitmap.as_ref().unwrap(),
+        new_indices[0].fragment_bitmap.as_deref().unwrap(),
         &RoaringBitmap::from_iter(expected_fragment_ids)
     );
 }
@@ -1390,7 +1390,7 @@ impl CoveringShape {
             },
             covering_fields: vec![CARRIED],
             dataset_version: 1,
-            fragment_bitmap: Some(RoaringBitmap::from_iter([0])),
+            fragment_bitmap: Some(RoaringBitmap::from_iter([0]).into()),
             index_details: None,
             index_version: 0,
             created_at: None,
@@ -1655,7 +1655,7 @@ fn index_on_fields(fields: Vec<i32>) -> IndexMetadata {
         fields,
         covering_fields: vec![],
         dataset_version: 1,
-        fragment_bitmap: Some(RoaringBitmap::from_iter([0u32])),
+        fragment_bitmap: Some(RoaringBitmap::from_iter([0u32]).into()),
         index_details: None,
         index_version: 0,
         created_at: None,
@@ -1943,7 +1943,7 @@ async fn test_conflicts_data_replacement() {
                     fields: vec![0, 3],
                     covering_fields: vec![3],
                     dataset_version: 1,
-                    fragment_bitmap: Some(RoaringBitmap::from_iter([0u32])),
+                    fragment_bitmap: Some(RoaringBitmap::from_iter([0u32]).into()),
                     index_details: None,
                     index_version: 0,
                     created_at: None,

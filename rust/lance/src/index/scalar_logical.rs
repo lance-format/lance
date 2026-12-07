@@ -407,10 +407,14 @@ fn combine_search_results(results: Vec<SearchResult>) -> Result<SearchResult> {
     })
 }
 
-fn index_intersects_dataset(index: &IndexMetadata, dataset: &Dataset) -> bool {
-    index.fragment_bitmap.as_ref().is_some_and(|index_bitmap| {
-        index_bitmap.intersection_len(&dataset.table_state.fragment_bitmap) > 0
-    })
+fn index_intersects_dataset(index: &crate::index::IndexEntry, dataset: &Dataset) -> bool {
+    index
+        .derived_coverage
+        .fragment_bitmap()
+        .as_ref()
+        .is_some_and(|index_bitmap| {
+            index_bitmap.intersection_len(&dataset.table_state.fragment_bitmap) > 0
+        })
 }
 
 /// List the committed, dataset-intersecting segments of a named scalar index.
@@ -424,7 +428,7 @@ pub async fn load_named_scalar_segments(
     dataset: &Dataset,
     column: &str,
     index_name: &str,
-) -> Result<Vec<IndexMetadata>> {
+) -> Result<Vec<crate::index::IndexEntry>> {
     let usable_indices = dataset
         .load_indices_with_verified_legacy_json_coverage(index_name)
         .await?
@@ -434,11 +438,11 @@ pub async fn load_named_scalar_segments(
 
     let mut index_type_url = None::<String>;
     for index in &usable_indices {
-        let segment_type_url = match index.index_details.as_ref() {
+        let segment_type_url = match index.metadata.index_details.as_ref() {
             Some(index_details) => index_details.type_url.clone(),
             None => {
                 // Legacy manifests may omit embedded details, so fetch only the missing ones.
-                fetch_index_details(dataset, column, index)
+                fetch_index_details(dataset, column, &index.metadata)
                     .await?
                     .type_url
                     .clone()
@@ -459,15 +463,22 @@ pub async fn load_named_scalar_segments(
     Ok(usable_indices)
 }
 
-fn union_fragment_bitmaps(indices: &[IndexMetadata], index_name: &str) -> Result<RoaringBitmap> {
+fn union_fragment_bitmaps(
+    indices: &[crate::index::IndexEntry],
+    index_name: &str,
+) -> Result<RoaringBitmap> {
     let mut combined = RoaringBitmap::new();
     for index in indices {
-        let fragment_bitmap = index.fragment_bitmap.as_ref().ok_or_else(|| {
-            Error::invalid_input(format!(
-                "Scalar index '{}' segment {} is missing fragment coverage",
-                index_name, index.uuid
-            ))
-        })?;
+        let fragment_bitmap = index
+            .derived_coverage
+            .fragment_bitmap()
+            .as_ref()
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "Scalar index '{}' segment {} is missing fragment coverage",
+                    index_name, index.metadata.uuid
+                ))
+            })?;
         combined |= fragment_bitmap.clone();
     }
     Ok(combined)
@@ -489,7 +500,7 @@ pub async fn scalar_index_fragment_bitmap(
         1 => Ok(indices
             .into_iter()
             .next()
-            .and_then(|index| index.fragment_bitmap)),
+            .and_then(|index| index.derived_coverage.fragment_bitmap().clone())),
         _ => union_fragment_bitmaps(&indices, index_name).map(Some),
     }
 }
@@ -524,12 +535,13 @@ pub async fn open_scalar_index_segments(
 ) -> Result<Arc<dyn ScalarIndex>> {
     let mut indices = load_named_scalar_segments(dataset, column, index_name).await?;
     if let Some(segment_uuids) = segment_uuids {
-        indices.retain(|index| segment_uuids.contains(&index.uuid));
+        indices.retain(|index| segment_uuids.contains(&index.metadata.uuid));
     }
     if let Some(fragments) = fragments {
         indices.retain(|index| {
             index
-                .fragment_bitmap
+                .derived_coverage
+                .fragment_bitmap()
                 .as_ref()
                 .is_none_or(|coverage| coverage.intersection_len(fragments) > 0)
         });
@@ -538,7 +550,7 @@ pub async fn open_scalar_index_segments(
         metrics.record_index_segments(
             &indices
                 .iter()
-                .map(|index| index.uuid.to_string())
+                .map(|index| index.metadata.uuid.to_string())
                 .collect::<Vec<_>>(),
         );
     }
@@ -549,11 +561,13 @@ pub async fn open_scalar_index_segments(
         ))),
         1 => {
             dataset
-                .open_scalar_index(column, &indices[0].uuid, metrics)
+                .open_scalar_index(column, &indices[0].metadata.uuid, metrics)
                 .await
         }
         _ => {
-            let fanout = SegmentFanout::resolve(dataset, indices.iter()).await?;
+            let fanout =
+                SegmentFanout::resolve(dataset, indices.iter().map(|entry| &entry.metadata))
+                    .await?;
             let mut opened: Vec<_> = fanout
                 .run(|i| {
                     let index = &indices[i];
@@ -561,7 +575,7 @@ pub async fn open_scalar_index_segments(
                         Ok::<_, Error>((
                             i,
                             dataset
-                                .open_scalar_index(column, &index.uuid, metrics)
+                                .open_scalar_index(column, &index.metadata.uuid, metrics)
                                 .await?,
                         ))
                     }
@@ -571,6 +585,7 @@ pub async fn open_scalar_index_segments(
             opened.sort_unstable_by_key(|(i, _)| *i);
             let segments = indices
                 .into_iter()
+                .map(|entry| entry.metadata)
                 .zip(opened.into_iter().map(|(_, s)| s))
                 .collect();
             Ok(Arc::new(
@@ -631,10 +646,17 @@ mod tests {
         let legacy = dataset.load_indices_by_name("value_idx").await.unwrap();
         let legacy = legacy
             .iter()
-            .find(|segment| segment.fragment_bitmap.as_ref().unwrap().contains(0))
+            .find(|segment| {
+                segment
+                    .derived_coverage
+                    .fragment_bitmap()
+                    .as_ref()
+                    .unwrap()
+                    .contains(0)
+            })
             .unwrap();
         let legacy_index = dataset
-            .open_scalar_index("value", &legacy.uuid, &NoOpMetricsCollector)
+            .open_scalar_index("value", &legacy.metadata.uuid, &NoOpMetricsCollector)
             .await
             .unwrap();
         assert!(!legacy_index.results_are_row_addresses());
@@ -664,7 +686,7 @@ mod tests {
         assert!(current_index.results_are_row_addresses());
 
         let mut segments = vec![
-            (legacy.clone(), legacy_index),
+            (legacy.metadata.clone(), legacy_index),
             (current[1].clone(), current_index),
         ];
         if reverse {
@@ -1800,7 +1822,10 @@ mod tests {
                 dataset
                     .load_indices_by_name("value_zonemap_retired")
                     .await
-                    .unwrap(),
+                    .unwrap()
+                    .into_iter()
+                    .map(|entry| entry.metadata)
+                    .collect(),
             )
             .await
             .unwrap();
@@ -1894,7 +1919,10 @@ mod tests {
                 dataset
                     .load_indices_by_name("value_zonemap_replace_retired")
                     .await
-                    .unwrap(),
+                    .unwrap()
+                    .into_iter()
+                    .map(|entry| entry.metadata)
+                    .collect(),
             )
             .await
             .unwrap();
@@ -1911,14 +1939,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(committed.len(), 1);
-        assert_eq!(committed[0].uuid, merged_uuid);
+        assert_eq!(committed[0].metadata.uuid, merged_uuid);
 
         let combined_bitmap =
             scalar_index_fragment_bitmap(&dataset, "value", "value_zonemap_replace_retired")
                 .await
                 .unwrap()
                 .unwrap();
-        assert_eq!(combined_bitmap, merged_coverage);
+        assert_eq!(combined_bitmap, merged_coverage.into_bitmap());
     }
 
     #[tokio::test]
@@ -2016,7 +2044,7 @@ mod tests {
         assert_eq!(
             committed
                 .iter()
-                .map(|segment| segment.uuid)
+                .map(|segment| segment.metadata.uuid)
                 .collect::<Vec<_>>(),
             replacement_uuids
         );
@@ -2332,7 +2360,9 @@ mod tests {
             .await
             .unwrap();
         let merged = dataset
-            .merge_existing_index_segments(segments)
+            .merge_existing_index_segments(
+                segments.into_iter().map(|entry| entry.metadata).collect(),
+            )
             .await
             .unwrap();
 
@@ -2501,9 +2531,13 @@ mod tests {
 
         let committed = dataset.load_indices_by_name("text_ngram").await.unwrap();
         assert_eq!(committed.len(), 1);
-        assert_eq!(committed[0].dataset_version, rebuild_version);
+        assert_eq!(committed[0].metadata.dataset_version, rebuild_version);
         assert_eq!(
-            committed[0].fragment_bitmap.as_ref().unwrap(),
+            committed[0]
+                .derived_coverage
+                .fragment_bitmap()
+                .as_ref()
+                .unwrap(),
             dataset.table_state.fragment_bitmap.as_ref()
         );
 
@@ -2846,8 +2880,8 @@ mod tests {
             .await
             .unwrap();
         let committed = dataset.load_indices_by_name("i_idx").await.unwrap();
-        let selected = committed[0].uuid;
-        let omitted = committed[1].uuid;
+        let selected = committed[0].metadata.uuid;
+        let omitted = committed[1].metadata.uuid;
         assert_eq!(
             dataset
                 .count_indexed_rows("i_idx", "i >= 0", Some(&[selected]), None)
@@ -2928,7 +2962,7 @@ mod tests {
             .await
             .unwrap();
         let segments = dataset.load_indices_by_name("id_idx").await.unwrap();
-        assert_eq!(segments[0].results_are_row_addrs(), row_addresses);
+        assert_eq!(segments[0].metadata.results_are_row_addrs(), row_addresses);
         assert_eq!(count(&dataset, "id = 0", true).await, 1);
 
         let mut dataset = UpdateBuilder::new(Arc::new(dataset))
@@ -3014,8 +3048,8 @@ mod tests {
             .await
             .unwrap()
             .into_iter()
-            .find(|segment| segment.uuid == uuid)
-            .and_then(|segment| segment.fragment_bitmap)
+            .find(|segment| segment.metadata.uuid == uuid)
+            .and_then(|segment| segment.derived_coverage.fragment_bitmap().clone())
             .unwrap()
     }
 
@@ -3077,7 +3111,9 @@ mod tests {
             )
             .await
             .unwrap();
-        let segment_a = dataset.load_indices_by_name("value_idx").await.unwrap()[0].uuid;
+        let segment_a = dataset.load_indices_by_name("value_idx").await.unwrap()[0]
+            .metadata
+            .uuid;
         let second = arrow_array::record_batch!(
             ("id", Int32, [8, 9, 10, 11]),
             ("value", Int32, [Some(8), None, Some(10), Some(11)]),
@@ -3150,12 +3186,19 @@ mod tests {
             "segment A is left as it was"
         );
         assert!(
-            segments.iter().any(|segment| segment.uuid != segment_a
-                && segment.fragment_bitmap.as_ref().unwrap().contains(1)),
+            segments
+                .iter()
+                .any(|segment| segment.metadata.uuid != segment_a
+                    && segment
+                        .derived_coverage
+                        .fragment_bitmap()
+                        .as_ref()
+                        .unwrap()
+                        .contains(1)),
             "another segment indexes fragment 1 again"
         );
         assert_eq!(
-            segments[0].results_are_row_addrs(),
+            segments[0].metadata.results_are_row_addrs(),
             stable_row_ids || matches!(index_type, IndexType::BloomFilter | IndexType::ZoneMap),
             "without stable row ids BTree and Bitmap segments are labeled row-id domain"
         );

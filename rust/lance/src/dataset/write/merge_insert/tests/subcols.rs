@@ -1645,7 +1645,7 @@ async fn test_merge_insert_subcols_preserves_join_columns(
                     .unwrap()
                     .expect("join key index must remain usable after each merge");
                 assert_eq!(
-                    index.fragment_bitmap,
+                    index.derived_coverage.fragment_bitmap().clone(),
                     Some(RoaringBitmap::from_iter([0, 1]))
                 );
             }
@@ -1653,10 +1653,10 @@ async fn test_merge_insert_subcols_preserves_join_columns(
         let indices = ds.load_indices().await.unwrap();
         let value_index = indices
             .iter()
-            .find(|index| index.name == "value_idx")
+            .find(|index| index.metadata.name == "value_idx")
             .unwrap();
         assert_eq!(
-            value_index.fragment_bitmap,
+            value_index.derived_coverage.fragment_bitmap().clone(),
             Some(if key_only {
                 RoaringBitmap::from_iter([0, 1])
             } else {
@@ -1953,8 +1953,14 @@ async fn test_merge_insert_key_only_concurrent_write(
     // touched it (the concurrent compaction) remapped it in place, so
     // it still covers every live fragment here.
     for name in expected_indices {
-        let index = indices.iter().find(|index| index.name == name).unwrap();
-        assert_eq!(index.fragment_bitmap.as_ref(), Some(&live_fragments));
+        let index = indices
+            .iter()
+            .find(|index| index.metadata.name == name)
+            .unwrap();
+        assert_eq!(
+            index.derived_coverage.fragment_bitmap().as_ref(),
+            Some(&live_fragments)
+        );
     }
     merged.validate().await.unwrap();
 }

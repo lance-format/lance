@@ -13,6 +13,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::index::IndexEntry;
 use arrow_schema::{DataType, Schema as ArrowSchema, SortOptions};
 use async_recursion::async_recursion;
 use datafusion::common::{JoinType, NullEquality};
@@ -47,7 +48,7 @@ use lance_index::scalar::inverted::{
 };
 use lance_index::scalar::registry::VALUE_COLUMN_NAME;
 use lance_select::RowAddrTreeMap;
-use lance_table::format::{Fragment, IndexMetadata};
+use lance_table::format::Fragment;
 use prost::Message;
 use roaring::RoaringBitmap;
 use uuid::Uuid;
@@ -76,10 +77,10 @@ use crate::{Error, Result};
 use super::{FilterPlan, PlannedFilteredScan, Scanner, fts_indexed_columns};
 
 enum FtsOverlayPlan {
-    Unchanged(Option<Vec<IndexMetadata>>),
+    Unchanged(Option<Vec<IndexEntry>>),
     RowLevel {
         stale_rows: IndexVisibility,
-        segments: Vec<IndexMetadata>,
+        segments: Vec<IndexEntry>,
     },
     FullScan,
 }
@@ -169,15 +170,15 @@ fn collect_phrase_columns(query: &FtsQuery, columns: &mut HashSet<String>) {
 async fn load_physical_fts_details(
     dataset: &Dataset,
     column: &str,
-    segment: &IndexMetadata,
+    segment: &IndexEntry,
 ) -> Result<InvertedIndexDetails> {
-    let details = fetch_index_details(dataset, column, segment).await?;
+    let details = fetch_index_details(dataset, column, &segment.metadata).await?;
     let details = InvertedIndexDetails::decode(details.value.as_slice()).map_err(|err| {
         Error::io(format!(
             "failed to decode InvertedIndexDetails payload: {err}"
         ))
     })?;
-    normalize_inverted_details(segment, details)
+    normalize_inverted_details(&segment.metadata, details)
 }
 
 fn supports_compound_scorer(query: &FtsQuery) -> bool {
@@ -249,7 +250,7 @@ fn has_bounded_query_local_residual_rows(fragments: &[Fragment]) -> bool {
 }
 
 fn has_complete_hybrid_fts_coverage(
-    segments: &[IndexMetadata],
+    segments: &[IndexEntry],
     residual_fragments: &[Fragment],
     target_fragments: &[Fragment],
 ) -> bool {
@@ -269,7 +270,7 @@ fn has_complete_hybrid_fts_coverage(
     };
     let mut indexed = RoaringBitmap::new();
     for segment in segments {
-        let Some(coverage) = segment.fragment_bitmap.as_ref() else {
+        let Some(coverage) = segment.derived_coverage.fragment_bitmap().as_ref() else {
             return false;
         };
         if !indexed.is_disjoint(coverage) {
@@ -589,12 +590,16 @@ impl Scanner {
         let index_name = segments
             .first()
             .ok_or_else(|| Error::internal("FTS index has no committed segments"))?
+            .metadata
             .name
             .clone();
-        if let Some(segment) = segments.iter().find(|segment| segment.name != index_name) {
+        if let Some(segment) = segments
+            .iter()
+            .find(|segment| segment.metadata.name != index_name)
+        {
             return Err(Error::internal(format!(
                 "FTS segment {} belongs to logical index '{}', expected '{}'",
-                segment.uuid, segment.name, index_name
+                segment.metadata.uuid, segment.metadata.name, index_name
             )));
         }
         let document_granularity = match document_granularity {
@@ -603,7 +608,7 @@ impl Scanner {
         };
         let mut segment_uuids = segments
             .iter()
-            .map(|segment| segment.uuid.as_bytes().to_vec())
+            .map(|segment| segment.metadata.uuid.as_bytes().to_vec())
             .collect::<Vec<_>>();
         segment_uuids.sort_unstable();
         if let Some(duplicate) = segment_uuids.windows(2).find(|uuids| uuids[0] == uuids[1]) {
@@ -1253,7 +1258,7 @@ impl Scanner {
                 };
 
                 let (unindexed_fragments, overlay_plan) = futures::future::try_join(
-                    self.dataset.unindexed_fragments(&index.name),
+                    self.dataset.unindexed_fragments(&index.metadata.name),
                     self.fts_overlay_plan(&column, document_granularity, target_fragments),
                 )
                 .await?;
@@ -1727,8 +1732,11 @@ impl Scanner {
 
         let (phrase_plan, flat_phrase_plan, shared_scorer) = match &index {
             Some(index) => {
-                let unindexed_fragments = self
-                    .retain_target_fragments(self.dataset.unindexed_fragments(&index.name).await?);
+                let unindexed_fragments = self.retain_target_fragments(
+                    self.dataset
+                        .unindexed_fragments(&index.metadata.name)
+                        .await?,
+                );
                 if !target_fragments.is_empty()
                     && unindexed_fragments.len() == target_fragments.len()
                 {
@@ -1945,7 +1953,10 @@ impl Scanner {
             .await?;
         let (corpus_fragments, segments) = if let Some(index) = index {
             // Keep the full residual corpus, including fragments outside candidate selection.
-            let corpus_fragments = self.dataset.unindexed_fragments(&index.name).await?;
+            let corpus_fragments = self
+                .dataset
+                .unindexed_fragments(&index.metadata.name)
+                .await?;
             if corpus_fragments.is_empty() {
                 return Ok(None);
             }
@@ -2090,7 +2101,10 @@ impl Scanner {
         let is_fuzzy = uses_fuzzy_expansion(query.fuzziness);
         let (match_plan, flat_match_plan, shared_scorer) = match &index {
             Some(index) => {
-                let all_unindexed = self.dataset.unindexed_fragments(&index.name).await?;
+                let all_unindexed = self
+                    .dataset
+                    .unindexed_fragments(&index.metadata.name)
+                    .await?;
                 let unindexed_fragments = self.retain_target_fragments(all_unindexed.clone());
                 if !target_fragments.is_empty()
                     && unindexed_fragments.len() == target_fragments.len()
@@ -2512,7 +2526,7 @@ impl Scanner {
                 Some(index) => {
                     any_indexed = true;
                     self.dataset
-                        .unindexed_fragments(&index.name)
+                        .unindexed_fragments(&index.metadata.name)
                         .await?
                         .iter()
                         .map(|fragment| fragment.id as u32)

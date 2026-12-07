@@ -307,16 +307,22 @@ async fn test_row_addrs_only_used_with_remappable_index(
     for original in original_indices.iter() {
         let current = current_indices
             .iter()
-            .find(|index| index.name == original.name)
+            .find(|index| index.metadata.name == original.metadata.name)
             .unwrap();
-        if original.name == BuiltinIndexType::BTree.as_str() {
-            assert_ne!(current.uuid, original.uuid);
+        if original.metadata.name == BuiltinIndexType::BTree.as_str() {
+            assert_ne!(current.metadata.uuid, original.metadata.uuid);
         } else {
-            assert_eq!(current.uuid, original.uuid);
-            assert_eq!(current.fragment_bitmap, original.fragment_bitmap);
+            assert_eq!(current.metadata.uuid, original.metadata.uuid);
+            assert_eq!(
+                current.metadata.fragment_bitmap,
+                original.metadata.fragment_bitmap
+            );
             assert!(
                 current
-                    .effective_fragment_bitmap(dataset.table_state.fragment_bitmap.as_ref())
+                    .metadata
+                    .fragment_bitmap
+                    .as_deref()
+                    .map(|stored| stored & dataset.table_state.fragment_bitmap.as_ref())
                     .unwrap()
                     .is_empty()
             );
@@ -340,7 +346,7 @@ async fn test_row_addrs_only_used_with_remappable_index(
         assert_eq!(scanner.try_into_batch().await.unwrap().num_rows(), 256);
         let indices = dataset.load_indices().await.unwrap();
         assert_eq!(
-            indices[0].fragment_bitmap.as_ref(),
+            indices[0].derived_coverage.fragment_bitmap().as_ref(),
             Some(dataset.table_state.fragment_bitmap.as_ref())
         );
     }

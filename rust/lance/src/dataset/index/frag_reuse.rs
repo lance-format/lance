@@ -145,6 +145,12 @@ pub async fn cleanup_frag_reuse_index(dataset: &mut Dataset) -> lance_core::Resu
         return Ok(());
     };
 
+    if frag_reuse_index_meta.index_version == 0 {
+        // Validate the row-address payload before deciding that no records
+        // need trimming; retention itself only examines fragment digests.
+        dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
+    }
+
     if dataset.manifest.uses_stable_row_ids() && frag_reuse_index_meta.index_version == 0 {
         return cleanup_stable_row_id_history(dataset, frag_reuse_index_meta, &indices).await;
     }
@@ -312,9 +318,10 @@ pub(crate) async fn derive_superseded_segments(
     let derived_by_uuid: HashMap<uuid::Uuid, &RoaringBitmap> = derived
         .iter()
         .filter_map(|idx| {
-            idx.fragment_bitmap
+            idx.derived_coverage
+                .fragment_bitmap()
                 .as_ref()
-                .map(|bitmap| (idx.uuid, bitmap))
+                .map(|bitmap| (idx.metadata.uuid, bitmap))
         })
         .collect();
     let live = dataset.table_state.fragment_bitmap.as_ref();
@@ -352,7 +359,7 @@ pub(crate) async fn derive_superseded_segments(
                 kept_any = true;
                 continue;
             };
-            let direct_live = stored_bitmap & live;
+            let direct_live = &**(stored_bitmap) & live;
             let mut valid = direct_live;
             if let Some(translated) = derived_by_uuid.get(&segment.uuid) {
                 valid |= *translated & live;
@@ -361,7 +368,7 @@ pub(crate) async fn derive_superseded_segments(
                 removals.push(segment.clone());
             } else {
                 kept_any = true;
-                kept_direct |= stored_bitmap & live;
+                kept_direct |= &**(stored_bitmap) & live;
             }
         }
     }
@@ -539,7 +546,7 @@ pub(crate) mod tests {
             covering_fields: vec![],
             name: "test_idx".into(),
             dataset_version,
-            fragment_bitmap: Some(RoaringBitmap::from_iter(covered.iter().copied())),
+            fragment_bitmap: Some((RoaringBitmap::from_iter(covered.iter().copied())).into()),
             index_details: None,
             index_version: 0,
             created_at: None,
@@ -715,17 +722,21 @@ pub(crate) mod tests {
         else {
             panic!("Fragment reuse index must be available");
         };
-        let frag_reuse_details = load_frag_reuse_index_details(&dataset, &frag_reuse_index_meta)
-            .await
-            .unwrap();
+        let frag_reuse_details =
+            load_frag_reuse_index_details(&dataset, &frag_reuse_index_meta.metadata)
+                .await
+                .unwrap();
         assert_eq!(frag_reuse_details.versions.len(), 1);
         let indices = dataset.load_indices().await.unwrap();
-        let scalar_index = indices.iter().find(|idx| idx.name == "scalar").unwrap();
+        let scalar_index = indices
+            .iter()
+            .find(|idx| idx.metadata.name == "scalar")
+            .unwrap();
         // Should not be considered caught up because index was created at an old dataset version
         assert_false!(
             is_index_remap_caught_up(
                 &frag_reuse_details.versions[0],
-                scalar_index,
+                &scalar_index.metadata,
                 &reference_version_reaches(&frag_reuse_details.versions)[0],
             )
             .unwrap()
@@ -736,11 +747,14 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let indices = dataset.load_indices().await.unwrap();
-        let scalar_index = indices.iter().find(|idx| idx.name == "scalar").unwrap();
+        let scalar_index = indices
+            .iter()
+            .find(|idx| idx.metadata.name == "scalar")
+            .unwrap();
         assert_true!(
             is_index_remap_caught_up(
                 &frag_reuse_details.versions[0],
-                scalar_index,
+                &scalar_index.metadata,
                 &reference_version_reaches(&frag_reuse_details.versions)[0],
             )
             .unwrap()
@@ -756,9 +770,10 @@ pub(crate) mod tests {
         else {
             panic!("Fragment reuse index must be available");
         };
-        let frag_reuse_details = load_frag_reuse_index_details(&dataset, &frag_reuse_index_meta)
-            .await
-            .unwrap();
+        let frag_reuse_details =
+            load_frag_reuse_index_details(&dataset, &frag_reuse_index_meta.metadata)
+                .await
+                .unwrap();
         assert_eq!(frag_reuse_details.versions.len(), 0);
 
         // Try doing a concurrent cleanup should fail with conflict
@@ -938,14 +953,14 @@ pub(crate) mod tests {
             .iter()
             .find(|idx| idx.name == "stale_scalar")
             .unwrap();
-        assert_eq!(raw_stale.fragment_bitmap.as_ref(), Some(&pre_v1_frags));
+        assert_eq!(raw_stale.fragment_bitmap.as_deref(), Some(&pre_v1_frags));
 
         let fri_before = dataset
             .load_index_by_name(FRAG_REUSE_INDEX_NAME)
             .await
             .unwrap()
             .unwrap();
-        let details_before = load_frag_reuse_index_details(&dataset, &fri_before)
+        let details_before = load_frag_reuse_index_details(&dataset, &fri_before.metadata)
             .await
             .unwrap();
         assert_eq!(details_before.versions.len(), 3);
@@ -961,7 +976,7 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .unwrap();
-        let details_after = load_frag_reuse_index_details(&dataset, &fri_after)
+        let details_after = load_frag_reuse_index_details(&dataset, &fri_after.metadata)
             .await
             .unwrap();
         let kept_stamps: Vec<u64> = details_after
@@ -1144,7 +1159,7 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .unwrap();
-        let details = load_frag_reuse_index_details(&reopened, &fri)
+        let details = load_frag_reuse_index_details(&reopened, &fri.metadata)
             .await
             .unwrap();
         assert_eq!(details.versions.len(), 2, "v2 must still be present");
@@ -1156,7 +1171,7 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .unwrap();
-        let details_after = load_frag_reuse_index_details(&reopened, &fri_after)
+        let details_after = load_frag_reuse_index_details(&reopened, &fri_after.metadata)
             .await
             .unwrap();
         assert_eq!(details_after.versions.len(), 2);
@@ -1297,7 +1312,9 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .unwrap();
-        let details = load_frag_reuse_index_details(&dataset, &fri).await.unwrap();
+        let details = load_frag_reuse_index_details(&dataset, &fri.metadata)
+            .await
+            .unwrap();
         assert_eq!(details.versions.len(), 1, "cleanup should drop disjoint v2");
 
         // Now stale_builder tries to commit an index covering the retired v2
@@ -1530,7 +1547,8 @@ pub(crate) mod tests {
         let idx_b = reopened.load_index_by_name("idx_b").await.unwrap().unwrap();
         assert!(
             !idx_b
-                .fragment_bitmap
+                .derived_coverage
+                .fragment_bitmap()
                 .as_ref()
                 .unwrap()
                 .contains(v2_output_frag),
@@ -1541,7 +1559,7 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .unwrap();
-        let details = load_frag_reuse_index_details(&reopened, &fri)
+        let details = load_frag_reuse_index_details(&reopened, &fri.metadata)
             .await
             .unwrap();
         assert_eq!(details.versions.len(), 1);
@@ -1648,8 +1666,8 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .expect("v0 FRI entry must exist");
-        assert_eq!(fri_before.index_version, 0);
-        let details_before = load_frag_reuse_index_details(&dataset, &fri_before)
+        assert_eq!(fri_before.metadata.index_version, 0);
+        let details_before = load_frag_reuse_index_details(&dataset, &fri_before.metadata)
             .await
             .unwrap();
         assert_eq!(details_before.versions.len(), 2);
@@ -1696,8 +1714,8 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .expect("v0 FRI entry must remain");
-        assert_eq!(fri_after.index_version, 0);
-        let details_after = load_frag_reuse_index_details(&reopened, &fri_after)
+        assert_eq!(fri_after.metadata.index_version, 0);
+        let details_after = load_frag_reuse_index_details(&reopened, &fri_after.metadata)
             .await
             .unwrap();
         assert_eq!(details_after.versions.len(), 2);
@@ -1815,8 +1833,8 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .expect("v0 FRI entry must exist");
-        assert_eq!(fri_before.index_version, 0);
-        let details_before = load_frag_reuse_index_details(&dataset, &fri_before)
+        assert_eq!(fri_before.metadata.index_version, 0);
+        let details_before = load_frag_reuse_index_details(&dataset, &fri_before.metadata)
             .await
             .unwrap();
         assert_eq!(details_before.versions.len(), 2);
@@ -1847,8 +1865,8 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .expect("v2 must remain in v0 FRI");
-        assert_eq!(fri_mid.index_version, 0);
-        let details_mid = load_frag_reuse_index_details(&reopened, &fri_mid)
+        assert_eq!(fri_mid.metadata.index_version, 0);
+        let details_mid = load_frag_reuse_index_details(&reopened, &fri_mid.metadata)
             .await
             .unwrap();
         assert_eq!(details_mid.versions.len(), 1);
@@ -1961,7 +1979,8 @@ pub(crate) mod tests {
             .map(|mut idx| {
                 if idx.name == "i_idx" {
                     idx.dataset_version = fri_stamp + 1;
-                    idx.fragment_bitmap = Some(RoaringBitmap::from_iter([partial_old_frag]));
+                    idx.fragment_bitmap =
+                        Some((RoaringBitmap::from_iter([partial_old_frag])).into());
                 }
                 idx
             })
@@ -1992,7 +2011,7 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .expect("fragment reuse index must still exist");
-        let details_after = load_frag_reuse_index_details(&dataset, &fri_after)
+        let details_after = load_frag_reuse_index_details(&dataset, &fri_after.metadata)
             .await
             .unwrap();
         assert_eq!(details_after.versions.len(), 1);
@@ -2128,7 +2147,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn test_v0_remapped_listing_cached_per_snapshot() {
+    async fn test_v0_listing_preserves_direct_and_caches_derived_per_snapshot() {
         let test_dir = lance_core::utils::tempfile::TempStrDir::default();
         let mut dataset = lance_datagen::gen_batch()
             .col("i", lance_datagen::array::step::<Int32Type>())
@@ -2179,7 +2198,7 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(fri.index_version, 0);
+        assert_eq!(fri.metadata.index_version, 0);
         let raw_key = IndexMetadataKey {
             version: dataset.manifest.version,
             store_identity: &dataset.table_state.object_store.store_prefix,
@@ -2193,10 +2212,17 @@ pub(crate) mod tests {
 
         let first = dataset.load_indices().await.unwrap();
         let raw = dataset.index_cache.get_with_key(&raw_key).await.unwrap();
+        let first_scalar = first
+            .iter()
+            .find(|entry| entry.metadata.name == "scalar")
+            .unwrap();
+        assert_eq!(
+            first_scalar.metadata.fragment_bitmap,
+            scalar(&raw).fragment_bitmap
+        );
         assert_ne!(
-            scalar(&first).fragment_bitmap,
-            scalar(&raw).fragment_bitmap,
-            "the listing must be remapped"
+            first_scalar.derived_coverage.fragment_bitmap().as_ref(),
+            scalar(&raw).fragment_bitmap.as_deref()
         );
         assert!(Arc::ptr_eq(&first, &dataset.load_indices().await.unwrap()));
 
@@ -2208,8 +2234,7 @@ pub(crate) mod tests {
         let uncached = open(uncached_session).await.unwrap();
         assert_eq!(*first, *uncached.load_indices().await.unwrap());
 
-        // The runtime can cache the bitmap translation while the query
-        // listing still needs to retry vector-details inference.
+        // The query listing retries inference without changing stored coverage.
         let dataset = open(Arc::new(Session::default())).await.unwrap();
         let mut legacy = scalar(&raw);
         legacy.uuid = uuid::Uuid::new_v4();
@@ -2223,17 +2248,20 @@ pub(crate) mod tests {
             .await;
         let listing = dataset.load_indices().await.unwrap();
         assert_eq!(
-            scalar(&listing).fragment_bitmap,
-            scalar(&first).fragment_bitmap
-        );
-        let remapped = dataset
-            .index_cache
-            .get_with_key(&remapped_key)
-            .await
-            .unwrap();
-        assert_eq!(
-            scalar(&remapped).fragment_bitmap,
-            scalar(&first).fragment_bitmap
+            scalar(
+                &listing
+                    .iter()
+                    .map(|entry| entry.metadata.clone())
+                    .collect::<Vec<_>>()
+            )
+            .fragment_bitmap,
+            scalar(
+                &first
+                    .iter()
+                    .map(|entry| entry.metadata.clone())
+                    .collect::<Vec<_>>()
+            )
+            .fragment_bitmap
         );
         let query = dataset
             .index_cache
@@ -2293,9 +2321,10 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .expect("Fragment reuse index must be available");
-        let frag_reuse_details = load_frag_reuse_index_details(&dataset, &frag_reuse_index_meta)
-            .await
-            .unwrap();
+        let frag_reuse_details =
+            load_frag_reuse_index_details(&dataset, &frag_reuse_index_meta.metadata)
+                .await
+                .unwrap();
         assert_eq!(frag_reuse_details.versions.len(), 1);
 
         for col in ["i", "j"] {
@@ -2309,12 +2338,12 @@ pub(crate) mod tests {
         for col in ["i", "j"] {
             let index = indices
                 .iter()
-                .find(|idx| idx.name == format!("{col}_idx"))
+                .find(|idx| idx.metadata.name == format!("{col}_idx"))
                 .unwrap();
             assert!(
                 is_index_remap_caught_up(
                     &frag_reuse_details.versions[0],
-                    index,
+                    &index.metadata,
                     &reference_version_reaches(&frag_reuse_details.versions)[0],
                 )
                 .unwrap(),
@@ -2329,9 +2358,10 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .expect("Fragment reuse index must be available");
-        let frag_reuse_details = load_frag_reuse_index_details(&dataset, &frag_reuse_index_meta)
-            .await
-            .unwrap();
+        let frag_reuse_details =
+            load_frag_reuse_index_details(&dataset, &frag_reuse_index_meta.metadata)
+                .await
+                .unwrap();
         assert_eq!(frag_reuse_details.versions.len(), 0);
 
         // Data correctness, not just version bookkeeping: with the reuse index
@@ -2404,7 +2434,7 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .expect("Fragment reuse index must be available");
-        let num_versions = load_frag_reuse_index_details(&dataset, &frag_reuse_index_meta)
+        let num_versions = load_frag_reuse_index_details(&dataset, &frag_reuse_index_meta.metadata)
             .await
             .unwrap()
             .versions
@@ -2433,7 +2463,7 @@ pub(crate) mod tests {
             .unwrap()
             .expect("Fragment reuse index must be available");
         assert_eq!(
-            load_frag_reuse_index_details(&dataset, &frag_reuse_index_meta)
+            load_frag_reuse_index_details(&dataset, &frag_reuse_index_meta.metadata)
                 .await
                 .unwrap()
                 .versions
@@ -3200,9 +3230,9 @@ pub(crate) mod tests {
             for index in indices {
                 let group = groups.entry(index.name.as_str()).or_default();
                 if let Some(bitmap) = &index.fragment_bitmap {
-                    group.0 |= bitmap;
+                    group.0 |= &**bitmap;
                     if crate::index::segment::index_is_usable(index) {
-                        group.1 |= bitmap;
+                        group.1 |= &**bitmap;
                     }
                 }
             }
@@ -3627,7 +3657,7 @@ pub(crate) mod tests {
             let segments = stored_segments(&dataset, "i_idx").await;
             assert_eq!(segments.len(), 2, "{segments:?}");
             assert!(segments.iter().any(|segment| segment.fragment_bitmap
-                == Some(roaring::RoaringBitmap::from_iter([0u32, 1]))));
+                == Some((roaring::RoaringBitmap::from_iter([0u32, 1])).into())));
             let expected = vec![1, 3, 7, 101, 103];
             assert_eq!(sorted_values(&dataset).await, expected);
             for value in [0, 1, 2, 3, 4, 5, 6, 7, 100, 101, 102, 103] {
@@ -4052,8 +4082,8 @@ pub(crate) mod tests {
             let live = dataset.table_state.fragment_bitmap.as_ref();
             let mut covered = roaring::RoaringBitmap::new();
             for index in dataset.load_indices().await.unwrap().iter() {
-                if index.name == name
-                    && let Some(bitmap) = index.fragment_bitmap.as_ref()
+                if index.metadata.name == name
+                    && let Some(bitmap) = index.derived_coverage.fragment_bitmap().as_ref()
                 {
                     covered |= bitmap & live;
                 }
@@ -4626,14 +4656,15 @@ pub(crate) mod tests {
                 .cloned()
                 .unwrap();
             assert_eq!(listed.uuid, built.uuid);
+            assert_eq!(listed.fragment_bitmap, built.fragment_bitmap);
+            let entry = dataset.load_index_by_name("i_idx").await.unwrap().unwrap();
             assert!(
-                listed
-                    .fragment_bitmap
+                entry
+                    .derived_coverage
+                    .fragment_bitmap()
                     .as_ref()
                     .unwrap()
-                    .contains(destination),
-                "{:?}",
-                listed.fragment_bitmap
+                    .contains(destination)
             );
             assert!(listed.dataset_version < legacy_version);
 
@@ -4674,7 +4705,7 @@ pub(crate) mod tests {
             assert_eq!(records.legacy_versions[0].dataset_version, legacy_version);
             assert!(records.transitions.is_empty());
             assert_eq!(
-                trimmed.fragment_bitmap.as_ref().unwrap(),
+                trimmed.fragment_bitmap.as_deref().unwrap(),
                 &RoaringBitmap::from_iter([2u32, 3, destination]),
                 "the rebuilt bitmap names the legacy sources and destination"
             );
@@ -4808,7 +4839,7 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .expect("FRI must be in the manifest");
-        assert_eq!(frag_reuse_index.uuid, frag_reuse_index_meta.uuid);
+        assert_eq!(frag_reuse_index.uuid, frag_reuse_index_meta.metadata.uuid);
         assert_eq!(frag_reuse_index.details.versions.len(), 1);
         assert_false!(frag_reuse_index.is_empty());
 

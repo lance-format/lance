@@ -15,6 +15,7 @@ use lance_index::pb::VectorIndexDetails;
 use lance_index::{IndexDescription, IndexType};
 use prost::Message;
 use prost_types::Any;
+use roaring::RoaringBitmap;
 use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -23,11 +24,11 @@ use uuid::Uuid;
 /// `index_details = None`, without mutating the raw `IndexMetadata.index_details`
 /// field (so `Index.indexDetails()` continues to reflect whether protobuf details
 /// were stored in the manifest).
-pub(crate) fn resolve_missing_index_details(
+pub(crate) fn resolve_missing_index_details<'a>(
     dataset: &Dataset,
-    indexes: &[IndexMetadata],
+    indexes: impl Iterator<Item = &'a IndexMetadata> + Clone,
 ) -> HashMap<Uuid, Arc<Any>> {
-    if !indexes.iter().any(|idx| {
+    if !indexes.clone().any(|idx| {
         idx.index_details.is_none() && lance_index::infer_system_index_type(idx).is_none()
     }) {
         return HashMap::new();
@@ -107,6 +108,7 @@ pub(crate) fn index_description_to_java<'a>(
     env: &mut JNIEnv<'a>,
     include_metadata: bool,
     fallback_details: &HashMap<Uuid, Arc<Any>>,
+    derived_coverage: &HashMap<Uuid, &roaring::RoaringBitmap>,
 ) -> Result<JObject<'a>> {
     let field_ids = description
         .field_ids()
@@ -125,6 +127,7 @@ pub(crate) fn index_description_to_java<'a>(
                 env,
                 meta,
                 fallback_details.get(&meta.uuid).map(Arc::as_ref),
+                derived_coverage.get(&meta.uuid).copied(),
             )?;
             env.call_method(
                 &array_list,
@@ -202,7 +205,7 @@ pub(crate) fn index_description_to_java<'a>(
 
 impl IntoJava for &Arc<dyn IndexDescription> {
     fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
-        index_description_to_java(self, env, true, &HashMap::new())
+        index_description_to_java(self, env, true, &HashMap::new(), &HashMap::new())
     }
 }
 
@@ -212,7 +215,7 @@ pub(crate) struct IndexDescriptionSummary<'a>(pub &'a Arc<dyn IndexDescription>)
 
 impl IntoJava for &IndexDescriptionSummary<'_> {
     fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
-        index_description_to_java(self.0, env, false, &HashMap::new())
+        index_description_to_java(self.0, env, false, &HashMap::new(), &HashMap::new())
     }
 }
 
@@ -220,6 +223,7 @@ pub(crate) fn index_metadata_to_java<'a>(
     env: &mut JNIEnv<'a>,
     index_meta: &IndexMetadata,
     fallback_details: Option<&Any>,
+    derived_coverage: Option<&RoaringBitmap>,
 ) -> Result<JObject<'a>> {
     let uuid = index_meta.uuid.into_java(env)?;
 
@@ -232,6 +236,16 @@ pub(crate) fn index_metadata_to_java<'a>(
             let ids = bitmap
                 .iter()
                 .map(|id| u32_to_jint("fragments", id))
+                .collect::<Result<Vec<_>>>()?;
+            int_list(env, ids)?
+        }
+        None => JObject::null(),
+    };
+    let derived_fragments = match derived_coverage {
+        Some(bitmap) => {
+            let ids = bitmap
+                .iter()
+                .map(|id| u32_to_jint("derivedFragments", id))
                 .collect::<Result<Vec<_>>>()?;
             int_list(env, ids)?
         }
@@ -311,7 +325,7 @@ pub(crate) fn index_metadata_to_java<'a>(
     // Create Index object
     Ok(env.new_object(
         "org/lance/index/Index",
-        "(Ljava/util/UUID;Ljava/util/List;Ljava/util/List;Ljava/lang/String;JLjava/util/List;[BILjava/time/Instant;Ljava/lang/Integer;Ljava/lang/Long;Ljava/util/List;Lorg/lance/index/IndexType;Ljava/lang/Long;Ljava/util/Map;)V",
+        "(Ljava/util/UUID;Ljava/util/List;Ljava/util/List;Ljava/lang/String;JLjava/util/List;[BILjava/time/Instant;Ljava/lang/Integer;Ljava/lang/Long;Ljava/util/List;Lorg/lance/index/IndexType;Ljava/lang/Long;Ljava/util/Map;Ljava/util/List;)V",
         &[
             JValue::Object(&uuid),
             JValue::Object(&fields),
@@ -328,13 +342,14 @@ pub(crate) fn index_metadata_to_java<'a>(
             JValue::Object(&index_type),
             JValue::Object(&clustering_id),
             JValue::Object(&metadata),
+            JValue::Object(&derived_fragments),
         ],
     )?)
 }
 
 impl IntoJava for &IndexMetadata {
     fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
-        index_metadata_to_java(env, self, None)
+        index_metadata_to_java(env, self, None, None)
     }
 }
 

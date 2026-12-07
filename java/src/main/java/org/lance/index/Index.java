@@ -36,6 +36,7 @@ public class Index {
   private final String name;
   private final long datasetVersion;
   private final List<Integer> fragments;
+  private final List<Integer> derivedFragments;
   private final byte[] indexDetails;
   private final int indexVersion;
   private final Instant createdAt;
@@ -61,7 +62,9 @@ public class Index {
       List<IndexFile> files,
       IndexType indexType,
       Long clusteringId,
-      Map<String, String> metadata) {
+      Map<String, String> metadata,
+      List<Integer> derivedFragments) {
+    this.derivedFragments = derivedFragments;
     this.clusteringId = clusteringId;
     this.metadata =
         metadata == null
@@ -153,6 +156,18 @@ public class Index {
    */
   public Optional<List<Integer>> fragments() {
     return Optional.ofNullable(fragments);
+  }
+
+  /**
+   * Current fragment coverage after applying fragment reuse history and live fragments.
+   *
+   * <p>This is available on listed segments and must never be used to construct a segment to
+   * commit.
+   *
+   * @return the derived fragment IDs, or empty when unknown or the segment was constructed directly
+   */
+  public Optional<List<Integer>> getDerivedFragments() {
+    return Optional.ofNullable(derivedFragments);
   }
 
   /**
@@ -425,7 +440,8 @@ public class Index {
           files,
           indexType,
           clusteringId,
-          metadata);
+          metadata,
+          null);
     }
   }
 }
