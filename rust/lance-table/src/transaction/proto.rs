@@ -422,9 +422,9 @@ impl TryFrom<pb::Transaction> for Transaction {
                 // than being silently treated as a no-op. Do NOT make this lenient.
                 Operation::CompositeOperation(CompositeOperation::try_from(composite_operation)?)
             }
-            // prost drops unrecognized oneof fields, so an operation from a
-            // newer writer is indistinguishable from a missing one.
-            None => Operation::Unknown {},
+            // Preserve the envelope for transaction history until mixed updates
+            // can be applied. Prost drops oneof fields unknown to this build.
+            Some(pb::transaction::Operation::MixedUpdate(_)) | None => Operation::Unknown {},
         };
         Ok(Self {
             read_version: message.read_version,

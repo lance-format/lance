@@ -441,6 +441,56 @@ are rebaseable conflicts with Update:
 - Delete
 - Update
 
+### MixedUpdate
+
+A `MixedUpdate` moves matched rows out of some source fragments and updates
+columns in place in others. Both parts use the transaction's read version and
+publish in the same new table version. A writer that uses only one of these
+strategies emits an ordinary `Update`.
+
+`rewritten_rows` is a required `REWRITE_ROWS` update. It moves at least one
+live row by deleting it at its original address and supplying its replacement
+in a new fragment. Its column-update offset maps must be empty. Any inserts,
+deletes, inserted-key filter or MemWAL changes belong to this part.
+
+At least one `column_patches` entry is required. Each entry carries the
+post-image of a distinct source fragment whose id and row positions are
+preserved. Its id must not appear among the removed or updated fragments in
+`rewritten_rows`. Each patch lists the distinct physical fields it rewrites
+in `rewritten_field_ids`. On tables with stable row ids its bitmap must contain
+exactly the live physical offsets updated after evaluating conditions and
+resolving duplicates, even when all rows were updated. On other tables the
+writer omits the bitmap. Each patch must update at least one row and rewrite at
+least one field. Unmatched rows retain their values, including values supplied
+by overlays at the read version.
+
+The row-moving part follows the existing row-update rules for stable row ids,
+row versions and index coverage. In a patched fragment, row identities and
+positions stay fixed. Apply the changes to the current fragment. Preserve
+its deletion state, overlays on other fields, clustering and metadata. Retry
+if the patch cannot preserve concurrent changes. Tombstone the overlays
+superseded by the rewritten fields. Withdraw that fragment from each index
+whose key or covering field equals, contains, or is nested inside a rewritten
+field. Use its matched offsets
+when refreshing row-version metadata at the actual commit version. Either
+part's conflict prevents publication of the entire update. Check each part's
+compatibility with concurrent operations in commit order against the same
+snapshot. In particular, an overlay committed since the read version on a
+patched fragment and field requires recomputing the patch, even if its offsets
+are disjoint from the matched rows: the patch replaces the whole column. An
+overlay staged before the mixed update can still publish over its column patch
+because the row addresses are preserved. The row-moving part follows the
+ordinary row-update conflict rules.
+
+<details>
+<summary>MixedUpdate protobuf message</summary>
+
+```protobuf
+%%% proto.message.MixedUpdate %%%
+```
+
+</details>
+
 ### UpdateConfig
 
 Modifies table configuration, table metadata, schema metadata, or field metadata without changing data.
