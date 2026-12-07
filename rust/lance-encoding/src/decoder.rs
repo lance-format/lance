@@ -6247,6 +6247,59 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn bounded_fixed_size_list_of_structs_uses_child_row_counts() {
+        use crate::constants::COMPRESSION_META_KEY;
+        use arrow_array::{Array, FixedSizeListArray, StructArray};
+        use std::collections::HashMap;
+
+        const ROWS: usize = 96;
+        const LARGE: usize = 39;
+        const BUDGET: usize = 16 * 1024;
+        const DIM: usize = 3;
+        let captions = StringArray::from_iter_values((0..ROWS * DIM).map(|i| {
+            if i == LARGE * DIM + 2 {
+                "x".repeat(2 * BUDGET)
+            } else {
+                format!("caption {i}")
+            }
+        }));
+        let field = ArrowField::new("caption", DataType::Utf8, false).with_metadata(HashMap::from(
+            [(COMPRESSION_META_KEY.to_string(), "none".to_string())],
+        ));
+        let items = StructArray::new(vec![field].into(), vec![Arc::new(captions)], None);
+        let list = FixedSizeListArray::new(
+            Arc::new(ArrowField::new("item", items.data_type().clone(), false)),
+            DIM as i32,
+            Arc::new(items),
+            None,
+        );
+        let batch = RecordBatch::try_from_iter([("values", Arc::new(list) as ArrayRef)]).unwrap();
+        let encoded = encode_structural_batch(&batch, TestEncoding::StructuralU32).await;
+        let mut tasks = byte_bounded_tasks(
+            encoded,
+            RequestedRows::Ranges(vec![0..ROWS as u64]),
+            BUDGET as u64,
+        )
+        .await;
+        let mut start = 0;
+        let mut grouped = [false; 2];
+        while let Some(task) = tasks.next().await {
+            let rows = task.num_rows as usize;
+            let decoded = task.task.await.unwrap();
+            assert_eq!(decoded, batch.slice(start, rows));
+            if (start..start + rows).contains(&LARGE) {
+                assert_eq!(rows, 1);
+            } else {
+                assert!(decoded.column(0).get_buffer_memory_size() <= BUDGET);
+                grouped[usize::from(start > LARGE)] |= rows >= 4;
+            }
+            start += rows;
+        }
+        assert_eq!(start, ROWS);
+        assert_eq!(grouped, [true, true]);
+    }
+
     #[rstest::rstest]
     #[case::vectors(false, 16)]
     #[case::lists_of_vectors(true, 16)]
