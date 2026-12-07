@@ -147,9 +147,10 @@ restricted to field `F`, of every overlay whose `committed_version >
 index.dataset_version`. The exclusion is **field-aware**: an overlay that touches
 only unrelated columns does not exclude anything from the index on `F`.
 
-`F` here ranges over the union of the index's `fields`, `covering_fields`
-(see [Serving carried columns](../index/index.md#serving-carried-columns)), and
-[predicate](../index/index.md#index-predicates) `fields`.
+`F` here ranges over the index's
+[dependency set](../index/index.md#index-dependency-set): its `fields`, its `covering_fields`
+(see [Serving carried columns](../index/index.md#serving-carried-columns)), and the `fields`
+of its [predicate](../index/index.md#index-predicates) when it has one.
 An overlay updating a merely-carried column leaves the keyed value correct while
 making the carried value stale, so it must exclude those rows just the same. An
 overlay updating a predicate column can move rows into or out of the predicate,
@@ -198,8 +199,9 @@ file to open, and additional work to interleave values. Compaction bounds that c
 !!! warning "Folding an indexed field must update its index"
 
     An overlay→base fold removes the overlay, which removes the exclusion signal
-    that kept an index correct. Folding an overlay that covers an indexed field
-    `F` is therefore equivalent to a column rewrite of `F` and must, in the same
+    that kept an index correct. Folding an overlay that covers a field `F` in an
+    index's [dependency set](../index/index.md#index-dependency-set)
+    is therefore equivalent to a column rewrite of `F` and must, in the same
     commit, either rebuild the index to a `dataset_version` at least the folded
     overlay's `committed_version`, or remove the fragment from the index's
     coverage so the rows fall to the flat path. Otherwise the index would serve

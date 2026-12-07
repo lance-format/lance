@@ -852,9 +852,9 @@ pub struct AddIndexSegment {
     pub fields: ::prost::alloc::vec::Vec<FieldRef>,
     ///
     /// Field ids whose values the segment carries but is not necessarily keyed
-    /// on. Independent of `fields` rather than a subset of it, and the segment's
-    /// dependency set is the union of the two. Empty for a segment that carries
-    /// no extra column.
+    /// on. Independent of `fields` rather than a subset of it, and both belong
+    /// to the segment's dependency set. Empty for a segment that carries no
+    /// extra column.
     ///
     /// An id may appear in both lists, meaning a column the segment is keyed on
     /// *and* carries values for. That form requires the manifest to declare

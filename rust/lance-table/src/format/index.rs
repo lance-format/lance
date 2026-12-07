@@ -511,6 +511,13 @@ impl IndexMetadata {
     /// columns lists the carried ones in `covering_fields` alone, so a
     /// dependency check that reads `fields` would miss them.
     ///
+    /// The format's index dependency set also includes the `fields` of a
+    /// segment's predicate (`IndexMetadata.predicate` in `protos/table.proto`).
+    /// This type carries no predicate, and this build refuses to read or write
+    /// a table that sets
+    /// [`FLAG_INDEX_PREDICATES`](crate::feature_flags::FLAG_INDEX_PREDICATES).
+    /// The implementation that reads predicates must add their fields here.
+    ///
     /// ```
     /// use lance_table::format::IndexMetadata;
     ///

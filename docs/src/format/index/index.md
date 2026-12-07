@@ -112,10 +112,14 @@ An engine may answer a query from a segment with a predicate only when every row
 query's filter also satisfies the predicate, and the filter applies before any step that keeps a limited
 number of rows, such as a vector search's top `k`. A query without a filter never uses such a segment.
 
-The predicate's `fields` are dependencies of the index, alongside `fields` and `covering_fields`: an
-in-place update or overlay that writes one of them invalidates the covered fragment, because it can move
-rows into or out of the predicate. A writer that derives a segment from an existing one, for example by
-remapping, merging, or adding a delta segment, must carry the predicate forward unchanged.
+The predicate's `fields` belong to the segment's [dependency set](#index-dependency-set), because a write
+to one of them can move rows into or out of the predicate. When an update changes `rejected` from `false`
+to `true`, the row can now pass the predicate, but the segment does not hold it. An in-place update that
+writes a predicate field therefore removes the fragment from the segment's `fragment_bitmap`, and an
+overlay that writes one excludes the rows it covers (see
+[Handling deleted and invalidated rows](#handling-deleted-and-invalidated-rows)). A writer that derives a
+segment from an existing one, for example by remapping, merging, or adding a delta segment, must carry
+the predicate forward unchanged.
 
 Writers must set `FLAG_INDEX_PREDICATES` (`1 << 24`) in both `reader_feature_flags` and
 `writer_feature_flags` whenever any index in the manifest has a predicate, and clear it once none does.
@@ -162,10 +166,17 @@ Index segments are created and updated through a transactional process:
    in its `IndexSection`. This is done atomically using the same transaction mechanism
    as data writes.
 
+### Index dependency set
+
+The **dependency set** of an index segment is the union of its `fields`, its `covering_fields`, and the
+`fields` of its [predicate](#index-predicates) when it has one. The set is the same under both
+[covering-field contracts](#covering-field-contracts). A write to a field in the set can change a key, a
+carried value, or whether a row passes the predicate.
+
 When updating a column in place (without deleting the row), the engine must remove the
-affected fragment IDs from the `fragment_bitmap` field of any index segment whose `fields`,
-`covering_fields`, or `predicate.fields` include that column. This marks those fragments as needing
-re-indexing without invalidating the entire segment and prevents invalid data from being read from the
+affected fragment IDs from the `fragment_bitmap` field of any index segment whose dependency set
+includes that column. This marks those fragments as needing re-indexing
+without invalidating the entire segment and prevents invalid data from being read from the
 index.
 
 ## Index Compatibility
@@ -190,7 +201,8 @@ A manifest that uses independent key and covering declarations must set
 `FLAG_COVERED_INDEX_METADATA` and `FLAG_INDEPENDENT_COVERING_FIELDS` in both its reader
 and writer feature flags. In this contract, `fields` contains only the key fields and
 `covering_fields` separately contains the carried fields. The lists have no positional
-relationship and may overlap. The index dependency set is their union.
+relationship and may overlap. Both lists belong to the
+[index dependency set](#index-dependency-set).
 
 For backwards compatibility, a manifest with `FLAG_COVERED_INDEX_METADATA` but without
 `FLAG_INDEPENDENT_COVERING_FIELDS` uses the legacy contract: the carried columns form the
@@ -382,8 +394,8 @@ There are four situations to consider:
 3. **A fragment has had one of the index's columns updated in place.** This cannot be detected
    just by examining metadata. To prevent reading invalid data, the engine should filter out any
    row addresses that are not in the index's current `fragment_bitmap`.
-   The column need not be one the index is keyed on: every column in the union of `fields`,
-   `covering_fields`, and `predicate.fields` counts. A carried column can be updated while the
+   The column need not be one the index is keyed on: every column in the index's
+   [dependency set](#index-dependency-set) counts. A carried column can be updated while the
    keyed column is untouched, and a segment left covering that fragment would answer from an
    obsolete carried value. An update to a predicate column can move rows into or out of the
    predicate, so a segment left covering that fragment would hold the wrong rows.
@@ -394,8 +406,8 @@ There are four situations to consider:
    so its covered rows must be excluded from index results. Excluded rows are re-evaluated
    against their current (overlaid) values on the flat path — dropping them without
    re-evaluation would silently lose rows that match under the new value. Exclusion is
-   field-aware: only overlays covering a column in the union of the index's `fields`,
-   `covering_fields`, and `predicate.fields` matter. Restricting this to the keyed columns would
+   field-aware: only overlays covering a column in the index's
+   [dependency set](#index-dependency-set) matter. Restricting this to the keyed columns would
    leave a fragment covered after an overlay updated a carried or predicate one, and the index
    would then serve a stale carried value or the wrong rows.
    You may exclude just the affected rows or the whole fragment; the latter is simpler and
@@ -434,8 +446,8 @@ logical identifier that remains constant even when rows are moved during compact
 **Benefits:**
 
 - No remapping needed after compaction
-- Updates only invalidate the index if data in the union of its `fields`,
-  `covering_fields`, and `predicate.fields` changes
+- Updates only invalidate the index if data in its
+  [dependency set](#index-dependency-set) changes
 
 **Tradeoffs:**
 
