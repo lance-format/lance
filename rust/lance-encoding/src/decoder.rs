@@ -2651,7 +2651,7 @@ impl StructuralBatchDecodeStream {
             .rev()
             .find_map(|(candidate, bytes)| {
                 let rows = u64::from(candidate).min(available_rows);
-                // Skip all-null pages. Leave room for offset and validity buffers
+                // Require a payload estimate. Leave room for offset and validity buffers
                 // and for the allocation used to combine decoded page slices.
                 let fits = bytes > rows.div_ceil(8)
                     && bytes <= I32_OFFSET_BYTE_BUDGET
@@ -6301,37 +6301,44 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::long_values(false, 64 * 1024, vec![128; 4])]
+    #[case::all_null(true, 64 * 1024, vec![512])]
+    // 256 rows exceed this budget, so planning selects 64 until the last
+    // candidate is capped to the remaining 128 rows, which fit.
+    #[case::all_null_small_budget(true, 2 * 1024, vec![64, 64, 64, 64, 64, 64, 128])]
     #[tokio::test]
-    async fn test_byte_sized_batches_preserves_utf8_fallback_before_feedback() {
-        let long_value = "x".repeat(400);
-        let inputs = [
-            StringArray::from_iter_values((0..512).map(|_| long_value.as_str())),
-            StringArray::new_null(512),
-        ];
-        let target_bytes = 64 * 1024;
-        for values in inputs {
-            let input =
-                RecordBatch::try_from_iter([("text", Arc::new(values) as ArrayRef)]).unwrap();
-            let tasks = byte_limited_decode_tasks(&input, 8192, Some(target_bytes))
-                .await
-                .collect::<Vec<_>>()
-                .await;
-            // Drain all tasks before polling any decode future, so no feedback is visible.
-            assert_eq!(tasks.len(), 4);
-            for task in &tasks {
-                assert_eq!(task.num_rows, 128);
-            }
-            let batches = futures::future::try_join_all(tasks.into_iter().map(|task| task.task))
-                .await
-                .unwrap();
-            assert!(
-                batches
-                    .iter()
-                    .all(|batch| batch.column(0).get_buffer_memory_size() <= target_bytes as usize)
-            );
-            let output = arrow_select::concat::concat_batches(&input.schema(), &batches).unwrap();
-            assert_eq!(output, input);
-        }
+    async fn test_byte_sized_batches_utf8_before_feedback(
+        #[case] is_all_null: bool,
+        #[case] target_bytes: u64,
+        #[case] expected_batch_rows: Vec<u32>,
+    ) {
+        let values = if is_all_null {
+            StringArray::new_null(512)
+        } else {
+            let long_value = "x".repeat(400);
+            StringArray::from_iter_values((0..512).map(|_| long_value.as_str()))
+        };
+        let input = RecordBatch::try_from_iter([("text", Arc::new(values) as ArrayRef)]).unwrap();
+        let tasks = byte_limited_decode_tasks(&input, 8192, Some(target_bytes))
+            .await
+            .collect::<Vec<_>>()
+            .await;
+        // Drain all tasks before polling any decode future, so no feedback is visible.
+        assert_eq!(
+            tasks.iter().map(|task| task.num_rows).collect::<Vec<_>>(),
+            expected_batch_rows
+        );
+        let batches = futures::future::try_join_all(tasks.into_iter().map(|task| task.task))
+            .await
+            .unwrap();
+        assert!(
+            batches
+                .iter()
+                .all(|batch| batch.column(0).get_buffer_memory_size() <= target_bytes as usize)
+        );
+        let output = arrow_select::concat::concat_batches(&input.schema(), &batches).unwrap();
+        assert_eq!(output, input);
     }
 
     #[tokio::test]

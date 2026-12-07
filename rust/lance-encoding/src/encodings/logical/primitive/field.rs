@@ -1959,6 +1959,11 @@ impl StructuralPrimitiveFieldDecoder {
     fn decoded_bytes_for_rows(&self, rows: u64) -> lance_core::Result<u64> {
         let mut remaining = rows;
         let mut total = 0u64;
+        let offset_width = match self.field.data_type() {
+            DataType::Utf8 | DataType::Binary => Some(4),
+            DataType::LargeUtf8 | DataType::LargeBinary => Some(8),
+            _ => None,
+        };
         for (page_num, page) in self.page_decoders.iter().enumerate() {
             if remaining == 0 {
                 break;
@@ -1969,11 +1974,22 @@ impl StructuralPrimitiveFieldDecoder {
                 page.num_rows()
             };
             let take = available.min(remaining);
-            let page_bytes = match self.field.data_type() {
-                DataType::Utf8 | DataType::LargeUtf8 | DataType::Binary | DataType::LargeBinary => {
-                    page.decoded_expanded_bytes(take)?
-                }
-                _ => page.decoded_bytes(take)?,
+            let page_bytes = if let Some(offset_width) = offset_width {
+                let page_bytes = page.decoded_expanded_bytes(take)?;
+                let offset_bytes = take
+                    .checked_add(1)
+                    .and_then(|offsets| offsets.checked_mul(offset_width))
+                    .ok_or_else(|| {
+                        Error::not_supported(format!(
+                            "Variable-width offsets overflowed u64 for {take} rows of {:?}",
+                            self.field.data_type()
+                        ))
+                    })?;
+                // All-null pages have no stored values, but Arrow still
+                // materializes offsets. Other page estimates include them.
+                page_bytes.max(offset_bytes)
+            } else {
+                page.decoded_bytes(take)?
             };
             total = total.checked_add(page_bytes).ok_or_else(|| {
                 lance_core::Error::not_supported(
@@ -2871,6 +2887,36 @@ mod tests {
                 "expected error to contain {expected:?}, got: {message}"
             );
         }
+    }
+
+    #[rstest::rstest]
+    #[case::offset_count(DataType::Utf8, u64::MAX)]
+    #[case::offset_bytes(DataType::Utf8, u64::MAX / 4)]
+    #[case::large_offset_count(DataType::LargeBinary, u64::MAX)]
+    #[case::large_offset_bytes(DataType::LargeBinary, u64::MAX / 8)]
+    #[tokio::test]
+    async fn test_decoded_bytes_all_null_offset_overflow(
+        #[case] data_type: DataType,
+        #[case] num_rows: u64,
+    ) {
+        let field = Arc::new(ArrowField::new("value", data_type, true));
+        let mut decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        let io: Arc<dyn crate::EncodingsIo> = Arc::new(SimulatedScheduler::new(Bytes::new()));
+        let page = SimpleAllNullScheduler::default()
+            .schedule_ranges(&[0..num_rows], &io)
+            .unwrap()
+            .pop()
+            .unwrap()
+            .decoder_fut
+            .await
+            .unwrap();
+        decoder.page_decoders.push_back(page);
+        let err = decoder.decoded_bytes(num_rows).unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }));
+        assert!(
+            err.to_string()
+                .contains("Variable-width offsets overflowed u64")
+        );
     }
 
     #[test]

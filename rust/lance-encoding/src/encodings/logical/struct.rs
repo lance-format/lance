@@ -2086,6 +2086,99 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case::utf8(DataType::Utf8)]
+    #[case::binary(DataType::Binary)]
+    #[case::large_utf8(DataType::LargeUtf8)]
+    #[case::large_binary(DataType::LargeBinary)]
+    #[tokio::test]
+    async fn test_plan_decoded_bytes_all_null_variable(
+        #[case] value_type: DataType,
+        #[values(false, true)] is_fsl: bool,
+        #[values(false, true)] has_nullable_parent: bool,
+        #[values(TestEncoding::StructuralU32, TestEncoding::StructuralSparse)]
+        encoding: TestEncoding,
+    ) {
+        let mut field = list_estimate_field("value", value_type.clone(), true);
+        let mut array = arrow_array::new_null_array(&value_type, if is_fsl { 384 } else { 128 });
+        if is_fsl {
+            let fields = Fields::from(vec![field]);
+            let items = StructArray::new(fields.clone(), vec![array], None);
+            array = Arc::new(FixedSizeListArray::new(
+                Arc::new(Field::new("item", DataType::Struct(fields), false)),
+                3,
+                Arc::new(items),
+                None,
+            ));
+            field = Field::new("lists", array.data_type().clone(), false);
+        }
+        if has_nullable_parent {
+            let fields = Fields::from(vec![field]);
+            array = Arc::new(StructArray::new(
+                fields.clone(),
+                vec![array],
+                Some(NullBuffer::from_iter((0..128).map(|i| i % 3 != 0))),
+            ));
+            field = Field::new("parent", DataType::Struct(fields), true);
+        }
+        let schema = Arc::new(ArrowSchema::new(vec![field.clone()]));
+        let all_null = RecordBatch::try_new(schema.clone(), vec![array]).unwrap();
+        let populated = RecordBatch::try_new(
+            schema.clone(),
+            vec![list_estimate_array(&field, 128, false)],
+        )
+        .unwrap();
+        let mut decoder =
+            StructuralStructDecoder::new(schema.fields.clone(), true, true, false).unwrap();
+        // Keep all-null and populated pages separate so their offset bounds
+        // must be combined when a later drain crosses the page boundary.
+        let batches = [all_null.clone(), populated, all_null];
+        for batch in &batches {
+            let encoded = encode_batch(
+                batch,
+                Arc::new(Schema::try_from(schema.as_ref()).unwrap()),
+                test_encoding_strategy(encoding).as_ref(),
+                &EncodingOptions::default(),
+            )
+            .await
+            .unwrap();
+            load_struct_pages(&mut decoder, &encoded, &[0..128]).await;
+        }
+        let expected = arrow_select::concat::concat_batches(&schema, &batches).unwrap();
+        if is_fsl && encoding == TestEncoding::StructuralSparse {
+            // Sparse FSL pages require a separate row mapping. The offset
+            // bound must preserve their existing unsupported-planning error.
+            for err in [
+                decoder.decoded_bytes(128).unwrap_err(),
+                decoder.plan_decoded_bytes(128).unwrap_err(),
+            ] {
+                assert!(matches!(err, lance_core::Error::NotSupported { .. }));
+                assert!(err.to_string().contains("row-preserving validity layers"));
+            }
+            let decoded = decoder.drain(384).unwrap().decode().unwrap();
+            assert_eq!(RecordBatch::from(decoded.array.as_struct()), expected);
+            return;
+        }
+        let mut start = 0;
+        for count in [128, 1, 4, 16, 128, 1, 4, 16, 86] {
+            assert_eq!(decoder.decoded_bytes(0).unwrap(), 0);
+            let planned = decoder.decoded_bytes(count).unwrap();
+            assert_eq!(decoder.decoded_bytes(count).unwrap(), planned);
+            let candidates = decoder.plan_decoded_bytes(count).unwrap();
+            let decoded = decoder.drain(count).unwrap().decode().unwrap();
+            assert_eq!(
+                RecordBatch::from(decoded.array.as_struct()),
+                expected.slice(start, count as usize)
+            );
+            let actual = logical_buffer_bytes(&decoded.array.to_data());
+            assert!(planned >= actual, "planned {planned}, actual {actual}");
+            assert!(candidates[7] >= actual);
+            start += count as usize;
+        }
+        assert_eq!(start, expected.num_rows());
+        assert_eq!(decoder.decoded_bytes(0).unwrap(), 0);
+    }
+
+    #[rstest::rstest]
     #[tokio::test]
     async fn test_plan_decoded_bytes_fsl_masked_nulls(
         #[values(TestEncoding::StructuralU32, TestEncoding::StructuralSparse)]
