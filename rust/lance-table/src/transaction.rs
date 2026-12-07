@@ -32,6 +32,7 @@ pub mod action;
 mod builder;
 mod conflicts;
 mod index_maintenance;
+mod lower_update;
 mod manifest_build;
 mod operation;
 mod prepare;
@@ -44,6 +45,7 @@ mod validate;
 pub(crate) mod test_support;
 
 pub use builder::{Transaction, TransactionBuilder};
+pub use lower_update::{UpdateActions, lower_update};
 pub use manifest_build::RANGE_SEGMENTS_CONFIG_KEY;
 pub use operation::{
     DataOverlayGroup, DataReplacementGroup, Operation, RewriteGroup, RewrittenIndex,

@@ -1848,6 +1848,13 @@ pub struct MemWalIndexDetails {
     /// the index they build on carries another one, or none.
     #[prost(string, tag = "13")]
     pub dir_id: ::prost::alloc::string::String,
+    /// Base fragments a MemWAL compaction wrote, each with the SSTable range its
+    /// rows came from. A reader may skip such a fragment only while the MemWAL
+    /// proves it still serves that exact range; any fragment without an entry is
+    /// read as usual. Entries are dropped once every index covers their fragments
+    /// or none of them is live.
+    #[prost(message, repeated, tag = "14")]
+    pub fragment_provenance: ::prost::alloc::vec::Vec<MemWalFragmentProvenance>,
 }
 impl ::prost::Name for MemWalIndexDetails {
     const NAME: &'static str = "MemWalIndexDetails";
@@ -1857,6 +1864,34 @@ impl ::prost::Name for MemWalIndexDetails {
     }
     fn type_url() -> ::prost::alloc::string::String {
         "/lance.table.MemWalIndexDetails".into()
+    }
+}
+/// The SSTable range one compaction commit folded into `fragment_ids`.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MemWalFragmentProvenance {
+    #[prost(message, optional, tag = "1")]
+    pub shard_id: ::core::option::Option<Uuid>,
+    /// Oldest generation in the source range, and its SSTable directory name
+    /// (`{random_hash}_gen_{generation}`), which pins one MemWAL incarnation.
+    #[prost(uint64, tag = "2")]
+    pub min_generation: u64,
+    #[prost(string, tag = "3")]
+    pub min_sstable_path: ::prost::alloc::string::String,
+    /// Newest generation in the source range.
+    #[prost(uint64, tag = "4")]
+    pub max_generation: u64,
+    /// Fragments the commit created, every row of which came from the range.
+    #[prost(uint32, repeated, tag = "5")]
+    pub fragment_ids: ::prost::alloc::vec::Vec<u32>,
+}
+impl ::prost::Name for MemWalFragmentProvenance {
+    const NAME: &'static str = "MemWalFragmentProvenance";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.MemWalFragmentProvenance".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.MemWalFragmentProvenance".into()
     }
 }
 /// Sharding spec definition.
