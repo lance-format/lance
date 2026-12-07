@@ -456,7 +456,10 @@ pub(super) async fn train_quantizer<S: IvfSubIndex + 'static, Q: Quantization + 
     // the sample scan, normalization, finite filter and residuals. Same idea as `train_ivf`
     // with supplied centroids. `Q::build` still validates the artifact against the column's
     // dimension and value type, so give it the empty `FixedSizeList` that a zero-row sample
-    // returns, which is also the shape a multivector column's sample has.
+    // returns, which is also the shape a multivector column's sample has. Run that empty
+    // sample through the same type-changing steps as the training path below (cosine
+    // normalization, then the float conversion residuals apply to `Int8` data) so `Q::build`
+    // validates against the type it would have seen there, and rejects the same columns.
     if let Some(quantizer_params) = options.quantizer_params.as_ref()
         && quantizer_params.is_precomputed()
     {
@@ -468,6 +471,19 @@ pub(super) async fn train_quantizer<S: IvfSubIndex + 'static, Q: Quantization + 
             options.fragment_filter.as_deref(),
         )
         .await?;
+        // Mirrors the training path only: `normalize_fsl_owned` is float-only, so `Int8` +
+        // Cosine is rejected here exactly as it is there. This is parity, not a restriction
+        // of this fast path; if normalization learns `Int8`, this step follows.
+        let empty_sample = if options.distance_type == DistanceType::Cosine {
+            lance_linalg::kernels::normalize_fsl_owned(empty_sample)?
+        } else {
+            empty_sample
+        };
+        let empty_sample = if Q::use_residual(options.distance_type) {
+            empty_sample.convert_to_floating_point()?
+        } else {
+            empty_sample
+        };
         return Q::build(&empty_sample, DistanceType::L2, quantizer_params);
     }
 
