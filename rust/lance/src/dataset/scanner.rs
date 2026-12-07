@@ -215,6 +215,7 @@ pub struct FilterPlan {
     refine_query_filter: bool,
     // Expr filter plan
     expr_filter_plan: ExprFilterPlan,
+    post_materialization_expr: Option<Expr>,
 }
 
 impl FilterPlan {
@@ -223,7 +224,17 @@ impl FilterPlan {
             query_filter,
             refine_query_filter: false,
             expr_filter_plan,
+            post_materialization_expr: None,
         }
+    }
+
+    pub fn with_post_materialization(mut self, expr: Option<Expr>) -> Self {
+        self.post_materialization_expr = expr;
+        self
+    }
+
+    pub fn post_materialization_expr(&self) -> Option<&Expr> {
+        self.post_materialization_expr.as_ref()
     }
 
     pub fn disable_refine(&mut self) {
@@ -314,6 +325,15 @@ impl FilterPlan {
                     LanceFilterExec::try_new_with_session(refine_expr.clone(), plan, session)?
                 }
                 None => LanceFilterExec::try_new(refine_expr.clone(), plan)?,
+            });
+        }
+
+        if let Some(post_expr) = &self.post_materialization_expr {
+            plan = Arc::new(match session {
+                Some(session) => {
+                    LanceFilterExec::try_new_with_session(post_expr.clone(), plan, session)?
+                }
+                None => LanceFilterExec::try_new(post_expr.clone(), plan)?,
             });
         }
 
@@ -1359,7 +1379,7 @@ mod tests {
             let mut scanner = dataset.scan();
             scanner.with_row_id();
             let read = scanner
-                .filtered_read_source(&mut filter_plan, None)
+                .filtered_read_source(&mut filter_plan, false, None)
                 .await
                 .unwrap();
             let scan_plan = datafusion::physical_plan::displayable(read.plan.as_ref())
