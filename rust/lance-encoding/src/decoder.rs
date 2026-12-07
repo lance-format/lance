@@ -4877,9 +4877,23 @@ pub trait StructuralFieldDecoder: std::fmt::Debug + Send {
     /// the uncompressed data.  In cases where this is not possible they should return
     /// a worst-case estimate.
     ///
-    /// The default implementation simply returns a "not supported" error though this
-    /// will hopefully be removed once implementation is complete.
-    fn plan_decoded_bytes(&self, _rows_remaining: u64) -> Result<[u64; 8]> {
+    /// Uses [`Self::decoded_bytes`] so nested decoders can request counts outside
+    /// the candidate set, such as three child rows for one fixed-size list.
+    fn plan_decoded_bytes(&self, rows_remaining: u64) -> Result<[u64; 8]> {
+        let mut estimates = [0; 8];
+        for (bytes, candidate) in estimates.iter_mut().zip(CANDIDATE_BATCH_SIZES) {
+            *bytes = self.decoded_bytes(u64::from(candidate).min(rows_remaining))?;
+        }
+        Ok(estimates)
+    }
+
+    /// Returns an exact size or conservative bound for the next `num_rows`
+    /// rows, including validity, without consuming rows. Counts are not limited
+    /// to [`CANDIDATE_BATCH_SIZES`]; for example, a fixed-size list of dimension
+    /// three requests twelve child rows when planning four parent rows.
+    /// Schema-based fixed-width estimates cover logical buffer sizes; slices
+    /// can retain larger backing allocations.
+    fn decoded_bytes(&self, _num_rows: u64) -> Result<u64> {
         Err(Error::not_supported(
             "decoded_bytes is not implemented for this field decoder".to_string(),
         ))

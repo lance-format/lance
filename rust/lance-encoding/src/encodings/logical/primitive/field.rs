@@ -1910,18 +1910,24 @@ impl StructuralDecodeArrayTask for StructuralCompositeDecodeArrayTask {
 ///
 /// Only `FixedSizeList` types have nested children that contribute additional
 /// bitmaps; all other fixed-width leaf types return 0.
-fn fsl_child_bitmap_bytes(data_type: &arrow_schema::DataType, rows: u64) -> u64 {
+fn fsl_child_bitmap_bytes(data_type: &DataType, rows: u64) -> Result<u64> {
     match data_type {
-        arrow_schema::DataType::FixedSizeList(child_field, dimension) => {
-            let child_rows = rows * *dimension as u64;
+        DataType::FixedSizeList(child_field, dimension) => {
+            let dimension = u64::try_from(*dimension).map_err(|_| {
+                Error::not_supported(format!("Invalid FixedSizeList dimension {dimension}"))
+            })?;
+            let child_rows = rows.checked_mul(dimension).ok_or_else(|| {
+                Error::not_supported("FixedSizeList child bitmap row count overflowed u64")
+            })?;
             let own = if child_field.is_nullable() {
                 child_rows.div_ceil(8)
             } else {
                 0
             };
-            own + fsl_child_bitmap_bytes(child_field.data_type(), child_rows)
+            own.checked_add(fsl_child_bitmap_bytes(child_field.data_type(), child_rows)?)
+                .ok_or_else(|| Error::not_supported("FixedSizeList child bitmaps overflowed u64"))
         }
-        _ => 0,
+        _ => Ok(0),
     }
 }
 
@@ -2118,61 +2124,40 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
         Ok(estimate)
     }
 
-    fn plan_decoded_bytes(&self, rows_remaining: u64) -> lance_core::Result<[u64; 8]> {
-        use crate::decoder::CANDIDATE_BATCH_SIZES;
+    fn decoded_bytes(&self, num_rows: u64) -> Result<u64> {
         let data_type = self.field.data_type();
         // Struct encoding pushes parent nulls into children without changing
         // their schema, so a non-nullable field can still restore a bitmap.
         let is_nullable = self.field.is_nullable() || self.has_nullable_ancestor;
 
-        // Fixed-width: exact from type metadata, no page inspection needed.
-        if let Some(byte_width) = data_type.byte_width_opt() {
-            let mut out = [0u64; 8];
-            for (i, &c) in CANDIDATE_BATCH_SIZES.iter().enumerate() {
-                let rows = (c as u64).min(rows_remaining);
-                out[i] = rows * byte_width as u64;
-                if is_nullable {
-                    out[i] += rows.div_ceil(8);
-                }
-                out[i] += fsl_child_bitmap_bytes(data_type, rows);
-            }
-            return Ok(out);
-        }
-
-        // Boolean: bit-packed, 1 bit per value.
-        if matches!(data_type, DataType::Boolean) {
-            let mut out = [0u64; 8];
-            for (i, &c) in CANDIDATE_BATCH_SIZES.iter().enumerate() {
-                let rows = (c as u64).min(rows_remaining);
-                out[i] = rows.div_ceil(8);
-                if is_nullable {
-                    out[i] += rows.div_ceil(8);
-                }
-            }
-            return Ok(out);
-        }
-
-        // Null type: no data bytes.
-        if matches!(data_type, DataType::Null) {
-            return Ok([0u64; 8]);
-        }
-
-        // Variable-width: walk page decoders for exact counts or conservative bounds.
-        let mut out = [0u64; 8];
-        for (i, &c) in CANDIDATE_BATCH_SIZES.iter().enumerate() {
-            let rows = (c as u64).min(rows_remaining);
-            out[i] = self.decoded_bytes_for_rows(rows)?;
-            if is_nullable {
-                let validity_bytes = rows.div_ceil(8);
-                out[i] = out[i].checked_add(validity_bytes).ok_or_else(|| {
+        let mut bytes = if let Some(byte_width) = data_type.byte_width_opt() {
+            let child_bitmaps = fsl_child_bitmap_bytes(data_type, num_rows)?;
+            num_rows
+                .checked_mul(byte_width as u64)
+                .and_then(|bytes| bytes.checked_add(child_bitmaps))
+                .ok_or_else(|| {
                     Error::not_supported(format!(
-                        "plan_decoded_bytes: {} data bytes plus {validity_bytes} validity bytes overflowed u64 for field '{}'",
-                        out[i], self.field.name()
+                        "Fixed-width byte count overflowed u64 for {num_rows} rows of {:?}",
+                        data_type
                     ))
-                })?;
-            }
+                })?
+        } else if matches!(data_type, DataType::Boolean) {
+            num_rows.div_ceil(8)
+        } else if matches!(data_type, DataType::Null) {
+            return Ok(0);
+        } else {
+            self.decoded_bytes_for_rows(num_rows)?
+        };
+        if is_nullable {
+            let validity_bytes = num_rows.div_ceil(8);
+            bytes = bytes.checked_add(validity_bytes).ok_or_else(|| {
+                Error::not_supported(format!(
+                    "plan_decoded_bytes: {bytes} data bytes plus {validity_bytes} validity bytes overflowed u64 for field '{}'",
+                    self.field.name()
+                ))
+            })?;
         }
-        Ok(out)
+        Ok(bytes)
     }
 }
 
