@@ -4748,6 +4748,20 @@ pub trait DecodePageTask: Send + std::fmt::Debug {
     }
 }
 
+/// A conservative decoded-size bound for rows containing repeated values.
+///
+/// Unlike a leaf value count, `max_items` also counts empty/null list markers.
+/// It bounds the array length at every enclosing List/Struct layer in the same
+/// row domain. For example, `[[], [1, 2]]` needs two outer offsets plus the final
+/// offset even though the first list contains no leaf values.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RepeatedSizeEstimate {
+    /// Decoded data and structural buffers accounted for by this decoder.
+    pub bytes: u64,
+    /// Upper bound on item counts, including enclosing list and Struct layers.
+    pub max_items: u64,
+}
+
 pub trait StructuralPageDecoder: std::fmt::Debug + Send {
     /// Number of stored dictionary values, if this decoder preserves dictionary encoding.
     fn dictionary_len(&self) -> Option<u64> {
@@ -4780,6 +4794,24 @@ pub trait StructuralPageDecoder: std::fmt::Debug + Send {
             ));
         }
         self.decoded_bytes(num_rows)
+    }
+
+    /// Bounds the next `num_rows` parent rows without consuming them.
+    ///
+    /// Includes decoded values and variable-width offsets. Field decoders add
+    /// validity and enclosing List/Struct buffers using `max_items`. Whole
+    /// boundary chunks may be counted; for example, selecting one list can
+    /// retain the chunk containing its unselected neighbors.
+    /// `bits_per_value` supplies the fixed-width output size from the schema,
+    /// including one bit for Boolean; variable-width fields pass `None`.
+    fn decoded_repeated_bytes(
+        &self,
+        _num_rows: u64,
+        _bits_per_value: Option<u64>,
+    ) -> Result<RepeatedSizeEstimate> {
+        Err(Error::not_supported(
+            "Repeated byte planning is unavailable for this page decoder",
+        ))
     }
 }
 
@@ -4850,6 +4882,18 @@ pub trait StructuralFieldDecoder: std::fmt::Debug + Send {
     fn plan_decoded_bytes(&self, _rows_remaining: u64) -> Result<[u64; 8]> {
         Err(Error::not_supported(
             "decoded_bytes is not implemented for this field decoder".to_string(),
+        ))
+    }
+
+    /// Bounds a prefix of `num_rows` parent rows within a repeated field.
+    ///
+    /// For example, a List child must size its values using the loaded
+    /// repetition metadata, rather than treating one parent row as one value.
+    /// The returned count also bounds enclosing List/Struct lengths, so those
+    /// decoders can include their own offsets and validity without decoding.
+    fn decoded_repeated_bytes(&self, _num_rows: u64) -> Result<RepeatedSizeEstimate> {
+        Err(Error::not_supported(
+            "Repeated byte planning is unavailable for this field decoder",
         ))
     }
 }
