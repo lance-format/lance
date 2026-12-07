@@ -16,12 +16,17 @@ import tempfile
 import threading
 from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import unquote
 
 import lance.namespace
 import pyarrow as pa
 import pytest
 from lance_namespace import (
     AlterTableBackfillColumnsRequest,
+    BatchCommitTablesRequest,
+    BatchCommitTablesResponse,
+    BatchCreateTableVersionsRequest,
+    BatchCreateTableVersionsResponse,
     CreateNamespaceRequest,
     CreateTableRequest,
     DeclareTableRequest,
@@ -39,6 +44,8 @@ from lance_namespace import (
     RegisterTableRequest,
     TableExistsRequest,
     ThrottlingError,
+    UpdateFieldMetadataRequest,
+    UpdateFieldMetadataResponse,
     connect,
 )
 from pydantic import ConfigDict
@@ -777,7 +784,8 @@ class TestDynamicContextProvider:
 
 
 class _CapturingHandler(BaseHTTPRequestHandler):
-    """Records the raw JSON body of every POST and answers with a job id.
+    """Records the path and raw JSON body of every POST and answers with
+    the server's `response_body`, a job id unless a test sets another.
 
     Standing in for a real Phalanx server: RestNamespace only needs a 2xx
     response shaped like AlterTableBackfillColumnsResponse /
@@ -789,10 +797,11 @@ class _CapturingHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(length)
         self.server.captured_bodies.append(json.loads(body.decode("utf-8")))
+        self.server.captured_paths.append(unquote(self.path.split("?")[0]))
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
-        self.wfile.write(json.dumps({"job_id": "captured-job-id"}).encode())
+        self.wfile.write(json.dumps(self.server.response_body).encode())
 
     def log_message(self, format, *args):  # noqa: A002 - stdlib signature
         pass
@@ -805,6 +814,8 @@ def capturing_server():
     the wire, independent of how any particular backend would handle it."""
     server = HTTPServer(("127.0.0.1", 0), _CapturingHandler)
     server.captured_bodies = []
+    server.captured_paths = []
+    server.response_body = {"job_id": "captured-job-id"}
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -961,6 +972,66 @@ class _ThrottlingHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format, *args):  # noqa: A002 - stdlib signature
         pass
+
+
+_VERSION = {"version": 2, "manifest_path": "db/table/_versions/2.manifest"}
+
+_SPEC_OPERATIONS = {
+    "batch_create_table_versions": (
+        BatchCreateTableVersionsRequest,
+        {
+            "entries": [
+                {
+                    "id": ["db", "table"],
+                    "version": 2,
+                    "manifest_path": "db/table/_staging/2.manifest",
+                }
+            ]
+        },
+        "/v1/table/version/batch-create",
+        {"versions": [_VERSION], "transaction_id": "txn-1"},
+        BatchCreateTableVersionsResponse,
+    ),
+    "batch_commit_tables": (
+        BatchCommitTablesRequest,
+        {"operations": [{"declare_table": {"id": ["db", "table"]}}]},
+        "/v1/table/batch-commit",
+        {"results": [{"declare_table": {"location": "db/table"}}]},
+        BatchCommitTablesResponse,
+    ),
+    "update_field_metadata": (
+        UpdateFieldMetadataRequest,
+        {
+            "id": ["db", "table"],
+            "updates": [
+                {"path": "embedding", "metadata": {"unit": "cosine"}, "replace": True}
+            ],
+        },
+        "/v1/table/db$table/update_field_metadata",
+        {"version": 3, "fields": {"embedding": {"unit": "cosine"}}},
+        UpdateFieldMetadataResponse,
+    ),
+}
+
+
+@pytest.mark.parametrize("operation", sorted(_SPEC_OPERATIONS))
+def test_rest_namespace_sends_a_spec_operation(capturing_server, operation):
+    """RestNamespace reaches the three spec operations the Rust client
+    serves, instead of falling through to LanceNamespace's default, which
+    raises UnsupportedOperationError."""
+    request_cls, request, path, answer, response_cls = _SPEC_OPERATIONS[operation]
+    capturing_server.response_body = answer
+    client = connect(
+        "rest", {"uri": f"http://127.0.0.1:{capturing_server.server_port}"}
+    )
+
+    response = getattr(client, operation)(request_cls.from_dict(request))
+
+    assert capturing_server.captured_paths == [path]
+    [body] = capturing_server.captured_bodies
+    assert {key: body[key] for key in request} == request
+    assert isinstance(response, response_cls)
+    assert {key: response.to_dict()[key] for key in answer} == answer
 
 
 @pytest.fixture
