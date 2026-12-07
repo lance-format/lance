@@ -9,6 +9,7 @@ use crate::dataset::optimize::{
 use crate::dataset::write::WriteProgressFn;
 use crate::dataset::{DeleteBuilder, MergeInsertBuilder, WhenMatched, WhenNotMatched};
 use crate::index::DatasetIndexExt;
+use crate::index::vector::VectorIndexParams;
 use crate::io::exec::filtered_read::FilteredReadExec;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int32Type;
@@ -18,6 +19,10 @@ use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_file::version::LanceFileVersion;
+use lance_index::optimize::OptimizeOptions;
+use lance_index::scalar::{BuiltinIndexType, InvertedIndexParams, ScalarIndexParams};
+use lance_linalg::distance::MetricType;
+use lance_table::feature_flags::FLAG_LOCAL_FRAGMENT_ALIASES;
 use lance_table::format::RowIdMeta;
 use lance_table::rowids::{RowIdSequence, write_row_ids};
 use rstest::rstest;
@@ -76,3 +81,4 @@ fn merge_small_fragments() -> CompactionOptions {
 }
 
 mod append;
+mod index;

@@ -643,7 +643,8 @@ async fn test_two_appends_allocate_distinct_local_fragment_ids_and_commit_togeth
         .await
         .unwrap();
     assert_eq!(tx.state.steps.len(), 2);
-    assert_eq!(tx.state.next_local_fragment_id, 2);
+    assert_eq!(tx.state.first_local_fragment_id, 1);
+    assert_eq!(tx.state.next_local_fragment_id, 3);
     let staged = tx.staged_dataset().unwrap();
     assert_eq!(fragment_ids(&staged), [0, 1, 2]);
     assert_eq!(ids(&staged).await, [0, 1, 2]);

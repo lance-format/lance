@@ -107,6 +107,152 @@ impl IndexBuildCleanup {
     }
 }
 
+fn is_scalar_fts_request(index_type: IndexType, params: &dyn IndexParams) -> bool {
+    index_type == IndexType::Scalar
+        && params
+            .as_any()
+            .downcast_ref::<ScalarIndexParams>()
+            .is_some_and(|params| {
+                params.index_type.eq_ignore_ascii_case("inverted")
+                    || params.index_type.eq_ignore_ascii_case("fts")
+            })
+}
+
+fn resolve_index_name_for_field(
+    indices: &[IndexMetadata],
+    field_id: i32,
+    column_path: &str,
+    requested_name: Option<&str>,
+    index_type: IndexType,
+    params: &dyn IndexParams,
+) -> Result<String> {
+    let index_name = match requested_name {
+        Some(name) => name.to_string(),
+        None => {
+            let base_name = format!("{column_path}_idx");
+            let mut candidate = base_name.clone();
+            let mut counter = 2;
+            while indices.iter().any(|idx| {
+                let different_field = !indexes_field(idx, field_id);
+                idx.name == candidate
+                    && (different_field || !index_matches_type(idx, index_type, params))
+            }) {
+                candidate = format!("{base_name}_{counter}");
+                counter += 1;
+            }
+            candidate
+        }
+    };
+    if indices
+        .iter()
+        .any(|idx| idx.name == index_name && !indexes_field(idx, field_id))
+    {
+        return Err(Error::index(format!(
+            "Index name '{index_name}' already exists with different fields, \
+            please specify a different name"
+        )));
+    }
+    Ok(index_name)
+}
+
+pub fn resolve_staged_index_name(
+    schema: &lance_core::datatypes::Schema,
+    indices: &[IndexMetadata],
+    columns: &[impl AsRef<str>],
+    requested_name: Option<&str>,
+    index_type: IndexType,
+    params: &dyn IndexParams,
+) -> Result<String> {
+    if columns.len() != 1 {
+        return Err(Error::index(
+            "Only support building index on 1 column at the moment".to_string(),
+        ));
+    }
+    let column_input = columns[0].as_ref();
+    let scalar_fts_request = is_scalar_fts_request(index_type, params);
+    let inverted_params = if index_type == IndexType::Inverted {
+        if let Some(params) = params.as_any().downcast_ref::<InvertedIndexParams>() {
+            Some(params.clone())
+        } else if let Some(params) = params.as_any().downcast_ref::<ScalarIndexParams>() {
+            Some(resolved_inverted_params(params)?)
+        } else {
+            return Err(Error::index(
+                "Inverted index type must take InvertedIndexParams or ScalarIndexParams"
+                    .to_string(),
+            ));
+        }
+    } else if scalar_fts_request {
+        Some(resolved_inverted_params(
+            params
+                .as_any()
+                .downcast_ref::<ScalarIndexParams>()
+                .expect("scalar_fts_request verified scalar params"),
+        )?)
+    } else {
+        None
+    };
+    if let Some(params) = &inverted_params {
+        params.validate_for_creation()?;
+    }
+    let resolved_fts_field = if let Some(params) = &inverted_params {
+        Some(crate::index::scalar::inverted::resolve_fts_field(
+            schema,
+            column_input,
+            params.get_document_granularity(),
+        )?)
+    } else {
+        None
+    };
+    let lookup_column = resolved_fts_field
+        .as_ref()
+        .map(|resolved| resolved.root_column.as_str())
+        .unwrap_or(column_input);
+    let Some(field_path) = schema.resolve_case_insensitive(lookup_column) else {
+        return Err(Error::index(format!(
+            "CreateIndex: column '{column_input}' does not exist"
+        )));
+    };
+    let field = if let Some(resolved) = &resolved_fts_field {
+        schema.field_by_id(resolved.final_field_id).ok_or_else(|| {
+            Error::index(format!(
+                "CreateIndex: FTS field path '{column_input}' resolved to missing field id {}",
+                resolved.final_field_id
+            ))
+        })?
+    } else {
+        *field_path.last().ok_or_else(|| {
+            Error::index(format!(
+                "CreateIndex: column '{column_input}' resolved to an empty field path"
+            ))
+        })?
+    };
+    let names: Vec<&str> = field_path.iter().map(|f| f.name.as_str()).collect();
+    let default_name_base = resolved_fts_field
+        .as_ref()
+        .map(|resolved| {
+            if resolved.document_granularity.is_list_element() {
+                format!("{}_list_element", resolved.canonical_path)
+            } else {
+                resolved.canonical_path.clone()
+            }
+        })
+        .unwrap_or_else(|| default_index_name(&names));
+    let index_name = resolve_index_name_for_field(
+        indices,
+        field.id,
+        &default_name_base,
+        requested_name,
+        index_type,
+        params,
+    )?;
+    if indices.iter().any(|idx| idx.name == index_name) {
+        return Err(Error::index(format!(
+            "Index name '{index_name}' already exists; use optimize_indices to add coverage or specify a different name"
+        )));
+    }
+    Ok(index_name)
+}
+
 pub struct CreateIndexBuilder<'a> {
     dataset: &'a mut Dataset,
     columns: Vec<String>,
@@ -453,55 +599,28 @@ impl<'a> CreateIndexBuilder<'a> {
             .dataset
             .open_frag_reuse_index(&NoOpMetricsCollector)
             .await?;
-        // Read without consuming: a failed build must leave the requested name in
-        // place so a retry commits under it instead of an auto-generated one.
-        let index_name = if let Some(name) = self.name.as_deref() {
-            name.to_string()
-        } else {
-            // Generate default name with collision handling.
-            // A name is available when there is no existing index with:
-            //   - the same name AND different fields, OR
-            //   - the same name AND same field BUT a different index kind
-            let column_path = resolved_fts_field
-                .as_ref()
-                .map(|resolved| {
-                    if resolved.document_granularity.is_list_element() {
-                        format!("{}_list_element", resolved.canonical_path)
-                    } else {
-                        resolved.canonical_path.clone()
-                    }
-                })
-                .unwrap_or_else(|| default_index_name(&names));
-            let base_name = format!("{column_path}_idx");
-            let mut candidate = base_name.clone();
-            let mut counter = 2; // Start with no suffix, then use _2, _3, ...
-            while indices.iter().any(|idx| {
-                // Only the query inputs decide whether this is "the same
-                // field", not the full `fields` vector including dependencies
-                // and carried columns.
-                let different_field = !indexes_field(idx, field.id);
-                idx.name == candidate
-                    && (different_field || !index_matches_type(idx, self.index_type, self.params))
-            }) {
-                candidate = format!("{base_name}_{counter}");
-                counter += 1;
-            }
-            candidate
-        };
+        let column_path = resolved_fts_field
+            .as_ref()
+            .map(|resolved| {
+                if resolved.document_granularity.is_list_element() {
+                    format!("{}_list_element", resolved.canonical_path)
+                } else {
+                    resolved.canonical_path.clone()
+                }
+            })
+            .unwrap_or_else(|| default_index_name(&names));
+        let index_name = resolve_index_name_for_field(
+            &indices,
+            field.id,
+            &column_path,
+            self.name.as_deref(),
+            self.index_type,
+            self.params,
+        )?;
         let existing_named_indices = indices
             .iter()
             .filter(|idx| idx.name == index_name)
             .collect::<Vec<_>>();
-        if existing_named_indices.iter().any(|idx| {
-            // Same rule as above: the query inputs decide identity, not the
-            // full `fields` vector.
-            !indexes_field(idx, field.id)
-        }) {
-            return Err(Error::index(format!(
-                "Index name '{index_name}' already exists with different fields, \
-                please specify a different name"
-            )));
-        }
         if !existing_named_indices.is_empty() && !self.replace {
             return Err(Error::index(format!(
                 "Index name '{index_name}' already exists, \

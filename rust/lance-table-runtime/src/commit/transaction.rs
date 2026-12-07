@@ -485,6 +485,7 @@ pub struct CommitTransactionOptions<'a> {
     inserted_row_count: Option<u64>,
     append_idempotency_key: Option<AppendIdempotencyKey<'a>>,
     pub expected_latest_version: Option<u64>,
+    pub expected_absent_indices: &'a [String],
     /// Whether this commit is a tagged fragment-reuse-index trim derived by the
     /// maintenance path against the current manifest entry (`FragReuseUpdate::Trim`).
     pub tagged_frag_reuse_trim: bool,
@@ -507,6 +508,7 @@ impl<'a> CommitTransactionOptions<'a> {
             inserted_row_count: None,
             append_idempotency_key: None,
             expected_latest_version: None,
+            expected_absent_indices: &[],
             tagged_frag_reuse_trim: false,
             reclaim_on_loss: ReclaimOnLoss::None,
             publication: None,
@@ -538,6 +540,12 @@ impl<'a> CommitTransactionOptions<'a> {
 
     pub fn with_expected_latest_version(mut self, version: u64) -> Self {
         self.expected_latest_version = Some(version);
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_expected_absent_indices(mut self, index_names: &'a [String]) -> Self {
+        self.expected_absent_indices = index_names;
         self
     }
 
@@ -834,6 +842,7 @@ async fn commit_transaction_inner(
         inserted_row_count,
         append_idempotency_key,
         expected_latest_version,
+        expected_absent_indices,
         tagged_frag_reuse_trim,
         ..
     } = options;
@@ -1014,6 +1023,18 @@ async fn commit_transaction_inner(
             tagged_rewrite = assembly;
         } else {
             ensure_can_write_manifest(&dataset.manifest)?;
+        }
+        if !expected_absent_indices.is_empty() {
+            let current_indices = dataset.load_index_metadata().await?;
+            if let Some(existing) = current_indices
+                .iter()
+                .find(|index| expected_absent_indices.contains(&index.name))
+            {
+                return Err(Error::retryable_commit_conflict_source(
+                    dataset.manifest.version,
+                    format!("Index '{}' already exists", existing.name).into(),
+                ));
+            }
         }
 
         // Migration can rename manifests without advancing the version, leaving
