@@ -16,10 +16,11 @@ use futures::{FutureExt, StreamExt};
 use lance_core::datatypes::{
     BLOB_DESC_LANCE_FIELD, BLOB_V2_DESC_FIELDS, BlobKind, Field as LanceField, Schema,
 };
+use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{Error, Result};
 use lance_encoding::decoder::{ColumnInfo, FilterExpression, PageEncoding};
 use lance_encoding::format::metadata::page_layout::Layout;
-use lance_file::reader::ProjectedFileReader;
+use lance_file::reader::{ProjectedFileReader, ReadEstimate};
 use lance_file::version::ConcreteFileVersion;
 use lance_file::{LanceEncodingsIo, versions as file_versions};
 use lance_io::ReadBatchParams;
@@ -445,6 +446,29 @@ impl GenericFileReader for Reader {
 
     fn clone_box(&self) -> Box<dyn GenericFileReader> {
         Box::new(self.clone())
+    }
+
+    fn estimate_read(
+        &self,
+        ranges: Arc<[Range<u64>]>,
+        projection: Arc<Schema>,
+    ) -> BoxFuture<'_, Result<ReadEstimate>> {
+        async move {
+            let projection = file_versions::reader_projection_from_field_ids(
+                self.reader.version(),
+                projection.as_ref(),
+                self.field_id_to_column_idx.as_ref(),
+            )?;
+            self.reader.estimate_read(&ranges, Some(projection)).await
+        }
+        .boxed()
+    }
+
+    fn with_io_stats(&self, stats: Arc<dyn IoStatsRecorder>) -> Box<dyn GenericFileReader> {
+        Box::new(Self {
+            reader: Arc::new(self.reader.with_io_stats(stats)),
+            ..self.clone()
+        })
     }
 }
 

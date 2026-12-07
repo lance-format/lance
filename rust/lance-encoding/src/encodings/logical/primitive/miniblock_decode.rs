@@ -1998,6 +1998,62 @@ impl StructuralPageDecoder for MiniBlockDecoder {
     }
 }
 
+/// Where a mini-block page's buffers are, by role. The scheduler finds its
+/// buffers through this, and so does the estimate of what reading a page
+/// loads, so a change to the layout reaches both.
+#[derive(Debug, Clone, Copy)]
+pub struct MiniBlockBuffers {
+    /// Offset and size of the chunk metadata: one word per chunk, giving its
+    /// size and rows.
+    pub chunk_metadata: (u64, u64),
+    /// Offset and size of the chunks' encoded values.
+    pub chunk_data: (u64, u64),
+    /// Offset and size of the dictionary, for dictionary-encoded pages.
+    pub dictionary: Option<(u64, u64)>,
+    /// Offset and size of the repetition index, for pages that have one.
+    pub repetition_index: Option<(u64, u64)>,
+    /// Bytes per chunk metadata word.
+    pub metadata_word_bytes: u64,
+}
+
+impl MiniBlockBuffers {
+    /// Assigns a page's buffers to their roles from its layout. Fails if the
+    /// page has fewer buffers than the layout needs.
+    pub fn try_new(
+        buffer_offsets_and_sizes: &[(u64, u64)],
+        layout: &metadata::MiniBlockLayout,
+    ) -> Result<Self> {
+        let buffer = |index: usize| {
+            buffer_offsets_and_sizes.get(index).copied().ok_or_else(|| {
+                Error::invalid_input_source(
+                    format!("Mini-block page is missing buffer {index}").into(),
+                )
+            })
+        };
+        let repetition_index = if layout.repetition_index_depth > 0 {
+            Some(*buffer_offsets_and_sizes.last().ok_or_else(|| {
+                Error::invalid_input_source(
+                    "Mini-block page has a repetition index but no buffers".into(),
+                )
+            })?)
+        } else {
+            None
+        };
+        Ok(Self {
+            chunk_metadata: buffer(0)?,
+            chunk_data: buffer(1)?,
+            dictionary: layout.dictionary.as_ref().map(|_| buffer(2)).transpose()?,
+            repetition_index,
+            metadata_word_bytes: if layout.has_large_chunk { 4 } else { 2 },
+        })
+    }
+
+    /// The number of chunks in the page: one metadata word each.
+    pub fn num_chunks(&self) -> u64 {
+        (self.chunk_metadata.1 / self.metadata_word_bytes).max(1)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct MiniBlockSchedulerDictionary {
     // These come from the protobuf
@@ -2064,7 +2120,7 @@ pub struct MiniBlockScheduler {
     pub(super) structural_projection: Option<StructuralProjection>,
     structural_cache: Option<WeakLanceCache>,
     // These come from the protobuf
-    pub(super) buffer_offsets_and_sizes: Vec<(u64, u64)>,
+    pub(super) buffers: MiniBlockBuffers,
     priority: u64,
     items_in_page: u64,
     repetition_index: Option<RepetitionIndex>,
@@ -2090,6 +2146,7 @@ impl MiniBlockScheduler {
         layout: &metadata::MiniBlockLayout,
         decompressors: &dyn DecompressionStrategy,
     ) -> Result<Self> {
+        let buffers = MiniBlockBuffers::try_new(buffer_offsets_and_sizes, layout)?;
         let rep_decompressor = layout
             .rep_compression
             .as_ref()
@@ -2157,7 +2214,9 @@ impl MiniBlockScheduler {
             };
             Some(MiniBlockSchedulerDictionary {
                 dictionary_decompressor,
-                dictionary_buf_position_and_size: buffer_offsets_and_sizes[2],
+                dictionary_buf_position_and_size: buffers
+                    .dictionary
+                    .ok_or_else(|| Error::internal("Mini-block dictionary buffer is missing"))?,
                 dictionary_data_alignment,
                 num_dictionary_items,
             })
@@ -2199,7 +2258,7 @@ impl MiniBlockScheduler {
         };
 
         Ok(Self {
-            buffer_offsets_and_sizes: buffer_offsets_and_sizes.to_vec(),
+            buffers,
             structural_projection: None,
             structural_cache: None,
             rep_decompressor,
@@ -2793,7 +2852,6 @@ impl StructuralPageScheduler for MiniBlockScheduler {
 
     fn estimated_size_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
-            + self.buffer_offsets_and_sizes.capacity() * std::mem::size_of::<(u64, u64)>()
             + self.def_meaning.len() * std::mem::size_of::<DefinitionInterpretation>()
             + self.value_decompressor.estimated_size_bytes()
             + self
@@ -2809,7 +2867,7 @@ impl StructuralPageScheduler for MiniBlockScheduler {
         // We always need to fetch chunk metadata.  We may also need to fetch a dictionary and
         // we may also need to fetch the repetition index.  Here, we gather what buffers we
         // need.
-        let (meta_buf_position, meta_buf_size) = self.buffer_offsets_and_sizes[0];
+        let (meta_buf_position, meta_buf_size) = self.buffers.chunk_metadata;
         let dictionary_range = self
             .dictionary
             .as_ref()
@@ -2835,8 +2893,7 @@ impl StructuralPageScheduler for MiniBlockScheduler {
         buffers: PageInitializationBuffers,
         _io: &Arc<dyn EncodingsIo>,
     ) -> BoxFuture<'a, Result<Arc<dyn CachedPageData>>> {
-        let base = self.buffer_offsets_and_sizes[1].0;
-        let data_buf_size = self.buffer_offsets_and_sizes[1].1;
+        let (base, data_buf_size) = self.buffers.chunk_data;
 
         async move {
             let [meta_bytes, dictionary_bytes, rep_index_bytes] =

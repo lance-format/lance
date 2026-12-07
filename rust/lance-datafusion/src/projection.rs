@@ -314,27 +314,33 @@ pub fn inline_derived_columns(expr: Expr, definitions: &HashMap<String, Expr>) -
 }
 
 pub fn parse_schema_with_derived_columns(
-    full_schema: &Schema,
+    full_schema: &ArrowSchema,
     derived_columns: &HashMap<String, Expr>,
-) -> Result<Schema> {
-    let mut parse_schema = full_schema.clone();
+) -> Result<ArrowSchema> {
     if derived_columns.is_empty() {
-        return Ok(parse_schema);
+        return Ok(full_schema.clone());
     }
 
-    let df_schema = Arc::new(DFSchema::try_from(ArrowSchema::from(full_schema))?);
-    let mut fields = Vec::with_capacity(derived_columns.len());
+    let df_schema = DFSchema::try_from(full_schema.clone())?;
+    let mut fields = full_schema.fields().to_vec();
     for (name, expr) in derived_columns {
-        if let Ok((_, field)) = expr.to_field(df_schema.as_ref()) {
-            fields.push(ArrowField::new(
+        if full_schema.index_of(name).is_ok() {
+            return Err(Error::internal(format!(
+                "Derived column {name} would duplicate a field name"
+            )));
+        }
+        if let Ok((_, field)) = expr.to_field(&df_schema) {
+            fields.push(Arc::new(ArrowField::new(
                 name.clone(),
                 field.data_type().clone(),
                 field.is_nullable(),
-            ));
+            )));
         }
     }
-    parse_schema.extend(&fields)?;
-    Ok(parse_schema)
+    Ok(ArrowSchema::new_with_metadata(
+        fields,
+        full_schema.metadata().clone(),
+    ))
 }
 
 impl ProjectionPlan {

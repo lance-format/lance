@@ -26,7 +26,7 @@ use crate::commit::{ManifestPublication, ReclaimOnLoss};
 use crate::frag_reuse::{
     build_new_frag_reuse_index, frag_reuse_entry_appending, normalize_source_fragments,
 };
-use crate::write::cleanup_data_fragments;
+use crate::write::{TargetBaseInfo, cleanup_data_fragments};
 use crate::{CommitBuilder, Table};
 use lance_core::memory::{ObservedOperation, OperationScope, StageReporter};
 use lance_core::utils::row_addr_remap::{GroupInput, RowAddrRemap};
@@ -287,6 +287,7 @@ pub(super) async fn commit_fresh_compaction(
     hooks: &CompactionHooks<'_>,
     stages: &StageReporter,
     created_blob_payloads: &BlobPayloadInventory,
+    target_bases: &HashMap<u32, TargetBaseInfo>,
 ) -> Result<CompactionMetrics> {
     // The commit consumes the results, so keep only what cleanup needs.
     let staged = |files: &[lance_table::format::DataFile], id: u64| Fragment {
@@ -318,7 +319,9 @@ pub(super) async fn commit_fresh_compaction(
     .await;
     if result.is_err() {
         if publication.rewrite == CompactionPhaseOutcome::NotPublished {
-            cleanup_data_fragments(&store, &base, None, &rewritten).await;
+            // These are the resources used to write the files on the read snapshot.
+            let cleanup_bases = target_bases.values().cloned().collect::<Vec<_>>();
+            cleanup_data_fragments(&store, &base, Some(&cleanup_bases), &rewritten).await;
             created_blob_payloads.delete_all().await;
         }
         if publication.repack == CompactionPhaseOutcome::NotPublished {

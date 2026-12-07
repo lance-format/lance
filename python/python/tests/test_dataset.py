@@ -820,6 +820,68 @@ def test_asof_checkout(tmp_path: Path):
     assert lance.dataset(base_dir, version=1, asof=pd.NaT).version == 1
 
 
+def test_asof_preserves_default_scan_options(tmp_path: Path):
+    first = lance.write_dataset(
+        pa.table({"id": range(4)}), tmp_path, max_rows_per_file=2
+    )
+    latest = lance.write_dataset(pa.table({"id": [4, 5]}), tmp_path, mode="append")
+    cutoff = latest.versions()[-1]["timestamp"]
+    options = {"with_row_address": True, "filter": "id >= 2"}
+
+    historical = lance.dataset(tmp_path, asof=cutoff, default_scan_options=options)
+    explicit = lance.dataset(
+        tmp_path, version=first.version, default_scan_options=options
+    )
+
+    assert historical.version == explicit.version == first.version
+    assert historical.schema.names == ["id", "_rowaddr"]
+    expected = explicit.to_table()
+    assert expected["id"].to_pylist() == [2, 3]
+    assert historical.to_table().equals(expected)
+
+
+@pytest.mark.parametrize("scope", ["fragments", "index_segments"])
+def test_asof_preserves_iterator_scan_scope(tmp_path: Path, scope: str):
+    data = pa.table(
+        {
+            "id": range(6),
+            "vector": pa.array(
+                [[float(i), 0.0] for i in range(6)], type=pa.list_(pa.float32(), 2)
+            ),
+        }
+    )
+    indexed = lance.write_dataset(data.slice(0, 4), tmp_path, max_rows_per_file=2)
+    indexed = indexed.create_index(
+        "vector",
+        "IVF_FLAT",
+        num_partitions=1,
+        ivf_centroids=np.zeros((1, 2), dtype=np.float32),
+    )
+    latest = lance.write_dataset(data.slice(4), tmp_path, mode="append")
+    cutoff = latest.versions()[-1]["timestamp"]
+
+    def options():
+        if scope == "fragments":
+            return {"fragments": iter(indexed.get_fragments()[1:])}
+        segment = indexed.describe_indices()[0].segments[0].uuid
+        return {
+            "nearest": {"column": "vector", "q": [5.0, 0.0], "k": 3},
+            "index_segments": iter([segment]),
+        }
+
+    historical = lance.dataset(tmp_path, asof=cutoff, default_scan_options=options())
+    explicit = lance.dataset(
+        tmp_path, version=indexed.version, default_scan_options=options()
+    )
+
+    assert historical.version == explicit.version == indexed.version
+    expected = explicit.to_table()
+    expected_ids = [2, 3] if scope == "fragments" else [3, 2, 1]
+    assert expected["id"].to_pylist() == expected_ids
+    assert historical.to_table() == expected
+    assert historical.to_table() == expected
+
+
 def test_asof_recent_cutoff_does_not_list_every_version(tmp_path: Path, monkeypatch):
     base_dir = tmp_path / "test"
     table = pa.table({"a": [1]})
@@ -2391,6 +2453,98 @@ def test_count_rows(tmp_path: Path):
     assert count_rows == 100
 
     assert dataset.count_rows(filter="a < 50") == 50
+
+
+@pytest.mark.parametrize(
+    ("options", "scan_ids"),
+    [
+        pytest.param({"limit": 2}, [4, 1], id="limit"),
+        pytest.param({"offset": 2}, [2, 3, 0, 5], id="offset"),
+        pytest.param({"order_by": ["id"]}, list(range(6)), id="order-by"),
+        pytest.param(
+            {"limit": 2, "filter": {"filter": pc.field("id") >= 0}},
+            [4, 1],
+            id="wrapped-arrow-filter",
+        ),
+        pytest.param(
+            {"limit": 2, "filter": {"filter": {"expr_filter": pc.field("id") >= 0}}},
+            [4, 1],
+            id="wrapped-structured-filter",
+        ),
+    ],
+)
+def test_count_rows_with_pagination_or_ordering_defaults(tmp_path, options, scan_ids):
+    dataset = lance.write_dataset(
+        pa.table({"id": [4, 1, 2, 3, 0, 5]}), tmp_path, max_rows_per_file=3
+    )
+    reopened = lance.dataset(tmp_path, default_scan_options=options)
+    predicate = pc.field("id") >= 1
+
+    assert reopened.count_rows() == 6
+    assert reopened.count_rows(filter="id >= 1") == 5
+    assert dataset.count_rows(filter=predicate) == 5
+    assert reopened.count_rows(filter=predicate) == 5
+    assert reopened.to_table()["id"].to_pylist() == scan_ids
+
+
+def test_count_rows_pagination_with_fragment_scope(tmp_path):
+    dataset = lance.write_dataset(
+        pa.table({"id": range(6)}), tmp_path, max_rows_per_file=3
+    )
+    fragment_scope = {"fragments": dataset.get_fragments()[1:]}
+    scoped = lance.dataset(tmp_path, default_scan_options=fragment_scope)
+    paginated = lance.dataset(
+        tmp_path, default_scan_options={**fragment_scope, "limit": 1}
+    )
+    predicate = pc.field("id") >= 1
+    assert scoped.count_rows(filter=predicate) == 3
+    assert paginated.count_rows(filter=predicate) == 3
+    assert paginated.to_table()["id"].to_pylist() == [3]
+
+
+def test_count_rows_pagination_uses_bound_scanner(tmp_path):
+    small = lance.write_dataset(pa.table({"id": range(2)}), tmp_path / "small")
+    lance.write_dataset(pa.table({"id": range(4)}), tmp_path / "large")
+    large = lance.dataset(tmp_path / "large", default_scan_options={"limit": 1})
+    large.scanner = small.scanner
+    assert large.count_rows(filter=pc.field("id") >= 0) == 2
+
+
+def test_count_rows_pagination_with_scanner_wrapper(tmp_path):
+    lance.write_dataset(pa.table({"id": range(6)}), tmp_path, max_rows_per_file=3)
+
+    class TailDataset(lance.LanceDataset):
+        def scanner(self, **kwargs):
+            return super().scanner(fragments=self.get_fragments()[1:], **kwargs)
+
+    tail = TailDataset(tmp_path, default_scan_options={"limit": 1})
+    assert tail.count_rows(filter=pc.field("id") >= 0) == 3
+    assert tail.scanner().to_table()["id"].to_pylist() == [3]
+
+
+def test_count_rows_pagination_keeps_scanner_version(tmp_path):
+    lance.write_dataset(pa.table({"id": range(6)}), tmp_path, max_rows_per_file=3)
+    dataset = lance.dataset(tmp_path, default_scan_options={"limit": 1})
+    predicate = pc.field("id") >= 3
+    selected = dataset.scanner(filter=predicate)
+    dataset.delete("id >= 3")
+    dataset.scanner = lambda **kwargs: selected
+
+    assert selected.to_table()["id"].to_pylist() == [3]
+    assert dataset.count_rows(filter=predicate) == 3
+
+
+def test_count_rows_keeps_pagination_for_saved_search(tmp_path):
+    vectors = pa.FixedSizeListArray.from_arrays(pa.array(range(8), pa.float32()), 2)
+    lance.write_dataset(pa.table({"id": range(4), "vector": vectors}), tmp_path)
+    search = {"nearest": {"column": "vector", "q": [0.0, 0.0], "k": 3}}
+    predicate = pc.field("id") >= 0
+
+    searched = lance.dataset(tmp_path, default_scan_options=search)
+    assert searched.count_rows(filter=predicate) == 3
+    paginated = lance.dataset(tmp_path, default_scan_options={**search, "limit": 2})
+    with pytest.raises(ValueError, match="limit/offset with aggregate"):
+        paginated.count_rows(filter=predicate)
 
 
 @pytest.mark.parametrize(
@@ -10008,6 +10162,40 @@ def test_use_scalar_index(tmp_path: Path):
     assert "ScalarIndexQuery" not in dataset.scanner(
         filter="filter = 10", use_scalar_index=False
     ).explain_plan(True)
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["names", "builder-keyword"])
+@pytest.mark.parametrize("form", ["list", "iterable", "iterator"])
+def test_default_ignored_scalar_indices(tmp_path: Path, wrapped: bool, form: str):
+    dataset = lance.write_dataset(pa.table({"id": [1, None, 2]}), tmp_path)
+    dataset.create_scalar_index("id", "BTREE", name="by_id")
+    dataset.insert(pa.table({"id": [3, None]}))
+
+    names = ["by_id"]
+
+    class LiveNames:
+        def __iter__(self):
+            return iter(names)
+
+    selected = {"list": names, "iterable": LiveNames(), "iterator": iter(names)}[form]
+    view = lance.dataset(
+        tmp_path,
+        default_scan_options={
+            "ignored_scalar_indices": {"index_names": selected} if wrapped else selected
+        },
+    )
+
+    def fast_ids(**kwargs):
+        table = view.to_table(filter="id >= 2", fast_search=True, **kwargs)
+        return sorted(table["id"].to_pylist())
+
+    assert view.schema == dataset.schema
+    assert fast_ids() == [2, 3]
+    assert fast_ids(ignored_scalar_indices=[]) == [2]
+    assert fast_ids() == [2, 3]
+
+    names.clear()
+    assert fast_ids() == ([2, 3] if form == "iterator" else [2])
 
 
 def test_ignored_scalar_indices(tmp_path: Path):

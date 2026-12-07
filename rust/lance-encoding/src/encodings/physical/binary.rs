@@ -1673,6 +1673,7 @@ mod tests {
     use arrow_array::{
         ArrayRef, StringArray,
         builder::{LargeStringBuilder, StringBuilder},
+        new_null_array,
     };
     use arrow_schema::{DataType, Field};
     use lance_core::{Error, Result};
@@ -2363,6 +2364,7 @@ mod tests {
         structural_encoding: &str,
         #[values(DataType::Binary, DataType::Utf8)] data_type: DataType,
         #[values(
+            TestEncoding::Array,
             TestEncoding::StructuralU16,
             TestEncoding::StructuralU32,
             TestEncoding::StructuralSparse
@@ -2378,12 +2380,30 @@ mod tests {
         );
         field_metadata.insert(COMPRESSION_META_KEY.to_string(), "fsst".into());
         let field = Field::new("", data_type, true).with_metadata(field_metadata);
-        // TODO (https://github.com/lance-format/lance/issues/4783)
         let test_cases = TestCases::default()
             .with_encoding(encoding)
             .with_page_sizes(vec![page_size])
             .with_slicing_modes([use_slicing]);
         check_specific_random(field, test_cases).await;
+    }
+
+    /// An all-null page has nothing for FSST to compress.  The 2.0 array encoder used to
+    /// panic on it instead of letting the inner binary encoder write the page.
+    ///
+    /// The row count stays below the dictionary-encoding threshold (100), otherwise the
+    /// 2.0 strategy picks the dictionary encoder for Utf8 and FSST is never reached.
+    #[rstest]
+    #[test_log::test(tokio::test)]
+    async fn test_binary_fsst_all_null(
+        #[values(DataType::Binary, DataType::Utf8)] data_type: DataType,
+    ) {
+        let field_metadata = HashMap::from([(COMPRESSION_META_KEY.to_string(), "fsst".into())]);
+        check_round_trip_encoding_of_data(
+            vec![new_null_array(&data_type, 50)],
+            &TestCases::default().with_encoding(TestEncoding::Array),
+            field_metadata,
+        )
+        .await;
     }
 
     #[rstest]

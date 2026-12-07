@@ -477,7 +477,6 @@ pub struct JsonIndexParameters {
 /// (the `params` field of the `ScalarIndexParams` that `JsonIndex::derive_index_params`
 /// returns -- not the target's own params). `None` if `params_json` doesn't parse as
 /// [`JsonIndexParameters`].
-#[deprecated(note = "no longer used by Lance; parse `JsonIndexParameters` directly")]
 pub fn json_wrapped_target_type(params_json: &str) -> Option<String> {
     serde_json::from_str::<JsonIndexParameters>(params_json)
         .ok()
@@ -2916,7 +2915,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
     fn test_json_wrapped_target_type() {
         assert_eq!(
             json_wrapped_target_type(r#"{"target_index_type":"btree","path":"x"}"#),
@@ -4213,7 +4211,7 @@ mod tests {
     /// Before `target_index_version` was recorded, `JsonIndexPlugin::load_index`
     /// passed the target plugin's current max version unconditionally, so a
     /// freshly trained JSON-wrapped Bitmap/BTree target -- whose postings are
-    /// always address-valued (see `BitmapTrainingRequest`'s and the BTree
+    /// always address-valued (see `bitmap_training_criteria` and the BTree
     /// trainer's own criteria) -- would load as address-domain even though
     /// those builds only ever stored row ids through this wrapper. Details
     /// missing `target_index_version` (the legacy case `load_index`'s fallback

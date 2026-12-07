@@ -57,6 +57,7 @@ from ._dataset.scanner import (
     _check_non_negative,
     _check_positive,
     _serialize_expression,
+    _without_pagination_and_ordering,
 )
 from ._dataset.sql import SqlQueryBuilder
 from ._dataset.stats import LanceStats
@@ -161,8 +162,14 @@ def _snapshot_scan_scope_defaults(
     if options is None:
         return None
     # Schema access and subsequent scans must not exhaust a scope iterator.
-    for key in ("fragments", "index_segments"):
+    for key in ("fragments", "index_segments", "ignored_scalar_indices"):
         scope = options.get(key)
+        if key == "ignored_scalar_indices":
+            if isinstance(scope, dict) and scope.keys() == {"index_names"}:
+                scope = scope["index_names"]
+            # Reusable iterables can reflect changes to the names between scans.
+            if not isinstance(scope, Iterator):
+                continue
         if scope is not None:
             selection = (
                 _normalize_index_segment_ids(scope)
@@ -2450,6 +2457,9 @@ class LanceDataset(pa.dataset.Dataset):
     ) -> int:
         """Count rows in the dataset matching the filter.
 
+        Arrow-filtered counts on ordinary scans ignore saved ``limit``,
+        ``offset``, and ``order_by``.
+
         Parameters
         ----------
         filter : str or pyarrow.compute.Expression, optional
@@ -2471,9 +2481,8 @@ class LanceDataset(pa.dataset.Dataset):
             )
         if isinstance(filter, pa.compute.Expression):
             # TODO: consolidate all to use scanner
-            return self.scanner(
-                columns=[], with_row_id=True, filter=filter
-            ).count_rows()
+            scanner = self.scanner(columns=[], with_row_id=True, filter=filter)
+            return _without_pagination_and_ordering(scanner).count_rows()
 
         return self._ds.count_rows(filter)
 
@@ -2493,7 +2502,7 @@ class LanceDataset(pa.dataset.Dataset):
         """
         raise NotImplementedError("Versioning not yet supported in Rust")
 
-    def alter_columns(self, *alterations: Iterable[AlterColumn]):
+    def alter_columns(self, *alterations: AlterColumn):
         """Alter column name, data type, and nullability.
 
         Columns that are renamed can keep any indices that are on them. If a
@@ -2523,8 +2532,9 @@ class LanceDataset(pa.dataset.Dataset):
 
         Parameters
         ----------
-        alterations : Iterable[Dict[str, Any]]
-            A sequence of dictionaries, each with the following keys:
+        *alterations : AlterColumn
+            One or more dictionaries, each passed as its own argument and each
+            with the following keys:
 
             - "path": str
                 The column path to alter. For a top-level column, this is the name.

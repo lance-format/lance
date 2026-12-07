@@ -27,13 +27,12 @@ use futures::stream::{StreamExt, TryStreamExt};
 use lance_arrow::{
     ARROW_EXT_META_KEY, ARROW_EXT_NAME_KEY, BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY,
     BLOB_INLINE_SIZE_THRESHOLD_META_KEY, BLOB_META_KEY, BLOB_PACK_FILE_SIZE_THRESHOLD_META_KEY,
-    SchemaExt,
+    FieldExt, SchemaExt,
 };
 use lance_core::datatypes::{
     Field, LANCE_FIELD_ID_KEY, LANCE_UNENFORCED_CLUSTERING_KEY_POSITION,
     LANCE_UNENFORCED_PRIMARY_KEY, LANCE_UNENFORCED_PRIMARY_KEY_POSITION, Schema,
 };
-use lance_core::utils::parse::str_is_truthy;
 use lance_datafusion::utils::StreamingWriteSource;
 use lance_encoding::constants::{
     ALP_META_KEY, AXIS_DELTA_META_KEY, BSS_META_KEY, COMPRESSION_LEVEL_META_KEY,
@@ -394,10 +393,6 @@ impl ColumnAlteration {
     }
 }
 
-trait ArrowFieldExt {
-    fn is_packed(&self) -> bool;
-}
-
 #[cfg(test)]
 fn is_upcast_downcast(
     from_type: &DataType,
@@ -405,16 +400,6 @@ fn is_upcast_downcast(
     version: ConcreteFileVersion,
 ) -> bool {
     super::versions::is_upcast_downcast(version, from_type, to_type)
-}
-
-impl ArrowFieldExt for ArrowField {
-    fn is_packed(&self) -> bool {
-        let metadata = self.metadata();
-        metadata
-            .get(PACKED_STRUCT_LEGACY_META_KEY)
-            .map(|v| str_is_truthy(v))
-            .unwrap_or(metadata.contains_key(PACKED_STRUCT_META_KEY))
-    }
 }
 
 pub fn check_field_conflict_with(
@@ -430,7 +415,7 @@ pub fn check_field_conflict_with(
         (DataType::Struct(fl), DataType::Struct(fr)) => {
             validate_nested_column_add(left)?;
 
-            if left.is_packed() || right.is_packed() {
+            if left.is_packed_struct() || right.is_packed_struct() {
                 return Err(Error::invalid_input(format!(
                     "Column {} is packed struct and already exists in the dataset",
                     left.name()
@@ -8504,6 +8489,42 @@ mod test {
         .with_metadata(packed_meta);
         let field4 = ArrowField::new("test", DataType::Struct(vec![conflict_field].into()), false);
         assert!(check_field_conflict(&field1, &field4, &ConcreteFileVersion::V2_2).is_err());
+    }
+
+    #[rstest]
+    #[case::namespaced_false(&[("lance-encoding:packed", "false")], false)]
+    #[case::namespaced_truthy(&[("packed", "false"), ("lance-encoding:packed", "1")], true)]
+    #[case::legacy_truthy(&[("packed", "YES"), ("lance-encoding:packed", "false")], true)]
+    fn test_check_field_conflict_packed_metadata(
+        #[case] metadata: &[(&str, &str)],
+        #[case] is_packed: bool,
+    ) {
+        let left = ArrowField::new(
+            "s",
+            DataType::Struct(vec![ArrowField::new("a", DataType::Int32, false)].into()),
+            false,
+        )
+        .with_metadata(
+            metadata
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+        );
+        let right = ArrowField::new(
+            "s",
+            DataType::Struct(vec![ArrowField::new("b", DataType::Int32, false)].into()),
+            false,
+        );
+        for (left, right) in [(&left, &right), (&right, &left)] {
+            let result = check_field_conflict(left, right, &ConcreteFileVersion::V2_2);
+            if is_packed {
+                let error = result.unwrap_err();
+                assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+                assert!(error.to_string().contains("packed struct"), "{error}");
+            } else {
+                result.unwrap();
+            }
+        }
     }
 
     /// Table creation rejects a nullable primary key; altering one afterwards
