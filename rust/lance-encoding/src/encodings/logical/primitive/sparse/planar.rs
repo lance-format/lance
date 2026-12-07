@@ -912,7 +912,7 @@ impl StructuralPageScheduler for PlanarSparseScheduler {
                             .checked_add((u64::from(word >> 4) + 1) * MINIBLOCK_ALIGNMENT as u64)
                             .ok_or_else(|| Error::invalid_input("Planar chunk byte sum overflows"))
                     })?;
-                if bytes != scheduler.buffer_offsets_and_sizes[1].1 {
+                if bytes != scheduler.buffers.chunk_data.1 {
                     return Err(Error::invalid_input(
                         "Planar chunk byte sum does not match the value buffer",
                     ));

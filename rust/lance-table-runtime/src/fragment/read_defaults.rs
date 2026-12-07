@@ -96,9 +96,35 @@ pub fn get_default_io_buffer_size_override() -> Option<u64> {
     parse_env_var("LANCE_DEFAULT_IO_BUFFER_SIZE", "automatic")
 }
 
+/// The I/O buffer of a read: `explicit` if set; else none when the read is
+/// admitted by a session read memory limit, whose admissions already count
+/// the bytes it has in flight; else the `LANCE_DEFAULT_IO_BUFFER_SIZE`
+/// override. `None` means the store's max bandwidth, and `Some(0)` no
+/// per-read buffer.
+pub fn io_buffer_size(explicit: Option<u64>, admitted: bool) -> Option<u64> {
+    explicit.or_else(|| {
+        if admitted {
+            Some(0)
+        } else {
+            get_default_io_buffer_size_override()
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_io_buffer_size() {
+        assert_eq!(io_buffer_size(Some(4096), true), Some(4096));
+        assert_eq!(io_buffer_size(Some(4096), false), Some(4096));
+        assert_eq!(io_buffer_size(None, true), Some(0));
+        assert_eq!(
+            io_buffer_size(None, false),
+            get_default_io_buffer_size_override()
+        );
+    }
 
     #[test]
     fn scan_budget_environment_precedence() {

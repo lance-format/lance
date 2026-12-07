@@ -19,7 +19,9 @@ use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{Result, datatypes::Schema};
 use lance_encoding::decoder::DecoderPlugins;
-use lance_file::reader::{CachedFileMetadata, FileMetadataIndex, ProjectedFileReader};
+use lance_file::reader::{
+    CachedFileMetadata, FileMetadataIndex, ProjectedFileReader, ReadEstimate,
+};
 use lance_file::version::ConcreteFileVersion;
 use lance_file::{LanceEncodingsIo, versions as file_versions};
 use lance_io::scheduler::{FileScheduler, ScanScheduler, SchedulerConfig};
@@ -70,6 +72,16 @@ pub trait GenericFileReader: std::fmt::Debug + Send + Sync {
         take_priority: Option<u32>,
     ) -> BoxFuture<'_, Result<ReadBatchTaskStream>>;
 
+    /// Estimates what reading `ranges` (sorted and disjoint) of `projection`
+    /// loads. Readers that cannot read ranges (v1) report nothing.
+    fn estimate_read(
+        &self,
+        _ranges: Arc<[Range<u64>]>,
+        _projection: Arc<Schema>,
+    ) -> BoxFuture<'_, Result<ReadEstimate>> {
+        futures::future::ready(Ok(ReadEstimate::default())).boxed()
+    }
+
     /// Return the number of rows in the file
     fn len(&self) -> u32;
 
@@ -82,6 +94,12 @@ pub trait GenericFileReader: std::fmt::Debug + Send + Sync {
     // Clone the reader, this is needed because Box<dyn Foo: Clone> doesn't
     // implement Clone
     fn clone_box(&self) -> Box<dyn GenericFileReader>;
+
+    /// A clone whose I/O is also recorded into `stats`. Readers that cannot
+    /// record (v1, all-null) return a plain clone.
+    fn with_io_stats(&self, _stats: Arc<dyn IoStatsRecorder>) -> Box<dyn GenericFileReader> {
+        self.clone_box()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
