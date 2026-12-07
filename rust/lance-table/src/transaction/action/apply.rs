@@ -1679,7 +1679,8 @@ mod tests {
         Action, AddBase, AddDataFile, AddField, AddFragment, AddFragmentParts, AddIndexSegment,
         AddIndexSegmentParts, AdjustIndexCoverage, AdjustIndexCoverageParts, AlterField,
         CompositeOperation, ConfigUpdate, DropField, DropIndex, RemoveFragment, RemoveIndexSegment,
-        ReserveFragmentIds, ResetTable, SetDeletionFile, TombstoneFieldData, UserStep,
+        ReserveFragmentIds, ResetTable, SetDeletionFile, TombstoneFieldData,
+        UpdateCompactedSsTables, UserStep,
     };
     use crate::transaction::test_support::{
         default_build_config, make_stable_row_id_manifest, sample_index_metadata, sample_manifest,
@@ -3228,6 +3229,24 @@ mod tests {
             let mut manifest = backed_manifest();
             manifest.writer_feature_flags |= FLAG_NON_REUSABLE_FIELD_IDS;
             try_apply_onto(&manifest, Vec::new(), vec![mint_base()])
+        },
+        "Internal"
+    )]
+    #[case::progress_against_unreadable_committed_mem_wal_details(
+        || {
+            let mut mem_wal = new_mem_wal_index_meta(1, MemWalIndexDetails::default()).unwrap();
+            mem_wal.index_details = None;
+            try_apply_onto(
+                &backed_manifest(),
+                vec![mem_wal],
+                vec![Action::UpdateCompactedSsTables(
+                    UpdateCompactedSsTables::try_new_unchecked(vec![CompactedSsTable::new(
+                        Uuid::from_u128(1),
+                        1,
+                    )])
+                    .unwrap(),
+                )],
+            )
         },
         "Internal"
     )]
