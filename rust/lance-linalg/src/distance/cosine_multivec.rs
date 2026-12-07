@@ -82,6 +82,69 @@ fn is_finite_positive(norm: f32) -> bool {
     norm > 0.0 && norm.is_finite()
 }
 
+/// Validates slice shapes at safe `target_kernel!` entry points before any raw
+/// pointer arithmetic or unsafe SIMD loads.
+#[inline]
+fn validate_multivec_row_shape<T>(
+    query: &[T],
+    query_norms: &[f32],
+    row_vals: &[T],
+    dim: usize,
+) -> (usize, usize) {
+    assert!(dim > 0, "multivector dimension must be positive");
+    let nq = query_norms.len();
+    assert_eq!(
+        query.len(),
+        nq.checked_mul(dim).expect("query length overflow"),
+        "query length must equal query_norms.len() * dim"
+    );
+    assert_eq!(
+        row_vals.len() % dim,
+        0,
+        "row_vals length must be a multiple of dim"
+    );
+    (nq, row_vals.len() / dim)
+}
+
+#[inline]
+fn validate_half32_norm_shape(v_f32: &[f32], dim: usize, out: &[f32]) {
+    assert!(dim > 0, "multivector dimension must be positive");
+    assert_eq!(
+        v_f32.len(),
+        out.len().checked_mul(dim).expect("v_f32 length overflow"),
+        "v_f32 length must equal out.len() * dim"
+    );
+}
+
+#[inline]
+fn validate_half32_tile_shape(
+    q_f32: &[f32],
+    q_norms: &[f32],
+    v_f32: &[f32],
+    v_norms: &[f32],
+    dim: usize,
+    min_keys: &[i32],
+) -> (usize, usize) {
+    assert!(dim > 0, "multivector dimension must be positive");
+    let nq = q_norms.len();
+    let nd = v_norms.len();
+    assert_eq!(
+        q_f32.len(),
+        nq.checked_mul(dim).expect("q_f32 length overflow"),
+        "q_f32 length must equal q_norms.len() * dim"
+    );
+    assert_eq!(
+        v_f32.len(),
+        nd.checked_mul(dim).expect("v_f32 length overflow"),
+        "v_f32 length must equal v_norms.len() * dim"
+    );
+    assert!(
+        min_keys.len() >= nq,
+        "min_keys length must be at least q_norms.len()"
+    );
+    (nq, nd)
+}
+
 /// Exact per-pair row fallback using an explicit pair function, matching the
 /// original `arrow.rs` `multivec` reduction order and `Iterator::sum::<f32>()`
 /// `-0.0` identity.
@@ -321,8 +384,10 @@ fn cosine_scalar_norm_reuse_row<T: Dot>(
     min_keys_scratch: &mut Vec<i32>,
     pair_fallback: fn(&[T], f32, &[T]) -> f32,
 ) -> f32 {
-    let nq = query_norms.len();
-    let nd = row_vals.len() / dim;
+    let (nq, nd) = validate_multivec_row_shape(query, query_norms, row_vals, dim);
+    if nq <= 1 || nd == 0 || !query_norms.iter().copied().all(is_finite_positive) {
+        return cosine_row_with_pair(query, query_norms, row_vals, dim, pair_fallback);
+    }
     let mut doc_norms = [0.0f32; DOC_TILE];
 
     if nd <= DOC_TILE {
@@ -431,8 +496,16 @@ lance_core::target_kernel! {
         use crate::distance::norm_l2::norm_l2_impl;
         use crate::simd::{FloatSimd, SIMD, f32::{f32x8, f32x16}};
 
-        let nq = query_norms.len();
-        let nd = row_vals.len() / dim;
+        let (nq, nd) = validate_multivec_row_shape(query, query_norms, row_vals, dim);
+        if nq <= 1 || nd == 0 || !query_norms.iter().copied().all(is_finite_positive) {
+            return cosine_row_with_pair(
+                query,
+                query_norms,
+                row_vals,
+                dim,
+                super::cosine::cosine_f32_portable,
+            );
+        }
         let unrolled16 = (dim / 16) * 16;
         let aligned8 = (dim / 8) * 8;
         let mut doc_norms = [0.0f32; DOC_TILE];
@@ -614,8 +687,16 @@ lance_core::target_kernel! {
     ) -> f32 {
         use crate::simd::{FloatSimd, SIMD, f64::{f64x4, f64x8}};
 
-        let nq = query_norms.len();
-        let nd = row_vals.len() / dim;
+        let (nq, nd) = validate_multivec_row_shape(query, query_norms, row_vals, dim);
+        if nq <= 1 || nd == 0 || !query_norms.iter().copied().all(is_finite_positive) {
+            return cosine_row_with_pair(
+                query,
+                query_norms,
+                row_vals,
+                dim,
+                super::cosine::cosine_f64_portable,
+            );
+        }
         let unrolled8 = (dim / 8) * 8;
         let aligned4 = (dim / 4) * 4;
         let mut doc_norms = [0.0f32; DOC_TILE];
@@ -797,7 +878,7 @@ mod x86 {
 
     use super::{
         DOC_TILE, MultivecRowKernel, STACK_MIN_KEYS, cosine_row_with_pair, f32_to_total_key,
-        init_min_keys, is_finite_positive, sum_min_keys,
+        init_min_keys, is_finite_positive, sum_min_keys, validate_multivec_row_shape,
     };
     use crate::distance::cosine::x86 as cosine_x86;
     use crate::distance::dot::dot;
@@ -1128,7 +1209,7 @@ mod x86 {
             min_keys[0] = m0;
             min_keys[1] = m1;
             return true;
-        } else {
+        } else if nq == 3 {
             // `nq == 3`: single fused pass over `tile_vals` for all 3 queries + norm.
             let q0 = q_base;
             let q1 = q_base.add(dim);
@@ -1177,6 +1258,9 @@ mod x86 {
             min_keys[1] = m1;
             min_keys[2] = m2;
             return true;
+        } else {
+            // Callers validate `nq >= 2` before entering `avx512_f32_tile`.
+            unreachable!("avx512_f32_tile requires nq >= 2");
         }
 
         let mut qi = 4usize;
@@ -1385,8 +1469,12 @@ mod x86 {
             dim: usize,
             min_keys_scratch: &mut Vec<i32>,
         ) -> f32 {
-            let nq = query_norms.len();
-            let nd = row_vals.len() / dim;
+            let (nq, nd) = validate_multivec_row_shape(query, query_norms, row_vals, dim);
+            if nq <= 1 || nd == 0 || !query_norms.iter().copied().all(is_finite_positive) {
+                return cosine_row_with_pair(query, query_norms, row_vals, dim, |q, qn, v| {
+                    cosine_x86::cosine_f32_avx512(q, qn, v)
+                });
+            }
             let mut stack_keys = [i32::MAX; STACK_MIN_KEYS];
             let min_keys = init_min_keys(nq, &mut stack_keys, min_keys_scratch);
 
@@ -1416,8 +1504,12 @@ mod x86 {
             dim: usize,
             min_keys_scratch: &mut Vec<i32>,
         ) -> f32 {
-            let nq = query_norms.len();
-            let nd = row_vals.len() / dim;
+            let (nq, nd) = validate_multivec_row_shape(query, query_norms, row_vals, dim);
+            if nq <= 1 || nd == 0 || !query_norms.iter().copied().all(is_finite_positive) {
+                return cosine_row_with_pair(query, query_norms, row_vals, dim, |q, qn, y| {
+                    cosine_x86::cosine_f32_avx_fma(q, qn, y)
+                });
+            }
             let unrolled16 = (dim / 16) * 16;
             let aligned8 = (dim / 8) * 8;
             let mut doc_norms = [0.0f32; DOC_TILE];
@@ -1592,8 +1684,12 @@ mod x86 {
             dim: usize,
             min_keys_scratch: &mut Vec<i32>,
         ) -> f32 {
-            let nq = query_norms.len();
-            let nd = row_vals.len() / dim;
+            let (nq, nd) = validate_multivec_row_shape(query, query_norms, row_vals, dim);
+            if nq <= 1 || nd == 0 || !query_norms.iter().copied().all(is_finite_positive) {
+                return cosine_row_with_pair(query, query_norms, row_vals, dim, |q, qn, y| {
+                    cosine_x86::cosine_f32_avx(q, qn, y)
+                });
+            }
             let aligned8 = (dim / 8) * 8;
             let mut doc_norms = [0.0f32; DOC_TILE];
             let mut stack_keys = [i32::MAX; STACK_MIN_KEYS];
@@ -1755,8 +1851,12 @@ mod x86 {
             dim: usize,
             min_keys_scratch: &mut Vec<i32>,
         ) -> f32 {
-            let nq = query_norms.len();
-            let nd = row_vals.len() / dim;
+            let (nq, nd) = validate_multivec_row_shape(query, query_norms, row_vals, dim);
+            if nq <= 1 || nd == 0 || !query_norms.iter().copied().all(is_finite_positive) {
+                return cosine_row_with_pair(query, query_norms, row_vals, dim, |q, qn, y| {
+                    cosine_x86::cosine_f64_avx512(q, qn, y)
+                });
+            }
             let unrolled = (dim / 8) * 8;
             let q_base = query.as_ptr();
             let mut doc_norms = [0.0f32; DOC_TILE];
@@ -2011,8 +2111,12 @@ mod x86 {
             dim: usize,
             min_keys_scratch: &mut Vec<i32>,
         ) -> f32 {
-            let nq = query_norms.len();
-            let nd = row_vals.len() / dim;
+            let (nq, nd) = validate_multivec_row_shape(query, query_norms, row_vals, dim);
+            if nq <= 1 || nd == 0 || !query_norms.iter().copied().all(is_finite_positive) {
+                return cosine_row_with_pair(query, query_norms, row_vals, dim, |q, qn, y| {
+                    cosine_x86::cosine_f64_avx_fma(q, qn, y)
+                });
+            }
             let unrolled8 = (dim / 8) * 8;
             let aligned4 = (dim / 4) * 4;
             let mut doc_norms = [0.0f32; DOC_TILE];
@@ -2194,8 +2298,12 @@ mod x86 {
             dim: usize,
             min_keys_scratch: &mut Vec<i32>,
         ) -> f32 {
-            let nq = query_norms.len();
-            let nd = row_vals.len() / dim;
+            let (nq, nd) = validate_multivec_row_shape(query, query_norms, row_vals, dim);
+            if nq <= 1 || nd == 0 || !query_norms.iter().copied().all(is_finite_positive) {
+                return cosine_row_with_pair(query, query_norms, row_vals, dim, |q, qn, y| {
+                    cosine_x86::cosine_f64_avx(q, qn, y)
+                });
+            }
             let aligned4 = (dim / 4) * 4;
             let mut doc_norms = [0.0f32; DOC_TILE];
             let mut stack_keys = [i32::MAX; STACK_MIN_KEYS];
@@ -2414,6 +2522,7 @@ lance_core::target_kernel! {
     #[target_features()]
     #[candidate(HALF32_NORM_SCALAR: Half32NormKernel)]
     fn half32_norm_scalar(v_f32: &[f32], dim: usize, out: &mut [f32]) -> bool {
+        validate_half32_norm_shape(v_f32, dim, out);
         for (dst, v) in out.iter_mut().zip(v_f32.chunks_exact(dim)) {
             let yn = dot_32lane_nonfma_scalar(v, v).sqrt();
             if !is_finite_positive(yn) {
@@ -2436,6 +2545,7 @@ lance_core::target_kernel! {
         dim: usize,
         min_keys: &mut [i32],
     ) {
+        let _ = validate_half32_tile_shape(q_f32, q_norms, v_f32, v_norms, dim, min_keys);
         for ((q, &qn), mk) in q_f32
             .chunks_exact(dim)
             .zip(q_norms)
@@ -2456,7 +2566,10 @@ lance_core::target_kernel! {
 mod half32_x86 {
     use std::arch::x86_64::*;
 
-    use super::{Half32NormKernel, Half32TileKernel, f32_to_total_key, is_finite_positive};
+    use super::{
+        Half32NormKernel, Half32TileKernel, f32_to_total_key, is_finite_positive,
+        validate_half32_norm_shape, validate_half32_tile_shape,
+    };
 
     #[inline]
     #[target_feature(enable = "avx512f")]
@@ -2505,6 +2618,7 @@ mod half32_x86 {
         #[target_features("avx512f")]
         #[candidate(pub(super) HALF32_NORM_AVX512: Half32NormKernel)]
         pub(super) fn half32_norm_avx512(v_f32: &[f32], dim: usize, out: &mut [f32]) -> bool {
+            validate_half32_norm_shape(v_f32, dim, out);
             let chunked = (dim / 32) * 32;
             for (dst, v) in out.iter_mut().zip(v_f32.chunks_exact(dim)) {
                 // SAFETY: AVX-512F enabled by `target_kernel!`; `v.len() == dim`.
@@ -2529,8 +2643,8 @@ mod half32_x86 {
             dim: usize,
             min_keys: &mut [i32],
         ) {
-            let nq = q_norms.len();
-            let nd = v_norms.len();
+            let (nq, nd) =
+                validate_half32_tile_shape(q_f32, q_norms, v_f32, v_norms, dim, min_keys);
             let chunked = (dim / 32) * 32;
             let q_base = q_f32.as_ptr();
             let v_base = v_f32.as_ptr();
@@ -2717,6 +2831,7 @@ mod half32_x86 {
         #[target_features("avx")]
         #[candidate(pub(super) HALF32_NORM_AVX: Half32NormKernel)]
         pub(super) fn half32_norm_avx(v_f32: &[f32], dim: usize, out: &mut [f32]) -> bool {
+            validate_half32_norm_shape(v_f32, dim, out);
             let chunked = (dim / 32) * 32;
             for (dst, v) in out.iter_mut().zip(v_f32.chunks_exact(dim)) {
                 // SAFETY: AVX enabled by `target_kernel!`; `v.len() == dim`.
@@ -2741,8 +2856,8 @@ mod half32_x86 {
             dim: usize,
             min_keys: &mut [i32],
         ) {
-            let nq = q_norms.len();
-            let nd = v_norms.len();
+            let (nq, nd) =
+                validate_half32_tile_shape(q_f32, q_norms, v_f32, v_norms, dim, min_keys);
             let chunked = (dim / 32) * 32;
             let q_base = q_f32.as_ptr();
             let v_base = v_f32.as_ptr();
@@ -3775,5 +3890,213 @@ mod tests {
         let q_norms: Vec<f32> = query.chunks_exact(dim).map(norm_l2).collect();
         let want = cosine_row_with_pair(&query, &q_norms, &row, dim, f64::cosine_fast);
         assert_eq!(got[0].to_bits(), want.to_bits());
+    }
+
+    /// Gate 2 r1 regression: direct calls to every `target_kernel!` entry point
+    /// must be sound and bit-exact for `nq = 0, 1, 2, 3`, `nd = 0`, and non-finite
+    /// `query_norms` without relying on outer `arrow.rs` guards.
+    #[test]
+    fn test_direct_target_kernels_small_empty_and_nonfinite_queries() {
+        let dim = 19usize;
+        let row32: Vec<f32> = (0..5 * dim).map(|i| (i % 13) as f32 * 0.25 - 1.5).collect();
+        let row64: Vec<f64> = row32.iter().map(|&x| x as f64).collect();
+        let mut scratch = Vec::new();
+
+        for &nq in &[0usize, 1, 2, 3] {
+            let q32: Vec<f32> = (0..nq * dim).map(|i| (i % 11) as f32 * 0.2 - 1.0).collect();
+            let q32_norms: Vec<f32> = q32.chunks_exact(dim).map(norm_l2).collect();
+            let mut q32_nonfin = q32_norms.clone();
+            if !q32_nonfin.is_empty() {
+                q32_nonfin[0] = 0.0;
+            }
+            for (row, qn_slice) in [
+                (row32.as_slice(), q32_norms.as_slice()),
+                (&[][..], q32_norms.as_slice()),
+                (row32.as_slice(), q32_nonfin.as_slice()),
+            ] {
+                for (mv_c, pair_c) in MULTIVEC_COSINE_F32
+                    .candidates()
+                    .iter()
+                    .zip(COSINE_F32.candidates())
+                {
+                    let (Some(mv_k), Some(pair_k)) = (mv_c.kernel(), pair_c.kernel()) else {
+                        continue;
+                    };
+                    let got = unsafe { (mv_k.as_fn())(&q32, qn_slice, row, dim, &mut scratch) };
+                    let want = cosine_row_with_pair(&q32, qn_slice, row, dim, |q, qn, v| {
+                        pair_k.call(q, qn, v)
+                    });
+                    if want.is_nan() {
+                        assert!(
+                            got.is_nan(),
+                            "f32 {} nq={nq} nd={}",
+                            mv_c.name(),
+                            row.len() / dim
+                        );
+                    } else {
+                        assert_eq!(
+                            got.to_bits(),
+                            want.to_bits(),
+                            "f32 {} nq={nq} nd={}",
+                            mv_c.name(),
+                            row.len() / dim
+                        );
+                    }
+                }
+            }
+
+            let q64: Vec<f64> = q32.iter().map(|&x| x as f64).collect();
+            let q64_norms: Vec<f32> = q64.chunks_exact(dim).map(norm_l2).collect();
+            for row in [row64.as_slice(), &[][..]] {
+                for (mv_c, pair_c) in MULTIVEC_COSINE_F64
+                    .candidates()
+                    .iter()
+                    .zip(COSINE_F64.candidates())
+                {
+                    let (Some(mv_k), Some(pair_k)) = (mv_c.kernel(), pair_c.kernel()) else {
+                        continue;
+                    };
+                    let got = unsafe { (mv_k.as_fn())(&q64, &q64_norms, row, dim, &mut scratch) };
+                    let want = cosine_row_with_pair(&q64, &q64_norms, row, dim, |q, qn, v| {
+                        pair_k.call(q, qn, v)
+                    });
+                    if want.is_nan() {
+                        assert!(
+                            got.is_nan(),
+                            "f64 {} nq={nq} nd={}",
+                            mv_c.name(),
+                            row.len() / dim
+                        );
+                    } else {
+                        assert_eq!(
+                            got.to_bits(),
+                            want.to_bits(),
+                            "f64 {} nq={nq} nd={}",
+                            mv_c.name(),
+                            row.len() / dim
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Gate 2 r1 regression: direct calls to every `target_kernel!` entry point
+    /// with mismatched slice/norm lengths or `dim == 0` must panic cleanly before
+    /// any raw pointer arithmetic.
+    #[test]
+    fn test_direct_target_kernels_reject_mismatched_shapes() {
+        let dim = 16usize;
+        let q32 = vec![1.0f32; dim];
+        let v32 = vec![1.0f32; 2 * dim];
+        let q64 = vec![1.0f64; dim];
+        let v64 = vec![1.0f64; 2 * dim];
+
+        for cand in MULTIVEC_COSINE_F32.candidates() {
+            let Some(k) = cand.kernel() else { continue };
+            let f = k.as_fn();
+            // query shorter than query_norms.len() * dim
+            assert!(
+                std::panic::catch_unwind(|| {
+                    let mut s = Vec::new();
+                    unsafe { f(&q32, &[1.0, 1.0, 1.0], &v32, dim, &mut s) }
+                })
+                .is_err(),
+                "{} must reject short query",
+                cand.name()
+            );
+            // dim == 0
+            assert!(
+                std::panic::catch_unwind(|| {
+                    let mut s = Vec::new();
+                    unsafe { f(&[], &[], &[], 0, &mut s) }
+                })
+                .is_err(),
+                "{} must reject dim == 0",
+                cand.name()
+            );
+            // row_vals not multiple of dim
+            assert!(
+                std::panic::catch_unwind(|| {
+                    let mut s = Vec::new();
+                    unsafe { f(&q32, &[1.0], &v32[..dim + 1], dim, &mut s) }
+                })
+                .is_err(),
+                "{} must reject ragged row_vals",
+                cand.name()
+            );
+        }
+
+        for cand in MULTIVEC_COSINE_F64.candidates() {
+            let Some(k) = cand.kernel() else { continue };
+            let f = k.as_fn();
+            assert!(
+                std::panic::catch_unwind(|| {
+                    let mut s = Vec::new();
+                    unsafe { f(&q64, &[1.0, 1.0], &v64, dim, &mut s) }
+                })
+                .is_err(),
+                "{} must reject short query",
+                cand.name()
+            );
+            assert!(
+                std::panic::catch_unwind(|| {
+                    let mut s = Vec::new();
+                    unsafe { f(&q64, &[1.0], &v64[..dim + 1], dim, &mut s) }
+                })
+                .is_err(),
+                "{} must reject ragged row_vals",
+                cand.name()
+            );
+        }
+
+        for cand in HALF32_NORM.candidates() {
+            let Some(k) = cand.kernel() else { continue };
+            let f = k.as_fn();
+            assert!(
+                std::panic::catch_unwind(|| {
+                    let mut out = [0.0f32; 3];
+                    unsafe { f(&v32, dim, &mut out) }
+                })
+                .is_err(),
+                "{} must reject short v_f32",
+                cand.name()
+            );
+        }
+
+        for cand in HALF32_TILE.candidates() {
+            let Some(k) = cand.kernel() else { continue };
+            let f = k.as_fn();
+            // short q_f32
+            assert!(
+                std::panic::catch_unwind(|| {
+                    let mut mk = [i32::MAX; 4];
+                    unsafe { f(&q32, &[1.0; 4], &v32, &[1.0; 2], dim, &mut mk) }
+                })
+                .is_err(),
+                "{} must reject short q_f32",
+                cand.name()
+            );
+            // short v_f32
+            assert!(
+                std::panic::catch_unwind(|| {
+                    let mut mk = [i32::MAX; 1];
+                    unsafe { f(&q32, &[1.0], &v32, &[1.0; 5], dim, &mut mk) }
+                })
+                .is_err(),
+                "{} must reject short v_f32",
+                cand.name()
+            );
+            // short min_keys
+            assert!(
+                std::panic::catch_unwind(|| {
+                    let mut mk = [];
+                    unsafe { f(&q32, &[1.0], &v32, &[1.0; 2], dim, &mut mk) }
+                })
+                .is_err(),
+                "{} must reject short min_keys",
+                cand.name()
+            );
+        }
     }
 }
