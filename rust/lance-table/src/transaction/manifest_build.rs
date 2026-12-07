@@ -1924,6 +1924,7 @@ impl Transaction {
         drop(original_indices);
 
         let cleaned_fragment_ids = Self::normalize_fragments(&mut final_fragments)?;
+        Self::check_row_lineage_carriers(&final_fragments).map_err(|(_, error)| error)?;
         let changed_fragment_ids = self.changed_fragment_ids().map(|mut ids| {
             ids.extend(cleaned_fragment_ids);
             ids
@@ -2286,9 +2287,11 @@ impl Transaction {
 
     /// Put an assembled fragment list into the shape the manifest requires:
     /// ordered by id, with no data file left holding only tombstoned fields,
-    /// with each fragment's overlays in oldest-to-newest order, and with every
-    /// spilled row lineage sequence still in its carrier file. Returns the ids
-    /// of the fragments that lost a data file.
+    /// and with each fragment's overlays in oldest-to-newest order. Returns the
+    /// ids of the fragments that lost a data file.
+    ///
+    /// Follow with [`Self::check_row_lineage_carriers`], which needs the data
+    /// files this leaves.
     pub(super) fn normalize_fragments(fragments: &mut [Fragment]) -> Result<Vec<u64>> {
         // If a fragment was reserved then it may not belong at the end of the list.
         fragments.sort_by_key(|frag| frag.id);
@@ -2303,7 +2306,14 @@ impl Transaction {
                 crate::format::overlay::verify_overlays_newest_last(&fragment.overlays)?;
             }
         }
+        Ok(cleaned_fragment_ids)
+    }
 
+    /// Check that every spilled row lineage sequence is still in its carrier
+    /// file, returning the id of the first fragment that lost one.
+    pub(super) fn check_row_lineage_carriers(
+        fragments: &[Fragment],
+    ) -> std::result::Result<(), (u64, Error)> {
         // A spilled row lineage sequence lives only in its carrier file. An
         // operation that dropped or duplicated that file would otherwise go
         // unnoticed until the next read, by which time cleanup may have
@@ -2311,10 +2321,12 @@ impl Transaction {
         // this operation touched: the check reads metadata only, skips
         // fragments that spill nothing, and also refuses to build on a
         // manifest that already lost a carrier.
-        for fragment in fragments.iter() {
-            fragment.validate_row_lineage_carriers()?;
+        for fragment in fragments {
+            fragment
+                .validate_row_lineage_carriers()
+                .map_err(|error| (fragment.id, error))?;
         }
-        Ok(cleaned_fragment_ids)
+        Ok(())
     }
 
     /// Build the manifest itself from an already-decided schema and fragment
