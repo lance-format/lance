@@ -26,7 +26,6 @@ use lance_index::{
         list_element::ListElementIndex,
         registry::{TrainingCriteria, TrainingOrdering},
         seed::{FragmentSeed, SEED_META_KEY_PREFIX},
-        table_files_to_index,
         zonemap::ZoneMapIndexVersion,
     },
 };
@@ -2138,15 +2137,15 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                     new_uuid,
                     vec![removed_segment],
                     new_fragment_bitmap,
-                    CreatedIndex {
-                        index_details: removed_segment
+                    (
+                        removed_segment
                             .index_details
                             .as_deref()
                             .cloned()
                             .unwrap_or_else(vector_index_details_default),
-                        index_version: removed_segment.index_version as u32,
-                        files: table_files_to_index(files),
-                    },
+                        removed_segment.index_version as u32,
+                        files,
+                    ),
                     removed_segment.dataset_version,
                 ))
             } else {
@@ -2246,11 +2245,7 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                     new_uuid,
                     removed_indices,
                     frag_bitmap,
-                    CreatedIndex {
-                        index_details,
-                        index_version,
-                        files: table_files_to_index(files),
-                    },
+                    (index_details, index_version, files),
                     new_dataset_version,
                 ))
             }
@@ -2313,7 +2308,11 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                 new_uuid,
                 Vec::new(),
                 base_unindexed_bitmap,
-                created_index,
+                (
+                    created_index.index_details,
+                    created_index.index_version,
+                    index_files_to_table(created_index.files),
+                ),
                 dataset.manifest.version,
             ))
         } else {
@@ -2597,12 +2596,22 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                         new_uuid,
                         selected_old_indices.to_vec(),
                         frag_bitmap,
-                        created_index,
+                        (
+                            created_index.index_details,
+                            created_index.index_version,
+                            index_files_to_table(created_index.files),
+                        ),
                         new_dataset_version,
                     ))
                 }
                 it if it.is_scalar() => {
-                    let Some(result) = merge_scalar_indices(
+                    let Some((
+                        new_uuid,
+                        removed_indices,
+                        new_fragment_bitmap,
+                        created_index,
+                        new_dataset_version,
+                    )) = merge_scalar_indices(
                         dataset.clone(),
                         old_indices,
                         unindexed,
@@ -2615,7 +2624,17 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                     else {
                         return Ok(None);
                     };
-                    Ok(result)
+                    Ok((
+                        new_uuid,
+                        removed_indices,
+                        new_fragment_bitmap,
+                        (
+                            created_index.index_details,
+                            created_index.index_version,
+                            index_files_to_table(created_index.files),
+                        ),
+                        new_dataset_version,
+                    ))
                 }
                 _ => Err(Error::index(format!(
                     "Append index: invalid index type: {:?}",
@@ -2624,14 +2643,15 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
             }
         }?;
 
+    let (new_index_details, new_index_version, files) = created_index;
     Ok(Some(IndexMergeResults {
         new_uuid,
         removed_indices,
         new_fragment_bitmap,
         new_dataset_version,
-        new_index_version: created_index.index_version as i32,
-        new_index_details: created_index.index_details,
-        files: index_files_to_table(created_index.files),
+        new_index_version: new_index_version as i32,
+        new_index_details,
+        files,
     }))
 }
 

@@ -20,6 +20,7 @@ use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use futures::TryStreamExt;
 use lance_arrow::{FixedSizeListArrayExt, SchemaExt};
 use lance_core::cache::{CacheActivity, CacheSnapshotMode, LanceCache};
+use lance_core::datatypes::BlobHandling;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
@@ -42,6 +43,7 @@ use roaring::RoaringBitmap;
 use rstest::rstest;
 
 use crate::Error;
+use crate::blob::{BlobArrayBuilder, blob_field};
 use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::optimize::remapping::remap_column_index;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
@@ -66,6 +68,120 @@ use crate::session::index_caches::{
 // `knn` module, so the tests below cover that surface too.
 use crate::io::exec::{ANNIvfBatchExec, QUERY_INDEX_COL};
 use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
+
+#[rstest]
+#[case::flat_postfilter(false, false)]
+#[case::flat_prefilter(false, true)]
+#[case::ivf_pq_postfilter(true, false)]
+#[case::ivf_pq_prefilter(true, true)]
+#[tokio::test]
+async fn test_all_binary_vector_search_with_blob_filter(
+    #[case] indexed: bool,
+    #[case] prefilter: bool,
+) {
+    let num_rows = 32;
+    let dim = 2;
+    let has_blob = |row: usize| row % 3 != 1;
+    let vectors = FixedSizeListArray::try_new_from_values(
+        Float32Array::from_iter_values((0..num_rows).flat_map(|row| [row as f32; 2])),
+        dim,
+    )
+    .unwrap();
+    let mut blobs = BlobArrayBuilder::new(num_rows);
+    for row in 0..num_rows {
+        if has_blob(row) {
+            blobs.push_bytes([row as u8; 16]).unwrap();
+        } else {
+            blobs.push_null().unwrap();
+        }
+    }
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("vec", vectors.data_type().clone(), false),
+        blob_field("blobs", true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(vectors), blobs.finish().unwrap()],
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::Stable),
+            max_rows_per_file: 16,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    if indexed {
+        let params = VectorIndexParams::ivf_pq(2, 4, 2, MetricType::L2, 2);
+        dataset
+            .create_index(&["vec"], IndexType::Vector, None, &params, false)
+            .await
+            .unwrap();
+    }
+
+    let mut scan = dataset.scan();
+    scan.nearest(
+        "vec",
+        &Float32Array::from(vec![0.0; dim as usize]),
+        num_rows,
+    )
+    .unwrap()
+    .minimum_nprobes(2)
+    .prefilter(prefilter)
+    .filter("blobs IS NOT NULL")
+    .unwrap()
+    .project(&["blobs", DIST_COL])
+    .unwrap()
+    .blob_handling(BlobHandling::AllBinary);
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert_eq!(plan.contains("ANNSubIndex"), indexed, "{plan}");
+
+    let result = scan.try_into_batch().await.unwrap();
+    let result_schema = result.schema();
+    assert_eq!(
+        result_schema
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>(),
+        ["blobs", DIST_COL]
+    );
+    let distances = result[DIST_COL].as_primitive::<Float32Type>();
+    assert_eq!(distances.null_count(), 0);
+    assert!(distances.values().windows(2).all(|pair| pair[0] <= pair[1]));
+
+    assert_eq!(result["blobs"].data_type(), &DataType::LargeBinary);
+    let mut payloads = result["blobs"]
+        .as_binary::<i64>()
+        .iter()
+        .collect::<Option<Vec<_>>>()
+        .unwrap();
+    let expected_rows = (0..num_rows).filter(|&row| has_blob(row));
+    let expected_payloads = expected_rows
+        .clone()
+        .map(|row| [row as u8; 16])
+        .collect::<Vec<_>>();
+    if indexed {
+        // PQ approximates distances and may change the order of close neighbors.
+        payloads.sort_unstable();
+    } else {
+        let expected_distances = expected_rows
+            .map(|row| 2.0 * (row * row) as f32)
+            .collect::<Vec<_>>();
+        assert_eq!(distances.values(), &expected_distances);
+    }
+    assert_eq!(
+        payloads,
+        expected_payloads
+            .iter()
+            .map(|payload| payload.as_slice())
+            .collect::<Vec<_>>()
+    );
+}
 
 #[rstest]
 #[case::created("_row_created_at_version")]
@@ -179,7 +295,10 @@ async fn test_knn_nodes(
             ),
             ArrowField::new(DIST_COL, DataType::Float32, true),
         ])
-        .with_metadata([("dataset".into(), "vector".into())].into())
+        .with_metadata(HashMap::from([(
+            "dataset".to_string(),
+            "vector".to_string()
+        )]))
     );
 
     let expected_i = BTreeSet::from_iter(vec![1, 81, 161, 241, 321]);
@@ -2319,7 +2438,10 @@ async fn test_knn_with_prefilter(
             ),
             ArrowField::new(DIST_COL, DataType::Float32, true),
         ])
-        .with_metadata([("dataset".into(), "vector".into())].into())
+        .with_metadata(HashMap::from([(
+            "dataset".to_string(),
+            "vector".to_string()
+        )]))
     );
 
     // These match the query exactly.  The 5 results must include these 3.
@@ -2451,7 +2573,10 @@ async fn test_knn_with_filter(
             ),
             ArrowField::new(DIST_COL, DataType::Float32, true),
         ])
-        .with_metadata([("dataset".into(), "vector".into())].into())
+        .with_metadata(HashMap::from([(
+            "dataset".to_string(),
+            "vector".to_string()
+        )]))
     );
 
     let expected_i = BTreeSet::from_iter(vec![161, 241, 321]);
@@ -2601,7 +2726,10 @@ async fn test_refine_factor(
             ),
             ArrowField::new(DIST_COL, DataType::Float32, true),
         ])
-        .with_metadata([("dataset".into(), "vector".into())].into())
+        .with_metadata(HashMap::from([(
+            "dataset".to_string(),
+            "vector".to_string()
+        )]))
     );
 
     let expected_i = BTreeSet::from_iter(vec![1, 81, 161, 241, 321]);
@@ -5384,4 +5512,585 @@ async fn test_multivector_scores_do_not_depend_on_batch_size() {
     let expected = search(None).await;
     assert_eq!(expected.len(), 10);
     assert_eq!(search(Some(8)).await, expected);
+}
+
+fn batch_ids_and_dist_bits(batch: &RecordBatch) -> Vec<(u64, u32)> {
+    batch_row_ids(batch)
+        .into_iter()
+        .zip(
+            batch[DIST_COL]
+                .as_primitive::<Float32Type>()
+                .values()
+                .iter()
+                .map(|d| d.to_bits()),
+        )
+        .collect()
+}
+
+#[tokio::test]
+async fn test_fused_ivf_rq_quantized_refine_bit_exact_parity_and_concurrency() {
+    let mut fixture = TestVectorDataset::new(LanceFileVersion::Stable, false)
+        .await
+        .unwrap();
+    RefinementIndex::Rq(5).build(&mut fixture.dataset).await;
+    let dataset = fixture.dataset;
+
+    let query_vec = Float32Array::from(vec![0.37_f32; 32]);
+    let k = 8usize;
+    let factor = 4u32;
+
+    // Reference via un-fused two-call VectorIndex methods.
+    let index_meta = dataset.load_indices_by_name("idx").await.unwrap();
+    assert_eq!(index_meta.len(), 1);
+    let raw_index = dataset
+        .open_vector_index("vec", &index_meta[0].uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let query_array: ArrayRef = Arc::new(query_vec.clone());
+    let (part_ids, q_c_dists) = raw_index
+        .find_partitions(&Query {
+            column: "vec".to_string(),
+            key: query_array.clone(),
+            k,
+            lower_bound: None,
+            upper_bound: None,
+            minimum_nprobes: 4,
+            maximum_nprobes: Some(4),
+            search_effort: 1.0,
+            ef: None,
+            refine_factor: None,
+            metric_type: Some(MetricType::L2),
+            use_index: true,
+            query_parallelism: 0,
+            dist_q_c: 0.0,
+            approx_mode: ApproxMode::Normal,
+            rq_graph_scoring: Default::default(),
+            segment_ef: Default::default(),
+        })
+        .unwrap();
+    let mut ref_rows = Vec::new();
+    for idx in 0..part_ids.len() {
+        let part_id = part_ids.value(idx) as usize;
+        let dist_q_c = q_c_dists.value(idx);
+        let coarse_q = Query {
+            column: "vec".to_string(),
+            key: query_array.clone(),
+            k,
+            lower_bound: None,
+            upper_bound: None,
+            minimum_nprobes: 4,
+            maximum_nprobes: Some(4),
+            search_effort: 1.0,
+            ef: None,
+            refine_factor: None,
+            metric_type: Some(MetricType::L2),
+            use_index: true,
+            query_parallelism: 0,
+            dist_q_c,
+            approx_mode: ApproxMode::Fast,
+            rq_graph_scoring: Default::default(),
+            segment_ef: Default::default(),
+        };
+        let discovered = raw_index
+            .search_in_partition_with_candidates(
+                part_id,
+                &coarse_q,
+                Arc::new(lance_index::prefilter::NoFilter),
+                &NoOpMetricsCollector,
+                k * factor as usize,
+            )
+            .await
+            .unwrap();
+        let offsets: Vec<u32> = discovered
+            .candidates
+            .iter()
+            .map(|c| c.offset_in_partition)
+            .collect();
+        let mut score_q = coarse_q.clone();
+        score_q.approx_mode = ApproxMode::Normal;
+        let scored = raw_index
+            .score_partition_candidates(part_id, &score_q, &offsets, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        let mut part_pairs: Vec<(lance_index::vector::graph::OrderedFloat, u64)> = scored[DIST_COL]
+            .as_primitive::<Float32Type>()
+            .values()
+            .iter()
+            .copied()
+            .zip(
+                scored[ROW_ID]
+                    .as_primitive::<UInt64Type>()
+                    .values()
+                    .iter()
+                    .copied(),
+            )
+            .filter(|(d, _)| !d.is_nan())
+            .map(|(d, id)| (d.into(), id))
+            .collect();
+        part_pairs.sort_unstable();
+        part_pairs.truncate(k);
+        ref_rows.extend(part_pairs);
+    }
+    ref_rows.sort_unstable();
+    ref_rows.truncate(k);
+    let expected: Vec<(u64, u32)> = ref_rows
+        .into_iter()
+        .map(|(d, id)| (id, d.0.to_bits()))
+        .collect();
+
+    // 1. Uncached chunked path (`LanceCache::no_cache()`).
+    let mut uncached = dataset.clone();
+    uncached.index_cache = Arc::new(DSIndexCache(LanceCache::no_cache()));
+    let mut scan_uncached = uncached.scan();
+    scan_uncached
+        .nearest("vec", &query_vec, k)
+        .unwrap()
+        .nprobes(4)
+        .quantized_refine(factor)
+        .with_row_id()
+        .project(&[ROW_ID])
+        .unwrap();
+    let res_uncached = scan_uncached.try_into_batch().await.unwrap();
+    assert_eq!(batch_ids_and_dist_bits(&res_uncached), expected);
+
+    // 2. Parallel fused path (`query_parallelism > 1`).
+    let mut scan_parallel = uncached.scan();
+    scan_parallel
+        .nearest("vec", &query_vec, k)
+        .unwrap()
+        .nprobes(4)
+        .quantized_refine(factor)
+        .with_row_id()
+        .project(&[ROW_ID])
+        .unwrap();
+    scan_parallel.query_parallelism(4);
+    let res_parallel = scan_parallel.try_into_batch().await.unwrap();
+    assert_eq!(batch_ids_and_dist_bits(&res_parallel), expected);
+
+    // 3. Cached same-key concurrency (single-flight) + warm hit.
+    let before = refinement_cache_activity(&dataset).await;
+    let futs = (0..6).map(|_| {
+        let ds = dataset.clone();
+        let qv = query_vec.clone();
+        async move {
+            let mut scan = ds.scan();
+            scan.nearest("vec", &qv, k)
+                .unwrap()
+                .nprobes(4)
+                .quantized_refine(factor)
+                .with_row_id()
+                .project(&[ROW_ID])
+                .unwrap();
+            scan.try_into_batch().await.unwrap()
+        }
+    });
+    let concurrent = futures::future::join_all(futs).await;
+    for batch in &concurrent {
+        assert_eq!(batch_ids_and_dist_bits(batch), expected);
+    }
+    let after_concurrent = refinement_cache_activity(&dataset).await;
+    assert!(
+        after_concurrent.loads_succeeded - before.loads_succeeded <= part_ids.len() as u64,
+        "concurrent identical-key misses should coalesce via single-flight: before={before:?} after={after_concurrent:?}"
+    );
+
+    let mut scan_hit = dataset.scan();
+    scan_hit
+        .nearest("vec", &query_vec, k)
+        .unwrap()
+        .nprobes(4)
+        .quantized_refine(factor)
+        .with_row_id()
+        .project(&[ROW_ID])
+        .unwrap();
+    let res_hit = scan_hit.try_into_batch().await.unwrap();
+    let after_hit = refinement_cache_activity(&dataset).await;
+    assert_eq!(batch_ids_and_dist_bits(&res_hit), expected);
+    assert_eq!(after_hit.loads_started, after_concurrent.loads_started);
+    assert!(after_hit.hits > after_concurrent.hits);
+}
+
+#[tokio::test]
+async fn test_fused_ivf_rq_quantized_refine_empty_segment_skips_partition_loads() {
+    let mut fixture = TestVectorDataset::new(LanceFileVersion::Stable, false)
+        .await
+        .unwrap();
+    // Append a second fragment with disjoint `i` values so we can build two
+    // physical IVF_RQ segments where a filter matches only segment 0.
+    fixture.append_new_data().await.unwrap();
+    let fragments = fixture.dataset.get_fragments();
+    assert!(fragments.len() >= 2);
+    let frag0 = fragments[0].id() as u32;
+    let frag1 = fragments[1].id() as u32;
+    let params = VectorIndexParams::ivf_rq(2, 5, MetricType::L2);
+    let seg0 = fixture
+        .dataset
+        .create_index_builder(&["vec"], IndexType::Vector, &params)
+        .name("vec_idx".to_string())
+        .fragments(vec![frag0])
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    let seg1 = fixture
+        .dataset
+        .create_index_builder(&["vec"], IndexType::Vector, &params)
+        .name("vec_idx".to_string())
+        .fragments(vec![frag1])
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    fixture
+        .dataset
+        .commit_existing_index_segments("vec_idx", "vec", vec![seg0, seg1])
+        .await
+        .unwrap();
+
+    // Use a fresh empty index cache so every partition load increments parts_loaded.
+    let mut ds = fixture.dataset.clone();
+    ds.index_cache = Arc::new(DSIndexCache(LanceCache::no_cache()));
+
+    let query_vec = Float32Array::from(vec![0.25_f32; 32]);
+    let stats = Arc::new(Mutex::new(ExecutionSummaryCounts::default()));
+    let captured = stats.clone();
+    let mut scan = ds.scan();
+    scan.nearest("vec", &query_vec, 5)
+        .unwrap()
+        .nprobes(2)
+        .quantized_refine(4)
+        .prefilter(true)
+        .filter("i < 20")
+        .unwrap()
+        .project(&["i"])
+        .unwrap()
+        .with_row_id()
+        .scan_stats_callback(Arc::new(move |summary| {
+            *captured.lock().unwrap() = summary.clone();
+        }));
+    let batch = scan.try_into_batch().await.unwrap();
+    assert_eq!(batch.num_rows(), 5);
+    assert!(
+        batch["i"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .all(|&v| v < 20)
+    );
+    // Segment 0 has 2 partitions; segment 1 has 0 matching rows and must load 0 partitions.
+    let summary = stats.lock().unwrap();
+    assert!(
+        summary.parts_loaded <= 2,
+        "unmatched segment should load 0 partitions, got parts_loaded={}",
+        summary.parts_loaded
+    );
+}
+
+#[tokio::test]
+async fn test_fused_ivf_rq_quantized_refine_fri_remap_across_32_row_boundary() {
+    let mut fixture = TestVectorDataset::new(LanceFileVersion::Stable, false)
+        .await
+        .unwrap();
+    // Single-partition IVF_RQ index so row removals at 28..36 cross the 32-row
+    // packed FastScan / remainder-tail boundary after compaction + FRI remap.
+    let params = VectorIndexParams::ivf_rq(1, 5, MetricType::L2);
+    fixture
+        .dataset
+        .create_index(
+            &["vec"],
+            IndexType::Vector,
+            Some("vec_idx".to_string()),
+            &params,
+            true,
+        )
+        .await
+        .unwrap();
+    let pre_index_meta = fixture
+        .dataset
+        .load_indices_by_name("vec_idx")
+        .await
+        .unwrap();
+    let pre_uuid = pre_index_meta[0].uuid;
+    let pre_frags = pre_index_meta[0]
+        .fragment_bitmap
+        .clone()
+        .expect("index must have fragment_bitmap");
+    let pre_live_frags: Vec<u64> = fixture.dataset.fragments().iter().map(|f| f.id).collect();
+
+    fixture.dataset.delete("i >= 28 AND i < 36").await.unwrap();
+    compact_files(
+        &mut fixture.dataset,
+        CompactionOptions {
+            defer_index_remap: true,
+            materialize_deletions: true,
+            materialize_deletions_threshold: 0.0,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    let post_index_meta = fixture
+        .dataset
+        .load_indices_by_name("vec_idx")
+        .await
+        .unwrap();
+    assert_eq!(
+        post_index_meta[0].uuid, pre_uuid,
+        "defer_index_remap compaction must preserve the original index UUID"
+    );
+    assert!(
+        fixture
+            .dataset
+            .open_frag_reuse_index(&NoOpMetricsCollector)
+            .await
+            .unwrap()
+            .is_some(),
+        "defer_index_remap compaction must create a Fragment Reuse Index"
+    );
+    let post_live_frags: Vec<u64> = fixture.dataset.fragments().iter().map(|f| f.id).collect();
+    assert_ne!(
+        post_live_frags, pre_live_frags,
+        "compaction must rewrite live fragments so FRI remaps pre-compaction row addresses"
+    );
+    let _ = pre_frags;
+
+    let query_vec = Float32Array::from(vec![0.11_f32; 32]);
+    let k = 10usize;
+    let factor = 4u32;
+
+    // Compare fused cached/uncached paths against un-fused VectorIndex calls on the same FRI partition.
+    let index_meta = fixture
+        .dataset
+        .load_indices_by_name("vec_idx")
+        .await
+        .unwrap();
+    let raw_index = fixture
+        .dataset
+        .open_vector_index("vec", &index_meta[0].uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let query_array: ArrayRef = Arc::new(query_vec.clone());
+    let coarse_q = Query {
+        column: "vec".to_string(),
+        key: query_array.clone(),
+        k,
+        lower_bound: None,
+        upper_bound: None,
+        minimum_nprobes: 1,
+        maximum_nprobes: Some(1),
+        search_effort: 1.0,
+        ef: None,
+        refine_factor: None,
+        metric_type: Some(MetricType::L2),
+        use_index: true,
+        query_parallelism: 0,
+        dist_q_c: 0.0,
+        approx_mode: ApproxMode::Fast,
+        rq_graph_scoring: Default::default(),
+        segment_ef: Default::default(),
+    };
+    let (_, q_c_dists) = raw_index.find_partitions(&coarse_q).unwrap();
+    let mut coarse_q = coarse_q;
+    coarse_q.dist_q_c = q_c_dists.value(0);
+    let discovered = raw_index
+        .search_in_partition_with_candidates(
+            0,
+            &coarse_q,
+            Arc::new(lance_index::prefilter::NoFilter),
+            &NoOpMetricsCollector,
+            k * factor as usize,
+        )
+        .await
+        .unwrap();
+    let offsets: Vec<u32> = discovered
+        .candidates
+        .iter()
+        .map(|c| c.offset_in_partition)
+        .collect();
+    let mut score_q = coarse_q.clone();
+    score_q.approx_mode = ApproxMode::Normal;
+    let scored = raw_index
+        .score_partition_candidates(0, &score_q, &offsets, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let mut ref_pairs: Vec<(lance_index::vector::graph::OrderedFloat, u64)> = scored[DIST_COL]
+        .as_primitive::<Float32Type>()
+        .values()
+        .iter()
+        .copied()
+        .zip(
+            scored[ROW_ID]
+                .as_primitive::<UInt64Type>()
+                .values()
+                .iter()
+                .copied(),
+        )
+        .filter(|(d, _)| !d.is_nan())
+        .map(|(d, id)| (d.into(), id))
+        .collect();
+    ref_pairs.sort_unstable();
+    ref_pairs.truncate(k);
+    let expected: Vec<(u64, u32)> = ref_pairs
+        .into_iter()
+        .map(|(d, id)| (id, d.0.to_bits()))
+        .collect();
+
+    let mut scan_cached = fixture.dataset.scan();
+    scan_cached
+        .nearest("vec", &query_vec, k)
+        .unwrap()
+        .nprobes(1)
+        .quantized_refine(factor)
+        .with_row_id()
+        .project(&[ROW_ID])
+        .unwrap();
+    let res_cached = scan_cached.try_into_batch().await.unwrap();
+    let got_cached = batch_ids_and_dist_bits(&res_cached);
+    assert_eq!(got_cached, expected);
+    assert!(
+        got_cached
+            .iter()
+            .all(|(row_addr, _)| post_live_frags.contains(&(*row_addr >> 32))),
+        "returned row addresses must be remapped by FRI into post-compaction fragments {post_live_frags:?}"
+    );
+
+    let mut uncached = fixture.dataset.clone();
+    uncached.index_cache = Arc::new(DSIndexCache(LanceCache::no_cache()));
+    let mut scan_uncached = uncached.scan();
+    scan_uncached
+        .nearest("vec", &query_vec, k)
+        .unwrap()
+        .nprobes(1)
+        .quantized_refine(factor)
+        .with_row_id()
+        .project(&[ROW_ID])
+        .unwrap();
+    let res_uncached = scan_uncached.try_into_batch().await.unwrap();
+    assert_eq!(batch_ids_and_dist_bits(&res_uncached), expected);
+}
+
+#[tokio::test]
+async fn test_fused_ivf_rq_quantized_refine_late_search_stops_per_partition() {
+    let mut fixture = TestVectorDataset::new(LanceFileVersion::Stable, false)
+        .await
+        .unwrap();
+    let params = VectorIndexParams::ivf_rq(4, 5, MetricType::L2);
+    fixture
+        .dataset
+        .create_index(
+            &["vec"],
+            IndexType::Vector,
+            Some("vec_idx".to_string()),
+            &params,
+            true,
+        )
+        .await
+        .unwrap();
+    let query_vec = Float32Array::from(vec![0.19_f32; 32]);
+
+    // Inspect ordered partition sizes so we pick `k = p0_size + 1`, guaranteeing
+    // initial_search (minimum_nprobes=1) returns `< k` rows, late_search probes
+    // exactly 1 extra partition to satisfy `k`, and skips remaining partitions
+    // (`partitions_searched == 2 < maximum_nprobes = 4`).
+    let index_meta = fixture.dataset.load_indices().await.unwrap();
+    let raw_index = fixture
+        .dataset
+        .open_vector_index("vec", &index_meta[0].uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let probe_q = Query {
+        column: "vec".to_string(),
+        key: Arc::new(query_vec.clone()),
+        k: 1,
+        lower_bound: None,
+        upper_bound: None,
+        minimum_nprobes: 4,
+        maximum_nprobes: Some(4),
+        search_effort: 1.0,
+        ef: None,
+        refine_factor: None,
+        metric_type: Some(MetricType::L2),
+        use_index: true,
+        query_parallelism: 0,
+        dist_q_c: 0.0,
+        approx_mode: ApproxMode::Fast,
+        rq_graph_scoring: Default::default(),
+        segment_ef: Default::default(),
+    };
+    let (ordered_parts, _) = raw_index.find_partitions(&probe_q).unwrap();
+    assert!(
+        ordered_parts.len() >= 4,
+        "expected >= 4 IVF_RQ partitions, got {}",
+        ordered_parts.len()
+    );
+    let p0_size = raw_index.partition_size(ordered_parts.value(0) as usize);
+    let p1_size = raw_index.partition_size(ordered_parts.value(1) as usize);
+    assert!(
+        p0_size > 0 && p1_size > 0,
+        "expected non-empty first two partitions, got p0={p0_size}, p1={p1_size}"
+    );
+    let k = p0_size + 1;
+
+    // First run (cache miss): minimum_nprobes=1 yields p0_size < k rows, so
+    // late_search must probe partition 1 to reach >= k and stop before 2 & 3.
+    let stats_miss = Arc::new(Mutex::new(ExecutionSummaryCounts::default()));
+    let cap = stats_miss.clone();
+    let mut scan = fixture.dataset.scan();
+    scan.nearest("vec", &query_vec, k)
+        .unwrap()
+        .minimum_nprobes(1)
+        .maximum_nprobes(4)
+        .search_effort(0.0)
+        .unwrap()
+        .quantized_refine(2)
+        .with_row_id()
+        .project(&[ROW_ID])
+        .unwrap()
+        .scan_stats_callback(Arc::new(move |s| {
+            *cap.lock().unwrap() = s.clone();
+        }));
+    let first = scan.try_into_batch().await.unwrap();
+    assert_eq!(first.num_rows(), k);
+    assert_eq!(
+        stats_miss
+            .lock()
+            .unwrap()
+            .all_counts
+            .get("partitions_searched"),
+        Some(&2),
+        "late_search must probe 1 extra partition (total 2 < 4) once k is satisfied"
+    );
+
+    // Repeat run (cache hit): bit-identical results and still stops at 2 partitions.
+    let stats_hit = Arc::new(Mutex::new(ExecutionSummaryCounts::default()));
+    let cap_hit = stats_hit.clone();
+    let mut scan_hit = fixture.dataset.scan();
+    scan_hit
+        .nearest("vec", &query_vec, k)
+        .unwrap()
+        .minimum_nprobes(1)
+        .maximum_nprobes(4)
+        .search_effort(0.0)
+        .unwrap()
+        .quantized_refine(2)
+        .with_row_id()
+        .project(&[ROW_ID])
+        .unwrap()
+        .scan_stats_callback(Arc::new(move |s| {
+            *cap_hit.lock().unwrap() = s.clone();
+        }));
+    let second = scan_hit.try_into_batch().await.unwrap();
+    assert_eq!(
+        batch_ids_and_dist_bits(&second),
+        batch_ids_and_dist_bits(&first)
+    );
+    assert_eq!(
+        stats_hit
+            .lock()
+            .unwrap()
+            .all_counts
+            .get("partitions_searched"),
+        Some(&2),
+        "cached repeat must also stop after 2 partitions (< 4)"
+    );
 }

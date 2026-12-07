@@ -9,11 +9,14 @@ use std::sync::Arc;
 
 use crate::exec::{LanceExecutionOptions, get_session_context};
 use crate::expr::safe_coerce_scalar;
-use crate::logical_expr::{coerce_filter_type_to_boolean, get_as_string_scalar_opt, resolve_expr};
+use crate::logical_expr::{
+    ColumnTypes, coerce_filter_type_to_boolean, get_as_string_scalar_opt, resolve_expr,
+};
 use crate::membership::simplify_membership_regions;
 use crate::numeric_coercion::unwrap_widening_casts;
 use crate::signed_zero::{normalize_float_comparisons, rewrite_float_comparisons};
 use crate::sql::{parse_sql_expr, parse_sql_filter};
+use crate::timestamp_coercion::unwrap_timestamp_widening_casts;
 use arrow::compute::CastOptions;
 use arrow_array::ListArray;
 use arrow_buffer::{OffsetBuffer, i256};
@@ -1287,7 +1290,7 @@ impl Planner {
     /// instead of converting the planner's Arrow schema on every call.
     ///
     /// `schema` must describe the same fields as the planner's Arrow schema.
-    pub fn parse_filter_with_schema(&self, filter: &str, schema: &Schema) -> Result<Expr> {
+    pub fn parse_filter_with_schema(&self, filter: &str, schema: &dyn ColumnTypes) -> Result<Expr> {
         // Allow sqlparser to parse filter as part of ONE SQL statement.
         let mut ast_expr = parse_sql_filter(filter)?;
         self.rewrite_filter_lambdas(&mut ast_expr)?;
@@ -1442,6 +1445,15 @@ impl Planner {
         // `Float64` literal, and before the float comparison rewrite, which would
         // otherwise turn a comparison on the cast into ranges on the cast.
         let expr = unwrap_widening_casts(expr, &df_schema)?;
+
+        // Also after coercion, which casts a timestamp column compared with an
+        // operand in a finer unit to that unit, and before `simplify`, which would
+        // move the cast back onto the operand by truncating it to the column's unit.
+        let expr = unwrap_timestamp_widening_casts(
+            expr,
+            &|operand| simplifier.simplify(operand),
+            &df_schema,
+        )?;
 
         // Fold each comparison's own operands and rewrite it before anything above
         // it folds. `simplify` folds an operand and everything above it in one
@@ -2363,8 +2375,12 @@ mod tests {
         #[case] is_key_nullable: bool,
         #[case] is_ancestor_nullable: bool,
     ) {
-        let key = Field::new("id", DataType::Utf8, is_key_nullable)
-            .with_metadata([(LANCE_UNENFORCED_PRIMARY_KEY.to_string(), "true".to_string())].into());
+        let key = Field::new("id", DataType::Utf8, is_key_nullable).with_metadata(
+            std::collections::HashMap::from([(
+                LANCE_UNENFORCED_PRIMARY_KEY.to_string(),
+                "true".to_string(),
+            )]),
+        );
         let schema = Arc::new(Schema::new(vec![Field::new(
             "info",
             DataType::Struct(Fields::from(vec![key])),

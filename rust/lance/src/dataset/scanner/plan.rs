@@ -21,7 +21,10 @@ use arrow_select::concat::concat_batches;
 use datafusion::catalog::Session;
 use datafusion::common::{ScalarValue, exec_datafusion_err};
 use datafusion::config::ConfigOptions;
-use datafusion::logical_expr::{Expr, Operator};
+use datafusion::logical_expr::{
+    Expr, Operator, lit,
+    utils::{conjunction, split_conjunction_owned},
+};
 use datafusion::physical_expr::PhysicalSortExpr;
 use datafusion::physical_optimizer::output_requirements::OutputRequirementExec;
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
@@ -36,7 +39,7 @@ use futures::future::BoxFuture;
 use futures::stream::StreamExt;
 use futures::{FutureExt, TryFutureExt, TryStreamExt};
 use lance_arrow::DataTypeExt;
-use lance_core::datatypes::{Field, OnMissing, Projection};
+use lance_core::datatypes::{BlobHandling, Field, OnMissing, Projection};
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::{ROW_ADDR, ROW_ID, ROW_OFFSET};
@@ -101,13 +104,10 @@ impl Scanner {
     pub fn get_expr_filter(&self) -> Result<Option<Expr>> {
         if let Some(filter) = &self.filter.expr_filter {
             let filter_schema = self.filterable_schema()?;
-            let derived_columns = inlinable_derived_columns(
-                &self.projection_plan,
-                &ArrowSchema::from(filter_schema.as_ref()),
-            )?;
-            Ok(Some(filter.to_datafusion_with_derived_columns(
+            let derived_columns = inlinable_derived_columns(&self.projection_plan, &filter_schema)?;
+            Ok(Some(filter.to_datafusion_with_arrow(
                 self.dataset.schema(),
-                filter_schema.as_ref(),
+                || Ok(filter_schema),
                 &derived_columns,
             )?))
         } else {
@@ -115,11 +115,10 @@ impl Scanner {
         }
     }
 
-    fn add_extra_columns(
+    fn extra_columns(
         &self,
-        schema: Schema,
         fts_document_granularity: Option<DocumentGranularity>,
-    ) -> Result<Schema> {
+    ) -> Vec<ArrowField> {
         let mut extra_columns = vec![ArrowField::new(ROW_OFFSET, DataType::UInt64, true)];
 
         if self.nearest.is_some() || self.minhash_query.is_some() {
@@ -142,14 +141,14 @@ impl Scanner {
             }
         }
 
-        schema.merge(&ArrowSchema::new(extra_columns))
+        extra_columns
     }
 
     /// The full schema available to filters
     ///
     /// This is the schema of the dataset, any metadata columns like _rowid or _rowaddr
     /// and any extra columns like _distance or _score
-    pub(in crate::dataset) fn filterable_schema(&self) -> Result<Arc<Schema>> {
+    pub(in crate::dataset) fn filterable_schema(&self) -> Result<SchemaRef> {
         let fts_document_granularity = self
             .full_text_query
             .as_ref()
@@ -160,18 +159,9 @@ impl Scanner {
     fn filterable_schema_with_fts_granularity(
         &self,
         fts_document_granularity: Option<DocumentGranularity>,
-    ) -> Result<Arc<Schema>> {
-        let base_schema = Projection::full(self.dataset.clone())
-            .with_row_id()
-            .with_row_addr()
-            .with_row_last_updated_at_version()
-            .with_row_created_at_version()
-            .to_schema();
-
-        Ok(Arc::new(self.add_extra_columns(
-            base_schema,
-            fts_document_granularity,
-        )?))
+    ) -> Result<SchemaRef> {
+        self.dataset
+            .filterable_schema(&self.extra_columns(fts_document_granularity))
     }
 
     /// This takes the current output, and the user's requested projection, and calculates the
@@ -494,14 +484,174 @@ impl Scanner {
             self.collect_late_field_ids(field, false, &mut late_ids);
         }
 
-        // Start with the desired fields
-        Ok(desired_projection
+        let filter_projection = requested_filter.union_projection(&refine);
+        let projection = desired_projection
             .clone()
-            // Subtract columns that are expensive
             .subtract_predicate(|f| late_ids.contains(&f.id))
-            // Add back columns that we need for filtering
-            .union_projection(&requested_filter)
-            .union_projection(&refine))
+            .union_projection(&filter_projection);
+        Ok(self.with_filter_blob_descriptors(projection, &filter_projection))
+    }
+
+    pub(super) fn with_filter_blob_descriptors(
+        &self,
+        projection: Projection,
+        filter_projection: &Projection,
+    ) -> Projection {
+        let descriptor_ids = filter_projection
+            .to_bare_schema()
+            .fields_pre_order()
+            .filter(|field| field.is_blob_v2())
+            .map(|field| field.id)
+            .collect();
+        // Filters use descriptors. Keep the requested representation of other fields.
+        let handling =
+            self.blob_handling_with_descriptors(&projection.blob_handling, &descriptor_ids);
+        projection.with_blob_handling(handling)
+    }
+
+    fn blob_handling_with_descriptors(
+        &self,
+        handling: &BlobHandling,
+        descriptor_ids: &HashSet<i32>,
+    ) -> BlobHandling {
+        if descriptor_ids.is_empty() {
+            return handling.clone();
+        }
+        let binary_ids = self
+            .dataset
+            .schema()
+            .fields_pre_order()
+            .filter(|field| {
+                !handling.returns_description(field) && !descriptor_ids.contains(&field.id)
+            })
+            .map(|field| field.id as u32)
+            .collect();
+        BlobHandling::SomeBinary(binary_ids)
+    }
+
+    pub(super) fn ordering_descriptor_schema(&self) -> Schema {
+        // Descriptor children such as `size` may be absent from the stored schema.
+        self.dataset
+            .full_projection()
+            .with_blob_handling(BlobHandling::AllDescriptions)
+            .into_schema()
+    }
+
+    fn sort_key_blob_id(schema: &Schema, column: &str) -> Option<i32> {
+        schema
+            .resolve(column)?
+            .into_iter()
+            .rev()
+            .skip(1)
+            .find(|field| field.is_blob_v2())
+            .map(|field| field.id)
+    }
+
+    pub(super) fn ordering_projections(
+        &self,
+        ordering: &[ColumnOrdering],
+    ) -> Result<(Projection, Projection)> {
+        let descriptor_schema = self.ordering_descriptor_schema();
+        let mut descriptor_ids = HashSet::new();
+        let mut content = self
+            .dataset
+            .empty_projection()
+            .with_blob_handling(self.blob_handling.clone());
+        for column in ordering {
+            if let Some(blob_id) = Self::sort_key_blob_id(&descriptor_schema, &column.column_name) {
+                descriptor_ids.insert(blob_id);
+            } else {
+                content = content.union_column(&column.column_name, OnMissing::Error)?;
+            }
+        }
+        let handling = self.blob_handling_with_descriptors(&self.blob_handling, &descriptor_ids);
+        let projection = self
+            .dataset
+            .empty_projection()
+            .with_blob_handling(handling)
+            .union_columns(
+                ordering.iter().map(|col| &col.column_name),
+                OnMissing::Error,
+            )?;
+        Ok((projection, content))
+    }
+
+    fn sort_plan(
+        &self,
+        input: Arc<dyn ExecutionPlan>,
+        ordering: &[ColumnOrdering],
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let (ordering_projection, content_projection) = self.ordering_projections(ordering)?;
+        let ordering_schema = ordering_projection.to_bare_schema();
+        let needs_both_representations = self.dataset.schema().fields_pre_order().any(|field| {
+            field.is_blob_v2()
+                && content_projection.contains_field_id(field.id)
+                && !content_projection.blob_handling.returns_description(field)
+                && ordering_projection.blob_handling.returns_description(field)
+        });
+        let mut plan = self.take(input, ordering_projection)?;
+        let mut metadata_aliases = vec![None; ordering.len()];
+        if needs_both_representations {
+            // Keep the descriptor keys as separate columns before fetching the same blob as bytes.
+            let input_schema = plan.schema();
+            let mut projection_exprs = input_schema
+                .fields()
+                .iter()
+                .map(|field| {
+                    Ok((
+                        expressions::col(field.name(), input_schema.as_ref())?,
+                        field.name().clone(),
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            for (index, (column, metadata_alias)) in
+                ordering.iter().zip(&mut metadata_aliases).enumerate()
+            {
+                if Self::sort_key_blob_id(&ordering_schema, &column.column_name).is_none() {
+                    continue;
+                }
+                let mut alias = format!("__lance_blob_sort_{index}");
+                while projection_exprs.iter().any(|(_, name)| name == &alias) {
+                    alias.push('_');
+                }
+                projection_exprs.push((
+                    Self::create_column_expr(
+                        &column.column_name,
+                        &ordering_schema,
+                        input_schema.as_ref(),
+                    )?,
+                    alias.clone(),
+                ));
+                *metadata_alias = Some(alias);
+            }
+            plan = Arc::new(DFProjectionExec::try_new(projection_exprs, plan)?);
+            plan = self.take(plan, content_projection)?;
+        }
+
+        let input_schema = plan.schema();
+        let col_exprs = ordering
+            .iter()
+            .zip(metadata_aliases)
+            .map(|(column, metadata_alias)| {
+                Ok(PhysicalSortExpr {
+                    expr: match metadata_alias {
+                        Some(alias) => expressions::col(&alias, input_schema.as_ref())?,
+                        None => Self::create_column_expr(
+                            &column.column_name,
+                            &ordering_schema,
+                            input_schema.as_ref(),
+                        )?,
+                    },
+                    options: SortOptions {
+                        descending: !column.ascending,
+                        nulls_first: column.nulls_first,
+                    },
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let ordering = LexOrdering::new(col_exprs)
+            .ok_or(exec_datafusion_err!("Unexpected empty sort expressions"))?;
+        Ok(Arc::new(SortExec::new(ordering, plan)))
     }
 
     // Collects the ids of the fields that should be materialized late (see calc_eager_projection).
@@ -634,31 +784,56 @@ impl Scanner {
         Ok(())
     }
 
+    fn split_row_offset_predicate(&self, expr: Expr) -> (Expr, Option<Expr>) {
+        if !Planner::column_names_in_expr(&expr)
+            .iter()
+            .any(|name| name == ROW_OFFSET)
+        {
+            return (expr, None);
+        }
+        let mut early = Vec::new();
+        let mut late = Vec::new();
+        for conjunct in split_conjunction_owned(expr.clone()) {
+            let references_row_offset = Planner::column_names_in_expr(&conjunct)
+                .iter()
+                .any(|name| name == ROW_OFFSET);
+            let fully_lowerable =
+                matches!(TakeOperation::try_from_expr(&conjunct), Some((_, None)));
+            if references_row_offset && !fully_lowerable {
+                late.push(conjunct);
+            } else {
+                early.push(conjunct);
+            }
+        }
+        let Some(late_expr) = conjunction(late) else {
+            return (expr, None);
+        };
+        let early_expr = conjunction(early).unwrap_or_else(|| lit(true));
+        (early_expr, Some(late_expr))
+    }
+
     async fn create_filter_plan(
         &self,
         use_scalar_index: bool,
         query_filter: Option<QueryFilter>,
         fts_document_granularity: Option<DocumentGranularity>,
     ) -> Result<FilterPlan> {
-        let filter_schema =
-            self.filterable_schema_with_fts_granularity(fts_document_granularity)?;
-        let planner = Planner::new(Arc::new(filter_schema.as_ref().into()));
-
         // Check expr filter
         let filter_plan = if let Some(filter) = self.filter.expr_filter.as_ref() {
-            let derived_columns = inlinable_derived_columns(
-                &self.projection_plan,
-                &ArrowSchema::from(filter_schema.as_ref()),
-            )?;
-            let expr = planner.optimize_expr(filter.to_datafusion_with_derived_columns(
+            let filter_schema =
+                self.filterable_schema_with_fts_granularity(fts_document_granularity)?;
+            let planner = Planner::new(filter_schema.clone());
+            let derived_columns = inlinable_derived_columns(&self.projection_plan, &filter_schema)?;
+            let expr = planner.optimize_expr(filter.to_datafusion_with_arrow(
                 self.dataset.schema(),
-                filter_schema.as_ref(),
+                || Ok(filter_schema.clone()),
                 &derived_columns,
             )?)?;
+            let (early_expr, late_expr) = self.split_row_offset_predicate(expr);
             let index_info = self
                 .dataset
                 .scalar_index_info_for_filter(
-                    &expr,
+                    &early_expr,
                     self.scalar_index_selection
                         .as_ref()
                         .map(|selection| selection.segments.as_slice()),
@@ -666,11 +841,12 @@ impl Scanner {
                     use_scalar_index,
                 )
                 .await?;
-            let filter_plan = create_filter_plan(expr.clone(), &index_info, use_scalar_index)?;
+            let filter_plan =
+                create_filter_plan(early_expr.clone(), &index_info, use_scalar_index)?;
 
             // This tests if any of the fragments are missing the physical_rows property (old style)
             // If they are then we cannot use scalar indices
-            if filter_plan.index_query.is_some() {
+            let filter_plan = if filter_plan.index_query.is_some() {
                 let fragments = if let Some(fragments) = self.fragments.as_ref() {
                     fragments
                 } else {
@@ -686,14 +862,14 @@ impl Scanner {
                 if has_missing_row_count {
                     // We need row counts to use scalar indices.  If we don't have them then
                     // fallback to a non-indexed filter
-                    let filter_plan = create_filter_plan(expr.clone(), &index_info, false)?;
-                    FilterPlan::new(query_filter.clone(), filter_plan)
+                    create_filter_plan(early_expr.clone(), &index_info, false)?
                 } else {
-                    FilterPlan::new(query_filter.clone(), filter_plan)
+                    filter_plan
                 }
             } else {
-                FilterPlan::new(query_filter.clone(), filter_plan)
-            }
+                filter_plan
+            };
+            FilterPlan::new(query_filter.clone(), filter_plan).with_post_materialization(late_expr)
         } else {
             FilterPlan::new(query_filter, ExprFilterPlan::default())
         };
@@ -950,6 +1126,15 @@ impl Scanner {
             .create_filter_plan(use_scalar_index, query_filter, fts_document_granularity)
             .await?;
 
+        let has_deferred_filter = filter_plan.post_materialization_expr().is_some();
+        if has_deferred_filter
+            && (self.nearest.is_some() || full_text_query.is_some() || self.minhash_query.is_some())
+        {
+            return Err(Error::invalid_input_source(
+                "Post-materialization _rowoffset predicates cannot be combined with vector, full text, or MinHash search".into(),
+            ));
+        }
+
         let (ordered_read, ordered_index_decline) = match self.ordering.as_deref() {
             Some(ordering) => match self.try_ordered_read(ordering, &mut filter_plan).await {
                 Ok(ordered_read) => (Some(ordered_read), None),
@@ -1002,15 +1187,20 @@ impl Scanner {
                     filter_plan.expr_filter_plan = remainder
                         .map(ExprFilterPlan::new_refine_only)
                         .unwrap_or(ExprFilterPlan::default());
-                    self.take_source(take_op).await?
+                    self.take_source(take_op, &filter_plan.expr_filter_plan)
+                        .await?
                 } else if let Some(ordered_read) = ordered_read {
                     is_index_ordered = true;
                     ordered_read
                 } else {
                     let planned_read = self
-                        .filtered_read_source(&mut filter_plan.expr_filter_plan, session)
+                        .filtered_read_source(
+                            &mut filter_plan.expr_filter_plan,
+                            has_deferred_filter,
+                            session,
+                        )
                         .await?;
-                    if planned_read.limit_pushed_down {
+                    if planned_read.limit_pushed_down && !has_deferred_filter {
                         use_limit_node = false;
                     }
                     if planned_read.filter_pushed_down {
@@ -1098,31 +1288,25 @@ impl Scanner {
             plan = Arc::new(selection);
         }
 
-        // Load columns needed for filter and ordering
-        let mut pre_filter_projection = self.dataset.empty_projection();
-
-        // We may need to take filter columns if we are going to refine
-        // an indexed scan.
-        if filter_plan.has_refine() {
-            // It's ok for some filter columns to be missing (e.g. _rowid)
-            pre_filter_projection = pre_filter_projection.union_columns(
-                filter_plan.refine_columns(&self.dataset).await?,
-                OnMissing::Ignore,
-            )?;
+        // Refine against the descriptor view before fetching content sort keys.
+        if filter_plan.has_refine() || has_deferred_filter {
+            let mut pre_filter_projection = self.dataset.empty_projection();
+            if filter_plan.has_refine() {
+                pre_filter_projection = pre_filter_projection.union_columns(
+                    filter_plan.refine_columns(&self.dataset).await?,
+                    OnMissing::Ignore,
+                )?;
+            }
+            if has_deferred_filter {
+                pre_filter_projection =
+                    pre_filter_projection.union_columns([ROW_ADDR], OnMissing::Ignore)?;
+            }
+            plan = self.take(plan, pre_filter_projection)?;
         }
 
-        // TODO: Does it always make sense to take the ordering columns here?  If there is a filter then
-        // maybe we wait until after the filter to take the ordering columns?  Maybe it would be better to
-        // grab the ordering column in the initial scan (if it is eager) and if it isn't then we should
-        // take it after the filtering phase, if any (we already have a take there).
-        if let Some(ordering) = &self.ordering {
-            pre_filter_projection = pre_filter_projection.union_columns(
-                ordering.iter().map(|col| &col.column_name),
-                OnMissing::Error,
-            )?;
+        if has_deferred_filter {
+            plan = Arc::new(AddRowOffsetExec::try_new(plan, self.dataset.clone()).await?);
         }
-
-        plan = self.take(plan, pre_filter_projection)?;
 
         // Filter
         plan = filter_plan.refine_filter(plan, self, session).await?;
@@ -1154,38 +1338,10 @@ impl Scanner {
             return Ok((plan, ordered_index_decline));
         }
 
-        // Sort
         if let Some(ordering) = &self.ordering
             && !is_index_ordered
         {
-            let ordering_columns = ordering.iter().map(|col| &col.column_name);
-            let projection_with_ordering = self
-                .dataset
-                .empty_projection()
-                .union_columns(ordering_columns, OnMissing::Error)?;
-            // We haven't loaded the sort column yet so take it now
-            plan = self.take(plan, projection_with_ordering)?;
-            let col_exprs = ordering
-                .iter()
-                .map(|col| {
-                    Ok(PhysicalSortExpr {
-                        expr: Self::create_column_expr(
-                            &col.column_name,
-                            &self.dataset,
-                            plan.schema().as_ref(),
-                        )?,
-                        options: SortOptions {
-                            descending: !col.ascending,
-                            nulls_first: col.nulls_first,
-                        },
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            plan = Arc::new(SortExec::new(
-                LexOrdering::new(col_exprs)
-                    .ok_or(exec_datafusion_err!("Unexpected empty sort expressions"))?,
-                plan,
-            ));
+            plan = self.sort_plan(plan, ordering)?;
         }
 
         // Limit / offset
@@ -1220,7 +1376,7 @@ impl Scanner {
         }
 
         // Add system columns, if requested
-        if self.projection_plan.must_add_row_offset {
+        if self.projection_plan.must_add_row_offset && !has_deferred_filter {
             plan = Arc::new(AddRowOffsetExec::try_new(plan, self.dataset.clone()).await?);
         }
 
@@ -1426,13 +1582,16 @@ mod tests {
     use rstest::rstest;
 
     use crate::dataset::Dataset;
+    use crate::dataset::NewColumnTransform;
     use crate::dataset::WriteParams;
     use crate::dataset::builder::DatasetBuilder;
     use crate::dataset::scanner::test_dataset::{
         TestVectorDataset, assert_scan_slice_matches, batch_knn_two_queries, find_filtered_read,
     };
+
     use crate::index::DatasetIndexExt;
     use crate::io::exec::PreFilterSource;
+    use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 
     #[tokio::test]
     async fn test_output_limit_with_offset() -> Result<()> {
@@ -2238,5 +2397,200 @@ mod tests {
                 .collect();
             assert_eq!(actual, expected);
         }
+    }
+
+    fn uncached_filterable_schema(scan: &Scanner) -> ArrowSchema {
+        let schema = Projection::full(scan.dataset.clone())
+            .with_row_id()
+            .with_row_addr()
+            .with_row_last_updated_at_version()
+            .with_row_created_at_version()
+            .to_schema()
+            .merge(&ArrowSchema::new(scan.extra_columns(None)))
+            .unwrap();
+        ArrowSchema::from(&schema)
+    }
+
+    #[tokio::test]
+    async fn test_filterable_schema_shares_the_table_fields() {
+        let test_ds = TestVectorDataset::new(LanceFileVersion::Stable, false)
+            .await
+            .unwrap();
+        let dataset = Arc::new(test_ds.dataset);
+
+        let plain = dataset.scan();
+        let schema = plain.filterable_schema_with_fts_granularity(None).unwrap();
+        assert_eq!(*schema, uncached_filterable_schema(&plain));
+
+        let mut knn = dataset.scan();
+        knn.nearest("vec", &batch_knn_two_queries().0.value(0), 2)
+            .unwrap();
+        let knn_schema = knn.filterable_schema_with_fts_granularity(None).unwrap();
+        assert_eq!(*knn_schema, uncached_filterable_schema(&knn));
+        assert!(knn_schema.field_with_name(DIST_COL).is_ok());
+        assert!(schema.field_with_name(DIST_COL).is_err());
+
+        // Every scan of the version shares the table's fields.
+        let again = dataset
+            .scan()
+            .filterable_schema_with_fts_granularity(None)
+            .unwrap();
+        for other in [&again, &knn_schema] {
+            assert!(Arc::ptr_eq(&schema.fields()[0], &other.fields()[0]));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_filterable_schema_follows_new_versions() {
+        let mut dataset = gen_batch()
+            .col("a", array::step::<Int32Type>())
+            .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(4))
+            .await
+            .unwrap();
+        let before = Arc::new(dataset.clone())
+            .scan()
+            .filterable_schema_with_fts_granularity(None)
+            .unwrap();
+
+        dataset
+            .add_columns(
+                NewColumnTransform::SqlExpressions(vec![("b".into(), "a * 2".into())]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let mut scan = Arc::new(dataset).scan();
+        assert!(before.field_with_name("b").is_err());
+        let after = scan.filterable_schema_with_fts_granularity(None).unwrap();
+        assert!(after.field_with_name("b").is_ok());
+        scan.filter("b = 4").unwrap();
+        assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), 1);
+    }
+
+    /// A table recreated at the same URI and version in one session gets its
+    /// own filter schema.
+    #[tokio::test]
+    async fn test_filterable_schema_is_not_shared_with_a_recreated_table() {
+        let tmp = TempStrDir::default();
+        let uri = tmp.as_str().to_string();
+        let first = gen_batch()
+            .col("a", array::step::<Int32Type>())
+            .into_dataset(&uri, FragmentCount::from(1), FragmentRowCount::from(4))
+            .await
+            .unwrap();
+        let session = first.session();
+        let mut warm = Arc::new(first).scan();
+        warm.filter("a > 0").unwrap();
+        assert_eq!(warm.try_into_batch().await.unwrap().num_rows(), 3);
+
+        std::fs::remove_dir_all(tmp.as_str()).unwrap();
+        let batch = gen_batch()
+            .col("a", array::step::<Int32Type>())
+            .col("b", array::step::<Int32Type>())
+            .into_batch_rows(RowCount::from(4))
+            .unwrap();
+        let schema = batch.schema();
+        let params = WriteParams {
+            session: Some(session.clone()),
+            ..Default::default()
+        };
+        let recreated = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            &uri,
+            Some(params),
+        )
+        .await
+        .unwrap();
+        assert_eq!(recreated.version_id(), 1);
+        let reopened = DatasetBuilder::from_uri(&uri)
+            .with_session(session)
+            .load()
+            .await
+            .unwrap();
+        assert!(reopened.schema().field("b").is_some());
+
+        let mut scan = Arc::new(reopened).scan();
+        scan.filter("b > 0").unwrap();
+        assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), 3);
+    }
+
+    /// A manifest assigned directly, without `set_manifest`, gets its own schema.
+    #[tokio::test]
+    async fn test_filterable_schema_follows_an_assigned_manifest() {
+        let old = Arc::new(
+            gen_batch()
+                .col("a", array::step::<Int32Type>())
+                .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(4))
+                .await
+                .unwrap(),
+        );
+        let new = gen_batch()
+            .col("a", array::step::<Int32Type>())
+            .col("b", array::step::<Int32Type>())
+            .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(4))
+            .await
+            .unwrap();
+        let warm = old
+            .scan()
+            .filterable_schema_with_fts_granularity(None)
+            .unwrap();
+        assert!(warm.field_with_name("b").is_err());
+
+        // The clone shares the slot `old` filled.
+        let mut assigned = (*old).clone();
+        assigned.manifest = new.manifest.clone();
+        let schema = Arc::new(assigned)
+            .scan()
+            .filterable_schema_with_fts_granularity(None)
+            .unwrap();
+        assert!(schema.field_with_name("b").is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_filterable_schema_merges_a_colliding_extra_column() {
+        let dataset = Arc::new(
+            gen_batch()
+                .col("a", array::step::<Int32Type>())
+                .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(4))
+                .await
+                .unwrap(),
+        );
+        let extra = [ArrowField::new("a", DataType::Int32, true)];
+        let expected = Projection::full(dataset.clone())
+            .with_row_id()
+            .with_row_addr()
+            .with_row_last_updated_at_version()
+            .with_row_created_at_version()
+            .to_schema()
+            .merge(&ArrowSchema::new(extra.to_vec()))
+            .unwrap();
+        assert_eq!(
+            *dataset.filterable_schema(&extra).unwrap(),
+            ArrowSchema::from(&expected)
+        );
+
+        // An incompatible type fails to merge, as before.
+        let incompatible = [ArrowField::new("a", DataType::Utf8, true)];
+        assert!(dataset.filterable_schema(&incompatible).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_unfiltered_scan_does_not_build_filterable_schema() {
+        let dataset = Arc::new(
+            gen_batch()
+                .col("a", array::step::<Int32Type>())
+                .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(4))
+                .await
+                .unwrap(),
+        );
+        let scan = dataset.scan();
+        assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), 4);
+        assert!(!dataset.filter_schema.is_built());
+
+        let mut filtered = dataset.scan();
+        filtered.filter("a > 0").unwrap();
+        filtered.try_into_batch().await.unwrap();
+        assert!(dataset.filter_schema.is_built());
     }
 }

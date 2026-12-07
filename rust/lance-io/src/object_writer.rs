@@ -858,6 +858,10 @@ struct WritingState {
     metrics: IoMetricsGuard,
 }
 
+/// Buffer capacity for [`LocalWriter`] to coalesce small writes and 64-byte
+/// alignment padding into fewer `spawn_blocking` `write(2)` syscalls.
+const LOCAL_WRITER_BUFFER_CAPACITY: usize = 256 * 1024;
+
 impl LocalWriter {
     pub fn new(
         file: tokio::fs::File,
@@ -869,7 +873,7 @@ impl LocalWriter {
             path,
             fsync: false,
             state: LocalWriteState::Writing(Box::new(WritingState {
-                writer: tokio::io::BufWriter::new(file),
+                writer: tokio::io::BufWriter::with_capacity(LOCAL_WRITER_BUFFER_CAPACITY, file),
                 cursor: 0,
                 temp_path,
                 metrics: io_tracker.begin_io("put"),
@@ -991,6 +995,35 @@ impl AsyncWrite for LocalWriter {
         }
     }
 
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<std::result::Result<usize, std::io::Error>> {
+        if let LocalWriteState::Writing(state) = &mut self.state {
+            let total_len = bufs
+                .iter()
+                .try_fold(0usize, |acc, slice| acc.checked_add(slice.len()));
+            if total_len.is_none_or(|len| len > usize::MAX - state.cursor) {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::FileTooLarge,
+                    format!("file size exceeds usize::MAX at offset {}", state.cursor),
+                )));
+            }
+            let poll = Pin::new(&mut state.writer).poll_write_vectored(cx, bufs);
+            if let Poll::Ready(Ok(n)) = &poll {
+                state.cursor += *n;
+            }
+            poll
+        } else {
+            Poll::Ready(Err(Self::already_closed_err(&self.path)))
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        matches!(self.state, LocalWriteState::Writing(_))
+    }
+
     fn poll_flush(
         mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -1067,6 +1100,10 @@ impl Writer for LocalWriter {
         }
     }
 
+    fn needs_batch_flush(&self) -> bool {
+        false
+    }
+
     async fn shutdown(&mut self) -> Result<WriteResult> {
         AsyncWriteExt::shutdown(self).await.map_err(|e| {
             Error::io(format!(
@@ -1093,9 +1130,9 @@ pub fn get_etag(metadata: &std::fs::Metadata) -> String {
         .unwrap_or_default()
         .as_micros();
 
-    // Use an ETag scheme based on that used by many popular HTTP servers
-    // <https://httpd.apache.org/docs/2.2/mod/core.html#fileetag>
-    format!("{inode:x}-{mtime:x}-{size:x}")
+    // Use an ETag scheme matching `object_store::local::LocalFileSystem`
+    // (RFC 9110 quoted entity-tag, based on <https://httpd.apache.org/docs/2.2/mod/core.html#fileetag>).
+    format!("\"{inode:x}-{mtime:x}-{size:x}\"")
 }
 
 #[cfg(unix)]
@@ -2114,5 +2151,91 @@ mod tests {
             clamp_initial_upload_size(exactly_5_gib),
             (MAX_UPLOAD_PART_SIZE, true)
         );
+    }
+
+    #[tokio::test]
+    async fn get_etag_matches_local_object_store_if_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("manifest.bin");
+        std::fs::write(&file_path, b"hello lance").unwrap();
+
+        let metadata = std::fs::metadata(&file_path).unwrap();
+        let computed = get_etag(&metadata);
+
+        let store = object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap();
+        let path = Path::from("manifest.bin");
+        let meta = store.head(&path).await.unwrap();
+        assert_eq!(meta.e_tag.as_deref(), Some(computed.as_str()));
+
+        let res = store
+            .get_opts(
+                &path,
+                object_store::GetOptions {
+                    if_match: Some(computed),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.bytes().await.unwrap().as_ref(), b"hello lance");
+    }
+
+    #[tokio::test]
+    async fn test_local_writer_vectored_write_tell_and_contents() {
+        use std::io::IoSlice;
+
+        let tmp = lance_core::utils::tempfile::TempStdDir::default();
+        let file_path = tmp.join("vectored.bin");
+        let os_path = Path::from_absolute_path(&file_path).unwrap();
+        let io_tracker = Arc::new(IOTracker::default());
+
+        let named_temp = tempfile::NamedTempFile::new_in(&*tmp).unwrap();
+        let (std_file, temp_path) = named_temp.into_parts();
+        let file = tokio::fs::File::from_std(std_file);
+        let mut writer = LocalWriter::new(file, os_path, temp_path, io_tracker);
+
+        let part1 = vec![0x11u8; 4096];
+        let part2 = vec![0x22u8; 70_000]; // crosses internal 64 KiB BufWriter buffer
+        let part3 = vec![0x33u8; 1234];
+        let parts: [&[u8]; 3] = [&part1, &part2, &part3];
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&part1);
+        expected.extend_from_slice(&part2);
+        expected.extend_from_slice(&part3);
+
+        // Drain all slices via write_vectored, verifying tell() after every write.
+        let mut part_idx = 0usize;
+        let mut offset_in_part = 0usize;
+        let mut total_written = 0usize;
+        while part_idx < parts.len() {
+            let mut slices = Vec::with_capacity(parts.len() - part_idx);
+            slices.push(IoSlice::new(&parts[part_idx][offset_in_part..]));
+            for part in &parts[(part_idx + 1)..] {
+                slices.push(IoSlice::new(part));
+            }
+            let n = writer.write_vectored(&slices).await.unwrap();
+            assert!(n > 0);
+            total_written += n;
+            assert_eq!(writer.tell().await.unwrap(), total_written);
+            let mut advance = n;
+            while part_idx < parts.len() && advance > 0 {
+                let rem = parts[part_idx].len() - offset_in_part;
+                if advance >= rem {
+                    advance -= rem;
+                    part_idx += 1;
+                    offset_in_part = 0;
+                } else {
+                    offset_in_part += advance;
+                    advance = 0;
+                }
+            }
+        }
+
+        assert_eq!(total_written, expected.len());
+        Writer::shutdown(&mut writer).await.unwrap();
+
+        let on_disk = std::fs::read(&file_path).unwrap();
+        assert_eq!(on_disk.len(), expected.len());
+        assert_eq!(on_disk, expected);
     }
 }

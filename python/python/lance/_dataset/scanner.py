@@ -158,16 +158,19 @@ def _snapshot_scanner_builder(builder: "ScannerBuilder") -> Dict[str, Any]:
     handling modes or injects `_rowaddr` for lazy blob export.
     """
 
-    def snapshot_value(value: Any) -> Any:
+    def snapshot_value(key: str, value: Any) -> Any:
+        if key == "_scan_stats_callback":
+            # A bound callback must still notify the caller's original object.
+            return value
+        if key == "_fragments" and value is not None:
+            return tuple(value)
         try:
             return copy.deepcopy(value)
         except (TypeError, AttributeError):
             return value
 
     return {
-        key: tuple(value)
-        if key == "_fragments" and value is not None
-        else snapshot_value(value)
+        key: snapshot_value(key, value)
         for key, value in vars(builder).items()
         if key != "ds"
     }
@@ -189,6 +192,36 @@ def _scanner_from_snapshot(
         else:
             setattr(builder, key, value)
     return builder.to_scanner()
+
+
+def _without_pagination_and_ordering(scanner: Any) -> Any:
+    """Drop limit, offset, and ordering from an ordinary scan before counting.
+
+    They shape the output without changing which rows match, and the count
+    aggregate rejects them. Search scans keep them because limit can decide
+    how many results are ranked.
+    """
+    if type(scanner) is not LanceScanner or scanner._snapshot is None:
+        return scanner
+    snapshot = scanner._snapshot
+    output_options = ("_limit", "_offset", "_orderings")
+    search_options = (
+        "_nearest",
+        "_minhash_query",
+        "_full_text_query",
+        "_search_filter",
+    )
+    if all(snapshot.get(key) is None for key in output_options) or any(
+        snapshot.get(key) is not None for key in search_options
+    ):
+        return scanner
+    # Clone the native scan to keep the dataset version it captured; the
+    # Python dataset handle may have moved to another version since.
+    return LanceScanner(
+        scanner._scanner.without_pagination_and_ordering(),
+        scanner._ds,
+        {**snapshot, **dict.fromkeys(output_options)},
+    )
 
 
 def _is_null_blob_description(description: Any) -> bool:
@@ -291,7 +324,7 @@ def _fetch_blob_files_for_paths(
 def _place_blob_files(
     dataframe: "pd.DataFrame",
     blob_files: dict[str, list[Optional[BlobFile]]],
-    schema: pa.Schema,
+    column_names: list[str],
 ) -> None:
     top_level: dict[str, list[Optional[BlobFile]]] = {}
     nested: dict[str, list[Optional[BlobFile]]] = {}
@@ -302,9 +335,9 @@ def _place_blob_files(
         else:
             nested[path] = values
 
-    for index, field in enumerate(schema):
-        if field.name in top_level:
-            dataframe.insert(index, field.name, top_level[field.name])
+    for index, name in enumerate(column_names):
+        if name in top_level:
+            dataframe.insert(index, name, top_level[name])
 
     for path, values in nested.items():
         _replace_in_struct_column(dataframe, path, values)
@@ -1672,12 +1705,23 @@ class LanceScanner(pa.dataset.Scanner):
         non_blob_table = (
             table.drop_columns(columns_to_drop) if columns_to_drop else table
         )
-        if non_blob_table.num_columns == 0:
+        non_blob_schema = non_blob_table.schema
+        if len(non_blob_schema) == 0:
             dataframe = pd.DataFrame(index=range(table.num_rows))
         else:
             dataframe = non_blob_table.to_pandas(**kwargs)
 
-        _place_blob_files(dataframe, blob_files, schema)
+        column_names = schema.names
+        if len(dataframe.columns) < len(non_blob_schema):
+            # Arrow moved stored index fields out of the DataFrame's data columns.
+            metadata = non_blob_schema.pandas_metadata or {}
+            index_fields = {
+                name
+                for name in metadata.get("index_columns", [])
+                if isinstance(name, str) and non_blob_schema.get_field_index(name) >= 0
+            }
+            column_names = [name for name in column_names if name not in index_fields]
+        _place_blob_files(dataframe, blob_files, column_names)
         return dataframe
 
     @property

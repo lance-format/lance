@@ -662,6 +662,114 @@ async fn repack_task_deletes_its_files_when_the_layout_is_refused() {
     assert_eq!(data_files(), before);
 }
 
+/// A repack the caller ran in-process and lost to a concurrent writer wrote
+/// files nothing can reference, so they are deleted instead of left for GC.
+#[tokio::test]
+async fn in_process_repack_reclaims_its_files_when_preempted() {
+    let test_dir = TempStrDir::default();
+    let mut dataset = write(&test_dir, LanceFileVersion::V2_0).await;
+    backfill(&mut dataset).await;
+    let plan = plan_compaction(&dataset, &repack_options(Some(1)))
+        .await
+        .unwrap();
+    write_new_value_of_d(&mut dataset, NewValueOfD::InPlaceUpdate).await;
+    let data_files = || {
+        std::fs::read_dir(format!("{test_dir}/data"))
+            .unwrap()
+            .count()
+    };
+    let before = data_files();
+
+    let err = compact_files_with_planner(&mut dataset, None, &SavedCompactionPlan(plan))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::RetryableCommitConflict { .. }),
+        "{err}"
+    );
+    assert_eq!(data_files(), before);
+}
+
+/// The two commits of one run are judged separately: when the repack is lost
+/// after the rewrite landed, the repack's files go and the rewrite's stay.
+#[tokio::test]
+async fn in_process_run_keeps_the_landed_rewrite_when_its_repack_is_lost() {
+    use crate::dataset::builder::DatasetBuilder;
+    use crate::utils::test::FailingProxyStore;
+    use lance_io::object_store::ObjectStoreParams;
+
+    let test_dir = TempStrDir::default();
+    let test_uri = test_dir.as_str();
+    let path_prefix = if test_uri.starts_with('/') { "" } else { "/" };
+    let routed_uri = format!("file-object-store://{path_prefix}{test_uri}");
+    let mut dataset = write(&routed_uri, LanceFileVersion::V2_0).await;
+    backfill(&mut dataset).await;
+    // Fragment 0 qualifies for a rewrite, fragment 1 only for a repack.
+    dataset.delete("a = 0 OR a = 1").await.unwrap();
+    let version = dataset.manifest.version;
+    let replaced_files: HashSet<String> = dataset.manifest.fragments[0]
+        .files
+        .iter()
+        .map(|file| file.path.clone())
+        .collect();
+
+    let failing = Arc::new(FailingProxyStore::new());
+    // The fragment reservation and the rewrite commit first; the repack's
+    // transaction write fails.
+    failing.fail_after_n("put", "_transactions", 2, "injected commit failure");
+    failing.fail_after_n(
+        "put_multipart",
+        "_transactions",
+        2,
+        "injected commit failure",
+    );
+    let mut dataset = DatasetBuilder::from_uri(&routed_uri)
+        .with_read_params(crate::dataset::ReadParams {
+            store_options: Some(ObjectStoreParams {
+                object_store_wrapper: Some(failing),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .load()
+        .await
+        .unwrap();
+    let options = CompactionOptions {
+        target_rows_per_fragment: 3,
+        max_data_files_per_fragment: Some(1),
+        ..Default::default()
+    };
+    compact_files(&mut dataset, options, None)
+        .await
+        .expect_err("the repack commit must fail");
+
+    let latest = Dataset::open(test_uri).await.unwrap();
+    assert_eq!(
+        latest.manifest.version,
+        version + 2,
+        "only the reservation and the rewrite land"
+    );
+    let referenced: HashSet<String> = latest
+        .manifest
+        .fragments
+        .iter()
+        .flat_map(|fragment| fragment.files.iter().map(|file| file.path.clone()))
+        .collect();
+    let stored: HashSet<String> = std::fs::read_dir(format!("{test_dir}/data"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(
+        referenced.is_subset(&stored),
+        "the landed rewrite keeps its files"
+    );
+    // Only the files the rewrite replaced stay unreferenced; the repack's
+    // files were deleted.
+    let unreferenced: HashSet<String> = stored.difference(&referenced).cloned().collect();
+    assert_eq!(unreferenced, replaced_files);
+    latest.validate().await.unwrap();
+}
+
 /// Run a repack of every fragment to the point of commit.
 async fn stale_repack_results(
     dataset: &Dataset,

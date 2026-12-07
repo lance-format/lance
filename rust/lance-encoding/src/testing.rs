@@ -20,6 +20,7 @@ use futures::{FutureExt, StreamExt, future::BoxFuture};
 use log::{debug, info, trace};
 use tokio::sync::mpsc::{self, UnboundedSender};
 
+use lance_arrow::FieldExt;
 use lance_core::{Error, Result, datatypes::Field as LanceField, utils::bit::pad_bytes};
 use lance_datagen::{ArrayGenerator, RowCount, Seed, array, gen_batch};
 
@@ -492,7 +493,7 @@ fn column_indices_from_schema_helper(
     // In the old style, every field except FSL gets its own column.  In the new style only primitive
     // leaf fields get their own column.
     for field in fields {
-        if is_structural_encoding && field.metadata().contains_key("lance-encoding:packed") {
+        if is_structural_encoding && field.is_packed_struct() {
             column_indices.push(*column_counter);
             *column_counter += 1;
             continue;
