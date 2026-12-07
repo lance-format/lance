@@ -1530,7 +1530,7 @@ struct ScopedCountingStore {
     inner: Arc<dyn IndexStore>,
     counters: Arc<ScopedIoCounters>,
     binding_id: usize,
-    fail_metadata_io: bool,
+    fail_file_io: Option<(&'static str, &'static str)>,
 }
 
 impl lance_core::deepsize::DeepSizeOf for ScopedCountingStore {
@@ -1565,7 +1565,7 @@ impl IndexStore for ScopedCountingStore {
             inner: self.inner.with_io_priority(io_priority),
             counters: self.counters.clone(),
             binding_id: self.binding_id,
-            fail_metadata_io: self.fail_metadata_io,
+            fail_file_io: self.fail_file_io,
         })
     }
 
@@ -1574,7 +1574,7 @@ impl IndexStore for ScopedCountingStore {
             inner: self.inner.with_io_buffer_size(bytes),
             counters: self.counters.clone(),
             binding_id: self.binding_id,
-            fail_metadata_io: self.fail_metadata_io,
+            fail_file_io: self.fail_file_io,
         })
     }
 
@@ -1587,8 +1587,10 @@ impl IndexStore for ScopedCountingStore {
     }
 
     async fn open_index_file(&self, name: &str) -> Result<Arc<dyn IndexReader>> {
-        if self.fail_metadata_io && name == METADATA_FILE {
-            return Err(Error::io("simulated transient object store timeout"));
+        if let Some((target_file, message)) = self.fail_file_io
+            && name == target_file
+        {
+            return Err(Error::io(message));
         }
         let kind = if name.ends_with("_tokens.lance") {
             self.counters.token_opens.fetch_add(1, Ordering::Relaxed);
@@ -1745,7 +1747,7 @@ async fn test_partition_scoped_load_validation_and_persistent_ids() {
         inner: store.clone(),
         counters: Arc::new(ScopedIoCounters::default()),
         binding_id: 99,
-        fail_metadata_io: true,
+        fail_file_io: Some((METADATA_FILE, "simulated transient object store timeout")),
     });
     let noop_remapper: Arc<dyn lance_index_core::remapping::BatchRowIdRemapper> =
         Arc::new(NoopBatchRemapper);
@@ -1809,10 +1811,10 @@ async fn test_partition_scoped_load_validation_and_persistent_ids() {
         Arc::new(LanceCache::no_cache()),
     ));
     let legacy_403_store: Arc<dyn IndexStore> = Arc::new(ScopedCountingStore {
-        inner: legacy_inner,
+        inner: legacy_inner.clone(),
         counters: Arc::new(ScopedIoCounters::default()),
         binding_id: 100,
-        fail_metadata_io: true,
+        fail_file_io: Some((METADATA_FILE, "403 AccessDenied: metadata.lance")),
     });
 
     let happy_tokens = Arc::new(Tokens::new(
@@ -1881,6 +1883,43 @@ async fn test_partition_scoped_load_validation_and_persistent_ids() {
         matches!(err, Error::InvalidInput { .. }),
         "scoped load_with_remapping on legacy index (403 metadata.lance) should return InvalidInput, got {err:?}"
     );
+
+    // On the same 0.27.0 legacy fixture, when `metadata.lance` legitimately returns NotFound
+    // and reading the existing root `tokens.lance` hits a transient I/O timeout, both unscoped
+    // loaders must propagate the token I/O error rather than swallowing it behind NotFound.
+    let legacy_token_timeout_store: Arc<dyn IndexStore> = Arc::new(ScopedCountingStore {
+        inner: legacy_inner,
+        counters: Arc::new(ScopedIoCounters::default()),
+        binding_id: 101,
+        fail_file_io: Some((
+            crate::scalar::inverted::TOKENS_FILE,
+            "simulated transient tokens.lance timeout",
+        )),
+    });
+    for (label, err) in [
+        (
+            "legacy load with tokens.lance timeout",
+            InvertedIndex::load(legacy_token_timeout_store.clone(), None, &cache)
+                .await
+                .unwrap_err(),
+        ),
+        (
+            "legacy load_with_remapping(None) with tokens.lance timeout",
+            InvertedIndex::load_with_remapping(legacy_token_timeout_store, None, &cache)
+                .await
+                .unwrap_err(),
+        ),
+    ] {
+        assert!(
+            matches!(err, Error::IO { .. }),
+            "{label} should propagate Error::IO, got {err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains("simulated transient tokens.lance timeout"),
+            "{label} should preserve injected tokens.lance timeout message, got {err}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1930,7 +1969,7 @@ async fn test_with_store_and_cache_rebinds_across_session_turnover_and_overlappi
             inner: base_store.clone(),
             counters: counters1,
             binding_id: 1,
-            fail_metadata_io: false,
+            fail_file_io: None,
         });
         let index1 = InvertedIndex::load(store1, None, &session1_cache)
             .with_partition_ids(vec![0, 1])
@@ -1952,7 +1991,7 @@ async fn test_with_store_and_cache_rebinds_across_session_turnover_and_overlappi
         inner: base_store.clone(),
         counters: counters2.clone(),
         binding_id: 2,
-        fail_metadata_io: false,
+        fail_file_io: None,
     });
     let rebound = Arc::new(
         snapshot
@@ -2000,7 +2039,7 @@ async fn test_with_store_and_cache_rebinds_across_session_turnover_and_overlappi
         inner: base_store.clone(),
         counters: counters3.clone(),
         binding_id: 3,
-        fail_metadata_io: false,
+        fail_file_io: None,
     });
     let overlap = InvertedIndex::load(store3, None, &session2_cache)
         .with_partition_ids(vec![0])

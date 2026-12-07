@@ -816,6 +816,40 @@ impl InvertedIndex {
         Ok(selected)
     }
 
+    /// Resolve a `metadata.lance` open failure by probing root `tokens.lance`
+    /// (matching `load_params_with_metadata` for S3 buckets without
+    /// `s3:ListBucket` that return 403 for a missing object).
+    ///
+    /// Returns `Ok(token_reader)` only when a readable legacy root `tokens.lance`
+    /// is confirmed for an unscoped load.
+    async fn resolve_legacy_fallback_after_metadata_error(
+        store: &dyn IndexStore,
+        metadata_error: Error,
+        requested_partitions: Option<&Arc<[u64]>>,
+    ) -> Result<Arc<dyn IndexReader>> {
+        if requested_partitions.is_some() && metadata_error.is_not_found() {
+            return Err(Error::invalid_input(format!(
+                "partition-scoped FTS load requires partitioned metadata.lance: {metadata_error}"
+            )));
+        }
+        match store.open_index_file(TOKENS_FILE).await {
+            Ok(token_reader) => {
+                if requested_partitions.is_some() {
+                    return Err(Error::invalid_input(format!(
+                        "partition-scoped FTS load requires partitioned metadata.lance: {metadata_error}"
+                    )));
+                }
+                Ok(token_reader)
+            }
+            Err(token_error) => {
+                if metadata_error.is_not_found() && !token_error.is_not_found() {
+                    return Err(token_error);
+                }
+                Err(metadata_error)
+            }
+        }
+    }
+
     pub fn load(
         store: Arc<dyn IndexStore>,
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
@@ -945,23 +979,12 @@ impl InvertedIndex {
                 }))
             }
             Err(metadata_error) => {
-                // Some S3 configurations (without `s3:ListBucket`) return 403 for a missing
-                // `metadata.lance` on pre-partitioned legacy indices, so a readable root
-                // `tokens.lance` is the authoritative legacy-layout probe (matching
-                // `load_params_with_metadata`).
-                let Ok(token_reader) = store.open_index_file(TOKENS_FILE).await else {
-                    if requested_partitions.is_some() && metadata_error.is_not_found() {
-                        return Err(Error::invalid_input(format!(
-                            "partition-scoped FTS load requires partitioned metadata.lance: {metadata_error}"
-                        )));
-                    }
-                    return Err(metadata_error);
-                };
-                if requested_partitions.is_some() {
-                    return Err(Error::invalid_input(format!(
-                        "partition-scoped FTS load requires partitioned metadata.lance: {metadata_error}"
-                    )));
-                }
+                let token_reader = Self::resolve_legacy_fallback_after_metadata_error(
+                    store.as_ref(),
+                    metadata_error,
+                    requested_partitions.as_ref(),
+                )
+                .await?;
                 // old index format
                 Self::load_legacy_index(store, token_reader, frag_reuse_index, index_cache).await
             }
@@ -1098,23 +1121,12 @@ impl InvertedIndex {
                 }))
             }
             Err(metadata_error) => {
-                // Some S3 configurations (without `s3:ListBucket`) return 403 for a missing
-                // `metadata.lance` on pre-partitioned legacy indices, so a readable root
-                // `tokens.lance` is the authoritative legacy-layout probe (matching
-                // `load_params_with_metadata`).
-                let Ok(token_reader) = store.open_index_file(TOKENS_FILE).await else {
-                    if requested_partitions.is_some() && metadata_error.is_not_found() {
-                        return Err(Error::invalid_input(format!(
-                            "partition-scoped FTS load requires partitioned metadata.lance: {metadata_error}"
-                        )));
-                    }
-                    return Err(metadata_error);
-                };
-                if requested_partitions.is_some() {
-                    return Err(Error::invalid_input(format!(
-                        "partition-scoped FTS load requires partitioned metadata.lance: {metadata_error}"
-                    )));
-                }
+                let token_reader = Self::resolve_legacy_fallback_after_metadata_error(
+                    store.as_ref(),
+                    metadata_error,
+                    requested_partitions.as_ref(),
+                )
+                .await?;
                 // Old index format. Its document store keeps per-document
                 // lengths positionally aligned with the row ids it was built
                 // with; translating the row ids under a mapping that drops
