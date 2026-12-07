@@ -7,11 +7,8 @@ use lance_core::Error;
 ///
 /// Apply runs on state the commit path loaded ahead of it and does no IO, so
 /// nearly every failure is a [`Self::Rejected`]: the actions do not fit the
-/// version they were applied to. Each variant holds the error the caller
-/// sees, which [`From`] hands over unchanged, so callers that never look at
-/// the classification see the same [`Error`] kind, even where that kind
-/// reads oddly for the variant (an [`Error::InvalidInput`] inside
-/// [`Self::Internal`], say).
+/// version they were applied to. Each variant holds the inner error,
+/// which is unwrapped by [`From`].
 ///
 /// Only a [`Self::Rejected`] failure is eligible for replay against the
 /// version the writer read: if the set applies there, the failure is a
