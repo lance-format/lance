@@ -1206,7 +1206,27 @@ impl Scanner {
                     if planned_read.filter_pushed_down {
                         filter_plan.disable_refine();
                     }
-                    planned_read.plan
+                    // Exported plans can gain visibility filters after leaving Lance
+                    // (for example, WAL deletes). Only page the final native scan here.
+                    let start = self.offset.unwrap_or(0) as u64;
+                    if native_execution
+                        && planned_read.filter_pushed_down
+                        && use_limit_node
+                        && !has_deferred_filter
+                        && self.ordering.is_none()
+                        && self.aggregate.is_none()
+                        && let Some(end) = self
+                            .limit
+                            .filter(|limit| *limit > 0)
+                            .and_then(|limit| start.checked_add(limit as u64))
+                        && let Some(read) = planned_read.plan.downcast_ref::<FilteredReadExec>()
+                        && let Some(read) = read.with_native_scalar_index_range(start..end)?
+                    {
+                        use_limit_node = false;
+                        Arc::new(read)
+                    } else {
+                        planned_read.plan
+                    }
                 }
             }
             (Some(_), Some(_), None) => {
@@ -1570,6 +1590,8 @@ mod tests {
     use arrow::datatypes::Int32Type;
     use arrow_array::{RecordBatchIterator, cast::AsArray, types::UInt64Type};
     use arrow_schema::Fields;
+    use datafusion::execution::{TaskContext, context::SessionContext};
+    use datafusion::physical_optimizer::{PhysicalOptimizerRule, limit_pushdown::LimitPushdown};
     use datafusion::physical_plan::{StatisticsArgs, StatisticsContext};
     use lance_core::utils::tempfile::TempStrDir;
     use lance_datagen::{BatchCount, RowCount, array, gen_batch};
@@ -1579,18 +1601,21 @@ mod tests {
     use lance_io::object_store::ObjectStoreParams;
     use lance_io::utils::tracking_store::IOTracker;
     use lance_select::result::IndexExprResultWireFormat;
+    use lance_select::{RowAddrMask, RowAddrTreeMap};
     use rstest::rstest;
 
     use crate::dataset::Dataset;
     use crate::dataset::NewColumnTransform;
     use crate::dataset::WriteParams;
     use crate::dataset::builder::DatasetBuilder;
+    use crate::dataset::optimize::{CompactionOptions, compact_files};
     use crate::dataset::scanner::test_dataset::{
         TestVectorDataset, assert_scan_slice_matches, batch_knn_two_queries, find_filtered_read,
     };
 
     use crate::index::DatasetIndexExt;
     use crate::io::exec::PreFilterSource;
+    use crate::io::exec::filtered_read::FilteredReadPlan;
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 
     #[tokio::test]
@@ -1784,6 +1809,248 @@ mod tests {
         );
         assert_scan_slice_matches(&legacy_dataset, None, 1, 10).await?;
 
+        Ok(())
+    }
+
+    async fn write_scalar_page_fixture(uri: &str) -> Result<Dataset> {
+        Dataset::write(
+            gen_batch()
+                .col("idx", array::step::<Int32Type>())
+                .col("payload", array::cycle_utf8_literals(&["a", "b", "c"]))
+                .into_reader_rows(RowCount::from(10), BatchCount::from(4)),
+            uri,
+            Some(WriteParams {
+                max_rows_per_file: 10,
+                enable_stable_row_ids: true,
+                data_storage_version: Some(LanceFileVersion::Stable),
+                ..Default::default()
+            }),
+        )
+        .await
+    }
+
+    #[rstest]
+    #[case::deleted(false, false)]
+    #[case::reversed_scope(true, false)]
+    #[case::compacted_and_reopened(false, true)]
+    #[tokio::test]
+    async fn test_native_stable_scalar_index_page(
+        #[case] reverse_fragments: bool,
+        #[case] compact: bool,
+    ) -> Result<()> {
+        let dir = TempStrDir::default();
+        let mut dataset = write_scalar_page_fixture(dir.as_str()).await?;
+        if !compact {
+            dataset
+                .create_index(
+                    &["idx"],
+                    IndexType::BTree,
+                    None,
+                    &ScalarIndexParams::default(),
+                    false,
+                )
+                .await?;
+        }
+        dataset.delete("idx IN (0, 8, 10, 18, 20, 30, 35)").await?;
+        if compact {
+            let metrics = compact_files(
+                &mut dataset,
+                CompactionOptions {
+                    // Two groups of source fragments each have at least 16 live rows.
+                    target_rows_per_fragment: 16,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await?;
+            assert!(metrics.fragments_removed > 0);
+            dataset
+                .create_index(
+                    &["idx"],
+                    IndexType::BTree,
+                    None,
+                    &ScalarIndexParams::default(),
+                    false,
+                )
+                .await?;
+            dataset = Dataset::open(dir.as_str()).await?;
+        }
+        assert!(dataset.fragments().len() > 1);
+        let mut scan = dataset.scan();
+        scan.filter("idx < 38")?.with_row_id().with_row_address();
+        if reverse_fragments {
+            let reversed = dataset.fragments().iter().rev().cloned().collect();
+            scan.with_fragments(reversed);
+        }
+        let full = scan
+            .clone()
+            .use_scalar_index(false)
+            .try_into_batch()
+            .await?;
+        let expected = full.slice(13, 7);
+        scan.limit(Some(7), Some(13))?;
+
+        let plan = scan.create_native_plan().await?;
+        let read = find_filtered_read(plan.as_ref()).expect("native scalar read");
+        assert_eq!(read.options().scan_range_after_filter, Some(13..20));
+        let selected = read
+            .get_or_create_plan(Arc::new(TaskContext::default()))
+            .await?;
+        assert_eq!(selected.scan_range_after_filter, None);
+        let expected_rows = RowAddrTreeMap::from_iter(
+            expected[ROW_ADDR]
+                .as_primitive::<UInt64Type>()
+                .values()
+                .iter()
+                .copied(),
+        );
+        assert_eq!(expected_rows.iter().count(), 2);
+        assert_eq!(selected.rows, expected_rows);
+        assert_eq!(scan.try_into_batch().await?, expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_native_stable_scalar_index_page_boundaries() -> Result<()> {
+        let dir = TempStrDir::default();
+        let mut dataset = write_scalar_page_fixture(dir.as_str()).await?;
+        dataset
+            .create_index(
+                &["idx"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await?;
+        let mut scan = dataset.scan();
+        scan.filter("idx < 38")?.with_row_id().with_row_address();
+        let full = scan
+            .clone()
+            .use_scalar_index(false)
+            .try_into_batch()
+            .await?;
+        scan.limit(Some(5), Some(2))?;
+
+        let session = SessionContext::new().state();
+        for plan in [
+            scan.create_plan().await?,
+            scan.create_plan_with_session(&session).await?,
+        ] {
+            let read = find_filtered_read(plan.as_ref()).expect("exported scalar read");
+            assert!(read.index_input().is_some());
+            assert_eq!(read.options().scan_range_after_filter, None);
+        }
+
+        for (skip, limit, expected_len) in [(0, 2, 2), (4, 2, 1)] {
+            let native = scan.create_native_plan().await?;
+            let nested = Arc::new(GlobalLimitExec::new(native, skip, Some(limit)));
+            let plan = LimitPushdown::new().optimize(nested, &ConfigOptions::default())?;
+            let schema = plan.schema();
+            let batches =
+                datafusion::physical_plan::collect(plan, Arc::new(TaskContext::default())).await?;
+            assert_eq!(
+                concat_batches(&schema, &batches)?,
+                full.slice(2 + skip, expected_len)
+            );
+        }
+
+        let plan = scan.create_plan().await?;
+        let read = find_filtered_read(plan.as_ref()).expect("exported scalar read");
+        let one_row = full[ROW_ADDR].as_primitive::<UInt64Type>().value(20);
+        let precomputed = FilteredReadExec::try_new(
+            read.dataset().clone(),
+            read.options().clone(),
+            read.index_input().cloned(),
+        )?
+        .with_plan(FilteredReadPlan {
+            rows: RowAddrTreeMap::from_iter([one_row]),
+            filters: Default::default(),
+            scan_range_after_filter: None,
+        })
+        .await?;
+        assert!(precomputed.with_native_scalar_index_range(0..1)?.is_none());
+
+        let mut duplicate = scan.clone();
+        let first = &dataset.fragments()[0];
+        duplicate.with_fragments(vec![first.clone(), first.clone()]);
+        duplicate.limit(Some(3), Some(8))?;
+        let expected = duplicate
+            .clone()
+            .limit(None, None)?
+            .use_scalar_index(false)
+            .try_into_batch()
+            .await?;
+        let plan = duplicate.create_native_plan().await?;
+        assert_eq!(
+            find_filtered_read(plan.as_ref())
+                .unwrap()
+                .options()
+                .scan_range_after_filter,
+            None
+        );
+        assert_eq!(duplicate.try_into_batch().await?, expected.slice(8, 3));
+
+        let mut logical_mask = scan.clone();
+        logical_mask
+            .with_row_id_prefilter(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(17..26)));
+        let mut physical_mask = scan.clone();
+        physical_mask.with_physical_row_addr_prefilter(RowAddrTreeMap::from_iter([one_row]));
+        let mut refine = scan.clone();
+        refine.filter("idx < 38 AND payload = 'b'")?;
+        for fallback in [logical_mask, physical_mask, refine] {
+            let plan = fallback.create_native_plan().await?;
+            assert_eq!(
+                find_filtered_read(plan.as_ref())
+                    .unwrap()
+                    .options()
+                    .scan_range_after_filter,
+                None
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_native_stable_scalar_index_page_with_uncovered_prefix() -> Result<()> {
+        let dir = TempStrDir::default();
+        let mut dataset = write_scalar_page_fixture(dir.as_str()).await?;
+        dataset
+            .create_index(
+                &["idx"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await?;
+        let appended = arrow_array::record_batch!(
+            ("idx", Int32, [-4, -3, -2, -1]),
+            ("payload", Utf8, ["a", "b", "a", "b"])
+        )?;
+        dataset
+            .append(
+                RecordBatchIterator::new([Ok(appended.clone())], appended.schema()),
+                None,
+            )
+            .await?;
+
+        let mut scan = dataset.scan();
+        scan.with_fragments(dataset.fragments().iter().rev().cloned().collect());
+        scan.filter("idx < 38")?.with_row_id();
+        let full = scan
+            .clone()
+            .use_scalar_index(false)
+            .try_into_batch()
+            .await?;
+        scan.limit(Some(4), Some(2))?;
+        let plan = scan.create_native_plan().await?;
+        let read = find_filtered_read(plan.as_ref()).expect("native scalar read");
+        let selected = read
+            .get_or_create_plan(Arc::new(TaskContext::default()))
+            .await?;
+        assert_eq!(selected.scan_range_after_filter, Some(2..6));
+        assert_eq!(scan.try_into_batch().await?, full.slice(2, 4));
         Ok(())
     }
 
