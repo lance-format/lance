@@ -256,8 +256,8 @@ impl StructuralFieldDecoder for StructuralListDecoder {
         &self.data_type
     }
 
-    fn plan_decoded_bytes(&self, rows_remaining: u64) -> Result<[u64; 8]> {
-        plan_repeated_prefixes(self, rows_remaining)
+    fn decoded_bytes(&self, num_rows: u64) -> Result<u64> {
+        Ok(self.decoded_repeated_bytes(num_rows)?.bytes)
     }
 
     fn decoded_repeated_bytes(
@@ -275,22 +275,6 @@ impl StructuralFieldDecoder for StructuralListDecoder {
         };
         repeated_offset_bytes(self.child.as_ref(), num_rows, width)
     }
-}
-
-pub(super) fn plan_repeated_prefixes(
-    decoder: &dyn StructuralFieldDecoder,
-    rows_remaining: u64,
-) -> Result<[u64; 8]> {
-    let mut estimates = [0; 8];
-    for (bytes, candidate) in estimates
-        .iter_mut()
-        .zip(crate::decoder::CANDIDATE_BATCH_SIZES)
-    {
-        *bytes = decoder
-            .decoded_repeated_bytes(u64::from(candidate).min(rows_remaining))?
-            .bytes;
-    }
-    Ok(estimates)
 }
 
 pub(super) fn repeated_offset_bytes(

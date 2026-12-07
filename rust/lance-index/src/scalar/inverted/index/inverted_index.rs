@@ -319,47 +319,55 @@ impl InvertedIndex {
         old_data_filters: &[Option<OldIndexDataFilter>],
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
-        let Some(first) = segments.first() else {
+        if segments.len() != old_data_filters.len() {
             return Err(Error::invalid_input(
-                "cannot merge inverted index without at least one source segment".to_string(),
+                "expected one old-data filter per inverted segment",
             ));
-        };
-
-        for segment in segments.iter().skip(1) {
-            if segment.params != first.params {
-                return Err(Error::index(
-                    "cannot merge inverted index segments with different parameters".to_string(),
-                ));
-            }
-            if segment.token_set_format != first.token_set_format {
-                return Err(Error::index(
-                    "cannot merge inverted index segments with different token set formats"
-                        .to_string(),
-                ));
-            }
-            if segment.format_version() != first.format_version() {
-                return Err(Error::index(
-                    "cannot merge inverted index segments with different format versions"
-                        .to_string(),
-                ));
-            }
-            if segment.posting_tail_codec() != first.posting_tail_codec() {
-                return Err(Error::index(
-                    "cannot merge inverted index segments with different posting tail codecs"
-                        .to_string(),
-                ));
-            }
-            if segment.results_are_row_addresses != first.results_are_row_addresses {
-                return Err(Error::index(
-                    "cannot merge inverted index segments that disagree on whether they store \
-                     row ids or row addresses -- rebuild them into one segment first"
-                        .to_string(),
-                ));
-            }
         }
+        let total = segments
+            .iter()
+            .map(|index| index.partitions.len() as u64)
+            .sum();
+        let sources = stream::iter(
+            segments
+                .iter()
+                .cloned()
+                .zip(old_data_filters.iter().cloned())
+                .map(Ok),
+        );
+        Self::merge_source_stream(sources.boxed(), Some(total), new_data, dest_store, progress)
+            .await
+    }
 
-        let can_update = match (segments, old_data_filters, first.partitions.as_slice()) {
-            ([_], [filter], [partition]) if first.deleted_fragments.is_empty() => {
+    /// Merge lazily opened segments. Each filter belongs to the segment it travels with.
+    /// Sources are consumed in order. Pass the partition total for progress reporting
+    /// if it is already known; otherwise the builder reports completed partitions.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use futures::{StreamExt, stream};
+    /// # use datafusion_execution::SendableRecordBatchStream;
+    /// # use lance_core::Result;
+    /// # use lance_index::{progress::noop_progress, scalar::{IndexStore, OldIndexDataFilter, inverted::InvertedIndex}};
+    /// # async fn example(store: &dyn IndexStore, tail: SendableRecordBatchStream,
+    /// #     open: impl Future<Output = Result<Arc<InvertedIndex>>> + Send) -> Result<()> {
+    /// let sources = stream::once(async { Ok((open.await?, None::<OldIndexDataFilter>)) });
+    /// InvertedIndex::merge_source_stream(sources.boxed(), None, tail, store, noop_progress()).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn merge_source_stream(
+        mut sources: stream::BoxStream<'_, Result<(Arc<Self>, Option<OldIndexDataFilter>)>>,
+        total_partitions: Option<u64>,
+        new_data: SendableRecordBatchStream,
+        dest_store: &dyn IndexStore,
+        progress: Arc<dyn IndexBuildProgress>,
+    ) -> Result<CreatedIndex> {
+        let (first, filter) = sources.try_next().await?.ok_or_else(|| {
+            Error::invalid_input("cannot merge inverted index without at least one source segment")
+        })?;
+        let second = sources.try_next().await?;
+        let can_update = match (second.is_none(), first.partitions.as_slice()) {
+            (true, [partition]) if first.deleted_fragments.is_empty() => {
                 match partition.docs.modern() {
                     Some(docs) => docs.can_copy_unchanged(filter.as_ref()).await?,
                     None => false,
@@ -367,11 +375,9 @@ impl InvertedIndex {
             }
             _ => false,
         };
+
         let mut builder;
         let files = if can_update {
-            // A single unchanged partition has nothing to merge yet. Copy it
-            // and consolidate with the new tail once, instead of decoding and
-            // writing the old postings before decoding them again at finalize.
             builder = first.to_builder().with_progress(progress);
             builder.update(new_data, dest_store, None).await?
         } else {
@@ -380,12 +386,52 @@ impl InvertedIndex {
                 .with_token_set_format(first.token_set_format)
                 .with_format_version(first.format_version())
                 .at_index_version(first.index_version());
+            let following = stream::iter(second.map(Ok)).chain(sources).map(|source| {
+                let (segment, filter) = source?;
+                first.check_merge_compatibility(&segment)?;
+                Ok((segment, filter))
+            });
+            let sources = stream::iter([Ok((first.clone(), filter))])
+                .chain(following)
+                .boxed();
             builder
-                .update_from_segments(new_data, dest_store, segments, old_data_filters)
+                .update_from_source_stream(new_data, dest_store, sources, total_partitions)
                 .await?
         };
 
         builder.into_created_index(files, first.index_version())
+    }
+
+    fn check_merge_compatibility(&self, segment: &Self) -> Result<()> {
+        if segment.params != self.params {
+            return Err(Error::index(
+                "cannot merge inverted index segments with different parameters".to_string(),
+            ));
+        }
+        if segment.token_set_format != self.token_set_format {
+            return Err(Error::index(
+                "cannot merge inverted index segments with different token set formats".to_string(),
+            ));
+        }
+        if segment.format_version() != self.format_version() {
+            return Err(Error::index(
+                "cannot merge inverted index segments with different format versions".to_string(),
+            ));
+        }
+        if segment.posting_tail_codec() != self.posting_tail_codec() {
+            return Err(Error::index(
+                "cannot merge inverted index segments with different posting tail codecs"
+                    .to_string(),
+            ));
+        }
+        if segment.results_are_row_addresses != self.results_are_row_addresses {
+            return Err(Error::index(
+                "cannot merge inverted index segments that disagree on whether they store \
+                     row ids or row addresses -- rebuild them into one segment first"
+                    .to_string(),
+            ));
+        }
+        Ok(())
     }
 }
 

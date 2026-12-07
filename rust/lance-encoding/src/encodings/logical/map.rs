@@ -207,8 +207,8 @@ impl StructuralMapDecoder {
 }
 
 impl StructuralFieldDecoder for StructuralMapDecoder {
-    fn plan_decoded_bytes(&self, rows_remaining: u64) -> Result<[u64; 8]> {
-        super::list::plan_repeated_prefixes(self, rows_remaining)
+    fn decoded_bytes(&self, num_rows: u64) -> Result<u64> {
+        Ok(self.decoded_repeated_bytes(num_rows)?.bytes)
     }
 
     fn decoded_repeated_bytes(

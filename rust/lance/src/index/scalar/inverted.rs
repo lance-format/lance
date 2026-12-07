@@ -1148,29 +1148,21 @@ pub(crate) async fn merge_segments(
         return promote_finalized_segment(dataset, segment, details).await;
     }
 
-    let mut source_indices = Vec::with_capacity(segments.len());
     let fragment_bitmap = merge.stored_coverage_union()?;
     progress
-        .stage_start("open_fts_segments", Some(segments.len() as u64), "segments")
+        .stage_start(
+            "prepare_fts_segments",
+            Some(segments.len() as u64),
+            "segments",
+        )
         .await?;
-    for segment in merge.segments() {
+    for (i, segment) in merge.segments().iter().enumerate() {
         finalize_segment_files_if_needed(dataset, segment).await?;
-        source_indices.push(
-            open_source::<InvertedIndex>(
-                dataset,
-                &resolved.canonical_path,
-                segment,
-                staged.and_then(|plans| plans.get(&segment.uuid)),
-                "Inverted",
-            )
-            .await?,
-        );
         progress
-            .stage_progress("open_fts_segments", source_indices.len() as u64)
+            .stage_progress("prepare_fts_segments", (i + 1) as u64)
             .await?;
     }
-    progress.stage_complete("open_fts_segments").await?;
-
+    progress.stage_complete("prepare_fts_segments").await?;
     // Like the BTree merge, each source keeps only its rows still stored in the
     // fragments it covers, so a stale posting for a row that moved into another
     // source's fragment is not carried into the merged segment. The filters are
@@ -1187,11 +1179,22 @@ pub(crate) async fn merge_segments(
         .await?;
 
     let (new_uuid, new_store) = merge.new_store(dataset)?;
-    let created_index = InvertedIndex::merge_segments(
-        &source_indices,
+    let sources =
+        futures::stream::iter(segments.iter().zip(old_data_filters)).then(|(segment, filter)| {
+            let open = open_source::<InvertedIndex>(
+                dataset,
+                &resolved.canonical_path,
+                segment,
+                staged.and_then(|plans| plans.get(&segment.uuid)),
+                "Inverted",
+            );
+            async move { Ok((open.await?, filter)) }
+        });
+    let created_index = InvertedIndex::merge_source_stream(
+        sources.boxed(),
+        None,
         empty_inverted_update_stream(dataset, &resolved)?,
         &new_store,
-        &old_data_filters,
         progress,
     )
     .await?;
