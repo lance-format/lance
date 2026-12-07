@@ -4718,10 +4718,10 @@ mod tests {
     };
 
     use super::{
-        BATCH_SIZE_META_KEY, BTREE_LOOKUP_NAME, BTreeIndexPlugin, BTreeIndexState, BTreeLookup,
-        BTreePageKey, DEFAULT_BTREE_BATCH_SIZE, FlatIndex, LookupKeys, Matches,
-        OrderableScalarValue, PAGE_PREFETCH_CHUNK_SIZE, PageQuery, part_lookup_file_path,
-        part_page_data_file_path, train_btree_index,
+        BATCH_SIZE_META_KEY, BTREE_IDS_COLUMN, BTREE_LOOKUP_NAME, BTreeIndexPlugin,
+        BTreeIndexState, BTreeLookup, BTreePageKey, DEFAULT_BTREE_BATCH_SIZE, FlatIndex,
+        LookupKeys, Matches, OrderableScalarValue, PAGE_PREFETCH_CHUNK_SIZE, PageQuery,
+        part_lookup_file_path, part_page_data_file_path, train_btree_index,
     };
     use crate::scalar::registry::{BasicTrainer, ScalarIndexPlugin};
     use arrow_array::RecordBatch;
@@ -9775,10 +9775,8 @@ mod tests {
         assert_eq!(projected.len(), expected.len());
         for (batch, rows) in projected.iter().zip(expected) {
             assert_eq!(batch.num_columns(), 1);
-            assert_eq!(
-                &batch[BTREE_IDS_COLUMN],
-                &(Arc::new(UInt64Array::from_iter_values(rows)) as ArrayRef)
-            );
+            let ids = batch[BTREE_IDS_COLUMN].as_primitive::<UInt64Type>();
+            assert!(ids.values().iter().copied().eq(rows));
         }
         assert_eq!(
             reader

@@ -250,7 +250,7 @@ impl IndexReader for LazyRangedIndexReader {
     ) -> Result<Vec<RecordBatch>> {
         // Keep each page's position in the request so the grouped reads can be
         // scattered back into the order the caller asked for.
-        let mut by_file: HashMap<&str, (Vec<u64>, Vec<usize>)> = HashMap::new();
+        let mut by_file: HashMap<String, (Vec<u64>, Vec<usize>)> = HashMap::new();
         for (position, page) in batch_numbers.iter().enumerate() {
             let page_idx = *page as u32;
             let (file_name, offset) = self.ranges_to_files.get(&page_idx).ok_or_else(|| {
@@ -259,7 +259,7 @@ impl IndexReader for LazyRangedIndexReader {
                     page_idx
                 ))
             })?;
-            let entry = by_file.entry(file_name).or_default();
+            let entry = by_file.entry(file_name.clone()).or_default();
             entry.0.push((page_idx - *offset) as u64);
             entry.1.push(position);
         }
@@ -267,7 +267,7 @@ impl IndexReader for LazyRangedIndexReader {
         let groups = by_file
             .into_iter()
             .map(|(file_name, (local_pages, positions))| async move {
-                let reader = self.get_reader(file_name).await?;
+                let reader = self.get_reader(&file_name).await?;
                 let batches = reader
                     .read_record_batches_projected(&local_pages, batch_size, projection)
                     .await?;
@@ -391,11 +391,11 @@ mod tests {
         ));
         // Eight all-null pages, one mixed page, and a run of fully covered
         // pages between two pages that still need predicate evaluation.
-        let null_count = 8 * 16 + 3;
+        let null_count = 8_u32 * 16 + 3;
         let values = std::iter::repeat_n(None, null_count as usize)
             .chain((0..140).map(|key| Some(format!("{key:03}"))))
             .collect::<Vec<_>>();
-        let address = |row| u64::from(RowAddress::new_from_parts(row % 3, row / 3));
+        let address = |row: u32| u64::from(RowAddress::new_from_parts(row % 3, row / 3));
         let ids = (0..null_count + 140).map(address).collect::<Vec<_>>();
         let batch = record_batch!(("value", Utf8, values), (ROW_ADDR, UInt64, ids)).unwrap();
         let input = Box::pin(RecordBatchStreamAdapter::new(
