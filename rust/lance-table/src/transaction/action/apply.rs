@@ -27,8 +27,9 @@ use super::{CompositeOperation, FieldId, FieldRef, Ref};
 use crate::feature_flags::{
     FLAG_MANAGED_BLOBS, ZONE_WRITE_SEEDS_CONFIG_PREFIX, apply_index_object_metadata_flag,
     apply_zone_write_seeds_version_config, inherit_sticky_feature_flags, managed_blobs_enabled,
-    settings_with_prefix, validate_auto_cleanup_config, validate_paired_feature_flags,
-    validate_written_auto_cleanup_interval, validate_zone_write_seeds_config,
+    settings_with_prefix, validate_auto_cleanup_config, validate_non_reusable_field_id_flags,
+    validate_paired_feature_flags, validate_written_auto_cleanup_interval,
+    validate_zone_write_seeds_config,
 };
 use crate::format::overlay::staleness::field_affects_index;
 use crate::format::{
@@ -490,6 +491,7 @@ impl<'a> ApplyState<'a> {
         // validates them there, where a half-set flag would read as the set's
         // fault. The committed manifest is broken at every version.
         validate_paired_feature_flags(current_manifest).map_err(ApplyError::Internal)?;
+        validate_non_reusable_field_id_flags(current_manifest).map_err(ApplyError::Internal)?;
         // Assembly reads every data file's version to promote legacy blobs. A
         // version this Lance does not know is a capability gap, as it is for
         // DropField, not a set that misfits the table.
