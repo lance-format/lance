@@ -27,6 +27,7 @@ use lance_datafusion::exec::LanceExecutionOptions;
 use roaring::RoaringTreemap;
 
 use crate::Dataset;
+use crate::dataset::blob::BlobPayloadInventory;
 use crate::dataset::transaction::Transaction;
 use crate::dataset::write::WriteParams;
 use crate::dataset::write::merge_insert::assign_action::Action;
@@ -52,9 +53,8 @@ pub struct InPlaceMergeInsertExec {
     source_skipped_duplicates: Arc<AtomicU64>,
     spill_session_context: SessionContext,
     spill_execution_options: LanceExecutionOptions,
-    /// The caller's write parameters, for the new fragments `update_fragments`
-    /// would write. Eligibility forbids inserts here, so none are expected.
     write_params: Arc<WriteParams>,
+    created_blob_payloads: BlobPayloadInventory,
     update_if_deferred: bool,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
@@ -106,6 +106,7 @@ impl InPlaceMergeInsertExec {
             spill_session_context,
             spill_execution_options,
             write_params,
+            created_blob_payloads: BlobPayloadInventory::default(),
             update_if_deferred: false,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
@@ -119,6 +120,10 @@ impl InPlaceMergeInsertExec {
     pub fn with_update_if_deferred(mut self) -> Self {
         self.update_if_deferred = true;
         self
+    }
+
+    pub(crate) fn created_blob_payloads(&self) -> &BlobPayloadInventory {
+        &self.created_blob_payloads
     }
 
     /// Takes the merge statistics if the execution has completed.
@@ -428,6 +433,7 @@ impl ExecutionPlan for InPlaceMergeInsertExec {
             spill_session_context: self.spill_session_context.clone(),
             spill_execution_options: self.spill_execution_options.clone(),
             write_params: self.write_params.clone(),
+            created_blob_payloads: self.created_blob_payloads.clone(),
             update_if_deferred: self.update_if_deferred,
             properties: self.properties.clone(),
             metrics: self.metrics.clone(),
@@ -479,6 +485,7 @@ impl ExecutionPlan for InPlaceMergeInsertExec {
         let spill_session_context = self.spill_session_context.clone();
         let spill_execution_options = self.spill_execution_options.clone();
         let write_params = self.write_params.clone();
+        let created_blob_payloads = self.created_blob_payloads.clone();
 
         let result_stream = stream::once(async move {
             // Time lazy execution, including upstream waits, rather than stream construction.
@@ -497,7 +504,8 @@ impl ExecutionPlan for InPlaceMergeInsertExec {
                 (current_version, params.write_version(&dataset)),
                 &params.on,
                 write_params,
-                (params.write_mode == super::super::MergeInsertWriteMode::Auto).then_some(&params),
+                (params.write_mode == super::super::MergeInsertWriteMode::Auto)
+                    .then_some((&params, created_blob_payloads)),
             )
             .await?;
             for file in written

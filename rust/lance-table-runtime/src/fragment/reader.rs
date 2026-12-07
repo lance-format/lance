@@ -486,7 +486,9 @@ impl FragmentReader {
         }
         let plans = Arc::new(plans);
         if let Some(limit) = overlay_byte_limit {
-            return Ok(crate::overlay::merge_bounded_overlays(merged, plans, limit));
+            return Ok(crate::overlay::merge_bounded_overlays(
+                merged, plans, selection, limit,
+            ));
         }
 
         // Batches arrive in physical read order, so a running total of the rows seen
@@ -740,14 +742,7 @@ impl FragmentReader {
         batch_size: u32,
         limit: u64,
     ) -> Result<ReadBatchFutStream> {
-        // Reserve part of the window for overlay values interleaved with these files.
-        let overlay_limit = self.overlay.as_ref().map(|_| limit / 2);
-        let files = self
-            .readers
-            .iter()
-            .filter(|reader| !reader.projection().fields.is_empty())
-            .count();
-        let per_file = (limit - overlay_limit.unwrap_or(0)) / files.max(1) as u64;
+        let (per_file, overlay_limit) = self.split_decoded_limit(limit);
         self.new_read_impl(
             ReadBatchParams::RangeFull,
             batch_size,
@@ -757,6 +752,37 @@ impl FragmentReader {
             },
         )
         .await
+    }
+
+    /// Take a nonempty, sorted sequence of distinct physical offsets in byte-bounded batches.
+    /// An indivisible oversized row is returned alone.
+    #[doc(hidden)]
+    pub async fn take_bounded(&self, indices: &[u32], limit: u64) -> Result<ReadBatchFutStream> {
+        if indices.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(Error::invalid_input(
+                "a bounded fragment take requires sorted, distinct physical row offsets",
+            ));
+        }
+        let (per_file, overlay_limit) = self.split_decoded_limit(limit);
+        self.new_read_impl(
+            ReadBatchParams::Indices(UInt32Array::from(indices.to_vec())),
+            indices.len() as u32,
+            overlay_limit,
+            move |reader| reader.take_bounded(indices, reader.projection().clone(), per_file),
+        )
+        .await
+    }
+
+    fn split_decoded_limit(&self, limit: u64) -> (u64, Option<u64>) {
+        // Reserve part of the window for overlay values interleaved with these files.
+        let overlay_limit = self.overlay.as_ref().map(|_| limit / 2);
+        let files = self
+            .readers
+            .iter()
+            .filter(|reader| !reader.projection().fields.is_empty())
+            .count();
+        let per_file = (limit - overlay_limit.unwrap_or(0)) / files.max(1) as u64;
+        (per_file, overlay_limit)
     }
 
     // This method is a clone of new_read_impl but returns tasks instead of batches

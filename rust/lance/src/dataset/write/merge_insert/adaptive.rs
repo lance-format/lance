@@ -3,25 +3,110 @@
 
 use super::{MergeInsertJob, MergeInsertParams};
 use crate::Dataset;
-use crate::dataset::fragment::FileFragment;
+use crate::dataset::ProjectionRequest;
+use crate::dataset::blob::{BlobPayloadInventory, BlobV2BatchRewritePlan};
+use crate::dataset::fragment::{FileFragment, FragReadConfig};
 use crate::dataset::utils::make_rowid_capture_stream;
 use crate::dataset::write::{
     TargetBaseInfo, WriteParams, cleanup_data_fragments, write_fragments_internal_impl,
 };
-use crate::dataset::{ProjectionRequest, TakeBuilder};
-use arrow_array::{RecordBatch, UInt64Array};
+use crate::index::{frag_reuse::resolve_query_segment_coverages, loading::load_all_indices};
+use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Schema, SchemaRef};
-use futures::{StreamExt, stream};
-use lance_arrow::DataTypeExt;
+use futures::{StreamExt, TryStreamExt, stream};
+use lance_arrow::{DataTypeExt, RecordBatchExt};
 use lance_core::datatypes::{OnMissing, OnTypeMismatch};
+use lance_core::utils::address::RowAddress;
 use lance_core::{Error, ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID, Result};
+use lance_datafusion::projection::ProjectionPlan;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::stream::RecordBatchStreamAdapter;
-use lance_table::format::Fragment;
-use roaring::RoaringTreemap;
+use lance_table::format::{Fragment, index_details_use_ranked_text_postings, is_detached_version};
+use roaring::{RoaringBitmap, RoaringTreemap};
 use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::mpsc;
+
+#[derive(Default)]
+struct PostingFragments {
+    translated: RoaringBitmap,
+    allocated_through: Option<u64>,
+}
+
+impl PostingFragments {
+    async fn for_update(dataset: &Dataset, fields: &HashSet<u32>) -> Result<Self> {
+        if dataset.manifest.uses_stable_row_ids() || dataset.manifest.index_section.is_none() {
+            return Ok(Self::default());
+        }
+        let depends_on_update = |index: &lance_table::format::IndexMetadata| {
+            index
+                .index_details
+                .as_deref()
+                .is_some_and(index_details_use_ranked_text_postings)
+                && index
+                    .dependency_fields()
+                    .iter()
+                    .any(|id| fields.contains(&(*id as u32)))
+        };
+        let stored = load_all_indices(dataset).await?;
+        if !stored.iter().any(depends_on_update) {
+            return Ok(Self::default());
+        }
+        let listing = dataset.derived_index_listing().await?;
+        let affected: Vec<_> = listing
+            .indices
+            .iter()
+            .filter(|index| depends_on_update(index))
+            .collect();
+        let unknown_marker = stored
+            .iter()
+            .any(|index| depends_on_update(index) && listing.unverifiable.contains(&index.name));
+        let unproven_build = affected.iter().any(|index| {
+            index.base_id.is_some()
+                || index.fragment_bitmap.is_none()
+                || index.dataset_version == 0
+                || index.dataset_version > dataset.version_id()
+                || is_detached_version(index.dataset_version)
+        });
+        let all = Self {
+            translated: RoaringBitmap::new(),
+            allocated_through: Some(u64::from(u32::MAX)),
+        };
+        if unknown_marker || unproven_build {
+            return Ok(all);
+        }
+        let Some(built_at) = affected.iter().map(|index| index.dataset_version).max() else {
+            return Ok(Self::default());
+        };
+        if dataset.manifest.branch.is_some() || is_detached_version(dataset.version_id()) {
+            return Ok(all);
+        }
+        // Withdrawing coverage does not erase a posting. Later append reindexing
+        // may expose its address again. The build snapshot's fragment high-water
+        // mark bounds all earlier ordinary builds, including across restores.
+        let build = match dataset.checkout_version(built_at).await {
+            Ok(snapshot) => snapshot,
+            // Vacuum can legitimately remove the training snapshot.
+            Err(Error::DatasetNotFound { .. } | Error::VersionNotFound { .. }) => return Ok(all),
+            Err(error) if error.is_not_found() => return Ok(all),
+            Err(error) => return Err(error),
+        };
+        let mut translated = RoaringBitmap::new();
+        for coverage in resolve_query_segment_coverages(dataset, &affected).await? {
+            translated |= coverage;
+        }
+        Ok(Self {
+            translated,
+            allocated_through: build.manifest().max_fragment_id(),
+        })
+    }
+
+    fn contains(&self, fragment: u32) -> bool {
+        self.allocated_through
+            .is_some_and(|max| u64::from(fragment) <= max)
+            || self.translated.contains(fragment)
+    }
+}
 
 pub(super) struct FragmentWriteCost {
     scheduler: Arc<ScanScheduler>,
@@ -29,11 +114,12 @@ pub(super) struct FragmentWriteCost {
     patch_fields: HashSet<u32>,
     carries_blob: bool,
     carried_row_bytes: Option<usize>,
+    postings: PostingFragments,
     pub(super) whole_columns: bool,
 }
 
 impl FragmentWriteCost {
-    pub(super) fn new(dataset: &Dataset, source: &Schema, on: &[String]) -> Result<Self> {
+    pub(super) async fn new(dataset: &Dataset, source: &Schema, on: &[String]) -> Result<Self> {
         let schema = dataset.schema();
         let updates_column =
             |name: &String| source.column_with_name(name).is_some() && !on.contains(name);
@@ -65,14 +151,17 @@ impl FragmentWriteCost {
             .try_fold(18usize, |sum, field| {
                 sum.checked_add(fixed_row_bytes(&field.data_type())?)
             });
+        let patch_fields: HashSet<_> = supplied.into_iter().map(|id| id as u32).collect();
+        let postings = PostingFragments::for_update(dataset, &patch_fields).await?;
         Ok(Self {
             whole_columns,
             carried_row_bytes,
+            postings,
             scheduler: ScanScheduler::new(
                 dataset.table_state.object_store.clone(),
                 SchedulerConfig::max_bandwidth(&dataset.table_state.object_store),
             ),
-            patch_fields: supplied.into_iter().map(|id| id as u32).collect(),
+            patch_fields,
             live_fields: schema.field_ids().into_iter().map(|id| id as u32).collect(),
             // A descriptor's page size cannot bound the cost of copying its managed payload.
             carries_blob: schema.fields_pre_order().any(|field| field.is_blob()),
@@ -86,12 +175,25 @@ impl FragmentWriteCost {
         matched: usize,
         batch_bytes: usize,
     ) -> Result<Option<usize>> {
+        if matched == 0 {
+            return Ok(None);
+        }
+        // A posting may outlive its segment's coverage after an incremental reindex.
+        // Move these rows in the existing byte-capped input batches. The bounded
+        // take and blob transformer independently size the omitted values.
+        if self.postings.contains(fragment.id() as u32) {
+            return Ok(Some(matched));
+        }
         let Some(rows) = fragment.metadata().physical_rows else {
             return Ok(None);
         };
-        if self.carries_blob || !self.whole_columns || matched == 0 || matched >= rows {
+        if self.carries_blob || !self.whole_columns || matched >= rows {
             return Ok(None);
         }
+        // Disk bytes do not bound the decoded values of the particular rows gathered by a take.
+        let rows_per_take = self.carried_row_bytes.map_or(1, |bytes| {
+            (batch_bytes / bytes).clamp(1, super::INDEXED_JOIN_BATCH_ROWS)
+        });
         let stats = fragment
             .storage_stats_with(fragment.dataset().schema(), self.scheduler.clone())
             .await?;
@@ -105,11 +207,6 @@ impl FragmentWriteCost {
                 }
             }
         }
-        // Disk bytes do not bound the decoded values of the particular rows
-        // gathered by a take.
-        let rows_per_take = self.carried_row_bytes.map_or(1, |bytes| {
-            (batch_bytes / bytes).clamp(1, super::INDEXED_JOIN_BATCH_ROWS)
-        });
         // Each separate take misses the opportunity to coalesce its reads with
         // the previous take. The I/O scheduler trades one additional request
         // for gaps up to the store's configured block size.
@@ -148,6 +245,100 @@ pub(super) struct MovedRows {
     pub new_fragments: Vec<Fragment>,
 }
 
+/// Gather omitted values from one source batch. All addresses are live, sorted,
+/// and belong to one fragment; the producer validates that before sending them.
+struct MovedRowReader {
+    dataset: Arc<Dataset>,
+    projection: ProjectionPlan,
+    output: SchemaRef,
+    blob_rewrite: Option<BlobV2BatchRewritePlan>,
+    batch_bytes: usize,
+    addresses: Arc<std::sync::Mutex<RoaringTreemap>>,
+}
+
+impl MovedRowReader {
+    async fn gather(
+        self: Arc<Self>,
+        patch: RecordBatch,
+    ) -> Result<stream::BoxStream<'static, Result<RecordBatch>>> {
+        let addrs = super::adaptive_groups::row_addresses(&patch)?;
+        self.addresses
+            .lock()
+            .unwrap()
+            .extend(addrs.values().iter().copied());
+        let fragment_id = RowAddress::from(addrs.value(0)).fragment_id() as usize;
+        let fragment = self.dataset.get_fragment(fragment_id).ok_or_else(|| {
+            Error::internal(format!("adaptive MERGE cannot find fragment {fragment_id}"))
+        })?;
+        let offsets: Vec<_> = addrs
+            .values()
+            .iter()
+            .map(|&addr| RowAddress::from(addr).row_offset())
+            .collect();
+        let projection = &self.projection.physical_projection;
+        let config = FragReadConfig::default()
+            .with_row_id(projection.with_row_id)
+            .with_row_address(projection.with_row_addr)
+            .with_row_created_at_version(projection.with_row_created_at_version);
+        let reader = fragment.open(&projection.to_bare_schema(), config).await?;
+        let chunks = reader
+            .take_bounded(&offsets, self.batch_bytes as u64)
+            .await?
+            .buffered(1);
+        let owner = self.clone();
+        let chunks = stream::try_unfold((chunks, 0), move |(mut chunks, start)| {
+            let patch = patch.clone();
+            let owner = owner.clone();
+            async move {
+                let Some(carried) = chunks.try_next().await? else {
+                    if start != patch.num_rows() {
+                        return Err(Error::internal(
+                            "adaptive MERGE could not read every matched row at its pinned address",
+                        ));
+                    }
+                    return Ok(None);
+                };
+                let len = carried.num_rows();
+                if start + len > patch.num_rows() {
+                    return Err(Error::internal(
+                        "adaptive MERGE read more rows than requested",
+                    ));
+                }
+                let patch = patch.slice(start, len);
+                let carried = lance_arrow::json::convert_lance_json_to_arrow(
+                    &owner.projection.project_batch(carried).await?,
+                )?;
+                Ok(Some(((patch, carried), (chunks, start + len))))
+            }
+        });
+        Ok(chunks
+            .map_ok(move |(patch, carried)| {
+                let owner = self.clone();
+                // File pages bound descriptor bytes; use payload lengths to group the
+                // separate blob reads without materializing an oversized neighbour.
+                let ranges = owner.blob_rewrite.as_ref().map_or_else(
+                    || std::iter::once(0..carried.num_rows()).collect(),
+                    |plan| plan.payload_ranges(&carried, owner.batch_bytes as u64),
+                );
+                stream::iter(ranges).then(move |range| {
+                    let patch = patch.slice(range.start, range.len());
+                    let carried = carried.slice(range.start, range.len());
+                    let owner = owner.clone();
+                    async move {
+                        let carried = if let Some(rewrite) = &owner.blob_rewrite {
+                            rewrite.transform_batch(&owner.dataset, carried).await?
+                        } else {
+                            carried
+                        };
+                        Ok(patch.merge(&carried)?.project_by_schema(&owner.output)?)
+                    }
+                })
+            })
+            .try_flatten()
+            .boxed())
+    }
+}
+
 /// Write all sparse source fragments through one data stream, so a single
 /// matched row in each of many fragments still produces full-sized files.
 pub(super) async fn write_sparse_rows(
@@ -155,62 +346,79 @@ pub(super) async fn write_sparse_rows(
     params: &MergeInsertParams,
     write_params: &WriteParams,
     target_bases: Option<Vec<TargetBaseInfo>>,
+    created_blob_payloads: &BlobPayloadInventory,
+    batch_bytes: usize,
     mut receiver: mpsc::Receiver<RecordBatch>,
 ) -> Result<MovedRows> {
     let Some(first) = receiver.recv().await else {
         return Ok(MovedRows::default());
     };
     let source = first.schema();
-    let written_fields: Vec<_> = dataset
-        .schema()
+    let table_schema = dataset.schema();
+    let source_columns: Vec<_> = table_schema
         .fields
         .iter()
-        .filter(|f| source.column_with_name(&f.name).is_some())
-        .map(|f| f.name.as_str())
+        .filter_map(|f| source.index_of(&f.name).ok())
         .collect();
-    let fields_modified = dataset
-        .schema()
-        .project(&written_fields)?
+    let supplied = table_schema.project_by_schema(
+        &source.project(&source_columns)?,
+        OnMissing::Error,
+        OnTypeMismatch::Error,
+    )?;
+    let fields_modified = supplied
         .field_ids()
         .into_iter()
         .map(|id| id as u32)
         .collect();
     let stable = dataset.manifest().uses_stable_row_ids();
     let spill_budget = params.carried_lineage_spill_budget(&dataset)?;
-    let mut omitted: Vec<_> = dataset
-        .schema()
-        .fields
-        .iter()
-        .filter(|field| source.column_with_name(&field.name).is_none())
-        .map(|field| field.name.as_str())
-        .collect();
-    omitted.push(ROW_ID);
+    let mut omitted = table_schema.exclude(&supplied)?;
+    let has_blob_v2 = omitted.fields_pre_order().any(|field| field.is_blob_v2());
+    let mut system_columns = vec![ROW_ID];
     if spill_budget.is_some() {
-        omitted.push(ROW_CREATED_AT_VERSION);
+        system_columns.push(ROW_CREATED_AT_VERSION);
     }
-    let projection = Arc::new(
-        ProjectionRequest::try_from_columns(omitted, dataset.schema())?
-            .into_projection_plan(dataset.clone())?,
+    if has_blob_v2 {
+        system_columns.push(ROW_ADDR);
+    }
+    omitted.fields.extend(
+        table_schema
+            .project_preserve_system_columns(&system_columns)?
+            .fields,
     );
+    let mut projection =
+        ProjectionRequest::from_schema(omitted).into_projection_plan(dataset.clone())?;
+    projection.physical_projection = projection
+        .physical_projection
+        .with_blob_handling(super::target_blob_handling(&dataset));
     let take_schema = projection.output_schema()?;
+    let blob_rewrite = has_blob_v2
+        .then(|| BlobV2BatchRewritePlan::try_new(table_schema, &take_schema, false, false))
+        .transpose()?;
+    let take_schema = blob_rewrite
+        .as_ref()
+        .map_or(&take_schema, |plan| plan.output_schema());
     let mut output_fields = Vec::new();
-    let mut columns = Vec::new();
-    for name in dataset
-        .schema()
-        .fields
-        .iter()
-        .map(|f| f.name.as_str())
-        .chain(std::iter::once(ROW_ID))
-        .chain(spill_budget.map(|_| ROW_CREATED_AT_VERSION))
-    {
-        if let Ok(i) = source.index_of(name) {
-            output_fields.push(source.fields()[i].clone());
-            columns.push((true, i));
-        } else {
-            let i = take_schema.index_of(name)?;
-            output_fields.push(take_schema.fields()[i].clone());
-            columns.push((false, i));
-        }
+    for field in &table_schema.fields {
+        let provided = source.column_with_name(&field.name);
+        let carried = take_schema.column_with_name(&field.name);
+        let output = match (provided, carried) {
+            // The source supplies some of this struct's children. Restore
+            // their target order when combining them with the omitted siblings.
+            (Some(_), Some(_)) => Arc::new(arrow_schema::Field::from(field)),
+            (Some((i, _)), None) => source.fields()[i].clone(),
+            (None, Some((i, _))) => take_schema.fields()[i].clone(),
+            (None, None) => {
+                return Err(Error::internal(format!(
+                    "adaptive MERGE missing field {}",
+                    field.name
+                )));
+            }
+        };
+        output_fields.push(output);
+    }
+    for name in system_columns.into_iter().filter(|name| *name != ROW_ADDR) {
+        output_fields.push(take_schema.fields()[take_schema.index_of(name)?].clone());
     }
     let out_schema: SchemaRef = Arc::new(Schema::new(output_fields));
     let batches = stream::once(async { first })
@@ -218,47 +426,17 @@ pub(super) async fn write_sparse_rows(
             rx.recv().await.map(|batch| (batch, rx))
         }));
     let addresses = Arc::new(std::sync::Mutex::new(RoaringTreemap::new()));
-    let wide = batches.then({
-        let dataset = dataset.clone();
-        let out_schema = out_schema.clone();
-        let addresses = addresses.clone();
-        move |batch| {
-            let take = projection.clone();
-            let dataset = dataset.clone();
-            let out_schema = out_schema.clone();
-            let addresses = addresses.clone();
-            let columns = columns.clone();
-            async move {
-                let addrs = batch[ROW_ADDR]
-                    .as_any()
-                    .downcast_ref::<UInt64Array>()
-                    .ok_or_else(|| Error::internal("adaptive MERGE requires UInt64 row addresses"))?
-                    .values()
-                    .to_vec();
-                addresses.lock().unwrap().extend(addrs.iter().copied());
-                let carried = TakeBuilder::try_new_from_addresses(dataset, addrs, take)?
-                    .execute()
-                    .await?;
-                if carried.num_rows() != batch.num_rows() {
-                    return Err(Error::internal(
-                        "adaptive MERGE could not read every matched row at its pinned address",
-                    ));
-                }
-                let arrays = columns
-                    .iter()
-                    .map(|&(from_source, i)| {
-                        if from_source {
-                            batch.column(i)
-                        } else {
-                            carried.column(i)
-                        }
-                        .clone()
-                    })
-                    .collect();
-                Ok(RecordBatch::try_new(out_schema, arrays)?)
-            }
-        }
+    let gather = Arc::new(MovedRowReader {
+        dataset: dataset.clone(),
+        projection,
+        output: out_schema.clone(),
+        blob_rewrite,
+        batch_bytes,
+        addresses: addresses.clone(),
     });
+    let wide = batches
+        .then(move |batch| gather.clone().gather(batch))
+        .try_flatten();
     let wide = Box::pin(RecordBatchStreamAdapter::new(out_schema, wide));
     let (stream, lineage) = make_rowid_capture_stream(wide, stable)?;
     let (mut new_fragments, _) = write_fragments_internal_impl(
@@ -268,13 +446,17 @@ pub(super) async fn write_sparse_rows(
         &dataset.table_state.base,
         dataset.schema().clone(),
         stream,
-        write_params.clone(),
+        WriteParams {
+            allow_external_blob_outside_bases: write_params.allow_external_blob_outside_bases
+                || has_blob_v2,
+            ..write_params.clone()
+        },
         target_bases.clone(),
         None,
         None,
         false,
         false,
-        None,
+        has_blob_v2.then(|| created_blob_payloads.clone()),
         None,
     )
     .await?;

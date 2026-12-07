@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Align bounded overlay takes with physical base rows during a full fragment read.
+//! Align bounded overlay takes with physical base rows in the selected fragment rows.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -15,8 +15,8 @@ use lance_table::utils::stream::{
 };
 
 use super::{
-    FetchedAtomicField, LoadedAtomicField, OverlayRouting, assemble_overlay_batch, descend_by_ids,
-    route_contiguous,
+    FetchedAtomicField, LoadedAtomicField, OverlayReadSelection, OverlayRouting,
+    assemble_overlay_batch, descend_by_ids,
 };
 
 /// Read only the winning ordinals in each physical window. Each overlay decoder
@@ -24,13 +24,14 @@ use super::{
 pub fn merge_bounded_overlays(
     base: ReadBatchTaskStream,
     plans: Arc<Vec<LoadedAtomicField>>,
+    selection: Arc<OverlayReadSelection>,
     limit: u64,
 ) -> ReadBatchTaskStream {
     let mut start = 0;
     base.map(move |task| {
         let offset = start;
         start += task.num_rows;
-        open_window(task, offset, plans.clone(), limit)
+        open_window(task, offset, selection.clone(), plans.clone(), limit)
     })
     .buffered(1)
     .try_flatten()
@@ -243,21 +244,13 @@ type WindowStream = futures::stream::BoxStream<'static, Result<ReadBatchTask>>;
 async fn open_window(
     base: ReadBatchTask,
     start: u32,
+    selection: Arc<OverlayReadSelection>,
     plans: Arc<Vec<LoadedAtomicField>>,
     limit: u64,
 ) -> Result<WindowStream> {
     let rows = base.num_rows;
-    let routings: Vec<_> = plans
-        .iter()
-        .map(|plan| {
-            let coverage = plan
-                .overlays_newest_first
-                .iter()
-                .map(|overlay| overlay.coverage.as_ref())
-                .collect::<Vec<_>>();
-            route_contiguous(start, rows as usize, &coverage)
-        })
-        .collect();
+    let selected = selection.batch(start as usize, rows as usize)?;
+    let routings: Vec<_> = plans.iter().map(|plan| plan.route(&selected)).collect();
     let sources = routings
         .iter()
         .flat_map(|r| &r.offsets_in_overlay)

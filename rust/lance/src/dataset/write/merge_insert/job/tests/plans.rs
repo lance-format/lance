@@ -434,6 +434,7 @@ async fn test_source_stats_retry_crosses_target_byte_threshold() {
         source_mode,
         prepared_source: Some(prepared.clone()),
         attempt_count: Arc::new(AtomicU32::new(0)),
+        attempt_payloads: OnceLock::new(),
     };
     let (merged, stats) = execute_with_retry(
         executor,

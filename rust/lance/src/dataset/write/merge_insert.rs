@@ -1172,13 +1172,13 @@ fn uncommitted_transaction(plan: &dyn ExecutionPlan) -> Option<Transaction> {
 }
 
 /// The managed blob payloads a merge insert write node created.
-///
-/// Only the full-schema node can create any. The in-place node refuses a source
-/// that carries a blob column and never inserts rows, and the delete-only node
-/// writes no data.
 fn created_blob_payloads(plan: &dyn ExecutionPlan) -> Option<&BlobPayloadInventory> {
     plan.downcast_ref::<exec::FullSchemaMergeInsertExec>()
-        .map(|full_exec| full_exec.created_blob_payloads())
+        .map(|node| node.created_blob_payloads())
+        .or_else(|| {
+            plan.downcast_ref::<exec::InPlaceMergeInsertExec>()
+                .map(|node| node.created_blob_payloads())
+        })
 }
 
 /// Diagnostics from an uncommitted merge execution.

@@ -533,6 +533,50 @@ impl BlobV2FieldRewritePlan {
         }
     }
 
+    fn payload_bytes(&self, array: &ArrayRef, row: usize) -> u64 {
+        if array.is_null(row) {
+            return 0;
+        }
+        fn list_bytes<O: OffsetSizeTrait>(
+            list: &GenericListArray<O>,
+            child: &BlobV2FieldRewritePlan,
+            row: usize,
+        ) -> u64 {
+            let offsets = list.value_offsets();
+            (offsets[row].as_usize()..offsets[row + 1].as_usize())
+                .map(|i| child.payload_bytes(list.values(), i))
+                .fold(0, u64::saturating_add)
+        }
+        match self {
+            Self::Passthrough { .. } => 0,
+            Self::Blob { .. } => {
+                let descriptor = array.as_struct();
+                let Some(kind) = descriptor.column_by_name("kind") else {
+                    // A source already in logical form has no payload to fetch.
+                    return 0;
+                };
+                let kind = kind.as_primitive::<UInt8Type>();
+                if kind.is_null(row) || kind.value(row) == BlobKind::External as u8 {
+                    return 0;
+                }
+                // try_new checked this descriptor's layout. Let the transformer
+                // diagnose missing sizes, isolating an unbounded value first.
+                descriptor
+                    .column_by_name("size")
+                    .map(|sizes| sizes.as_primitive::<UInt64Type>())
+                    .filter(|sizes| sizes.is_valid(row))
+                    .map_or(u64::MAX, |sizes| sizes.value(row))
+            }
+            Self::Struct { children, .. } => children
+                .iter()
+                .zip(array.as_struct().columns())
+                .map(|(child, values)| child.payload_bytes(values, row))
+                .fold(0, u64::saturating_add),
+            Self::List { child, .. } => list_bytes(array.as_list::<i32>(), child, row),
+            Self::LargeList { child, .. } => list_bytes(array.as_list::<i64>(), child, row),
+        }
+    }
+
     fn transform<'a>(
         &'a self,
         dataset: &'a Table,
@@ -803,6 +847,32 @@ impl BlobV2BatchRewritePlan {
     /// Schema of rewritten batches, for opening the destination writer.
     pub fn output_schema(&self) -> &SchemaRef {
         &self.output_schema
+    }
+
+    /// Batch adjacent rows by the bytes of target blob payloads they can materialize.
+    /// An indivisible oversized row is returned alone. Input must match this plan.
+    #[doc(hidden)]
+    pub fn payload_ranges(&self, batch: &RecordBatch, limit: u64) -> Vec<std::ops::Range<usize>> {
+        let mut ranges = Vec::new();
+        let mut start = 0;
+        let mut used = 0u64;
+        for row in 0..batch.num_rows() {
+            let size = self
+                .columns
+                .iter()
+                .map(|(index, plan)| plan.payload_bytes(batch.column(*index), row))
+                .fold(0, u64::saturating_add);
+            if row > start && (used > limit || size > limit - used) {
+                ranges.push(start..row);
+                start = row;
+                used = 0;
+            }
+            used = used.saturating_add(size);
+        }
+        if start < batch.num_rows() {
+            ranges.push(start..batch.num_rows());
+        }
+        ranges
     }
 
     /// Rewrite a batch using Blob payloads from `dataset`.

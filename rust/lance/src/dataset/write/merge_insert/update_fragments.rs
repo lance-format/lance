@@ -209,12 +209,14 @@ impl MergeInsertJob {
         versions: (u64, ConcreteFileVersion),
         on: &[String],
         write_params: Arc<WriteParams>,
-        adaptive: Option<&super::MergeInsertParams>,
+        adaptive: Option<(&super::MergeInsertParams, super::BlobPayloadInventory)>,
     ) -> Result<PatchedFragments> {
         let (tx, rx) = tokio::sync::mpsc::channel(1);
-        let cost = adaptive
-            .map(|_| FragmentWriteCost::new(&dataset, &source.schema(), on))
-            .transpose()?;
+        let cost = if adaptive.is_some() {
+            Some(FragmentWriteCost::new(&dataset, &source.schema(), on).await?)
+        } else {
+            None
+        };
         let send_rows = cost.map(|cost| (tx, Arc::new(cost)));
         let patch = Self::write_fragment_groups(
             dataset.clone(),
@@ -228,12 +230,14 @@ impl MergeInsertJob {
             send_rows,
         );
         let rows = async {
-            if let Some(params) = adaptive {
+            if let Some((params, payloads)) = &adaptive {
                 write_sparse_rows(
                     dataset.clone(),
                     params,
                     &write_params,
                     target_bases_info.clone(),
+                    payloads,
+                    MergeInsertBudget::new(spill_execution_options).batch_bytes,
                     rx,
                 )
                 .await
@@ -242,6 +246,11 @@ impl MergeInsertJob {
             }
         };
         let (patch, moved) = futures::join!(patch, rows);
+        if (patch.is_err() || moved.is_err())
+            && let Some((_, payloads)) = adaptive
+        {
+            payloads.delete_all().await;
+        }
         match (patch, moved) {
             (Ok(result), Ok(moved)) => Ok(PatchedFragments { moved, ..result }),
             (Err(error), Ok(moved)) => {

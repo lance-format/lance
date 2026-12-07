@@ -13,8 +13,8 @@ use arrow_array::{Array, ArrayRef, GenericListArray, OffsetSizeTrait, RecordBatc
 use arrow_buffer::{OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField};
 use bytes::Bytes;
-use futures::FutureExt;
 use futures::future::BoxFuture;
+use futures::{FutureExt, StreamExt};
 use lance_arrow::{FieldExt, list::ListArrayExt, r#struct::StructArrayExt};
 use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
 use object_store::path::Path;
@@ -54,14 +54,75 @@ const BLOB_SOURCE_MAX_REQUEST_SIZE: usize = 8 * 1024 * 1024;
 /// A caller that discards the write's result uses this inventory to delete
 /// exactly what the write created. Clones share the same inventory.
 #[derive(Debug, Clone, Default)]
-pub struct BlobPayloadInventory(Arc<Mutex<Vec<(ObjectStore, Path)>>>);
+pub struct BlobPayloadInventory(Arc<Mutex<OwnedPayloads>>);
+
+#[derive(Debug, Default)]
+struct OwnedPayloads {
+    paths: Vec<(ObjectStore, Path)>,
+    cancelled: bool,
+    cleanup: Vec<futures::future::Shared<BoxFuture<'static, ()>>>,
+}
+
+impl OwnedPayloads {
+    fn schedule(
+        &mut self,
+        runtime: &tokio::runtime::Handle,
+        work: impl Future<Output = ()> + Send + 'static,
+    ) {
+        let task = runtime.spawn(work);
+        self.cleanup.push(
+            async move {
+                if let Err(error) = task.await {
+                    log::warn!("Managed blob cleanup did not complete: {error}");
+                }
+            }
+            .boxed()
+            .shared(),
+        );
+    }
+}
 
 impl BlobPayloadInventory {
-    fn record(&self, object_store: &ObjectStore, path: &Path) {
-        self.0
-            .lock()
-            .unwrap()
-            .push((object_store.clone(), path.clone()));
+    fn record(&self, object_store: &ObjectStore, path: &Path) -> Result<()> {
+        let mut owned = self.0.lock().unwrap();
+        if owned.cancelled {
+            return Err(Error::io(
+                "Managed blob write cancelled before opening its payload",
+            ));
+        }
+        owned.paths.push((object_store.clone(), path.clone()));
+        Ok(())
+    }
+
+    /// Clean up newly created payloads if this staging future fails or is cancelled.
+    /// Success hands them to the caller that received the staged transaction.
+    pub async fn stage<T>(&self, write: impl Future<Output = Result<T>>) -> Result<T> {
+        struct OnCancel<'a> {
+            inventory: &'a BlobPayloadInventory,
+            runtime: Option<tokio::runtime::Handle>,
+        }
+        impl Drop for OnCancel<'_> {
+            fn drop(&mut self) {
+                if let Some(runtime) = self.runtime.take() {
+                    let mut owned = self.inventory.0.lock().unwrap();
+                    owned.cancelled = true;
+                    let paths = std::mem::take(&mut owned.paths);
+                    if !paths.is_empty() {
+                        owned.schedule(&runtime, delete_payloads(paths));
+                    }
+                }
+            }
+        }
+        let mut guard = OnCancel {
+            inventory: self,
+            runtime: Some(tokio::runtime::Handle::current()),
+        };
+        let result = write.await;
+        if result.is_err() {
+            self.delete_all().await;
+        }
+        guard.runtime.take();
+        result
     }
 
     /// Delete every recorded payload and clear the inventory.
@@ -69,18 +130,96 @@ impl BlobPayloadInventory {
     /// Failures are logged rather than returned: the payloads are unreferenced
     /// either way, so ordinary garbage collection still reclaims them.
     pub async fn delete_all(&self) {
-        let payloads = std::mem::take(&mut *self.0.lock().unwrap());
-        for (object_store, path) in payloads {
-            match object_store.delete(&path).await {
-                // A path is recorded before its writer opens, so a writer that
-                // failed to open leaves nothing behind.
+        {
+            let mut owned = self.0.lock().unwrap();
+            let paths = std::mem::take(&mut owned.paths);
+            if !paths.is_empty() {
+                owned.schedule(&tokio::runtime::Handle::current(), delete_payloads(paths));
+            }
+        }
+        self.wait_for_cleanup().await;
+    }
+
+    /// Wait for deletes and any in-flight managed payload publication handed off by
+    /// a cancelled staging future, without resuming its input or starting a commit.
+    pub async fn wait_for_cleanup(&self) {
+        let cleanup = self.0.lock().unwrap().cleanup.clone();
+        futures::future::join_all(cleanup).await;
+    }
+}
+
+async fn delete_payloads(paths: Vec<(ObjectStore, Path)>) {
+    let parallelism = paths
+        .iter()
+        .map(|(store, _)| store.io_parallelism())
+        .min()
+        .unwrap_or(1)
+        .max(1);
+    futures::stream::iter(paths)
+        .for_each_concurrent(parallelism, |(store, path)| async move {
+            match store.delete(&path).await {
                 Ok(()) | Err(Error::NotFound { .. }) => {}
-                Err(e) => {
-                    log::warn!("Failed to clean up orphaned blob payload '{}': {}", path, e);
-                }
+                Err(e) => log::warn!("Failed to clean up orphaned blob payload '{}': {}", path, e),
+            }
+        })
+        .await;
+}
+
+/// A local rename or a remote PUT may still land after shutdown is first polled.
+/// Finish that one publication before removing its private path on cancellation.
+async fn finish_payload(
+    writer: BlobObjectWriter,
+    inventory: Option<&BlobPayloadInventory>,
+    store: &ObjectStore,
+) -> Result<()> {
+    let Some(inventory) = inventory else {
+        writer.finish().await?;
+        return Ok(());
+    };
+    if inventory.0.lock().unwrap().cancelled {
+        return Err(Error::io(
+            "Managed blob write cancelled before finishing its payload",
+        ));
+    }
+    struct PendingFinish {
+        write: Option<BoxFuture<'static, Result<u64>>>,
+        path: Path,
+        store: ObjectStore,
+        runtime: tokio::runtime::Handle,
+        inventory: BlobPayloadInventory,
+    }
+    impl Drop for PendingFinish {
+        fn drop(&mut self) {
+            if let Some(write) = self.write.take() {
+                let path = self.path.clone();
+                let store = self.store.clone();
+                self.inventory
+                    .0
+                    .lock()
+                    .unwrap()
+                    .schedule(&self.runtime, async move {
+                        let _ = write.await;
+                        delete_payloads(vec![(store, path)]).await;
+                    });
             }
         }
     }
+    let mut pending = PendingFinish {
+        path: writer.path().clone(),
+        write: Some(writer.finish().boxed()),
+        store: store.clone(),
+        runtime: tokio::runtime::Handle::current(),
+        inventory: inventory.clone(),
+    };
+    let result = pending.write.as_mut().unwrap().await;
+    pending.write.take();
+    // A writer that was already running when staging was cancelled can have
+    // completed after the inventory's first delete of this path.
+    let cancelled = inventory.0.lock().unwrap().cancelled;
+    if cancelled {
+        delete_payloads(vec![(store.clone(), pending.path.clone())]).await;
+    }
+    result.map(|_| ())
 }
 
 /// Allocate a fresh managed payload under `root`, recording it before any bytes
@@ -90,13 +229,13 @@ fn new_managed_payload(
     root: &Path,
     object_store: &ObjectStore,
     created_payloads: Option<&BlobPayloadInventory>,
-) -> (ManagedBlobLocation, Path) {
+) -> Result<(ManagedBlobLocation, Path)> {
     let location = ManagedBlobLocation::new(base_id);
     let path = location.path(root);
     if let Some(created_payloads) = created_payloads {
-        created_payloads.record(object_store, &path);
+        created_payloads.record(object_store, &path)?;
     }
-    (location, path)
+    Ok((location, path))
 }
 
 enum BlobPackAddress {
@@ -111,6 +250,17 @@ struct BlobPack {
 }
 
 impl BlobPack {
+    async fn finish(
+        self,
+        inventory: Option<&BlobPayloadInventory>,
+        store: &ObjectStore,
+    ) -> Result<()> {
+        match self.address {
+            BlobPackAddress::Managed(_) => finish_payload(self.writer, inventory, store).await,
+            BlobPackAddress::Sidecar(_) => self.writer.finish().await.map(|_| ()),
+        }
+    }
+
     async fn write(&mut self, source: BlobWriteSource<'_>) -> Result<BlobDescriptor> {
         let range = match source {
             BlobWriteSource::Bytes(data) => self.writer.write_blob(data).await?,
@@ -443,7 +593,7 @@ impl BlobPreprocessor {
                 root,
                 &self.object_store,
                 self.created_payloads.as_ref(),
-            );
+            )?;
             let mut writer = BlobObjectWriter::try_new(self.object_store.clone(), path).await?;
             let range = match source {
                 BlobWriteSource::Bytes(data) => writer.write_blob(data).await?,
@@ -457,7 +607,7 @@ impl BlobPreprocessor {
                         .await?
                 }
             };
-            writer.finish().await?;
+            finish_payload(writer, self.created_payloads.as_ref(), &self.object_store).await?;
             return Ok(location.descriptor(range));
         }
 
@@ -505,7 +655,8 @@ impl BlobPreprocessor {
         });
         if needs_new_pack {
             if let Some(pack) = self.current_pack.take() {
-                pack.writer.finish().await?;
+                pack.finish(self.created_payloads.as_ref(), &self.object_store)
+                    .await?;
             }
             let (address, path) = if let Some((base_id, root)) = &self.managed_base {
                 let (location, path) = new_managed_payload(
@@ -513,7 +664,7 @@ impl BlobPreprocessor {
                     root,
                     &self.object_store,
                     self.created_payloads.as_ref(),
-                );
+                )?;
                 (BlobPackAddress::Managed(location), path)
             } else {
                 let blob_id = self.blob_id_allocator.next()?;
@@ -1467,7 +1618,8 @@ impl BlobPreprocessor {
     #[doc(hidden)]
     pub async fn finish(&mut self) -> Result<()> {
         if let Some(pack) = self.current_pack.take() {
-            pack.writer.finish().await?;
+            pack.finish(self.created_payloads.as_ref(), &self.object_store)
+                .await?;
         }
         Ok(())
     }
@@ -1492,6 +1644,75 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::FileExt;
     use std::sync::atomic::Ordering;
+
+    #[rstest]
+    #[case::blocked_input(false)]
+    #[case::publishing_payload(true)]
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_staging_reclaims_managed_payloads(#[case] publishing: bool) {
+        use object_store::memory::InMemory;
+        use object_store::throttle::{ThrottleConfig, ThrottledStore};
+        use std::time::Duration;
+
+        let inner = Arc::new(ThrottledStore::new(
+            InMemory::new(),
+            ThrottleConfig::default(),
+        ));
+        let store = ObjectStore::new(
+            inner.clone(),
+            url::Url::parse("memory://test").unwrap(),
+            None,
+            None,
+            false,
+            true,
+            1,
+            0,
+            None,
+        );
+        let existing = Path::from("table/_blobs/other.blob");
+        store.put(&existing, b"committed").await.unwrap();
+        let inventory = BlobPayloadInventory::default();
+        let root = Path::from("table");
+        let (_, first) = new_managed_payload(None, &root, &store, Some(&inventory)).unwrap();
+        let (_, second) = new_managed_payload(None, &root, &store, Some(&inventory)).unwrap();
+        let mut first_writer = BlobObjectWriter::try_new(store.clone(), first.clone())
+            .await
+            .unwrap();
+        first_writer.write_blob(b"first").await.unwrap();
+        let mut second_writer = BlobObjectWriter::try_new(store.clone(), second.clone())
+            .await
+            .unwrap();
+        second_writer.write_blob(b"second").await.unwrap();
+        let staging = inventory.stage(async {
+            finish_payload(first_writer, Some(&inventory), &store).await?;
+            assert!(store.exists(&first).await?);
+            if !publishing {
+                return std::future::pending().await;
+            }
+            inner.config_mut(|config| {
+                config.wait_put_per_call = Duration::from_secs(1);
+                config.wait_delete_per_call = Duration::from_secs(2);
+            });
+            finish_payload(second_writer, Some(&inventory), &store).await
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), staging)
+                .await
+                .is_err()
+        );
+        assert!(new_managed_payload(None, &root, &store, Some(&inventory)).is_err());
+        if publishing {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+            assert!(store.exists(&second).await.unwrap());
+        }
+        tokio::time::timeout(Duration::from_secs(10), inventory.wait_for_cleanup())
+            .await
+            .expect("cleanup waits for the in-flight PUT, never the blocked input");
+        assert!(!store.exists(&first).await.unwrap());
+        assert!(!store.exists(&second).await.unwrap());
+        assert!(store.exists(&existing).await.unwrap());
+    }
 
     #[rstest]
     #[case::exact(4096)]

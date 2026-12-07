@@ -911,6 +911,22 @@ pub async fn resolve_overlays(
     Ok(plans)
 }
 
+impl LoadedAtomicField {
+    fn route(&self, selection: &OverlayBatchSelection) -> OverlayRouting {
+        let coverages: Vec<_> = self
+            .overlays_newest_first
+            .iter()
+            .map(|overlay| overlay.coverage.as_ref())
+            .collect();
+        match selection {
+            OverlayBatchSelection::Range(range) => {
+                route_contiguous(range.start, range.len(), &coverages)
+            }
+            OverlayBatchSelection::Indices(indices) => route_overlays(indices.values(), &coverages),
+        }
+    }
+}
+
 /// Resolve overlays for one base batch: route each relevant atomic field against the
 /// batch's compact physical selection, fetch only the overlay values the batch needs
 /// (concurrently with the base read), and collect projected struct validity. For a
@@ -922,17 +938,7 @@ pub async fn merge_overlay_batch(
     plans: &[LoadedAtomicField],
 ) -> Result<RecordBatch> {
     let atomic_field_work = futures::future::try_join_all(plans.iter().map(|plan| async move {
-        let coverages: Vec<&RoaringBitmap> = plan
-            .overlays_newest_first
-            .iter()
-            .map(|overlay| overlay.coverage.as_ref())
-            .collect();
-        let routing = match selection {
-            OverlayBatchSelection::Range(range) => {
-                route_contiguous(range.start, (range.end - range.start) as usize, &coverages)
-            }
-            OverlayBatchSelection::Indices(indices) => route_overlays(indices.values(), &coverages),
-        };
+        let routing = plan.route(selection);
         if !routing.any_overlay {
             return Ok::<_, Error>((plan, None));
         }

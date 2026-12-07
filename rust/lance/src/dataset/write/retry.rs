@@ -28,13 +28,20 @@ mod tests {
     use crate::Dataset;
     use crate::dataset::{DeleteBuilder, InsertBuilder, WriteParams};
 
-    /// Fails its first commit with a retryable conflict. On the retry it
-    /// either stalls in execution, or publishes a real delete and then stalls
-    /// before returning, both past the retry deadline.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Delay {
+        DuringExecution,
+        AfterStaging,
+        AfterPublication,
+    }
+
+    /// Fails its first commit, then passes the deadline at the specified point.
     #[derive(Clone)]
     struct DelayedRetryExecutor {
         commit_calls: Arc<AtomicUsize>,
-        delay_commit: bool,
+        discarded: Arc<std::sync::Mutex<Vec<Option<()>>>>,
+        delay: Delay,
+        retry_timeout: Duration,
     }
 
     impl RetryExecutor<Dataset> for DelayedRetryExecutor {
@@ -42,10 +49,20 @@ mod tests {
         type Result = Arc<Dataset>;
 
         async fn execute_impl(&self) -> Result<Self::Data> {
-            if self.commit_calls.load(Ordering::SeqCst) > 0 && !self.delay_commit {
-                tokio::time::sleep(Duration::from_secs(10)).await;
+            if self.commit_calls.load(Ordering::SeqCst) > 0 {
+                match self.delay {
+                    Delay::DuringExecution => tokio::time::sleep(Duration::from_secs(10)).await,
+                    // A synchronous last poll can return a staged result past the
+                    // wall-clock deadline before the runtime can cancel its future.
+                    Delay::AfterStaging => std::thread::sleep(self.retry_timeout),
+                    Delay::AfterPublication => {}
+                }
             }
             Ok(())
+        }
+
+        async fn discard(&self, staged: Option<()>) {
+            self.discarded.lock().unwrap().push(staged);
         }
 
         async fn commit(&self, dataset: Arc<Dataset>, _: Self::Data) -> Result<Self::Result> {
@@ -66,10 +83,11 @@ mod tests {
     }
 
     #[rstest]
-    #[case::during_execution(false)]
-    #[case::after_commit(true)]
+    #[case::during_execution(Delay::DuringExecution)]
+    #[case::after_staging(Delay::AfterStaging)]
+    #[case::after_commit(Delay::AfterPublication)]
     #[tokio::test(start_paused = true)]
-    async fn test_retry_timeout_respects_commit_boundary(#[case] delay_commit: bool) {
+    async fn test_retry_timeout_respects_commit_boundary(#[case] delay: Delay) {
         let mut dataset = InsertBuilder::new("memory://")
             .with_params(&WriteParams {
                 max_rows_per_file: 1,
@@ -80,22 +98,34 @@ mod tests {
             .unwrap();
 
         let commit_calls = Arc::new(AtomicUsize::new(0));
+        let discarded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let retry_timeout = Duration::from_millis(250);
         let result = execute_with_retry(
             DelayedRetryExecutor {
                 commit_calls: commit_calls.clone(),
-                delay_commit,
+                discarded: discarded.clone(),
+                delay,
+                retry_timeout,
             },
             Arc::new(dataset.clone()),
             RetryConfig {
                 max_retries: 1,
-                retry_timeout: Duration::from_secs(5),
+                retry_timeout,
             },
             &OperationScope::unobserved().stages(),
         )
         .await;
 
         dataset.checkout_latest().await.unwrap();
-        if delay_commit {
+        assert_eq!(
+            discarded.lock().unwrap().as_slice(),
+            match delay {
+                Delay::DuringExecution => &[None][..],
+                Delay::AfterStaging => &[Some(())][..],
+                Delay::AfterPublication => &[],
+            }
+        );
+        if delay == Delay::AfterPublication {
             // The landed version is reported as the success it is.
             let committed = result.expect("a landed commit must be reported as successful");
             assert_eq!(dataset.version().version, 2);

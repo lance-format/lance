@@ -4110,14 +4110,18 @@ async fn test_fts_index_incremental_reindex_after_in_place_update(
     let (dataset, _stats) = merge_job.execute(reader_to_stream(reader)).await.unwrap();
     let mut dataset = dataset.as_ref().clone();
 
-    // The column rewrite keeps the address of id=1 but removes its fragment
-    // from the old segment's coverage.
+    // The old segment can answer only for id=0. Auto gives id=1 a fresh
+    // address; explicit column replacement keeps its address.
+    let reindexed_fragment = if write_mode == MergeInsertWriteMode::Auto {
+        2
+    } else {
+        1
+    };
     let segments = dataset.load_indices_by_name("text_idx").await.unwrap();
     assert_eq!(segments.len(), 1);
     assert_eq!(
         segments[0]
-            .fragment_bitmap
-            .as_ref()
+            .effective_fragment_bitmap(dataset.fragment_bitmap())
             .unwrap()
             .iter()
             .collect::<Vec<_>>(),
@@ -4131,10 +4135,15 @@ async fn test_fts_index_incremental_reindex_after_in_place_update(
     let segments = dataset.load_indices_by_name("text_idx").await.unwrap();
     let mut coverages: Vec<Vec<_>> = segments
         .iter()
-        .map(|s| s.fragment_bitmap.as_ref().unwrap().iter().collect())
+        .map(|s| {
+            s.effective_fragment_bitmap(dataset.fragment_bitmap())
+                .unwrap()
+                .iter()
+                .collect()
+        })
         .collect();
     coverages.sort_unstable();
-    assert_eq!(coverages, [vec![0], vec![1]]);
+    assert_eq!(coverages, [vec![0], vec![reindexed_fragment]]);
     let current_terms: &[(&str, &[i32])] = &[
         ("quick", &[0]),
         ("lazy", &[]),
@@ -4152,6 +4161,7 @@ async fn test_fts_index_incremental_reindex_after_in_place_update(
         .await
         .unwrap();
     let updated_row = updated[ROW_ID].as_primitive::<UInt64Type>().value(0);
+    assert_eq!(updated_row >> 32, u64::from(reindexed_fragment));
     let updated_only = RowAddrTreeMap::from_iter([updated_row]);
     assert_index_hits(
         &dataset,
@@ -4172,14 +4182,212 @@ async fn test_fts_index_incremental_reindex_after_in_place_update(
     assert_eq!(segments.len(), 1);
     assert_eq!(
         segments[0]
-            .fragment_bitmap
-            .as_ref()
+            .effective_fragment_bitmap(dataset.fragment_bitmap())
             .unwrap()
             .iter()
             .collect::<Vec<_>>(),
-        [0, 1]
+        [0, reindexed_fragment]
     );
     assert_index_hits(&dataset, current_terms, None).await;
+}
+
+#[rstest]
+#[case::indexed_text(true, false)]
+#[case::withdrawn_text(true, true)]
+#[case::unrelated_field(false, false)]
+#[tokio::test]
+async fn adaptive_merge_moves_only_rows_covered_by_changed_postings(
+    #[case] change_text: bool,
+    #[case] withdraw: bool,
+) {
+    use crate::blob::BlobArrayBuilder;
+    use arrow_buffer::NullBuffer;
+    use lance_core::datatypes::BlobHandling;
+
+    let value = Arc::new(ArrowField::new("value", DataType::Int32, true));
+    let sibling = Arc::new(ArrowField::new("sibling", DataType::Int32, true));
+    let children: Fields = vec![value.clone(), sibling].into();
+    let cells = |details: StructArray, valid: Vec<bool>| {
+        StructArray::new(
+            vec![ArrowField::new("detail", details.data_type().clone(), true)].into(),
+            vec![Arc::new(details)],
+            Some(NullBuffer::from(valid)),
+        )
+    };
+    let target_cells = cells(
+        StructArray::new(
+            children,
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2, 3])),
+                Arc::new(Int32Array::from(vec![20, 21, 22, 23])),
+            ],
+            None,
+        ),
+        vec![true, true, true, false],
+    );
+    let mut blobs = BlobArrayBuilder::new(4);
+    for id in 0..4u8 {
+        blobs.push_bytes([id; 4]).unwrap();
+    }
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("text", DataType::Utf8, true),
+        ArrowField::new("cells", target_cells.data_type().clone(), true),
+        crate::blob_field("blob", true),
+    ]));
+    let target = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![0, 1, 2, 3])),
+            Arc::new(StringArray::from(vec![
+                "old",
+                "untouched",
+                "other indexed",
+                "unindexed",
+            ])),
+            Arc::new(target_cells),
+            blobs.finish().unwrap(),
+        ],
+    )
+    .unwrap();
+    let read = |batch: RecordBatch| RecordBatchIterator::new([Ok(batch)], schema.clone());
+    let mut dataset = Dataset::write(
+        read(target.slice(0, 2)),
+        "memory://adaptive-postings",
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .append(read(target.slice(2, 1)), None)
+        .await
+        .unwrap();
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::Inverted,
+            None,
+            &InvertedIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    if withdraw {
+        // Withdraw F0 without removing its immutable segment or postings.
+        let source = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int32Array::from(vec![1])) as ArrayRef),
+            ("text", Arc::new(StringArray::from(vec!["untouched"]))),
+        ])
+        .unwrap();
+        let job = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".into()])
+            .unwrap()
+            .write_mode(MergeInsertWriteMode::RewriteColumns)
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(WhenNotMatched::DoNothing)
+            .try_build()
+            .unwrap();
+        let schema = source.schema();
+        let (updated, _) = job
+            .execute(reader_to_stream(Box::new(RecordBatchIterator::new(
+                [Ok(source)],
+                schema,
+            ))))
+            .await
+            .unwrap();
+        dataset = updated.as_ref().clone();
+        assert_eq!(
+            dataset.load_indices_by_name("text_idx").await.unwrap()[0]
+                .fragment_bitmap
+                .as_ref()
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            [1]
+        );
+    }
+    dataset
+        .append(read(target.slice(3, 1)), None)
+        .await
+        .unwrap();
+
+    let mut columns = vec![
+        ("id", Arc::new(Int32Array::from(vec![0, 3])) as ArrayRef),
+        (
+            "cells",
+            Arc::new(cells(
+                StructArray::new(
+                    vec![value].into(),
+                    vec![Arc::new(Int32Array::from(vec![10, 13]))],
+                    None,
+                ),
+                vec![false, true],
+            )),
+        ),
+    ];
+    if change_text {
+        columns.push((
+            "text",
+            Arc::new(StringArray::from(vec!["changed", "changed"])),
+        ));
+    }
+    let source = RecordBatch::try_from_iter(columns).unwrap();
+    let schema = source.schema();
+    let job = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".into()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .try_build()
+        .unwrap();
+    let (dataset, stats) = job
+        .execute(reader_to_stream(Box::new(RecordBatchIterator::new(
+            [Ok(source)],
+            schema,
+        ))))
+        .await
+        .unwrap();
+    assert_eq!(stats.num_updated_rows, 2);
+    let result = dataset
+        .scan()
+        .with_row_address()
+        .blob_handling(BlobHandling::AllBinary)
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(result.num_rows(), 4);
+    let details = result["cells"].as_struct().column(0).as_struct();
+    for (row, &id) in result["id"]
+        .as_primitive::<Int32Type>()
+        .values()
+        .iter()
+        .enumerate()
+    {
+        let expected_addr = match id {
+            0 if change_text => 3u64 << 32,
+            0 => 0,
+            1 => 1,
+            2 => 1u64 << 32,
+            3 => 2u64 << 32,
+            _ => panic!("unexpected id {id}"),
+        };
+        assert_eq!(
+            result[ROW_ADDR].as_primitive::<UInt64Type>().value(row),
+            expected_addr
+        );
+        let value = details.column(0).as_primitive::<Int32Type>();
+        let sibling = details.column(1).as_primitive::<Int32Type>();
+        assert_eq!(value.is_null(row), id == 0);
+        if id != 0 {
+            assert_eq!(value.value(row), if id == 3 { 13 } else { id });
+        }
+        assert_eq!(sibling.is_null(row), id == 3);
+        if id != 3 {
+            assert_eq!(sibling.value(row), id + 20);
+        }
+        assert_eq!(result["blob"].as_binary::<i64>().value(row), [id as u8; 4]);
+    }
 }
 
 /// Regression test for https://github.com/lance-format/lance/issues/6338

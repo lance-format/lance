@@ -121,7 +121,7 @@ fn max_value_bytes(array: &dyn Array) -> Result<usize> {
     Ok(bytes.saturating_add(1))
 }
 
-fn row_addresses(batch: &RecordBatch) -> Result<&UInt64Array> {
+pub(super) fn row_addresses(batch: &RecordBatch) -> Result<&UInt64Array> {
     batch
         .column_by_name(ROW_ADDR)
         .and_then(|values| values.as_any().downcast_ref::<UInt64Array>())
@@ -513,7 +513,9 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let cost = FragmentWriteCost::new(&dataset, &source.schema(), &["id".into()]).unwrap();
+        let cost = FragmentWriteCost::new(&dataset, &source.schema(), &["id".into()])
+            .await
+            .unwrap();
         let budget = 12 * 1024;
         let fragment = &dataset.get_fragments()[0];
         let window = cost.sparse_batch_size(fragment, 4, budget).await.unwrap();
@@ -691,7 +693,9 @@ mod tests {
             Field::new(ROW_ADDR, DataType::UInt64, false),
             Field::new("value", DataType::Utf8, false),
         ]));
-        let cost = FragmentWriteCost::new(&dataset, &schema, &["id".into()]).unwrap();
+        let cost = FragmentWriteCost::new(&dataset, &schema, &["id".into()])
+            .await
+            .unwrap();
         let samples = Arc::new(AtomicUsize::new(0));
         let peak = samples.clone();
         let batch_schema = schema.clone();

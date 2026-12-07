@@ -4,7 +4,7 @@
 use super::assign_action::{
     condition_reads_target, merge_insert_action, parse_delete_condition, parse_update_condition,
 };
-use super::inserted_rows::{KeyExistenceFilter, KeyExistenceFilterBuilder};
+use super::inserted_rows::KeyExistenceFilterBuilder;
 
 use super::merger::Merger;
 use super::{
@@ -17,13 +17,12 @@ use super::{
     source_in_table_representation, target_blob_handling, uncommitted_transaction,
 };
 use super::{analysis, row_ids};
+use crate::dataset::blob::BlobPayloadInventory;
 use crate::dataset::rowids::get_row_id_index;
 use crate::dataset::transaction::UpdateMode::{RewriteColumns, RewriteRows};
 use crate::dataset::write::cleanup_data_fragments;
 use crate::dataset::write::retry::{RetryConfig, RetryExecutor, execute_with_retry};
-use crate::dataset::write::{
-    CommitBuilder, write_fragments_internal, write_fragments_internal_impl,
-};
+use crate::dataset::write::{CommitBuilder, write_fragments_internal_impl};
 use crate::index::DatasetIndexExt;
 use crate::index::visibility::IndexVisibility;
 use crate::{
@@ -1001,6 +1000,7 @@ impl MergeInsertJob {
             prepared_source: (source_mode == SourceProviderMode::RetryReplay)
                 .then(|| Arc::new(PreparedSource::new())),
             attempt_count: Arc::new(AtomicU32::new(0)),
+            attempt_payloads: OnceLock::new(),
         };
 
         let result = Box::pin(execute_with_retry(
@@ -1035,8 +1035,8 @@ impl MergeInsertJob {
     ) -> Result<UncommittedMergeInsert> {
         let scope = OperationScope::start(ObservedOperation::MergeInsert, || None)?;
         let stage = scope.stages().start("execute");
-        let uncommitted = self
-            .execute_uncommitted_impl(provider, source_mode, None)
+        let (uncommitted, _) = self
+            .execute_uncommitted_impl(provider, source_mode, None, &OnceLock::new())
             .await?;
         stage.complete();
         scope.finish();
@@ -1363,20 +1363,8 @@ impl MergeInsertJob {
     }
 
     async fn execute_uncommitted_v2(
-        self,
-        provider: Arc<dyn TableProvider>,
-        source_mode: SourceProviderMode,
-        prepared_source: Option<&PreparedSource>,
-    ) -> Result<(
-        Transaction,
-        MergeStats,
-        Option<RowAddrTreeMap>,
-        Option<KeyExistenceFilter>,
-    )> {
-        let plan = self
-            .create_plan_with_source(provider, source_mode, prepared_source)
-            .await?;
-
+        plan: Arc<dyn ExecutionPlan>,
+    ) -> Result<UncommittedMergeInsert> {
         // Execute the plan
         // Assert that we have exactly one partition since we're designed for single-partition execution
         let partition_count = plan.properties().output_partitioning().partition_count();
@@ -1465,7 +1453,12 @@ impl MergeInsertJob {
             ));
         };
 
-        Ok((transaction, stats, affected_rows, inserted_rows_filter))
+        Ok(UncommittedMergeInsert {
+            transaction,
+            stats,
+            affected_rows,
+            inserted_rows_filter,
+        })
     }
 
     /// Check if the merge insert operation can use the fast path (create_plan).
@@ -1780,7 +1773,8 @@ impl MergeInsertJob {
         provider: Arc<dyn TableProvider>,
         source_mode: SourceProviderMode,
         prepared_source: Option<&PreparedSource>,
-    ) -> Result<UncommittedMergeInsert> {
+        attempt_payloads: &OnceLock<BlobPayloadInventory>,
+    ) -> Result<(UncommittedMergeInsert, BlobPayloadInventory)> {
         let provider = source_in_table_representation(
             provider,
             self.dataset.schema(),
@@ -1791,18 +1785,45 @@ impl MergeInsertJob {
         // Check if we can use the fast path
         let can_use_fast_path = self.can_use_create_plan(provider.schema().as_ref()).await?;
 
-        if can_use_fast_path {
-            let (transaction, stats, affected_rows, inserted_rows_filter) = self
-                .execute_uncommitted_v2(provider, source_mode, prepared_source)
+        let (staged, payloads) = if can_use_fast_path {
+            let plan = self
+                .create_plan_with_source(provider, source_mode, prepared_source)
                 .await?;
-            return Ok(UncommittedMergeInsert {
-                transaction,
-                affected_rows,
-                stats,
-                inserted_rows_filter,
+            let payloads = attempt_payloads.get_or_init(|| {
+                created_blob_payloads(plan.as_ref())
+                    .cloned()
+                    .unwrap_or_default()
             });
-        }
+            (
+                payloads.stage(Self::execute_uncommitted_v2(plan)).await,
+                payloads,
+            )
+        } else {
+            let payloads = attempt_payloads.get_or_init(|| {
+                analysis::scope(&self.spill_session_context)
+                    .map(|scope| scope.blobs.clone())
+                    .unwrap_or_default()
+            });
+            (
+                payloads
+                    .stage(Box::pin(self.execute_uncommitted_indexed(
+                        provider,
+                        source_mode,
+                        payloads,
+                    )))
+                    .await,
+                payloads,
+            )
+        };
+        staged.map(|staged| (staged, payloads.clone()))
+    }
 
+    async fn execute_uncommitted_indexed(
+        self,
+        provider: Arc<dyn TableProvider>,
+        source_mode: SourceProviderMode,
+        payloads: &BlobPayloadInventory,
+    ) -> Result<UncommittedMergeInsert> {
         let target_bases_info = resolve_target_bases(&self.dataset, &self.params).await?;
 
         let source_schema = provider.schema();
@@ -1950,7 +1971,7 @@ impl MergeInsertJob {
                 ),
                 &self.params.on,
                 self.write_params.clone(),
-                adaptive.then_some(&self.params),
+                adaptive.then(|| (&self.params, payloads.clone())),
             )
             .await?;
 
@@ -1965,39 +1986,22 @@ impl MergeInsertJob {
         } else {
             let cleanup_bases = target_bases_info.clone();
             // Bound the merge future's size as diagnostic writing adds another writer state.
-            let written = Box::pin(async {
-                if let Some(scope) = analysis::scope(&self.spill_session_context) {
-                    write_fragments_internal_impl(
-                        self.params.write_version(&self.dataset),
-                        Some(&self.dataset),
-                        self.dataset.table_state.object_store.clone(),
-                        &self.dataset.table_state.base,
-                        self.dataset.schema().clone(),
-                        from_datafusion_stream(stream),
-                        self.write_params.as_ref().clone(),
-                        target_bases_info,
-                        None,
-                        None,
-                        false,
-                        false,
-                        Some(scope.blobs.clone()),
-                        None,
-                    )
-                    .await
-                } else {
-                    write_fragments_internal(
-                        self.params.write_version(&self.dataset),
-                        Some(&self.dataset),
-                        self.dataset.table_state.object_store.clone(),
-                        &self.dataset.table_state.base,
-                        self.dataset.schema().clone(),
-                        stream,
-                        self.write_params.as_ref().clone(),
-                        target_bases_info,
-                    )
-                    .await
-                }
-            })
+            let written = Box::pin(write_fragments_internal_impl(
+                self.params.write_version(&self.dataset),
+                Some(&self.dataset),
+                self.dataset.table_state.object_store.clone(),
+                &self.dataset.table_state.base,
+                self.dataset.schema().clone(),
+                from_datafusion_stream(stream),
+                self.write_params.as_ref().clone(),
+                target_bases_info,
+                None,
+                None,
+                false,
+                false,
+                Some(payloads.clone()),
+                None,
+            ))
             .await?;
             let (mut new_fragments, _) = written;
 
@@ -2439,9 +2443,10 @@ impl MergeInsertJob {
                 MergeInsertWriteStrategy::RewriteRows
             };
             let result = job
-                .execute_uncommitted_impl(provider, source_mode, None)
+                .execute_uncommitted_impl(provider, source_mode, None, &OnceLock::new())
                 .instrument(span.clone())
-                .await;
+                .await
+                .map(|(staged, _)| staged);
             let mut execution = ExecutionAnalysis {
                 plan: "Indexed merge execution (see subplans)".to_owned(),
                 outcome: ExecutionOutcome::Complete,
@@ -2841,10 +2846,11 @@ struct MergeInsertJobWithProvider {
     source_mode: SourceProviderMode,
     prepared_source: Option<Arc<PreparedSource>>,
     attempt_count: Arc<AtomicU32>,
+    attempt_payloads: OnceLock<BlobPayloadInventory>,
 }
 
 impl RetryExecutor<Dataset> for MergeInsertJobWithProvider {
-    type Data = UncommittedMergeInsert;
+    type Data = (UncommittedMergeInsert, BlobPayloadInventory);
     type Result = (Arc<Dataset>, MergeStats);
 
     async fn execute_impl(&self) -> Result<Self::Data> {
@@ -2858,11 +2864,27 @@ impl RetryExecutor<Dataset> for MergeInsertJobWithProvider {
                 self.provider.clone(),
                 self.source_mode,
                 self.prepared_source.as_deref(),
+                &self.attempt_payloads,
             )
             .await
     }
 
-    async fn commit(&self, dataset: Arc<Dataset>, mut data: Self::Data) -> Result<Self::Result> {
+    async fn discard(&self, staged: Option<Self::Data>) {
+        if let Some((staged, payloads)) = staged {
+            self.job
+                .cleanup_uncommitted_files(&staged.transaction)
+                .await;
+            payloads.delete_all().await;
+        } else if let Some(payloads) = self.attempt_payloads.get() {
+            payloads.wait_for_cleanup().await;
+        }
+    }
+
+    async fn commit(
+        &self,
+        dataset: Arc<Dataset>,
+        (mut data, payloads): Self::Data,
+    ) -> Result<Self::Result> {
         // Update stats with the current attempt count
         data.stats.num_attempts = self.attempt_count.load(Ordering::SeqCst);
 
@@ -2911,6 +2933,7 @@ impl RetryExecutor<Dataset> for MergeInsertJobWithProvider {
                         &updated_fragments,
                     )
                     .await;
+                    payloads.delete_all().await;
                 }
                 Err(e)
             }
@@ -3115,6 +3138,7 @@ impl Clone for MergeInsertJobWithProvider {
             source_mode: self.source_mode,
             prepared_source: self.prepared_source.clone(),
             attempt_count: self.attempt_count.clone(),
+            attempt_payloads: OnceLock::new(),
         }
     }
 }

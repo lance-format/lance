@@ -56,6 +56,7 @@ lance-datagen.workspace = true
 lance-io = { workspace = true, features = ["test-util"] }
 rstest.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [features]
 default = []

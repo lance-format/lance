@@ -48,6 +48,14 @@ impl BlobV2BatchRewritePlan {
         self.0.output_schema()
     }
 
+    pub(crate) fn payload_ranges(
+        &self,
+        batch: &RecordBatch,
+        limit: u64,
+    ) -> Vec<std::ops::Range<usize>> {
+        self.0.payload_ranges(batch, limit)
+    }
+
     /// Rewrite a batch using Blob payloads from `dataset`.
     ///
     /// `batch` must match the planned schema and contain valid, non-null `UInt64`
