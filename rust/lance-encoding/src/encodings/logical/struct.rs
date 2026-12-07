@@ -2086,6 +2086,75 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case::utf8_view(DataType::Utf8View)]
+    #[case::binary_view(DataType::BinaryView)]
+    #[case::fsl_utf8_view(DataType::FixedSizeList(
+        Arc::new(Field::new("item", DataType::Utf8View, true)),
+        3,
+    ))]
+    #[case::fsl_binary_view(DataType::FixedSizeList(
+        Arc::new(Field::new("item", DataType::BinaryView, true)),
+        3,
+    ))]
+    #[tokio::test]
+    async fn test_plan_decoded_bytes_view_unsupported(
+        #[case] value_type: DataType,
+        #[values(false, true)] is_fsl: bool,
+        #[values(TestEncoding::StructuralU32, TestEncoding::StructuralSparse)]
+        encoding: TestEncoding,
+    ) {
+        let mut field = Field::new("value", value_type.clone(), true);
+        let mut array = arrow_array::new_null_array(&value_type, if is_fsl { 384 } else { 128 });
+        if is_fsl {
+            let fields = Fields::from(vec![field]);
+            let items = StructArray::new(fields.clone(), vec![array], None);
+            array = Arc::new(FixedSizeListArray::new(
+                Arc::new(Field::new("item", DataType::Struct(fields), false)),
+                3,
+                Arc::new(items),
+                None,
+            ));
+            field = Field::new("lists", array.data_type().clone(), false);
+        }
+        let batch =
+            RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![field])), vec![array]).unwrap();
+        let encoded = encode_batch(
+            &batch,
+            Arc::new(Schema::try_from(batch.schema().as_ref()).unwrap()),
+            test_encoding_strategy(encoding).as_ref(),
+            &EncodingOptions::default(),
+        )
+        .await
+        .unwrap();
+        let mut decoder =
+            StructuralStructDecoder::new(batch.schema().fields.clone(), true, true, false).unwrap();
+        load_struct_pages(&mut decoder, &encoded, &[0..128]).await;
+        let err = decoder.decoded_bytes(128).unwrap_err();
+        assert!(matches!(err, lance_core::Error::NotSupported { .. }));
+        assert!(err.to_string().contains("view descriptors and buffers"));
+        let mut start = 0;
+        for count in [1, 127] {
+            assert_eq!(decoder.decoded_bytes(0).unwrap(), 0);
+            assert_eq!(decoder.plan_decoded_bytes(0).unwrap(), [0; 8]);
+            for err in [
+                decoder.decoded_bytes(count).unwrap_err(),
+                decoder.plan_decoded_bytes(count).unwrap_err(),
+            ] {
+                assert!(matches!(err, lance_core::Error::NotSupported { .. }));
+                assert!(err.to_string().contains("view descriptors and buffers"));
+                assert!(err.to_string().contains(&value_type.to_string()));
+            }
+            let decoded = decoder.drain(count).unwrap().decode().unwrap();
+            assert_eq!(
+                RecordBatch::from(decoded.array.as_struct()),
+                batch.slice(start, count as usize)
+            );
+            start += count as usize;
+        }
+        assert_eq!(start, batch.num_rows());
+    }
+
+    #[rstest::rstest]
     #[case::utf8(DataType::Utf8)]
     #[case::binary(DataType::Binary)]
     #[case::large_utf8(DataType::LargeUtf8)]

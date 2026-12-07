@@ -1931,6 +1931,19 @@ fn fsl_child_bitmap_bytes(data_type: &DataType, rows: u64) -> Result<u64> {
     }
 }
 
+fn has_view_type(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Utf8View | DataType::BinaryView => true,
+        DataType::FixedSizeList(child, _)
+        | DataType::List(child)
+        | DataType::LargeList(child)
+        | DataType::Map(child, _) => has_view_type(child.data_type()),
+        DataType::Struct(fields) => fields.iter().any(|field| has_view_type(field.data_type())),
+        DataType::Dictionary(_, value_type) => has_view_type(value_type),
+        _ => false,
+    }
+}
+
 #[derive(Debug)]
 pub struct StructuralPrimitiveFieldDecoder {
     field: Arc<ArrowField>,
@@ -1957,6 +1970,15 @@ impl StructuralPrimitiveFieldDecoder {
     }
 
     fn decoded_bytes_for_rows(&self, rows: u64) -> lance_core::Result<u64> {
+        // Page bounds describe offset/value buffers, not Arrow view descriptors
+        // or retained buffers. Primitive fields can also wrap views in FSLs.
+        if rows != 0 && has_view_type(self.field.data_type()) {
+            return Err(Error::not_supported(format!(
+                "Cannot bound view descriptors and buffers for {rows} rows of field '{}' ({})",
+                self.field.name(),
+                self.field.data_type()
+            )));
+        }
         let mut remaining = rows;
         let mut total = 0u64;
         let offset_width = match self.field.data_type() {
@@ -2080,10 +2102,12 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
         if num_rows == 0 {
             return Ok(estimate);
         }
-        if matches!(
-            self.field.data_type(),
-            DataType::FixedSizeList(..) | DataType::Struct(..) | DataType::Dictionary(..)
-        ) {
+        if has_view_type(self.field.data_type())
+            || matches!(
+                self.field.data_type(),
+                DataType::FixedSizeList(..) | DataType::Struct(..) | DataType::Dictionary(..)
+            )
+        {
             return Err(Error::not_supported(format!(
                 "Repeated byte planning is unavailable for {:?}",
                 self.field.data_type()
@@ -2887,6 +2911,22 @@ mod tests {
                 "expected error to contain {expected:?}, got: {message}"
             );
         }
+    }
+
+    #[rstest::rstest]
+    #[case::utf8_view(DataType::Utf8View)]
+    #[case::binary_view(DataType::BinaryView)]
+    fn test_decoded_repeated_bytes_view_unsupported(#[case] data_type: DataType) {
+        let field = Arc::new(ArrowField::new("value", data_type.clone(), true));
+        let decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        let empty = decoder.decoded_repeated_bytes(0).unwrap();
+        assert_eq!(empty.bytes, 0);
+        assert_eq!(empty.max_items, 0);
+        let err = decoder.decoded_repeated_bytes(1).unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }));
+        assert!(err.to_string().contains(&format!(
+            "Repeated byte planning is unavailable for {data_type}"
+        )));
     }
 
     #[rstest::rstest]
