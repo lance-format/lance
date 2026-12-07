@@ -26,7 +26,8 @@ pub use clustering::{
 pub use fragment::*;
 pub use index::{
     IndexDetailsType, IndexFile, IndexMetadata, index_details_are_row_addrs,
-    index_details_type_name, index_metadata_codec, list_index_files_with_sizes,
+    index_details_type_name, index_details_use_ranked_text_postings, index_metadata_codec,
+    list_index_files_with_sizes,
 };
 
 pub(crate) use manifest::pb_manifest_without_fragments;

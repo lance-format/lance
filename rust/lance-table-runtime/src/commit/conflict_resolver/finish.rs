@@ -444,10 +444,33 @@ impl<'a> TransactionRebase<'a> {
             if dataset.manifest.version != self.transaction.read_version
                 && let Some(read) = &self.read_fragments
             {
-                let mut rewrites =
-                    Transaction::merge_rewritten_fields(&read.fragments, dataset.fragments());
+                let mut rewrites = Transaction::merge_rewritten_fields(
+                    &read.manifest.fragments,
+                    dataset.fragments(),
+                );
                 if let Some(moved) = &read.moved_files {
                     keep_unmoved_rewrites(&mut rewrites, dataset.fragments(), moved);
+                }
+                if !dataset.manifest.uses_stable_row_ids()
+                    && let Some(segment) = stale_ranked_search_segment(
+                        new_indices,
+                        &rewrites,
+                        dataset.schema(),
+                        self.current_lineage
+                            .as_ref()
+                            .zip(self.current_live.as_ref()),
+                        self.untagged_reuse.as_deref(),
+                    )
+                {
+                    let message = format!(
+                        "Index {} segment {} has stale text postings at reused physical addresses. \
+                         Rebuild it from the latest table version",
+                        segment.name, segment.uuid
+                    );
+                    return Err(Error::retryable_commit_conflict_source(
+                        dataset.version_id(),
+                        message.into(),
+                    ));
                 }
                 Transaction::withdraw_in_place_rewrites(
                     new_indices,
@@ -463,6 +486,7 @@ impl<'a> TransactionRebase<'a> {
                     .filter_map(|index| index.fragment_bitmap.as_ref())
                     .fold(RoaringBitmap::new(), |covered, bitmap| covered | bitmap);
                 let previously_deleted_fragments = read
+                    .manifest
                     .fragments
                     .iter()
                     .filter(|fragment| fragment.deletion_file.is_some())
@@ -543,6 +567,7 @@ impl<'a> TransactionRebase<'a> {
                 let pre_rewrite_live = match self.read_fragments.as_ref() {
                     Some(read) => {
                         let read_live: RoaringBitmap = read
+                            .manifest
                             .fragments
                             .iter()
                             .filter_map(|fragment| u32::try_from(fragment.id).ok())

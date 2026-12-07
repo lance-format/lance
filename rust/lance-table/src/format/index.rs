@@ -274,6 +274,24 @@ fn row_id_domain(details: &prost_types::Any, mut version: i32) -> Option<RowIdDo
     }
 }
 
+/// Whether searches of this segment rank text postings before returning row candidates.
+/// Inverted and MinHash searches both choose their local top-k from these postings.
+///
+/// ```
+/// use lance_table::format::index_details_use_ranked_text_postings;
+/// let details = prost_types::Any {
+///     type_url: "/lance.table.InvertedIndexDetails".into(),
+///     value: vec![],
+/// };
+/// assert!(index_details_use_ranked_text_postings(&details));
+/// ```
+pub fn index_details_use_ranked_text_postings(details: &prost_types::Any) -> bool {
+    matches!(
+        IndexDetailsType::from_url(&details.type_url),
+        Some(IndexDetailsType::Inverted | IndexDetailsType::MinHashLsh)
+    )
+}
+
 /// True when an index segment with these details, persisted at `index_version`,
 /// reports matches as physical row addresses rather than row ids.
 ///

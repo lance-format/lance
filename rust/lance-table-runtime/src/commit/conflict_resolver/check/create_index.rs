@@ -146,7 +146,8 @@ impl<'a> TransactionRebase<'a> {
                     // the withdrawal follows the lineage instead
                     // (`withdraw_rewritten_coverage`, the manifest build's own
                     // rule): the transition's sources go and those rows are
-                    // scanned. The build lands; nothing retries.
+                    // scanned. Ranked text segments that would publish stale
+                    // postings at reused addresses were rejected by check_txn.
                     if let (Some(lineage), Some(live), Some(schema)) = (
                         self.current_lineage.as_ref(),
                         self.current_live.as_ref(),
@@ -254,7 +255,7 @@ impl<'a> TransactionRebase<'a> {
                     if let (Some(lineage), Some(live), Some(read_fragments)) = (
                         self.current_lineage.as_ref(),
                         self.current_live.as_ref(),
-                        self.read_fragments.as_ref().map(|read| &read.fragments),
+                        self.read_fragments.as_ref().map(|read| &read.manifest.fragments),
                     ) {
                         let mut rewrites = Transaction::rewritten_physical_columns(
                             &other_transaction.operation,

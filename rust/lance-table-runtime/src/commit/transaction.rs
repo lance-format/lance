@@ -637,6 +637,9 @@ async fn check_commit_window<'a>(
     .await?
     .with_read_version_dataset(read_version_dataset);
     rebase.load_current_lineage(&dataset).await?;
+    rebase
+        .load_patch_lineage(&dataset, &other_transactions)
+        .await?;
     let seen = other_transactions
         .iter()
         .map(|(version, _)| *version)
