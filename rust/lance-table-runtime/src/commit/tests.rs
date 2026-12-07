@@ -1240,13 +1240,12 @@ async fn standalone_action_set_broken_by_a_concurrent_commit_is_retryable(
     );
 }
 
-/// The replay runs at the version the set read, not at one of the versions
-/// committed since. Each concurrent commit drops one child of `s`; only the
-/// two together leave ours dropping the last one, so a replay at version 2
-/// would reject the set too, and keep the error.
+/// The replay runs at the version the set read: not at a version committed
+/// since, and not at the handle the set was submitted through. Ours drops the
+/// last child of `s` from version 2 on, so either mistake keeps the error.
 #[tokio::test]
 async fn standalone_action_set_is_replayed_at_its_read_version_past_two_commits() {
-    let read = Arc::new(nested_table(true, &["k1", "k2", "k3"]).await);
+    let read = Arc::new(nested_table(true, &["k1", "k2"]).await);
     let drop_child = |table: &Table, field| {
         action_set(
             table,
@@ -1255,20 +1254,33 @@ async fn standalone_action_set_is_replayed_at_its_read_version_past_two_commits(
             )))],
         )
     };
-    let ours = drop_child(&read, 4);
-    let mut latest = read.clone();
-    for field in [2, 3] {
-        let theirs = drop_child(&latest, field);
-        latest = Arc::new(
-            CommitBuilder::new(latest)
-                .with_experimental_composite_operations(true)
-                .execute(theirs)
-                .await
-                .unwrap(),
-        );
-    }
+    let ours = drop_child(&read, 3);
+    let theirs = drop_child(&read, 2);
+    let mut latest = Arc::new(
+        CommitBuilder::new(read)
+            .with_experimental_composite_operations(true)
+            .execute(theirs)
+            .await
+            .unwrap(),
+    );
+    let unrelated = action_set(
+        &latest,
+        vec![Action::ConfigUpdate(ConfigUpdate::default().with_config(
+            UpdateMap {
+                update_entries: vec![("concurrent", Some("true")).into()],
+                replace: false,
+            },
+        ))],
+    );
+    latest = Arc::new(
+        CommitBuilder::new(latest)
+            .with_experimental_composite_operations(true)
+            .execute(unrelated)
+            .await
+            .unwrap(),
+    );
 
-    let error = CommitBuilder::new(read)
+    let error = CommitBuilder::new(latest)
         .with_experimental_composite_operations(true)
         .execute(ours)
         .await
