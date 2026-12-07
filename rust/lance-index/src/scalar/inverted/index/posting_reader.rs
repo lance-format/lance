@@ -3,6 +3,62 @@
 
 use super::*;
 
+pub(super) fn stored_posting_lengths(batch: &RecordBatch) -> Result<&UInt32Array> {
+    batch
+        .column_by_name(LENGTH_COL)
+        .and_then(|column| column.as_primitive_opt::<UInt32Type>())
+        .filter(|lengths| lengths.null_count() == 0)
+        .ok_or_else(|| {
+            Error::index("FTS posting length column must contain non-null UInt32 values")
+        })
+}
+
+/// Read one token's metadata using the same projected-row path for search
+/// and physical statistics. The latter only requests the length.
+pub(super) async fn read_posting_metadata_row(
+    reader: &dyn IndexReader,
+    token_id: u32,
+    include_max_score: bool,
+) -> Result<(Option<f32>, u32)> {
+    let row = token_id as usize;
+    if row >= reader.num_rows() {
+        return Err(Error::index(format!(
+            "FTS token ID {token_id} exceeds the posting table"
+        )));
+    }
+    let columns = [LENGTH_COL, MAX_SCORE_COL];
+    let projection = if include_max_score {
+        &columns[..]
+    } else {
+        &columns[..1]
+    };
+    let batch = reader.read_range(row..row + 1, Some(projection)).await?;
+    if batch.num_rows() != 1 {
+        return Err(Error::index(format!(
+            "expected one FTS metadata row for token ID {token_id}, got {}",
+            batch.num_rows()
+        )));
+    }
+    let length = stored_posting_lengths(&batch)?.value(0);
+    let max_score = if include_max_score {
+        Some(
+            batch
+                .column_by_name(MAX_SCORE_COL)
+                .and_then(|column| column.as_primitive_opt::<Float32Type>())
+                .filter(|scores| scores.null_count() == 0)
+                .ok_or_else(|| {
+                    Error::index(
+                        "FTS posting max score column must contain non-null Float32 values",
+                    )
+                })?
+                .value(0),
+        )
+    } else {
+        None
+    };
+    Ok((max_score, length))
+}
+
 pub(super) struct PostingFileMetadata {
     schema: lance_core::datatypes::Schema,
     num_rows: usize,
@@ -63,6 +119,14 @@ impl PostingReader {
                 Ok(opened)
             }).await,
         }
+    }
+
+    pub(super) fn format_version(&self) -> Result<InvertedListFormatVersion> {
+        let schema = match self {
+            Self::Opened { reader, .. } => reader.schema(),
+            Self::Deferred { metadata, .. } => &metadata.schema,
+        };
+        parse_format_version_from_metadata(&schema.metadata)
     }
 
     pub(super) fn num_rows(&self) -> usize {
@@ -401,6 +465,112 @@ impl PostingListReader {
         }
     }
 
+    /// Batched async access to posting list lengths for multiple tokens in this
+    /// partition. Reads all cache-missed rows in a single `read_ranges` call.
+    pub(crate) async fn posting_lens_for_tokens(
+        &self,
+        token_ids: &[u32],
+        metrics: Option<&dyn MetricsCollector>,
+    ) -> Result<Vec<usize>> {
+        if token_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        match &self.metadata {
+            PostingMetadata::LegacyV1 { .. } => Ok(token_ids
+                .iter()
+                .map(|&token_id| self.posting_len(token_id))
+                .collect()),
+            PostingMetadata::V2 { metadata } => {
+                if let Some(metadata) = metadata.get() {
+                    return Ok(token_ids
+                        .iter()
+                        .map(|&token_id| metadata.lengths[token_id as usize] as usize)
+                        .collect());
+                }
+                if token_ids.len() == 1 {
+                    let len = self.posting_len_for_token(token_ids[0], metrics).await?;
+                    return Ok(vec![len]);
+                }
+                let mut results = vec![0usize; token_ids.len()];
+                let mut missed_positions: Vec<(usize, u32)> = Vec::new();
+                for (pos, &token_id) in token_ids.iter().enumerate() {
+                    if let Some(cached) = self
+                        .index_cache
+                        .get_with_key(&PostingMetadataKey { token_id })
+                        .await
+                    {
+                        if let Some(metrics) = metrics {
+                            metrics.record_index_cache_hit();
+                        }
+                        results[pos] = cached.length as usize;
+                    } else {
+                        if let Some(metrics) = metrics {
+                            metrics.record_index_cache_miss();
+                        }
+                        missed_positions.push((pos, token_id));
+                    }
+                }
+                if !missed_positions.is_empty() {
+                    let reader = self.reader.get().await?;
+                    let num_rows = reader.num_rows();
+                    // Deduplicate and sort missed token IDs for a single ordered read_ranges.
+                    let mut unique_missed: Vec<u32> =
+                        missed_positions.iter().map(|&(_, id)| id).collect();
+                    unique_missed.sort_unstable();
+                    unique_missed.dedup();
+                    let mut ranges = Vec::with_capacity(unique_missed.len());
+                    for &token_id in &unique_missed {
+                        let row = token_id as usize;
+                        if row >= num_rows {
+                            return Err(Error::index(format!(
+                                "FTS token ID {token_id} exceeds the posting table"
+                            )));
+                        }
+                        ranges.push(row..row + 1);
+                    }
+                    let columns = [LENGTH_COL, MAX_SCORE_COL];
+                    let batch = reader.read_ranges(&ranges, Some(&columns)).await?;
+                    if batch.num_rows() != unique_missed.len() {
+                        return Err(Error::index(format!(
+                            "expected {} FTS metadata rows, got {}",
+                            unique_missed.len(),
+                            batch.num_rows()
+                        )));
+                    }
+                    let lengths = stored_posting_lengths(&batch)?;
+                    let max_scores = batch
+                        .column_by_name(MAX_SCORE_COL)
+                        .and_then(|column| column.as_primitive_opt::<Float32Type>())
+                        .filter(|scores| scores.null_count() == 0)
+                        .ok_or_else(|| {
+                            Error::index(
+                                "FTS posting max score column must contain non-null Float32 values",
+                            )
+                        })?;
+                    let mut loaded_lengths = Vec::with_capacity(unique_missed.len());
+                    for (idx, &token_id) in unique_missed.iter().enumerate() {
+                        let length = lengths.value(idx);
+                        let max_score = max_scores.value(idx);
+                        loaded_lengths.push((token_id, length));
+                        self.index_cache
+                            .insert_with_key(
+                                &PostingMetadataKey { token_id },
+                                Arc::new(PostingMetadataValue { max_score, length }),
+                            )
+                            .await;
+                    }
+                    for (pos, token_id) in missed_positions {
+                        let idx = loaded_lengths
+                            .binary_search_by_key(&token_id, |&(id, _)| id)
+                            .expect("missed token must be in unique_missed");
+                        results[pos] = loaded_lengths[idx].1 as usize;
+                    }
+                }
+                Ok(results)
+            }
+        }
+    }
+
     /// Async access to a single token's posting list length. For v2
     /// indexes this reads one row of posting metadata if the bulk metadata has
     /// not been loaded yet, and never triggers the bulk load itself. The stats
@@ -450,15 +620,11 @@ impl PostingListReader {
                 let result = self
                     .index_cache
                     .get_or_insert_with_key_hit(PostingMetadataKey { token_id }, || async move {
-                        let token_id = token_id as usize;
-                        let batch = self
-                            .reader
-                            .get()
-                            .await?
-                            .read_range(token_id..token_id + 1, Some(&[MAX_SCORE_COL, LENGTH_COL]))
-                            .await?;
-                        let max_score = batch[MAX_SCORE_COL].as_primitive::<Float32Type>().value(0);
-                        let length = batch[LENGTH_COL].as_primitive::<UInt32Type>().value(0);
+                        let reader = self.reader.get().await?;
+                        let (max_score, length) =
+                            read_posting_metadata_row(reader.as_ref(), token_id, true).await?;
+                        let max_score = max_score
+                            .ok_or_else(|| Error::index("FTS posting max score missing"))?;
                         Ok(PostingMetadataValue { max_score, length })
                     })
                     .await;
@@ -496,10 +662,7 @@ impl PostingListReader {
                     .as_primitive::<Float32Type>()
                     .values()
                     .to_vec();
-                let lengths = batch[LENGTH_COL]
-                    .as_primitive::<UInt32Type>()
-                    .values()
-                    .to_vec();
+                let lengths = stored_posting_lengths(&batch)?.values().to_vec();
                 Ok::<LoadedPostingMetadata, Error>(LoadedPostingMetadata {
                     max_scores,
                     lengths,
@@ -865,7 +1028,26 @@ impl PostingListReader {
     /// Positions are excluded; phrase queries load them on demand via
     /// [`Self::read_positions`].
     async fn load_posting_list_group(&self, start: u32, end: u32) -> Result<PostingListGroup> {
-        let mut columns = vec![POSTING_COL, MAX_SCORE_COL, LENGTH_COL];
+        let skip_metadata_cols = if start + 1 == end {
+            match &self.metadata {
+                PostingMetadata::LegacyV1 { .. } => true,
+                PostingMetadata::V2 { metadata } => {
+                    metadata.get().is_some()
+                        || self
+                            .index_cache
+                            .get_with_key(&PostingMetadataKey { token_id: start })
+                            .await
+                            .is_some()
+                }
+            }
+        } else {
+            false
+        };
+        let mut columns = if skip_metadata_cols {
+            vec![POSTING_COL]
+        } else {
+            vec![POSTING_COL, MAX_SCORE_COL, LENGTH_COL]
+        };
         if self.has_impacts {
             columns.push(IMPACT_COL);
         }

@@ -1700,6 +1700,98 @@ async fn test_merge_insert_on_label_list_indexed_key() {
     assert_eq!(values, vec![1, 3, 20, 40]);
 }
 
+/// A JSON index answers equality on the value at a path, not on the whole
+/// document, so a merge keyed on the JSON column must join without probing it.
+#[tokio::test]
+async fn test_merge_insert_on_json_indexed_key() {
+    let metadata: HashMap<String, String> = [(
+        lance_arrow::ARROW_EXT_NAME_KEY.to_string(),
+        lance_arrow::json::ARROW_JSON_EXT_NAME.to_string(),
+    )]
+    .into();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("json", DataType::Utf8, false).with_metadata(metadata),
+        Field::new("value", DataType::Int32, false),
+    ]));
+    let docs = |rows: &[(&str, i32)]| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(
+                    rows.iter().map(|(doc, _)| *doc).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int32Array::from(
+                    rows.iter().map(|(_, value)| *value).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .unwrap()
+    };
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new(
+            vec![Ok(docs(&[
+                (r#"{"p":"a"}"#, 1),
+                (r#"{"p":"b"}"#, 2),
+                (r#"{"p":"c"}"#, 3),
+            ]))],
+            schema.clone(),
+        ),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["json"],
+        IndexType::Scalar,
+        None,
+        &ScalarIndexParams::new("json".to_string()).with_params(&serde_json::json!({
+            "target_index_type": "btree",
+            "path": "p",
+        })),
+        false,
+    )
+    .await
+    .unwrap();
+
+    // One source document matches a target document; the other is new. The
+    // source is given in the stored JSONB form, which is what the join
+    // compares against the target column.
+    let source = lance_arrow::json::convert_json_columns(&docs(&[
+        (r#"{"p":"b"}"#, 20),
+        (r#"{"p":"d"}"#, 40),
+    ]))
+    .unwrap();
+    let (ds, stats) = MergeInsertBuilder::try_new(Arc::new(ds), vec!["json".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .try_build()
+        .unwrap()
+        .execute_reader(Box::new(RecordBatchIterator::new(
+            vec![Ok(source.clone())],
+            source.schema(),
+        )))
+        .await
+        .unwrap();
+    assert_eq!(stats.num_updated_rows, 1);
+    assert_eq!(stats.num_inserted_rows, 1);
+
+    let batch = ds
+        .scan()
+        .project(&["value"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let mut values = batch["value"].as_primitive::<Int32Type>().values().to_vec();
+    values.sort();
+    assert_eq!(values, vec![1, 3, 20, 40]);
+}
+
 /// Lance v0.19.2 wrote LABEL_LIST indices without index details. A merge keyed
 /// on the list column must still join on whole lists instead of probing such
 /// an index for membership.
@@ -3211,13 +3303,11 @@ async fn test_indexed_merge_insert_overlaid_keys(
 #[case::nested(true)]
 #[tokio::test]
 async fn test_indexed_merge_insert_update_if_primary_key(#[case] is_nested: bool) {
-    let id_field = Field::new("id", DataType::Utf8, false).with_metadata(
-        [(
+    let id_field =
+        Field::new("id", DataType::Utf8, false).with_metadata(std::collections::HashMap::from([(
             lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY.to_string(),
             "true".to_string(),
-        )]
-        .into(),
-    );
+        )]));
     let info_fields = arrow_schema::Fields::from(vec![id_field.clone()]);
     // The nested case joins on a separate top-level column; nested join keys
     // are not supported by merge_insert.

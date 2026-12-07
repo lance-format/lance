@@ -2,6 +2,9 @@
 
 Lance datasets exchange Apache Arrow batches across the Python (`pylance`), Rust (`lance`), and Java (`org.lance:lance-core`) SDKs. The core read, write, mutation, and maintenance workflows below include examples for all three languages.
 
+For engine-specific workflows, see the [LanceDB documentation](https://docs.lancedb.com/)
+or the [Apache Spark integration guide](../integrations/spark/index.md).
+
 ## Writing Lance Dataset
 
 Create a new Lance dataset from an Arrow table or record batch reader:
@@ -543,6 +546,45 @@ for batch in ds.to_batches(columns=["image"], filter="label = 10"):
 Unsurprisingly, `lance.LanceDataset.to_batches` takes the same parameters
 as `lance.LanceDataset.to_table` function.
 
+### Count matches while reading a page in Rust
+
+Use `Scanner::try_into_stream_with_metadata` when a caller needs both a page
+and the number of matching rows. Both refer to the same dataset version.
+The count covers distinct visible rows before projection, offset and limit.
+For example, a page past the end can be empty and still report a positive total.
+
+```rust
+use std::num::NonZeroU64;
+use futures::TryStreamExt;
+use lance::dataset::scanner::{MetadataRequest, TrackTotalHits};
+
+let cap = NonZeroU64::new(10_000).unwrap();
+let request = MetadataRequest::new().track_total_hits(TrackTotalHits::UpTo(cap));
+let mut page = ds.scan()
+    .filter("label = 2")?
+    .limit(Some(20), Some(100))?
+    .try_into_stream_with_metadata(request)
+    .await?;
+
+while let Some(batch) = page.try_next().await? {
+    compute_on_batch(batch);
+}
+if let Some(hits) = page.metadata()?.total_hits {
+    println!("{} {}", hits.relation.as_str(), hits.value);
+}
+```
+
+With this cap, 9,999 matches produce `eq 9999`. A count of 10,000 or more
+produces `gte 10000`. Use `TrackTotalHits::Exact` for a full count. Tracking
+defaults to `Off`. Explicit counts support scalar scans with deterministic
+filters and single-column row-level full-text term or positive OR searches.
+An unsupported query returns `UnsupportedMetadata` when opening the stream.
+
+Batches arrive as the data plan produces them. The final poll drives remaining
+count work and can still return an error after the last batch. `metadata()`
+returns immediately with `Pending` until successful EOF or a terminal error.
+Closing or dropping an unfinished stream cancels remaining work.
+
 ### Filter push-down
 
 Lance embraces the utilization of standard SQL expressions as predicates for dataset filtering.
@@ -561,6 +603,7 @@ Currently, Lance supports a growing list of expressions.
 * `~`, `~*`, `!~`, `!~*` (regular-expression match, `*` for case-insensitive)
 * `any_element(list_column, 'predicate')` (experimental), see [below](#filtering-on-elements-of-a-list-of-structs)
 * `CAST`
+* `CASE WHEN ... THEN ... [ELSE ...] END` and `CASE value WHEN ... THEN ... [ELSE ...] END`
 
 For example, the following filter string is acceptable:
 

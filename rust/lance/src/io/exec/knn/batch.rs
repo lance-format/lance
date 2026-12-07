@@ -35,7 +35,6 @@ use super::{
     segment_ownership_mask,
 };
 use crate::dataset::Dataset;
-use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::vector::ivf::VectorQueryContract;
 use crate::{Error, Result};
 
@@ -309,8 +308,12 @@ impl ExecutionPlan for ANNIvfBatchExec {
                 let index = {
                     let _open_timer =
                         IndexTimer::new(&metrics.index_metrics, IndexTiming::IndexOpen);
-                    ds.open_vector_index(&column, &index_meta.uuid, &metrics.index_metrics)
-                        .await?
+                    ds.open_vector_index_for_query(
+                        &column,
+                        &index_meta.uuid,
+                        &metrics.index_metrics,
+                    )
+                    .await?
                 };
                 check_segment_contract(
                     &mut first_contract,
@@ -341,6 +344,8 @@ impl ExecutionPlan for ANNIvfBatchExec {
                     normalized.clone(),
                     query_count,
                     dim,
+                    pre_filter.as_ref(),
+                    segment_pre_filter.as_ref(),
                 )
                 .await?;
                 let (early_partitions, early_dists): (Vec<_>, Vec<_>) =
@@ -363,6 +368,7 @@ impl ExecutionPlan for ANNIvfBatchExec {
                 segment_pre_filter.wait_for_ready().await?;
                 if segment_pre_filter.selects_nothing() {
                     metrics.segments_skipped.add(1);
+                    continue;
                 }
                 let mut delta = batch_probe::BatchDelta {
                     index,

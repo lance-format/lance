@@ -123,6 +123,7 @@ impl TableState {
     ) {
         self.object_store = object_store;
         self.clear_base_object_stores();
+        self.clear_loaded_index_metadata();
         if let Some(store_params) = store_params {
             self.store_params = Some(Box::new(store_params));
         }
@@ -295,6 +296,7 @@ impl TableView<'_> {
         // stores alive within the derived dataset without sharing stateful
         // provider layers (such as an AIMD throttle) with other scopes.
         cloned.state.clear_base_object_stores();
+        cloned.state.clear_loaded_index_metadata();
         let mut object_store = self.state.object_store.as_ref().clone();
         for wrapper in &wrappers {
             object_store.apply_wrapper(wrapper.as_ref());

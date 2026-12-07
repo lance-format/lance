@@ -270,10 +270,17 @@ Measure these settings on representative queries before choosing one.
 
 Effort is continuous in `[0, 1]`; budgets interpolate between the listed anchors.
 Zero starts at the caller minimum, with at least one available partition.
-Hamming and larger `k` keep their existing effort interpolation without calibrated
-recall targets. An explicit effort overrides `nprobes`; explicit
-`minimum_nprobes` and `maximum_nprobes` still apply. Filters can trigger more
-probing to obtain `k` rows, so the initial budget is not a total-work limit.
+For L2, cosine and dot, Auto uses the calibrated profiles through `k=100000`
+on unfiltered data. Above `k=10000`, a filter or deletions can increase the
+initial probe budget. When the filter provides a segment-local row count,
+Auto uses the eligible fraction to estimate the work needed for additional
+matches. With deletions alone, L2 also accounts for the query's centroid
+distances. Above `k=100000`, Auto extrapolates the float-metric probe cap
+from its last two calibrated endpoints.
+
+An explicit effort overrides `nprobes`. Explicit `minimum_nprobes` and
+`maximum_nprobes` still apply. Filters can trigger further probing to fill
+the result within those bounds.
 
 Use `nprobes` and `refine_factor` to trade recall for query work:
 
@@ -331,6 +338,51 @@ Use `nprobes` and `refine_factor` to trade recall for query work:
 - `refine_factor`: retrieve up to `k * refine_factor` candidates, re-rank them using more accurate distances, and return the top `k`.
 - `minimum_nprobes`, `maximum_nprobes`: bounds for adaptive probing.
 - `ef`: HNSW search breadth for HNSW-based indexes.
+
+Use `quantized_refine_factor` for refinement from stored index data. For flat
+`IVF_RQ`, it overfetches one-bit candidates and reranks them with the most accurate
+stored RQ representation. `IVF_SQ` already scans at its full eight-bit precision,
+so it uses that scan directly. For `IVF_HNSW_SQ`, the factor expands the graph
+candidate pool and reuses distances computed during graph search at the native
+eight-bit precision.
+An explicit `ef` must be at least `k * quantized_refine_factor * refine_factor`
+(missing factors are 1). The default grows with that candidate budget.
+
+=== "Python"
+
+    ```python
+    result = dataset.to_table(
+        nearest={
+            "column": "vector", "q": query_vector, "k": 10,
+            "quantized_refine_factor": 4,
+        }
+    )
+    ```
+
+=== "Rust"
+
+    ```rust
+    let mut scanner = dataset.scan();
+    scanner.nearest("vector", &query_vector, 10)?.quantized_refine(4);
+    let result = scanner.try_into_batch().await?;
+    ```
+
+=== "Java"
+
+    ```java
+    Query query = new Query.Builder()
+        .setColumn("vector").setKey(queryVector).setK(10)
+        .setQuantizedRefineFactor(4).build();
+    ```
+
+The quantized stage scores indexed candidates without reading original vectors.
+Projecting original vector columns still reads them. Adding `refine_factor` performs
+exact refinement afterward and reads originals for those candidates. Unindexed
+fragments and stale overlay rows also read original vectors. Distance bounds
+apply before truncation. Other quantizers, legacy indices, and multivectors are
+unsupported. Fully indexed queries without filters, fragment subsets, external
+masks, or stale overlays can reuse completed partition results within the same
+snapshot and session cache budget. Immutable index data is cached independently.
 
 Measure recall against exact search:
 

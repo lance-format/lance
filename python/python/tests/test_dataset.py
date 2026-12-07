@@ -11,6 +11,7 @@ import pickle
 import platform
 import random
 import re
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -30,6 +31,7 @@ import numpy as np
 import pandas as pd
 import pandas.testing as tm
 import polars as pl
+import psutil
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.dataset as pa_ds
@@ -38,6 +40,7 @@ import pytest
 from helper import ProgressForTest
 from lance._dataset.optimize import AutoCleanupConfig
 from lance._dataset.refs import _convert_version_timestamp
+from lance._dataset.scanner import ScannerBuilder
 from lance._dataset.sharded_batch_iterator import ShardedBatchIterator
 from lance.bitmap import Bitmap
 from lance.dataset import LANCE_COMMIT_MESSAGE_KEY
@@ -318,6 +321,47 @@ def test_roundtrip_types(tmp_path: Path):
     assert dataset.to_table() == table
 
 
+@pytest.mark.skipif(
+    not hasattr(pa, "decimal32"), reason="pyarrow before 19 has no decimal32"
+)
+def test_decimal32_and_decimal64_round_trip(tmp_path: Path):
+    from decimal import Decimal
+
+    table = pa.table(
+        {
+            "d32": pa.array(
+                [Decimal("-9999999.99"), None, Decimal("0.05")], pa.decimal32(9, 2)
+            ),
+            "d64": pa.array(
+                [Decimal("9999999999999999.99"), Decimal("-1.00"), None],
+                pa.decimal64(18, 2),
+            ),
+        }
+    )
+    dataset = lance.write_dataset(table, tmp_path, data_storage_version="2.3")
+    dataset = lance.dataset(tmp_path)
+    assert dataset.schema == table.schema
+    assert dataset.to_table() == table
+    assert dataset.to_table(filter="d32 < 0.055")["d32"].to_pylist() == [
+        Decimal("-9999999.99"),
+        Decimal("0.05"),
+    ]
+
+
+@pytest.mark.skipif(
+    not hasattr(pa, "decimal32"), reason="pyarrow before 19 has no decimal32"
+)
+@pytest.mark.parametrize("data_storage_version", ["2.1", "2.2"])
+def test_decimal32_and_decimal64_require_2_3(tmp_path: Path, data_storage_version):
+    from decimal import Decimal
+
+    table = pa.table({"d32": pa.array([Decimal("1.00")], pa.decimal32(9, 2))})
+    with pytest.raises(
+        OSError, match="'d32' has data type Decimal32.*require data storage version 2.3"
+    ):
+        lance.write_dataset(table, tmp_path, data_storage_version=data_storage_version)
+
+
 @pytest.mark.parametrize("data_storage_version", ["legacy", "stable", "2.1"])
 def test_write_zero_dimension_fixed_size_list(
     tmp_path: Path, data_storage_version: str
@@ -335,6 +379,17 @@ def test_write_zero_dimension_fixed_size_list(
         lance.write_dataset(
             table, tmp_path / "ds.lance", data_storage_version=data_storage_version
         )
+
+
+@pytest.mark.parametrize(
+    "param", ["max_rows_per_file", "max_rows_per_group", "max_bytes_per_file"]
+)
+def test_write_rejects_negative_sizes(tmp_path: Path, param: str):
+    table = pa.table({"x": [1, 2, 3]})
+    with pytest.raises(ValueError, match=f"{param} is out of range: -1"):
+        lance.write_dataset(table, tmp_path / "ds.lance", **{param: -1})
+    with pytest.raises(ValueError, match=f"{param} is out of range: -1"):
+        lance.fragment.write_fragments(table, tmp_path / "frags.lance", **{param: -1})
 
 
 def test_dataset_overwrite(tmp_path: Path):
@@ -700,6 +755,20 @@ def test_checkout(tmp_path: Path):
     assert ds2.checkout_version(ds2.latest_version).version == ds1.version
 
 
+def test_negative_version_number(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"a": range(3)}), tmp_path)
+
+    match = "version number must be a non-negative integer, got -1"
+    with pytest.raises(ValueError, match=match):
+        lance.dataset(tmp_path, version=-1)
+    with pytest.raises(ValueError, match=match):
+        ds.checkout_version(-1)
+    with pytest.raises(ValueError, match=match):
+        ds.checkout_version((None, -1))
+    with pytest.raises(ValueError, match=match):
+        ds.tags.create("tag", -1)
+
+
 def test_asof_checkout(tmp_path: Path):
     table = pa.Table.from_pydict({"colA": [1, 2, 3], "colB": [4, 5, 6]})
     base_dir = tmp_path / "test"
@@ -749,6 +818,160 @@ def test_asof_checkout(tmp_path: Path):
 
     # An explicit version takes precedence over the timestamp cutoff.
     assert lance.dataset(base_dir, version=1, asof=pd.NaT).version == 1
+
+
+def test_asof_preserves_default_scan_options(tmp_path: Path):
+    first = lance.write_dataset(
+        pa.table({"id": range(4)}), tmp_path, max_rows_per_file=2
+    )
+    latest = lance.write_dataset(pa.table({"id": [4, 5]}), tmp_path, mode="append")
+    cutoff = latest.versions()[-1]["timestamp"]
+    options = {"with_row_address": True, "filter": "id >= 2"}
+
+    historical = lance.dataset(tmp_path, asof=cutoff, default_scan_options=options)
+    explicit = lance.dataset(
+        tmp_path, version=first.version, default_scan_options=options
+    )
+
+    assert historical.version == explicit.version == first.version
+    assert historical.schema.names == ["id", "_rowaddr"]
+    expected = explicit.to_table()
+    assert expected["id"].to_pylist() == [2, 3]
+    assert historical.to_table().equals(expected)
+
+
+@pytest.mark.parametrize("scope", ["fragments", "index_segments"])
+def test_asof_preserves_iterator_scan_scope(tmp_path: Path, scope: str):
+    data = pa.table(
+        {
+            "id": range(6),
+            "vector": pa.array(
+                [[float(i), 0.0] for i in range(6)], type=pa.list_(pa.float32(), 2)
+            ),
+        }
+    )
+    indexed = lance.write_dataset(data.slice(0, 4), tmp_path, max_rows_per_file=2)
+    indexed = indexed.create_index(
+        "vector",
+        "IVF_FLAT",
+        num_partitions=1,
+        ivf_centroids=np.zeros((1, 2), dtype=np.float32),
+    )
+    latest = lance.write_dataset(data.slice(4), tmp_path, mode="append")
+    cutoff = latest.versions()[-1]["timestamp"]
+
+    def options():
+        if scope == "fragments":
+            return {"fragments": iter(indexed.get_fragments()[1:])}
+        segment = indexed.describe_indices()[0].segments[0].uuid
+        return {
+            "nearest": {"column": "vector", "q": [5.0, 0.0], "k": 3},
+            "index_segments": iter([segment]),
+        }
+
+    historical = lance.dataset(tmp_path, asof=cutoff, default_scan_options=options())
+    explicit = lance.dataset(
+        tmp_path, version=indexed.version, default_scan_options=options()
+    )
+
+    assert historical.version == explicit.version == indexed.version
+    expected = explicit.to_table()
+    expected_ids = [2, 3] if scope == "fragments" else [3, 2, 1]
+    assert expected["id"].to_pylist() == expected_ids
+    assert historical.to_table() == expected
+    assert historical.to_table() == expected
+
+
+def test_asof_recent_cutoff_does_not_list_every_version(tmp_path: Path, monkeypatch):
+    base_dir = tmp_path / "test"
+    table = pa.table({"a": [1]})
+    lance.write_dataset(table, base_dir)
+    for _ in range(39):
+        lance.write_dataset(table, base_dir, mode="append")
+    cutoff = datetime.now() + timedelta(days=1)
+
+    requested = []
+    original = lance.LanceDataset.versions
+
+    def spy(self, *args, **kwargs):
+        versions = original(self, *args, **kwargs)
+        requested.append(len(versions))
+        return versions
+
+    monkeypatch.setattr(lance.LanceDataset, "versions", spy)
+
+    assert lance.dataset(base_dir, asof=cutoff).version == 40
+    assert sum(requested) <= 16
+
+    # A cutoff older than the newest page falls back to one full listing.
+    first_ts = original(lance.dataset(base_dir), limit=1)[0]["timestamp"]
+    assert (
+        lance.dataset(base_dir, asof=first_ts + timedelta(microseconds=1)).version == 1
+    )
+    with pytest.raises(ValueError, match="earlier than the first version"):
+        lance.dataset(base_dir, asof=first_ts)
+
+
+class _FakeVersions:
+    """A history whose commit timestamps are out of order, like versions()."""
+
+    def __init__(self, stamps):
+        self.stamps = stamps  # stamps[i] is the timestamp of version i + 1
+
+    def versions(self, limit=None, descending=False):
+        rows = [{"version": i + 1, "timestamp": ts} for i, ts in enumerate(self.stamps)]
+        rows.sort(key=lambda v: v["version"], reverse=descending)
+        return rows[:limit]
+
+
+@pytest.mark.parametrize("aware", [False, True], ids=["naive", "aware"])
+def test_asof_latest_version_before_matches_full_scan(aware):
+    from lance import _latest_version_before
+
+    base = datetime(2026, 1, 1)
+    # 100 versions with scrambled commit times, beyond the newest page.
+    offsets = [(i * 37) % 100 for i in range(100)]
+    stamps = [base + timedelta(minutes=m) for m in offsets]
+
+    for cutoff_minutes in (-1, 0, 1, 50, 99, 100, 1000):
+        cutoff = base + timedelta(minutes=cutoff_minutes)
+        if aware:
+            cutoff = cutoff.astimezone(timezone.utc)
+        fake = _FakeVersions(list(stamps))
+        expected = max(
+            (
+                i + 1
+                for i, ts in enumerate(stamps)
+                if (ts.astimezone() if aware else ts) < cutoff
+            ),
+            default=None,
+        )
+        assert _latest_version_before(fake, cutoff, aware) == expected
+
+
+def test_asof_cleanup_between_listings_keeps_newest_retained(
+    tmp_path: Path, monkeypatch
+):
+    table = pa.table({"x": [1]})
+    ds = lance.write_dataset(table, tmp_path)
+    for _ in range(39):
+        ds = lance.write_dataset(table, tmp_path, mode="append")
+    original = lance.LanceDataset.versions
+    cutoff = original(ds)[19]["timestamp"] + timedelta(microseconds=1)
+
+    calls = []
+
+    def versions(self, **kwargs):
+        calls.append(kwargs)
+        result = original(self, **kwargs)
+        if len(calls) == 1:
+            # Cleanup lands after the newest page was read.
+            ds.cleanup_old_versions(versions=list(range(25, 31)))
+        return result
+
+    monkeypatch.setattr(lance.LanceDataset, "versions", versions)
+    assert lance.dataset(tmp_path, asof=cutoff).version == 20
+    assert {18, 20}.issubset(v["version"] for v in original(ds))
 
 
 class _NoOffsetTzInfo(tzinfo):
@@ -839,7 +1062,13 @@ def test_asof_aware_cutoff_in_repeated_local_hour(tmp_path: Path, monkeypatch):
                 start=1,
             )
         ]
-        monkeypatch.setattr(lance.LanceDataset, "versions", lambda self: versions)
+        monkeypatch.setattr(
+            lance.LanceDataset,
+            "versions",
+            lambda self, offset=None, limit=None, descending=False: (
+                versions[::-1] if descending else versions
+            )[offset or 0 :][:limit],
+        )
 
         cutoff = datetime(2026, 11, 1, 5, 45, tzinfo=timezone.utc)
         assert lance.dataset(tmp_path, asof=cutoff).version == 2
@@ -1029,6 +1258,84 @@ def test_v2_manifest_paths_migration(tmp_path: Path):
     manifest_path = _list_manifests(tmp_path / "_versions")
     assert len(manifest_path) == 1
     assert re.match(r"\d{20}\.manifest", manifest_path[0])
+
+
+@pytest.mark.parametrize(
+    ("method", "args"),
+    [("update", (2,)), ("replace_metadata", ({"owner": "review"},)), ("delete", ())],
+)
+def test_contended_tag_mutation(tmp_path: Path, method: str, args: tuple):
+    fcntl = pytest.importorskip("fcntl")
+    # Use the same local CI filesystems as the native process-race fixture.
+    parents = tmp_path.resolve().parents
+    mounts = [
+        p for p in psutil.disk_partitions(all=True) if Path(p.mountpoint) in parents
+    ]
+    mount = max(mounts, key=lambda p: len(p.mountpoint), default=None)
+    if (
+        sys.platform not in {"linux", "darwin"}
+        or mount is None
+        or mount.fstype not in {"apfs", "ext4", "overlay", "tmpfs"}
+    ):
+        pytest.skip(
+            "the contention fixture requires a local APFS, ext4, overlay or tmpfs mount"
+        )
+    lance.write_dataset(pa.table({"id": [1]}), tmp_path)
+    ds = lance.write_dataset(pa.table({"id": [2]}), tmp_path, mode="append")
+    ds.tags.create("release", 1)
+    original = ds.tags.get("release")
+    with (tmp_path / "_refs" / "tags" / "release.json").open("rb") as tag:
+        fcntl.flock(tag, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(ValueError, match="Ref conflict error"):
+            getattr(ds.tags, method)("release", *args)
+        assert lance.dataset(tmp_path).tags.get("release") == original
+        external = lance.dataset(
+            tmp_path, storage_options={"local_tag_external_coordination": "true"}
+        )
+        getattr(external.tags, method)("release", *args)
+    tags = lance.dataset(tmp_path).tags
+    if method == "delete":
+        assert "release" not in tags.list()
+    elif method == "replace_metadata":
+        assert tags.get("release")["metadata"] == args[0]
+    else:
+        assert tags.get("release")["version"] == args[0]
+
+
+@pytest.mark.parametrize("migrate", [False, True])
+def test_migrate_to_non_reusable_field_ids(tmp_path: Path, migrate: bool):
+    ds = lance.write_dataset(pa.table({"a": [1, 2, 3]}), tmp_path)
+    ds.add_columns({"b": "a * 10"})
+    if migrate:
+        version = ds.version
+        ds.migrate_to_non_reusable_field_ids()
+        assert ds.version == version + 1
+        # Running it again is a no-op.
+        ds.migrate_to_non_reusable_field_ids()
+        assert ds.version == version + 1
+    ds.drop_columns(["b"])
+    ds.add_columns({"c": "a * 7"})
+
+    field_ids = {
+        f.name(): f.id() for f in lance.dataset(tmp_path).lance_schema.fields()
+    }
+    # Without the migration, c takes b's dropped ID.
+    assert field_ids == {"a": 0, "c": 2 if migrate else 1}
+
+
+@pytest.mark.parametrize("enable", [False, True])
+def test_write_dataset_enable_non_reusable_field_ids(tmp_path: Path, enable: bool):
+    ds = lance.write_dataset(
+        pa.table({"a": [1, 2, 3]}), tmp_path, enable_non_reusable_field_ids=enable
+    )
+    ds.add_columns({"b": "a * 10"})
+    ds.drop_columns(["b"])
+    ds.add_columns({"c": "a * 7"})
+
+    fields = lance.dataset(tmp_path).lance_schema.fields()
+    field_ids = {f.name(): f.id() for f in fields}
+    # Without the option, c takes b's dropped ID.
+    assert field_ids == {"a": 0, "c": 2 if enable else 1}
 
 
 def test_tag(tmp_path: Path):
@@ -1297,6 +1604,26 @@ def test_take_with_io_parallelism(tmp_path: Path):
     for invalid in (True, False, 0.0, -1.5):
         with pytest.raises(TypeError, match="io_parallelism must be an integer"):
             dataset.take(indices, io_parallelism=invalid)
+
+
+@pytest.mark.parametrize("max_rows_per_file", [1, 2])
+def test_take_literal_column_names(tmp_path: Path, max_rows_per_file):
+    table = pa.table(
+        {
+            "a": pa.array([1, 2], type=pa.int64()),
+            "`a`": pa.array([10, 20], type=pa.int32()),
+            "a`b": pa.array(["x", "y"], type=pa.string()),
+            "`_rowaddr`": pa.array([100, 200], type=pa.int32()),
+        }
+    )
+    dataset = lance.write_dataset(
+        table, tmp_path, max_rows_per_file=max_rows_per_file, max_rows_per_group=1
+    )
+    assert dataset.schema == table.schema
+    for indices in ([0], [1, 0, 1]):
+        actual = dataset.take(indices)
+        assert actual.schema == table.schema
+        assert actual.equals(table.take(indices))
 
 
 @pytest.mark.parametrize("columns", [["a", "nope"], ["s.nope"], ["a.b"]])
@@ -1599,6 +1926,61 @@ def test_take_duplicate_index(tmp_path: Path, indices: List[int]):
     assert dataset.take(indices) == expected
 
 
+@pytest.mark.parametrize("indices", [[23], [0, 23], [30, 1]])
+def test_take_index_out_of_bounds(tmp_path: Path, indices: List[int]):
+    table = pa.table({"x": range(24)})
+    dataset = lance.write_dataset(table, tmp_path, max_rows_per_file=9)
+    dataset.delete("x = 0")
+
+    out_of_bounds = max(indices)
+    with pytest.raises(
+        OSError,
+        match=f"take index {out_of_bounds} is out of bounds for a table with 23 rows",
+    ):
+        dataset.take(indices)
+
+
+@pytest.mark.parametrize(
+    "indices",
+    [
+        [0, -1],
+        [np.int64(0), np.int64(-1)],
+        np.array([2, -3]),
+        pa.array([1, -2], pa.int64()),
+        pa.chunked_array([[0], [-1]]),
+    ],
+)
+def test_take_negative_indices(tmp_path: Path, indices):
+    dataset = lance.write_dataset(pa.table({"x": range(5)}), tmp_path)
+    fragment = dataset.get_fragments()[0]
+
+    match = "indices must be non-negative integers"
+    with pytest.raises(ValueError, match=match):
+        dataset.take(indices)
+    with pytest.raises(ValueError, match=match):
+        fragment.take(indices)
+
+
+@pytest.mark.parametrize(
+    "indices",
+    [
+        [0, None],
+        pa.array([1, None], pa.int64()),
+        pa.array([None], pa.uint64()),
+        pa.chunked_array([[0], [None]], pa.int64()),
+    ],
+)
+def test_take_null_indices(tmp_path: Path, indices):
+    dataset = lance.write_dataset(pa.table({"x": range(5)}), tmp_path)
+    fragment = dataset.get_fragments()[0]
+
+    match = "indices must not contain nulls"
+    with pytest.raises(ValueError, match=match):
+        dataset.take(indices)
+    with pytest.raises(ValueError, match=match):
+        fragment.take(indices)
+
+
 def test_take_with_columns(tmp_path: Path):
     table1 = pa.Table.from_pylist([{"a": 1, "b": 2}, {"a": 10, "b": 20}])
     base_dir = tmp_path / "test"
@@ -1758,6 +2140,81 @@ def test_limit_offset(tmp_path: Path, data_storage_version: str):
     filt_table = table.slice(7, 1)
 
     assert dataset.to_table(offset=3, limit=1) == filt_table
+
+
+def test_scanner_head_read_budget(tmp_path):
+    data = pa.table({"id": range(8192)})
+    dataset = lance.write_dataset(data, tmp_path, max_rows_per_file=2048)
+    stats = []
+    scanner = dataset.scanner(
+        filter="id >= 64",
+        batch_size=128,
+        batch_readahead=2,
+        fragment_readahead=1,
+        scan_stats_callback=stats.append,
+    )
+    assert scanner.head(1) == data.slice(64, 1)
+    assert len(stats) == 1
+    rows_read = stats[0].all_counts["rows_scanned"]
+    assert 0 < rows_read < len(data), f"head scanned {rows_read} rows"
+    assert scanner.to_table() == data.slice(64)
+
+
+@pytest.mark.parametrize(
+    "options", [{"limit": 5}, {"offset": 1}, {"offset": 1, "limit": 5}]
+)
+def test_scanner_head_with_existing_read_range(tmp_path, options):
+    data = pa.table({"id": range(12)})
+    dataset = lance.write_dataset(data, tmp_path, max_rows_per_file=4)
+    scanner = dataset.scanner(**options)
+    expected = data.slice(options.get("offset", 0), options.get("limit"))
+    assert scanner.head(1) == expected.slice(0, 1)
+    assert scanner.to_table() == expected
+
+
+@pytest.mark.parametrize("stop", [0, 1, np.int64(2), 10**30, -1, None])
+def test_scanner_head_preserves_scan(tmp_path, stop):
+    data = pa.table({"id": [4, 2, 3, 1], "label": ["d", "b", "c", "a"]})
+    dataset = lance.write_dataset(data, tmp_path, max_rows_per_file=2)
+    stats = []
+    scanner = dataset.scanner(
+        columns=["label"],
+        order_by=["id"],
+        filter="id > 1",
+        offset=1,
+        limit=2,
+        scan_stats_callback=stats.append,
+    )
+    dataset.delete("id = 3")
+    expected = pa.table({"label": ["c", "d"]})
+    assert scanner.head(stop) == expected[:stop]
+    assert len(stats) == 1
+    assert scanner.to_table() == expected
+
+
+def test_scanner_head_uses_subclass_reader(tmp_path):
+    data = pa.table({"id": [0, 1, 2]})
+    ds = lance.write_dataset(data, tmp_path)
+
+    class SkipFirst(lance.LanceScanner):
+        def to_reader(self):
+            return super().to_reader().read_all().slice(1).to_reader()
+
+    scanner = SkipFirst(ds.scanner()._scanner, ds)
+    assert scanner.head(1) == data.slice(1, 1)
+
+
+def test_scanner_head_uses_subclass_table():
+    data = pa.table({"id": [1, 2]})
+
+    class TableScanner(lance.LanceScanner):
+        def __init__(self):
+            self.table = data
+
+        def to_table(self):
+            return self.table
+
+    assert TableScanner().head(1) == data.slice(0, 1)
 
 
 def test_relative_paths(tmp_path: Path):
@@ -1999,6 +2456,98 @@ def test_count_rows(tmp_path: Path):
 
 
 @pytest.mark.parametrize(
+    ("options", "scan_ids"),
+    [
+        pytest.param({"limit": 2}, [4, 1], id="limit"),
+        pytest.param({"offset": 2}, [2, 3, 0, 5], id="offset"),
+        pytest.param({"order_by": ["id"]}, list(range(6)), id="order-by"),
+        pytest.param(
+            {"limit": 2, "filter": {"filter": pc.field("id") >= 0}},
+            [4, 1],
+            id="wrapped-arrow-filter",
+        ),
+        pytest.param(
+            {"limit": 2, "filter": {"filter": {"expr_filter": pc.field("id") >= 0}}},
+            [4, 1],
+            id="wrapped-structured-filter",
+        ),
+    ],
+)
+def test_count_rows_with_pagination_or_ordering_defaults(tmp_path, options, scan_ids):
+    dataset = lance.write_dataset(
+        pa.table({"id": [4, 1, 2, 3, 0, 5]}), tmp_path, max_rows_per_file=3
+    )
+    reopened = lance.dataset(tmp_path, default_scan_options=options)
+    predicate = pc.field("id") >= 1
+
+    assert reopened.count_rows() == 6
+    assert reopened.count_rows(filter="id >= 1") == 5
+    assert dataset.count_rows(filter=predicate) == 5
+    assert reopened.count_rows(filter=predicate) == 5
+    assert reopened.to_table()["id"].to_pylist() == scan_ids
+
+
+def test_count_rows_pagination_with_fragment_scope(tmp_path):
+    dataset = lance.write_dataset(
+        pa.table({"id": range(6)}), tmp_path, max_rows_per_file=3
+    )
+    fragment_scope = {"fragments": dataset.get_fragments()[1:]}
+    scoped = lance.dataset(tmp_path, default_scan_options=fragment_scope)
+    paginated = lance.dataset(
+        tmp_path, default_scan_options={**fragment_scope, "limit": 1}
+    )
+    predicate = pc.field("id") >= 1
+    assert scoped.count_rows(filter=predicate) == 3
+    assert paginated.count_rows(filter=predicate) == 3
+    assert paginated.to_table()["id"].to_pylist() == [3]
+
+
+def test_count_rows_pagination_uses_bound_scanner(tmp_path):
+    small = lance.write_dataset(pa.table({"id": range(2)}), tmp_path / "small")
+    lance.write_dataset(pa.table({"id": range(4)}), tmp_path / "large")
+    large = lance.dataset(tmp_path / "large", default_scan_options={"limit": 1})
+    large.scanner = small.scanner
+    assert large.count_rows(filter=pc.field("id") >= 0) == 2
+
+
+def test_count_rows_pagination_with_scanner_wrapper(tmp_path):
+    lance.write_dataset(pa.table({"id": range(6)}), tmp_path, max_rows_per_file=3)
+
+    class TailDataset(lance.LanceDataset):
+        def scanner(self, **kwargs):
+            return super().scanner(fragments=self.get_fragments()[1:], **kwargs)
+
+    tail = TailDataset(tmp_path, default_scan_options={"limit": 1})
+    assert tail.count_rows(filter=pc.field("id") >= 0) == 3
+    assert tail.scanner().to_table()["id"].to_pylist() == [3]
+
+
+def test_count_rows_pagination_keeps_scanner_version(tmp_path):
+    lance.write_dataset(pa.table({"id": range(6)}), tmp_path, max_rows_per_file=3)
+    dataset = lance.dataset(tmp_path, default_scan_options={"limit": 1})
+    predicate = pc.field("id") >= 3
+    selected = dataset.scanner(filter=predicate)
+    dataset.delete("id >= 3")
+    dataset.scanner = lambda **kwargs: selected
+
+    assert selected.to_table()["id"].to_pylist() == [3]
+    assert dataset.count_rows(filter=predicate) == 3
+
+
+def test_count_rows_keeps_pagination_for_saved_search(tmp_path):
+    vectors = pa.FixedSizeListArray.from_arrays(pa.array(range(8), pa.float32()), 2)
+    lance.write_dataset(pa.table({"id": range(4), "vector": vectors}), tmp_path)
+    search = {"nearest": {"column": "vector", "q": [0.0, 0.0], "k": 3}}
+    predicate = pc.field("id") >= 0
+
+    searched = lance.dataset(tmp_path, default_scan_options=search)
+    assert searched.count_rows(filter=predicate) == 3
+    paginated = lance.dataset(tmp_path, default_scan_options={**search, "limit": 2})
+    with pytest.raises(ValueError, match="limit/offset with aggregate"):
+        paginated.count_rows(filter=predicate)
+
+
+@pytest.mark.parametrize(
     ("predicate", "expected"),
     [(None, [3, 3]), ("a < 4", [3, 1]), (pc.field("a") < 4, [3, 1])],
     ids=["unfiltered", "sql", "arrow"],
@@ -2028,6 +2577,26 @@ def test_count_rows_via_scanner(tmp_path: Path):
     assert ds.scanner(with_row_id=True).count_rows() == 100
     assert ds.scanner(columns=[]).count_rows() == 100
     assert ds.scanner().count_rows() == 100
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        ({"batch_size": -1}, "batch_size must be greater than 0"),
+        ({"batch_size_bytes": -1}, "batch_size_bytes must be non-negative"),
+        ({"io_buffer_size": -1}, "io_buffer_size must be non-negative"),
+    ],
+)
+def test_scanner_rejects_negative_sizes(tmp_path: Path, kwargs, match):
+    ds = lance.write_dataset(pa.table({"a": range(10)}), tmp_path)
+
+    with pytest.raises(ValueError, match=match):
+        ds.to_table(**kwargs)
+    with pytest.raises(ValueError, match=match):
+        ds.scanner(**kwargs)
+    with pytest.raises(ValueError, match=match):
+        ds.get_fragments()[0].scanner(**kwargs)
+    assert ds.to_table(**{k: 1 for k in kwargs}).num_rows == 10
 
 
 def test_select_none(tmp_path: Path):
@@ -2120,6 +2689,47 @@ def test_get_fragments(tmp_path: Path):
     assert taken == pa.Table.from_pydict({"a": [18, 20, 33, 53], "b": [18, 20, 33, 53]})
 
 
+@pytest.mark.parametrize(
+    ("param", "value", "match"),
+    [
+        ("block_size", 0, "block_size must be greater than 0"),
+        ("block_size", -1, "block_size must be greater than 0"),
+        ("index_cache_size", -1, "index_cache_size must be non-negative"),
+        ("index_cache_size_bytes", -1, "index_cache_size_bytes must be non-negative"),
+        (
+            "metadata_cache_size_bytes",
+            -1,
+            "metadata_cache_size_bytes must be non-negative",
+        ),
+    ],
+)
+def test_open_dataset_rejects_invalid_sizes(tmp_path: Path, param, value, match):
+    lance.write_dataset(pa.table({"a": range(10)}), tmp_path)
+    with pytest.raises(ValueError, match=match):
+        lance.dataset(tmp_path, **{param: value})
+
+
+@pytest.mark.parametrize(
+    "param",
+    [
+        "block_size",
+        "index_cache_size",
+        "metadata_cache_size",
+        "index_cache_size_bytes",
+        "metadata_cache_size_bytes",
+    ],
+)
+def test_lance_dataset_size_checks(tmp_path: Path, param):
+    lance.write_dataset(pa.table({"a": range(10)}), tmp_path)
+    # Negative values raise a ValueError that names the argument.
+    with pytest.raises(ValueError, match=f"^{param} must be"):
+        lance.LanceDataset(tmp_path, **{param: -1})
+    # Other types still raise TypeError, as before the checks were added.
+    for value in ("bad", 0.5):
+        with pytest.raises(TypeError):
+            lance.LanceDataset(tmp_path, **{param: value})
+
+
 def test_fragment_ids(tmp_path: Path):
     lance.write_dataset(pa.table({"a": range(10)}), tmp_path, max_rows_per_file=2)
     dataset = lance.dataset(tmp_path)
@@ -2138,6 +2748,84 @@ def test_fragment_ids(tmp_path: Path):
     (index,) = dataset.describe_indices()
     indexed = index.segments[0].fragment_ids
     assert list(dataset.fragment_ids() - indexed) == [5]
+
+
+@pytest.mark.parametrize("filter_format", ["sql", "pyarrow"])
+def test_fragment_pruning(tmp_path: Path, filter_format: str):
+    dataset = lance.write_dataset(
+        pa.table({"price": [0, 1, 10, 11, 20, 21]}),
+        tmp_path,
+        max_rows_per_file=2,
+    )
+    predicate = (
+        "price >= 11" if filter_format == "sql" else pa.compute.field("price") >= 11
+    )
+    assert list(dataset.fragment_ids(filter=predicate)) == [0, 1, 2]
+    dataset.create_scalar_index("price", "ZONEMAP")
+
+    ids = dataset.fragment_ids(filter=predicate)
+    fragments = dataset.get_fragments(filter=predicate)
+    assert list(ids) == [1, 2]
+    assert [fragment.fragment_id for fragment in fragments] == [1, 2]
+    assert dataset.scanner(fragments=fragments, filter=predicate).to_table() == (
+        dataset.to_table(filter=predicate, use_scalar_index=False)
+    )
+    assert list(dataset.fragment_ids()) == [0, 1, 2]
+    assert [fragment.fragment_id for fragment in dataset.get_fragments()] == [0, 1, 2]
+    assert list(dataset.fragment_ids(filter="price > 100")) == []
+    assert dataset.get_fragments(filter="price > 100") == []
+
+    dataset = lance.write_dataset(pa.table({"price": [100]}), tmp_path, mode="append")
+    assert list(dataset.fragment_ids(filter=predicate)) == [1, 2, 3]
+    assert [fragment.fragment_id for fragment in dataset.get_fragments(predicate)] == [
+        1,
+        2,
+        3,
+    ]
+
+
+def test_fragment_pruning_invalid_filter(tmp_path: Path):
+    dataset = lance.write_dataset(pa.table({"price": [0, 1]}), tmp_path)
+    for get_candidates in (dataset.fragment_ids, dataset.get_fragments):
+        with pytest.raises(TypeError, match="SQL string or a PyArrow expression"):
+            get_candidates(filter=1)
+        with pytest.raises(ValueError, match="does not return a boolean"):
+            get_candidates(filter="price")
+
+
+@pytest.mark.parametrize(
+    ("use_zonemap", "expected_fragments", "expected_prices"),
+    [
+        pytest.param(False, [0, 2], [0, 21], id="rowaddr_in"),
+        pytest.param(True, [1, 2], [10, 21], id="rowaddr_or_zonemap"),
+    ],
+)
+def test_fragment_pruning_row_address(
+    tmp_path: Path,
+    use_zonemap: bool,
+    expected_fragments: list[int],
+    expected_prices: list[int],
+):
+    dataset = lance.write_dataset(
+        pa.table({"price": [0, 1, 10, 11, 20, 21]}),
+        tmp_path,
+        max_rows_per_file=2,
+    )
+    addresses = dataset.to_table(with_row_address=True)["_rowaddr"].to_pylist()
+    if use_zonemap:
+        dataset.create_scalar_index("price", "ZONEMAP")
+        predicate = f"_rowaddr = {addresses[2]} OR price > 20"
+    else:
+        predicate = f"_rowaddr IN ({addresses[0]}, {addresses[5]})"
+
+    assert list(dataset.fragment_ids(filter=predicate)) == expected_fragments
+    fragments = dataset.get_fragments(filter=predicate)
+    assert [fragment.fragment_id for fragment in fragments] == expected_fragments
+    result = dataset.scanner(fragments=fragments, filter=predicate).to_table()
+    assert result.sort_by("price") == dataset.to_table(
+        filter=predicate, use_scalar_index=False
+    ).sort_by("price")
+    assert sorted(result["price"].to_pylist()) == expected_prices
 
 
 def test_pickle_fragment(tmp_path: Path):
@@ -6231,6 +6919,103 @@ def _commit_competing_write(uri, conflict_kind="update"):
     assert competing.version == 2
 
 
+class _ArrowStream:
+    def __init__(self, data):
+        self._reader = data.to_reader(max_chunksize=1)
+        self.requested_schemas = []
+
+    def __arrow_c_stream__(self, requested_schema=None):
+        self.requested_schemas.append(requested_schema)
+        return self._reader.__arrow_c_stream__(requested_schema)
+
+
+@pytest.mark.parametrize("pass_schema", [False, True], ids=["inferred", "requested"])
+def test_write_dataset_arrow_pycapsule_stream(tmp_path: Path, pass_schema: bool):
+    schema = pa.schema(
+        [pa.field("id", pa.int64(), metadata={"field": "metadata"})],
+        metadata={"schema": "metadata"},
+    )
+    data = pa.table({"id": [0, 1, 2]}, schema=schema)
+    source = _ArrowStream(data)
+    if pass_schema:
+        dataset = lance.write_dataset(source, tmp_path, schema=schema)
+    else:
+        dataset = lance.write_dataset(source, tmp_path)
+
+    assert dataset.to_table().equals(data, check_metadata=True)
+    assert len(source.requested_schemas) == 1
+    assert (source.requested_schemas[0] is not None) == pass_schema
+
+
+def test_write_dataset_arrow_pycapsule_stream_without_from_stream(tmp_path: Path):
+    source = _ArrowStream(pa.table({"id": [0]}))
+    with mock.patch("lance.types.pa.RecordBatchReader", object):
+        with pytest.raises(TypeError, match="pyarrow>=15.0"):
+            lance.write_dataset(source, tmp_path)
+    assert source.requested_schemas == []
+
+
+def _int32_ids():
+    return pa.record_batch([pa.array([1, 2], pa.int32())], names=["id"])
+
+
+_ARROW_WRITE_SOURCES = {
+    "table": lambda: pa.Table.from_batches([_int32_ids()]),
+    "record_batch": _int32_ids,
+    "reader": lambda: pa.RecordBatchReader.from_batches(
+        _int32_ids().schema, [_int32_ids()]
+    ),
+    "arrow_dataset": lambda: pa_ds.dataset(pa.Table.from_batches([_int32_ids()])),
+    "arrow_scanner": lambda: pa_ds.Scanner.from_batches(
+        iter([_int32_ids()]), schema=_int32_ids().schema
+    ),
+    "pycapsule_ignoring_request": lambda: _IgnoresRequestedSchema(
+        pa.Table.from_batches([_int32_ids()])
+    ),
+}
+
+
+class _IgnoresRequestedSchema(_ArrowStream):
+    """A producer may ignore the requested schema in the PyCapsule protocol."""
+
+    def __arrow_c_stream__(self, requested_schema=None):
+        return super().__arrow_c_stream__(None)
+
+
+@pytest.mark.parametrize("source_kind", list(_ARROW_WRITE_SOURCES))
+def test_write_dataset_casts_arrow_input_to_schema(tmp_path: Path, source_kind: str):
+    from lance.types import _coerce_source
+
+    schema = pa.schema([pa.field("id", pa.int64())], metadata={"k": "v"})
+    make = _ARROW_WRITE_SOURCES[source_kind]
+
+    source = _coerce_source(make(), schema)
+    assert source.schema.equals(schema, check_metadata=True)
+    assert source.mode == _coerce_source(make()).mode
+
+    dataset = lance.write_dataset(make(), tmp_path, schema=schema)
+    assert dataset.schema.field("id").type == pa.int64()
+    assert dataset.to_table()["id"].to_pylist() == [1, 2]
+
+    # As for iterators of batches, values that don't fit the schema raise.
+    with pytest.raises(OSError, match="does not match the expected schema"):
+        lance.write_dataset(
+            make(),
+            tmp_path / "bad",
+            schema=pa.schema([pa.field("id", pa.decimal128(2, 2))]),
+        )
+
+
+def test_write_dataset_casts_empty_batch_to_schema(tmp_path: Path):
+    batches = [
+        pa.record_batch({"i": pa.array(rows, type=pa.int32())}) for rows in ([], [2])
+    ]
+    reader = pa.RecordBatchReader.from_batches(batches[0].schema, batches)
+    ds = lance.write_dataset(reader, tmp_path, schema=pa.schema([("i", pa.int64())]))
+    assert ds.schema.field("i").type == pa.int64()
+    assert ds.to_table().to_pylist() == [{"i": 2}]
+
+
 @pytest.mark.parametrize(
     "source_kind",
     [
@@ -6242,6 +7027,7 @@ def _commit_competing_write(uri, conflict_kind="update"):
         "arrow_scanner",
         "arrow_scanner_factory",
         "batches",
+        "pycapsule",
         "table",
     ],
 )
@@ -6278,13 +7064,15 @@ def test_merge_insert_source_retry(
                 columns=["value", "id"], filter=pc.field("id") >= 0, batch_size=1
             )
             source = _WriteSource(scanner.projected_schema, scanner.to_reader)
+    elif source_kind == "pycapsule":
+        source = _ArrowStream(data)
     elif source_kind == "batches":
         source = pa_ds.Scanner.from_batches(iter(data.to_batches()), schema=data.schema)
     else:
         source = data
 
     # Coercion must not consume one-shot scanners.
-    if source_kind not in ("arrow_scanner", "batches"):
+    if source_kind not in ("arrow_scanner", "batches", "pycapsule"):
         expected_mode = "materialized" if source_kind == "table" else "replayable"
         assert _coerce_source(source).mode == expected_mode
 
@@ -6309,6 +7097,8 @@ def test_merge_insert_source_retry(
         assert latest.to_table().sort_by("id") == pa.table(
             {"id": expected_ids, "value": [-2] * len(expected_ids)}
         )
+        if source_kind == "pycapsule":
+            assert source.requested_schemas == [None]
         return
 
     stats = builder.execute(source)
@@ -6316,6 +7106,8 @@ def test_merge_insert_source_retry(
     assert lance.dataset(target_uri).version == 3
     assert target.to_table().sort_by("id") == data
     check_merge_stats(stats, (2, 2, 0) if conflict_kind == "upsert" else (3, 1, 0))
+    if source_kind == "pycapsule":
+        assert source.requested_schemas == [None]
 
 
 def test_write_source_registry_is_internal():
@@ -7242,6 +8034,19 @@ def test_update_with_retry_parameters(tmp_path: Path):
     check_update_stats(update_dict, (10,))
 
 
+def test_conflict_retries_rejects_negative(tmp_path: Path):
+    dataset = lance.write_dataset(pa.table({"a": range(4)}), tmp_path / "dataset")
+    with pytest.raises(ValueError, match="conflict_retries must be non-negative"):
+        dataset.delete("a = 1", conflict_retries=-1)
+    with pytest.raises(ValueError, match="conflict_retries must be non-negative"):
+        dataset.update({"a": "a + 1"}, conflict_retries=-1)
+    builder = dataset.merge_insert("a").when_matched_update_all()
+    with pytest.raises(ValueError, match="max_retries must be non-negative"):
+        builder.conflict_retries(-1)
+    assert dataset.count_rows() == 4
+    assert dataset.version == 1
+
+
 @pytest.mark.parametrize(
     "version", [None, "2.0", "2.1", "2.2", "2.3", "stable", "next"]
 )
@@ -8015,6 +8820,225 @@ def test_scanner_schemas(tmp_path: Path):
     assert scanner.projected_schema == pa.schema([pa.field("a", pa.int64())])
 
 
+@pytest.mark.parametrize(
+    "projection", ["empty", "id", "row_address", "computed_row_address"]
+)
+def test_scan_batches_tags_ordered_filtered_runs(tmp_path, projection):
+    ds = lance.write_dataset(
+        pa.table({"id": [0, 4, 7, 1, 5, 6, 2, 3, 8]}),
+        tmp_path / "ds",
+        max_rows_per_file=3,
+    )
+    options = {
+        "filter": "id < 7 AND id != 3",
+        "order_by": ["id"],
+        "batch_size": 8,
+        "strict_batch_size": True,
+    }
+    reference = ds.scanner(columns=["id"], with_row_address=True, **options).to_table()
+    if projection == "computed_row_address":
+        columns = {"_rowaddr": "id + 100", "_lance_fragment_id": "id", "id": "id"}
+    else:
+        columns = [] if projection == "empty" else ["id"]
+    scanner = ds.scanner(
+        columns=columns, with_row_address=projection == "row_address", **options
+    )
+    expected = scanner.to_table()
+    assert [batch.num_rows for batch in expected.to_batches()] == [6]
+    expected_fragment_ids = [
+        row_address >> 32 for row_address in reference["_rowaddr"].to_pylist()
+    ]
+
+    ds.delete("id IN (0, 4, 7)")
+
+    tagged = list(scanner.scan_batches())
+    assert all(isinstance(item, pa_ds.TaggedRecordBatch) for item in tagged)
+    assert [item.fragment.fragment_id for item in tagged] == [0, 1, 2, 0, 1]
+    assert [
+        item.fragment.fragment_id
+        for item in tagged
+        for _ in range(item.record_batch.num_rows)
+    ] == expected_fragment_ids
+    assert [item.fragment.count_rows() for item in tagged] == [3] * 5
+    actual = pa.Table.from_batches([item.record_batch for item in tagged])
+    assert actual.equals(expected, check_metadata=True)
+    assert scanner.to_table().equals(expected, check_metadata=True)
+
+
+@pytest.mark.parametrize("delete", ["id = 0", "id < 2"], ids=["partial", "full"])
+def test_scan_batches_tags_explicit_fragment(tmp_path, delete):
+    ds = lance.write_dataset(
+        pa.table({"id": [0, 1, 2, 3]}), tmp_path / "ds", max_rows_per_file=2
+    )
+    original_fragment = ds.get_fragments()[0]
+    ds.delete(delete)
+
+    scanner = ds.scanner(fragments=[original_fragment])
+    expected = scanner.to_table()
+    assert expected["id"].to_pylist() == [0, 1]
+    tagged = list(scanner.scan_batches())
+    assert pa.Table.from_batches([item.record_batch for item in tagged]) == expected
+    assert all(item.fragment.to_table() == expected for item in tagged)
+
+
+@pytest.mark.parametrize("original_first", [False, True], ids=["current", "original"])
+def test_scan_batches_rejects_conflicting_fragment_ids(tmp_path, original_first):
+    ds = lance.write_dataset(pa.table({"id": [0, 1]}), tmp_path / "ds")
+    original = ds.get_fragments()[0]
+    ds.delete("id = 0")
+    current = ds.get_fragments()[0]
+    fragments = [original, current] if original_first else [current, original]
+    scanner = ds.scanner(fragments=fragments)
+
+    with mock.patch.object(
+        type(scanner._scanner),
+        "to_pyarrow",
+        side_effect=AssertionError("opened reader"),
+    ):
+        with pytest.raises(
+            ValueError, match="conflicting fragment descriptors for ID 0"
+        ):
+            next(scanner.scan_batches())
+
+
+def test_scan_batches_accepts_matching_fragment_ids(tmp_path):
+    ds = lance.write_dataset(pa.table({"id": [0, 1]}), tmp_path / "ds")
+    first = ds.get_fragments()[0]
+    second = ds.get_fragments()[0]
+    scanner = ds.scanner(fragments=[first, second])
+
+    expected = scanner.to_table()
+    tagged = list(scanner.scan_batches())
+    assert pa.Table.from_batches([item.record_batch for item in tagged]) == expected
+    assert all(item.fragment.to_table() == first.to_table() for item in tagged)
+
+
+@pytest.mark.parametrize("stable_row_ids", [False, True], ids=["physical", "stable"])
+@pytest.mark.parametrize("with_row_address", [False, True], ids=["rowid", "rowaddr"])
+def test_scan_batches_tags_deleted_rows(tmp_path, stable_row_ids, with_row_address):
+    ds = lance.write_dataset(
+        pa.table({"id": [0, 3, 1, 4, 2, 5]}),
+        tmp_path / "ds",
+        max_rows_per_file=2,
+        enable_stable_row_ids=stable_row_ids,
+    )
+    ds.delete("id IN (1, 2)")
+    scanner = ds.scanner(
+        columns=["id"],
+        with_row_id=True,
+        with_row_address=with_row_address,
+        include_deleted_rows=True,
+        filter="id < 5",
+        order_by=["id"],
+        strict_batch_size=True,
+        batch_size=8,
+    )
+    expected = scanner.to_table()
+    assert expected["id"].to_pylist() == [0, 1, 2, 3, 4]
+    assert expected["_rowid"].null_count == 2
+    if with_row_address:
+        assert expected["_rowaddr"].null_count == 2
+    tagged = list(scanner.scan_batches())
+    assert pa.Table.from_batches([item.record_batch for item in tagged]) == expected
+    assert [
+        item.fragment.fragment_id
+        for item in tagged
+        for _ in range(item.record_batch.num_rows)
+    ] == [0, 1, 2, 0, 1]
+
+
+def test_scan_batches_tags_legacy_deleted_rows(tmp_path):
+    fixture = Path(__file__).resolve().parents[3] / "test_data/v0.7.5/with_deletions"
+    ds = lance.dataset(shutil.copytree(fixture, tmp_path / "ds"))
+    scanner = ds.scanner(
+        with_row_id=True,
+        with_row_address=True,
+        include_deleted_rows=True,
+        order_by=["x"],
+    )
+    expected = scanner.to_table()
+    assert expected["x"].to_pylist() == list(range(100))
+    assert expected["_rowaddr"].null_count == 10
+    tagged = list(scanner.scan_batches())
+    assert pa.Table.from_batches([item.record_batch for item in tagged]) == expected
+    assert {item.fragment.fragment_id for item in tagged} == {0}
+
+
+def test_scan_batches_empty(tmp_path):
+    ds = lance.write_dataset(
+        pa.table({"id": [1, 2]}), tmp_path / "ds", max_rows_per_file=1
+    )
+    assert list(ds.scanner(filter="id < 0").scan_batches()) == []
+
+
+def test_scan_batches_rejects_aggregate(tmp_path):
+    from datafusion import SessionContext
+    from datafusion.substrait import Producer
+
+    table = pa.table({"id": [1, 2]})
+    ds = lance.write_dataset(table, tmp_path / "ds", max_rows_per_file=1)
+    ctx = SessionContext()
+    ctx.register_record_batches("source", [table.to_batches()])
+    plan = ctx.sql("SELECT COUNT(*) FROM source").logical_plan()
+    aggregate = Producer.to_substrait_plan(plan.inputs()[0], ctx).encode()
+    scanner = ScannerBuilder(ds).substrait_aggregate(aggregate).to_scanner()
+
+    assert scanner.to_table().column(0).to_pylist() == [2]
+    with pytest.raises(NotImplementedError, match="cannot tag aggregate results"):
+        next(scanner.scan_batches())
+
+
+@pytest.mark.parametrize("outcome", ["exhausted", "closed", "error"])
+def test_scan_batches_closes_reader(tmp_path, monkeypatch, outcome):
+    ds = lance.write_dataset(
+        pa.table({"id": [1, 2]}), tmp_path / "ds", max_rows_per_file=1
+    )
+    scanner = ds.scanner(batch_size=1)
+    native_type = type(scanner._scanner)
+    original_to_pyarrow = native_type.to_pyarrow
+    reader = None
+
+    class TrackingReader:
+        def __init__(self, inner):
+            self.inner = inner
+            self.schema = inner.schema
+            self.batches_read = 0
+            self.closed = False
+
+        def __iter__(self):
+            for batch in self.inner:
+                self.batches_read += 1
+                yield batch
+                if outcome == "error":
+                    raise pa.ArrowInvalid("simulated read failure")
+
+        def close(self):
+            self.closed = True
+            self.inner.close()
+
+    def open_reader(native):
+        nonlocal reader
+        reader = TrackingReader(original_to_pyarrow(native))
+        return reader
+
+    monkeypatch.setattr(native_type, "to_pyarrow", open_reader)
+    batches = scanner.scan_batches()
+    assert reader is None
+    assert next(batches).record_batch["id"].to_pylist() == [1]
+    assert reader.batches_read == 1
+    assert not reader.closed
+
+    if outcome == "error":
+        with pytest.raises(pa.ArrowInvalid, match="simulated read failure"):
+            next(batches)
+    elif outcome == "closed":
+        batches.close()
+        assert reader.batches_read == 1
+    else:
+        assert [item.record_batch["id"].to_pylist() for item in batches] == [[2]]
+    assert reader.closed
+
+
 def test_scan_deleted_rows(tmp_path: Path):
     base_dir = tmp_path / "dataset"
     df = pd.DataFrame({"a": range(100), "b": range(100)})
@@ -8273,6 +9297,31 @@ def test_dataset_restore(tmp_path: Path):
     dataset.restore()
     assert dataset.version == 3
     assert dataset.count_rows() == 100
+
+
+def test_dataset_restore_from(tmp_path: Path):
+    from lance.commit import CommitConflictError
+
+    lance.write_dataset(pa.table({"a": range(100)}), tmp_path)
+    ds = lance.dataset(tmp_path)
+    ds.delete("a >= 50")
+    expected = ds.latest_version
+    target = lance.dataset(tmp_path, version=1)
+    # Another writer publishes after the caller observed `expected`.
+    ds.delete("a >= 25")
+    assert ds.latest_version == expected + 1
+
+    with pytest.raises(CommitConflictError, match="latest version advanced") as e:
+        target.restore_from(expected)
+    assert e.value.retryable is True
+    assert target.version == 1
+    assert lance.dataset(tmp_path).version == expected + 1
+
+    target.restore_from(expected_latest_version=expected + 1)
+    assert target.version == expected + 2
+    reopened = lance.dataset(tmp_path)
+    assert reopened.version == expected + 2
+    assert reopened.count_rows() == 100
 
 
 def test_mixed_mode_overwrite(tmp_path: Path):
@@ -9113,6 +10162,40 @@ def test_use_scalar_index(tmp_path: Path):
     assert "ScalarIndexQuery" not in dataset.scanner(
         filter="filter = 10", use_scalar_index=False
     ).explain_plan(True)
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["names", "builder-keyword"])
+@pytest.mark.parametrize("form", ["list", "iterable", "iterator"])
+def test_default_ignored_scalar_indices(tmp_path: Path, wrapped: bool, form: str):
+    dataset = lance.write_dataset(pa.table({"id": [1, None, 2]}), tmp_path)
+    dataset.create_scalar_index("id", "BTREE", name="by_id")
+    dataset.insert(pa.table({"id": [3, None]}))
+
+    names = ["by_id"]
+
+    class LiveNames:
+        def __iter__(self):
+            return iter(names)
+
+    selected = {"list": names, "iterable": LiveNames(), "iterator": iter(names)}[form]
+    view = lance.dataset(
+        tmp_path,
+        default_scan_options={
+            "ignored_scalar_indices": {"index_names": selected} if wrapped else selected
+        },
+    )
+
+    def fast_ids(**kwargs):
+        table = view.to_table(filter="id >= 2", fast_search=True, **kwargs)
+        return sorted(table["id"].to_pylist())
+
+    assert view.schema == dataset.schema
+    assert fast_ids() == [2, 3]
+    assert fast_ids(ignored_scalar_indices=[]) == [2]
+    assert fast_ids() == [2, 3]
+
+    names.clear()
+    assert fast_ids() == ([2, 3] if form == "iterator" else [2])
 
 
 def test_ignored_scalar_indices(tmp_path: Path):
@@ -10701,6 +11784,93 @@ def test_metadata_cache_size(tmp_path):
     assert zero_cache_size < default_size
 
 
+def test_dataset_sql_hybrid_snapshot(tmp_path: Path):
+    schema = pa.schema(
+        [
+            ("id", pa.int32()),
+            ("body", pa.string()),
+            ("vec", pa.list_(pa.float32(), 2)),
+            lance.blob_field("payload"),
+        ]
+    )
+    rows = pa.Table.from_arrays(
+        [
+            pa.array([0, 1, 2, 3]),
+            pa.array(["quiet", "lake", "lake lake", "other"]),
+            pa.array([[0, 0], [1, 0], [3, 0], [8, 0]], type=schema.field("vec").type),
+            lance.blob_array([b"a", b"bb", b"cc", b"d"]),
+        ],
+        schema=schema,
+    )
+    ds = lance.write_dataset(
+        rows,
+        tmp_path / "docs",
+        max_rows_per_file=2,
+        enable_stable_row_ids=True,
+        data_storage_version="2.2",
+    )
+    ds.create_scalar_index("body", "INVERTED")
+    ds.optimize.compact_files(target_rows_per_fragment=16)
+    snapshot = lance.dataset(ds.uri, version=ds.version)
+    ds.delete("id = 1")
+
+    relation = """hybrid('datafusion.public."Docs"', '{"column":"vec","q":[0,0]}',
+        '{"match":{"column":"body","terms":"lake"}}',
+        '{"vector_candidates":2,"fts_candidates":2,"limit":3,
+          "filter":"payload[''size''] = 2"}')"""
+    sql = f"SELECT id, payload FROM {relation} ORDER BY _relevance_score DESC, id"
+    batches = (
+        snapshot.sql(sql)
+        .table_name('"Docs"')
+        .with_row_id()
+        .with_row_addr()
+        .blob_handling("all_binary")
+        .batch_size(1)
+        .build()
+        .to_batch_records()
+    )
+    assert all(batch.num_rows <= 1 for batch in batches)
+    result = pa.Table.from_batches(batches)
+    assert result["id"].to_pylist() == [1, 2]
+    assert result["payload"].to_pylist() == [b"bb", b"cc"]
+    scanned = snapshot.to_table(columns=["id"], with_row_id=True, with_row_address=True)
+    identity = {r["id"]: (r["_rowid"], r["_rowaddr"]) for r in scanned.to_pylist()}
+    assert [(r["_rowid"], r["_rowaddr"]) for r in result.to_pylist()] == [
+        identity[1],
+        identity[2],
+    ]
+
+
+@pytest.mark.parametrize("columns", [["_rowaddr"], ["id", "_rowaddr"]])
+def test_dataset_sql_hybrid_legacy_addresses(tmp_path: Path, columns):
+    data = pa.table(
+        {
+            "id": [0, 1, 2, 3],
+            "body": ["quiet", "lake", "lake lake", "other"],
+            "vec": pa.array(
+                [[0, 0], [1, 0], [3, 0], [8, 0]], type=pa.list_(pa.float32(), 2)
+            ),
+        }
+    )
+    ds = lance.write_dataset(
+        data,
+        tmp_path / "docs",
+        data_storage_version="0.1",
+        max_rows_per_file=2,
+        enable_stable_row_ids=True,
+    )
+    ds.create_scalar_index("body", "INVERTED")
+    sql = f"""SELECT {", ".join(columns)} FROM hybrid(
+        'dataset', '{{"column":"vec","q":[0,0]}}',
+        '{{"match":{{"column":"body","terms":"lake"}}}}',
+        '{{"vector_candidates":2,"fts_candidates":2,"limit":3}}') ORDER BY _rowaddr"""
+    expected = ds.to_table(columns=["id"], filter="id < 3", with_row_address=True)
+    actual = ds.sql(sql).with_row_addr().build().to_batch_records()
+    assert pa.Table.from_batches(actual).equals(
+        expected.sort_by("_rowaddr").select(columns)
+    )
+
+
 def test_dataset_sql(tmp_path: Path):
     table = pa.table({"id": [1, 2, 3], "value": ["a", "b", "c"]})
     ds = lance.write_dataset(table, tmp_path / "test")
@@ -11479,6 +12649,36 @@ def test_field_metadata_multiple_fields(tmp_path: Path):
     assert str_field.metadata["encoding"] == "utf8"
 
 
+@pytest.mark.parametrize("data_storage_version", ["2.0", "2.1", "2.2"])
+def test_field_metadata_rejects_decoding_change(tmp_path: Path, data_storage_version):
+    """A metadata update cannot change how a column's stored data decodes."""
+    struct_type = pa.struct([("a", pa.int32()), ("b", pa.int32())])
+    tbl = pa.table(
+        {
+            "s": pa.array([{"a": 1, "b": 2}, {"a": 3, "b": 4}], struct_type),
+            "l": pa.array([[1, 2], [3]], pa.list_(pa.int32())),
+            "bin": pa.array([b"x", b"yy"], pa.large_binary()),
+        }
+    )
+    ds = lance.write_dataset(tbl, tmp_path, data_storage_version=data_storage_version)
+    version = ds.version
+
+    with pytest.raises(OSError, match="'s'.*packed"):
+        ds.update_field_metadata({"s": {"packed": "true"}})
+    with pytest.raises(OSError, match="'l'.*packed"):
+        ds.update_field_metadata({"l": {"packed": "true"}})
+    with pytest.raises(OSError, match="'bin'.*lance-encoding:blob"):
+        ds.update_field_metadata({"bin": {"lance-encoding:blob": "true"}})
+
+    ds = lance.dataset(tmp_path)
+    assert ds.version == version
+    assert ds.to_table() == tbl
+
+    # Other keys on the same columns are still updatable.
+    ds.update_field_metadata({"s": {"description": "a struct"}})
+    assert ds.to_table() == tbl
+
+
 def test_metadata_apis_return_post_image(tmp_path: Path):
     """Test that metadata update methods return the post-update state."""
     arr = pa.array([1, 2, 3])
@@ -12054,6 +13254,90 @@ def test_branches(tmp_path: Path):
     assert branch1.to_table().combine_chunks() == expected_branch1.combine_chunks()
 
 
+@pytest.mark.parametrize(
+    "branch_options,expected_error_mode,reuse_options",
+    [
+        pytest.param(None, "best_effort", False, id="inherited"),
+        pytest.param(
+            {"scheduler_error_mode": "fail_fast"}, "fail_fast", False, id="override"
+        ),
+        pytest.param({}, None, False, id="empty-override"),
+        pytest.param(
+            {"scheduler_error_mode": "fail_fast"}, "fail_fast", True, id="reused"
+        ),
+    ],
+)
+def test_branch_storage_options_survive_pickle(
+    tmp_path, branch_options, expected_error_mode, reuse_options
+):
+    table = pa.table({"id": list(range(6))})
+    lance.write_dataset(table, tmp_path, max_rows_per_file=3)
+    parent = lance.dataset(
+        tmp_path, storage_options={"scheduler_error_mode": "best_effort"}
+    )
+
+    options = dict(branch_options) if branch_options is not None else None
+    branch = parent.create_branch("experiment", storage_options=options)
+    assert len(branch.get_fragments()) == 2
+    initial_mode = (branch.initial_storage_options or {}).get("scheduler_error_mode")
+    assert initial_mode == expected_error_mode
+
+    if reuse_options:
+        assert options is not None
+        options["scheduler_error_mode"] = "best_effort"
+
+    restored = pickle.loads(pickle.dumps(branch))
+    restored_mode = (restored.initial_storage_options or {}).get("scheduler_error_mode")
+    assert restored_mode == expected_error_mode
+    assert restored.uri == branch.uri
+    assert restored.to_table() == table
+    parent_mode = (parent.initial_storage_options or {}).get("scheduler_error_mode")
+    assert parent_mode == "best_effort"
+
+
+@pytest.mark.parametrize(
+    "source_branch,target_branch,selection",
+    [
+        pytest.param("main", "dev", "version", id="checkout-main-to-dev"),
+        pytest.param("dev", "main", "version", id="checkout-dev-to-main"),
+        pytest.param("main", "dev", "tag", id="checkout-tag"),
+        pytest.param("main", "dev", "open_tag", id="open-tag"),
+        pytest.param("main", "main", "version", id="same-main"),
+        pytest.param("dev", "dev", "version", id="same-dev"),
+    ],
+)
+def test_branch_snapshot_uri(tmp_path: Path, source_branch, target_branch, selection):
+    main = lance.write_dataset(pa.table({"id": [0]}), tmp_path / "data.lance")
+    dev = main.create_branch("dev")
+    dev = lance.write_dataset(pa.table({"id": [1]}), dev, mode="append")
+    main = lance.write_dataset(pa.table({"id": [2]}), main, mode="append")
+    assert main.version == dev.version
+
+    branches = {"main": main, "dev": dev}
+    source = branches[source_branch]
+    target = branches[target_branch]
+    source_uri = source.uri
+    if selection == "version":
+        snapshot = source.checkout_version((target_branch, target.version))
+    else:
+        target.tags.create("snapshot", (target_branch, target.version))
+        if selection == "tag":
+            snapshot = source.checkout_version("snapshot")
+        else:
+            snapshot = lance.dataset(source.uri, version="snapshot")
+
+    expected = target.to_table()
+    assert snapshot.to_table() == expected
+    assert snapshot.version == target.version
+    assert snapshot._ds.uri == target.uri
+    assert snapshot.uri == target.uri
+    assert lance.dataset(snapshot.uri, version=snapshot.version).to_table() == expected
+    restored = pickle.loads(pickle.dumps(snapshot))
+    assert restored.uri == target.uri
+    assert restored.to_table() == expected
+    assert source.uri == source_uri
+
+
 def test_default_scan_options_nearest(tmp_path: Path) -> None:
     dim = 4
     num_rows = 10
@@ -12418,3 +13702,62 @@ def test_commit_lock_release_conflict_is_not_a_commit_conflict(tmp_path: Path):
     assert len(lock_calls) == 1
     # The manifest was written before the release failed.
     assert lance.dataset(tmp_path / "data").version == 2
+
+
+@pytest.mark.parametrize("search", ["vector", "fts"])
+def test_ordered_results_preserves_winners(tmp_path, search):
+    ids = [3, 0, 4, 1, 2]
+    table = pa.table(
+        {
+            "id": ids,
+            "payload": pa.array([bytes([i]) * 512 for i in ids], type=pa.binary(512)),
+            "vector": pa.array([[i] for i in ids], type=pa.list_(pa.float32(), 1)),
+            "text": [" ".join(["apple"] * (i + 1) + ["pear"] * (5 - i)) for i in ids],
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=3)
+    if search == "fts":
+        ds.create_scalar_index("text", "INVERTED")
+        query = {"full_text_query": "apple", "limit": 3}
+        expected = [4, 3, 2]
+    else:
+        ds.create_index(
+            "vector",
+            "IVF_FLAT",
+            num_partitions=1,
+            ivf_centroids=np.array([[2.0]], dtype=np.float32),
+        )
+        query = {"nearest": {"column": "vector", "q": [0.0], "k": 3}}
+        expected = [0, 1, 2]
+    options = {"columns": ["id", "payload"], "batch_size_bytes": 512, **query}
+    ranked = ds.to_table(**options)
+    assert ranked["id"].to_pylist() == expected
+    assert ranked.equals(ds.to_table(ordered_results=True, **options))
+    unordered = ds.to_table(ordered_results=False, **options)
+    assert ranked.sort_by("id").equals(unordered.sort_by("id"))
+
+    for overrides in ({"offset": 1, "limit": 2}, {"order_by": ["id"]}):
+        page = {**options, **overrides}
+        expected_page = ds.to_table(**page)
+        assert len(expected_page) >= 2
+        assert ds.to_table(ordered_results=False, **page).equals(expected_page)
+
+    ds.delete("id = 3")
+    tail = pa.Table.from_pylist(
+        [
+            {
+                "id": 5,
+                "vector": [0.25],
+                "text": "apple " * 15,
+                "payload": bytes([5]) * 512,
+            }
+        ],
+        schema=table.schema,
+    )
+    ds = lance.write_dataset(tail, tmp_path, mode="append")
+    mixed = ds.to_table(**options)
+    assert 5 in mixed["id"].to_pylist()
+    assert 3 not in mixed["id"].to_pylist()
+    assert mixed.sort_by("id").equals(
+        ds.to_table(ordered_results=False, **options).sort_by("id")
+    )

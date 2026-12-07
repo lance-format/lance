@@ -72,11 +72,12 @@ impl SchedulingJob for BlobFieldSchedulingJob<'_> {
             let mut decoder = decoder.decoder;
             let num_rows = decoder.num_rows();
             let descriptions_fut = async move {
-                decoder
-                    .wait_for_loaded(decoder.num_rows() - 1)
-                    .await
-                    .unwrap();
-                let descriptions_task = decoder.drain(decoder.num_rows()).unwrap();
+                // A scheduled line can carry a zero-row decoder; there is no
+                // last row to wait for in that case.
+                if num_rows > 0 {
+                    decoder.wait_for_loaded(num_rows - 1).await?;
+                }
+                let descriptions_task = decoder.drain(num_rows)?;
                 descriptions_task.task.decode().map(|(arr, _)| arr)
             }
             .boxed();
@@ -404,20 +405,28 @@ mod tests {
     use std::{
         collections::{HashMap, VecDeque},
         ops::Range,
-        sync::{Arc, LazyLock},
+        sync::{
+            Arc, LazyLock,
+            atomic::{AtomicUsize, Ordering},
+        },
     };
 
-    use arrow_array::{LargeBinaryArray, PrimitiveArray, types::UInt64Type};
+    use arrow_array::{
+        ArrayRef, LargeBinaryArray, PrimitiveArray, StructArray, UInt64Array, types::UInt64Type,
+    };
     use arrow_schema::{DataType, Field};
     use bytes::Bytes;
     use futures::{FutureExt, future::BoxFuture};
     use lance_arrow::BLOB_META_KEY;
     use lance_core::{Error, Result};
 
-    use super::BlobFieldDecoder;
+    use super::{BlobFieldDecoder, BlobFieldSchedulingJob};
     use crate::{
         EncodingsIo,
-        decoder::LogicalPageDecoder,
+        decoder::{
+            DecodeArrayTask, DecoderReady, LogicalPageDecoder, MessageType, NextDecodeTask,
+            PriorityRange, ScheduledScanLine, SchedulerContext, SchedulingJob,
+        },
         format::pb::column_encoding,
         testing::TestEncoding,
         testing::{TestCases, check_round_trip_encoding_of_data, check_specific_random},
@@ -540,5 +549,189 @@ mod tests {
 
         // A drain in this state errors instead of panicking on the empty buffer.
         assert!(decoder.drain(num_rows).is_err());
+    }
+
+    fn empty_descriptions() -> ArrayRef {
+        let field =
+            |name| Arc::new(Field::new(name, DataType::UInt64, false)) as arrow_schema::FieldRef;
+        let empty: ArrayRef = Arc::new(UInt64Array::from_iter_values(std::iter::empty::<u64>()));
+        Arc::new(StructArray::new(
+            vec![field("position"), field("size")].into(),
+            vec![empty.clone(), empty],
+            None,
+        ))
+    }
+
+    #[derive(Debug)]
+    struct TestDescriptionsDecoder {
+        num_rows: u64,
+        fail_drain: bool,
+        waits: Arc<AtomicUsize>,
+        data_type: DataType,
+    }
+
+    impl LogicalPageDecoder for TestDescriptionsDecoder {
+        fn wait_for_loaded(&mut self, _loaded_need: u64) -> BoxFuture<'_, Result<()>> {
+            self.waits.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Ok(())).boxed()
+        }
+
+        fn rows_loaded(&self) -> u64 {
+            0
+        }
+
+        fn num_rows(&self) -> u64 {
+            self.num_rows
+        }
+
+        fn rows_drained(&self) -> u64 {
+            0
+        }
+
+        fn data_type(&self) -> &DataType {
+            &self.data_type
+        }
+
+        fn drain(&mut self, num_rows: u64) -> Result<NextDecodeTask> {
+            if self.fail_drain {
+                return Err(Error::io("simulated descriptions decode failure"));
+            }
+            Ok(NextDecodeTask {
+                num_rows,
+                task: Box::new(EmptyDescriptionsTask(empty_descriptions())),
+            })
+        }
+    }
+
+    struct EmptyDescriptionsTask(ArrayRef);
+
+    impl DecodeArrayTask for EmptyDescriptionsTask {
+        fn decode(self: Box<Self>) -> Result<(ArrayRef, u64)> {
+            Ok((self.0, 0))
+        }
+    }
+
+    #[derive(Debug)]
+    struct OnePageDescriptionsJob {
+        decoder: Option<Box<dyn LogicalPageDecoder>>,
+        num_rows: u64,
+    }
+
+    impl SchedulingJob for OnePageDescriptionsJob {
+        fn schedule_next(
+            &mut self,
+            _context: &mut SchedulerContext,
+            _priority: &dyn PriorityRange,
+        ) -> Result<ScheduledScanLine> {
+            let decoder = self.decoder.take().expect("scheduled once");
+            Ok(ScheduledScanLine {
+                rows_scheduled: self.num_rows,
+                decoders: vec![MessageType::DecoderReady(DecoderReady {
+                    decoder,
+                    path: VecDeque::new(),
+                })],
+            })
+        }
+
+        fn num_rows(&self) -> u64 {
+            self.num_rows
+        }
+    }
+
+    #[derive(Debug)]
+    struct ZeroPriority;
+
+    impl PriorityRange for ZeroPriority {
+        fn advance(&mut self, _num_rows: u64) {}
+
+        fn current_priority(&self) -> u64 {
+            0
+        }
+
+        fn box_clone(&self) -> Box<dyn PriorityRange> {
+            Box::new(Self)
+        }
+    }
+
+    #[derive(Debug)]
+    struct NoopScheduler;
+
+    impl EncodingsIo for NoopScheduler {
+        fn submit_request(
+            &self,
+            _ranges: Vec<Range<u64>>,
+            _priority: u64,
+        ) -> BoxFuture<'static, Result<Vec<Bytes>>> {
+            std::future::ready(Ok(Vec::new())).boxed()
+        }
+    }
+
+    async fn schedule_blob_decoder(
+        decoder: TestDescriptionsDecoder,
+        num_rows: u64,
+    ) -> Box<dyn LogicalPageDecoder> {
+        let mut job = BlobFieldSchedulingJob {
+            descriptions_job: Box::new(OnePageDescriptionsJob {
+                decoder: Some(Box::new(decoder)),
+                num_rows,
+            }),
+        };
+        let mut context = SchedulerContext::new(
+            Arc::new(NoopScheduler),
+            Arc::new(lance_core::cache::LanceCache::no_cache()),
+        );
+        let line = job.schedule_next(&mut context, &ZeroPriority).unwrap();
+        let mut decoders = line.decoders.into_iter();
+        let Some(MessageType::DecoderReady(ready)) = decoders.next() else {
+            panic!("expected a decoder-ready message");
+        };
+        ready.decoder
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_zero_row_descriptions_do_not_underflow() {
+        let waits = Arc::new(AtomicUsize::new(0));
+        let mut decoder = schedule_blob_decoder(
+            TestDescriptionsDecoder {
+                num_rows: 0,
+                fail_drain: false,
+                waits: waits.clone(),
+                data_type: DataType::UInt64,
+            },
+            0,
+        )
+        .await;
+
+        // A zero-row decoder has no last row to wait for; this used to
+        // underflow `num_rows() - 1`.
+        decoder.wait_for_loaded(0).await.unwrap();
+        assert_eq!(waits.load(Ordering::SeqCst), 0);
+
+        let task = decoder.drain(0).unwrap();
+        let (decoded, _) = task.task.decode().unwrap();
+        assert_eq!(decoded.len(), 0);
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_descriptions_drain_error_propagates() {
+        let mut decoder = schedule_blob_decoder(
+            TestDescriptionsDecoder {
+                num_rows: 1,
+                fail_drain: true,
+                waits: Arc::new(AtomicUsize::new(0)),
+                data_type: DataType::UInt64,
+            },
+            1,
+        )
+        .await;
+
+        // A descriptions decode failure used to hit `.unwrap()` and panic.
+        let error = decoder.wait_for_loaded(0).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("simulated descriptions decode failure"),
+            "{error}"
+        );
     }
 }

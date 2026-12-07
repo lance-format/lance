@@ -146,8 +146,8 @@ public class IndexOptions {
     }
 
     /**
-     * A UUID to use for fragment-level distributed indexing multiple fragment-level indices need to
-     * share UUID for later merging. If not provided, a new UUID will be generated.
+     * Set the output UUID for builds that accept a caller-supplied UUID. For independent segments,
+     * let Lance generate the UUID and use the returned index metadata.
      *
      * @param indexUUID indexUUID option
      */
