@@ -19,7 +19,9 @@ use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{Result, datatypes::Schema};
 use lance_encoding::decoder::DecoderPlugins;
-use lance_file::reader::{CachedFileMetadata, FileMetadataIndex, ProjectedFileReader};
+use lance_file::reader::{
+    CachedFileMetadata, FileMetadataIndex, ProjectedFileReader, ReadEstimate,
+};
 use lance_file::version::ConcreteFileVersion;
 use lance_file::{LanceEncodingsIo, versions as file_versions};
 use lance_io::scheduler::{FileScheduler, ScanScheduler, SchedulerConfig};
@@ -70,6 +72,16 @@ pub trait GenericFileReader: std::fmt::Debug + Send + Sync {
         take_priority: Option<u32>,
     ) -> BoxFuture<'_, Result<ReadBatchTaskStream>>;
 
+    /// Estimates what reading `ranges` (sorted and disjoint) of `projection`
+    /// loads. Readers that cannot read ranges (v1) report nothing.
+    fn estimate_read(
+        &self,
+        _ranges: Arc<[Range<u64>]>,
+        _projection: Arc<Schema>,
+    ) -> BoxFuture<'_, Result<ReadEstimate>> {
+        futures::future::ready(Ok(ReadEstimate::default())).boxed()
+    }
+
     /// Return the number of rows in the file
     fn len(&self) -> u32;
 
@@ -82,6 +94,12 @@ pub trait GenericFileReader: std::fmt::Debug + Send + Sync {
     // Clone the reader, this is needed because Box<dyn Foo: Clone> doesn't
     // implement Clone
     fn clone_box(&self) -> Box<dyn GenericFileReader>;
+
+    /// A clone whose I/O is also recorded into `stats`. Readers that cannot
+    /// record (v1, all-null) return a plain clone.
+    fn with_io_stats(&self, _stats: Arc<dyn IoStatsRecorder>) -> Box<dyn GenericFileReader> {
+        self.clone_box()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -862,21 +880,31 @@ fn data_file_schema_for_projection(
 
 /// `projection` intersected with a data file's schema. A nested field none of
 /// whose projected children are in the file keeps one file leaf, which still
-/// carries its validity and offsets; the final projection drops it.
+/// carries its validity and offsets. Packed structs keep all stored children
+/// in physical order for decoding; the final projection drops unrequested fields.
 fn data_file_projection(projection: &Schema, file_schema: &Schema) -> Result<Schema> {
-    fn keep_a_leaf(field: &mut lance_core::datatypes::Field, file_schema: &Schema) -> Result<()> {
-        if field.is_blob() || field.is_packed_struct() {
+    fn restore_physical_fields(
+        field: &mut lance_core::datatypes::Field,
+        file_schema: &Schema,
+    ) -> Result<()> {
+        if field.is_blob() {
             return Ok(());
         }
-        if !field.children.is_empty() {
+        if !field.is_packed_struct() && !field.children.is_empty() {
             return field
                 .children
                 .iter_mut()
-                .try_for_each(|child| keep_a_leaf(child, file_schema));
+                .try_for_each(|child| restore_physical_fields(child, file_schema));
         }
         let Some(file_field) = file_schema.field_by_id(field.id) else {
             return Ok(());
         };
+        if field.is_packed_struct() {
+            // Packed decoders consume children by position within one physical
+            // column. Pruning or reordering them here would read the wrong values.
+            field.children.clone_from(&file_field.children);
+            return Ok(());
+        }
         if file_field.children.is_empty() {
             return Ok(());
         }
@@ -899,7 +927,7 @@ fn data_file_projection(projection: &Schema, file_schema: &Schema) -> Result<Sch
     }
     let mut schema = projection.intersection_ignore_types(file_schema)?;
     for field in &mut schema.fields {
-        keep_a_leaf(field, file_schema)?;
+        restore_physical_fields(field, file_schema)?;
     }
     Ok(schema)
 }

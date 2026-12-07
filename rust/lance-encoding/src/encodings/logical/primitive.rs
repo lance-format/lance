@@ -56,7 +56,7 @@ pub use field::{
     StructuralPrimitiveFieldScheduler,
 };
 pub use fullzip_decode::FullZipScheduler;
-pub use miniblock_decode::MiniBlockScheduler;
+pub use miniblock_decode::{MiniBlockBuffers, MiniBlockScheduler};
 pub use structural_encoder::{PrimitivePageEncoding, PrimitiveStructuralEncoder};
 
 const FILL_BYTE: u8 = 0xFE;

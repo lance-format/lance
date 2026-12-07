@@ -5337,45 +5337,6 @@ def generate_multi_fragment_dataset(tmp_path, num_fragments=4, rows_per_fragment
     return ds
 
 
-def generate_multi_fragment_bitmap_dataset(
-    tmp_path, num_fragments=4, rows_per_fragment=40
-):
-    """
-    Generate a multi-fragment dataset with a low-cardinality integer column
-    suitable for distributed bitmap index tests.
-    """
-
-    def make_mock_bitmap_table(start_id: int) -> pa.Table:
-        ids = list(range(start_id, start_id + rows_per_fragment))
-        return pa.table(
-            {
-                "id": pa.array(ids, type=pa.int32()),
-                "category": pa.array([row_id % 5 for row_id in ids], type=pa.int32()),
-            }
-        )
-
-    ds = lance.write_dataset(
-        make_mock_bitmap_table(0),
-        tmp_path,
-        max_rows_per_file=rows_per_fragment,
-    )
-
-    for fragment_idx in range(1, num_fragments):
-        ds = lance.write_dataset(
-            make_mock_bitmap_table(fragment_idx * rows_per_fragment),
-            tmp_path,
-            mode="append",
-            max_rows_per_file=rows_per_fragment,
-        )
-
-    fragments = ds.get_fragments()
-    assert len(fragments) == num_fragments, (
-        f"Expected {num_fragments} fragments, got {len(fragments)}"
-    )
-
-    return ds
-
-
 # ============================================================================
 # Distributed FTS Index Unit Tests
 # ============================================================================
@@ -6027,23 +5988,23 @@ def test_distribute_btree_index_build(tmp_path):
     )
 
 
-def test_bitmap_uncommitted_segments_can_be_committed_from_python(tmp_path):
-    dataset_path = tmp_path / "bitmap_segments.lance"
-    ds = generate_multi_fragment_bitmap_dataset(
-        dataset_path, num_fragments=4, rows_per_fragment=40
+@pytest.mark.parametrize("index_type", ["BITMAP", IndexConfig("bitmap", {})])
+def test_bitmap_uncommitted_segments_can_be_committed_from_python(tmp_path, index_type):
+    ds = lance.write_dataset(
+        pa.table({"id": range(8), "category": [0, 1] * 4}),
+        tmp_path,
+        max_rows_per_file=2,
     )
 
     index_name = "bitmap_segment_idx"
     fragment_ids = [fragment.fragment_id for fragment in ds.get_fragments()]
-    fragment_groups = [
-        fragment_ids[idx : idx + 2] for idx in range(0, len(fragment_ids), 2)
-    ]
-    assert len(fragment_groups) >= 2
+    assert len(fragment_ids) == 4
+    fragment_groups = [fragment_ids[:2], fragment_ids[2:]]
 
     staged_segments = [
         ds.create_index_uncommitted(
             column="category",
-            index_type="BITMAP",
+            index_type=index_type,
             name=index_name,
             fragment_ids=fragment_group,
         )
@@ -6053,38 +6014,47 @@ def test_bitmap_uncommitted_segments_can_be_committed_from_python(tmp_path):
     assert len({segment.uuid for segment in staged_segments}) == len(staged_segments)
     for segment, fragment_group in zip(staged_segments, fragment_groups):
         assert segment.fragment_ids == set(fragment_group)
-        assert any(file.path == "bitmap_page_lookup.lance" for file in segment.files)
-        assert all(not file.path.startswith("part_") for file in segment.files)
+        assert [file.path for file in segment.files] == ["bitmap_page_lookup.lance"]
 
     merged_segment = ds.merge_existing_index_segments(staged_segments)
     assert merged_segment.uuid not in {segment.uuid for segment in staged_segments}
     assert merged_segment.fragment_ids == set(fragment_ids)
-    assert any(file.path == "bitmap_page_lookup.lance" for file in merged_segment.files)
-    assert all(not file.path.startswith("part_") for file in merged_segment.files)
+    assert [file.path for file in merged_segment.files] == ["bitmap_page_lookup.lance"]
 
     ds = ds.commit_existing_index_segments(index_name, "category", [merged_segment])
     descriptions = {index.name: index for index in ds.describe_indices()}
     assert len(descriptions[index_name].segments) == 1
 
-    filter_expr = "category = 3"
-    without_index = ds.scanner(
-        filter=filter_expr,
-        columns=["id", "category"],
-        use_scalar_index=False,
-    ).to_table()
-    with_index = ds.scanner(
-        filter=filter_expr,
-        columns=["id", "category"],
-        use_scalar_index=True,
-    ).to_table()
+    scan = ds.scanner(filter="category = 1", columns=["id"])
+    assert "ScalarIndexQuery" in scan.explain_plan()
+    assert sorted(scan.to_table()["id"].to_pylist()) == [1, 3, 5, 7]
 
-    assert with_index.num_rows == without_index.num_rows
-    assert with_index["id"].to_pylist() == without_index["id"].to_pylist()
-    assert set(with_index["category"].to_pylist()) == {3}
-    assert (
-        "ScalarIndexQuery"
-        in ds.scanner(filter=filter_expr, use_scalar_index=True).explain_plan()
+
+@pytest.mark.parametrize("num_fragments", [1, 2])
+def test_json_bitmap_fragment_build_writes_canonical_index(tmp_path, num_fragments):
+    values = pa.array(['{"x": 1}', '{"x": 2}', '{"x": 3}'], type=pa.json_())
+    ds = lance.write_dataset(pa.table({"doc": values}), tmp_path, max_rows_per_file=1)
+    fragment_ids = [fragment.fragment_id for fragment in ds.get_fragments()]
+    assert len(fragment_ids) == 3
+
+    ds.create_scalar_index(
+        "doc",
+        IndexConfig("json", {"target_index_type": "bitmap", "path": "x"}),
+        fragment_ids=fragment_ids[:num_fragments],
     )
+
+    files = list((tmp_path / "_indices").rglob("*.lance"))
+    assert [file.name for file in files] == ["bitmap_page_lookup.lance"]
+    assert not lance.dataset(tmp_path).describe_indices()
+
+
+def test_bitmap_segment_rejects_shard_parameters(tmp_path):
+    ds = lance.write_dataset(pa.table({"value": [1]}), tmp_path)
+    with pytest.raises(ValueError, match="shard_id.*no longer supported"):
+        ds.create_index_uncommitted(
+            "value", IndexConfig("bitmap", {"shard_id": 0}), fragment_ids=[0]
+        )
+    assert not list((tmp_path / "_indices").rglob("*.lance"))
 
 
 def test_ngram_segment_merge_and_commit_from_python(tmp_path):

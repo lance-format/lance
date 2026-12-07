@@ -134,6 +134,14 @@ pub trait QuantizerBuildParams: Send + Sync {
     fn use_residual(_: DistanceType) -> bool {
         false
     }
+
+    /// Whether these params already carry a precomputed quantizer artifact
+    /// (e.g. a PQ codebook trained elsewhere). When true, callers building a
+    /// quantizer can skip sampling training data: [`Quantization::build`] does
+    /// not use it.
+    fn is_precomputed(&self) -> bool {
+        false
+    }
 }
 
 impl QuantizerBuildParams for () {

@@ -81,7 +81,6 @@ use lance_datafusion_exec::{
     chunker::chunk_concat_stream,
     exec::{LanceExecutionOptions, OneShotExec, execute_plan},
 };
-use lance_io::scheduler::SchedulerConfig;
 use lance_select::{NullableRowAddrSet, RowSetOps};
 use log::{debug, warn};
 use object_store::Error as ObjectStoreError;
@@ -92,6 +91,7 @@ use tracing::{info, instrument};
 
 mod flat;
 mod lookup;
+mod merge;
 mod ordered;
 mod page_reader;
 mod result_cache;
@@ -2613,155 +2613,6 @@ impl BTreeIndex {
         let value_field = Field::new(VALUE_COLUMN_NAME, self.data_type.clone(), true);
         let row_addr_field = Field::new(ROW_ADDR, DataType::UInt64, false);
         Schema::new(vec![value_field, row_addr_field])
-    }
-
-    /// Create a stream of all the data in the index, in the same format used to train the index
-    async fn data_stream(&self) -> Result<SendableRecordBatchStream> {
-        let lazy_reader = LazyIndexReader::new(self.store.clone(), self.ranges_to_files.clone());
-        let reader = lazy_reader.get().await?;
-        let new_schema = Arc::new(self.train_schema());
-        let new_schema_clone = new_schema.clone();
-        let batches = Self::page_stream(reader, self.batch_size, self.store.io_parallelism())
-            .await?
-            .map_ok(|(_, batch)| batch)
-            .map_err(DataFusionError::from)
-            .map_ok(move |batch| {
-                RecordBatch::try_new(
-                    new_schema.clone(),
-                    vec![batch.column(0).clone(), batch.column(1).clone()],
-                )
-                .unwrap()
-            })
-            .boxed();
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            new_schema_clone,
-            batches,
-        )))
-    }
-
-    /// Merge N source BTree segments plus an additional `new_data` stream into
-    /// a single BTree under `dest_store`, without re-reading the dataset.
-    pub async fn merge_segments(
-        segments: &[Arc<Self>],
-        new_data: SendableRecordBatchStream,
-        dest_store: &dyn IndexStore,
-        old_data_filters: &[Option<OldIndexDataFilter>],
-    ) -> Result<CreatedIndex> {
-        let Some(first) = segments.first() else {
-            return Err(Error::invalid_input(
-                "cannot merge BTree index without at least one source segment".to_string(),
-            ));
-        };
-
-        if old_data_filters.len() != segments.len() {
-            return Err(Error::invalid_input(format!(
-                "BTree merge: expected one old-data filter per source segment \
-                 (segments={}, filters={})",
-                segments.len(),
-                old_data_filters.len()
-            )));
-        }
-
-        for segment in segments.iter().skip(1) {
-            if segment.data_type != first.data_type {
-                return Err(Error::index(format!(
-                    "cannot merge BTree segments with different value types ({:?} vs {:?})",
-                    first.data_type, segment.data_type
-                )));
-            }
-            if segment.results_are_row_addresses != first.results_are_row_addresses {
-                return Err(Error::index(
-                    "cannot merge BTree segments that disagree on whether they store row \
-                     ids or row addresses -- rebuild them into one segment first"
-                        .to_string(),
-                ));
-            }
-        }
-
-        let new_schema = new_data.schema();
-        let value_column_index = new_schema.index_of(VALUE_COLUMN_NAME)?;
-        let new_value_type = new_schema.field(value_column_index).data_type();
-        if new_value_type != &first.data_type {
-            return Err(Error::invalid_input(format!(
-                "BTree merge: new_data value column type {:?} does not match \
-                 segment value type {:?}",
-                new_value_type, first.data_type
-            )));
-        }
-
-        // Every source stream below is built before any is consumed, and `data_stream`
-        // schedules a whole-file read eagerly. Each segment carries its own store, so without
-        // rescoping the merge holds one full byte budget per source, none of it visible to
-        // the memory pool. Divide one scheduler's budget among live sources.
-        let num_sources = old_data_filters
-            .iter()
-            .filter(|filter| !filter_keeps_nothing(filter))
-            .count() as u64;
-        let source_io_buffer_size =
-            merge_io_buffer_size(SchedulerConfig::default_io_buffer_bytes(), num_sources);
-
-        let mut inputs: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(segments.len() + 1);
-        for (segment, old_data_filter) in segments.iter().zip(old_data_filters) {
-            if filter_keeps_nothing(old_data_filter) {
-                continue;
-            }
-            let segment = segment.with_io_buffer_size(source_io_buffer_size);
-            let stream = segment.data_stream().await?;
-            let stream = if let Some(frag_reuse_index) = segment.frag_reuse_index.clone() {
-                // Legacy synchronous remapping path.
-                remap_row_ids(stream, frag_reuse_index)
-            } else if let Some(remapper) = segment.batch_remapper.clone() {
-                // Tagged asynchronous path.
-                remap_row_ids_batch(stream, remapper)
-            } else {
-                stream
-            };
-            let stream = match old_data_filter.clone() {
-                Some(filter) => filter_row_ids(stream, filter),
-                None => stream,
-            };
-            inputs.push(Arc::new(OneShotExec::new(stream)));
-        }
-        inputs.push(Arc::new(OneShotExec::new(new_data)));
-
-        let sort_expr = PhysicalSortExpr {
-            expr: Arc::new(Column::new(VALUE_COLUMN_NAME, value_column_index)),
-            options: SortOptions {
-                descending: false,
-                nulls_first: true,
-            },
-        };
-        // UnionExec yields multiple partitions; SortPreservingMergeExec merges
-        // them back into a single partition while preserving value-ordering.
-        let unioned = UnionExec::try_new(inputs)?;
-        let ordered = Arc::new(SortPreservingMergeExec::new([sort_expr].into(), unioned));
-        let unchunked = execute_plan(
-            ordered,
-            LanceExecutionOptions {
-                use_spilling: true,
-                ..Default::default()
-            },
-        )?;
-        let merged_stream = chunk_concat_stream(unchunked, first.batch_size as usize);
-
-        let files =
-            train_btree_index(merged_stream, dest_store, first.batch_size, None, None).await?;
-
-        Ok(CreatedIndex {
-            index_details: prost_types::Any::from_msg(&pbold::BTreeIndexDetails::default())
-                .unwrap(),
-            // Preserve the source segments' own domain (checked above to
-            // agree) rather than the latest version this build can write:
-            // merging row-id-domain segments (valid on a dataset without
-            // stable row ids) must not silently flip the result to
-            // address-domain.
-            index_version: if first.results_are_row_addresses {
-                BTREE_ROW_ADDR_DOMAIN_VERSION
-            } else {
-                BTREE_ROW_ID_DOMAIN_VERSION
-            },
-            files,
-        })
     }
 }
 
@@ -9798,16 +9649,22 @@ mod tests {
         // The whole-index passes built on the stream still see every page.
         let frags = index.calculate_included_frags().await.unwrap();
         assert_eq!(frags.len(), 1);
-        let rows: usize = index
-            .data_stream()
+        let sequential: Vec<_> = index
+            .data_stream(None)
             .await
             .unwrap()
-            .try_collect::<Vec<_>>()
+            .try_collect()
+            .await
+            .unwrap();
+        let paged: Vec<_> = index
+            .data_stream(Some(Arc::new(tokio::sync::Semaphore::new(1))))
             .await
             .unwrap()
-            .iter()
-            .map(|b| b.num_rows())
-            .sum();
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(paged, sequential);
+        let rows: usize = paged.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(rows as u64, page_size * 4);
     }
 
@@ -9883,7 +9740,7 @@ mod tests {
 
         object_store.io_stats_incremental();
         let batches: Vec<RecordBatch> = index
-            .data_stream()
+            .data_stream(None)
             .await
             .unwrap()
             .try_collect()
@@ -10059,8 +9916,10 @@ mod tests {
         .await
         .unwrap();
 
-        let share =
-            super::merge_io_buffer_size(super::SchedulerConfig::default_io_buffer_bytes(), 2);
+        let share = super::merge_io_buffer_size(
+            lance_io::scheduler::SchedulerConfig::default_io_buffer_bytes(),
+            2,
+        );
         assert_eq!(
             [
                 recorders[0].seen(),
