@@ -75,7 +75,8 @@ async fn wide_merge_with_limited_descriptors() -> Result<()> {
         SEGMENTS + 1
     );
     let mut scan = ds.scan();
-    scan.full_text_search(FullTextSearchQuery::new("value00001023".into()))?;
+    scan.fragment_readahead(1)
+        .full_text_search(FullTextSearchQuery::new("value00001023".into()))?;
     assert_eq!(scan.try_into_batch().await?.num_rows(), SEGMENTS + 1);
     Ok(())
 }

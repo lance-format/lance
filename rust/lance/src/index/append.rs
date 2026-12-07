@@ -2317,6 +2317,12 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                 dataset.manifest.version,
             ))
         } else {
+            let open_error = |segment: &IndexMetadata, err: Error| {
+                Error::index(format!(
+                    "Cannot open index '{}' (segment {}) on column '{}': {}",
+                    segment.name, segment.uuid, field_path, err
+                ))
+            };
             let index_type = if old_indices
                 .iter()
                 .all(|idx| super::segment::segment_has_inverted_details(idx))
@@ -2332,12 +2338,7 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                             &NoOpMetricsCollector,
                         )
                         .await
-                        .map_err(|err| {
-                            Error::index(format!(
-                                "Cannot open index '{}' (segment {}) on column '{}': {}",
-                                idx.name, idx.uuid, field_path, err
-                            ))
-                        })?;
+                        .map_err(|err| open_error(idx, err))?;
                     if kind
                         .replace(index.index_type())
                         .is_some_and(|previous| previous != index.index_type())
@@ -2370,7 +2371,8 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                             &reference_idx.uuid,
                             &NoOpMetricsCollector,
                         )
-                        .await?;
+                        .await
+                        .map_err(|err| open_error(reference_idx, err))?;
                     let update_criteria = reference_index.update_criteria();
                     let reference_inverted_index = reference_index
                         .as_any()
@@ -2463,13 +2465,15 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                     let (reference_index, update_criteria) = if selected_old_indices.is_empty()
                         && reference_idx.uuid != old_indices[old_indices.len() - 1].uuid
                     {
+                        let last = old_indices[old_indices.len() - 1];
                         let index = dataset
                             .open_scalar_index_for_maintenance(
                                 &field_path,
-                                &old_indices[old_indices.len() - 1].uuid,
+                                &last.uuid,
                                 &NoOpMetricsCollector,
                             )
-                            .await?;
+                            .await
+                            .map_err(|err| open_error(last, err))?;
                         let criteria = index.update_criteria();
                         (index, criteria)
                     } else {
@@ -2575,7 +2579,12 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                                         None,
                                         "Inverted",
                                     );
-                                    async move { Ok((open.await?, filter)) }
+                                    async move {
+                                        Ok((
+                                            open.await.map_err(|err| open_error(idx, err))?,
+                                            filter,
+                                        ))
+                                    }
                                 })
                                 .boxed(),
                                 None,
