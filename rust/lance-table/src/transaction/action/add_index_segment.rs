@@ -12,6 +12,7 @@ use crate::system_index::mem_wal::MEM_WAL_INDEX_NAME;
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::{Error, Result};
 use roaring::RoaringBitmap;
+use std::collections::HashSet;
 use std::num::NonZero;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -123,8 +124,9 @@ impl AddIndexSegment {
     ///
     /// # Errors
     ///
-    /// Rejects an empty `name`, and unset `covered_fragments` on any index but
-    /// the MemWAL system index.
+    /// Rejects an empty `name`, unset `covered_fragments` on any index but
+    /// the MemWAL system index, and `covering_fields` that repeat a field or
+    /// come with no `fields` to key on.
     pub fn try_new_unchecked(mut parts: AddIndexSegmentParts) -> Result<Self> {
         parts.name = non_empty(parts.name, "AddIndexSegment.name")?;
         if parts.covered_fragments.is_none() && parts.name != MEM_WAL_INDEX_NAME {
@@ -132,6 +134,25 @@ impl AddIndexSegment {
                 "AddIndexSegment for index '{}' leaves covered_fragments unset; only the system \
                  index '{MEM_WAL_INDEX_NAME}' may omit its coverage",
                 parts.name
+            )));
+        }
+        let mut seen = HashSet::with_capacity(parts.covering_fields.len());
+        if let Some(repeated) = parts
+            .covering_fields
+            .iter()
+            .find(|field| !seen.insert(**field))
+        {
+            return Err(Error::invalid_input(format!(
+                "AddIndexSegment for index '{}' declares covering field {repeated:?} more than \
+                 once in {:?}",
+                parts.name, parts.covering_fields
+            )));
+        }
+        if !parts.covering_fields.is_empty() && parts.fields.is_empty() {
+            return Err(Error::invalid_input(format!(
+                "AddIndexSegment for index '{}' declares covering fields {:?} but no fields; \
+                 at least one field must remain indexed",
+                parts.name, parts.covering_fields
             )));
         }
         Ok(Self { parts })
@@ -192,11 +213,11 @@ impl AddIndexSegment {
             clustering_id: None,
             metadata: Default::default(),
         };
-        // `lower_covering` passes a repeated covering field, or covering fields
-        // with no keys, straight through from the caller's declaration.
+        // The constructor refused a repeated covering field and covering fields
+        // with no keys, and distinct references resolve to distinct fields.
         metadata
             .validate_covering_fields()
-            .map_err(ApplyError::Rejected)?;
+            .map_err(ApplyError::Internal)?;
 
         state.add_index_segment(metadata)
     }
