@@ -85,8 +85,8 @@ struct ResolvedSegmentTarget {
 }
 
 fn resolve_segment_target(
-    dataset: &Dataset,
-    columns: &[String],
+    schema: &lance_core::datatypes::Schema,
+    columns: &[impl AsRef<str>],
     index_type: IndexType,
     params: &dyn IndexParams,
     is_copy_of_existing: bool,
@@ -96,7 +96,7 @@ fn resolve_segment_target(
             "Only support building index on 1 column at the moment".to_string(),
         ));
     }
-    let column_input = &columns[0];
+    let column_input = columns[0].as_ref();
     let scalar_fts_request = index_type == IndexType::Scalar
         && params
             .as_any()
@@ -132,7 +132,7 @@ fn resolve_segment_target(
     }
     let resolved_fts_field = if let Some(params) = &inverted_params {
         Some(crate::index::scalar::inverted::resolve_fts_field(
-            dataset.schema(),
+            schema,
             column_input,
             params.get_document_granularity(),
         )?)
@@ -145,21 +145,18 @@ fn resolve_segment_target(
         .unwrap_or(column_input);
     // Use case-insensitive lookup for both simple and nested paths.
     // resolve_case_insensitive tries exact match first, then falls back to case-insensitive.
-    let Some(field_path) = dataset.schema().resolve_case_insensitive(lookup_column) else {
+    let Some(field_path) = schema.resolve_case_insensitive(lookup_column) else {
         return Err(Error::index(format!(
             "CreateIndex: column '{column_input}' does not exist"
         )));
     };
     let field = if let Some(resolved) = &resolved_fts_field {
-        dataset
-            .schema()
-            .field_by_id(resolved.final_field_id)
-            .ok_or_else(|| {
-                Error::index(format!(
-                    "CreateIndex: FTS field path '{column_input}' resolved to missing field id {}",
-                    resolved.final_field_id
-                ))
-            })?
+        schema.field_by_id(resolved.final_field_id).ok_or_else(|| {
+            Error::index(format!(
+                "CreateIndex: FTS field path '{column_input}' resolved to missing field id {}",
+                resolved.final_field_id
+            ))
+        })?
     } else {
         *field_path.last().ok_or_else(|| {
             Error::index(format!(
@@ -307,6 +304,12 @@ impl<'a> IndexSegmentBuilder<'a> {
         self
     }
 
+    /// Treat the parameters as a copy of an existing index (skipping creation-only checks).
+    pub(crate) fn copy_of_existing(mut self) -> Self {
+        self.is_copy_of_existing = true;
+        self
+    }
+
     /// Build the uncommitted physical [`IndexSegment`] without mutating or
     /// committing to the dataset.
     #[instrument(skip_all)]
@@ -343,7 +346,7 @@ impl<'a> IndexSegmentBuilder<'a> {
             let target = match pre_resolved {
                 Some(target) => target,
                 None => resolve_segment_target(
-                    self.dataset,
+                    self.dataset.schema(),
                     &self.columns,
                     self.index_type,
                     self.params,
@@ -742,6 +745,68 @@ impl<'a> IntoFuture for IndexSegmentBuilder<'a> {
     }
 }
 
+fn resolve_index_name_for_field(
+    indices: &[IndexMetadata],
+    field_id: i32,
+    column_path: &str,
+    requested_name: Option<&str>,
+    index_type: IndexType,
+    params: &dyn IndexParams,
+) -> Result<String> {
+    let index_name = match requested_name {
+        Some(name) => name.to_string(),
+        None => {
+            let base_name = format!("{column_path}_idx");
+            let mut candidate = base_name.clone();
+            let mut counter = 2;
+            while indices.iter().any(|idx| {
+                let different_field = !indexes_field(idx, field_id);
+                idx.name == candidate
+                    && (different_field || !index_matches_type(idx, index_type, params))
+            }) {
+                candidate = format!("{base_name}_{counter}");
+                counter += 1;
+            }
+            candidate
+        }
+    };
+    if indices
+        .iter()
+        .any(|idx| idx.name == index_name && !indexes_field(idx, field_id))
+    {
+        return Err(Error::index(format!(
+            "Index name '{index_name}' already exists with different fields, \
+            please specify a different name"
+        )));
+    }
+    Ok(index_name)
+}
+
+pub fn resolve_staged_index_name(
+    schema: &lance_core::datatypes::Schema,
+    indices: &[IndexMetadata],
+    columns: &[impl AsRef<str>],
+    requested_name: Option<&str>,
+    index_type: IndexType,
+    params: &dyn IndexParams,
+) -> Result<String> {
+    let target = resolve_segment_target(schema, columns, index_type, params, false)?;
+    let index_name = resolve_index_name_for_field(
+        indices,
+        target.field_id,
+        &target.default_name_prefix,
+        requested_name,
+        index_type,
+        params,
+    )?;
+    if indices.iter().any(|idx| idx.name == index_name) {
+        return Err(Error::index(format!(
+            "Index name '{index_name}' already exists; use optimize_indices to add coverage or specify a different name"
+        )));
+    }
+    Ok(index_name)
+}
+
 pub struct CreateIndexBuilder<'a> {
     dataset: &'a mut Dataset,
     columns: Vec<String>,
@@ -914,7 +979,7 @@ impl<'a> CreateIndexBuilder<'a> {
     ) -> BoxFuture<'b, Result<(IndexMetadata, ObservedBuild)>> {
         async move {
             let target = resolve_segment_target(
-                self.dataset,
+                self.dataset.schema(),
                 &self.columns,
                 self.index_type,
                 self.params,
@@ -937,44 +1002,18 @@ impl<'a> CreateIndexBuilder<'a> {
 
             // Read without consuming: a failed build must leave the requested name in
             // place so a retry commits under it instead of an auto-generated one.
-            let index_name = if let Some(name) = self.name.as_deref() {
-                name.to_string()
-            } else {
-                // Generate default name with collision handling.
-                // A name is available when there is no existing index with:
-                //   - the same name AND different fields, OR
-                //   - the same name AND same field BUT a different index kind
-                let base_name = format!("{}_idx", target.default_name_prefix);
-                let mut candidate = base_name.clone();
-                let mut counter = 2; // Start with no suffix, then use _2, _3, ...
-                while indices.iter().any(|idx| {
-                    // Only the query inputs decide whether this is "the same
-                    // field", not the full `fields` vector including dependencies
-                    // and carried columns.
-                    let different_field = !indexes_field(idx, target.field_id);
-                    idx.name == candidate
-                        && (different_field
-                            || !index_matches_type(idx, self.index_type, self.params))
-                }) {
-                    candidate = format!("{base_name}_{counter}");
-                    counter += 1;
-                }
-                candidate
-            };
+            let index_name = resolve_index_name_for_field(
+                &indices,
+                target.field_id,
+                &target.default_name_prefix,
+                self.name.as_deref(),
+                self.index_type,
+                self.params,
+            )?;
             let existing_named_indices = indices
                 .iter()
                 .filter(|idx| idx.name == index_name)
                 .collect::<Vec<_>>();
-            if existing_named_indices.iter().any(|idx| {
-                // Same rule as above: the query inputs decide identity, not the
-                // full `fields` vector.
-                !indexes_field(idx, target.field_id)
-            }) {
-                return Err(Error::index(format!(
-                    "Index name '{index_name}' already exists with different fields, \
-                    please specify a different name"
-                )));
-            }
             if !existing_named_indices.is_empty() && !self.replace {
                 return Err(Error::index(format!(
                     "Index name '{index_name}' already exists, \

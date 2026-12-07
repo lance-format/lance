@@ -459,6 +459,11 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    pub(crate) fn with_expected_absent_indices(mut self, index_names: Vec<String>) -> Self {
+        self.inner = self.inner.with_expected_absent_indices(index_names);
+        self
+    }
+
     /// Attach uncommitted storage artifacts to reclaim best-effort if the commit
     /// is confirmed not to have published.
     ///

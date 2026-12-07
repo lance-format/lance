@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use lance_core::utils::address::RowAddress;
 use lance_core::{Error, Result};
 
 use super::action::{
@@ -20,7 +21,8 @@ use crate::format::{DataFile, Fragment, IndexMetadata, Manifest, ManifestBuildCo
 pub struct StagedChanges {
     working: WorkingManifest,
     steps: Vec<UserStep>,
-    next_local_fragment_id: u32,
+    first_local_fragment_id: u64,
+    next_local_fragment_id: u64,
     requires_original_version: bool,
     write_schema_dirty: bool,
     cached_manifest: Option<(Manifest, Vec<IndexMetadata>)>,
@@ -33,11 +35,13 @@ impl StagedChanges {
         indices: Vec<IndexMetadata>,
         config: &ManifestBuildConfig,
     ) -> Result<Self> {
+        let first_local_fragment_id = base.max_fragment_id().map_or(0, |id| id.saturating_add(1));
         let working = WorkingManifest::at_read_version(base, indices, config)?;
         Ok(Self {
             working,
             steps: Vec::new(),
-            next_local_fragment_id: 0,
+            first_local_fragment_id,
+            next_local_fragment_id: first_local_fragment_id,
             requires_original_version: false,
             write_schema_dirty: false,
             cached_manifest: None,
@@ -60,8 +64,28 @@ impl StagedChanges {
         &self.steps
     }
 
-    pub fn next_local_fragment_id(&self) -> u32 {
+    pub fn first_local_fragment_id(&self) -> u64 {
+        self.first_local_fragment_id
+    }
+
+    pub fn next_local_fragment_id(&self) -> u64 {
         self.next_local_fragment_id
+    }
+
+    /// Map each staged local fragment's materialized snapshot id back to its local token.
+    pub fn local_fragment_ids(&self) -> Result<HashMap<u64, u32>> {
+        let count = (self.next_local_fragment_id - self.first_local_fragment_id) as usize;
+        let mut ids = HashMap::with_capacity(count);
+        for local_id in self.first_local_fragment_id..self.next_local_fragment_id {
+            let local_id = u32::try_from(local_id).map_err(|_| {
+                Error::invalid_input(format!(
+                    "Staged local fragment id {local_id} does not fit in u32"
+                ))
+            })?;
+            let snapshot_id = self.working.resolve_local_fragment(local_id)?;
+            ids.insert(snapshot_id, local_id);
+        }
+        Ok(ids)
     }
 
     pub fn requires_original_version(&self) -> bool {
@@ -99,11 +123,7 @@ impl StagedChanges {
             if let Action::AddFragment(add) = action
                 && let Some(token) = add.parts().id.local()
             {
-                let candidate = token.checked_add(1).ok_or_else(|| {
-                    Error::invalid_input(format!(
-                        "Staged step local fragment token {token} overflows u32"
-                    ))
-                })?;
+                let candidate = u64::from(token) + 1;
                 next_local_id = next_local_id.max(candidate);
             }
         }
@@ -123,11 +143,16 @@ impl StagedChanges {
             return Ok(Vec::new());
         }
         let start = self.next_local_fragment_id;
-        let _ = allocate_local_fragment_id(start, fragments.len())?;
+        let _ = start.checked_add(fragments.len() as u64).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "Staged append already holds fragment ids through {start} and this step adds {} fragments",
+                fragments.len()
+            ))
+        })?;
         let mut refs = Vec::with_capacity(fragments.len());
         let mut actions = Vec::new();
         for (offset, fragment) in fragments.into_iter().enumerate() {
-            let frag_ref = Ref::Local(start + offset as u32);
+            let frag_ref = Ref::Local(local_fragment_id(start, offset)?);
             refs.push(frag_ref);
             actions.extend(actions_for_new_fragment(frag_ref, fragment)?);
         }
@@ -158,17 +183,16 @@ impl StagedChanges {
     }
 }
 
-fn allocate_local_fragment_id(start: u32, added_fragments: usize) -> Result<u32> {
-    let added = u32::try_from(added_fragments).map_err(|_| {
-        Error::invalid_input(format!(
-            "Staged step adds {added_fragments} fragments, which does not fit in a local fragment id"
-        ))
-    })?;
-    start.checked_add(added).ok_or_else(|| {
-        Error::invalid_input(format!(
-            "Staged changes already hold {start} local fragment ids and this step adds {added_fragments}"
-        ))
-    })
+fn local_fragment_id(start: u64, offset: usize) -> Result<u32> {
+    start
+        .checked_add(offset as u64)
+        .and_then(|id| u32::try_from(id).ok())
+        .filter(|&id| id != RowAddress::TOMBSTONE_FRAG)
+        .ok_or_else(|| {
+            Error::invalid_input(format!(
+                "Staged append fragment id starting at {start} plus offset {offset} does not fit in a local fragment id"
+            ))
+        })
 }
 
 /// Lower one newly written fragment into [`AddFragment`] and [`AddDataFile`]
@@ -349,8 +373,9 @@ mod tests {
                 ConcreteFileVersion::V2_1,
             )])
             .unwrap();
-        assert_eq!(refs1, vec![Ref::Local(0)]);
-        assert_eq!(changes.next_local_fragment_id(), 1);
+        assert_eq!(refs1, vec![Ref::Local(1)]);
+        assert_eq!(changes.first_local_fragment_id(), 1);
+        assert_eq!(changes.next_local_fragment_id(), 2);
         assert!(!changes.requires_original_version());
         assert!(!changes.write_schema_dirty());
 
@@ -372,8 +397,8 @@ mod tests {
                 ConcreteFileVersion::V2_1,
             )])
             .unwrap();
-        assert_eq!(refs2, vec![Ref::Local(1)]);
-        assert_eq!(changes.next_local_fragment_id(), 2);
+        assert_eq!(refs2, vec![Ref::Local(2)]);
+        assert_eq!(changes.next_local_fragment_id(), 3);
 
         let (final_manifest, final_indices) = changes.built_manifest().unwrap();
         assert_eq!(final_manifest.fragments.len(), 3);
@@ -476,7 +501,7 @@ mod tests {
         let err = changes.stage_appended_fragments(vec![bad]).unwrap_err();
         assert!(matches!(err, Error::NotSupported { .. }), "{err}");
         assert!(changes.is_empty());
-        assert_eq!(changes.next_local_fragment_id(), 0);
+        assert_eq!(changes.next_local_fragment_id(), 1);
     }
 
     #[test]
