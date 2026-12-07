@@ -22,6 +22,26 @@
 # Keep this in step with the Lance Maintainer & PMC announcement graphics.
 
 # ---- PMC
+bubblecal:
+  chibi: cards/bubblecal.jpg
+calvinqi:
+  chibi: cards/calvinqi.jpg
+changhiskhan:
+  chibi: cards/changhiskhan.jpg
+chebbychefneq:
+  chibi: cards/chebbychefneq.jpg
+dennyglee:
+  chibi: cards/dennyglee.jpg
+dowjones226:
+  chibi: cards/dowjones226.jpg
+eddyxu:
+  chibi: cards/eddyxu.jpg
+ethanrosenthal:
+  chibi: cards/ethanrosenthal.jpg
+jackye1995:
+  chibi: cards/jackye1995.jpg
+kafonek:
+  chibi: cards/kafonek.jpg
 luciferyang:
   name: Jie Yang
   company: Baidu AI Cloud Group
@@ -36,9 +56,27 @@ majin1102:
   logo: cards/volcano-engine.svg
   chibi: cards/majin1102.jpg
   card: cards/majin1102-card.png
+onigiriisabunny:
+  chibi: cards/onigiriisabunny.jpg
+pablete:
+  chibi: cards/pablete.jpg
+prrao87:
+  chibi: cards/prrao87.jpg
+saintbacchus:
+  chibi: cards/saintbacchus.jpg
+timsaucer:
+  chibi: cards/timsaucer.jpg
+westonpace:
+  chibi: cards/westonpace.jpg
+wjones127:
+  chibi: cards/wjones127.jpg
 wkalt:
   chibi: cards/wkalt.jpg
   card: cards/wkalt-card.png
+xuanwo:
+  chibi: cards/xuanwo.jpg
+yanghua:
+  chibi: cards/yanghua.jpg
 zhangyue19921010:
   name: Yue Zhang
   company: ByteDance Volcano Engine
