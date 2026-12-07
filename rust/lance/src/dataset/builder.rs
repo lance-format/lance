@@ -75,7 +75,7 @@ impl DatasetBuilder {
     /// # Example
     /// ```ignore
     /// use lance_namespace_impls::ConnectBuilder;
-    /// use lance::dataset::DatasetBuilder;
+    /// use lance::dataset::builder::DatasetBuilder;
     ///
     /// // Connect to a REST namespace
     /// let namespace_client = ConnectBuilder::new("rest")

@@ -176,6 +176,10 @@ impl VariablePerValueDecompressor for FixedWidthGeneralPerValueDecompressor {
             ))),
         }
     }
+
+    fn estimated_size_bytes(&self) -> usize {
+        std::mem::size_of::<Self>().saturating_add(self.child.estimated_size_bytes())
+    }
 }
 
 /// General-purpose compressor that wraps one payload-bearing block codec.
@@ -409,6 +413,34 @@ impl MiniBlockDecompressor for GeneralMiniBlockDecompressor {
     fn decoded_size_bytes(&self, num_values: u64) -> Option<u64> {
         self.inner.decoded_size_bytes(num_values)
     }
+
+    fn estimated_size_bytes(&self) -> usize {
+        std::mem::size_of::<Self>().saturating_add(self.inner.estimated_size_bytes())
+    }
+
+    fn decoded_bytes_from_chunk(
+        &self,
+        chunk_buffers: &[LanceBuffer],
+        offset_in_chunk: u64,
+        num_rows: u64,
+    ) -> Option<u64> {
+        if chunk_buffers.len() != self.num_buffers() || chunk_buffers.is_empty() {
+            return None;
+        }
+        let decompressor = GeneralBufferCompressor::get_compressor(self.compression).ok()?;
+        // Raw Zstd streams can contain multiple frames; a single frame's content
+        // size does not bound the stream. Only use a bounded length-prefixed frame.
+        let first_size = decompressor.exact_decompressed_size_of_value(&chunk_buffers[0])?;
+        let mut buffer_sizes = Vec::with_capacity(chunk_buffers.len());
+        buffer_sizes.push(first_size);
+        for buffer in &chunk_buffers[1..] {
+            buffer_sizes.push(u64::try_from(buffer.len()).ok()?);
+        }
+        // General only compresses the first buffer. The inner codec must account
+        // for its own layout and expansion before these lengths become a bound.
+        self.inner
+            .decoded_bytes_from_buffer_sizes(&buffer_sizes, offset_in_chunk, num_rows)
+    }
 }
 
 #[cfg(test)]
@@ -416,17 +448,200 @@ mod tests {
     use super::*;
     use crate::compression::{DecompressionStrategy, DefaultDecompressionStrategy};
     use crate::data::{BlockInfo, FixedWidthDataBlock};
+    use crate::encodings::physical::binary::{BinaryMiniBlockDecompressor, BinaryMiniBlockEncoder};
     use crate::encodings::physical::block::CompressionScheme;
+    use crate::encodings::physical::fsst::FsstMiniBlockDecompressor;
     use crate::encodings::physical::rle::RleEncoder;
     use crate::encodings::physical::value::ValueEncoder;
     use crate::format::metadata;
     use crate::format::metadata::compressive_encoding::Compression;
-    use arrow_array::{FixedSizeListArray, Float64Array, Int32Array};
+    use arrow_array::{
+        ArrayRef, FixedSizeListArray, Float64Array, Int32Array, LargeStringArray, StringArray,
+    };
     use arrow_schema::{DataType, Field};
     use std::sync::Arc;
 
     fn miniblock_context() -> MiniBlockCompressionContext {
         MiniBlockCompressionContext::new(0, true, true)
+    }
+
+    #[rstest::rstest]
+    fn test_general_miniblock_binary_estimates(
+        #[values(CompressionScheme::Lz4, CompressionScheme::Zstd)] scheme: CompressionScheme,
+        #[values(32, 64)] bits_per_offset: u8,
+    ) {
+        let values = (0..32)
+            .map(|row| format!("row {row}: {}", "abc".repeat(row * 7)))
+            .collect::<Vec<_>>();
+        let expected: ArrayRef = if bits_per_offset == 32 {
+            Arc::new(StringArray::from(values))
+        } else {
+            Arc::new(LargeStringArray::from(values))
+        };
+        let compression = CompressionConfig::new(scheme, None);
+        let compressor = GeneralMiniBlockCompressor::new(
+            Box::new(BinaryMiniBlockEncoder::new(Some(2048))),
+            compression,
+        );
+        let (encoded, encoding) = compressor
+            .compress(
+                miniblock_context(),
+                DataBlock::from_arrays(std::slice::from_ref(&expected), expected.len() as u64),
+            )
+            .unwrap();
+        assert!(matches!(
+            encoding.compression,
+            Some(Compression::General(_))
+        ));
+        assert!(encoded.chunks.len() > 1);
+        let strategy = DefaultDecompressionStrategy::default();
+        let decoder = strategy
+            .create_miniblock_decompressor(&encoding, &strategy)
+            .unwrap();
+        let frame = GeneralBufferCompressor::get_compressor(compression).unwrap();
+        let mut byte_offset = 0;
+        let mut row_offset = 0;
+        for chunk in &encoded.chunks {
+            let num_rows = if chunk.log_num_values == 0 {
+                encoded.num_values - row_offset
+            } else {
+                1_u64 << chunk.log_num_values
+            };
+            let size = chunk.buffer_sizes[0] as usize;
+            let data = encoded.data[0].slice_with_length(byte_offset, size);
+            let bound = frame.exact_decompressed_size_of_value(&data).unwrap();
+            for range in [0..0, 0..1, num_rows / 2..num_rows, 0..num_rows] {
+                let planned = decoder
+                    .decoded_bytes_from_chunk(
+                        std::slice::from_ref(&data),
+                        range.start,
+                        range.end - range.start,
+                    )
+                    .unwrap();
+                assert_eq!(planned, bound);
+                let decoded = decoder
+                    .decompress_range(vec![data.clone()], num_rows, range.clone())
+                    .unwrap();
+                assert!(planned >= decoded.data_size());
+                assert_eq!(
+                    decoded
+                        .into_arrow(expected.data_type().clone(), true)
+                        .unwrap(),
+                    expected
+                        .slice(
+                            (row_offset + range.start) as usize,
+                            (range.end - range.start) as usize,
+                        )
+                        .to_data()
+                );
+            }
+            byte_offset += size;
+            row_offset += num_rows;
+        }
+        assert_eq!(row_offset, expected.len() as u64);
+    }
+
+    #[rstest::rstest]
+    #[case::valid(16, 0, 1, Some(16))]
+    #[case::empty_selection(16, 1, 0, Some(16))]
+    #[case::unaligned(15, 0, 1, None)]
+    #[case::missing_offsets(4, 0, 1, None)]
+    #[case::range_overflow(16, u64::MAX, 1, None)]
+    #[case::offset_count_overflow(16, 0, u64::MAX, None)]
+    #[case::offset_bytes_overflow(16, 0, u64::MAX / 4, None)]
+    fn test_general_miniblock_estimate_from_header(
+        #[case] size: u32,
+        #[case] offset: u64,
+        #[case] num_rows: u64,
+        #[case] expected: Option<u64>,
+        #[values(CompressionScheme::Lz4, CompressionScheme::Zstd)] scheme: CompressionScheme,
+        #[values(32, 64)] bits_per_offset: u8,
+        #[values(false, true)] is_fsst_encoded: bool,
+    ) {
+        let inner: Box<dyn MiniBlockDecompressor> =
+            Box::new(BinaryMiniBlockDecompressor::new(bits_per_offset).unwrap());
+        let inner = if is_fsst_encoded {
+            Box::new(FsstMiniBlockDecompressor::new(
+                &metadata::Fsst::default(),
+                inner,
+            )) as Box<dyn MiniBlockDecompressor>
+        } else {
+            inner
+        };
+        let decoder =
+            GeneralMiniBlockDecompressor::new(inner, CompressionConfig::new(scheme, None));
+        let expected = expected.map(|bound| if is_fsst_encoded { bound * 8 } else { bound });
+        // A header with no compressed body proves that planning does not decode values.
+        let header = LanceBuffer::from(match scheme {
+            CompressionScheme::Lz4 => size.to_le_bytes().to_vec(),
+            CompressionScheme::Zstd => u64::from(size).to_le_bytes().to_vec(),
+            _ => unreachable!(),
+        });
+        assert_eq!(
+            decoder.decoded_bytes_from_chunk(std::slice::from_ref(&header), offset, num_rows),
+            expected
+        );
+        assert_eq!(
+            decoder.decoded_bytes_from_chunk(&[], offset, num_rows),
+            None
+        );
+        assert_eq!(
+            decoder.decoded_bytes_from_chunk(&[header.clone(), header.clone()], offset, num_rows),
+            None
+        );
+        for len in 0..header.len() {
+            assert_eq!(
+                decoder.decoded_bytes_from_chunk(
+                    &[header.slice_with_length(0, len)],
+                    offset,
+                    num_rows,
+                ),
+                None
+            );
+        }
+    }
+
+    #[rstest::rstest]
+    fn test_general_miniblock_estimate_requires_inner_bound(
+        #[values(CompressionScheme::Lz4, CompressionScheme::Zstd)] scheme: CompressionScheme,
+        #[values(1, 2)] num_buffers: usize,
+    ) {
+        #[derive(Debug)]
+        struct ExpandingDecoder(usize);
+
+        impl MiniBlockDecompressor for ExpandingDecoder {
+            fn num_buffers(&self) -> usize {
+                self.0
+            }
+
+            fn decompress(&self, _data: Vec<LanceBuffer>, _num_values: u64) -> Result<DataBlock> {
+                panic!("planning must not decompress values")
+            }
+        }
+
+        let compression = CompressionConfig::new(scheme, None);
+        let mut compressed = Vec::new();
+        GeneralBufferCompressor::get_compressor(compression)
+            .unwrap()
+            .compress(&[0; 16], &mut compressed)
+            .unwrap();
+        let mut buffers = vec![LanceBuffer::from(compressed)];
+        buffers.extend((1..num_buffers).map(|_| LanceBuffer::from(vec![0; 16])));
+        let decoder =
+            GeneralMiniBlockDecompressor::new(Box::new(ExpandingDecoder(num_buffers)), compression);
+        assert_eq!(decoder.decoded_bytes_from_chunk(&buffers, 0, 1), None);
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn test_general_miniblock_estimate_declines_raw_zstd_stream() {
+        let decoder = GeneralMiniBlockDecompressor::new(
+            Box::new(BinaryMiniBlockDecompressor::new(32).unwrap()),
+            CompressionConfig::new(CompressionScheme::Zstd, None),
+        );
+        let frame = zstd::bulk::compress(&[0; 16], 1).unwrap();
+        let stream = LanceBuffer::from([frame.as_slice(), frame.as_slice()].concat());
+        assert_eq!(decoder.decoded_bytes_from_chunk(&[stream], 0, 1), None);
     }
 
     #[rstest::rstest]

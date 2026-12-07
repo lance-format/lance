@@ -549,7 +549,12 @@ async fn prepare_column_leaves(
     for (leaf_ordinal, leaf) in leaf_queries {
         let effective_params = leaf.effective_params(params);
         let tokens = tokenize_leaf(first_index, leaf, &effective_params)?;
-        let final_tokens = Arc::new(final_query_tokens(indices, &tokens, &effective_params)?);
+        let final_tokens = Arc::new(final_query_tokens(
+            indices,
+            &tokens,
+            &effective_params,
+            leaf.operator(),
+        )?);
         for token in final_tokens.as_ref() {
             if seen_terms.insert(token.clone()) {
                 union_terms.push(token.clone());
@@ -1229,14 +1234,14 @@ fn score_cross_column_sources(
             else {
                 continue;
             };
-            let local_scorer: BoxScorer<'_> = Box::new(WandCursor::new(
+            let local_scorer: BoxScorer<'_> = super::compound::build_leaf_scorer(
                 leaf.operator,
                 leaf.postings,
                 &wand_documents[source_ordinal],
                 leaf.scorer,
                 leaf.params.as_ref(),
                 metrics.as_ref(),
-            ));
+            );
             let cost = local_scorer.cost();
             local_scorers.push((
                 leaf.leaf_ordinal,

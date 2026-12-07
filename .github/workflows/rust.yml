@@ -12,6 +12,7 @@ on:
       - rust/**
       - protos/**
       - .github/workflows/rust.yml
+      - ci/install_mold.sh
       - rust-toolchain.toml
       - Cargo.toml
       - Cargo.lock
@@ -221,7 +222,8 @@ jobs:
       FIXTURE: rust/lance/tests/arrow_ordering.rs
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - uses: rui314/setup-mold@725a8794d15fc7563f59595bd9556495c0564878 # v1
+      - name: Install mold
+        run: bash ci/install_mold.sh
       - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
       - name: Install protoc
         uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5 # protoc
@@ -278,13 +280,16 @@ jobs:
       CXX: clang++
       # Treat warnings as errors to catch issues early
       RUSTFLAGS: "-D warnings"
+      # Hosted runners support io_uring, so its tests must run, not skip.
+      LANCE_TEST_REQUIRE_IO_URING: "1"
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - name: Setup rust toolchain
         run: |
           rustup toolchain install stable
           rustup default stable
-      - uses: rui314/setup-mold@725a8794d15fc7563f59595bd9556495c0564878 # v1
+      - name: Install mold
+        run: bash ci/install_mold.sh
       - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
       - name: Install protoc
         uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5 # protoc
@@ -331,13 +336,17 @@ jobs:
   linux-arm:
     runs-on: ubuntu-24.04-arm64-8x
     timeout-minutes: 75
+    env:
+      # Hosted runners support io_uring, so its tests must run, not skip.
+      LANCE_TEST_REQUIRE_IO_URING: "1"
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - name: Setup rust toolchain
         run: |
           rustup toolchain install stable
           rustup default stable
-      - uses: rui314/setup-mold@725a8794d15fc7563f59595bd9556495c0564878 # v1
+      - name: Install mold
+        run: bash ci/install_mold.sh
       - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
       - name: Install protoc
         uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5 # protoc
@@ -551,7 +560,7 @@ jobs:
     runs-on: ubuntu-24.04
     strategy:
       matrix:
-        msrv: ["1.95.0"] # This should match up with rust-version in Cargo.toml
+        msrv: ["1.98.0"] # This should match up with rust-version in Cargo.toml
     env:
       # Need up-to-date compilers for kernels
       CC: clang

@@ -573,7 +573,7 @@ impl StorageTarget {
             .open(path)
             .await
             .unwrap_or_else(|error| panic!("failed to open {} object {path}: {error}", self.kind))
-            .get_range(0..encoded_len)
+            .get_range_u64(0..encoded_len as u64)
             .await
             .unwrap_or_else(|error| panic!("failed to read {} object {path}: {error}", self.kind));
         let content = InlineContent::decode(data).unwrap_or_else(|error| {

@@ -19,7 +19,7 @@ use lance_file::writer::FileWriterOptions;
 use lance_table::feature_flags::frag_reuse_with_stable_row_ids_enabled;
 use lance_table::format::overlay::TOMBSTONE_FIELD_ID;
 use lance_table::format::{
-    Fragment, IndexMetadata, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID,
+    BasePath, Fragment, IndexMetadata, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID,
     ROW_LAST_UPDATED_AT_VERSION_FIELD_ID,
 };
 use lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
@@ -34,6 +34,7 @@ use crate::commit::index::{index_usability, open_v0_frag_reuse_index};
 use crate::commit::load_all_indices;
 use crate::frag_reuse::validate_stable_row_id_recording_format;
 use crate::fragment::validate_write_version;
+use crate::write::PRIMARY_BASE_ID;
 use crate::write::dictionary_budget::DictionaryValueBudget;
 use crate::{FileFragment, FragReadConfig, Table, WriteParams};
 
@@ -182,8 +183,11 @@ pub struct CompactionOptions {
     /// `LANCE_DEFAULT_BATCH_SIZE`) will be used.
     pub batch_size: Option<usize>,
     /// The number of bytes to allow to queue up in the I/O buffer when scanning
-    /// the input fragments.  If not specified then the default (see
-    /// `LANCE_DEFAULT_IO_BUFFER_SIZE`) will be used.
+    /// the input fragments.  Column repacks read with it too; binary-copy
+    /// rewrites do not (see `binary_copy_read_batch_bytes`).  If unset, reads
+    /// choose a default based on the object store and
+    /// `LANCE_DEFAULT_IO_BUFFER_SIZE` can override that default.  Only used
+    /// when reading v2 files.
     ///
     /// Increasing this can avoid a deadlock that occurs when a single batch of
     /// data is larger than the I/O buffer size.
@@ -695,6 +699,18 @@ pub struct CompactionPlan {
     pub options: CompactionOptions,
 }
 
+/// A grouped compaction plan with an optional registered output base for each task.
+///
+/// Build it with [`DefaultCompactionPlanner::plan_groups_with_output_bases_and_hooks`].
+/// The plan uses its own JSON representation so an ordinary [`CompactionPlan`]
+/// reader cannot lose the output destinations during deserialization.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CompactionPlanWithOutputBases {
+    pub(super) tasks_with_output_bases: Vec<(TaskData, Option<u32>)>,
+    pub(super) read_version: u64,
+    pub(super) options: CompactionOptions,
+}
+
 /// A source limit that stopped admission of further tasks.
 ///
 /// Several limits can apply to the same task. See
@@ -788,6 +804,19 @@ impl SourceBudgetSummary {
 pub struct CompactionPlanningResult {
     /// The tasks admitted under the configured source-budget mode.
     pub plan: CompactionPlan,
+    /// Admitted work and the first task that could not fit.
+    pub source_budget: SourceBudgetSummary,
+}
+
+/// A grouped plan with output bases and its source-budget admission outcome.
+///
+/// See [`DefaultCompactionPlanner::plan_groups_with_output_bases_and_hooks`]
+/// for an example of planning and inspecting the result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct CompactionPlanningResultWithOutputBases {
+    /// The admitted tasks and their output destinations.
+    pub plan: CompactionPlanWithOutputBases,
     /// Admitted work and the first task that could not fit.
     pub source_budget: SourceBudgetSummary,
 }
@@ -1096,6 +1125,79 @@ impl DefaultCompactionPlanner {
     ) -> Result<CompactionPlanningResult> {
         self.plan_groups_with_budget_and_hooks(dataset, groups, &CompactionHooks::default())
             .await
+    }
+
+    /// Plan explicit groups with optional registered output base IDs and index bindings.
+    ///
+    /// Each `Some(base_id)` names a registered non-primary base for that group's
+    /// V2 rewrite outputs. `None` writes to the primary base. Targeted rewrites
+    /// re-encode data, including in `TryBinaryCopy` mode. They require a schema
+    /// without Blob v2 columns and a mode other than `ForceBinaryCopy`.
+    ///
+    /// The result uses the same grouping and source-budget rules as
+    /// [`Self::plan_groups_with_budget_and_hooks`].
+    ///
+    /// ```
+    /// # use lance_core::Result;
+    /// # use lance_table_runtime::Table;
+    /// # use lance_table_runtime::optimize::{CompactionGroup, CompactionHooks, CompactionOptions, DefaultCompactionPlanner};
+    /// # async fn plan(dataset: &Table, group: CompactionGroup, base_id: u32) -> Result<()> {
+    /// let planner = DefaultCompactionPlanner::new(CompactionOptions::default())?;
+    /// let result = planner.plan_groups_with_output_bases_and_hooks(
+    ///     dataset, vec![(group, Some(base_id))], &CompactionHooks::default(),
+    /// ).await?;
+    /// let plan = result.plan;
+    /// # let _ = plan;
+    /// # Ok(()) }
+    /// ```
+    pub async fn plan_groups_with_output_bases_and_hooks(
+        &self,
+        dataset: &Table,
+        groups: Vec<(CompactionGroup, Option<u32>)>,
+        hooks: &CompactionHooks<'_>,
+    ) -> Result<CompactionPlanningResultWithOutputBases> {
+        let mut output_bases = HashMap::new();
+        let mut fragment_groups = Vec::with_capacity(groups.len());
+        for (group, output_base_id) in groups {
+            if let Some(base_id) = output_base_id {
+                validate_rewrite_output_base(dataset, &self.options, base_id)?;
+                output_bases.extend(
+                    group
+                        .fragments
+                        .iter()
+                        .map(|fragment| (fragment.id, base_id)),
+                );
+            }
+            fragment_groups.push(group);
+        }
+        let result = self
+            .plan_groups_with_budget_and_hooks(dataset, fragment_groups, hooks)
+            .await?;
+        let CompactionPlan {
+            tasks,
+            read_version,
+            options,
+        } = result.plan;
+        // The planner checks disjoint groups and only places fragments from one
+        // group in a task, even when it splits a group or applies source budgets.
+        let tasks_with_output_bases = tasks
+            .into_iter()
+            .map(|task| {
+                let output_base_id = task
+                    .fragments
+                    .first()
+                    .and_then(|fragment| output_bases.get(&fragment.id).copied());
+                (task, output_base_id)
+            })
+            .collect();
+        Ok(CompactionPlanningResultWithOutputBases {
+            plan: CompactionPlanWithOutputBases {
+                tasks_with_output_bases,
+                read_version,
+                options,
+            },
+            source_budget: result.source_budget,
+        })
     }
 
     /// Plan explicit groups using the caller's index bindings.
@@ -1511,6 +1613,46 @@ impl CompactionPlanner for DefaultCompactionPlanner {
     async fn plan(&self, dataset: &Table) -> Result<CompactionPlan> {
         Ok(self.plan_with_budget(dataset).await?.plan)
     }
+}
+
+pub(super) fn validate_rewrite_output_base<'a>(
+    dataset: &'a Table,
+    options: &CompactionOptions,
+    base_id: u32,
+) -> Result<&'a BasePath> {
+    let base = dataset
+        .manifest
+        .base_paths
+        .get(&base_id)
+        .filter(|_| base_id != PRIMARY_BASE_ID)
+        .ok_or_else(|| {
+            Error::invalid_input(format!(
+                "compaction output base ID {base_id} must be registered"
+            ))
+        })?;
+    if matches!(options.compaction_mode(), CompactionMode::ForceBinaryCopy) {
+        return Err(Error::not_supported_source(
+            format!("compaction output base ID {base_id} is incompatible with ForceBinaryCopy")
+                .into(),
+        ));
+    }
+    if options.write_version(dataset) == ConcreteFileVersion::V1 {
+        return Err(Error::not_supported_source(
+            format!("compaction output base ID {base_id} requires a V2 output file version").into(),
+        ));
+    }
+    // Compaction prepares Blob v2 references for primary storage. Moving the
+    // resulting descriptors to another base can change implicit payload paths.
+    if dataset
+        .schema()
+        .fields_pre_order()
+        .any(|field| field.is_blob_v2())
+    {
+        return Err(Error::not_supported_source(
+            format!("compaction output base ID {base_id} does not support Blob v2 columns").into(),
+        ));
+    }
+    Ok(base)
 }
 
 impl DefaultCompactionPlanner {
@@ -2481,12 +2623,9 @@ async fn unremappable_index_coverage(
     hooks: &CompactionHooks<'_>,
     no_remapper_factory: bool,
 ) -> Result<Vec<(String, RoaringBitmap)>> {
-    // Lance preserves or withdraws stable-row-ID coverage using manifest
-    // metadata. A standalone caller without an index binding holds those
-    // fragments back, since it cannot determine whether coverage can follow.
-    if dataset.manifest.uses_stable_row_ids() && hooks.index.is_some() && !no_remapper_factory {
-        return Ok(Vec::new());
-    }
+    // Stable row IDs do not make an unreadable index safe to rewrite: its
+    // entries may be physical row addresses. Preserve its covered fragments
+    // instead of letting manifest maintenance strip the index's coverage.
     let is_usable = index_usability(hooks.commit_index.as_deref());
     let indices = load_all_indices(dataset, hooks.commit_index.as_deref()).await?;
     let mut coverage = Vec::new();
@@ -2529,8 +2668,8 @@ pub(super) async fn reject_unremappable_rewrite(
                 "compaction would rewrite fragment(s) {:?}, which index {:?} covers. This build \
                  has no reader for that index, so it cannot be remapped onto the rewritten \
                  fragments and the commit would leave it addressing rows that no longer exist. \
-                 Plan with DefaultCompactionPlanner, which holds those fragments back, set \
-                 defer_index_remap, or compact from a build that can read the index.",
+                 Plan with DefaultCompactionPlanner, which holds those fragments back, \
+                 or compact from a build that can read the index.",
                 blocked.iter().collect::<Vec<_>>(),
                 name,
             )));

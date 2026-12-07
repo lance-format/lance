@@ -273,6 +273,7 @@ pub struct BlobFile {
     pub(super) size: u64,
     kind: BlobKind,
     uri: Option<String>,
+    base_id: Option<u32>,
 }
 
 impl BlobFile {
@@ -292,8 +293,14 @@ impl BlobFile {
             size,
             kind,
             uri,
+            base_id: None,
             state: Arc::new(Mutex::new(BlobFileState::new())),
         }
+    }
+
+    pub(super) fn with_base_id(mut self, base_id: Option<u32>) -> Self {
+        self.base_id = base_id;
+        self
     }
 
     /// Create an inline blob reader backed by a data file.
@@ -408,6 +415,7 @@ impl BlobFile {
             size: self.size,
             kind: self.kind,
             uri: self.uri.clone(),
+            base_id: self.base_id,
         }
     }
 
@@ -504,7 +512,12 @@ impl BlobFile {
                     *prefetch = None;
                     return Ok(Bytes::new());
                 }
-                let remaining = (self.size - *cursor) as usize;
+                let remaining = self.size - *cursor;
+                let remaining = isize::try_from(remaining).map_err(|_| {
+                    Error::invalid_input(format!(
+                        "blob read of {remaining} bytes exceeds the maximum buffer size"
+                    ))
+                })? as usize;
                 let held = prefetch
                     .as_ref()
                     .and_then(|w| w.slice_from(*cursor, remaining));
@@ -557,8 +570,8 @@ impl BlobFile {
                 if *cursor >= self.size || len == 0 {
                     return Ok(Bytes::new());
                 }
-                let remaining = (self.size - *cursor) as usize;
-                let read_len = len.min(remaining);
+                let remaining = self.size - *cursor;
+                let read_len = remaining.min(len as u64) as usize;
                 let prefix = prefetch
                     .as_ref()
                     .and_then(|p| p.slice_from(*cursor, read_len));
@@ -570,11 +583,11 @@ impl BlobFile {
 
                 let fetch_cursor = *cursor + prefix_len as u64;
                 let still_need = read_len - prefix_len;
-                let remaining = (self.size - fetch_cursor) as usize;
+                let remaining = self.size - fetch_cursor;
                 let fetch_len = if *buffer_size == 0 {
                     still_need
                 } else {
-                    remaining.min((*buffer_size).max(still_need))
+                    remaining.min((*buffer_size).max(still_need) as u64) as usize
                 };
                 let start = self.position.checked_add(fetch_cursor).ok_or_else(|| {
                     Error::invalid_input(format!(
@@ -702,6 +715,24 @@ impl BlobFile {
         self.kind
     }
 
+    /// The registered storage base used to locate this blob within its dataset.
+    ///
+    /// Inline and sidecar blobs inherit the data file's base. Managed blobs use
+    /// their explicit base when present and otherwise inherit the data file's base.
+    /// External blobs with a relative URI use the base named by their descriptor.
+    /// Returns `None` for the default dataset location, an absolute External URI,
+    /// or a handle constructed directly from an object store and path.
+    ///
+    /// ```
+    /// # use lance_table_runtime::{Table, blob::BlobFile};
+    /// # fn example(table: &Table, file: &BlobFile) {
+    /// let base = file.base_id().and_then(|id| table.base_paths().get(&id));
+    /// # }
+    /// ```
+    pub fn base_id(&self) -> Option<u32> {
+        self.base_id
+    }
+
     pub fn uri(&self) -> Option<&str> {
         self.uri.as_deref()
     }
@@ -720,7 +751,7 @@ impl BlobPrefetch {
         if cursor < self.start {
             return None;
         }
-        let offset = (cursor - self.start) as usize;
+        let offset = usize::try_from(cursor - self.start).ok()?;
         if offset >= self.bytes.len() {
             return None;
         }
@@ -797,6 +828,16 @@ mod tests {
         assert!(blob.read().await.unwrap().is_empty());
         assert!(blob.read_up_to(1).await.unwrap().is_empty());
         assert_eq!(blob.tell().await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn blob_cursor_reads_one_byte_with_4gib_remaining() {
+        let (store, _) = recording_range_store(Bytes::from_static(b"xyz"));
+        let blob = BlobFile::new_packed(store, Path::from("blob"), 0, 1u64 << 32);
+        blob.set_buffer_size(2).await.unwrap();
+        assert_eq!(blob.read_up_to(1).await.unwrap().as_ref(), b"x");
+        assert_eq!(blob.tell().await.unwrap(), 1);
+        assert_eq!(blob.read_up_to(1).await.unwrap().as_ref(), b"y");
     }
 
     #[tokio::test]

@@ -38,6 +38,19 @@ pub const VALUE_COLUMN_NAME: &str = "value";
 pub trait TrainingRequest: std::any::Any + Send + Sync {
     fn as_any(&self) -> &dyn std::any::Any;
     fn criteria(&self) -> &TrainingCriteria;
+
+    /// Tell the request whether the dataset it will train over uses stable
+    /// row ids.
+    ///
+    /// Every builtin type now trains on physical row addresses regardless, so
+    /// most plugins ignore this. It matters only where the *stored layout*
+    /// differs between the two cases -- an FTS segment names its document
+    /// identity column `_rowaddr` when it keeps its row-address-domain
+    /// version, and `_rowid` when it will be relabelled to a legacy version
+    /// for older readers, which only happens without stable row ids.
+    ///
+    /// Called before training; the default does nothing.
+    fn set_stable_row_ids(&mut self, _stable_row_ids: bool) {}
 }
 
 /// A default training request impl for indexes that don't need any parameters
@@ -228,11 +241,41 @@ pub trait ScalarIndexPlugin: Send + Sync + std::fmt::Debug {
         IndexOrderingCapability::Unordered
     }
 
+    /// Whether this plugin can return fragment candidates without scanning data.
+    fn supports_fragment_pruning(&self) -> bool {
+        false
+    }
+
     /// The version of the index plugin
     ///
     /// We assume that indexes are not forwards compatible.  If an index was written with a
     /// newer version than this, it cannot be read
     fn version(&self) -> u32;
+
+    /// Field IDs this index depends on in addition to its query input columns.
+    ///
+    /// Lance persists these IDs alongside the input columns in the index's
+    /// metadata so ordinary schema changes can invalidate the index without
+    /// loading its plugin. They are dependencies, not additional query inputs:
+    /// for example, an index queried on a list column can depend on selected
+    /// fields inside its element struct.
+    ///
+    /// IDs must be recorded in `index_details` before this method is called.
+    /// Return them in a deterministic order, without duplicates or input-column
+    /// IDs. This method must not access index files. The default declares no
+    /// additional dependencies and preserves existing plugins' input fields.
+    ///
+    /// ```
+    /// # use lance_index::{pbold, scalar::{btree::BTreeIndexPlugin, registry::ScalarIndexPlugin}};
+    /// # fn main() -> lance_core::Result<()> {
+    /// let details = prost_types::Any::from_msg(&pbold::BTreeIndexDetails::default())?;
+    /// assert!(BTreeIndexPlugin.additional_field_ids(&details)?.is_empty());
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn additional_field_ids(&self, _index_details: &prost_types::Any) -> Result<Vec<i32>> {
+        Ok(Vec::new())
+    }
 
     /// Whether Lance may maintain this index through `optimize_indices`.
     ///
@@ -271,6 +314,14 @@ pub trait ScalarIndexPlugin: Send + Sync + std::fmt::Debug {
         _index_details: &prost_types::Any,
         _index_version: u32,
     ) -> Option<QueryDomain> {
+        None
+    }
+
+    /// Whether the persisted format can supply a missing query domain.
+    /// `None` means the plugin does not declare a recovery capability, so
+    /// callers may attempt recovery but cannot infer coverage from metadata.
+    /// A positive declaration does not guarantee that the files are readable.
+    fn query_domain_recovery_support(&self, _index_details: &prost_types::Any) -> Option<bool> {
         None
     }
 
@@ -888,6 +939,21 @@ mod tests {
         InvertedIndex, InvertedIndexParams, METADATA_FILE, TOKEN_SET_FORMAT_KEY, TokenSetFormat,
     };
     use crate::scalar::lance_format::LanceIndexStore;
+
+    #[test]
+    fn test_plugin_defaults_to_no_additional_field_ids() {
+        let registry = IndexPluginRegistry::with_default_plugins();
+        let details =
+            prost_types::Any::from_msg(&crate::pbold::BTreeIndexDetails::default()).unwrap();
+        assert!(
+            registry
+                .get_plugin_by_details(&details)
+                .unwrap()
+                .additional_field_ids(&details)
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     /// Pause the cold caller after publication, allowing a warm caller to rotate
     /// the same entry before the cold caller receives its result.

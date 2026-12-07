@@ -297,6 +297,10 @@ impl IndexBinaryReader for LanceBinaryReader {
 impl CurrentIndexReader {
     /// Row range covered by batch `offset`, clamped to the end of the file.
     fn batch_bounds(&self, offset: u64, batch_size: u64) -> (usize, usize) {
+        // Normalize a zero batch size to one row per batch, matching
+        // `num_batches` and `read_range_stream`; otherwise the advertised
+        // batches would all read back as empty ranges.
+        let batch_size = batch_size.max(1);
         let num_rows = self.0.num_rows();
         let start = (offset * batch_size).min(num_rows);
         let end = (start + batch_size).min(num_rows);
@@ -566,7 +570,8 @@ impl IndexReader for CurrentIndexReader {
     // V2 format has removed the row group concept,
     // so here we assume each batch is with 4096 rows.
     async fn num_batches(&self, batch_size: u64) -> u32 {
-        CurrentFileReader::num_rows(&self.0).div_ceil(batch_size) as u32
+        // Match `read_range_stream`: a zero batch size selects one row per batch.
+        CurrentFileReader::num_rows(&self.0).div_ceil(batch_size.max(1)) as u32
     }
 
     fn num_rows(&self) -> usize {
@@ -599,6 +604,10 @@ impl IndexStore for LanceIndexStore {
             Arc::ptr_eq(&self.object_store, &other.object_store)
                 && self.index_dir == other.index_dir
         })
+    }
+
+    fn readers_may_pin_local_files(&self) -> bool {
+        self.object_store.has_direct_local_paths()
     }
 
     fn io_parallelism(&self) -> usize {
@@ -735,6 +744,17 @@ impl IndexStore for LanceIndexStore {
         new_name: &str,
         dest_store: &dyn IndexStore,
     ) -> Result<IndexFile> {
+        self.copy_index_file_to_with_observer(name, new_name, dest_store, None)
+            .await
+    }
+
+    async fn copy_index_file_to_with_observer(
+        &self,
+        name: &str,
+        new_name: &str,
+        dest_store: &dyn IndexStore,
+        observer: Option<&dyn lance_io::object_store::CopyObserver>,
+    ) -> Result<IndexFile> {
         let path = self.index_file_path(name)?;
 
         match dest_store.as_any().downcast_ref::<Self>() {
@@ -742,7 +762,7 @@ impl IndexStore for LanceIndexStore {
                 let dest_path = dest_store.index_file_path(new_name)?;
                 let result = self
                     .object_store
-                    .copy_bulk(&path, &dest_store.object_store, &dest_path)
+                    .copy_bulk_with_observer(&path, &dest_store.object_store, &dest_path, observer)
                     .await?;
                 Ok(IndexFile {
                     path: new_name.to_string(),
@@ -1095,6 +1115,45 @@ mod tests {
         let fresh_stats = object_store2.io_stats_incremental();
         assert!(fresh_stats.read_iops > 0, "got {:?}", fresh_stats);
         assert_eq!(fresh.num_rows(), 1000);
+    }
+
+    #[tokio::test]
+    async fn test_num_batches_clamps_zero_batch_size() {
+        const FILE_NAME: &str = "pages.lance";
+        let tempdir = TempDir::default();
+        let (_, store) = concrete_test_store(&tempdir);
+        let expected = write_int_index_file(&store, FILE_NAME).await;
+        let reader = store.open_index_file(FILE_NAME).await.unwrap();
+
+        // A zero batch size would divide by zero; it is treated as one row per
+        // batch, matching `read_range_stream`.
+        assert_eq!(reader.num_batches(0).await, 1000);
+        assert_eq!(reader.num_batches(1).await, 1000);
+        assert_eq!(reader.num_batches(1000).await, 1);
+
+        // Every advertised batch reads back the row the stream returns for the
+        // same batch number, so iterating the batches loses no rows.
+        let streamed = reader
+            .clone()
+            .read_record_batch_stream(0, 1)
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(streamed.len(), 1000);
+        let streamed_rows =
+            arrow_select::concat::concat_batches(&Arc::new(reader.schema().into()), &streamed)
+                .unwrap();
+        assert_eq!(streamed_rows, expected);
+
+        for (batch_number, streamed_batch) in streamed.iter().enumerate() {
+            let batch = reader
+                .read_record_batch(batch_number as u64, 0)
+                .await
+                .unwrap();
+            assert_eq!(&batch, streamed_batch);
+        }
     }
 
     #[tokio::test]

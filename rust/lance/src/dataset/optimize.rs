@@ -83,6 +83,7 @@
 //! they can be committed in any order.
 use std::sync::Arc;
 
+use lance_core::memory::{ObservedOperation, OperationScope};
 use lance_core::utils::tracing::{DATASET_COMPACTING_EVENT, TRACE_DATASET_EVENTS};
 use lance_table_runtime::optimize as runtime;
 use serde::{Deserialize, Serialize};
@@ -96,14 +97,15 @@ mod planner;
 pub mod remapping;
 
 pub use planner::{
-    CompactionPlan, CompactionPlanner, CompactionPlanningResult, DefaultCompactionPlanner,
-    plan_compaction,
+    CompactionPlan, CompactionPlanWithOutputBases, CompactionPlanner, CompactionPlanningResult,
+    CompactionPlanningResultWithOutputBases, DefaultCompactionPlanner, plan_compaction,
 };
 pub use remapping::{IgnoreRemap, IndexRemapper, IndexRemapperOptions, RemappedIndex};
 pub use runtime::{
-    COMPACTION_CONFIG_PREFIX, CompactionGroup, CompactionMetrics, CompactionMode,
-    CompactionOptions, CompactionScope, CompactionTaskKind, IndexRemapMode, RepackedFiles,
-    RewriteResult, SourceBudgetLimit, SourceBudgetMode, SourceBudgetSummary, TaskData,
+    COMPACTION_CONFIG_PREFIX, CompactionCommitError, CompactionGroup, CompactionMetrics,
+    CompactionMode, CompactionOptions, CompactionPhaseOutcome, CompactionScope, CompactionTaskKind,
+    IndexRemapMode, RepackedFiles, RewriteResult, SourceBudgetLimit, SourceBudgetMode,
+    SourceBudgetSummary, TaskData,
 };
 
 use hooks::LanceCompactionHooks;
@@ -151,11 +153,46 @@ pub async fn compact_files_with_planner(
 ) -> Result<CompactionMetrics> {
     let remap_options =
         remap_options.unwrap_or_else(|| Arc::new(DatasetIndexRemapperOptions::default()));
+    let scope = OperationScope::start(ObservedOperation::Compaction, || None)?;
     let plan = planner.plan(dataset).await?;
     let bindings = LanceCompactionHooks::new(dataset, Some(remap_options.as_ref()));
     let mut table = dataset.table_view().to_table();
+    let result = runtime::execute_compaction_plan_with_stages(
+        &mut table,
+        plan.into(),
+        &bindings.runtime(),
+        &scope.stages(),
+    )
+    .await;
+    (dataset.table_state, dataset.manifest, dataset.refs) = table.into_parts();
+    let metrics = result?;
+    scope.finish();
+    Ok(metrics)
+}
+
+/// Execute and commit an explicit grouped plan using the destinations it recorded.
+///
+/// ```
+/// # use lance::{Dataset, Result};
+/// # use lance::dataset::optimize::*;
+/// # async fn compact(dataset: &mut Dataset, group: CompactionGroup, base_id: u32) -> Result<()> {
+/// let planner = DefaultCompactionPlanner::new(CompactionOptions::default())?;
+/// let planned = planner.plan_groups_with_output_bases(dataset, vec![(group, Some(base_id))]).await?;
+/// execute_compaction_plan_with_output_bases(dataset, planned.plan, None).await?;
+/// # Ok(()) }
+/// ```
+pub async fn execute_compaction_plan_with_output_bases(
+    dataset: &mut Dataset,
+    plan: CompactionPlanWithOutputBases,
+    remap_options: Option<Arc<dyn IndexRemapperOptions>>,
+) -> Result<CompactionMetrics> {
+    let remap_options =
+        remap_options.unwrap_or_else(|| Arc::new(DatasetIndexRemapperOptions::default()));
+    let bindings = LanceCompactionHooks::new(dataset, Some(remap_options.as_ref()));
+    let mut table = dataset.table_view().to_table();
     let result =
-        runtime::execute_compaction_plan(&mut table, plan.into(), &bindings.runtime()).await;
+        runtime::execute_compaction_plan_with_output_bases(&mut table, plan.0, &bindings.runtime())
+            .await;
     (dataset.table_state, dataset.manifest, dataset.refs) = table.into_parts();
     result
 }
@@ -185,9 +222,41 @@ pub async fn commit_compaction(
     remap_options: Arc<dyn IndexRemapperOptions>,
     options: &CompactionOptions,
 ) -> Result<CompactionMetrics> {
+    commit_compaction_with_outcome(dataset, completed_tasks, remap_options, options)
+        .await
+        .map_err(|error| error.source)
+}
+
+/// Commit distributed tasks and report each data phase's publication if the call fails.
+///
+/// Use this when the coordinator must account for a rewrite that published before
+/// a repack failed. Only published phases carry a version and completed metrics.
+/// Replan against a fresh snapshot after a conflict or an unknown outcome.
+///
+/// ```
+/// # use std::sync::Arc;
+/// # use lance::Dataset;
+/// # use lance::dataset::{index::DatasetIndexRemapperOptions, optimize::*};
+/// # async fn example(dataset: &mut Dataset, tasks: Vec<RewriteResult>) -> lance::Result<()> {
+/// let remapper = Arc::new(DatasetIndexRemapperOptions::default());
+/// if let Err(error) = commit_compaction_with_outcome(dataset, tasks, remapper, &Default::default()).await {
+///     if let CompactionPhaseOutcome::Published { version, .. } = error.rewrite {
+///         tracing::info!(version, "fragment rewrites published");
+///     }
+///     return Err(error.source);
+/// }
+/// # Ok(())
+/// # }
+/// ```
+pub async fn commit_compaction_with_outcome(
+    dataset: &mut Dataset,
+    completed_tasks: Vec<RewriteResult>,
+    remap_options: Arc<dyn IndexRemapperOptions>,
+    options: &CompactionOptions,
+) -> std::result::Result<CompactionMetrics, Box<CompactionCommitError>> {
     let mut table = dataset.table_view().to_table();
     let bindings = LanceCompactionHooks::new(dataset, Some(remap_options.as_ref()));
-    let result = runtime::commit_compaction_with_hooks(
+    let result = runtime::commit_compaction_with_outcome(
         &mut table,
         completed_tasks,
         options,
@@ -235,7 +304,38 @@ impl CompactionTask {
     }
 }
 
+/// A serializable grouped rewrite task with its output placement.
+///
+/// Use [CompactionPlanWithOutputBases::compaction_tasks] to obtain these tasks
+/// and send them to workers that support this task type.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CompactionTaskWithOutputBase(pub(super) runtime::CompactionTaskWithOutputBase);
+
+impl CompactionTaskWithOutputBase {
+    /// The registered destination base ID, or `None` for primary storage.
+    pub fn output_base_id(&self) -> Option<u32> {
+        self.0.output_base_id()
+    }
+
+    /// Execute the rewrite on its planned snapshot and return an ordinary rewrite
+    /// result for [commit_compaction].
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # use lance::dataset::optimize::{CompactionTaskWithOutputBase, RewriteResult};
+    /// # async fn run(dataset: &Dataset, task: CompactionTaskWithOutputBase) -> Result<RewriteResult> {
+    /// task.execute(dataset).await
+    /// # }
+    /// ```
+    pub async fn execute(&self, dataset: &Dataset) -> Result<RewriteResult> {
+        let table = dataset.table_view().to_table();
+        let bindings = LanceCompactionHooks::new(dataset, None);
+        self.0.execute_with_hooks(&table, &bindings.runtime()).await
+    }
+}
+
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 #[cfg(test)]
 use tests::rewrite_files;

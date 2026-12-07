@@ -413,6 +413,13 @@ pub trait IndexStore: std::fmt::Debug + Send + Sync + DeepSizeOf {
         false
     }
 
+    /// Whether keeping an index reader alive can pin a local file descriptor.
+    /// Stores that open persistent local file handles should opt in so wide
+    /// merges can release their readers between reads.
+    fn readers_may_pin_local_files(&self) -> bool {
+        false
+    }
+
     /// Suggested I/O parallelism for the store
     fn io_parallelism(&self) -> usize;
 
@@ -481,6 +488,18 @@ pub trait IndexStore: std::fmt::Debug + Send + Sync + DeepSizeOf {
                 "copying index file {name} to {new_name} is not supported by this index store"
             )))
         }
+    }
+
+    /// Copy a named file and report observable transfer boundaries. Stores without
+    /// byte-level visibility use their ordinary copy operation.
+    async fn copy_index_file_to_with_observer(
+        &self,
+        name: &str,
+        new_name: &str,
+        dest_store: &dyn IndexStore,
+        _observer: Option<&dyn lance_io::object_store::CopyObserver>,
+    ) -> Result<IndexFile> {
+        self.copy_index_file_to(name, new_name, dest_store).await
     }
 
     /// Rename an index file
@@ -842,6 +861,19 @@ pub trait ScalarIndex: Send + Sync + std::fmt::Debug + Index + DeepSizeOf {
         metrics: &dyn MetricsCollector,
     ) -> Result<SearchResult> {
         self.search(query, metrics).await
+    }
+
+    /// Return a superset of matching fragment IDs in this segment's current
+    /// physical address domain. An empty bitmap proves no match within the
+    /// segment's coverage. Return `None` when the query cannot be answered.
+    ///
+    /// The caller accounts for index coverage and changes since index creation.
+    async fn candidate_fragment_ids(
+        &self,
+        _query: &dyn AnyQuery,
+        _metrics: &dyn MetricsCollector,
+    ) -> Result<Option<RoaringBitmap>> {
+        Ok(None)
     }
 
     /// This index as an [`OrderedScalarIndex`], or `None` when it cannot

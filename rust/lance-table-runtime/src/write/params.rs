@@ -103,8 +103,7 @@ pub struct WriteParams<S> {
     /// This limit is checked after writing each group, so if max_rows_per_group
     /// is set to a large value, this limit may be exceeded by a large amount.
     ///
-    /// The default is 90 GB. If you are using an object store such as S3, we
-    /// currently have a hard 100 GB limit.
+    /// The default is 90 GiB, or 90% of the writer's size limit on 32-bit platforms.
     pub max_bytes_per_file: usize,
 
     /// Write mode
@@ -161,6 +160,17 @@ pub struct WriteParams<S> {
     /// `migrate_to_stable_row_ids` method. Default is false.
     pub enable_stable_row_ids: bool,
 
+    /// If set to true, and this is a new dataset, field IDs are never reused:
+    /// a field added after another is dropped gets an ID above every ID the
+    /// dataset has used, so an ID keeps naming one column for the life of the
+    /// dataset.
+    ///
+    /// This only applies to new datasets, which have no older writers that
+    /// could discard the high-water mark. A write to an existing dataset does
+    /// not change that dataset's setting; to enable it later, use the
+    /// `migrate_to_non_reusable_field_ids` method. Default is false.
+    pub enable_non_reusable_field_ids: bool,
+
     /// If set to true, and this is a new dataset, uses the new v2 manifest paths.
     /// These allow constant-time lookups for the latest manifest on object storage.
     /// This parameter has no effect on existing datasets. To migrate an existing
@@ -192,6 +202,25 @@ pub struct WriteParams<S> {
     /// if the writer does not have delete permissions and the clean up would
     /// just try and log a failure anyway. Default is false.
     pub skip_auto_cleanup: bool,
+
+    /// If true, this write's commit stores its transaction only inline in the
+    /// manifest and skips the separate file under `_transactions/`, saving one
+    /// object write per commit. The transaction is inlined regardless of its
+    /// size (up to `u32::MAX` bytes), so very large transactions grow the
+    /// manifest instead of spilling to a separate file.
+    ///
+    /// The new manifest gets a writer feature flag, so Lance releases older than
+    /// v1.0.0 refuse to write to that version. The setting applies only to this
+    /// commit: later commits that leave it unset write the transaction file again
+    /// and drop the flag.
+    ///
+    /// Readers older than Lance 14.0 return no transaction for such a version
+    /// and cannot rebase a concurrent commit across it. Keep the transaction
+    /// file when clients older than 14.0 read transaction history or commit
+    /// concurrently.
+    ///
+    /// Default is false.
+    pub disable_transaction_file: bool,
 
     /// Configuration key-value pairs for this write operation.
     /// This can include commit messages, engine information, etc.
@@ -249,12 +278,12 @@ pub struct WriteParams<S> {
 
 impl<S> Default for WriteParams<S> {
     fn default() -> Self {
+        // Leave room to finish the last group and footer under both writer limits.
+        let max_object_size = (100_u64 << 30).min(usize::MAX as u64);
         Self {
             max_rows_per_file: 1024 * 1024, // 1 million
             max_rows_per_group: 1024,
-            // object-store has a 100GB limit, so we should at least make sure
-            // we are under that.
-            max_bytes_per_file: 90 * 1024 * 1024 * 1024, // 90 GB
+            max_bytes_per_file: (max_object_size * 9 / 10) as usize,
             mode: WriteMode::Create,
             store_params: None,
             base_store_params: None,
@@ -263,10 +292,12 @@ impl<S> Default for WriteParams<S> {
             commit_handler: None,
             data_storage_version: None,
             enable_stable_row_ids: false,
+            enable_non_reusable_field_ids: false,
             enable_v2_manifest_paths: true,
             session: None,
             auto_cleanup: None,
             skip_auto_cleanup: false,
+            disable_transaction_file: false,
             transaction_properties: None,
             initial_bases: None,
             target_bases: None,
@@ -296,10 +327,12 @@ impl<S> WriteParams<S> {
             commit_handler: self.commit_handler,
             data_storage_version: self.data_storage_version,
             enable_stable_row_ids: self.enable_stable_row_ids,
+            enable_non_reusable_field_ids: self.enable_non_reusable_field_ids,
             enable_v2_manifest_paths: self.enable_v2_manifest_paths,
             session,
             auto_cleanup: self.auto_cleanup,
             skip_auto_cleanup: self.skip_auto_cleanup,
+            disable_transaction_file: self.disable_transaction_file,
             transaction_properties: self.transaction_properties,
             initial_bases: self.initial_bases,
             target_bases: self.target_bases,

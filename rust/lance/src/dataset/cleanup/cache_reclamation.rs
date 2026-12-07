@@ -50,11 +50,10 @@ impl<'a> CleanupTask<'a> {
     /// `NotFound`.
     ///
     /// Other version-scoped entries remain subject to capacity-based eviction,
-    /// including index-metadata entries, manifest entries written without an
-    /// e-tag by Rename commit handlers, derived index listings, segment
-    /// ownership masks, row address masks restricted to a query-specific
-    /// fragment subset, and per-fragment deletion-vector and row-id-sequence
-    /// entries.
+    /// including index-metadata entries, manifest entries whose cached e-tag
+    /// differs from the listing, derived index listings, segment ownership
+    /// masks, row address masks restricted to a query-specific fragment subset,
+    /// and per-fragment deletion-vector and row-id-sequence entries.
     pub(super) async fn invalidate_stale_version_caches(
         &self,
         stale_versions: &[(u64, Option<String>)],

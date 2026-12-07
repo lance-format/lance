@@ -31,6 +31,7 @@ from .lance import (
     _ShardSnapshot,
     _ShardWriter,
 )
+from .query import FullTextQuery
 from .types import _coerce_reader
 
 if TYPE_CHECKING:
@@ -298,8 +299,26 @@ class ShardWriter:
     def close(self) -> None:
         """Flush and close the writer.
 
-        After ``close()``, calling :meth:`put` raises an error.
-        Automatically called when used as a context manager.
+        After ``close()`` returns, or raises ``IOError`` because a flush failed or
+        an earlier ``close()`` was interrupted after it began closing the writer,
+        calling :meth:`put` raises an error.
+
+        Leaving a ``with`` block closes the writer the same way. If the block is
+        exiting on an exception, an error recorded by an earlier ``close()`` is not
+        raised, and a failed flush replaces the propagating exception only if that
+        exception is an ``Exception``, ``SystemExit`` or ``GeneratorExit``, so
+        ``KeyboardInterrupt``, ``asyncio.CancelledError`` and other ``BaseException``
+        keep propagating. Call ``close()`` afterwards to see an error that was not
+        raised.
+
+        Raises
+        ------
+        IOError
+            If the flush fails, or an earlier ``close()`` failed or was interrupted
+            after it began closing the writer. A ``close()`` interrupted before that
+            leaves the writer as it was. Either way the interrupted call raises the
+            signal handler's exception, ``KeyboardInterrupt`` for Ctrl-C; call
+            ``close()`` again, which either closes the writer or raises ``IOError``.
         """
         self._raw.close()
 
@@ -353,8 +372,7 @@ class ShardWriter:
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
-        self.close()
-        return False
+        return self._raw.__exit__(exc_type, exc_val, exc_tb)
 
 
 class LsmScanner:
@@ -366,7 +384,7 @@ class LsmScanner:
     Obtain an instance from `ShardWriter.lsm_scanner` (includes
     active MemTable) or `LsmScanner.from_snapshots` (SSTables only).
 
-    The builder methods (`project`, `filter`, `limit`)
+    The builder methods (`project`, `filter`, `full_text_search`, `limit`)
     return ``self`` for chaining.
 
     Examples
@@ -409,6 +427,45 @@ class LsmScanner:
         self._raw = self._raw.filter(expr)
         return self
 
+    def full_text_search(self, query: FullTextQuery) -> "LsmScanner":
+        """Find rows matching a full-text query across all LSM levels.
+
+        The query names the columns to search. Each source (the base table,
+        an SSTable, or an active or frozen MemTable) computes BM25 scores
+        using its own term statistics. The scanner merges hits by descending
+        ``_score``, so their order can change after a flush or compaction.
+
+        In-memory MemTables do not support :class:`~lance.query.CombinedFieldsQuery`,
+        including when it appears inside a compound query.
+
+        Parameters
+        ----------
+        query : FullTextQuery
+            The full-text query to execute, such as
+            :class:`~lance.query.MatchQuery`.
+
+        Returns
+        -------
+        LsmScanner
+            This scanner, for chaining.
+
+        Examples
+        --------
+        ::
+
+            from lance.query import MatchQuery
+
+            table = scanner.full_text_search(
+                MatchQuery("user", "code")
+            ).to_table()
+        """
+        if not isinstance(query, FullTextQuery):
+            raise TypeError(
+                f"full_text_search expects a FullTextQuery, got {type(query).__name__}"
+            )
+        self._raw = self._raw.full_text_search(query.inner)
+        return self
+
     def limit(
         self, n: Optional[int] = None, offset: Optional[int] = None
     ) -> "LsmScanner":
@@ -417,12 +474,15 @@ class LsmScanner:
         return self
 
     def with_row_address(self) -> "LsmScanner":
-        """Include the ``_rowaddr`` internal column in results."""
+        """Include ``_rowaddr``, the base row address or null for a MemWAL row."""
         self._raw = self._raw.with_row_address()
         return self
 
     def with_memtable_gen(self) -> "LsmScanner":
-        """Include the ``_memtable_gen`` internal column in results."""
+        """Include the source generation (zero for the base) as ``_memtable_gen``.
+
+        If the projection includes a data field with this name, it keeps its value.
+        """
         self._raw = self._raw.with_memtable_gen()
         return self
 

@@ -162,11 +162,10 @@ mod tests {
             Arc::new(ArrowField::new("name", DataType::Utf8View, true)),
             Arc::new(
                 ArrowField::new("document", DataType::Utf8, true).with_metadata(
-                    [(
+                    std::collections::HashMap::from([(
                         ARROW_EXT_NAME_KEY.to_string(),
                         ARROW_JSON_EXT_NAME.to_string(),
-                    )]
-                    .into(),
+                    )]),
                 ),
             ),
         ];
@@ -181,8 +180,9 @@ mod tests {
             ],
             None,
         );
-        let field = ArrowField::new("data", values.data_type().clone(), true)
-            .with_metadata([("custom".into(), "preserved".into())].into());
+        let field = ArrowField::new("data", values.data_type().clone(), true).with_metadata(
+            std::collections::HashMap::from([("custom".to_string(), "preserved".to_string())]),
+        );
         let schema = Arc::new(ArrowSchema::new(vec![field]));
         let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(values)]).unwrap();
         let adapter = SchemaAdapter::new(schema.clone());

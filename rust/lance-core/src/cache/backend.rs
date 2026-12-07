@@ -46,7 +46,8 @@ use crate::deepsize::Context;
 
 use super::{
     CacheBackendDiagnostics, CacheCodec, CacheLoadOutcome, CacheOccupancyByType,
-    CacheOperationContext, CacheSnapshotMode, InternalCacheKey,
+    CacheOperationContext, CachePrewarmPolicy, CacheSnapshotMode, IndexFileRegistration,
+    InternalCacheKey,
 };
 
 /// A type-erased cache entry.
@@ -159,6 +160,13 @@ pub trait CacheBackend: Send + Sync + std::fmt::Debug {
     /// loaded and admitted like any other entry.
     fn plane_admission_gated(&self) -> bool {
         true
+    }
+
+    /// Whether non-promoting reads can query every tier that [`get`](Self::get)
+    /// can serve. Returning true makes a non-promoting miss definitive; the
+    /// default resident-only fallback does not satisfy this contract.
+    fn supports_non_promoting_reads(&self) -> bool {
+        false
     }
 
     /// Read an entry without admitting a persistent hit into RAM.
@@ -323,6 +331,37 @@ pub trait CacheBackend: Send + Sync + std::fmt::Debug {
             })
     }
 
+    /// Register an open of a physical index file for cache ownership tracking.
+    #[doc(hidden)]
+    fn register_index_file(
+        &self,
+        _key: InternalCacheKey,
+        _collection: Option<InternalCacheKey>,
+    ) -> Option<Arc<IndexFileRegistration>> {
+        None
+    }
+
+    /// Whether this backend supports scoped, memory-only prewarm admission.
+    fn supports_scoped_prewarm(&self) -> bool {
+        false
+    }
+
+    /// Admit a prewarm entry using free space and eligible old index entries.
+    /// An existing resident value for this key is reused and returned.
+    async fn admit_prewarm(
+        &self,
+        _key: &InternalCacheKey,
+        _entry: CacheEntry,
+        _size_bytes: usize,
+        _codec: Option<CacheCodec>,
+        _context: CacheOperationContext,
+        _policy: &CachePrewarmPolicy,
+    ) -> Result<CacheEntry> {
+        Err(crate::Error::not_supported(
+            "cache backend does not support scoped prewarm",
+        ))
+    }
+
     /// Resize the backend's weighted capacity, evicting entries as needed so
     /// that the resident weight fits the new budget.
     ///
@@ -337,6 +376,16 @@ pub trait CacheBackend: Send + Sync + std::fmt::Debug {
 
     /// Remove all entries.
     async fn clear(&self);
+
+    /// Monotonic epoch incremented whenever [`clear`](Self::clear) removes entries.
+    ///
+    /// Built-in backends return `Some(epoch)` so callers sharing a backend
+    /// across cache wrappers can observe clears triggered from another handle.
+    /// Custom backends that do not track a shared clear epoch keep the default
+    /// `None`.
+    fn clear_epoch(&self) -> Option<u64> {
+        None
+    }
 
     /// Number of entries currently stored (may flush pending operations).
     async fn num_entries(&self) -> usize;

@@ -53,6 +53,7 @@ use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedLis
 
 #[cfg(any(test, feature = "aws", feature = "azure", feature = "gcp"))]
 use crate::object_store::ObjectStoreParams;
+use crate::object_store::copy_diagnostics::{CopyOperationEvent, record_current};
 
 /// Match ObjectStore's documented delete concurrency to bound in-flight operations
 /// and token reservations for stores without HTTP-level admission.
@@ -117,6 +118,9 @@ pub struct AimdThrottleConfig {
     pub min_backoff_ms: u64,
     /// Maximum backoff in milliseconds between retry attempts.
     pub max_backoff_ms: u64,
+    /// Factor used to grow the backoff cap on each retry. A value of 1.0
+    /// keeps the cap fixed at `max_backoff_ms`.
+    pub backoff_multiplier: f64,
 }
 
 impl Default for AimdThrottleConfig {
@@ -131,6 +135,7 @@ impl Default for AimdThrottleConfig {
             max_retries: 3,
             min_backoff_ms: 100,
             max_backoff_ms: 300,
+            backoff_multiplier: 1.0,
         }
     }
 }
@@ -197,6 +202,10 @@ impl AimdThrottleConfig {
     /// Burst capacity and retry/backoff settings are shared by all categories.
     /// They accept the generic storage option and its uppercase environment
     /// variable, for example `lance_aimd_max_retries` and `LANCE_AIMD_MAX_RETRIES`.
+    ///
+    /// Set `lance_aimd_backoff_multiplier` (or `LANCE_AIMD_BACKOFF_MULTIPLIER`)
+    /// to a finite value greater than 1.0 to grow the random backoff cap
+    /// from `lance_aimd_min_backoff_ms` up to `lance_aimd_max_backoff_ms`.
     pub fn from_storage_options(
         storage_options: Option<&HashMap<String, String>>,
     ) -> lance_core::Result<Self> {
@@ -212,7 +221,14 @@ impl AimdThrottleConfig {
             storage_options,
             get_env,
         };
+        let backoff_multiplier = options.resolve(
+            "lance_aimd_backoff_multiplier",
+            None,
+            self.backoff_multiplier,
+        )?;
+        validate_backoff_multiplier(backoff_multiplier)?;
         Ok(Self {
+            backoff_multiplier,
             read: options.controller("read", self.read)?,
             write: options.controller("write", self.write)?,
             delete: options.controller("delete", self.delete)?,
@@ -235,6 +251,15 @@ impl AimdThrottleConfig {
             )?,
         })
     }
+}
+
+fn validate_backoff_multiplier(multiplier: f64) -> lance_core::Result<()> {
+    if !multiplier.is_finite() || multiplier < 1.0 {
+        return Err(lance_core::Error::invalid_input(format!(
+            "lance_aimd_backoff_multiplier must be finite and >= 1.0, got {multiplier}"
+        )));
+    }
+    Ok(())
 }
 
 struct AimdOptions<'a, F> {
@@ -302,16 +327,12 @@ struct OperationThrottle {
     max_retries: usize,
     min_backoff_ms: u64,
     max_backoff_ms: u64,
+    backoff_multiplier: f64,
 }
 
 impl OperationThrottle {
-    fn new(
-        aimd_config: AimdConfig,
-        burst_capacity: f64,
-        max_retries: usize,
-        min_backoff_ms: u64,
-        max_backoff_ms: u64,
-    ) -> lance_core::Result<Self> {
+    fn new(aimd_config: AimdConfig, config: &AimdThrottleConfig) -> lance_core::Result<Self> {
+        let burst_capacity = f64::from(config.burst_capacity);
         let initial_rate = aimd_config.initial_rate;
         let controller = AimdController::new(aimd_config)?;
         Ok(Self {
@@ -322,9 +343,10 @@ impl OperationThrottle {
                 rate: initial_rate,
             }),
             burst_capacity,
-            max_retries,
-            min_backoff_ms,
-            max_backoff_ms,
+            max_retries: config.max_retries,
+            min_backoff_ms: config.min_backoff_ms,
+            max_backoff_ms: config.max_backoff_ms,
+            backoff_multiplier: config.backoff_multiplier,
         })
     }
 
@@ -334,6 +356,7 @@ impl OperationThrottle {
     /// negative) so that concurrent waiters queue behind each other instead
     /// of all waking at the same instant (thundering herd).
     async fn acquire_token(&self) {
+        record_current(|| CopyOperationEvent::PermitWaiting);
         let sleep_duration = {
             let mut bucket = self.bucket.lock().await;
             let now = tokio::time::Instant::now();
@@ -345,7 +368,8 @@ impl OperationThrottle {
             bucket.tokens -= 1.0;
 
             if bucket.tokens >= 0.0 {
-                // Had a token available, no need to sleep
+                drop(bucket);
+                record_current(|| CopyOperationEvent::PermitAcquired);
                 return;
             }
 
@@ -354,6 +378,7 @@ impl OperationThrottle {
         };
 
         tokio::time::sleep(sleep_duration).await;
+        record_current(|| CopyOperationEvent::PermitAcquired);
     }
 
     /// Update the bucket's fill rate from the controller.
@@ -389,6 +414,26 @@ impl OperationThrottle {
         }
     }
 
+    fn backoff_cap_ms(&self, attempt: usize) -> u64 {
+        if self.backoff_multiplier == 1.0 {
+            self.max_backoff_ms
+        } else if attempt == 0 || self.min_backoff_ms == 0 {
+            self.min_backoff_ms
+        } else {
+            let cap = self.min_backoff_ms as f64 * self.backoff_multiplier.powf(attempt as f64);
+            (cap as u64).clamp(self.min_backoff_ms, self.max_backoff_ms)
+        }
+    }
+
+    /// Sample a backoff in milliseconds for the zero-based retry attempt.
+    ///
+    /// When `backoff_multiplier == 1.0`, returns a uniform random value in
+    /// `[min_backoff_ms, max_backoff_ms]` (flat random).
+    /// Otherwise the upper bound grows exponentially up to `max_backoff_ms`.
+    fn compute_backoff(&self, attempt: usize) -> u64 {
+        rand::rng().random_range(self.min_backoff_ms..=self.backoff_cap_ms(attempt))
+    }
+
     fn record_outcome(
         &self,
         outcome: RequestOutcome,
@@ -419,13 +464,21 @@ impl OperationThrottle {
 
     /// Execute an operation with throttling: acquire token, run, classify result.
     /// On throttle errors, retries up to `max_retries` times with a random
-    /// backoff between `min_backoff_ms` and `max_backoff_ms` between attempts.
+    /// backoff sampled by `compute_backoff` between attempts.
     async fn throttled<T, F, Fut>(&self, f: F) -> OSResult<T>
     where
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = OSResult<T>>,
     {
-        for attempt in 0..=self.max_retries {
+        self.throttled_with_retries(f, self.max_retries).await
+    }
+
+    async fn throttled_with_retries<T, F, Fut>(&self, f: F, max_retries: usize) -> OSResult<T>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = OSResult<T>>,
+    {
+        for attempt in 0..=max_retries {
             self.acquire_token().await;
             let result = f().await;
             let outcome = match &result {
@@ -448,9 +501,8 @@ impl OperationThrottle {
             self.update_bucket_rate(new_rate).await;
 
             match &result {
-                Err(err) if is_throttle_error(err) && attempt < self.max_retries => {
-                    let backoff_ms =
-                        rand::rng().random_range(self.min_backoff_ms..=self.max_backoff_ms);
+                Err(err) if is_throttle_error(err) && attempt < max_retries => {
+                    let backoff_ms = self.compute_backoff(attempt);
                     debug!(
                         target: TRACE_OBJECT_STORE_THROTTLE,
                         attempt = attempt + 1,
@@ -459,7 +511,9 @@ impl OperationThrottle {
                         error = %err,
                         "Retrying after throttle error"
                     );
-                    tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                    let duration = std::time::Duration::from_millis(backoff_ms);
+                    record_current(|| CopyOperationEvent::Backoff { duration });
+                    tokio::time::sleep(duration).await;
                     continue;
                 }
                 _ => return result,
@@ -498,39 +552,12 @@ impl AimdThrottleState {
                 config.min_backoff_ms, config.max_backoff_ms
             )));
         }
-        let burst_capacity = config.burst_capacity as f64;
-        let max_retries = config.max_retries;
-        let min_backoff_ms = config.min_backoff_ms;
-        let max_backoff_ms = config.max_backoff_ms;
+        validate_backoff_multiplier(config.backoff_multiplier)?;
         Ok(Self {
-            read: Arc::new(OperationThrottle::new(
-                config.read,
-                burst_capacity,
-                max_retries,
-                min_backoff_ms,
-                max_backoff_ms,
-            )?),
-            write: Arc::new(OperationThrottle::new(
-                config.write,
-                burst_capacity,
-                max_retries,
-                min_backoff_ms,
-                max_backoff_ms,
-            )?),
-            delete: Arc::new(OperationThrottle::new(
-                config.delete,
-                burst_capacity,
-                max_retries,
-                min_backoff_ms,
-                max_backoff_ms,
-            )?),
-            list: Arc::new(OperationThrottle::new(
-                config.list,
-                burst_capacity,
-                max_retries,
-                min_backoff_ms,
-                max_backoff_ms,
-            )?),
+            read: Arc::new(OperationThrottle::new(config.read.clone(), &config)?),
+            write: Arc::new(OperationThrottle::new(config.write.clone(), &config)?),
+            delete: Arc::new(OperationThrottle::new(config.delete.clone(), &config)?),
+            list: Arc::new(OperationThrottle::new(config.list.clone(), &config)?),
         })
     }
 
@@ -790,7 +817,7 @@ fn is_delete_request(request: &HttpRequest) -> bool {
 /// carry, so an object key echoed in `<Key>` or `<Location>` cannot be
 /// mistaken for an error code.
 #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
-fn error_document_code(body: &str) -> Option<String> {
+pub(super) fn error_document_code(body: &str) -> Option<String> {
     use quick_xml::events::Event;
 
     let mut reader = quick_xml::Reader::from_str(body);
@@ -908,6 +935,31 @@ fn is_retryable_http_error(error: &HttpError) -> bool {
 }
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
+impl AimdHttpService {
+    async fn execute(
+        &self,
+        request: HttpRequest,
+    ) -> (Option<u64>, Result<HttpResponse, HttpError>) {
+        let attempt = super::copy_diagnostics::start_http_attempt();
+        let result = self.inner.execute(request).await;
+        if let Some(attempt) = attempt {
+            record_current(|| match &result {
+                Ok(response) => CopyOperationEvent::HttpResponse {
+                    attempt,
+                    status: response.status().as_u16(),
+                    request_id: ["x-amz-request-id", "x-ms-request-id", "x-goog-request-id"]
+                        .iter()
+                        .find_map(|name| response.headers().get(*name)?.to_str().ok())
+                        .map(str::to_owned),
+                },
+                Err(_) => CopyOperationEvent::HttpError { attempt },
+            });
+        }
+        (attempt, result)
+    }
+}
+
+#[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
 #[async_trait]
 impl HttpService for AimdHttpService {
     async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
@@ -915,7 +967,7 @@ impl HttpService for AimdHttpService {
             // The cloud client owns retry and bulk response handling. Each HTTP
             // attempt draws one token, including retries of a bulk request.
             delete.acquire_token().await;
-            let result = self.inner.execute(request).await;
+            let (_, result) = self.execute(request).await;
             let is_throttle = match &result {
                 Ok(response) => matches!(
                     response.status(),
@@ -938,16 +990,24 @@ impl HttpService for AimdHttpService {
             return result;
         }
         let Some(write) = self.write.as_ref() else {
-            return self.inner.execute(request).await;
+            return self.execute(request).await.1;
         };
         if !is_multipart_upload_request(&request) {
-            return self.inner.execute(request).await;
+            return self.execute(request).await.1;
         }
         let is_complete = is_multipart_complete_request(&request);
 
-        for attempt in 0..=write.max_retries {
+        // Retrying a completed conditional update can turn an unknown outcome
+        // into a mismatch against the client's own write.
+        let max_retries = if is_complete && request.headers().contains_key(::http::header::IF_MATCH)
+        {
+            0
+        } else {
+            write.max_retries
+        };
+        for attempt in 0..=max_retries {
             write.acquire_token().await;
-            let mut result = self.inner.execute(request.clone()).await;
+            let (http_attempt, mut result) = self.execute(request.clone()).await;
             let mut is_retryable = result.as_ref().err().is_some_and(is_retryable_http_error);
             let mut is_throttle = false;
             let mut response_status = None;
@@ -962,7 +1022,14 @@ impl HttpService for AimdHttpService {
                     || status == ::http::StatusCode::SERVICE_UNAVAILABLE;
 
                 let (parts, body) = response.into_parts();
-                result = match body.bytes().await {
+                let body = body.bytes().await;
+                if let Some(attempt) = http_attempt {
+                    record_current(|| CopyOperationEvent::HttpBodyReturned {
+                        attempt,
+                        success: body.is_ok(),
+                    });
+                }
+                result = match body {
                     Ok(bytes) => {
                         let verdict = classify_multipart_response_body(
                             status,
@@ -1003,9 +1070,8 @@ impl HttpService for AimdHttpService {
             let new_rate = write.record_outcome(outcome, error);
             write.update_bucket_rate(new_rate).await;
 
-            if is_retryable && attempt < write.max_retries {
-                let backoff_ms =
-                    rand::rng().random_range(write.min_backoff_ms..=write.max_backoff_ms);
+            if is_retryable && attempt < max_retries {
+                let backoff_ms = write.compute_backoff(attempt);
                 debug!(
                     target: TRACE_OBJECT_STORE_THROTTLE,
                     attempt = attempt + 1,
@@ -1013,7 +1079,9 @@ impl HttpService for AimdHttpService {
                     backoff_ms,
                     "Retrying multipart upload request after retryable HTTP response"
                 );
-                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                let duration = std::time::Duration::from_millis(backoff_ms);
+                record_current(|| CopyOperationEvent::Backoff { duration });
+                tokio::time::sleep(duration).await;
                 continue;
             }
             return result;
@@ -1082,8 +1150,7 @@ impl MultipartUpload for ThrottledMultipartUpload {
 
             match &result {
                 Err(err) if is_throttle_error(err) && attempt < self.write.max_retries => {
-                    let backoff_ms = rand::rng()
-                        .random_range(self.write.min_backoff_ms..=self.write.max_backoff_ms);
+                    let backoff_ms = self.write.compute_backoff(attempt);
                     tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
                     continue;
                 }
@@ -1239,8 +1306,22 @@ impl ObjectStore for AimdThrottledStore {
         bytes: PutPayload,
         opts: PutOptions,
     ) -> OSResult<PutResult> {
+        let max_retries = self.write.max_retries;
+        #[cfg(feature = "aws")]
+        let max_retries = if opts
+            .extensions
+            .get::<super::providers::aws::ConditionalUpdate>()
+            .is_some()
+        {
+            0
+        } else {
+            max_retries
+        };
         self.write
-            .throttled(|| self.target.put_opts(location, bytes.clone(), opts.clone()))
+            .throttled_with_retries(
+                || self.target.put_opts(location, bytes.clone(), opts.clone()),
+                max_retries,
+            )
             .await
     }
 
@@ -1569,6 +1650,121 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, lance_core::Error::InvalidInput { .. }));
         assert!(err.to_string().contains("lance_aimd_read_max_rate"));
+    }
+
+    #[rstest]
+    #[case::flat_first(100, 300, 1.0, 0, 300)]
+    #[case::flat_later(100, 300, 1.0, usize::MAX, 300)]
+    #[case::exponential_first(100, 10_000, 2.0, 0, 100)]
+    #[case::exponential_second(100, 10_000, 2.0, 1, 200)]
+    #[case::exponential_third(100, 10_000, 2.0, 2, 400)]
+    #[case::fractional_multiplier(100, 10_000, 1.5, 2, 225)]
+    #[case::capped(100, 300, 2.0, 2, 300)]
+    #[case::large_attempt(100, 300, 2.0, i32::MAX as usize + 1, 300)]
+    #[case::overflow(100, 300, f64::MAX, usize::MAX, 300)]
+    #[case::zero_minimum(0, 300, 2.0, usize::MAX, 0)]
+    #[case::equal_bounds(100, 100, 2.0, 3, 100)]
+    #[case::large_minimum(u64::MAX - 1, u64::MAX, 2.0, 0, u64::MAX - 1)]
+    fn test_backoff_cap_ms(
+        #[case] min: u64,
+        #[case] max: u64,
+        #[case] multiplier: f64,
+        #[case] attempt: usize,
+        #[case] expected_cap: u64,
+    ) {
+        let state = AimdThrottleState::new(AimdThrottleConfig {
+            min_backoff_ms: min,
+            max_backoff_ms: max,
+            backoff_multiplier: multiplier,
+            ..Default::default()
+        })
+        .unwrap();
+        for throttle in [&state.read, &state.write, &state.delete, &state.list] {
+            assert_eq!(throttle.backoff_cap_ms(attempt), expected_cap);
+            for _ in 0..10 {
+                assert!((min..=expected_cap).contains(&throttle.compute_backoff(attempt)));
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::default(None, None, 1.0)]
+    #[case::environment(None, Some("2.5"), 2.5)]
+    #[case::option(Some("3.0"), Some("invalid"), 3.0)]
+    fn test_backoff_multiplier_precedence(
+        #[case] option: Option<&str>,
+        #[case] environment: Option<&str>,
+        #[case] expected: f64,
+    ) {
+        let options = option.map(|value| {
+            HashMap::from([("lance_aimd_backoff_multiplier".to_owned(), value.to_owned())])
+        });
+        let config = AimdThrottleConfig::default()
+            .resolve_options(options.as_ref(), |key| {
+                if key == "LANCE_AIMD_BACKOFF_MULTIPLIER" {
+                    environment.map(str::to_owned)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert_eq!(config.backoff_multiplier, expected);
+    }
+
+    #[rstest]
+    #[case::below_one("0.5")]
+    #[case::nan("NaN")]
+    #[case::infinite("inf")]
+    #[case::negative_infinite("-inf")]
+    #[case::invalid("invalid")]
+    fn test_backoff_multiplier_rejects_invalid_values(
+        #[case] value: &str,
+        #[values(false, true)] from_env: bool,
+    ) {
+        let options = if from_env {
+            None
+        } else {
+            Some(HashMap::from([(
+                "lance_aimd_backoff_multiplier".to_owned(),
+                value.to_owned(),
+            )]))
+        };
+        let error = AimdThrottleConfig::default()
+            .resolve_options(options.as_ref(), |key| {
+                (key == "LANCE_AIMD_BACKOFF_MULTIPLIER")
+                    .then(|| if from_env { value } else { "2" }.to_owned())
+            })
+            .unwrap_err();
+        assert!(
+            matches!(error, lance_core::Error::InvalidInput { .. }),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("lance_aimd_backoff_multiplier"),
+            "{error}"
+        );
+
+        if let Ok(multiplier) = value.parse::<f64>() {
+            let error = AimdThrottledStore::new(
+                Arc::new(InMemory::new()),
+                AimdThrottleConfig {
+                    backoff_multiplier: multiplier,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, lance_core::Error::InvalidInput { .. }),
+                "{error}"
+            );
+            assert!(
+                error.to_string().contains("lance_aimd_backoff_multiplier"),
+                "{error}"
+            );
+        }
     }
 
     const THROTTLE_ERROR_RESPONSE: &str = "request failed, after 3 retries, max_retries: 3, retry_timeout: 30s - Server returned non-2xx status code: 503: x-ms-request-id: azure-request-id";
@@ -3326,6 +3522,7 @@ mod tests {
                     None,
                 )
             } else if method == ::http::Method::PUT && query.contains("partNumber=") {
+                tokio::task::yield_now().await;
                 self.state
                     .part_uris
                     .lock()
@@ -3348,7 +3545,7 @@ mod tests {
                 };
                 if should_fail {
                     (
-                        ::http::StatusCode::SERVICE_UNAVAILABLE,
+                        ::http::StatusCode::TOO_MANY_REQUESTS,
                         "<Error><Code>SlowDown</Code><Message>Please reduce your request rate.</Message></Error>",
                         None,
                     )
@@ -3402,7 +3599,9 @@ mod tests {
                 (::http::StatusCode::BAD_REQUEST, "unexpected request", None)
             };
 
-            let mut response = ::http::Response::builder().status(status);
+            let mut response = ::http::Response::builder()
+                .status(status)
+                .header("x-amz-request-id", "provider-request");
             if let Some(e_tag) = e_tag {
                 response = response.header(::http::header::ETAG, e_tag);
             }
@@ -3416,8 +3615,14 @@ mod tests {
     /// `MultipartUpload::put_part` would allocate a new part number and leave a
     /// gap that makes `complete` fail with "Missing part".
     #[cfg(feature = "aws")]
+    #[rstest]
+    #[case::flat(1.0, [300, 300, 300])]
+    #[case::exponential(2.0, [100, 200, 300])]
     #[tokio::test(start_paused = true)]
-    async fn test_multipart_http_retry_reuses_part_number() {
+    async fn test_multipart_http_retry_reuses_part_number(
+        #[case] multiplier: f64,
+        #[case] expected_caps: [u64; 3],
+    ) {
         use object_store::RetryConfig;
         use object_store::aws::AmazonS3Builder;
 
@@ -3428,7 +3633,11 @@ mod tests {
             complete_bodies: std::sync::Mutex::new(Vec::new()),
             complete_error_on_200: false,
         });
-        let throttle_state = AimdThrottleState::new(AimdThrottleConfig::default()).unwrap();
+        let throttle_state = AimdThrottleState::new(AimdThrottleConfig {
+            backoff_multiplier: multiplier,
+            ..Default::default()
+        })
+        .unwrap();
         let connector = AimdHttpConnector::new(
             MultipartRetryConnector {
                 state: Arc::clone(&retry_state),
@@ -3448,12 +3657,75 @@ mod tests {
             .unwrap();
 
         let mut upload = store.put_multipart(&Path::from("object")).await.unwrap();
-        upload
-            .put_part(PutPayload::from_static(b"payload"))
-            .await
-            .unwrap();
+        use crate::object_store::copy_diagnostics::{
+            CopyDiagnostics, CopyOperation, CopyOperationEvent as Event,
+        };
+        let (diagnostics, events) = CopyDiagnostics::recording();
+        let part = diagnostics.run(
+            CopyOperation::UploadPart { index: 0, bytes: 7 },
+            upload.put_part(PutPayload::from_static(b"payload")),
+        );
+        tokio::pin!(part);
+        assert!(futures::poll!(&mut part).is_pending());
+        {
+            let events = events.lock().unwrap();
+            assert!(events.iter().any(|op| op.event == Event::PermitAcquired));
+            assert!(
+                events
+                    .iter()
+                    .any(|op| matches!(op.event, Event::HttpDispatch { .. }))
+            );
+            assert!(!events.iter().any(|op| matches!(
+                op.event,
+                Event::HttpResponse { .. } | Event::HttpError { .. }
+            )));
+        }
+        part.await.unwrap();
         upload.complete().await.unwrap();
 
+        let events = events.lock().unwrap();
+        let observed: Vec<_> = events.iter().map(|op| &op.event).collect();
+        let attempts: Vec<_> = observed
+            .iter()
+            .filter_map(|event| match event {
+                Event::HttpDispatch { attempt } => Some(*attempt),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(attempts.len(), 4);
+        assert!(attempts.windows(2).all(|ids| ids[0] < ids[1]));
+        for (attempt, status) in attempts.into_iter().zip([429, 429, 429, 200]) {
+            assert!(observed.contains(&&Event::HttpResponse {
+                attempt,
+                status,
+                request_id: Some("provider-request".into())
+            }));
+            assert!(observed.contains(&&Event::HttpBodyReturned {
+                attempt,
+                success: true
+            }));
+        }
+        assert_eq!(
+            observed
+                .iter()
+                .filter(|e| matches!(e, Event::PermitAcquired))
+                .count(),
+            4
+        );
+        let backoffs: Vec<_> = observed
+            .iter()
+            .filter_map(|event| match event {
+                Event::Backoff { duration } => Some(duration.as_millis()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(backoffs.len(), 3);
+        for (delay, cap) in backoffs.into_iter().zip(expected_caps) {
+            assert!(
+                (100..=u128::from(cap)).contains(&delay),
+                "delay {delay} exceeds cap {cap}"
+            );
+        }
         let part_uris = retry_state.part_uris.lock().unwrap();
         assert_eq!(part_uris.len(), 4);
         assert!(part_uris.iter().all(|uri| uri == &part_uris[0]));

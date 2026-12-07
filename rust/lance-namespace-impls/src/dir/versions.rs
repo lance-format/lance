@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use futures::TryStreamExt;
+use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use lance_core::Result;
+use lance_core::utils::parse::str_is_truthy;
 use lance_namespace::error::NamespaceError;
 use lance_namespace::models::{
     CreateTableVersionResponse, ListTableVersionsResponse, TableVersion,
@@ -292,6 +293,61 @@ impl DirectoryNamespace {
             .await
     }
 
+    /// Seek to a dense window of V2 versions on an ordered store. The caller
+    /// falls back to numeric selection if cleanup left holes or V1 keys could
+    /// contribute to the window (including a duplicate at a page boundary).
+    async fn dense_version_window(
+        &self,
+        table_path: &Path,
+        low: u64,
+        high: u64,
+    ) -> object_store::Result<Option<Vec<TableVersion>>> {
+        let dir = table_path.clone().join(VERSIONS_DIR);
+        let low_digits = low.to_string();
+        if low_digits.len() != high.to_string().len() {
+            // V1 lexical and numeric order agree only within one digit width.
+            return Ok(None);
+        }
+        let v1_start = dir.clone().join(low_digits);
+        let v1_end = ManifestNamingScheme::V1.manifest_path(table_path, high);
+        if self
+            .object_store
+            .inner
+            .list_with_offset(Some(&dir), &v1_start)
+            .try_next()
+            .await?
+            .is_some_and(|meta| meta.location <= v1_end)
+        {
+            return Ok(None);
+        }
+
+        // A bare number sorts just before the corresponding ".manifest" key.
+        // This also works when cleanup has removed either endpoint.
+        let start = dir.clone().join(format!("{:020}", u64::MAX - high));
+        let end = ManifestNamingScheme::V2.manifest_path(table_path, low);
+        let mut objects = self.object_store.inner.list_with_offset(Some(&dir), &start);
+        let mut versions = Vec::new();
+        let mut expected = high;
+        while let Some(meta) = objects.try_next().await? {
+            if meta.location > end {
+                break;
+            }
+            if let Some((ManifestNamingScheme::V2, version)) =
+                Self::committed_manifest(table_path, &meta.location)
+            {
+                if version != expected {
+                    break;
+                }
+                versions.push(table_version(version, meta));
+                if version == low {
+                    return Ok(Some(versions));
+                }
+                expected -= 1;
+            }
+        }
+        Ok(None)
+    }
+
     /// Page by logical version so cleanup or a manifest naming migration does
     /// not invalidate the last version returned to a client.
     pub(super) async fn list_ascending_version_page(
@@ -300,24 +356,34 @@ impl DirectoryNamespace {
         limit: Option<i32>,
         page_token: Option<&str>,
     ) -> Result<ListTableVersionsResponse> {
-        let after = page_token
-            .filter(|token| !token.is_empty())
-            .map(|token| {
-                token
-                    .parse::<i64>()
-                    .ok()
-                    .filter(|v| *v >= 0 && v.to_string() == token)
-                    .ok_or_else(|| NamespaceError::InvalidInput {
-                        message: format!("Invalid table version page_token '{token}'"),
-                    })
-            })
-            .transpose()?;
+        let after = parse_version_page_token(page_token)?;
         let limit = limit.and_then(|n| usize::try_from(n).ok());
         if limit == Some(0) {
             return Ok(ListTableVersionsResponse::default());
         }
         let table_path = self.object_store_path_from_uri(table_uri)?;
         let versions_dir = table_path.clone().join(VERSIONS_DIR);
+        // Only use seeks on ordered backends with native offset support. Some
+        // stores implement list_with_offset by streaming from the beginning.
+        if self.object_store.list_is_lexically_ordered
+            && matches!(self.object_store.scheme(), "s3" | "s3+ddb")
+            && let (Some(after), Some(limit)) = (after, limit)
+            && let Some(high) = after.checked_add(limit as i64 + 1)
+            && let Some(mut versions) = self
+                .dense_version_window(&table_path, after as u64 + 1, high as u64)
+                .await
+                .map_err(|err| NamespaceError::Internal {
+                    message: format!("Failed to list manifest files under '{versions_dir}': {err}"),
+                })?
+        {
+            versions.reverse();
+            versions.truncate(limit);
+            return Ok(ListTableVersionsResponse {
+                page_token: versions.last().map(|v| v.version.to_string()),
+                versions,
+                ..Default::default()
+            });
+        }
         let mut manifests = self.object_store.list_objects(Some(&versions_dir));
         let mut versions = Vec::new();
         let keep = limit.map(|n| n + 1);
@@ -376,6 +442,46 @@ impl DirectoryNamespace {
         })
     }
 
+    /// Newest-first counterpart of [`Self::list_ascending_version_page`]. The
+    /// token is the last (oldest) version returned, and the next page holds
+    /// the versions below it. Ordered V2 stores keep the early stop, so the
+    /// `get_latest_version` hot path still reads only `limit + 1` manifests.
+    pub(super) async fn list_descending_version_page(
+        &self,
+        table_uri: &str,
+        limit: Option<i32>,
+        page_token: Option<&str>,
+    ) -> Result<ListTableVersionsResponse> {
+        let before = parse_version_page_token(page_token)?;
+        let limit = limit.and_then(|n| usize::try_from(n).ok());
+        if limit == Some(0) {
+            return Ok(ListTableVersionsResponse::default());
+        }
+        let table_path = self.object_store_path_from_uri(table_uri)?;
+        // One extra row tells whether another page follows.
+        let mut versions = self
+            .list_versions_below(
+                &table_path,
+                true,
+                limit.map(|n| n.saturating_add(1)),
+                before.map(|v| v as u64),
+            )
+            .await?;
+        let page_token = if let Some(limit) = limit
+            && versions.len() > limit
+        {
+            versions.truncate(limit);
+            versions.last().map(|last| last.version.to_string())
+        } else {
+            None
+        };
+        Ok(ListTableVersionsResponse {
+            versions,
+            page_token,
+            ..Default::default()
+        })
+    }
+
     /// List committed manifest versions under `table_path/_versions/`.
     /// `table_path` must be an object-store `Path`; converting a URI to a path
     /// can miss manifests on Windows.
@@ -386,6 +492,18 @@ impl DirectoryNamespace {
         limit: Option<i32>,
     ) -> Result<Vec<TableVersion>> {
         let limit = limit.and_then(|limit| usize::try_from(limit).ok());
+        self.list_versions_below(table_path, descending, limit, None)
+            .await
+    }
+
+    /// [`Self::list_versions_under`], keeping only versions below `before`.
+    pub(super) async fn list_versions_below(
+        &self,
+        table_path: &Path,
+        descending: bool,
+        limit: Option<usize>,
+        before: Option<u64>,
+    ) -> Result<Vec<TableVersion>> {
         if limit == Some(0) {
             return Ok(Vec::new());
         }
@@ -410,7 +528,13 @@ impl DirectoryNamespace {
         let Some((scheme, first)) = stream.try_next().await.map_err(list_err)? else {
             return Ok(Vec::new());
         };
-        let mut table_versions = vec![first];
+        // Bounded after the scheme is read: the order check below depends on
+        // the first manifest listed, not the first one kept.
+        let in_range = |v: &TableVersion| before.is_none_or(|before| (v.version as u64) < before);
+        let mut table_versions = Vec::new();
+        if in_range(&first) {
+            table_versions.push(first);
+        }
 
         // Only V2 names may be trusted to match stream order: V2 filenames
         // invert and zero-pad the version, so a lexically-ordered stream
@@ -423,11 +547,27 @@ impl DirectoryNamespace {
         let list_is_ordered = self.object_store.list_is_lexically_ordered;
         let stream_matches_request =
             list_is_ordered && scheme == ManifestNamingScheme::V2 && descending;
-        let early_stop_at = limit.filter(|_| stream_matches_request);
+        //
+        // A V2 first entry is taken to mean the table uses V2 names, the same
+        // assumption `resolve_version_from_listing` makes when a dataset is
+        // opened, so the latest-version lookup stays one bounded listing on
+        // every backend. A V1 manifest met while scanning (a partly migrated
+        // table, or one sorting between V2 names) drops the early stop, and
+        // the listing is collected and sorted numerically. V1 names that sort
+        // after every manifest the early stop reads are not seen; such a table
+        // should finish `migrate_manifest_paths_v2`.
+        let mut early_stop_at = limit.filter(|_| stream_matches_request);
 
         while early_stop_at.is_none_or(|n| table_versions.len() < n) {
             match stream.try_next().await.map_err(list_err)? {
-                Some((_, manifest)) => table_versions.push(manifest),
+                Some((manifest_scheme, manifest)) => {
+                    if manifest_scheme != scheme {
+                        early_stop_at = None;
+                    }
+                    if in_range(&manifest) {
+                        table_versions.push(manifest);
+                    }
+                }
                 None => break,
             }
         }
@@ -449,8 +589,8 @@ impl DirectoryNamespace {
     /// Delete physical manifest files for the given table version ranges.
     ///
     /// This helper backs `batch_delete_table_versions`. It resolves each table's storage
-    /// location, computes the version file paths, and deletes them, returning an error on
-    /// the first failure.
+    /// location, computes the version file paths, and deletes them. On a failure, it
+    /// stops submitting deletes, but other keys in the current batch may be removed.
     ///
     /// Returns the number of files successfully deleted.
     pub(super) async fn delete_physical_version_files(
@@ -458,6 +598,15 @@ impl DirectoryNamespace {
         table_entries: &[TableDeleteEntry],
         branch: Option<&str>,
     ) -> Result<i64> {
+        // The native S3 store supports DeleteObjects and reports outcomes by key.
+        // Keep the existing single-path behavior for other providers.
+        let batch_s3_deletes = self.object_store.scheme() == "s3"
+            && !self
+                .storage_options
+                .as_ref()
+                .and_then(|options| options.get("use_opendal"))
+                .is_some_and(|value| str_is_truthy(value));
+
         let mut deleted_count = 0i64;
         for te in table_entries {
             let table_uri = self.resolve_table_location(&te.table_id).await?;
@@ -490,12 +639,34 @@ impl DirectoryNamespace {
                 })
                 .collect();
 
-            for (&v, version_path) in &location_by_version {
-                let vi = v as i64;
-                if !te.ranges.iter().any(|&(s, e)| vi >= s && (e < 0 || vi < e)) {
-                    continue;
+            let matched = location_by_version.into_iter().filter(|(version, _)| {
+                let version = *version as i64;
+                te.ranges
+                    .iter()
+                    .any(|&(start, end)| version >= start && (end < 0 || version < end))
+            });
+
+            if batch_s3_deletes {
+                // One S3 DeleteObjects request per batch limits partial deletion on
+                // a failure. Passing the full stream lets the client start up to 20
+                // requests before the first result is available.
+                const S3_DELETE_BATCH_SIZE: usize = 1_000;
+                let mut paths = matched.map(|(_, path)| path);
+                loop {
+                    let batch: Vec<_> = paths.by_ref().take(S3_DELETE_BATCH_SIZE).collect();
+                    if batch.is_empty() {
+                        break;
+                    }
+                    let pending = batch.iter().map(ToString::to_string).collect();
+                    let locations = stream::iter(batch.into_iter().map(Ok)).boxed();
+                    let results = self.object_store.delete_stream(locations);
+                    deleted_count += count_manifest_deletes(&table_uri, pending, results).await?;
                 }
-                match self.object_store.inner.delete(version_path).await {
+                continue;
+            }
+
+            for (v, version_path) in matched {
+                match self.object_store.inner.delete(&version_path).await {
                     Ok(_) => {
                         deleted_count += 1;
                     }
@@ -513,5 +684,96 @@ impl DirectoryNamespace {
             }
         }
         Ok(deleted_count)
+    }
+}
+
+async fn count_manifest_deletes(
+    table_uri: &str,
+    mut pending: HashSet<String>,
+    mut results: BoxStream<'static, object_store::Result<Path>>,
+) -> Result<i64> {
+    let mut deleted_count = 0;
+    while let Some(result) = results.next().await {
+        match result {
+            Ok(path) if pending.remove(path.as_ref()) => deleted_count += 1,
+            Err(ObjectStoreError::NotFound { ref path, .. }) if pending.remove(path) => {}
+            outcome => {
+                let message = match outcome {
+                    Ok(path) => format!("unexpected delete result for '{path}'"),
+                    Err(error) => error.to_string(),
+                };
+                return Err(NamespaceError::Internal {
+                    message: format!(
+                        "Failed to delete versions for table at '{table_uri}': {message}"
+                    ),
+                }
+                .into());
+            }
+        }
+    }
+    if !pending.is_empty() {
+        return Err(NamespaceError::Internal {
+            message: format!(
+                "Failed to delete versions for table at '{table_uri}': missing delete results for {} manifest(s)",
+                pending.len(),
+            ),
+        }
+        .into());
+    }
+    Ok(deleted_count)
+}
+
+/// Parse a table version `page_token`: the canonical decimal form of a
+/// non-negative version. Empty or absent means the first page.
+fn parse_version_page_token(page_token: Option<&str>) -> Result<Option<i64>> {
+    Ok(page_token
+        .filter(|token| !token.is_empty())
+        .map(|token| {
+            token
+                .parse::<i64>()
+                .ok()
+                .filter(|v| *v >= 0 && v.to_string() == token)
+                .ok_or_else(|| NamespaceError::InvalidInput {
+                    message: format!("Invalid table version page_token '{token}'"),
+                })
+        })
+        .transpose()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rstest::rstest;
+
+    #[rstest]
+    #[case::already_absent("v1.manifest", Some("v2.manifest"), None)]
+    #[case::wrong_key("v1.manifest", Some("v3.manifest"), Some("v3.manifest"))]
+    #[case::duplicate("v1.manifest", Some("v1.manifest"), Some("v1.manifest"))]
+    #[case::omitted("v1.manifest", None, Some("missing delete results"))]
+    #[tokio::test]
+    async fn delete_results_must_account_for_each_requested_key(
+        #[case] deleted: &str,
+        #[case] absent: Option<&str>,
+        #[case] expected_error: Option<&str>,
+    ) {
+        let pending = HashSet::from(["v1.manifest".to_string(), "v2.manifest".to_string()]);
+        let mut results = vec![Ok(Path::from(deleted))];
+        if let Some(path) = absent {
+            results.push(Err(ObjectStoreError::NotFound {
+                path: path.to_string(),
+                source: "object is absent".into(),
+            }));
+        }
+        let result = count_manifest_deletes(
+            "s3://bucket/table.lance",
+            pending,
+            stream::iter(results).boxed(),
+        )
+        .await;
+        if let Some(message) = expected_error {
+            assert!(result.unwrap_err().to_string().contains(message));
+        } else {
+            assert_eq!(result.unwrap(), 1);
+        }
     }
 }

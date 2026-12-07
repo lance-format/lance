@@ -27,10 +27,7 @@ use crate::{
         },
     },
     compression::validate_packed_struct_children,
-    constants::{
-        COMPRESSION_LEVEL_META_KEY, COMPRESSION_META_KEY, PACKED_STRUCT_LEGACY_META_KEY,
-        PACKED_STRUCT_META_KEY,
-    },
+    constants::{COMPRESSION_LEVEL_META_KEY, COMPRESSION_META_KEY, PACKED_STRUCT_META_KEY},
     encoder::{
         ArrayEncoder, ArrayEncodingStrategy, ColumnIndexSequence, EncodeTask, EncodedColumn,
         FieldEncoder, FieldEncodingContext, FieldEncodingStrategy, OutOfLineBuffers,
@@ -45,7 +42,6 @@ use crate::{
 };
 
 use lance_core::datatypes::{BLOB_DESC_FIELD, Field};
-use lance_core::utils::parse::str_is_truthy;
 use lance_core::{Error, Result};
 
 /// Field-to-column composition for the `pb::ArrayEncoding` grammar.
@@ -552,12 +548,7 @@ impl ArrayFieldEncodingStrategy {
                     )))
                 }
                 DataType::Struct(_) => {
-                    let field_metadata = &field.metadata;
-                    if field_metadata
-                        .get(PACKED_STRUCT_LEGACY_META_KEY)
-                        .map(|v| str_is_truthy(v))
-                        .unwrap_or(field_metadata.contains_key(PACKED_STRUCT_META_KEY))
-                    {
+                    if field.is_packed_struct() {
                         validate_packed_struct_children(field)?;
                         Ok(Box::new(PrimitiveFieldEncoder::try_new(
                             options,
@@ -608,6 +599,24 @@ impl ArrayFieldEncodingStrategy {
     }
 }
 
+/// Released 2.0 readers cannot parse the `decimal:32` and `decimal:64` logical
+/// types at any depth, including inside a packed struct, so the 2.0 grammar
+/// refuses a field that holds one anywhere in its tree.
+fn reject_decimal32_and_decimal64(field: &Field) -> Result<()> {
+    if field.logical_type.is_decimal32_or_decimal64() {
+        return Err(Error::invalid_input(format!(
+            "field '{}' has data type {}, which the selected file format cannot store; \
+             write Decimal32 and Decimal64 columns with file version 2.3 or later",
+            field.name,
+            field.data_type()
+        )));
+    }
+    field
+        .children
+        .iter()
+        .try_for_each(reject_decimal32_and_decimal64)
+}
+
 impl Default for ArrayFieldEncodingStrategy {
     fn default() -> Self {
         Self::new()
@@ -625,6 +634,9 @@ impl FieldEncodingStrategy for ArrayFieldEncodingStrategy {
         column_index: &mut ColumnIndexSequence,
         context: &FieldEncodingContext<'_>,
     ) -> Result<Box<dyn FieldEncoder>> {
+        // Children recurse through `create_field_encoder_raw`, not back through
+        // here, so check the whole tree once up front.
+        reject_decimal32_and_decimal64(field)?;
         let encoder = self.create_field_encoder_raw(field, column_index, context)?;
         Ok(Box::new(ValidatingFieldEncoder::new(
             encoder,
