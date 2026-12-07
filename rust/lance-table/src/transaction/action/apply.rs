@@ -3275,6 +3275,38 @@ mod tests {
         },
         "Internal"
     )]
+    #[case::committed_non_reusable_field_id_gate_without_its_mark(
+        || {
+            let mut manifest = backed_manifest();
+            manifest.writer_feature_flags |= FLAG_NON_REUSABLE_FIELD_IDS;
+            try_apply_onto(&manifest, Vec::new(), vec![mint_base()])
+        },
+        "Internal"
+    )]
+    #[case::segment_carrying_a_field_twice(
+        || try_apply_onto(
+            &backed_manifest(),
+            Vec::new(),
+            vec![Action::AddIndexSegment(
+                AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                    uuid: Uuid::new_v4(),
+                    name: "idx".into(),
+                    fields: Vec::new(),
+                    covering_fields: vec![FieldRef::Committed(0), FieldRef::Committed(0)],
+                    index_details: None,
+                    index_version: 1,
+                    covered_fragments: Some(Vec::new()),
+                    files: Vec::new(),
+                    base: None,
+                    created_at: None,
+                    dataset_version: None,
+                    data_change: false,
+                })
+                .unwrap(),
+            )],
+        ),
+        "Rejected"
+    )]
     fn test_an_apply_failure_is_classified(
         #[case] failure: fn() -> ApplyError,
         #[case] expected: &str,
