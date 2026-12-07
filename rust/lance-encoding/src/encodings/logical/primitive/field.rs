@@ -1965,6 +1965,32 @@ fn has_view_type(data_type: &DataType) -> bool {
     }
 }
 
+// Dictionary concatenation may introduce validity for values that were all-valid
+// on their original page, including children of fixed-size lists.
+fn dictionary_concat_validity_bytes(data_type: &DataType, num_values: u64) -> Result<u64> {
+    let validity = num_values.div_ceil(8);
+    let DataType::FixedSizeList(child, dimension) = data_type else {
+        return Ok(validity);
+    };
+    let dimension = u64::try_from(*dimension)
+        .ok()
+        .filter(|&dimension| dimension > 0)
+        .ok_or_else(|| {
+            Error::invalid_input(format!(
+                "FixedSizeList dimension must be positive, got {dimension}"
+            ))
+        })?;
+    let overflow = || {
+        Error::not_supported(format!(
+            "Dictionary concatenation validity overflowed u64 for {num_values} values of {data_type}"
+        ))
+    };
+    let child_values = num_values.checked_mul(dimension).ok_or_else(overflow)?;
+    dictionary_concat_validity_bytes(child.data_type(), child_values)?
+        .checked_add(validity)
+        .ok_or_else(overflow)
+}
+
 #[derive(Debug)]
 pub struct StructuralPrimitiveFieldDecoder {
     field: Arc<ArrowField>,
@@ -2000,14 +2026,9 @@ impl StructuralPrimitiveFieldDecoder {
                 self.field.data_type()
             )));
         }
-        // Page payloads do not include all buffers materialized by these Arrow
-        // layouts, including offsets or dictionary keys on all-null pages.
-        if rows != 0
-            && matches!(
-                self.field.data_type(),
-                DataType::FixedSizeList(..) | DataType::Dictionary(..)
-            )
-        {
+        // Variable-width list payloads do not bound all materialized child
+        // buffers, including offsets on all-null pages.
+        if rows != 0 && matches!(self.field.data_type(), DataType::FixedSizeList(..)) {
             return Err(Error::not_supported(format!(
                 "Cannot bound materialized buffers for {rows} rows of field '{}' ({})",
                 self.field.name(),
@@ -2021,6 +2042,12 @@ impl StructuralPrimitiveFieldDecoder {
             DataType::LargeUtf8 | DataType::LargeBinary => Some(8),
             _ => None,
         };
+        let dictionary_value_type = match self.field.data_type() {
+            DataType::Dictionary(_, value_type) => Some(value_type.as_ref()),
+            _ => None,
+        };
+        let mut dictionary_pages = 0_usize;
+        let mut dictionary_validity_bytes = 0_u64;
         for (page_num, page) in self.page_decoders.iter().enumerate() {
             if remaining == 0 {
                 break;
@@ -2031,6 +2058,27 @@ impl StructuralPrimitiveFieldDecoder {
                 page.num_rows()
             };
             let take = available.min(remaining);
+            // Retained dictionary pages bound both keys and shared values.
+            // Other layouts, including all-null pages, may materialize buffers
+            // that their page estimate omits. Only inspect selected pages.
+            if take != 0
+                && let Some(value_type) = dictionary_value_type
+            {
+                let dictionary_len = page.dictionary_len().ok_or_else(|| {
+                    Error::not_supported(format!(
+                        "Cannot bound materialized buffers for {take} rows of field '{}' ({}) on page {page_num} without a retained dictionary",
+                        self.field.name(),
+                        self.field.data_type()
+                    ))
+                })?;
+                let validity = dictionary_concat_validity_bytes(value_type, dictionary_len)?;
+                dictionary_validity_bytes = dictionary_validity_bytes
+                    .checked_add(validity)
+                    .ok_or_else(|| {
+                        Error::not_supported("Dictionary concatenation validity overflowed u64")
+                    })?;
+                dictionary_pages += 1;
+            }
             let page_bytes = if let Some(offset_width) = offset_width {
                 let page_bytes = page.decoded_expanded_bytes(take)?;
                 let offset_bytes = take
@@ -2061,6 +2109,13 @@ impl StructuralPrimitiveFieldDecoder {
                 rows - remaining,
                 rows,
             )));
+        }
+        if dictionary_pages > 1 {
+            total = total
+                .checked_add(dictionary_validity_bytes)
+                .ok_or_else(|| {
+                    Error::not_supported("Concatenated dictionary byte count overflowed u64")
+                })?;
         }
         Ok(total)
     }

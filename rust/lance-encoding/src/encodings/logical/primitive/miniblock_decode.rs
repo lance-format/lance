@@ -1574,6 +1574,19 @@ struct MiniBlockDecoder {
 }
 
 impl MiniBlockDecoder {
+    fn has_materialized_dictionary_buffers(dictionary: &DataBlock) -> bool {
+        match dictionary {
+            DataBlock::FixedWidth(_) | DataBlock::VariableWidth(_) => true,
+            DataBlock::Nullable(nullable) => {
+                Self::has_materialized_dictionary_buffers(&nullable.data)
+            }
+            DataBlock::FixedSizeList(list) => {
+                Self::has_materialized_dictionary_buffers(&list.child)
+            }
+            _ => false,
+        }
+    }
+
     fn visit_planned_chunks(
         &self,
         num_rows: u64,
@@ -1760,6 +1773,13 @@ impl StructuralPageDecoder for MiniBlockDecoder {
             return Ok(0);
         }
         if let Some(dictionary) = &self.dictionary {
+            // data_size() only bounds layouts whose Arrow buffers already exist.
+            // All-null values, including nested list children, allocate on decode.
+            if !Self::has_materialized_dictionary_buffers(dictionary) {
+                return Err(Error::not_supported(format!(
+                    "Cannot bound materialized dictionary buffers for {num_rows} rows"
+                )));
+            }
             // Decoded dictionary indices are at most 64 bits wide and the shared
             // dictionary block is counted once per drained batch.
             let index_bytes = num_rows.checked_mul(8).ok_or_else(|| {
@@ -2988,7 +3008,8 @@ mod tests {
     use std::sync::Arc;
 
     use arrow_array::{
-        Array, ArrayRef, BinaryArray, LargeBinaryArray, LargeStringArray, StringArray,
+        Array, ArrayRef, BinaryArray, BooleanArray, FixedSizeListArray, Int32Array,
+        LargeBinaryArray, LargeStringArray, StringArray,
     };
     use arrow_schema::{DataType, Field};
     use bytes::Bytes;
@@ -3013,7 +3034,8 @@ mod tests {
     };
     use crate::encodings::logical::primitive::tests::encoded_u16_frame;
     use crate::encodings::logical::primitive::{
-        LoadedChunk, MINIBLOCK_ALIGNMENT, StructuralPrimitiveFieldDecoder,
+        LoadedChunk, MINIBLOCK_ALIGNMENT, SimpleAllNullScheduler, StructuralPageScheduler,
+        StructuralPrimitiveFieldDecoder,
     };
     #[cfg(feature = "zstd")]
     use crate::encodings::logical::r#struct::StructuralStructDecoder;
@@ -3032,6 +3054,7 @@ mod tests {
     use crate::encodings::physical::value::{ValueDecompressor, ValueEncoder};
     use crate::format::{EncodingUtils, metadata};
     use crate::repdef::DefinitionInterpretation;
+    use crate::testing::SimulatedScheduler;
 
     use super::{
         ChunkDrainInstructions, ChunkInstructions, DecodeMiniBlockTask, MiniBlockDecoder,
@@ -4645,6 +4668,225 @@ mod tests {
         assert_eq!(decoded.array.data_type(), &data_type);
         assert_eq!(decoded.array.len(), 4);
         assert_eq!(decoded.array.to_data().child_data()[0].len(), 3);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_miniblock_planned_dictionary_mixed_pages(
+        #[values(false, true)] is_nullable: bool,
+        #[values(false, true)] has_null_page: bool,
+    ) {
+        let data_type = DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8));
+        let mut field = StructuralPrimitiveFieldDecoder::new(
+            &Arc::new(Field::new(
+                "value",
+                data_type.clone(),
+                is_nullable || has_null_page,
+            )),
+            true,
+        );
+        let mut expected_values = Vec::new();
+        for (page_num, values) in [
+            ["", "abc", "longest value"],
+            ["", "def", "another longest value"],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let indices = [2, 1, 0, 2];
+            let dictionary =
+                DataBlock::from_decoded_array(Arc::new(StringArray::from(values.to_vec())));
+            let page = dictionary_test_page(dictionary, &indices, is_nullable);
+            field
+                .accept_page(LoadedPageShard {
+                    decoder: Box::new(page),
+                    path: VecDeque::new(),
+                })
+                .unwrap();
+            expected_values.extend(indices.iter().enumerate().map(|(i, &index)| {
+                (!is_nullable || !i.is_multiple_of(3)).then_some(values[index as usize])
+            }));
+            if page_num == 0 && has_null_page {
+                let io: Arc<dyn crate::EncodingsIo> =
+                    Arc::new(SimulatedScheduler::new(Bytes::new()));
+                let page = SimpleAllNullScheduler::default()
+                    .schedule_ranges(&[0..2], &io)
+                    .unwrap()
+                    .pop()
+                    .unwrap()
+                    .decoder_fut
+                    .await
+                    .unwrap();
+                field
+                    .accept_page(LoadedPageShard {
+                        decoder: page,
+                        path: VecDeque::new(),
+                    })
+                    .unwrap();
+                expected_values.extend([None, None]);
+            }
+        }
+
+        let prefix = field.decoded_bytes(4).unwrap();
+        if has_null_page {
+            let err = field.decoded_bytes(5).unwrap_err();
+            assert!(matches!(err, lance_core::Error::NotSupported { .. }));
+            assert!(err.to_string().contains("without a retained dictionary"));
+            assert_eq!(field.decoded_bytes(4).unwrap(), prefix);
+        }
+        let batches: &[u64] = if has_null_page {
+            &[1, 3, 2, 1, 3]
+        } else {
+            &[1, 4, 3]
+        };
+        let mut start = 0;
+        for &num_rows in batches {
+            assert_eq!(field.plan_decoded_bytes(0).unwrap(), [0; 8]);
+            let planned = if has_null_page && start == 4 {
+                for err in [
+                    field.decoded_bytes(num_rows).unwrap_err(),
+                    field.plan_decoded_bytes(num_rows).unwrap_err(),
+                ] {
+                    assert!(matches!(err, lance_core::Error::NotSupported { .. }));
+                    assert!(err.to_string().contains("without a retained dictionary"));
+                }
+                None
+            } else {
+                let planned = field.decoded_bytes(num_rows).unwrap();
+                assert_eq!(field.decoded_bytes(num_rows).unwrap(), planned);
+                Some(planned)
+            };
+            let decoded = field.drain(num_rows).unwrap().decode().unwrap();
+            assert_eq!(decoded.array.data_type(), &data_type);
+            if let Some(planned) = planned {
+                let actual = decoded.array.to_data().get_slice_memory_size().unwrap() as u64;
+                assert!(planned >= actual, "planned {planned}, actual {actual}");
+            }
+            let end = start + num_rows as usize;
+            let expected = StringArray::from(expected_values[start..end].to_vec());
+            let values = arrow_cast::cast(decoded.array.as_ref(), &DataType::Utf8).unwrap();
+            assert_eq!(values.as_ref(), &expected as &dyn Array);
+            start = end;
+        }
+        assert_eq!(start, expected_values.len());
+        assert_eq!(field.plan_decoded_bytes(0).unwrap(), [0; 8]);
+    }
+
+    #[rstest]
+    #[case::int32(false, false)]
+    #[case::boolean(true, false)]
+    #[case::nested_int32(false, true)]
+    #[case::nested_boolean(true, true)]
+    fn test_miniblock_planned_dictionary_cross_page_validity(
+        #[case] is_boolean: bool,
+        #[case] is_nested: bool,
+    ) {
+        let mut expected_values = Vec::new();
+        for is_nullable in [false, true] {
+            let values: ArrayRef = if is_boolean {
+                Arc::new(BooleanArray::from_iter(
+                    (0..128).map(|i| (!is_nullable || i % 2 != 0).then_some(i % 3 == 0)),
+                ))
+            } else {
+                Arc::new(Int32Array::from_iter(
+                    (0..128).map(|i| (!is_nullable || i % 2 != 0).then_some(i)),
+                ))
+            };
+            let mut values: ArrayRef = Arc::new(FixedSizeListArray::new(
+                Arc::new(Field::new("item", values.data_type().clone(), true)),
+                128,
+                values,
+                None,
+            ));
+            if is_nested {
+                values = Arc::new(FixedSizeListArray::new(
+                    Arc::new(Field::new("item", values.data_type().clone(), true)),
+                    1,
+                    values,
+                    None,
+                ));
+            }
+            expected_values.push(values);
+        }
+        let value_type = expected_values[0].data_type().clone();
+        let data_type = DataType::Dictionary(Box::new(DataType::UInt32), Box::new(value_type));
+        let mut field = StructuralPrimitiveFieldDecoder::new(
+            &Arc::new(Field::new("value", data_type.clone(), false)),
+            true,
+        );
+        for values in &expected_values {
+            let dictionary = DataBlock::from_decoded_array(values.clone());
+            let page = dictionary_test_page(dictionary, &[0], false);
+            field
+                .accept_page(LoadedPageShard {
+                    decoder: Box::new(page),
+                    path: VecDeque::new(),
+                })
+                .unwrap();
+        }
+        let planned = field.decoded_bytes(2).unwrap();
+        let decoded = field.drain(2).unwrap().decode().unwrap();
+        assert_eq!(decoded.array.data_type(), &data_type);
+        let actual = decoded.array.to_data().get_slice_memory_size().unwrap() as u64;
+        let expected = arrow_select::concat::concat(
+            &expected_values
+                .iter()
+                .map(|array| array.as_ref())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(decoded.array.to_data().child_data()[0], expected.to_data());
+        assert!(planned >= actual, "planned {planned}, actual {actual}");
+    }
+
+    #[rstest]
+    fn test_miniblock_planned_dictionary_materialized_values(
+        #[values(false, true)] is_fsl: bool,
+        #[values(false, true)] has_all_null_values: bool,
+    ) {
+        let mut values: ArrayRef = Arc::new(Int32Array::from_iter(
+            (0..128).map(|i| (!has_all_null_values && i % 2 != 0).then_some(i)),
+        ));
+        if is_fsl {
+            values = Arc::new(FixedSizeListArray::new(
+                Arc::new(Field::new("item", DataType::Int32, true)),
+                128,
+                values,
+                None,
+            ));
+        }
+        let data_type = DataType::Dictionary(
+            Box::new(DataType::UInt32),
+            Box::new(values.data_type().clone()),
+        );
+        let mut field = StructuralPrimitiveFieldDecoder::new(
+            &Arc::new(Field::new("value", data_type.clone(), false)),
+            true,
+        );
+        let dictionary = DataBlock::from_decoded_array(values.clone());
+        let page = dictionary_test_page(dictionary, &[if is_fsl { 0 } else { 1 }], false);
+        field
+            .accept_page(LoadedPageShard {
+                decoder: Box::new(page),
+                path: VecDeque::new(),
+            })
+            .unwrap();
+        assert_eq!(field.decoded_bytes(0).unwrap(), 0);
+        let planned = field.decoded_bytes(1);
+        let decoded = field.drain(1).unwrap().decode().unwrap();
+        assert_eq!(decoded.array.data_type(), &data_type);
+        assert_eq!(decoded.array.to_data().child_data()[0], values.to_data());
+        let actual = decoded.array.to_data().get_slice_memory_size().unwrap() as u64;
+        if has_all_null_values {
+            assert!(
+                matches!(&planned, Err(lance_core::Error::NotSupported { .. })),
+                "planned {planned:?}, materialized {actual} bytes"
+            );
+            assert!(planned.unwrap_err().to_string().contains("materialized"));
+        } else {
+            let planned = planned.unwrap();
+            assert!(planned >= actual, "planned {planned}, actual {actual}");
+        }
     }
 
     #[test]
