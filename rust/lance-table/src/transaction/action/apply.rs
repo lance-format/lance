@@ -3326,6 +3326,17 @@ mod tests {
         },
         "Rejected"
     )]
+    #[case::committed_managed_blobs_setting_that_is_not_a_boolean(
+        || {
+            let mut manifest = backed_manifest();
+            manifest
+                .schema
+                .metadata
+                .insert(MANAGED_BLOBS_META_KEY.to_string(), "maybe".to_string());
+            try_apply_onto(&manifest, Vec::new(), vec![mint_base()])
+        },
+        "Internal"
+    )]
     #[case::committed_manifest_with_a_half_set_sticky_flag(
         || {
             let mut manifest = backed_manifest();
