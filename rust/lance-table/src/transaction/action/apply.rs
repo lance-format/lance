@@ -3309,6 +3309,53 @@ mod tests {
         ),
         "Rejected"
     )]
+    // The coverage check runs on every commit to a table with a MemWAL index.
+    #[case::commit_onto_unreadable_committed_mem_wal_details(
+        || {
+            let mut mem_wal = new_mem_wal_index_meta(1, MemWalIndexDetails::default()).unwrap();
+            mem_wal.index_details = None;
+            try_apply_onto(&backed_manifest(), vec![mem_wal], vec![mint_base()])
+        },
+        "Internal"
+    )]
+    #[case::mem_wal_replaced_with_unreadable_details(
+        || {
+            let committed = new_mem_wal_index_meta(1, MemWalIndexDetails::default()).unwrap();
+            let committed_uuid = committed.uuid;
+            try_apply_onto(
+                &backed_manifest(),
+                vec![committed],
+                vec![
+                    Action::RemoveIndexSegment(
+                        RemoveIndexSegment::try_new_unchecked(
+                            committed_uuid,
+                            MEM_WAL_INDEX_NAME,
+                            true,
+                        )
+                        .unwrap(),
+                    ),
+                    Action::AddIndexSegment(
+                        AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                            uuid: Uuid::new_v4(),
+                            name: MEM_WAL_INDEX_NAME.into(),
+                            fields: Vec::new(),
+                            covering_fields: Vec::new(),
+                            index_details: None,
+                            index_version: 0,
+                            covered_fragments: None,
+                            files: Vec::new(),
+                            base: None,
+                            created_at: None,
+                            dataset_version: None,
+                            data_change: true,
+                        })
+                        .unwrap(),
+                    ),
+                ],
+            )
+        },
+        "Rejected"
+    )]
     #[case::segment_carrying_a_field_twice(
         || try_apply_onto(
             &backed_manifest(),
