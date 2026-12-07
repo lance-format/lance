@@ -31,7 +31,7 @@ public final class CompactionGroup {
   private final List<Integer> fragmentIds;
 
   /**
-   * @param fragmentIds the ids of the group's fragments, in ascending order
+   * @param fragmentIds the ids of the group's fragments, in unsigned ascending order
    */
   public CompactionGroup(List<Integer> fragmentIds) {
     Preconditions.checkNotNull(fragmentIds, "fragmentIds must not be null");
@@ -41,7 +41,7 @@ public final class CompactionGroup {
     this.fragmentIds = Collections.unmodifiableList(new ArrayList<>(fragmentIds));
   }
 
-  /** The ids of the group's fragments, in ascending order. */
+  /** The ids of the group's fragments, in unsigned ascending order. */
   public List<Integer> getFragmentIds() {
     return fragmentIds;
   }

@@ -182,14 +182,8 @@ fn import_compaction_groups(env: &mut JNIEnv, groups: &JObject) -> Result<Vec<Co
         let fragments = env
             .get_integers(&ids)?
             .into_iter()
-            .map(|id| {
-                u64::try_from(id).map(Fragment::new).map_err(|_| {
-                    crate::Error::input_error(format!(
-                        "compaction group fragment ids must be non-negative, got {id}"
-                    ))
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+            .map(|id| Fragment::new(u64::from(id as u32)))
+            .collect();
         Ok(CompactionGroup {
             fragments,
             output_clustering_id: None,

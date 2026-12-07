@@ -26,6 +26,7 @@ import org.lance.compaction.RewriteResult;
 import org.lance.compaction.SourceBudgetMode;
 import org.lance.compaction.TaskData;
 import org.lance.file.LanceFileReader;
+import org.lance.operation.ReserveFragments;
 import org.lance.schema.SqlExpressions;
 
 import com.google.protobuf.CodedInputStream;
@@ -410,10 +411,22 @@ public class CompactionTest {
       TestUtils.SimpleTestDataset testDataset =
           new TestUtils.SimpleTestDataset(allocator, datasetPath);
       testDataset.createEmptyDataset().close();
-      testDataset.write(1, 10).close();
-      testDataset.write(2, 10).close();
-      testDataset.write(3, 10).close();
-      try (Dataset dataset = testDataset.write(4, 10)) {
+      try (Dataset first = testDataset.write(1, 10);
+          Transaction reserve =
+              new Transaction.Builder()
+                  .readVersion(first.version())
+                  .operation(ReserveFragments.builder().numFragments(Integer.MAX_VALUE).build())
+                  .build();
+          Dataset reserved = new CommitBuilder(first).execute(reserve)) {
+        testDataset.write(reserved.version(), 10).close();
+      }
+      testDataset.write(4, 10).close();
+      try (Dataset dataset = testDataset.write(5, 10)) {
+        List<Fragment> fragments = dataset.getFragments();
+        int second = fragments.get(1).metadata().getId();
+        int third = fragments.get(2).metadata().getId();
+        int fourth = fragments.get(3).metadata().getId();
+        assertEquals(1L << 31, Integer.toUnsignedLong(second));
         CompactionOptions options =
             CompactionOptions.builder().withTargetRowsPerFragment(100).build();
 
@@ -425,7 +438,7 @@ public class CompactionTest {
                         dataset,
                         Arrays.asList(
                             new CompactionGroup(Collections.singletonList(0)),
-                            new CompactionGroup(Arrays.asList(0, 1))),
+                            new CompactionGroup(Arrays.asList(0, second))),
                         options));
         assertTrue(refused.getMessage().contains("more than one compaction group"));
 
@@ -434,8 +447,8 @@ public class CompactionTest {
             Compaction.planCompactionGroups(
                 dataset,
                 Arrays.asList(
-                    new CompactionGroup(Arrays.asList(0, 2)),
-                    new CompactionGroup(Arrays.asList(1, 3))),
+                    new CompactionGroup(Arrays.asList(0, third)),
+                    new CompactionGroup(Arrays.asList(second, fourth))),
                 options);
         List<List<Integer>> planned = new ArrayList<>();
         List<RewriteResult> results = new ArrayList<>();
@@ -447,7 +460,8 @@ public class CompactionTest {
           planned.add(ids);
           results.add(serializeAndDeserialize(task).execute(dataset));
         }
-        assertEquals(Arrays.asList(Arrays.asList(0, 2), Arrays.asList(1, 3)), planned);
+        assertEquals(
+            Arrays.asList(Arrays.asList(0, third), Arrays.asList(second, fourth)), planned);
 
         Compaction.commitCompaction(dataset, results, plan.getCompactionOptions());
         dataset.checkoutLatest();
