@@ -18,6 +18,7 @@ use lance_index::prefilter::PreFilter;
 use lance_index::scalar::inverted::builder::ScoredDoc;
 use lance_index::scalar::inverted::query::{FtsSearchParams, Operator, Tokens};
 use lance_index::scalar::inverted::{CombinedFieldColumn, InvertedIndex, MemBM25Scorer};
+use lance_index::vector::graph::OrderedFloat;
 use lance_table::format::IndexMetadata;
 
 use super::matches::PreparedMatch;
@@ -497,6 +498,63 @@ pub(super) async fn combined_columns_the_prefilter_may_match(
     retained
 }
 
+/// One segment's hit under the order a multi-segment search emits in: higher
+/// score first, then the lower segment ordinal, then the segment's own rank.
+///
+/// A segment cannot be ranked here on its stored identifier. Each one has
+/// already cut to its own top-k keyed on `(score DESC, partition ASC, doc id
+/// ASC)`, so ordering the merge on the identifier would cut on a key the
+/// segments did not select by, and a bounded result would stop being a prefix
+/// of either order. `rank` -- the hit's position in the list its segment
+/// returned -- *is* that segment's key, already materialized, so keying on
+/// `(segment, rank)` extends each segment's own order into a total one across
+/// all of them. This is what Lucene's `TopDocs.merge` does with
+/// `(shardIndex, doc)`.
+///
+/// Both ordinals are stored reversed so the derived order ranks a later
+/// segment and a later rank lower: the heap's smallest element is then the
+/// candidate a full heap should evict.
+#[derive(Debug, PartialEq, Eq)]
+struct RankedSegmentDoc {
+    score: OrderedFloat,
+    segment_ordinal: std::cmp::Reverse<usize>,
+    rank: std::cmp::Reverse<usize>,
+    document: ScoredDoc,
+}
+
+impl RankedSegmentDoc {
+    fn new(segment_ordinal: usize, rank: usize, document: ScoredDoc) -> Self {
+        Self {
+            score: document.score,
+            segment_ordinal: std::cmp::Reverse(segment_ordinal),
+            rank: std::cmp::Reverse(rank),
+            document,
+        }
+    }
+
+    fn key(
+        &self,
+    ) -> (
+        OrderedFloat,
+        std::cmp::Reverse<usize>,
+        std::cmp::Reverse<usize>,
+    ) {
+        (self.score, self.segment_ordinal, self.rank)
+    }
+}
+
+impl Ord for RankedSegmentDoc {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key().cmp(&other.key())
+    }
+}
+
+impl PartialOrd for RankedSegmentDoc {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 pub(super) async fn search_prepared_segments(
     indices: &[Arc<InvertedIndex>],
     prepared: Arc<PreparedMatch>,
@@ -539,13 +597,14 @@ pub(super) async fn search_prepared_segments(
     let mut candidates = std::collections::BinaryHeap::new();
     let searches = indices
         .iter()
-        .map(|index| {
+        .enumerate()
+        .map(|(segment_ordinal, index)| {
             let index = Arc::clone(index);
             let prepared = prepared.clone();
             let pre_filter = pre_filter.clone();
             let metrics = metrics.clone();
             async move {
-                if let Some(initial_score_floor) = initial_score_floor {
+                let documents = if let Some(initial_score_floor) = initial_score_floor {
                     index
                         .bm25_search_prepared_documents_with_score_floor(
                             prepared.query.clone(),
@@ -566,18 +625,20 @@ pub(super) async fn search_prepared_segments(
                             metrics,
                         )
                         .await
-                }
+                }?;
+                Result::Ok((segment_ordinal, documents))
             }
         })
         .collect::<Vec<_>>();
     let searches = stream::iter(searches).buffer_unordered(get_num_compute_intensive_cpus());
     let mut searches = searches;
 
-    while let Some(documents) = searches.try_next().await? {
-        for document in documents {
+    while let Some((segment_ordinal, documents)) = searches.try_next().await? {
+        for (rank, document) in documents.into_iter().enumerate() {
+            let document = RankedSegmentDoc::new(segment_ordinal, rank, document);
             if candidates.len() < limit {
                 candidates.push(std::cmp::Reverse(document));
-            } else if candidates.peek().unwrap().0.score < document.score {
+            } else if candidates.peek().is_some_and(|worst| worst.0 < document) {
                 candidates.pop();
                 candidates.push(std::cmp::Reverse(document));
             }
@@ -591,7 +652,7 @@ pub(super) async fn search_prepared_segments(
     };
     Ok(documents
         .into_iter()
-        .map(|std::cmp::Reverse(document)| document)
+        .map(|std::cmp::Reverse(document)| document.document)
         .collect())
 }
 

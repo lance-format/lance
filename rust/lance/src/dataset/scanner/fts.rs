@@ -2324,6 +2324,10 @@ impl Scanner {
             plan,
             Partitioning::RoundRobinBatch(1),
         )?);
+        // Score alone, with no tiebreak: this sort reaches only the union of an
+        // indexed and a flat plan, and the flat side carries no identifier the
+        // index side shares. Ties here are therefore not stable -- see
+        // [`Self::fts_score_sort_exprs`] for why, and what it would take to fix.
         let sort_expr = PhysicalSortExpr {
             expr: expressions::col(SCORE_COL, plan.schema().as_ref())?,
             options: SortOptions {
@@ -2418,6 +2422,48 @@ impl Scanner {
         }
         Ok(flat_match_plan)
     }
+
+    /// Which query shapes preserve the index's tie order -- and which do not.
+    ///
+    /// The inverted index cuts its top-k on `(score DESC, segment ASC,
+    /// partition ASC, doc id ASC)`, a total order, so a bounded search returns a
+    /// prefix of the order it emits in and `limit`/`offset` paging through a tie
+    /// neither skips nor repeats a row. That guarantee survives only where
+    /// nothing re-cuts the result on a *different* key.
+    ///
+    /// **Holds** for a single-column `Match`/`Phrase` over a fully indexed
+    /// dataset: [`Self::combine_fts_leaf_plans`] returns the indexed plan
+    /// unwrapped, so no sort sits above the leaf and the limit node slices the
+    /// order the index emitted.
+    ///
+    /// **Does not hold**, today, in two places:
+    ///
+    /// * `Match`/`Phrase` over a dataset with *unindexed fragments*. The indexed
+    ///   and flat plans are unioned and sorted on score alone, with no tiebreak.
+    ///   A `SortExec` carrying a fetch runs DataFusion's `TopK`, which rejects a
+    ///   row tying the heap max and so keeps whichever tied rows arrive first --
+    ///   and the union's `RepartitionExec` does not preserve input order, so
+    ///   arrival is a race between the two subtrees. Which tied rows survive,
+    ///   and the order they emit in, both vary run to run.
+    /// * `MultiMatch`. Its arms are bounded by the page's own `limit + offset`
+    ///   and each selects by the index's doc-identity order, while this sort
+    ///   re-cuts the union on `(score, row_id)`. Widening the page admits arm
+    ///   hits whose row ids interleave with the ones already returned, so a page
+    ///   can repeat a row and drop another -- deterministically, which makes it
+    ///   harder to notice than a race.
+    ///
+    /// `CombinedFields` is **not** affected: `combined_fields_search` selects on
+    /// `(score DESC, row_id ASC)`, the same key this sort applies, and its flat
+    /// child is unbounded, so the re-cut sees every candidate.
+    ///
+    /// Closing either gap needs more than a tiebreak key. Lucene and
+    /// Elasticsearch pair the `(score, shard, doc)` order with cursor
+    /// pagination (`search_after` over a point-in-time view) precisely because
+    /// offset paging has to re-run the query wider for every page and re-cut the
+    /// result; Elasticsearch caps `from`/`size` at `index.max_result_window` and
+    /// steers deep paging to the cursor instead. Fixing these here means either
+    /// adopting a cursor, or carrying the index's tiebreak out as a sort column
+    /// through the `AggregateExec` that dedups by row id. Left to a follow-up.
 
     /// Sort keys for an FTS plan whose scores come from more than one source, or
     /// from a source that does not sort.

@@ -927,7 +927,7 @@ impl InvertedIndex {
         Ok(ranked
             .into_sorted_vec()
             .into_iter()
-            .map(|Reverse(doc)| (doc.row_id, doc.score.0))
+            .map(|Reverse(RankedScoredDoc(doc))| (doc.row_id, doc.score.0))
             .unzip())
     }
 
