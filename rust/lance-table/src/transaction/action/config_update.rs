@@ -7,7 +7,10 @@ use super::apply::{ApplyError, ApplyResult, ApplyState};
 use super::footprint::UnenforcedKey;
 use super::proto::required;
 use super::{ConfigMap, Coordinate, FieldRef, Footprint};
-use crate::feature_flags::{AUTO_CLEANUP_INTERVAL_KEY, ZONE_WRITE_SEEDS_VERSION_KEY};
+use crate::feature_flags::{
+    AUTO_CLEANUP_INTERVAL_KEY, MANAGED_BLOBS_META_KEY, ZONE_WRITE_SEEDS_VERSION_KEY,
+    managed_blobs_enabled,
+};
 use crate::format::pb_actions;
 use crate::transaction::UpdateMap;
 use crate::transaction::update_map::apply_update_map;
@@ -145,6 +148,16 @@ impl ConfigUpdate {
         }
         if let Some(updates) = &self.schema_metadata {
             apply_update_map(&mut state.schema_mut().metadata, updates);
+            // Checked here, where the value is the set's, so a later read of
+            // it can only fail on a committed value.
+            if updates.replace
+                || updates
+                    .update_entries
+                    .iter()
+                    .any(|entry| entry.key == MANAGED_BLOBS_META_KEY)
+            {
+                managed_blobs_enabled(state.schema()).map_err(ApplyError::Rejected)?;
+            }
         }
         if self.field_metadata.is_empty() {
             return Ok(());

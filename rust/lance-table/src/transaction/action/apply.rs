@@ -542,7 +542,8 @@ impl<'a> ApplyState<'a> {
         // here is a committed sequence that cannot be read.
         apply_range_segments(&mut manifest, Some(current_manifest))
             .map_err(ApplyError::Internal)?;
-        if managed_blobs_enabled(&manifest.schema).map_err(ApplyError::Rejected)? {
+        // A value the set wrote was checked when its ConfigUpdate applied.
+        if managed_blobs_enabled(&manifest.schema).map_err(ApplyError::Internal)? {
             manifest.reader_feature_flags |= FLAG_MANAGED_BLOBS;
             manifest.writer_feature_flags |= FLAG_MANAGED_BLOBS;
         }
@@ -3336,6 +3337,14 @@ mod tests {
             try_apply_onto(&manifest, Vec::new(), vec![mint_base()])
         },
         "Internal"
+    )]
+    #[case::managed_blobs_setting_the_set_wrote_that_is_not_a_boolean(
+        || try_apply_onto(
+            &backed_manifest(),
+            Vec::new(),
+            vec![set_schema_metadata(MANAGED_BLOBS_META_KEY, "maybe")],
+        ),
+        "Rejected"
     )]
     #[case::committed_manifest_with_a_half_set_sticky_flag(
         || {
