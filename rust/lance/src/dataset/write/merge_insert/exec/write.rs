@@ -740,7 +740,7 @@ impl FullSchemaMergeInsertExec {
                         None,
                         false,
                         false,
-                        Some(created_blob_payloads.clone()),
+                        Some(created_blob_payloads.including_new_data_files()),
                         None,
                     )
                     .await?;

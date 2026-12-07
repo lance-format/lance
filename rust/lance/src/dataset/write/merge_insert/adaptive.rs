@@ -4,7 +4,7 @@
 use super::{MergeInsertJob, MergeInsertParams};
 use crate::Dataset;
 use crate::dataset::ProjectionRequest;
-use crate::dataset::blob::{BlobPayloadInventory, BlobV2BatchRewritePlan};
+use crate::dataset::blob::BlobV2BatchRewritePlan;
 use crate::dataset::fragment::{FileFragment, FragReadConfig};
 use crate::dataset::utils::make_rowid_capture_stream;
 use crate::dataset::write::{
@@ -22,6 +22,7 @@ use lance_datafusion::projection::ProjectionPlan;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::stream::RecordBatchStreamAdapter;
 use lance_table::format::{Fragment, index_details_use_ranked_text_postings, is_detached_version};
+use lance_table_runtime::write::StagedWriteInventory;
 use roaring::{RoaringBitmap, RoaringTreemap};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -346,7 +347,7 @@ pub(super) async fn write_sparse_rows(
     params: &MergeInsertParams,
     write_params: &WriteParams,
     target_bases: Option<Vec<TargetBaseInfo>>,
-    created_blob_payloads: &BlobPayloadInventory,
+    inventory: &StagedWriteInventory,
     batch_bytes: usize,
     mut receiver: mpsc::Receiver<RecordBatch>,
 ) -> Result<MovedRows> {
@@ -456,7 +457,7 @@ pub(super) async fn write_sparse_rows(
         None,
         false,
         false,
-        has_blob_v2.then(|| created_blob_payloads.clone()),
+        Some(inventory.including_new_data_files()),
         None,
     )
     .await?;

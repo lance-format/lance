@@ -4,7 +4,7 @@
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 use arrow_array::cast::AsArray;
@@ -13,12 +13,13 @@ use arrow_array::{Array, ArrayRef, GenericListArray, OffsetSizeTrait, RecordBatc
 use arrow_buffer::{OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField};
 use bytes::Bytes;
+use futures::FutureExt;
 use futures::future::BoxFuture;
-use futures::{FutureExt, StreamExt};
 use lance_arrow::{FieldExt, list::ListArrayExt, r#struct::StructArrayExt};
 use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
 use object_store::path::Path;
 
+use super::BlobPayloadInventory;
 use super::BlobWriteSources;
 use super::external::{
     ExternalBaseResolver, collect_external_blob_uris, normalize_external_absolute_uri,
@@ -46,180 +47,20 @@ use crate::blob::thresholds::{
 // Some Reader implementations buffer a whole requested range.
 const BLOB_SOURCE_MAX_REQUEST_SIZE: usize = 8 * 1024 * 1024;
 
-/// The `_blobs/<uuid>.blob` payload objects a write created.
-///
-/// Nothing else records them: they are not part of any fragment's file list,
-/// and a descriptor scan over the written fragments cannot tell a payload this
-/// write created from a reused Managed descriptor that points at a live one.
-/// A caller that discards the write's result uses this inventory to delete
-/// exactly what the write created. Clones share the same inventory.
-#[derive(Debug, Clone, Default)]
-pub struct BlobPayloadInventory(Arc<Mutex<OwnedPayloads>>);
-
-#[derive(Debug, Default)]
-struct OwnedPayloads {
-    paths: Vec<(ObjectStore, Path)>,
-    cancelled: bool,
-    cleanup: Vec<futures::future::Shared<BoxFuture<'static, ()>>>,
-}
-
-impl OwnedPayloads {
-    fn schedule(
-        &mut self,
-        runtime: &tokio::runtime::Handle,
-        work: impl Future<Output = ()> + Send + 'static,
-    ) {
-        let task = runtime.spawn(work);
-        self.cleanup.push(
-            async move {
-                if let Err(error) = task.await {
-                    log::warn!("Managed blob cleanup did not complete: {error}");
-                }
-            }
-            .boxed()
-            .shared(),
-        );
-    }
-}
-
-impl BlobPayloadInventory {
-    fn record(&self, object_store: &ObjectStore, path: &Path) -> Result<()> {
-        let mut owned = self.0.lock().unwrap();
-        if owned.cancelled {
-            return Err(Error::io(
-                "Managed blob write cancelled before opening its payload",
-            ));
-        }
-        owned.paths.push((object_store.clone(), path.clone()));
-        Ok(())
-    }
-
-    /// Clean up newly created payloads if this staging future fails or is cancelled.
-    /// Success hands them to the caller that received the staged transaction.
-    pub async fn stage<T>(&self, write: impl Future<Output = Result<T>>) -> Result<T> {
-        struct OnCancel<'a> {
-            inventory: &'a BlobPayloadInventory,
-            runtime: Option<tokio::runtime::Handle>,
-        }
-        impl Drop for OnCancel<'_> {
-            fn drop(&mut self) {
-                if let Some(runtime) = self.runtime.take() {
-                    let mut owned = self.inventory.0.lock().unwrap();
-                    owned.cancelled = true;
-                    let paths = std::mem::take(&mut owned.paths);
-                    if !paths.is_empty() {
-                        owned.schedule(&runtime, delete_payloads(paths));
-                    }
-                }
-            }
-        }
-        let mut guard = OnCancel {
-            inventory: self,
-            runtime: Some(tokio::runtime::Handle::current()),
-        };
-        let result = write.await;
-        if result.is_err() {
-            self.delete_all().await;
-        }
-        guard.runtime.take();
-        result
-    }
-
-    /// Delete every recorded payload and clear the inventory.
-    ///
-    /// Failures are logged rather than returned: the payloads are unreferenced
-    /// either way, so ordinary garbage collection still reclaims them.
-    pub async fn delete_all(&self) {
-        {
-            let mut owned = self.0.lock().unwrap();
-            let paths = std::mem::take(&mut owned.paths);
-            if !paths.is_empty() {
-                owned.schedule(&tokio::runtime::Handle::current(), delete_payloads(paths));
-            }
-        }
-        self.wait_for_cleanup().await;
-    }
-
-    /// Wait for deletes and any in-flight managed payload publication handed off by
-    /// a cancelled staging future, without resuming its input or starting a commit.
-    pub async fn wait_for_cleanup(&self) {
-        let cleanup = self.0.lock().unwrap().cleanup.clone();
-        futures::future::join_all(cleanup).await;
-    }
-}
-
-async fn delete_payloads(paths: Vec<(ObjectStore, Path)>) {
-    let parallelism = paths
-        .iter()
-        .map(|(store, _)| store.io_parallelism())
-        .min()
-        .unwrap_or(1)
-        .max(1);
-    futures::stream::iter(paths)
-        .for_each_concurrent(parallelism, |(store, path)| async move {
-            match store.delete(&path).await {
-                Ok(()) | Err(Error::NotFound { .. }) => {}
-                Err(e) => log::warn!("Failed to clean up orphaned blob payload '{}': {}", path, e),
-            }
-        })
-        .await;
-}
-
-/// A local rename or a remote PUT may still land after shutdown is first polled.
-/// Finish that one publication before removing its private path on cancellation.
 async fn finish_payload(
     writer: BlobObjectWriter,
     inventory: Option<&BlobPayloadInventory>,
     store: &ObjectStore,
 ) -> Result<()> {
-    let Some(inventory) = inventory else {
+    if let Some(inventory) = inventory {
+        let path = writer.path().clone();
+        inventory
+            .finish_object(store, path, writer.finish())
+            .await?;
+    } else {
         writer.finish().await?;
-        return Ok(());
-    };
-    if inventory.0.lock().unwrap().cancelled {
-        return Err(Error::io(
-            "Managed blob write cancelled before finishing its payload",
-        ));
     }
-    struct PendingFinish {
-        write: Option<BoxFuture<'static, Result<u64>>>,
-        path: Path,
-        store: ObjectStore,
-        runtime: tokio::runtime::Handle,
-        inventory: BlobPayloadInventory,
-    }
-    impl Drop for PendingFinish {
-        fn drop(&mut self) {
-            if let Some(write) = self.write.take() {
-                let path = self.path.clone();
-                let store = self.store.clone();
-                self.inventory
-                    .0
-                    .lock()
-                    .unwrap()
-                    .schedule(&self.runtime, async move {
-                        let _ = write.await;
-                        delete_payloads(vec![(store, path)]).await;
-                    });
-            }
-        }
-    }
-    let mut pending = PendingFinish {
-        path: writer.path().clone(),
-        write: Some(writer.finish().boxed()),
-        store: store.clone(),
-        runtime: tokio::runtime::Handle::current(),
-        inventory: inventory.clone(),
-    };
-    let result = pending.write.as_mut().unwrap().await;
-    pending.write.take();
-    // A writer that was already running when staging was cancelled can have
-    // completed after the inventory's first delete of this path.
-    let cancelled = inventory.0.lock().unwrap().cancelled;
-    if cancelled {
-        delete_payloads(vec![(store.clone(), pending.path.clone())]).await;
-    }
-    result.map(|_| ())
+    Ok(())
 }
 
 /// Allocate a fresh managed payload under `root`, recording it before any bytes
@@ -233,7 +74,7 @@ fn new_managed_payload(
     let location = ManagedBlobLocation::new(base_id);
     let path = location.path(root);
     if let Some(created_payloads) = created_payloads {
-        created_payloads.record(object_store, &path)?;
+        created_payloads.record_blob(object_store, &path)?;
     }
     Ok((location, path))
 }
@@ -255,10 +96,7 @@ impl BlobPack {
         inventory: Option<&BlobPayloadInventory>,
         store: &ObjectStore,
     ) -> Result<()> {
-        match self.address {
-            BlobPackAddress::Managed(_) => finish_payload(self.writer, inventory, store).await,
-            BlobPackAddress::Sidecar(_) => self.writer.finish().await.map(|_| ()),
-        }
+        finish_payload(self.writer, inventory, store).await
     }
 
     async fn write(&mut self, source: BlobWriteSource<'_>) -> Result<BlobDescriptor> {
@@ -529,8 +367,7 @@ impl BlobPreprocessor {
         self
     }
 
-    /// Record every managed payload object this preprocessor creates into
-    /// `created_payloads`.
+    /// Record new managed payloads or the fresh data file's private sidecars.
     pub(crate) fn with_created_payloads(
         mut self,
         created_payloads: Option<BlobPayloadInventory>,
@@ -621,6 +458,9 @@ impl BlobPreprocessor {
             self.blob_id_allocator.next()?,
         )
         .await?;
+        if let Some(inventory) = &self.created_payloads {
+            inventory.record_fragment_object(&self.object_store, writer.path())?;
+        }
         match source {
             BlobWriteSource::Bytes(data) => writer.write(data).await?,
             BlobWriteSource::Reader(source) => {
@@ -633,7 +473,13 @@ impl BlobPreprocessor {
                     .await?;
             }
         }
-        writer.finish().await
+        if let Some(inventory) = &self.created_payloads {
+            inventory
+                .finish_object(&self.object_store, writer.path().clone(), writer.finish())
+                .await
+        } else {
+            writer.finish().await
+        }
     }
 
     async fn write_packed(
@@ -672,10 +518,11 @@ impl BlobPreprocessor {
                     .data_dir
                     .clone()
                     .join(format!("{}.lance", self.data_file_key));
-                (
-                    BlobPackAddress::Sidecar(blob_id),
-                    sidecar_path_for_data_file(&data_file_path, blob_id)?,
-                )
+                let path = sidecar_path_for_data_file(&data_file_path, blob_id)?;
+                if let Some(inventory) = &self.created_payloads {
+                    inventory.record_fragment_object(&self.object_store, &path)?;
+                }
+                (BlobPackAddress::Sidecar(blob_id), path)
             };
             self.current_pack = Some(BlobPack {
                 writer: BlobObjectWriter::try_new(self.object_store.clone(), path).await?,
@@ -1709,6 +1556,88 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), inventory.wait_for_cleanup())
             .await
             .expect("cleanup waits for the in-flight PUT, never the blocked input");
+        assert!(!store.exists(&first).await.unwrap());
+        assert!(!store.exists(&second).await.unwrap());
+        assert!(store.exists(&existing).await.unwrap());
+    }
+
+    #[rstest]
+    #[case::dedicated(true)]
+    #[case::packed(false)]
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_staging_reclaims_sidecars_before_the_data_file(#[case] dedicated: bool) {
+        use object_store::memory::InMemory;
+        use object_store::throttle::{ThrottleConfig, ThrottledStore};
+        use std::time::Duration;
+
+        let delayed = Arc::new(ThrottledStore::new(
+            InMemory::new(),
+            ThrottleConfig::default(),
+        ));
+        let store = ObjectStore::new(
+            delayed.clone(),
+            url::Url::parse("memory://test").unwrap(),
+            None,
+            None,
+            false,
+            true,
+            1,
+            0,
+            None,
+        );
+        let dir = Path::from("target/data");
+        let file = dir.clone().join("fresh.lance");
+        let first = sidecar_path_for_data_file(&file, 1).unwrap();
+        let second = sidecar_path_for_data_file(&file, 2).unwrap();
+        let existing = sidecar_path_for_data_file(&dir.clone().join("committed.lance"), 1).unwrap();
+        store.put(&existing, b"committed").await.unwrap();
+        let schema =
+            lance_core::datatypes::Schema::try_from(&Schema::new(vec![blob_field("blob", true)]))
+                .unwrap();
+        let inventory = BlobPayloadInventory::default().including_new_data_files();
+        let mut writer = BlobPreprocessor::new(
+            store.clone(),
+            dir,
+            "fresh".into(),
+            &schema,
+            None,
+            false,
+            ExternalBlobMode::Reference,
+            Arc::new(ObjectStoreRegistry::default()),
+            ObjectStoreParams::default(),
+            None,
+        )
+        .unwrap()
+        .with_created_payloads(Some(inventory.clone()));
+        let publish = async |writer: &mut BlobPreprocessor| -> Result<()> {
+            let source = BlobWriteSource::Bytes(b"sidecar");
+            if dedicated {
+                writer.write_dedicated(source).await?;
+            } else {
+                writer.write_packed(64, source).await?;
+                writer.finish().await?;
+            }
+            Ok(())
+        };
+        let staging = inventory.stage(async {
+            publish(&mut writer).await?;
+            assert!(store.exists(&first).await?);
+            assert!(!store.exists(&file).await?);
+            delayed.config_mut(|config| {
+                config.wait_put_per_call = Duration::from_secs(1);
+                config.wait_delete_per_call = Duration::from_secs(2);
+            });
+            publish(&mut writer).await
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), staging)
+                .await
+                .is_err()
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(store.exists(&second).await.unwrap());
+        inventory.wait_for_cleanup().await;
         assert!(!store.exists(&first).await.unwrap());
         assert!(!store.exists(&second).await.unwrap());
         assert!(store.exists(&existing).await.unwrap());

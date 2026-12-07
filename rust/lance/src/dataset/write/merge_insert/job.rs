@@ -1999,7 +1999,7 @@ impl MergeInsertJob {
                 None,
                 false,
                 false,
-                Some(payloads.clone()),
+                Some(payloads.including_new_data_files()),
                 None,
             ))
             .await?;
@@ -2424,6 +2424,9 @@ impl MergeInsertJob {
             };
             let transaction = uncommitted_transaction(plan.as_ref());
             if let Some(payloads) = created_blob_payloads(plan.as_ref()) {
+                if transaction.is_some() {
+                    payloads.handoff_fragment_objects();
+                }
                 payloads.delete_all().instrument(span.clone()).await;
             }
             (execution, stats, transaction, mode, joins)
@@ -2704,14 +2707,18 @@ impl MergeInsertJob {
         // committed, so nothing will ever reference them. Remove them now
         // rather than leaving them to orphan cleanup, whether or not the
         // analysis itself succeeded.
-        if let Some(transaction) = uncommitted_transaction(plan.as_ref()) {
-            self.cleanup_uncommitted_files(&transaction).await;
-        }
+        let transaction = uncommitted_transaction(plan.as_ref());
         // Managed blob payloads are separate objects no fragment lists. The
         // write node records each one as it creates it, including in a run
         // that failed before building a transaction.
         if let Some(created_blob_payloads) = created_blob_payloads(plan.as_ref()) {
+            if transaction.is_some() {
+                created_blob_payloads.handoff_fragment_objects();
+            }
             created_blob_payloads.delete_all().await;
+        }
+        if let Some(transaction) = transaction {
+            self.cleanup_uncommitted_files(&transaction).await;
         }
         let full_analysis = analysis_result?;
 

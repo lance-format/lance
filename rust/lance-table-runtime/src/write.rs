@@ -9,6 +9,7 @@ pub mod dictionary_budget;
 mod file;
 mod fragments;
 mod insert;
+mod inventory;
 mod params;
 mod parts;
 pub mod progress;
@@ -39,6 +40,8 @@ pub type WriteParams = WriteParamsWithSession<crate::TableSession>;
 pub use bases::blob_v2_external_base_resolver;
 pub(crate) use file::{WriterOptions, open_writer};
 pub(crate) use fragments::write_fragments_direct;
+#[doc(hidden)]
+pub use inventory::StagedWriteInventory;
 pub use parts::{DataFilePart, DataFileTarget};
 pub use progress::{WriteProgressFn, WriteStats};
 #[doc(hidden)]

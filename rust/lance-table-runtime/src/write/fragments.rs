@@ -19,10 +19,11 @@ use lance_io::stream::SendableRecordBatchStream;
 use lance_io::stream::chunker::{
     break_stream, break_stream_with_sizes, chunk_stream, chunk_stream_with_sizes,
 };
-use lance_table::format::Fragment;
+use lance_table::format::{DataFile, Fragment};
 use object_store::path::Path;
 use tracing::info;
 
+use super::StagedWriteInventory;
 use super::bases::blob_v2_external_base_resolver;
 use super::dictionary_budget::DictionaryValueBudget;
 use super::file::{GenericWriter, WriterOptions, open_writer};
@@ -51,6 +52,8 @@ pub struct FragmentWriteOptions<'a> {
     pub preassigned_data_file_name: Option<Arc<String>>,
     pub inherited_field_ids: bool,
     pub disable_dictionary_split: bool,
+    /// Tracks newly allocated Blob payloads. A staging caller can explicitly
+    /// include fresh data files with [`StagedWriteInventory::including_new_data_files`].
     pub created_blob_payloads: Option<BlobPayloadInventory>,
     pub sidecar_rewrite: Option<Arc<SidecarRewrite>>,
     pub seed_hook: Option<&'a dyn WriteSeedHook>,
@@ -120,7 +123,7 @@ where
             .map(|ds| ds.session().store_registry())
             .unwrap_or_else(|| params.store_registry()),
         preassigned_data_file_name,
-        created_blob_payloads,
+        staged_objects: created_blob_payloads,
         ..WriterOptions::from_params(&params, external_base_resolver)
     };
     let cleanup_bases = target_bases_info.clone();
@@ -132,7 +135,7 @@ where
         target_bases_info,
         options,
     );
-    let mut writer: Option<Box<dyn GenericWriter>> = None;
+    let mut writer: Option<FragmentWriter> = None;
     let mut num_rows_in_current_file = 0;
     let mut fragments: Vec<Fragment> = Vec::new();
     let mut bytes_completed: u64 = 0;
@@ -217,6 +220,7 @@ where
                     let active_writer = writer.as_mut().ok_or_else(|| {
                         Error::internal("Writer was not initialized before writing a batch")
                     })?;
+                    let active_writer = active_writer.writer.as_mut();
                     let batch_chunk_rows =
                         batch_chunk.iter().map(RecordBatch::num_rows).sum::<usize>();
                     let reaches_row_limit = if has_file_row_counts {
@@ -330,7 +334,7 @@ where
                     let mut w = writer.take().ok_or_else(|| {
                         Error::internal("Writer disappeared before completing a file")
                     })?;
-                    seeds.flush(w.as_mut()).await?;
+                    seeds.flush(w.writer.as_mut()).await?;
                     let (num_rows, data_file) = w.finish().await?;
                     info!(target: TRACE_FILE_AUDIT, mode=AUDIT_MODE_CREATE, r#type=AUDIT_TYPE_DATA, path = &data_file.path);
                     debug_assert_eq!(num_rows as usize, num_rows_in_current_file);
@@ -389,7 +393,7 @@ where
 
     // Complete the final writer
     if let Some(mut writer) = writer.take() {
-        if let Err(e) = seeds.flush(writer.as_mut()).await {
+        if let Err(e) = seeds.flush(writer.writer.as_mut()).await {
             drop(writer);
             cleanup_data_fragments(
                 &object_store,
@@ -430,7 +434,6 @@ where
                 }
             }
             Err(e) => {
-                drop(writer);
                 cleanup_data_fragments(
                     &object_store,
                     base_dir,
@@ -527,6 +530,24 @@ pub async fn cleanup_data_fragments(
     }
 }
 
+struct FragmentWriter {
+    writer: Box<dyn GenericWriter>,
+    owned_path: Option<(StagedWriteInventory, Arc<ObjectStore>, Path)>,
+}
+
+impl FragmentWriter {
+    async fn finish(self) -> Result<(u32, DataFile)> {
+        let mut writer = self.writer;
+        if let Some((inventory, store, path)) = self.owned_path {
+            inventory
+                .finish_data_file(&store, path, async move { writer.finish().await })
+                .await
+        } else {
+            writer.finish().await
+        }
+    }
+}
+
 struct WriterGenerator<OpenWriter> {
     /// Default object store (used when no target bases specified)
     object_store: Arc<ObjectStore>,
@@ -580,7 +601,7 @@ where
         })
     }
 
-    pub async fn new_writer(&self) -> Result<(Box<dyn GenericWriter>, Fragment)> {
+    async fn new_writer(&self) -> Result<(FragmentWriter, Fragment)> {
         let writer_index = self
             .writers_created
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -592,35 +613,48 @@ where
         // Use temporary ID 0; will assign ID later.
         let fragment = Fragment::new(0);
 
-        let writer = if let Some(base_info) = self.select_target_base() {
-            (self.open_writer)(
-                base_info.object_store.clone(),
-                self.schema.clone(),
-                base_info.base_dir.clone(),
-                WriterOptions {
-                    add_data_dir: base_info.is_dataset_root,
-                    // Primary-storage slots stamp no base id, like a write
-                    // without target bases.
-                    base_id: (base_info.base_id != PRIMARY_BASE_ID).then_some(base_info.base_id),
-                    ..self.options.clone()
-                },
-            )
-            .await?
-        } else {
-            (self.open_writer)(
-                self.object_store.clone(),
-                self.schema.clone(),
-                self.base_dir.clone(),
-                WriterOptions {
-                    add_data_dir: true,
-                    base_id: None,
-                    ..self.options.clone()
-                },
-            )
-            .await?
+        let (store, base_dir, add_data_dir, base_id) = match self.select_target_base() {
+            Some(base) => (
+                &base.object_store,
+                &base.base_dir,
+                base.is_dataset_root,
+                (base.base_id != PRIMARY_BASE_ID).then_some(base.base_id),
+            ),
+            None => (&self.object_store, &self.base_dir, true, None),
         };
-
-        Ok((writer, fragment))
+        let writer = (self.open_writer)(
+            store.clone(),
+            self.schema.clone(),
+            base_dir.clone(),
+            WriterOptions {
+                add_data_dir,
+                base_id,
+                ..self.options.clone()
+            },
+        )
+        .await?;
+        // A caller-assigned filename may already belong to another write. The
+        // fresh writer's UUID and its actual selected base establish ownership.
+        let owned_path = self
+            .options
+            .staged_objects
+            .as_ref()
+            .filter(|inventory| {
+                inventory.tracks_data_files() && self.options.preassigned_data_file_name.is_none()
+            })
+            .map(|inventory| {
+                let dir = if add_data_dir {
+                    base_dir.clone().join(DATA_DIR)
+                } else {
+                    base_dir.clone()
+                };
+                (
+                    inventory.clone(),
+                    store.clone(),
+                    dir.join(writer.data_file_path().0),
+                )
+            });
+        Ok((FragmentWriter { writer, owned_path }, fragment))
     }
 }
 
@@ -914,6 +948,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelled_fragment_finish_waits_for_a_late_put() {
+        use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
+        use object_store::memory::InMemory;
+        use object_store::throttle::{ThrottleConfig, ThrottledStore};
+        use std::time::Duration;
+        use tokio::sync::Notify;
+
+        let started = Arc::new(Notify::new());
+        let observed = started.clone();
+        let mut policy = ProxyObjectStorePolicy::new();
+        policy.set_before_policy(
+            "observe_output",
+            Arc::new(move |method, _| {
+                if method == "put" {
+                    observed.notify_one();
+                }
+                Ok(())
+            }),
+        );
+        let delayed = Arc::new(ThrottledStore::new(
+            InMemory::new(),
+            ThrottleConfig {
+                wait_put_per_call: Duration::from_secs(60),
+                wait_delete_per_call: Duration::from_secs(120),
+                ..Default::default()
+            },
+        ));
+        let store = Arc::new(ObjectStore::new(
+            Arc::new(ProxyObjectStore::new(delayed, Arc::new(Mutex::new(policy)))),
+            url::Url::parse("memory://test").unwrap(),
+            None,
+            None,
+            false,
+            true,
+            1,
+            0,
+            None,
+        ));
+        let inventory = StagedWriteInventory::default();
+        let batch = arrow_array::record_batch!(("key", Int32, [42])).unwrap();
+        let schema = Schema::try_from(batch.schema_ref().as_ref()).unwrap();
+        let root = Path::from("target");
+        let generator = WriterGenerator::new(
+            store.clone(),
+            &root,
+            &schema,
+            open_v2_1_test_writer,
+            None,
+            WriterOptions {
+                staged_objects: Some(inventory.including_new_data_files()),
+                ..Default::default()
+            },
+        );
+        let (mut writer, _) = generator.new_writer().await.unwrap();
+        let path = root.join(DATA_DIR).join(writer.writer.data_file_path().0);
+        writer.writer.write(&[batch]).await.unwrap();
+        let mut staging = Box::pin(inventory.stage(writer.finish()));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                _ = started.notified() => (),
+                result = &mut staging => panic!("expected an in-flight data file PUT, got {result:?}"),
+            }
+        }).await.unwrap();
+        // The public path remains invisible until this outstanding PUT lands.
+        assert!(!store.exists(&path).await.unwrap());
+        tokio::time::pause();
+        drop(staging);
+        tokio::time::timeout(Duration::from_secs(90), async {
+            while !store.exists(&path).await.unwrap() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+        .await
+        .expect("the pending PUT lands before the delayed DELETE");
+        inventory.wait_for_cleanup().await;
+        assert!(!store.exists(&path).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn test_explicit_data_file_bases_writer_generator() {
         use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
         use lance_io::object_store::ObjectStore;
@@ -1071,7 +1184,11 @@ mod tests {
         let mut base_ids = Vec::new();
         for _ in 0..6 {
             let (mut writer, _fragment) = writer_generator.new_writer().await.unwrap();
-            writer.write(std::slice::from_ref(&batch)).await.unwrap();
+            writer
+                .writer
+                .write(std::slice::from_ref(&batch))
+                .await
+                .unwrap();
             let (_num_rows, data_file) = writer.finish().await.unwrap();
             base_ids.push(data_file.base_id.unwrap());
         }
