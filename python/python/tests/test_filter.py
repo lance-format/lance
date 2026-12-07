@@ -76,6 +76,53 @@ def test_simple_predicates(dataset):
         assert dataset.to_table(filter=expr) == dataset.to_table().filter(expr)
 
 
+@pytest.mark.parametrize("value_set", [[1, None], [None], [1], []])
+@pytest.mark.parametrize("skip_nulls", [False, True])
+@pytest.mark.parametrize("use_index", [False, True])
+@pytest.mark.parametrize("all_null", [False, True])
+def test_pyarrow_isin_null_value_set(
+    tmp_path: Path, value_set, skip_nulls, use_index, all_null
+):
+    values = [None] * 6 if all_null else [1, None, 2, 1, None, 2]
+    table = pa.table({"i": pa.array(values, pa.int64())})
+    dataset = lance.write_dataset(table, tmp_path, max_rows_per_file=3)
+    assert len(dataset.get_fragments()) == 2
+    if use_index:
+        dataset.create_scalar_index("i", "BTREE")
+
+    expr = pc.is_in(
+        pc.field("i"),
+        value_set=pa.array(value_set, pa.int64()),
+        skip_nulls=skip_nulls,
+    )
+    if not skip_nulls:
+        assert expr.equals(pc.field("i").isin(pa.array(value_set, pa.int64())))
+    if None in value_set:
+        # PyArrow drops skip_nulls during Substrait serialization, so both modes
+        # must be rejected rather than silently applying SQL IN semantics.
+        for predicate in [expr, ~expr, expr | (pc.field("i") == 2)]:
+            with pytest.raises(ValueError, match="skip_nulls"):
+                dataset.to_table(filter=predicate)
+            with pytest.raises(ValueError, match="skip_nulls"):
+                dataset.count_rows(filter=predicate)
+            with pytest.raises(ValueError, match="skip_nulls"):
+                dataset.get_fragments()[0].to_table(filter=predicate)
+        if not skip_nulls:
+            non_null_values = pa.array(
+                [value for value in value_set if value is not None], pa.int64()
+            )
+            explicit_null_match = (
+                pc.field("i").isin(non_null_values) | pc.field("i").is_null()
+            )
+            assert dataset.to_table(filter=explicit_null_match) == table.filter(expr)
+    else:
+        assert dataset.to_table(filter=expr) == table.filter(expr)
+
+    assert dataset.to_table(filter="i IN (1, NULL)")["i"].to_pylist() == [
+        value for value in values if value == 1
+    ]
+
+
 def test_pyarrow_predicate_with_default_row_id(tmp_path: Path):
     table = pa.table({"uid": [1, 2, 3], "number": [10, 20, 10]})
     lance.write_dataset(table, tmp_path)
@@ -146,6 +193,42 @@ def test_timestamp_pyarrow_predicates(tmp_path: Path, unit: str, timezone: str |
         pc.field("ts") == cutoff,
     ]:
         assert dataset.to_table(filter=expr) == table.filter(expr)
+
+
+@pytest.mark.parametrize("unit", ["s", "ms", "us"])
+def test_timestamp_filters_with_finer_literals(tmp_path: Path, unit: str):
+    # A literal finer than the column's unit used to be truncated to that unit, so
+    # `ts >= <12:00:00.5>` also matched the row at 12:00:00.
+    start = datetime(2021, 1, 1, 12)
+    table = pa.table(
+        {
+            "id": range(3),
+            "ts": pa.array(
+                [start + timedelta(seconds=i) for i in range(3)], pa.timestamp(unit)
+            ),
+        }
+    )
+    dataset = lance.write_dataset(table, tmp_path / unit)
+
+    # Half of the column's unit past row 0.
+    fraction = {"s": "5", "ms": "0005", "us": "0000005"}[unit]
+    literal = f"CAST('2021-01-01 12:00:00.{fraction}' AS TIMESTAMP(9))"
+    expected = {
+        f"ts >= {literal}": [1, 2],
+        f"ts > {literal}": [1, 2],
+        f"ts < {literal}": [0],
+        f"ts <= {literal}": [0],
+        f"ts = {literal}": [],
+        f"ts != {literal}": [0, 1, 2],
+        f"ts IN ({literal})": [],
+    }
+    for predicate, ids in expected.items():
+        assert dataset.to_table(filter=predicate)["id"].to_pylist() == ids, predicate
+        assert dataset.count_rows(predicate) == len(ids), predicate
+
+    # Deleting from the bound on must keep the row before it.
+    dataset.delete(f"ts >= {literal}")
+    assert dataset.to_table()["id"].to_pylist() == [0]
 
 
 def test_sql_current_date(tmp_path: Path):
@@ -469,3 +552,46 @@ def test_filter_depth_limit():
     with pytest.raises(ValueError, match="the filter expression is too long"):
         filter = " AND ".join([f"{column_name} = {i}" for i in range(501)])
         ds.to_table(filter=filter)
+
+
+@pytest.mark.parametrize(
+    "predicate,expected",
+    [
+        ("double_y > 10", [12]),
+        ("y * 2 > 10", [12]),
+        ("y > 1 AND double_y > 10", [12]),
+        ("y > 100 OR double_y > 10", [12]),
+        ("NOT (double_y <= 10)", [12]),
+        ("double_y < 5", [2]),
+        ("abs(double_y) > 10", [12]),
+        ("abs(double_y) + 1 > 11", [12]),
+    ],
+)
+def test_filter_on_derived_projection_column(tmp_path: Path, predicate, expected):
+    ds = lance.write_dataset(pa.table({"y": [1, 5, 6]}), tmp_path)
+    result = ds.to_table(columns={"double_y": "y * 2"}, filter=predicate)
+    assert result["double_y"].to_pylist() == expected
+
+
+def test_filter_on_derived_column_with_nulls(tmp_path: Path):
+    ds = lance.write_dataset(
+        pa.table({"y": pa.array([1, None, 5, 6, None, 7], type=pa.int32())}),
+        tmp_path,
+    )
+    result = ds.to_table(columns={"double_y": "y * 2"}, filter="double_y > 10")
+    assert result["double_y"].to_pylist() == [12, 14]
+
+
+def test_filter_on_decimal_derived_alias(tmp_path: Path):
+    ds = lance.write_dataset(
+        pa.table(
+            {
+                "price": pa.array(
+                    [Decimal("10.55"), Decimal("20.00")], type=pa.decimal128(15, 2)
+                )
+            }
+        ),
+        tmp_path,
+    )
+    result = ds.to_table(columns={"p": "price"}, filter="p = 10.55")
+    assert result["p"].to_pylist() == [Decimal("10.55")]

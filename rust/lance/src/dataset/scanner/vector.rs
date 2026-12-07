@@ -47,10 +47,12 @@ use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 
 use crate::index::DatasetIndexExt;
+use crate::index::append::is_definition_only_segment;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::scalar_logical::scalar_index_fragment_bitmap;
 use crate::index::vector::utils::{
-    default_distance_type_for, get_vector_dim, get_vector_type, validate_distance_type_for,
+    default_distance_type_for, get_vector_dim, get_vector_type, infer_vector_dim,
+    validate_distance_type_for,
 };
 use crate::index::visibility::IndexVisibility;
 use crate::io::exec::knn::warp::{WarpExec, WarpParams, warp_supports_segments};
@@ -68,6 +70,10 @@ use crate::{Error, Result};
 
 use super::source::ScanOptions;
 use super::{DEFAULT_XTR_OVERFETCH, FilterPlan, PlannedFilteredScan, Scanner};
+
+/// Estimated vector bytes above which an unindexed nearest query warns about brute-force
+/// search. Matches the flat FTS warning threshold (`BYTES_ACCUMULATED_WARNING_THRESHOLD`).
+const FLAT_SEARCH_WARN_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// The multiple of the exact distance a vector index ranks by. Lance indexes
 /// cosine on SQ, PQ, and RQ as L2 over normalized vectors, twice `1 - cos`;
@@ -237,14 +243,12 @@ impl Scanner {
                 if selected_index_segments.is_empty() {
                     None
                 } else {
-                    let index_metric = if self.quantized_refine_factor.is_some()
-                        && self.dataset.fragments().is_empty()
-                    {
+                    let index_metric = if is_definition_only_segment(&selected_index_segments[0]) {
                         // A definition-only index has no files to open.
                         crate::index::vector::details::metric_type_from_index_metadata(
                             &selected_index_segments[0],
                         ).ok_or_else(|| Error::not_supported(format!(
-                            "quantized refinement requires current vector index details for empty segment {}",
+                            "vector search requires current vector index details for definition-only segment {}",
                             selected_index_segments[0].uuid
                         )))?
                     } else {
@@ -355,6 +359,31 @@ impl Scanner {
                                 q.metric_type,
                                 q.column
                             );
+                        } else if !self.fast_search {
+                            // `fast_search` skips the flat scan. The estimate uses manifest row
+                            // counts (no I/O) and ignores filters, so it is approximate.
+                            let searched_fragments = self
+                                .fragments
+                                .as_deref()
+                                .unwrap_or(self.dataset.fragments().as_slice());
+                            let num_rows: u64 = searched_fragments
+                                .iter()
+                                .filter_map(Fragment::num_rows)
+                                .map(|rows| rows as u64)
+                                .sum();
+                            // A warning must never fail the query.
+                            let bytes_per_row = (infer_vector_dim(&vector_type).unwrap_or_default()
+                                * element_type.primitive_width().unwrap_or_default())
+                                as u64;
+                            let estimated_bytes = num_rows.saturating_mul(bytes_per_row);
+                            if estimated_bytes > FLAT_SEARCH_WARN_BYTES {
+                                log::warn!(
+                                    "No vector index on column '{}', falling back to brute-force search over {} rows (~{} MiB of vectors); create a vector index on this column to speed up nearest-neighbor queries",
+                                    q.column,
+                                    num_rows,
+                                    estimated_bytes / (1024 * 1024)
+                                );
+                            }
                         }
                         None
                     }
@@ -451,8 +480,24 @@ impl Scanner {
                     }
                 }
             }
+            // Use the index's metric type
+            q.metric_type = Some(index_metric);
+            validate_distance_type_for(index_metric, &element_type)?;
+
+            if matches!(q.refine_factor, Some(0)) {
+                return Err(Error::invalid_input(
+                    "Refine factor cannot be zero".to_string(),
+                ));
+            }
+            // A definition-only index has no files or candidates, even on a populated table.
+            if index_segments.iter().all(is_definition_only_segment)
+                || (self.quantized_refine_factor.is_some() && self.dataset.fragments().is_empty())
+            {
+                return Ok(Arc::new(EmptyExec::new(knn_empty_result_schema(
+                    self.is_batch_nearest,
+                ))));
+            }
             if self.is_batch_nearest {
-                validate_distance_type_for(index_metric, &element_type)?;
                 return self
                     .batch_indexed_vector_search(
                         filter_plan,
@@ -465,18 +510,6 @@ impl Scanner {
             }
 
             log::trace!("index found for vector search");
-            // Use the index's metric type
-            q.metric_type = Some(index_metric);
-            validate_distance_type_for(index_metric, &element_type)?;
-
-            if matches!(q.refine_factor, Some(0)) {
-                return Err(Error::invalid_input(
-                    "Refine factor cannot be zero".to_string(),
-                ));
-            }
-            if self.quantized_refine_factor.is_some() && self.dataset.fragments().is_empty() {
-                return Ok(Arc::new(EmptyExec::new(knn_empty_result_schema(false))));
-            }
             // Mask data overlay files: compute which row addresses within each segment have
             // been updated by a newer overlay so their ANN entries may be stale.
             // These stale rows are blocked from ANN results via the prefilter and re-scored
@@ -612,11 +645,15 @@ impl Scanner {
             let mut vector_scan_projection = self
                 .dataset
                 .empty_projection()
+                .with_blob_handling(self.blob_handling.clone())
                 .with_row_id()
                 .union_columns(&columns, OnMissing::Error)?;
 
             vector_scan_projection.with_row_addr =
                 self.projection_plan.physical_projection.with_row_addr;
+            vector_scan_projection = self
+                .calc_eager_projection(filter_plan, &vector_scan_projection)?
+                .union_columns(&columns, OnMissing::Error)?;
 
             let PlannedFilteredScan { mut plan, .. } = self
                 .filtered_read(

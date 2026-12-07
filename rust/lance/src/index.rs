@@ -50,9 +50,12 @@ pub use lance_index::IndexDescription;
 pub use lance_index::IndexParams;
 pub use lance_index::progress::{IndexBuildProgress, NoopIndexBuildProgress};
 pub use scan_statistics::{
-    IndexScanCoverage, IndexScanIvfStatistics, IndexScanSegmentStatistics, IndexScanStatistics,
-    IndexScanStatisticsOptions,
+    IndexLabelStatistics, IndexNGramStatistics, IndexScanCoverage, IndexScanEntryCount,
+    IndexScanEntryUnit, IndexScanFtsStatistics, IndexScanIvfStatistics, IndexScanScalarStatistics,
+    IndexScanSegmentStatistics, IndexScanStatistics, IndexScanStatisticsOptions,
+    IndexTermStatistics,
 };
+pub use vector::hnsw_statistics::{IndexScanHnswPartitionStatistics, IndexScanHnswStatistics};
 
 /// Register a statically linked scalar index plugin before using any datasets.
 ///

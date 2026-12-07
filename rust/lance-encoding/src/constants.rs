@@ -13,6 +13,8 @@ pub const COMPRESSION_META_KEY: &str = "lance-encoding:compression";
 pub const PCODEC_COMPRESSION: &str = "pcodec";
 /// Metadata key for specifying compression level (applies to schemes that support levels)
 pub const COMPRESSION_LEVEL_META_KEY: &str = "lance-encoding:compression-level";
+/// Metadata key for enabling general compression (`off` or `on`; default `off`).
+pub const GENERAL_META_KEY: &str = "lance-encoding:general";
 /// Metadata key for per-value AxisDelta prediction in integer tensors (unstable Lance 2.3).
 /// Accepts `off`, `auto`, `auto:<axis>`, or `on:<axis>` for a zero-based tensor axis.
 pub const AXIS_DELTA_META_KEY: &str = "lance-encoding:axis-delta";

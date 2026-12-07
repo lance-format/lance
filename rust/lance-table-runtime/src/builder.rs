@@ -23,7 +23,7 @@ use lance_table::{
         storage_contract::check_manifest_storage_version,
     },
     io::commit::external_manifest::ExternalManifestCommitHandler,
-    io::commit::{CommitHandler, ManifestLocation, commit_handler_from_url},
+    io::commit::{CommitHandler, ManifestLocation, commit_handler_from_url_and_store},
 };
 #[cfg(feature = "aws")]
 use object_store::aws::AwsCredentialProvider;
@@ -394,6 +394,12 @@ impl TableBuilder {
     pub async fn build_object_store(
         mut self,
     ) -> Result<(Arc<ObjectStore>, Path, Arc<dyn CommitHandler>)> {
+        self.resolve_object_store().await
+    }
+
+    async fn resolve_object_store(
+        &mut self,
+    ) -> Result<(Arc<ObjectStore>, Path, Arc<dyn CommitHandler>)> {
         let storage_options = self
             .options
             .storage_options()
@@ -435,8 +441,8 @@ impl TableBuilder {
         // Resolve the commit handler: an explicitly set one wins; otherwise a
         // namespace-managed table builds a manifest store rooted at the resolved
         // table path (the branch a request targets is derived per call from the
-        // base path the handler is handed); otherwise fall back to the default
-        // for the uri. Resolving here (not in load) keeps this pub method
+        // base path the handler is handed); otherwise use the resolved store's
+        // default. Resolving here (not in load) keeps this pub method
         // consistent for every caller.
         let commit_handler: Arc<dyn CommitHandler> =
             if let Some(commit_handler) = self.commit_handler.take() {
@@ -450,7 +456,12 @@ impl TableBuilder {
                     )),
                 })
             } else {
-                commit_handler_from_url(&self.table_uri, &Some(self.options.clone())).await?
+                commit_handler_from_url_and_store(
+                    &self.table_uri,
+                    &Some(self.options.clone()),
+                    &object_store,
+                )
+                .await?
             };
 
         Ok((object_store, base_path, commit_handler))
@@ -548,85 +559,168 @@ impl TableBuilder {
         }
     }
 
+    async fn load_tag(
+        self,
+        name: &str,
+        managed: bool,
+        session: Arc<TableSession>,
+        object_store: Arc<ObjectStore>,
+        base_path: Path,
+        commit_handler: Arc<dyn CommitHandler>,
+    ) -> Result<Table> {
+        let mut attachment = BranchLocation {
+            path: base_path,
+            uri: self.table_uri,
+            branch: None,
+        };
+        let mut refs = Refs::new(
+            object_store.clone(),
+            commit_handler.clone(),
+            attachment.clone(),
+        );
+        let mut target = refs.tags().get(name).await;
+        let load = async |base: &BranchLocation, version: u64| {
+            let mut location = commit_handler
+                .resolve_version_location(&base.path, version, &object_store.inner)
+                .await?;
+            let (manifest, transaction) = if base.branch.is_some() {
+                Table::load_tagged_manifest(&object_store, &mut location, &base.uri, &session)
+                    .await?
+            } else {
+                (
+                    Table::get_manifest(&object_store, &location, &base.uri, &session).await?,
+                    None,
+                )
+            };
+            if manifest.branch != base.branch
+                || manifest.version != version
+                || location.version != version
+            {
+                return Err(Error::corrupt_file(
+                    location.path.clone(),
+                    format!(
+                        "tag '{name}' requested {}@{}, resolved {}@{} with manifest version {}",
+                        normalize_branch(base.branch.as_deref()),
+                        version,
+                        normalize_branch(manifest.branch.as_deref()),
+                        location.version,
+                        manifest.version
+                    ),
+                ));
+            }
+            Ok((location, manifest, transaction))
+        };
+        let mut selected = None;
+        if !managed {
+            // A tag stored at a branch URI can shadow the real tag at its root.
+            // A main manifest at the requested version proves this is the root
+            // and lets the common main-tag open complete in one manifest read.
+            if let Ok(tag) = &target
+                && tag.branch.is_none()
+            {
+                selected = load(&attachment, tag.version).await.ok();
+            }
+            if selected.is_none() {
+                let head = commit_handler
+                    .resolve_latest_location(&attachment.path, &object_store)
+                    .await
+                    .map_err(|error| match error {
+                        Error::NotFound { .. } => {
+                            Error::dataset_not_found(attachment.path.to_string(), Box::new(error))
+                        }
+                        error => error,
+                    })?;
+                // The attached head supplies only the branch name. Its reader
+                // feature flags do not govern opening the tagged version.
+                let header = lance_table::io::manifest::read_manifest_proto(
+                    &object_store,
+                    &head.path,
+                    head.size,
+                )
+                .await?;
+                if header.version == 0 || header.version != head.version {
+                    return Err(Error::corrupt_file(
+                        head.path,
+                        format!(
+                            "expected attachment version {}, found {}",
+                            head.version, header.version
+                        ),
+                    ));
+                }
+                if header.branch.is_some() {
+                    attachment.branch = header.branch;
+                    refs = Refs::new(
+                        object_store.clone(),
+                        commit_handler.clone(),
+                        attachment.clone(),
+                    );
+                    target = refs.tags().get(name).await;
+                }
+            }
+        }
+        let target = target?;
+        let source_identifier = refs
+            .branches()
+            .get_identifier(attachment.branch.as_deref())
+            .await?;
+        let identifier = if target.branch == attachment.branch {
+            source_identifier
+        } else {
+            refs.branches()
+                .get_identifier(target.branch.as_deref())
+                .await?
+        };
+        let base = attachment.find_branch(target.branch.as_deref())?;
+        let (location, manifest, sections) = match selected {
+            Some(selected) => selected,
+            None => load(&base, target.version).await?,
+        };
+        let mut table = Table::checkout_manifest(
+            object_store,
+            base.path,
+            base.uri,
+            manifest,
+            location,
+            session,
+            commit_handler,
+            self.file_reader_options,
+            Some(self.options),
+            (!self.base_store_params.is_empty()).then(|| Arc::new(self.base_store_params)),
+        )
+        .await?;
+        table.verify_branch_checkout(&identifier)?;
+        if target.branch.is_some() {
+            refs.tags().confirm_checkout(name, &target).await?;
+        }
+        table.state.tagged_manifest = sections.map(Arc::new);
+        Ok(table)
+    }
+
     async fn load_impl(mut self, session: Arc<TableSession>) -> Result<Table> {
-        // Apply storage_options_override to merge namespace client options with any existing accessor
         self.apply_storage_options_override();
-
-        let target_ref = self.version.clone();
-        let table_uri = self.table_uri.clone();
-
-        // How do we detect which version scheme is in use?
-        let manifest = self.manifest.take();
-
-        let file_reader_options = self.file_reader_options.clone();
-        let store_params = self.options.clone();
-        let base_store_params = (!self.base_store_params.is_empty())
-            .then(|| Arc::new(std::mem::take(&mut self.base_store_params)));
-
-        // A namespace-managed table is always addressed at its root uri, so the
-        // effective branch is resolvable before loading: the base path is
-        // qualified up front and the manifest store derives the branch from it.
-        // An explicitly supplied commit handler opts out of the managed flow.
         let managed_store_active =
             self.namespace_managed.is_some() && self.commit_handler.is_none();
-
-        let (object_store, base_path, commit_handler) = self.build_object_store().await?;
-
-        // Two cases that need to check out after loading the manifest:
-        // 1. If the target is configured as a branch, we need to check the branch field in the manifest
-        // and reload the right branch in case the uri is not the right one.
-        // 2. If the target is configured as a tag, and we don't find the tag under the table_uri,
-        // we need to get the root_location after loading the manifest and get the right version.
-        // In practice, we should try best to use the right uri and avoid double loading.
-        let mut need_delay_checkout = false;
-        let (mut branch, mut version_number) = match target_ref.clone() {
-            Some(Ref::Version(branch, version_number)) => {
-                if branch.is_some() && !managed_store_active {
-                    need_delay_checkout = true;
-                }
-                (branch, version_number)
+        let (object_store, base_path, commit_handler) = self.resolve_object_store().await?;
+        let (branch, version_number) = match self.version.take() {
+            Some(Ref::Tag(name)) => {
+                return self
+                    .load_tag(
+                        &name,
+                        managed_store_active,
+                        session,
+                        object_store,
+                        base_path,
+                        commit_handler,
+                    )
+                    .await;
             }
-            // We don't have a current branch context, just specify the branch as main
-            // But the real branch will be specified by uri
-            Some(Ref::VersionNumber(version_number)) => (None, Some(version_number)),
-            // Here we assume the uri and path is the root.
-            // If tag not found, we need to delay checkout after loading by uri
-            Some(Ref::Tag(tag_name)) => {
-                let refs = Refs::new(
-                    object_store.clone(),
-                    commit_handler.clone(),
-                    BranchLocation {
-                        path: base_path.clone(),
-                        uri: table_uri.clone(),
-                        branch: None,
-                    },
-                );
-                match refs.tags().get(&tag_name).await {
-                    Ok(tag_content) => {
-                        if tag_content.branch.is_some() && !managed_store_active {
-                            // The tag's chain lives under a different base path
-                            // and the unmanaged handler resolves versions by
-                            // base path only, so load the root's latest first
-                            // and check the tag's branch/version out from it.
-                            need_delay_checkout = true;
-                            (tag_content.branch, None)
-                        } else {
-                            (tag_content.branch.clone(), Some(tag_content.version))
-                        }
-                    }
-                    Err(e) => {
-                        // A managed table is always rooted at the namespace
-                        // location, so a tag missing here is missing.
-                        if managed_store_active {
-                            return Err(e);
-                        }
-                        need_delay_checkout = true;
-                        (None, None)
-                    }
-                }
-            }
+            Some(Ref::Version(branch, version)) => (branch, version),
+            Some(Ref::VersionNumber(version)) => (None, Some(version)),
             None => (None, None),
         };
+        let need_delay_checkout = branch.is_some() && !managed_store_active;
+        let manifest = self.manifest.take();
+        let table_uri = self.table_uri;
 
         // Reject malformed branch names at the boundary (mirroring the branch
         // CRUD paths) so they fail as InvalidRef instead of resolving oddly
@@ -663,14 +757,14 @@ impl TableBuilder {
         let table = Self::load_by_uri(
             session,
             manifest,
-            file_reader_options,
+            self.file_reader_options,
             table_uri,
             load_version,
             object_store,
             base_path,
             commit_handler,
-            Some(store_params),
-            base_store_params,
+            Some(self.options),
+            (!self.base_store_params.is_empty()).then(|| Arc::new(self.base_store_params)),
         )
         .await?;
 
@@ -689,12 +783,6 @@ impl TableBuilder {
         }
 
         if need_delay_checkout {
-            if let Some(Ref::Tag(tag_name)) = target_ref {
-                let tag_content = table.tags().get(tag_name.as_str()).await?;
-                branch = tag_content.branch.clone();
-                version_number = Some(tag_content.version);
-            }
-
             let branch_differs = branch.as_deref() != table.manifest.branch.as_deref();
             let version_differs =
                 version_number.is_some() && version_number != Some(table.manifest.version);
@@ -729,7 +817,8 @@ impl TableBuilder {
         store_params: Option<ObjectStoreParams>,
         base_store_params: Option<Arc<HashMap<String, ObjectStoreParams>>>,
     ) -> Result<Table> {
-        let (manifest, location) = if let Some(mut manifest) = manifest {
+        let pre_open_index_cache_epoch = session.index_cache().clear_epoch();
+        let (manifest, location, prefetched_indices) = if let Some(mut manifest) = manifest {
             ensure_can_read_manifest(&manifest)?;
             check_manifest_storage_version(&mut manifest)?;
             let location = commit_handler
@@ -739,22 +828,35 @@ impl TableBuilder {
                 let reader = object_store.open(&location.path).await?;
                 populate_manifest_schema_dictionaries(&mut manifest, reader.as_ref()).await?;
             }
-            (Arc::new(manifest), location)
+            (Arc::new(manifest), location, None)
         } else {
-            let manifest_location = match version_number {
+            let should_fetch_tail = |version: u64| {
+                !session.require_manifest_etag
+                    && session.should_fuse_manifest_tail(&table_uri, version)
+            };
+            let (mut manifest_location, prefetched_tail) = match version_number {
                 Some(version) => {
                     let target_manifest_result = commit_handler
-                        .resolve_version_location(&base_path, version, &object_store.inner)
+                        .resolve_version_location_with_tail(
+                            &base_path,
+                            version,
+                            &object_store,
+                            should_fetch_tail(version),
+                        )
                         .await;
                     // This may fail due to the uri is not the right branch
                     // In this case we should try to load the latest version and checkout the right branch and version_number
                     match target_manifest_result {
-                        Ok(manifest_location) => manifest_location,
+                        Ok(resolved) => resolved,
                         Err(e) => {
                             if let Error::VersionNotFound { message: _ } = e {
                                 // If the version is not found, we need to try to load the latest version.
                                 commit_handler
-                                    .resolve_latest_location(&base_path, &object_store)
+                                    .resolve_latest_location_with_tail(
+                                        &base_path,
+                                        &object_store,
+                                        &should_fetch_tail,
+                                    )
                                     .await?
                             } else {
                                 return Err(e);
@@ -763,7 +865,11 @@ impl TableBuilder {
                     }
                 }
                 None => commit_handler
-                    .resolve_latest_location(&base_path, &object_store)
+                    .resolve_latest_location_with_tail(
+                        &base_path,
+                        &object_store,
+                        &should_fetch_tail,
+                    )
                     .await
                     .map_err(|e| match &e {
                         Error::NotFound { .. } => {
@@ -773,17 +879,18 @@ impl TableBuilder {
                     })?,
             };
 
-            let manifest = Table::get_manifest(
+            let (manifest, prefetched_indices) = Table::get_manifest_with_tail(
                 &object_store,
-                &manifest_location,
+                &mut manifest_location,
                 &table_uri,
                 session.as_ref(),
+                prefetched_tail,
             )
             .await?;
-            (manifest, manifest_location)
+            (manifest, manifest_location, prefetched_indices)
         };
 
-        Table::checkout_manifest(
+        let table = Table::checkout_manifest(
             object_store,
             base_path,
             table_uri,
@@ -795,7 +902,13 @@ impl TableBuilder {
             store_params,
             base_store_params,
         )
-        .await
+        .await?;
+        if let Some(indices) = prefetched_indices {
+            table
+                .state
+                .store_loaded_index_metadata(indices, pre_open_index_cache_epoch);
+        }
+        Ok(table)
     }
 }
 
@@ -804,6 +917,7 @@ mod tests {
     use std::num::NonZero;
 
     use arrow_array::record_batch;
+    use lance_core::cache::LanceCache;
     use lance_core::datatypes::Schema;
     use lance_file::{version::ConcreteFileVersion, versions::v2_1::Writer};
     use lance_table::format::{DataFile, DataStorageFormat, Fragment, IndexMetadata};
@@ -812,11 +926,15 @@ mod tests {
     use prost_types::Any;
     use uuid::Uuid;
 
-    use crate::caches::{IndexMetadataKey, TransactionKey};
+    use crate::caches::{IndexMetadataKey, ManifestTransactionKey};
     use crate::paths::DATA_DIR;
+    use crate::{CommitBuilder, InsertBuilder, WriteMode, WriteParams};
 
     use async_trait::async_trait;
-    use lance_io::object_store::StorageOptionsProvider;
+    use lance_io::object_store::providers::memory::MemoryStoreProvider;
+    use lance_io::object_store::{
+        CommitHandlerType, ObjectStoreProvider, ObjectStoreRegistry, StorageOptionsProvider,
+    };
     use lance_table::io::commit::UnsafeCommitHandler;
 
     use super::*;
@@ -947,7 +1065,14 @@ mod tests {
 
         let session = table.session();
         let metadata_cache = session.metadata_cache().for_dataset(uri);
-        let transaction_key = TransactionKey { version: 2 };
+        let store = table.object_store(None).await.unwrap();
+        let location = table
+            .state
+            .commit_handler
+            .resolve_version_location(&table.state.base, 2, &store.inner)
+            .await
+            .unwrap();
+        let transaction_key = ManifestTransactionKey::new(&store, &location).unwrap();
         let record = table.read_version_transaction(2).await.unwrap();
         assert_eq!(record.timestamp.timestamp(), 2);
         assert_eq!(record.transaction, Some(transaction.clone()));
@@ -970,7 +1095,6 @@ mod tests {
             table.get_transactions(2).await.unwrap(),
             [Some(transaction), None]
         );
-        let store = table.object_store(None).await.unwrap();
         let index_key = IndexMetadataKey {
             version: 2,
             store_identity: &store.store_prefix,
@@ -1068,6 +1192,88 @@ mod tests {
                     .contains("does not support external or custom commit handlers")
             );
         }
+    }
+
+    #[derive(Debug)]
+    struct CommitPolicyMemoryProvider(Option<CommitHandlerType>);
+
+    #[async_trait]
+    impl ObjectStoreProvider for CommitPolicyMemoryProvider {
+        async fn new_store(&self, uri: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
+            MemoryStoreProvider.new_store(uri, params).await
+        }
+
+        fn commit_handler(&self) -> Option<CommitHandlerType> {
+            self.0
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::custom_scheme("custom", Some(CommitHandlerType::Unsafe), "UnsafeCommitHandler")]
+    #[case::file_replacement(
+        "file-object-store",
+        Some(CommitHandlerType::Unsafe),
+        "UnsafeCommitHandler"
+    )]
+    #[case::cos_replacement("cos", None, "ConditionalPutCommitHandler")]
+    #[tokio::test]
+    async fn test_registered_provider_commit_policy(
+        #[case] scheme: &str,
+        #[case] policy: Option<CommitHandlerType>,
+        #[case] expected_handler: &str,
+    ) {
+        let registry = Arc::new(ObjectStoreRegistry::default());
+        registry.insert(scheme, Arc::new(CommitPolicyMemoryProvider(policy)));
+        let session = Arc::new(TableSession::with_caches(
+            LanceCache::no_cache(),
+            LanceCache::no_cache(),
+            registry,
+        ));
+        let uri = format!("{scheme}://bucket/table");
+        let mut params = WriteParams {
+            session: Some(session.clone()),
+            ..Default::default()
+        };
+        let batch = record_batch!(("id", Int32, [1])).unwrap();
+        let created = InsertBuilder::new(uri.as_str())
+            .with_params(&params)
+            .execute(vec![batch.clone()])
+            .await
+            .unwrap();
+        assert_eq!(format!("{:?}", created.commit_handler()), expected_handler);
+
+        let builder = TableBuilder::from_uri(&uri).with_session(session.clone());
+        let reopened = builder.clone().load().await.unwrap();
+        assert_eq!(format!("{:?}", reopened.commit_handler()), expected_handler);
+        assert_eq!(reopened.version_id(), 1);
+
+        let explicit: Arc<dyn CommitHandler> = Arc::new(UnsafeCommitHandler);
+        let table = builder
+            .clone()
+            .with_commit_handler(explicit.clone())
+            .load()
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&table.commit_handler(), &explicit));
+
+        params.mode = WriteMode::Append;
+        let append = InsertBuilder::new(reopened)
+            .with_params(&params)
+            .execute_uncommitted(vec![batch])
+            .await
+            .unwrap();
+        let committed = CommitBuilder::new(uri.as_str())
+            .with_session(session)
+            .execute(append)
+            .await
+            .unwrap();
+        assert_eq!(
+            format!("{:?}", committed.commit_handler()),
+            expected_handler
+        );
+        let latest = builder.load().await.unwrap();
+        assert_eq!(latest.version_id(), 2);
+        assert_eq!(latest.count_fragments(), 2);
     }
 
     /// Mock namespace that records the describe request and vends storage

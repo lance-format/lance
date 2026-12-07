@@ -379,10 +379,11 @@ async fn test_ddb_open_iops() {
         Some("legacy-stale-etag")
     );
     let io_stats = dataset.table_state.object_store.io_stats_incremental();
-    // Open dataset can be read with 2 IOPs: HEAD verifies that the
-    // finalized path returned by DynamoDB still exists, then the manifest
-    // itself is read. Looking up the latest manifest is handled in DynamoDB.
-    assert_io_eq!(io_stats, read_iops, 2);
+    // Open dataset can be read with 1 IOP: a single suffix GET verifies the
+    // finalized path returned by DynamoDB still exists and fetches the
+    // manifest tail in the same round-trip. Looking up the latest manifest is
+    // handled in DynamoDB.
+    assert_io_eq!(io_stats, read_iops, 1);
     assert_io_eq!(io_stats, write_iops, 0);
 
     // Append

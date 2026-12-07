@@ -29,7 +29,7 @@ use datafusion_common::ScalarValue;
 use datafusion_execution::SendableRecordBatchStream;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{StreamExt, TryStreamExt, stream};
-use lance_core::utils::tempfile::TempObjDir;
+use lance_core::utils::{address::RowAddress, tempfile::TempObjDir};
 use lance_core::{
     ROW_ADDR,
     cache::{LanceCache, WeakLanceCache},
@@ -52,8 +52,9 @@ use crate::scalar::{
         HarvestedZoneSeed, ReusedZones, SEED_NULL_BITMAP_META_KEY, SEED_VERSION_META_KEY,
         SeedOutcome, ZONEMAP_FILENAME, ZONEMAP_SIZE_META_KEY, ZoneMapIndex,
         ZoneMapIndexBuilderParams, ZoneMapProcessor, ZoneMapSeedVersion, ZoneMapSeedWriter,
-        ZoneMapSegmentBase, build_zonemap_segment, merge_seeds_for_binary_copy,
-        merge_zonemap_indices, parse_seed_for_binary_copy, place_records, remap_zone,
+        ZoneMapSegmentBase, build_zonemap_segment, collect_zonemap_sources,
+        merge_seeds_for_binary_copy, merge_zonemap_indices, parse_seed_for_binary_copy,
+        place_records, remap_zone, train_zonemap_scan,
     },
 };
 use arrow_array::Int32Array;
@@ -319,7 +320,7 @@ async fn test_merge_legacy_decimal_mixed_null_singleton_is_rejected() {
             Bound::Included(candidate.clone()),
             Bound::Included(candidate.clone()),
         ),
-        SargableQuery::IsIn(vec![candidate]),
+        SargableQuery::IsIn(ScalarValue::iter_to_array([candidate]).unwrap()),
     ];
     for query in queries {
         assert!(
@@ -1050,11 +1051,11 @@ async fn test_nan_zonemap_index() {
     assert_eq!(result, SearchResult::at_most(expected));
 
     // Test IsIn query with NaN and finite values
-    let query = SargableQuery::IsIn(vec![
-        ScalarValue::Float32(Some(f32::NAN)),
-        ScalarValue::Float32(Some(5.0)),
-        ScalarValue::Float32(Some(150.0)), // This value exists in the second zone
-    ]);
+    let query = SargableQuery::IsIn(Arc::new(arrow_array::Float32Array::from(vec![
+        f32::NAN,
+        5.0,
+        150.0, // This value exists in the second zone
+    ])));
     let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
 
     // Should match all zones since they all contain NaN values
@@ -1125,18 +1126,18 @@ async fn test_nan_zonemap_index() {
     expected.insert_range(0..500);
     assert_eq!(result, SearchResult::at_most(expected));
 
-    // Test IsIn query with mixed float types (Float16, Float32, Float64)
-    let query = SargableQuery::IsIn(vec![
+    // Each floating-point representation of NaN must keep NaN-bearing zones.
+    for nan in [
         ScalarValue::Float16(Some(half::f16::NAN)),
         ScalarValue::Float32(Some(f32::NAN)),
         ScalarValue::Float64(Some(f64::NAN)),
-        ScalarValue::Float32(Some(5.0)),
-    ]);
-    let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
-    // Should match all zones since they all contain NaN values
-    let mut expected = RowAddrTreeMap::new();
-    expected.insert_range(0..500);
-    assert_eq!(result, SearchResult::at_most(expected));
+    ] {
+        let query = SargableQuery::IsIn(nan.to_array().unwrap());
+        let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
+        let mut expected = RowAddrTreeMap::new();
+        expected.insert_range(0..500);
+        assert_eq!(result, SearchResult::at_most(expected));
+    }
 }
 
 #[tokio::test]
@@ -1318,26 +1319,20 @@ async fn test_basic_zonemap_index() {
     let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
     assert_eq!(result, SearchResult::exact(RowAddrTreeMap::new()));
     // 9. IsIn query: [0, 100, 101, 50]
-    let query = SargableQuery::IsIn(vec![
-        ScalarValue::Int32(Some(0)),
-        ScalarValue::Int32(Some(100)),
-        ScalarValue::Int32(Some(101)),
-        ScalarValue::Int32(Some(50)),
-    ]);
+    let query = SargableQuery::IsIn(Arc::new(arrow_array::Int32Array::from(vec![
+        0, 100, 101, 50,
+    ])));
     let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
     // 0 and 50 are in the first zone, 100 in the second, 101 is not present
     assert_eq!(result, SearchResult::at_most(0..=100));
 
     // 10. IsIn query: [101, 102] (should match nothing)
-    let query = SargableQuery::IsIn(vec![
-        ScalarValue::Int32(Some(101)),
-        ScalarValue::Int32(Some(102)),
-    ]);
+    let query = SargableQuery::IsIn(Arc::new(arrow_array::Int32Array::from(vec![101, 102])));
     let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
     assert_eq!(result, SearchResult::at_most(RowAddrTreeMap::new()));
 
     // 11. IsIn query: [null] (should match nothing, as there are no nulls)
-    let query = SargableQuery::IsIn(vec![ScalarValue::Int32(None)]);
+    let query = SargableQuery::IsIn(Arc::new(arrow_array::Int32Array::from(vec![None])));
     let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
     assert_eq!(result, SearchResult::at_most(RowAddrTreeMap::new()));
 
@@ -1736,7 +1731,7 @@ async fn test_multiple_fragments_zonemap() {
         assert_eq!(result, SearchResult::at_most(RowAddrTreeMap::new()));
 
         // Test is_in query
-        let query = SargableQuery::IsIn(vec![ScalarValue::Int64(Some(16385))]);
+        let query = SargableQuery::IsIn(Arc::new(arrow_array::Int64Array::from(vec![16385])));
         let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
         let mut expected = RowAddrTreeMap::new();
         expected.insert_range(2u64 << 32..((2u64 << 32) + 42));
@@ -2846,9 +2841,14 @@ async fn test_null_type_index_with_stale_null_counts(
         .await
         .unwrap();
     assert_eq!(result, expected(all_rows.clone()));
+    let candidates = index
+        .candidate_fragment_ids(&SargableQuery::IsNull(), &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert_eq!(candidates, Some([0, 3].into_iter().collect()));
     for query in [
         SargableQuery::Equals(ScalarValue::Null),
-        SargableQuery::IsIn(vec![ScalarValue::Null]),
+        SargableQuery::IsIn(Arc::new(arrow_array::NullArray::new(1))),
     ] {
         let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
         assert_eq!(result, SearchResult::at_most(all_rows.clone()), "{query:?}");
@@ -3050,6 +3050,219 @@ async fn test_zone_map_seed_writer_empty() {
     let mut writer = ZoneMapSeedWriter::new("col", 8, DataType::Int32).unwrap();
     let result = writer.finish().unwrap();
     assert!(result.is_none(), "empty fragment should return None");
+}
+
+/// Every type configured seed collection covers builds a seed; a type outside
+/// the list is not covered.
+#[rstest::rstest]
+#[case::boolean(DataType::Boolean)]
+#[case::int8(DataType::Int8)]
+#[case::int16(DataType::Int16)]
+#[case::int32(DataType::Int32)]
+#[case::int64(DataType::Int64)]
+#[case::uint8(DataType::UInt8)]
+#[case::uint16(DataType::UInt16)]
+#[case::uint32(DataType::UInt32)]
+#[case::uint64(DataType::UInt64)]
+#[case::float16(DataType::Float16)]
+#[case::float32(DataType::Float32)]
+#[case::float64(DataType::Float64)]
+#[case::date32(DataType::Date32)]
+#[case::date64(DataType::Date64)]
+#[case::time32_s(DataType::Time32(arrow_schema::TimeUnit::Second))]
+#[case::time32_ms(DataType::Time32(arrow_schema::TimeUnit::Millisecond))]
+#[case::time64_us(DataType::Time64(arrow_schema::TimeUnit::Microsecond))]
+#[case::time64_ns(DataType::Time64(arrow_schema::TimeUnit::Nanosecond))]
+#[case::timestamp_s(DataType::Timestamp(arrow_schema::TimeUnit::Second, None))]
+#[case::timestamp_us(DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None))]
+#[case::timestamp_ns_utc(DataType::Timestamp(
+    arrow_schema::TimeUnit::Nanosecond,
+    Some("UTC".into())
+))]
+#[case::duration_s(DataType::Duration(arrow_schema::TimeUnit::Second))]
+#[case::duration_ms(DataType::Duration(arrow_schema::TimeUnit::Millisecond))]
+#[case::duration_us(DataType::Duration(arrow_schema::TimeUnit::Microsecond))]
+#[case::duration_ns(DataType::Duration(arrow_schema::TimeUnit::Nanosecond))]
+#[case::utf8(DataType::Utf8)]
+#[case::large_utf8(DataType::LargeUtf8)]
+#[case::binary(DataType::Binary)]
+#[case::large_binary(DataType::LargeBinary)]
+#[case::fixed_size_binary(DataType::FixedSizeBinary(4))]
+#[case::decimal128(DataType::Decimal128(38, 4))]
+#[case::decimal256(DataType::Decimal256(50, 4))]
+fn test_zone_map_seed_writer_supported_types(#[case] data_type: DataType) {
+    assert!(ZoneMapSeedWriter::supports(&data_type), "{data_type}");
+    let values = seed_test_array(&data_type);
+    assert_eq!(values.data_type(), &data_type);
+    let mut writer = ZoneMapSeedWriter::new("c", 4, data_type.clone()).unwrap();
+    writer.observe_batch(&values).unwrap();
+    let bytes = writer.finish().unwrap().expect("a seed");
+    let (zones, _) = ZoneMapSeedWriter::deserialize_seed(0, &bytes).unwrap();
+    assert_eq!(
+        zones
+            .iter()
+            .map(|zone| (zone.bound.start, zone.bound.length))
+            .collect::<Vec<_>>(),
+        vec![(0, 4), (4, 4), (8, 2)],
+        "{data_type}"
+    );
+    for (zone_idx, zone) in zones.iter().enumerate() {
+        let slice = values.slice(zone.bound.start as usize, zone.bound.length);
+        let (min, max) = expected_min_max(&slice);
+        assert_eq!(zone.min, min, "{data_type} zone {zone_idx} min");
+        assert_eq!(zone.max, max, "{data_type} zone {zone_idx} max");
+        assert_eq!(
+            zone.null_count as usize,
+            slice.null_count(),
+            "{data_type} zone {zone_idx} null count"
+        );
+    }
+}
+
+/// Ten values of `data_type` in a fixed shuffled order with nulls in rows 1
+/// and 6, so every zone of four rows has a different min and max. Signed
+/// types hold a negative value; string and binary values sort differently by
+/// bytes than by the numbers they spell.
+fn seed_test_array(data_type: &DataType) -> ArrayRef {
+    use arrow::datatypes::i256;
+    use arrow_array::{
+        BinaryArray, BooleanArray, Decimal128Array, Decimal256Array, FixedSizeBinaryArray,
+        Float16Array, LargeBinaryArray, LargeStringArray,
+    };
+    use half::f16;
+
+    const STRINGS: [Option<&str>; 10] = [
+        Some("7"),
+        None,
+        Some("10"),
+        Some("9"),
+        Some("0"),
+        Some("5"),
+        None,
+        Some("30"),
+        Some("8"),
+        Some("100"),
+    ];
+    let signed = matches!(
+        data_type,
+        DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::Float16
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Decimal128(_, _)
+            | DataType::Decimal256(_, _)
+    );
+    let ints: Vec<Option<i64>> = [7, -1, if signed { -4 } else { 2 }, 9, 0, 5, -1, 3, 8, 1]
+        .into_iter()
+        .enumerate()
+        .map(|(row, value)| (row != 1 && row != 6).then_some(value))
+        .collect();
+    let bytes = |s: Option<&'static str>| s.map(str::as_bytes);
+    match data_type {
+        DataType::Boolean => Arc::new(BooleanArray::from(vec![
+            Some(true),
+            None,
+            Some(true),
+            Some(true),
+            Some(false),
+            Some(true),
+            None,
+            Some(true),
+            Some(true),
+            Some(false),
+        ])),
+        DataType::Float16 => Arc::new(Float16Array::from(
+            ints.iter()
+                .map(|v| v.map(|v| f16::from_f32(v as f32 + 0.5)))
+                .collect::<Vec<_>>(),
+        )),
+        DataType::Utf8 => Arc::new(StringArray::from(STRINGS.to_vec())),
+        DataType::LargeUtf8 => Arc::new(LargeStringArray::from(STRINGS.to_vec())),
+        DataType::Binary => Arc::new(BinaryArray::from(
+            STRINGS.iter().map(|s| bytes(*s)).collect::<Vec<_>>(),
+        )),
+        DataType::LargeBinary => Arc::new(LargeBinaryArray::from(
+            STRINGS.iter().map(|s| bytes(*s)).collect::<Vec<_>>(),
+        )),
+        DataType::FixedSizeBinary(4) => Arc::new(
+            FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                [
+                    Some([0x7f, 0, 0, 0]),
+                    None,
+                    Some([0x80, 0, 0, 0]),
+                    Some([0x01, 0xff, 0, 0]),
+                    Some([0, 0, 0, 9]),
+                    Some([0xff, 0, 0, 0]),
+                    None,
+                    Some([0, 1, 0, 0]),
+                    Some([0x10, 0, 0, 1]),
+                    Some([0x10, 0, 0, 0]),
+                ]
+                .into_iter(),
+                4,
+            )
+            .unwrap(),
+        ),
+        DataType::Decimal128(precision, scale) => Arc::new(
+            Decimal128Array::from(
+                ints.iter()
+                    .map(|v| v.map(|v| v as i128 * 12_345))
+                    .collect::<Vec<_>>(),
+            )
+            .with_precision_and_scale(*precision, *scale)
+            .unwrap(),
+        ),
+        DataType::Decimal256(precision, scale) => Arc::new(
+            Decimal256Array::from(
+                ints.iter()
+                    .map(|v| v.map(|v| i256::from_i128(v as i128 * 12_345)))
+                    .collect::<Vec<_>>(),
+            )
+            .with_precision_and_scale(*precision, *scale)
+            .unwrap(),
+        ),
+        _ => {
+            let source: ArrayRef = Arc::new(arrow_array::Int64Array::from(ints));
+            // Arrow casts Date32 and Time32 only from 32-bit integers.
+            let source = if matches!(data_type, DataType::Date32 | DataType::Time32(_)) {
+                arrow::compute::cast(&source, &DataType::Int32).unwrap()
+            } else {
+                source
+            };
+            let cast = arrow::compute::cast(&source, data_type).unwrap();
+            assert_eq!(cast.null_count(), 2, "{data_type}");
+            cast
+        }
+    }
+}
+
+/// Min and max of the non-null values of `values` by `ScalarValue` ordering;
+/// both null when every value is null.
+fn expected_min_max(values: &ArrayRef) -> (ScalarValue, ScalarValue) {
+    let mut non_null = (0..values.len())
+        .filter(|&row| values.is_valid(row))
+        .map(|row| ScalarValue::try_from_array(values, row).unwrap());
+    let Some(first) = non_null.next() else {
+        let null = ScalarValue::try_from(values.data_type()).unwrap();
+        return (null.clone(), null);
+    };
+    non_null.fold((first.clone(), first), |(min, max), value| {
+        let below_min = value.partial_cmp(&min).expect("comparable") == std::cmp::Ordering::Less;
+        let above_max = value.partial_cmp(&max).expect("comparable") == std::cmp::Ordering::Greater;
+        (
+            if below_min { value.clone() } else { min },
+            if above_max { value } else { max },
+        )
+    })
+}
+
+#[test]
+fn test_zone_map_seed_writer_supports_rejects_list() {
+    let list = DataType::List(Arc::new(Field::new("item", DataType::Int32, true)));
+    assert!(!ZoneMapSeedWriter::supports(&list));
 }
 
 #[test]
@@ -3913,7 +4126,7 @@ async fn test_equals_nan_payload_targets() {
         "a -NaN target keeps a zone with negative NaNs regardless of payload"
     );
     let legacy = f32_zone_legacy(&only_neg);
-    let query = SargableQuery::IsIn(vec![ScalarValue::Float32(Some(pos_big))]);
+    let query = SargableQuery::IsIn(Arc::new(arrow_array::Float32Array::from(vec![pos_big])));
     assert!(
         index.evaluate_zone_against_query(&legacy, &query).unwrap(),
         "an unknown sign split stays conservative for NaN targets"
@@ -4452,10 +4665,13 @@ async fn test_fsl_zonemap_is_in_conservative() {
     assert_eq!(index.zones.len(), 2);
 
     // IsIn with non-null values: conservative — neither zone is pruned
-    let q = SargableQuery::IsIn(vec![
-        fsl_scalar(vec![Some(4.0), Some(5.0)]),
-        fsl_scalar(vec![Some(100.0), Some(200.0)]),
-    ]);
+    let q = SargableQuery::IsIn(
+        ScalarValue::iter_to_array([
+            fsl_scalar(vec![Some(4.0), Some(5.0)]),
+            fsl_scalar(vec![Some(100.0), Some(200.0)]),
+        ])
+        .unwrap(),
+    );
     assert!(
         index
             .evaluate_zone_against_query(&index.zones[0], &q)
@@ -5027,7 +5243,7 @@ async fn test_eval_nan_sign_split() {
     assert!(eval(&pos, &eq_pos));
     assert!(!eval(&pos, &eq_neg));
     assert!(eval(&unknown, &eq_pos) && eval(&unknown, &eq_neg));
-    let in_neg = SargableQuery::IsIn(vec![ScalarValue::Float64(Some(-f64::NAN))]);
+    let in_neg = SargableQuery::IsIn(Arc::new(arrow_array::Float64Array::from(vec![-f64::NAN])));
     assert!(eval(&neg, &in_neg));
     assert!(!eval(&pos, &in_neg));
 }
@@ -7069,6 +7285,68 @@ async fn test_build_segment_update_folds_seeds_and_scan_into_target_zones() {
     assert!(err.to_string().contains("without null positions"), "{err}");
 }
 
+#[tokio::test]
+async fn test_merge_drops_withdrawn_zones_without_losing_exact_null_positions() {
+    let mut withdrawn = train_and_load::<Int32Type>(vec![vec![Some(-1), None]]).await;
+    // The withdrawn source has mixed-null zones but no exact NULL positions.
+    Arc::get_mut(&mut withdrawn).unwrap().null_rows = None;
+    assert!(withdrawn.store_null_bitmap());
+    let retained = train_and_load::<Int32Type>(vec![vec![], vec![None, Some(3)]]).await;
+    let builder = collect_zonemap_sources(&[
+        (&withdrawn, &RoaringBitmap::new()),
+        (&retained, &RoaringBitmap::from_iter([1])),
+    ])
+    .unwrap();
+    let keep_positions = builder.keeps_null_positions();
+
+    let refreshed = record_batch!(
+        (VALUE_COLUMN_NAME, Int32, [None, Some(2)]),
+        (ROW_ADDR, UInt64, [0, 1])
+    )
+    .unwrap();
+    let scan = Box::pin(RecordBatchStreamAdapter::new(
+        refreshed.schema(),
+        stream::iter([Ok(refreshed)]),
+    ));
+    let scanned = train_zonemap_scan(
+        builder.value_type(),
+        builder.rows_per_zone(),
+        keep_positions,
+        HashMap::from([(0, 2)]),
+        scan,
+    )
+    .await
+    .unwrap();
+
+    let dest = TempObjDir::default();
+    let store = local_store(&dest);
+    builder
+        .write_with_new_zones(ReusedZones::new(keep_positions), scanned, store.as_ref())
+        .await
+        .unwrap();
+
+    let merged = ZoneMapIndex::load(
+        store,
+        None,
+        &LanceCache::no_cache(),
+        false,
+        ZoneMapIndexVersion::V1,
+    )
+    .await
+    .unwrap();
+    let result = merged
+        .search(&SargableQuery::IsNull(), &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert_eq!(
+        result,
+        SearchResult::exact(RowAddrTreeMap::from_iter([
+            u64::from(RowAddress::first_row(0)),
+            u64::from(RowAddress::first_row(1)),
+        ]))
+    );
+}
+
 /// The low-level plugin entry reuses only seeds whose every record fits
 /// a target zone and falls back to a scan otherwise.
 #[tokio::test]
@@ -7174,6 +7452,54 @@ fn test_seed_v1_round_trip_and_validation() {
     assert!(err.to_string().contains("not supported"));
 }
 
+/// A FixedSizeBinary seed carries non-null bounds in unsigned byte order, so
+/// reuse accepts it instead of rejecting it as unbounded.
+#[test]
+fn test_seed_fixed_size_binary_bounds_are_reusable() {
+    let data_type = DataType::FixedSizeBinary(2);
+    // Records of two rows: [80 00, 7F FF], [FF 00, null], [00 01, FF FF].
+    let values = arrow_array::FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+        [
+            Some([0x80_u8, 0x00]),
+            Some([0x7F, 0xFF]),
+            Some([0xFF, 0x00]),
+            None,
+            Some([0x00, 0x01]),
+            Some([0xFF, 0xFF]),
+        ]
+        .into_iter(),
+        2,
+    )
+    .unwrap();
+    let seed = seed_of(5, 2, values);
+
+    let validated = super::validate_seed(&seed, Some(6), &data_type, true)
+        .unwrap()
+        .expect("a FixedSizeBinary seed must be reusable");
+    let scalar = |bytes: [u8; 2]| ScalarValue::FixedSizeBinary(2, Some(bytes.to_vec()));
+    let bounds: Vec<(ScalarValue, ScalarValue)> = validated
+        .records
+        .iter()
+        .map(|record| (record.min.clone(), record.max.clone()))
+        .collect();
+    assert_eq!(
+        bounds,
+        vec![
+            (scalar([0x7F, 0xFF]), scalar([0x80, 0x00])),
+            (scalar([0xFF, 0x00]), scalar([0xFF, 0x00])),
+            (scalar([0x00, 0x01]), scalar([0xFF, 0xFF])),
+        ]
+    );
+    assert_eq!(
+        validated
+            .records
+            .iter()
+            .map(|record| record.null_count)
+            .collect::<Vec<_>>(),
+        vec![0, 1, 0]
+    );
+}
+
 /// Version 0 seeds (no version metadata) keep their legacy semantics:
 /// split unknown, and a legacy +NaN max marker is preserved as data.
 #[test]
@@ -7228,4 +7554,123 @@ fn test_seed_writer_without_positions_writes_counts_only() {
     assert!(positions.is_none());
     let nulls: Vec<u32> = records.iter().map(|r| r.null_count).collect();
     assert_eq!(nulls, vec![2, 1, 1]);
+}
+
+fn fixed_size_binary_scalar(value: [u8; 16]) -> ScalarValue {
+    ScalarValue::FixedSizeBinary(16, Some(value.to_vec()))
+}
+
+/// A FixedSizeBinary column gets real per-zone bounds in unsigned byte order,
+/// so equality and range queries prune zones instead of keeping all of them.
+#[tokio::test]
+async fn test_fixed_size_binary_zonemap_prunes() {
+    let data_type = DataType::FixedSizeBinary(16);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(VALUE_COLUMN_NAME, data_type.clone(), true),
+        Field::new(ROW_ADDR, DataType::UInt64, false),
+    ]));
+    // Two rows per zone: [0x01.., 0x02..], [0x05.., null], [0x09.., 0x08..].
+    let values: Vec<Option<[u8; 16]>> = vec![
+        Some([0x02; 16]),
+        Some([0x01; 16]),
+        Some([0x05; 16]),
+        None,
+        Some([0x09; 16]),
+        Some([0x08; 16]),
+    ];
+    let column: arrow_array::ArrayRef = Arc::new(
+        arrow_array::FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            values.iter().copied(),
+            16,
+        )
+        .unwrap(),
+    );
+    let row_addr: arrow_array::ArrayRef =
+        Arc::new(UInt64Array::from_iter_values(0..values.len() as u64));
+    let batch = RecordBatch::try_new(schema.clone(), vec![column, row_addr]).unwrap();
+    let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+        schema,
+        stream::once(std::future::ready(Ok(batch))),
+    ));
+
+    let tmpdir = TempObjDir::default();
+    let test_store = local_store(&tmpdir);
+    ZoneMapIndexPlugin::train_zonemap_index(
+        stream,
+        test_store.as_ref(),
+        Some(ZoneMapIndexBuilderParams::new(2)),
+        &NoopIndexBuildProgress,
+    )
+    .await
+    .unwrap();
+    let index = ZoneMapIndex::load(
+        test_store.clone(),
+        None,
+        &LanceCache::no_cache(),
+        false,
+        ZoneMapIndexVersion::V1,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(index.zones.len(), 3);
+    let bounds: Vec<(ScalarValue, ScalarValue)> = index
+        .zones
+        .iter()
+        .map(|zone| (zone.min.clone(), zone.max.clone()))
+        .collect();
+    assert_eq!(
+        bounds,
+        vec![
+            (
+                fixed_size_binary_scalar([0x01; 16]),
+                fixed_size_binary_scalar([0x02; 16])
+            ),
+            (
+                fixed_size_binary_scalar([0x05; 16]),
+                fixed_size_binary_scalar([0x05; 16])
+            ),
+            (
+                fixed_size_binary_scalar([0x08; 16]),
+                fixed_size_binary_scalar([0x09; 16])
+            ),
+        ]
+    );
+    assert_eq!(index.zones[1].null_count, 1);
+
+    let matching_zones = |query: SargableQuery| -> Vec<usize> {
+        index
+            .zones
+            .iter()
+            .enumerate()
+            .filter(|(_, zone)| index.evaluate_zone_against_query(zone, &query).unwrap())
+            .map(|(i, _)| i)
+            .collect()
+    };
+    assert_eq!(
+        matching_zones(SargableQuery::Equals(fixed_size_binary_scalar([0x05; 16]))),
+        vec![1]
+    );
+    assert_eq!(
+        matching_zones(SargableQuery::Equals(fixed_size_binary_scalar([0x03; 16]))),
+        Vec::<usize>::new()
+    );
+    assert_eq!(
+        matching_zones(SargableQuery::Range(
+            Bound::Excluded(fixed_size_binary_scalar([0x05; 16])),
+            Bound::Unbounded,
+        )),
+        vec![2]
+    );
+    assert_eq!(
+        matching_zones(SargableQuery::IsIn(
+            ScalarValue::iter_to_array([
+                fixed_size_binary_scalar([0x01; 16]),
+                fixed_size_binary_scalar([0x09; 16]),
+            ])
+            .unwrap()
+        )),
+        vec![0, 2]
+    );
+    assert_eq!(matching_zones(SargableQuery::IsNull()), vec![1]);
 }

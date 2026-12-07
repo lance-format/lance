@@ -702,7 +702,7 @@ impl Schema {
                 )));
             }
 
-            if let Some(self_field) = self.field(&field.name) {
+            if let Some(self_field) = self.fields.iter().find(|f| f.name == field.name) {
                 new_fields.push(self_field.project_by_field(field, on_type_mismatch)?);
             } else if matches!(on_missing, OnMissing::Error) {
                 return Err(Error::schema(format!("Field {} not found", field.name)));
@@ -919,13 +919,14 @@ impl Schema {
     ///
     /// If this schema is not associated with a dataset, pass `None` to
     /// `max_existing_id`. This is the same as passing [Self::max_field_id()].
+    ///
+    /// # Panics
+    ///
+    /// Panics when the ID space is exhausted. Prefer [`Self::try_set_field_id`],
+    /// which reports the same condition as an error.
     pub fn set_field_id(&mut self, max_existing_id: Option<i32>) {
-        let schema_max_id = self.max_field_id().unwrap_or(-1);
-        let max_existing_id = max_existing_id.unwrap_or(-1);
-        let mut current_id = schema_max_id.max(max_existing_id) + 1;
-        self.fields
-            .iter_mut()
-            .for_each(|f| f.set_id(-1, &mut current_id));
+        self.try_set_field_id(max_existing_id)
+            .expect("field ID space is exhausted while assigning field IDs");
     }
 
     /// Assign IDs to every unassigned field using checked arithmetic.
@@ -1443,7 +1444,7 @@ impl BlobHandling {
             return field;
         }
         if self.should_unload(&field) {
-            field.unloaded_mut();
+            field.unload();
             return field;
         }
         field.children = field
@@ -1531,7 +1532,12 @@ impl Projection {
                 }
                 ROW_CREATED_AT_VERSION => projection.with_row_created_at_version = true,
                 name => {
-                    if projection.base_schema().field(name).is_none() {
+                    if !projection
+                        .base_schema()
+                        .fields
+                        .iter()
+                        .any(|f| f.name == name)
+                    {
                         return Err(Error::invalid_input(format!(
                             "Column '{name}' not found in schema"
                         )));
@@ -1696,7 +1702,32 @@ impl Projection {
 
     /// Creates a new projection that is the intersection of this projection and another
     pub fn intersect(mut self, other: &Self) -> Self {
-        self.field_ids = HashSet::from_iter(self.field_ids.intersection(&other.field_ids).copied());
+        // Nested projections include their ancestors. Two sibling paths share
+        // a struct ID even when they have no projected value in common.
+        fn retain_paths(field: &Field, common: &mut HashSet<i32>) -> bool {
+            if field.is_leaf() || field.logical_type.is_map() || field.is_blob() {
+                return common.contains(&field.id);
+            }
+            let mut has_child = false;
+            for child in &field.children {
+                has_child |= retain_paths(child, common);
+            }
+            if has_child {
+                common.insert(field.id);
+            } else {
+                common.remove(&field.id);
+            }
+            has_child
+        }
+
+        self.field_ids.retain(|id| other.field_ids.contains(id));
+        if !self.field_ids.is_empty() {
+            for field in &self.base.schema().fields {
+                if !field.is_leaf() {
+                    retain_paths(field, &mut self.field_ids);
+                }
+            }
+        }
         self.with_row_id = self.with_row_id && other.with_row_id;
         self.with_row_addr = self.with_row_addr && other.with_row_addr;
         self.with_row_last_updated_at_version =
@@ -2203,6 +2234,19 @@ mod tests {
             assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
             assert!(err.to_string().contains("IDs are exhausted"), "{err}");
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "field ID space is exhausted")]
+    fn test_set_field_id_panics_when_id_space_is_exhausted() {
+        let arrow_schema = ArrowSchema::new(vec![ArrowField::new(
+            "field_0",
+            ArrowDataType::Int32,
+            false,
+        )]);
+        let mut schema = Schema::try_from(&arrow_schema).unwrap();
+        schema.reset_id();
+        schema.set_field_id(Some(i32::MAX));
     }
 
     #[test]
@@ -2919,11 +2963,80 @@ mod tests {
         assert!(matches!(err, Error::FieldNotFound { .. }), "{err}");
     }
 
+    #[test]
+    fn projection_intersection_retains_only_shared_paths() {
+        let group = ArrowField::new_struct(
+            "group",
+            vec![
+                ArrowField::new("a", DataType::Utf8, true),
+                ArrowField::new("b", DataType::Utf8, true),
+                ArrowField::new("c", DataType::Utf8, true),
+            ],
+            true,
+        );
+        let schema = ArrowSchema::new(vec![ArrowField::new_struct("s", vec![group], true)]);
+        let schema = Arc::new(Schema::try_from(&schema).unwrap());
+        let project = |cols: &[&str]| {
+            Projection::empty(schema.clone())
+                .union_columns(cols, OnMissing::Error)
+                .unwrap()
+        };
+
+        let left = project(&["s.group.a", "s.group.b"]).with_row_id();
+        let disjoint = left.clone().intersect(&project(&["s.group.c"]));
+        assert!(disjoint.is_empty());
+        let right = project(&["s.group.b", "s.group.c"]).with_row_id();
+        let common = left.intersect(&right);
+        assert!(common.with_row_id);
+        assert_eq!(common.field_ids, project(&["s.group.b"]).field_ids);
+    }
+
     #[rstest]
-    #[case::plain("a")]
+    #[case::plain("plain")]
+    #[case::embedded_backtick("a`b")]
+    #[case::quoted_name("`a`")]
+    fn test_project_by_schema_preserves_literal_names(#[case] name: &str) {
+        // Keep a sibling that would match if the literal name "`a`" were unquoted.
+        let arrow_schema = ArrowSchema::new(vec![
+            ArrowField::new("a", DataType::Int32, false),
+            ArrowField::new(name, DataType::Int32, false),
+        ]);
+        let schema = Schema::try_from(&arrow_schema).unwrap();
+        schema.validate_writable().unwrap();
+
+        // These names work through path-based APIs when properly escaped.
+        let path = format_field_path(&[name]);
+        assert_eq!(schema.field(&path).unwrap().name, name);
+        assert_eq!(schema.project(&[path]).unwrap().fields[0].name, name);
+
+        let actual = schema
+            .project_by_schema(&arrow_schema, OnMissing::Error, OnTypeMismatch::Error)
+            .unwrap();
+
+        assert_eq!(ArrowSchema::from(&actual), arrow_schema);
+    }
+
+    #[test]
+    fn test_projection_from_schema_preserves_literal_names() {
+        let arrow_schema = ArrowSchema::new(vec![
+            ArrowField::new("a", DataType::Int64, false),
+            ArrowField::new("`a`", DataType::Int32, false),
+            ArrowField::new("a`b", DataType::Utf8, false),
+            ArrowField::new("`_rowaddr`", DataType::Int32, false),
+        ]);
+        let schema = Schema::try_from(&arrow_schema).unwrap();
+        let projection = Projection::from_schema(Arc::new(schema.clone()), &schema).unwrap();
+        assert_eq!(projection.to_arrow_schema(), arrow_schema);
+        assert!(!projection.with_row_addr);
+    }
+
+    #[rstest]
+    #[case::plain("plain")]
     #[case::backtick("a`b")]
+    #[case::quoted_name("`a`")]
     fn test_intersection(#[case] name: &str) {
         let arrow_schema = ArrowSchema::new(vec![
+            ArrowField::new("a", DataType::Int64, false),
             ArrowField::new(name, DataType::Int32, false),
             ArrowField::new(
                 "b",

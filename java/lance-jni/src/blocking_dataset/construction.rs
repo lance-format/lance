@@ -4,6 +4,7 @@
 use super::conversions::extract_namespace_info;
 use super::refs::transform_jref_to_ref;
 use super::{BlockingDataset, NATIVE_DATASET};
+use crate::arrow_compat::reject_java_narrow_decimals;
 use crate::block_on;
 use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
@@ -401,6 +402,27 @@ fn inner_native_migrate_to_stable_row_ids(env: &mut JNIEnv, java_dataset: JObjec
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeMigrateToNonReusableFieldIds(
+    mut env: JNIEnv,
+    java_dataset: JObject,
+) {
+    ok_or_throw_without_return!(
+        env,
+        inner_native_migrate_to_non_reusable_field_ids(&mut env, java_dataset)
+    )
+}
+
+fn inner_native_migrate_to_non_reusable_field_ids(
+    env: &mut JNIEnv,
+    java_dataset: JObject,
+) -> Result<()> {
+    let mut dataset_guard =
+        unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
+    block_on(dataset_guard.inner.migrate_to_non_reusable_field_ids())?;
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_org_lance_Dataset_createWithFfiStream<'local>(
     mut env: JNIEnv<'local>,
@@ -477,6 +499,7 @@ fn inner_create_with_ffi_stream<'local>(
 ) -> Result<JObject<'local>> {
     let stream_ptr = arrow_array_stream_addr as *mut FFI_ArrowArrayStream;
     let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
+    reject_java_narrow_decimals(&arrow::record_batch::RecordBatchReader::schema(&reader))?;
 
     // Create the namespace wrapper for commit handling (if provided)
     let namespace_info = extract_namespace_info(env, &namespace_obj, &table_id_obj)?;

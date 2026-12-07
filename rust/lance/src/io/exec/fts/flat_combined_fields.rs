@@ -38,12 +38,12 @@ use lance_select::{RowAddrTreeMap, RowSetOps};
 use tracing::instrument;
 
 use super::combined_fields::{
-    CombinedFieldsIndexRequirement, CombinedFieldsScan, fmt_combined_fields,
-    open_combined_fields_scan,
+    CombinedFieldsIndexRequirement, CombinedFieldsIndexSelection, CombinedFieldsScan,
+    fmt_combined_fields, open_combined_fields_scan,
 };
 use super::corpus::{SharedFtsScorer, SharedFtsScorerProducer};
 use super::query_tokens::TokenizedQuery;
-use super::selection::FtsIndexMetrics;
+use super::selection::{FtsIndexMetrics, validate_index_name};
 
 /// The rows of one target column that a flat `combined_fields` scan folds into
 /// that column's corpus statistics: the ones its index does not already count.
@@ -94,17 +94,22 @@ pub enum FlatStatsScope {
 /// if exec.has_shared_scorer() {
 ///     return Err(Error::invalid_input("reconstruct the enclosing corpus owner"));
 /// }
-/// FlatCombinedFieldsExec::try_new(
+/// let mut rebuilt = FlatCombinedFieldsExec::try_new(
 ///     exec.dataset().clone(), exec.query().clone(), exec.params().clone(),
 ///     exec.children()[0].clone(), exec.scanned_fragments().clone(),
 ///     exec.stats_scope().clone(), exec.emit_prefilter().clone(),
-/// )
+/// )?;
+/// if let Some(index_name) = exec.index_name() {
+///     rebuilt = rebuilt.with_index_name(index_name)?;
+/// }
+/// Ok(rebuilt)
 /// # }
 /// ```
 #[derive(Debug, Clone)]
 pub struct FlatCombinedFieldsExec {
     dataset: Arc<Dataset>,
     query: CombinedFieldsQuery,
+    index_name: Option<String>,
     /// Tokens `execute()` actually produced, for `analyze_plan`. Single snapshot
     /// for the same reason as [`super::CombinedFieldsQueryExec::tokenized_query`].
     tokenized_query: Arc<OnceLock<TokenizedQuery>>,
@@ -143,6 +148,30 @@ impl DisplayAs for FlatCombinedFieldsExec {
 }
 
 impl FlatCombinedFieldsExec {
+    /// Select one logical index for a single-field BM25F query.
+    ///
+    /// A name cannot select indices for multiple fields. See [`Self`] for a
+    /// reconstruction example that preserves this selection.
+    pub fn with_index_name(mut self, index_name: impl Into<String>) -> DataFusionResult<Self> {
+        let index_name = index_name.into();
+        validate_index_name(&index_name, None)?;
+        if self.query.column_names().len() != 1 {
+            return Err(DataFusionError::Plan(format!(
+                "FTS index_name '{index_name}' requires exactly one field, got {}",
+                self.query.column_names().len()
+            )));
+        }
+        self.index_name = Some(index_name);
+        self.tokenized_query = Arc::new(OnceLock::new());
+        Ok(self)
+    }
+
+    /// Explicit logical index name, or `None` for per-field default selection.
+    /// Preserve it during reconstruction; see [`Self`].
+    pub fn index_name(&self) -> Option<&str> {
+        self.index_name.as_deref()
+    }
+
     /// Reconstruct a flat BM25F scan with its native corpus and candidate scopes.
     ///
     /// `scanned_fragments` includes fragments read whole and those supplying
@@ -229,6 +258,7 @@ impl FlatCombinedFieldsExec {
         Ok(Self {
             dataset,
             query,
+            index_name: None,
             tokenized_query: Arc::new(OnceLock::new()),
             params,
             unindexed_input,
@@ -373,6 +403,7 @@ impl ExecutionPlan for FlatCombinedFieldsExec {
         Ok(Arc::new(Self {
             dataset: self.dataset.clone(),
             query: self.query.clone(),
+            index_name: self.index_name.clone(),
             tokenized_query: self.tokenized_query.clone(),
             params: self.params.clone(),
             unindexed_input,
@@ -394,6 +425,7 @@ impl ExecutionPlan for FlatCombinedFieldsExec {
         context: Arc<datafusion::execution::TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
         let query = self.query.clone();
+        let index_name = self.index_name.clone();
         let tokenized_query = self.tokenized_query.clone();
         let ds = self.dataset.clone();
         let stats_scope = self.stats_scope.clone();
@@ -441,7 +473,10 @@ impl ExecutionPlan for FlatCombinedFieldsExec {
                     &ds,
                     &query,
                     preset_base_scorer.as_ref().map(|_| &empty_selection),
-                    CombinedFieldsIndexRequirement::AtLeastOneColumn,
+                    CombinedFieldsIndexSelection {
+                        requirement: CombinedFieldsIndexRequirement::AtLeastOneColumn,
+                        index_name: index_name.as_deref(),
+                    },
                     &stale_rows_per_column,
                     &tokenized_query,
                     metrics.as_ref(),
@@ -480,7 +515,7 @@ impl ExecutionPlan for FlatCombinedFieldsExec {
                         Some(emit_mask),
                         &tokens,
                         tokenizer,
-                        query.operator(),
+                        &query,
                         scorer.clone(),
                         target_batch_size,
                         Some(elapsed_compute),
@@ -534,7 +569,7 @@ impl ExecutionPlan for FlatCombinedFieldsExec {
                     matches!(stats_scope, FlatStatsScope::WholeCorpus),
                     &tokens,
                     tokenizer,
-                    query.operator(),
+                    &query,
                     target_batch_size,
                     Some(elapsed_compute),
                     Some(metrics.as_ref()),

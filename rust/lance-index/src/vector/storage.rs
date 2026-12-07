@@ -9,12 +9,8 @@ use crate::vector::bq::builder::RabitQuantizer;
 use crate::vector::bq::ex_dot::blocked_ex_code_bytes;
 use crate::vector::bq::partition_codes::{PartitionCodes, PartitionCodesKey};
 use crate::vector::bq::planes::{EntryColumns, PlaneBatch, PlaneKey, plane_columns};
-use crate::vector::bq::resident::{
-    ResidentColumnStore, ResidentLoadTrigger, ResidentRows, is_resident,
-};
-use crate::vector::bq::row_addresses::{
-    SignTombstonesKey, TranslatedRowAddresses, TranslatedRowAddressesKey,
-};
+use crate::vector::bq::resident::{ResidentLoadTrigger, ResidentRows, is_resident};
+use crate::vector::bq::row_addresses::{SignTombstonesKey, TranslatedRowAddressesKey};
 use crate::vector::bq::scan_stats;
 use crate::vector::bq::storage::{
     RABIT_BLOCKED_EX_CODE_COLUMN, RabitQuantizationStorage, RabitQueryEstimator,
@@ -23,7 +19,7 @@ use crate::vector::bq::transform::ERROR_FACTORS_COLUMN;
 use crate::vector::quantizer::QuantizerStorage;
 use arrow::compute::concat_batches;
 use arrow_array::{
-    Array, ArrayRef, FixedSizeListArray, RecordBatch, UInt8Array, UInt64Array,
+    Array, ArrayRef, FixedSizeListArray, Float32Array, RecordBatch, UInt8Array, UInt64Array,
     cast::AsArray,
     types::{UInt8Type, UInt64Type},
 };
@@ -36,7 +32,10 @@ use lance_core::utils::address::RowAddress;
 use lance_core::utils::request_planner::RequestPlanner;
 use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
 use lance_core::{Error, ROW_ID, Result};
-use lance_encoding::decoder::FilterExpression;
+use lance_encoding::decoder::{FilterExpression, PageEncoding};
+use lance_encoding::format::metadata::{
+    CompressiveEncoding, RepDefLayer, compressive_encoding::Compression, page_layout::Layout,
+};
 use lance_file::reader::{FileReader, ReaderProjection};
 use lance_index_core::remapping::{
     BatchRowIdRemapper, remap_row_ids_async, remap_row_ids_preserving_layout_async,
@@ -55,7 +54,10 @@ use std::{
     hash::Hash,
     mem::size_of,
     ops::{Deref, DerefMut, Range},
-    sync::{Arc, LazyLock, Mutex, OnceLock, Weak},
+    sync::{
+        Arc, LazyLock, Mutex, OnceLock, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Instant,
 };
 
@@ -85,10 +87,11 @@ use super::quantizer::{Quantizer, QuantizerMetadata};
 use super::{ApproxMode, DISTANCE_TYPE_KEY};
 
 pub use crate::vector::bq::resident::{
-    ResidentColumns, ResidentColumnsEntry, ResidentColumnsKey, ResidentStoreViews,
-    resident_columns_bytes, resident_store_charge, resident_store_count, resident_store_is_live,
-    resident_store_views, shares_resident_store,
+    ResidentColumnStore, ResidentColumns, ResidentColumnsEntry, ResidentColumnsKey,
+    ResidentStoreViews, resident_columns_bytes, resident_store_charge, resident_store_count,
+    resident_store_is_live, resident_store_views, shares_resident_store,
 };
+pub use crate::vector::bq::row_addresses::TranslatedRowAddresses;
 
 /// Coalesce source-index reads independently of the scoring vector batch size.
 const PAIRWISE_READ_BATCH_SIZE: usize = 8192;
@@ -461,6 +464,14 @@ impl QueryScratch {
             u32: vec![0; capacity.u32],
         }
     }
+
+    fn allocated_buffer_bytes(&self) -> usize {
+        self.distances.capacity() * size_of::<f32>()
+            + self.query_f32.capacity() * size_of::<f32>()
+            + self.u16.capacity() * size_of::<u16>()
+            + self.u8.capacity() * size_of::<u8>()
+            + self.u32.capacity() * size_of::<u32>()
+    }
 }
 
 impl Default for QueryScratch {
@@ -471,11 +482,7 @@ impl Default for QueryScratch {
 
 impl DeepSizeOf for QueryScratch {
     fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
-        self.distances.capacity() * size_of::<f32>()
-            + self.query_f32.capacity() * size_of::<f32>()
-            + self.u16.capacity() * size_of::<u16>()
-            + self.u8.capacity() * size_of::<u8>()
-            + self.u32.capacity() * size_of::<u32>()
+        self.allocated_buffer_bytes()
     }
 }
 
@@ -654,6 +661,10 @@ pub enum QueryResidual<'a> {
 pub struct QueryScratchPool {
     scratches: ArrayQueue<QueryScratch>,
     scratch_capacity: QueryScratchCapacity,
+    /// Maximum bytes of vector capacity retained per idle slot, or no limit.
+    max_retained_buffer_bytes: Option<usize>,
+    /// Number of pooled scratches allocated lazily up to `scratches.capacity()`.
+    created: AtomicUsize,
 }
 
 impl QueryScratchPool {
@@ -663,21 +674,44 @@ impl QueryScratchPool {
 
     pub fn with_capacity(size: usize, capacity: QueryScratchCapacity) -> Self {
         let size = size.max(1);
-        let scratches = ArrayQueue::new(size);
-        for _ in 0..size {
-            scratches
-                .push(QueryScratch::with_capacity(capacity))
-                .expect("query scratch pool should have spare capacity during initialization");
-        }
         Self {
-            scratches,
+            scratches: ArrayQueue::new(size),
             scratch_capacity: capacity,
+            max_retained_buffer_bytes: None,
+            created: AtomicUsize::new(0),
         }
+    }
+
+    /// Reserve the combined buffer capacity specified by `retained_capacity`
+    /// for each pooled scratch. Active searches may grow beyond this limit.
+    /// Discard oversized scratches on return so the pool can be charged its
+    /// full retention budget through `DeepSizeOf` when admitted to a cache.
+    #[doc(hidden)]
+    pub fn with_retained_capacity(
+        size: usize,
+        initial_capacity: QueryScratchCapacity,
+        retained_capacity: QueryScratchCapacity,
+    ) -> Self {
+        Self {
+            max_retained_buffer_bytes: Some(retained_capacity.deep_size_bytes()),
+            ..Self::with_capacity(size, initial_capacity)
+        }
+    }
+
+    fn reserve_pooled_slot(&self) -> bool {
+        let limit = self.scratches.capacity();
+        self.created
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < limit).then_some(count + 1)
+            })
+            .is_ok()
     }
 
     pub fn scratch(&self) -> QueryScratchGuard<'_> {
         let (scratch, pooled) = if let Some(scratch) = self.scratches.pop() {
             (scratch, true)
+        } else if self.reserve_pooled_slot() {
+            (QueryScratch::with_capacity(self.scratch_capacity), true)
         } else {
             (QueryScratch::with_capacity(self.scratch_capacity), false)
         };
@@ -724,6 +758,15 @@ impl Drop for QueryScratchGuard<'_> {
             return;
         }
         if let Some(scratch) = self.scratch.take() {
+            if self
+                .pool
+                .max_retained_buffer_bytes
+                .is_some_and(|max_bytes| scratch.allocated_buffer_bytes() > max_bytes)
+            {
+                drop(scratch);
+                self.pool.created.fetch_sub(1, Ordering::AcqRel);
+                return;
+            }
             match self.pool.scratches.push(scratch) {
                 Ok(()) => {}
                 Err(_) => unreachable!("query scratch pool should not exceed its capacity"),
@@ -733,14 +776,21 @@ impl Drop for QueryScratchGuard<'_> {
 }
 
 impl DeepSizeOf for QueryScratchPool {
-    fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
-        let mut total = self.scratches.capacity() * size_of::<QueryScratch>();
+    fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
+        let slots = self.scratches.capacity();
+        // ArrayQueue allocates the scratch value and an atomic stamp per slot.
+        let queue_bytes = slots * size_of::<(QueryScratch, std::sync::atomic::AtomicU64)>();
+        if let Some(max_bytes) = self.max_retained_buffer_bytes {
+            return queue_bytes.saturating_add(slots.saturating_mul(max_bytes));
+        }
+
+        let mut total = queue_bytes;
         let mut scratches = Vec::new();
         while let Some(scratch) = self.scratches.pop() {
-            total += scratch.deep_size_of_children(context);
+            total += scratch.allocated_buffer_bytes();
             scratches.push(scratch);
         }
-        let checked_out = self.scratches.capacity().saturating_sub(scratches.len());
+        let checked_out = slots.saturating_sub(scratches.len());
         total += checked_out * self.scratch_capacity.deep_size_bytes();
         for scratch in scratches {
             let _ = self.scratches.push(scratch);
@@ -1573,6 +1623,9 @@ pub struct IvfQuantizationStorage<Q: Quantization> {
     /// every plane's projection of the file and a
     /// native partition's; see [`Self::plane_schema`].
     attach_schemas: AttachSchemas,
+    /// Missing ex-plane bytes per row when file metadata proves that whole
+    /// plane reads (including cache hits) use exact, non-null buffers.
+    exact_rabit_ex_row_bytes: OnceLock<Option<usize>>,
 }
 
 impl<Q: Quantization> DeepSizeOf for IvfQuantizationStorage<Q> {
@@ -1583,7 +1636,151 @@ impl<Q: Quantization> DeepSizeOf for IvfQuantizationStorage<Q> {
     }
 }
 
+fn fixed_width_page_has_no_nulls(encoding: &PageEncoding) -> bool {
+    let PageEncoding::Structural(encoding) = encoding else {
+        return false;
+    };
+    let (layers, values_have_no_nulls) = match encoding.layout.as_ref() {
+        Some(Layout::MiniBlockLayout(layout)) if layout.dictionary.is_none() => (
+            &layout.layers,
+            layout
+                .value_compression
+                .as_ref()
+                .is_some_and(fixed_width_values_have_no_nulls),
+        ),
+        Some(Layout::FullZipLayout(layout)) => (
+            &layout.layers,
+            layout
+                .value_compression
+                .as_ref()
+                .is_some_and(fixed_width_values_have_no_nulls),
+        ),
+        Some(Layout::ConstantLayout(layout)) if layout.inline_value.is_some() => {
+            (&layout.layers, true)
+        }
+        _ => return false,
+    };
+    !layers.is_empty()
+        && layers.iter().all(|&layer| {
+            layer == RepDefLayer::RepdefAllValidItem as i32
+                || layer == RepDefLayer::RepdefAllValidList as i32
+        })
+        && values_have_no_nulls
+}
+
+fn fixed_width_values_have_no_nulls(encoding: &CompressiveEncoding) -> bool {
+    match encoding.compression.as_ref() {
+        // Structural fixed-size-list value encodings can keep child validity
+        // in the values themselves, outside the page's definition levels.
+        Some(Compression::FixedSizeList(list)) => {
+            !list.has_validity
+                && list
+                    .values
+                    .as_deref()
+                    .is_some_and(fixed_width_values_have_no_nulls)
+        }
+        Some(Compression::Constant(value)) => value.value.is_some(),
+        Some(Compression::General(compressed)) => compressed
+            .values
+            .as_deref()
+            .is_some_and(fixed_width_values_have_no_nulls),
+        Some(
+            Compression::Flat(_)
+            | Compression::ByteStreamSplit(_)
+            | Compression::OutOfLineBitpacking(_)
+            | Compression::InlineBitpacking(_)
+            | Compression::Range(_)
+            | Compression::Pcodec(_)
+            | Compression::Alp(_),
+        ) => true,
+        _ => false,
+    }
+}
+
 impl IvfQuantizationStorage<RabitQuantizer> {
+    /// Extra bytes charged by the eager flat RaBitQ partition over its sign
+    /// view. Without a proof, shared-heap scheduling must load the whole
+    /// partition to preserve the partition grouping and cutoff tie order.
+    #[doc(hidden)]
+    pub fn fast_sign_eager_extra_bytes(&self, part_id: usize) -> Option<usize> {
+        if cfg!(target_endian = "big")
+            || self.frag_reuse_index.is_some()
+            || self.batch_remapper.is_some()
+        {
+            // Remapping can rebuild the eager batch even when the sign rows survive.
+            return None;
+        }
+        if self.resident_columns_enabled() {
+            if self.entry_columns() != EntryColumns::Codes
+                || self.resident_attach() != ResidentAttach::Share
+            {
+                return None;
+            }
+            // The index normally loads this store on open. Inspect only its
+            // existing buffers; a scheduling decision must not initiate I/O.
+            let store = self.resident_columns.loaded_store()?;
+            let rows = self.ivf.row_range(part_id);
+            for factor in &plane_columns(1)[1..] {
+                if !store.column(factor)?.can_share_f32_rows(rows.clone()) {
+                    return None;
+                }
+            }
+        }
+        (*self.exact_rabit_ex_row_bytes.get_or_init(|| {
+            let file = self.reader.metadata();
+            let schema = self.reader.schema();
+            // Index schemas may declare nullable fields even when all encoded
+            // pages are valid. Only those pages are normalized by exact reads
+            // without retaining validity or padded decoder buffers.
+            for plane in [0, 1] {
+                let projection = lance_file::versions::reader_projection_from_column_names(
+                    file.version(),
+                    schema,
+                    plane_columns(plane),
+                )
+                .ok()?;
+                for column in projection.column_indices {
+                    if !file
+                        .column_infos
+                        .get(column as usize)?
+                        .page_infos
+                        .iter()
+                        .all(|page| fixed_width_page_has_no_nulls(&page.encoding))
+                    {
+                        return None;
+                    }
+                }
+            }
+            // The current blocked ex array aliases its original batch column,
+            // and gated storage builds no second packed copy. The ex cache
+            // codec allocates each value buffer at its exact length too.
+            let mut columns = plane_columns(1).iter().map(|name| schema.field(name));
+            let code = columns.next()??.data_type();
+            let arrow_schema::DataType::FixedSizeList(item, width) = code else {
+                return None;
+            };
+            if item.data_type() != &arrow_schema::DataType::UInt8
+                || usize::try_from(width).ok()?
+                    != blocked_ex_code_bytes(
+                        self.metadata.rotated_dim(),
+                        self.metadata.num_bits.checked_sub(1)?,
+                    )
+                || !columns.all(|field| {
+                    field.is_some_and(|field| field.data_type() == arrow_schema::DataType::Float32)
+                })
+            {
+                return None;
+            }
+            (width as usize).checked_add(EX_PLANE_FACTOR_BYTES)
+        }))?
+        .checked_mul(self.partition_size(part_id))
+        // RecordBatch's DeepSizeOf charges each top-level Arc<dyn Array>
+        // for the array object itself as well as its value buffers.
+        .and_then(|buffers| {
+            buffers.checked_add(size_of::<FixedSizeListArray>() + 2 * size_of::<Float32Array>())
+        })
+    }
+
     /// Load a Fast sign view only if physical and compacted offsets agree.
     pub async fn load_fast_sign_stage(
         &self,
@@ -1627,7 +1824,7 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
 
     #[doc(hidden)]
     pub async fn try_new_with_remapper(
-        reader: FileReader,
+        mut reader: FileReader,
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
     ) -> Result<Self> {
         let schema = reader.schema();
@@ -1681,6 +1878,9 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
         if let Some(bytes) = quantizer_bytes {
             metadata.parse_buffer(bytes)?;
         }
+        // All open-time global buffers (IVF + optional quantizer codebook) have
+        // been decoded; drop retained raw tail copies from the live reader.
+        reader.clear_retained_global_buffers();
         let quantizer = if Q::retain_quantizer_for_partition_storage() {
             Some(Q::from_metadata(&metadata, distance_type)?)
         } else {
@@ -1702,6 +1902,7 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
             entry_columns: EntryColumns::default(),
             resident_attach: ResidentAttach::default(),
             attach_schemas: AttachSchemas::default(),
+            exact_rabit_ex_row_bytes: OnceLock::new(),
         })
     }
 
@@ -1758,6 +1959,7 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
             entry_columns: EntryColumns::default(),
             resident_attach: ResidentAttach::default(),
             attach_schemas: AttachSchemas::default(),
+            exact_rabit_ex_row_bytes: OnceLock::new(),
         }
     }
 
@@ -1935,6 +2137,69 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
 
     pub fn num_rows(&self) -> u64 {
         self.reader.num_rows()
+    }
+
+    /// Read the row-ID column in bounded batches, applying query-time fragment
+    /// reuse translation. Unmapped rows are represented by null IDs.
+    pub async fn row_id_batches(&self) -> Result<stream::BoxStream<'static, Result<UInt64Array>>> {
+        let mut end = 0u64;
+        for (partition, (&offset, &length)) in
+            self.ivf.offsets.iter().zip(&self.ivf.lengths).enumerate()
+        {
+            if offset as u64 != end
+                || u64::from(length) > self.reader.num_rows().saturating_sub(end)
+            {
+                return Err(Error::index(format!(
+                    "IVF partition {partition} starts at {offset} with {length} rows, expected start {end} within {} storage rows",
+                    self.reader.num_rows()
+                )));
+            }
+            end += u64::from(length);
+        }
+        if end != self.reader.num_rows() {
+            return Err(Error::index(format!(
+                "IVF partitions cover {end} of {} storage rows",
+                self.reader.num_rows()
+            )));
+        }
+        let (projection, _) = self.read_projection(&[ROW_ID])?;
+        let batches = self
+            .reader
+            .read_stream_projected(
+                ReadBatchParams::RangeFull,
+                8192,
+                1,
+                projection,
+                FilterExpression::no_filter(),
+            )
+            .await?;
+        let batch_remapper = self.batch_remapper.clone();
+        let legacy_remapper = self.frag_reuse_index.clone();
+        Ok(batches
+            .and_then(move |batch| {
+                let batch_remapper = batch_remapper.clone();
+                let legacy_remapper = legacy_remapper.clone();
+                async move {
+                    let ids = batch
+                        .column_by_name(ROW_ID)
+                        .and_then(|ids| ids.as_primitive_opt::<UInt64Type>())
+                        .filter(|ids| ids.null_count() == 0)
+                        .ok_or_else(|| {
+                            Error::index("IVF storage requires non-null uint64 row IDs")
+                        })?;
+                    if let Some(remapper) = batch_remapper {
+                        let ids = remap_row_ids_async(remapper.as_ref(), ids.values()).await?;
+                        Ok(UInt64Array::from_iter(ids))
+                    } else if let Some(remapper) = legacy_remapper {
+                        Ok(UInt64Array::from_iter(
+                            ids.values().iter().map(|&id| remapper.remap_row_id(id)),
+                        ))
+                    } else {
+                        Ok(ids.clone())
+                    }
+                }
+            })
+            .boxed())
     }
 
     pub fn partition_size(&self, part_id: usize) -> usize {
@@ -2369,16 +2634,25 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
     /// opened, so a hit reads nothing from the file. The entry holds the
     /// codes alone; the storage, which views the store's rows under
     /// [`ResidentAttach::Share`], is built for this read and never cached.
-    pub async fn load_partition_cached(
+    pub fn is_remapped(&self) -> bool {
+        self.batch_remapper.is_some() || self.frag_reuse_index.is_some()
+    }
+
+    pub fn partition_row_range(&self, part_id: usize) -> Range<usize> {
+        self.ivf.row_range(part_id)
+    }
+
+    /// Load the cached code-only entry of native partition `part_id` without
+    /// materializing a `RecordBatch` or attaching resident views.
+    pub async fn load_partition_codes_cached(
         &self,
         part_id: usize,
         cache: &WeakLanceCache,
         write_cache: bool,
-        attach: ResidentAttach,
         io_stats: Option<IoStats>,
-    ) -> Result<(Q::Storage, bool)> {
+    ) -> Result<(Arc<PartitionCodes>, bool)> {
         let key = PartitionCodesKey { partition: part_id };
-        let (codes, hit) = if write_cache {
+        if write_cache {
             cache
                 .get_or_insert_with_key_hit(key, || async {
                     let codes = self
@@ -2390,15 +2664,113 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
                     );
                     Ok(codes)
                 })
-                .await?
+                .await
         } else if let Some(codes) = cache.get_with_key(&key).await {
-            (codes, true)
+            Ok((codes, true))
         } else {
             let codes = self
                 .read_partition_codes(part_id, io_stats.as_ref())
                 .await?;
-            (Arc::new(codes), false)
+            Ok((Arc::new(codes), false))
+        }
+    }
+
+    /// Synchronous fast-path lookup for cached translated FRI row IDs.
+    pub fn try_get_translated_row_ids_immediate(
+        &self,
+        part_id: usize,
+    ) -> Option<Arc<TranslatedRowAddresses>> {
+        let addresses = self
+            .row_address_cache
+            .as_ref()?
+            .try_get_immediate_with_key(&TranslatedRowAddressesKey(part_id))?;
+        scan_stats::counters().row_address_cache_hits.incr();
+        Some(addresses)
+    }
+
+    /// Translate the resident `_rowid` values of partition `part_id` through
+    /// the active FRI remapper, caching the translated array in
+    /// `row_address_cache` so repeated hits never unpack or repack codes.
+    /// Deleted rows are marked with [`RowAddress::TOMBSTONE_ROW`].
+    pub async fn load_translated_row_ids(
+        &self,
+        part_id: usize,
+        raw_row_ids: &[u64],
+    ) -> Result<Option<Arc<TranslatedRowAddresses>>> {
+        if self.batch_remapper.is_none() && self.frag_reuse_index.is_none() {
+            return Ok(None);
+        }
+        let translate = || async {
+            let started = Instant::now();
+            let ids = if let Some(remapper) = &self.batch_remapper {
+                remap_row_ids_async(remapper.as_ref(), raw_row_ids)
+                    .await?
+                    .into_iter()
+                    .map(|id| id.unwrap_or(RowAddress::TOMBSTONE_ROW))
+                    .collect::<Vec<_>>()
+            } else if let Some(remapper) = &self.frag_reuse_index {
+                let remapper = remapper.clone();
+                let owned: Vec<u64> = raw_row_ids.to_vec();
+                if owned.len() <= 4096 {
+                    owned
+                        .into_iter()
+                        .map(|id| {
+                            remapper
+                                .remap_row_id(id)
+                                .unwrap_or(RowAddress::TOMBSTONE_ROW)
+                        })
+                        .collect::<Vec<_>>()
+                } else {
+                    spawn_cpu(move || {
+                        Ok::<_, Error>(
+                            owned
+                                .into_iter()
+                                .map(|id| {
+                                    remapper
+                                        .remap_row_id(id)
+                                        .unwrap_or(RowAddress::TOMBSTONE_ROW)
+                                })
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                    .await?
+                }
+            } else {
+                return Err(Error::internal("row address translation has no remapper"));
+            };
+            let stats = scan_stats::counters();
+            stats.row_address_translation_rows.add(ids.len() as u64);
+            stats.row_address_translation_ns.add_elapsed(started);
+            Ok(TranslatedRowAddresses(UInt64Array::from(ids)))
         };
+        let addresses = match &self.row_address_cache {
+            Some(cache) => {
+                let (addresses, hit) = cache
+                    .get_or_insert_with_key_hit(TranslatedRowAddressesKey(part_id), translate)
+                    .await?;
+                if hit {
+                    scan_stats::counters().row_address_cache_hits.incr();
+                } else {
+                    scan_stats::counters().row_address_cache_misses.incr();
+                }
+                addresses
+            }
+            None => Arc::new(translate().await?),
+        };
+        Ok(Some(addresses))
+    }
+
+    pub async fn load_partition_cached(
+        &self,
+        part_id: usize,
+        cache: &WeakLanceCache,
+        write_cache: bool,
+        attach: ResidentAttach,
+        io_stats: Option<IoStats>,
+    ) -> Result<(Q::Storage, bool)> {
+        let (codes, hit) = self
+            .load_partition_codes_cached(part_id, cache, write_cache, io_stats.clone())
+            .await?;
         let storage = self
             .partition_from_codes(part_id, &codes, attach, io_stats.as_ref())
             .await?;
@@ -3732,6 +4104,41 @@ mod tests {
         let _checked_out = pool.scratch();
 
         assert_eq!(pool.deep_size_of(), idle_size);
+    }
+
+    #[test]
+    fn test_query_scratch_pool_bounds_idle_buffer_capacity() {
+        const ROWS: usize = 1024;
+        let pool = QueryScratchPool::with_retained_capacity(
+            2,
+            QueryScratchCapacity::default(),
+            QueryScratchCapacity::new(ROWS, 0, 0, 0),
+        );
+        let reserved = pool.deep_size_of();
+        let mut first = pool.scratch();
+        let mut second = pool.scratch();
+        first.distances = vec![1.0; ROWS];
+        second.distances = vec![2.0; ROWS];
+        assert!(reserved >= first.deep_size_of() + second.deep_size_of());
+        drop(first);
+        drop(second);
+        assert_eq!(pool.deep_size_of(), reserved);
+
+        let mut first = pool.scratch();
+        let second = pool.scratch();
+        assert_eq!(first.distances.first(), Some(&1.0));
+        assert_eq!(second.distances.first(), Some(&2.0));
+        first.distances.reserve_exact(ROWS);
+        first.distances.clear();
+        drop(first);
+
+        let replacement = pool.scratch();
+        assert!(
+            replacement.pooled,
+            "discarding scratch must free a pooled slot"
+        );
+        assert_eq!(replacement.distances.capacity(), 0);
+        assert_eq!(pool.deep_size_of(), reserved);
     }
 
     #[test]

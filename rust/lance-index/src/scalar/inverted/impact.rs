@@ -2,7 +2,9 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::mem::size_of;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
+
+use arc_swap::ArcSwapOption;
 
 use arrow_array::builder::LargeBinaryBuilder;
 use arrow_array::{Array, LargeBinaryArray};
@@ -39,7 +41,7 @@ struct ImpactSkipDataInner {
     // its own Arc in ImpactScoreCache, so replacing this slot for another scorer
     // cannot change bounds already in use. Scorers without a key never enter the
     // shared slot. Malformed entries bake to INFINITY so pruning stays safe.
-    last_keyed_bounds: Mutex<LastKeyedImpactBounds>,
+    last_keyed_bounds: ArcSwapOption<(u64, Arc<ImpactBounds>)>,
 }
 
 impl PartialEq for ImpactSkipData {
@@ -61,7 +63,7 @@ struct ImpactBounds {
     global: f32,
 }
 
-type LastKeyedImpactBounds = Option<(u64, Arc<ImpactBounds>)>;
+type CachedKeyedImpactBounds = (u64, Arc<ImpactBounds>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ImpactBoundsCacheKey {
@@ -137,15 +139,8 @@ impl ImpactSkipData {
             entries,
             level0_len,
             entry_doc_up_tos,
-            last_keyed_bounds: Mutex::new(None),
+            last_keyed_bounds: ArcSwapOption::empty(),
         })))
-    }
-
-    fn keyed_bounds_guard(&self) -> MutexGuard<'_, LastKeyedImpactBounds> {
-        match self.0.last_keyed_bounds.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        }
     }
 
     fn bounds_for_scorer<S: Scorer + ?Sized>(
@@ -157,25 +152,17 @@ impl ImpactSkipData {
             return Arc::new(self.compute_bounds(scorer));
         };
 
+        let guard = self.0.last_keyed_bounds.load();
+        if let Some(cached) = guard.as_deref()
+            && cached.0 == scorer_key
         {
-            let cached = self.keyed_bounds_guard();
-            if let Some((cached_key, bounds)) = cached.as_ref()
-                && *cached_key == scorer_key
-            {
-                return bounds.clone();
-            }
+            return cached.1.clone();
         }
 
-        // Compute outside the mutex. Concurrent misses may duplicate this work,
-        // but only the short publication/check below holds the shared lock.
+        // Compute lock-free and publish into the atomic slot.
         let computed = Arc::new(self.compute_bounds(scorer));
-        let mut cached = self.keyed_bounds_guard();
-        if let Some((cached_key, bounds)) = cached.as_ref()
-            && *cached_key == scorer_key
-        {
-            return bounds.clone();
-        }
-        *cached = Some((scorer_key, computed.clone()));
+        let entry: Arc<CachedKeyedImpactBounds> = Arc::new((scorer_key, computed.clone()));
+        self.0.last_keyed_bounds.store(Some(entry));
         computed
     }
 

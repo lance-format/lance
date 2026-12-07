@@ -195,8 +195,8 @@ impl KeyExistenceFilter {
         match &self.filter {
             FilterType::ExactSet(hashes) => Ok(ParsedKeyExistenceFilter::ExactSet(hashes)),
             FilterType::Bloom { bitmap, .. } => {
-                // `Sbbf::new` accepts an empty bitset, but `Sbbf::check` indexes
-                // the block array, so an empty payload must fail here instead.
+                // `Sbbf::new` also rejects empty bitsets, but check here first to
+                // report a message specific to the inserted_rows_filter payload.
                 if bitmap.is_empty() {
                     return Err(lance_core::Error::invalid_input(
                         "inserted_rows_filter bloom bitmap must not be empty",

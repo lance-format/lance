@@ -24,7 +24,7 @@ use futures::stream::StreamExt;
 use half::f16;
 use lance_arrow::SchemaExt;
 use lance_core::ROW_ID;
-use lance_core::cache::LanceCache;
+use lance_core::cache::{CacheSnapshotMode, LanceCache};
 use lance_core::utils::tempfile::TempStrDir;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_datagen::{
@@ -545,7 +545,7 @@ async fn test_list_structure_omits_image_payload(
             .unwrap();
             for page in reader.metadata().column_infos[1].page_infos.iter() {
                 let page_layout = match &page.encoding {
-                    PageEncoding::Structural(layout) => layout.clone(),
+                    PageEncoding::Structural(layout) => layout.as_ref().clone(),
                     PageEncoding::Planar(layout) if layout.sparse().is_some() => {
                         actual_layouts.insert("sparse");
                         continue;
@@ -2122,6 +2122,17 @@ async fn test_scan_order_survives_parallelism(
         batch["foo"].as_primitive::<Int32Type>().values(),
         expected.as_slice()
     );
+    let prefix: Vec<_> = scan
+        .try_into_stream_with_output_limit(Some(2))
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        concat_batches(&batch.schema(), &prefix).unwrap(),
+        batch.slice(0, 2)
+    );
 }
 
 #[tokio::test]
@@ -2138,6 +2149,23 @@ async fn test_unordered_scan_keeps_parallelism() {
     let mut values = batch["foo"].as_primitive::<Int32Type>().values().to_vec();
     values.sort_unstable();
     assert_eq!(values, (0..12_288).map(|idx| idx * 2).collect::<Vec<_>>());
+
+    let prefix: Vec<_> = scan
+        .try_into_stream_with_output_limit(Some(2))
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let prefix = concat_batches(&batch.schema(), &prefix).unwrap();
+    assert_eq!(prefix.num_rows(), 2);
+    assert!(
+        prefix["foo"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .all(|v| values.binary_search(v).is_ok())
+    );
 }
 
 #[rstest]
@@ -2572,11 +2600,43 @@ async fn test_ann_with_deletion(
             .await
             .unwrap();
 
+        let occupancy = dataset
+            .session()
+            .cache_diagnostics_by_type(CacheSnapshotMode::Refreshed)
+            .await
+            .index
+            .by_type
+            .unwrap()
+            .occupancy
+            .unwrap();
+        let row_id_entries: Vec<_> = occupancy
+            .types
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.type_name.as_str(),
+                    "RowIdIndex" | "PreparedRowIdFragment" | "MergedRowIdGroup"
+                )
+            })
+            .map(|entry| (entry.type_name.as_str(), entry.num_entries))
+            .collect();
+        // Explicit complete-index loading and demand fragment lookups each
+        // own the allocations charged under their cache type.
+        assert_eq!(
+            row_id_entries,
+            if stable_row_ids {
+                vec![("RowIdIndex", 1)]
+            } else {
+                vec![]
+            }
+        );
         assert_eq!(
             dataset.index_cache_entry_count().await,
             // The vector index, its partitions and the segment ownership mask,
-            // plus versioned raw metadata and query listings and the stable-row-id lookup.
-            6 + 2 * dataset.versions().await.unwrap().len() + usize::from(stable_row_ids)
+            // plus versioned raw metadata and query listings, and the separately
+            // checked row-ID entries.
+            6 + 2 * dataset.versions().await.unwrap().len()
+                + row_id_entries.iter().map(|(_, count)| count).sum::<u64>() as usize
         );
         assert_eq!(results.len(), 1);
         let batch = &results[0];
@@ -3072,5 +3132,262 @@ async fn test_batch_readahead_bounds_decode_concurrency() {
         source
             .to_string()
             .contains("batch_readahead must be greater than 0")
+    );
+}
+
+#[rstest]
+#[case::derived_column("double_y > 10", vec![12])]
+#[case::inline_equivalent("y * 2 > 10", vec![12])]
+#[case::conjunction("y > 1 AND double_y > 10", vec![12])]
+#[case::disjunction("y > 100 OR double_y > 10", vec![12])]
+#[case::negation("NOT (double_y <= 10)", vec![12])]
+#[case::less_than("double_y < 5", vec![2])]
+#[case::scalar_function("abs(double_y) > 10", vec![12])]
+#[case::nested_function("abs(double_y) + 1 > 11", vec![12])]
+#[tokio::test]
+async fn test_filter_on_derived_projection_column(
+    #[case] predicate: &str,
+    #[case] expected: Vec<i32>,
+) {
+    let batch = arrow_array::record_batch!(("y", Int32, [1, 5, 6])).unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .project_with_transform(&[("double_y", "y * 2")])
+        .unwrap()
+        .filter(predicate)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        result["double_y"].as_primitive::<Int32Type>().values(),
+        expected.as_slice(),
+        "predicate: {predicate}"
+    );
+}
+
+#[tokio::test]
+async fn test_filter_on_derived_column_with_nulls_and_multiple_fragments() {
+    let batch =
+        arrow_array::record_batch!(("y", Int32, [Some(1), None, Some(5), Some(6), None, Some(7)]))
+            .unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .project_with_transform(&[("double_y", "y * 2")])
+        .unwrap()
+        .filter("double_y > 10")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    let expected = vec![12, 14];
+    assert_eq!(
+        result["double_y"].as_primitive::<Int32Type>().values(),
+        expected.as_slice()
+    );
+}
+
+#[tokio::test]
+async fn test_filter_on_complex_derived_expression() {
+    let batch =
+        arrow_array::record_batch!(("a", Int32, [1, 5, 6]), ("b", Int32, [10, 20, 30])).unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .project_with_transform(&[("total", "a + b"), ("magnitude", "abs(a - 10)")])
+        .unwrap()
+        .filter("total > 20 AND magnitude > 4")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    let expected = vec![25];
+    assert_eq!(
+        result["total"].as_primitive::<Int32Type>().values(),
+        expected.as_slice()
+    );
+}
+
+#[tokio::test]
+async fn test_filter_on_derived_column_with_limit() {
+    let batch = arrow_array::record_batch!(("y", Int32, [1, 5, 6, 7, 8])).unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .project_with_transform(&[("double_y", "y * 2")])
+        .unwrap()
+        .filter("double_y > 10")
+        .unwrap()
+        .limit(Some(2), None)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    let expected = vec![12, 14];
+    assert_eq!(
+        result["double_y"].as_primitive::<Int32Type>().values(),
+        expected.as_slice()
+    );
+}
+
+#[tokio::test]
+async fn test_filter_on_unknown_column_is_still_rejected() {
+    let batch = arrow_array::record_batch!(("y", Int32, [1, 5, 6])).unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let error = dataset
+        .scan()
+        .project_with_transform(&[("double_y", "y * 2")])
+        .unwrap()
+        .filter("missing_column > 10")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, lance_core::Error::InvalidInput { .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains("missing_column"), "{error}");
+}
+
+#[tokio::test]
+async fn test_filter_on_decimal_derived_alias() {
+    let prices = arrow_array::Decimal128Array::from(vec![Some(1055_i128), Some(2000_i128)])
+        .with_precision_and_scale(15, 2)
+        .unwrap();
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "price",
+        DataType::Decimal128(15, 2),
+        true,
+    )]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(prices)]).unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .project_with_transform(&[("p", "price")])
+        .unwrap()
+        .filter("p = 10.55")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    assert_eq!(result.num_rows(), 1);
+    assert_eq!(
+        result["p"]
+            .as_primitive::<arrow_array::types::Decimal128Type>()
+            .values(),
+        &[1055]
+    );
+}
+
+#[tokio::test]
+async fn test_derived_column_filter_on_wide_schema() {
+    let columns: Vec<(String, ArrayRef)> = (0..64)
+        .map(|i| {
+            (
+                format!("c{i}"),
+                Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef,
+            )
+        })
+        .collect();
+    let batch = RecordBatch::try_from_iter(columns).unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let full_scan = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(full_scan.num_columns(), 64);
+
+    let without_filter = dataset
+        .scan()
+        .project_with_transform(&[("double_c0", "c0 * 2")])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        without_filter["double_c0"]
+            .as_primitive::<Int32Type>()
+            .values(),
+        &[2, 4, 6]
+    );
+
+    let with_filter = dataset
+        .scan()
+        .project_with_transform(&[("double_c0", "c0 * 2")])
+        .unwrap()
+        .filter("double_c0 > 4")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        with_filter["double_c0"]
+            .as_primitive::<Int32Type>()
+            .values(),
+        &[6]
     );
 }
