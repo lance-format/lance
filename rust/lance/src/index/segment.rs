@@ -170,6 +170,11 @@ pub(crate) fn segment_has_vector_details(segment: &IndexMetadata) -> bool {
     )
 }
 
+/// A vector search can try legacy segments without type details.
+pub(crate) fn segment_may_be_vector(segment: &IndexMetadata) -> bool {
+    segment.index_details.is_none() || segment_has_vector_details(segment)
+}
+
 /// Whether this build has a reader for the index's declared type.
 ///
 /// Segments without details predate type URLs and remain readable through the

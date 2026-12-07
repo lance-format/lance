@@ -4737,13 +4737,16 @@ async fn test_quantized_refinement_merges_unindexed_distance_scales(
     let mut query = vec![0.0; DIM];
     query[0] = 1.0;
     let query = Float32Array::from(query);
-    let scale = if metric == DistanceType::Cosine && !exact_refine {
+    let scale = if metric == DistanceType::Cosine
+        && !exact_refine
+        && !matches!(index, RefinementIndex::Rq(_))
+    {
         2.0
     } else {
         1.0
     };
     // Fixture ranges are expressed as 1 - cos. L2 on unit vectors is twice
-    // that, as are native quantized cosine scores without exact refinement.
+    // that. SQ scores also retain their native units without exact refinement.
     let metric_scale = if metric == DistanceType::L2 { 2.0 } else { 1.0 };
     let mut exact = dataset.scan();
     exact
