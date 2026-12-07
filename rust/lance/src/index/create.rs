@@ -1266,35 +1266,28 @@ fn ensure_index_uuid_allowed(
         return Ok(());
     };
     let scalar_params = params.as_any().downcast_ref::<ScalarIndexParams>();
-    let json_params = scalar_params
-        .filter(|params| params.index_type.eq_ignore_ascii_case("json"))
-        .and_then(|params| params.params.as_deref())
-        .map(serde_json::from_str::<lance_index::scalar::json::JsonIndexParameters>)
-        .transpose()?;
     let scalar_index_type = scalar_params.map(|params| params.index_type.as_str());
-    let unsafe_distributed_type = if index_type == IndexType::Bitmap
-        || json_params
-            .is_some_and(|params| params.target_index_type().eq_ignore_ascii_case("bitmap"))
-        || scalar_index_type.is_some_and(|index_type| index_type.eq_ignore_ascii_case("bitmap"))
-    {
+    let scalar_type_is = |name| scalar_index_type.is_some_and(|ty| ty.eq_ignore_ascii_case(name));
+    let is_bitmap = match index_type {
+        IndexType::Bitmap => true,
+        IndexType::Scalar if scalar_type_is("bitmap") => true,
+        IndexType::Scalar if scalar_type_is("json") => scalar_params
+            .and_then(|params| params.params.as_deref())
+            .and_then(lance_index::scalar::json::json_wrapped_target_type)
+            .is_some_and(|target| target.eq_ignore_ascii_case("bitmap")),
+        _ => false,
+    };
+    let unsafe_distributed_type = if is_bitmap {
         Some("Bitmap")
     } else if fragments.is_empty() {
         None
-    } else if index_type == IndexType::BTree
-        || scalar_index_type.is_some_and(|index_type| index_type.eq_ignore_ascii_case("btree"))
-    {
+    } else if index_type == IndexType::BTree || scalar_type_is("btree") {
         Some("BTree")
-    } else if index_type == IndexType::RTree
-        || scalar_index_type.is_some_and(|index_type| index_type.eq_ignore_ascii_case("rtree"))
-    {
+    } else if index_type == IndexType::RTree || scalar_type_is("rtree") {
         Some("RTree")
-    } else if index_type == IndexType::NGram
-        || scalar_index_type.is_some_and(|index_type| index_type.eq_ignore_ascii_case("ngram"))
-    {
+    } else if index_type == IndexType::NGram || scalar_type_is("ngram") {
         Some("NGram")
-    } else if index_type == IndexType::LabelList
-        || scalar_index_type.is_some_and(|index_type| index_type.eq_ignore_ascii_case("labellist"))
-    {
+    } else if index_type == IndexType::LabelList || scalar_type_is("labellist") {
         Some("LabelList")
     } else {
         None
@@ -3661,13 +3654,15 @@ mod tests {
     }
 
     #[rstest]
-    #[case::bitmap(IndexType::Bitmap, false)]
-    #[case::scalar(IndexType::Scalar, false)]
-    #[case::json(IndexType::Scalar, true)]
+    #[case::bitmap(IndexType::Bitmap, false, vec![0, 1])]
+    #[case::scalar(IndexType::Scalar, false, vec![0, 1])]
+    #[case::json_single_fragment(IndexType::Scalar, true, vec![0])]
+    #[case::json_multiple_fragments(IndexType::Scalar, true, vec![0, 1])]
     #[tokio::test]
     async fn test_bitmap_execute_uncommitted_writes_canonical_segment(
         #[case] index_type: IndexType,
         #[case] is_json: bool,
+        #[case] fragments: Vec<u32>,
     ) {
         let batch = bitmap_build_test_batch();
         let mut dataset = Dataset::write(
@@ -3695,16 +3690,14 @@ mod tests {
                 ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::Bitmap),
             )
         };
+        let expected_fragments = fragments.iter().copied().collect();
         let segment = CreateIndexBuilder::new(&mut dataset, &[column], index_type, &params)
             .name("bitmap_segment".into())
-            .fragments(vec![0, 1])
+            .fragments(fragments)
             .execute_uncommitted()
             .await
             .unwrap();
-        assert_eq!(
-            segment.fragment_bitmap,
-            Some(RoaringBitmap::from_iter([0, 1]))
-        );
+        assert_eq!(segment.fragment_bitmap, Some(expected_fragments));
         let files = segment.files.as_ref().unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(
@@ -3729,6 +3722,29 @@ mod tests {
         );
         let actual = scan.try_into_batch().await.unwrap();
         assert_eq!(actual["id"].as_ref(), &Int32Array::from(vec![1, 2, 4, 5]));
+    }
+
+    #[rstest]
+    #[case::bitmap(IndexType::Bitmap, ScalarIndexParams::new("bitmap".into()))]
+    #[case::scalar(IndexType::Scalar, ScalarIndexParams::new("bitmap".into()))]
+    #[case::json(
+        IndexType::Scalar,
+        ScalarIndexParams::new("json".into()).with_params(&serde_json::json!({
+            "target_index_type": "bitmap",
+            "path": "x"
+        }))
+    )]
+    fn test_bitmap_fragment_build_rejects_caller_uuid(
+        #[case] index_type: IndexType,
+        #[case] params: ScalarIndexParams,
+        #[values(&[][..], &[0][..])] fragments: &[u32],
+    ) {
+        let uuid = Uuid::new_v4();
+        let err = ensure_index_uuid_allowed(index_type, &params, Some(fragments), Some(&uuid))
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+        assert!(err.to_string().contains("index_uuid"), "{err}");
+        ensure_index_uuid_allowed(index_type, &params, None, Some(&uuid)).unwrap();
     }
 
     /// The bitmap build rejects input that is not ascending by value, and it

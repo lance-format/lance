@@ -1907,8 +1907,8 @@ pub async fn merge_index_files(
     _progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<()> {
     Err(Error::not_supported(
-        "Bitmap shard files are no longer supported. Rebuild the selected fragments with \
-         create_index_uncommitted and publish them with commit_existing_index_segments.",
+        "Bitmap shard files are no longer supported. Rebuild the selected fragments as \
+         independent segments and publish them with commit_existing_index_segments.",
     ))
 }
 
@@ -2571,8 +2571,8 @@ impl BasicTrainer for BitmapIndexPlugin {
         };
         if let Some(shard_id) = params.shard_id {
             return Err(Error::invalid_input(format!(
-                "Bitmap shard_id={shard_id} is no longer supported; build independent index \
-                 segments with create_index_uncommitted instead"
+                "Bitmap shard_id={shard_id} is no longer supported. Omit shard_id when building \
+                 independent index segments"
             )));
         }
         Ok(Box::new(DefaultTrainingRequest::new(
@@ -2812,9 +2812,7 @@ pub(crate) mod test_util {
     /// An update is the one exception: if the existing index has a null posting
     /// and the new data contributes none, `build_index_map` appends that null key
     /// last, after the ascending old-only tail. `BitmapIndex::load` finds the null
-    /// row by scanning, so readers are unaffected, and no file-order consumer sees
-    /// such a file -- `merge_shards` reads only shard files, which are always
-    /// built with no existing index.
+    /// row by scanning.
     pub async fn read_key_bitmaps(
         store: &dyn IndexStore,
         file_name: &str,
@@ -2955,7 +2953,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, Error::NotSupported { .. }));
-        assert!(err.to_string().contains("create_index_uncommitted"));
+        assert!(err.to_string().contains("commit_existing_index_segments"));
         let io = object_store.io_stats_incremental();
         assert_eq!((io.read_iops, io.write_iops), (0, 0));
     }

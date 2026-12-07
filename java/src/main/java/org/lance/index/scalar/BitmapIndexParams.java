@@ -33,13 +33,12 @@ public final class BitmapIndexParams {
     private Integer shardId;
 
     /**
-     * Retain a legacy shard ID so index creation reports that shard builds are unsupported.
+     * Set the legacy shard ID.
      *
      * @param shardId non-negative shard identifier
      * @return this builder
      * @throws IllegalArgumentException
-     * @deprecated Bitmap builds create independent segments. Omit this option and use the
-     *     uncommitted segment build API; index creation rejects any supplied shard ID.
+     * @deprecated Build independent Bitmap segments without a shard ID.
      */
     @Deprecated
     public Builder shardId(int shardId) {

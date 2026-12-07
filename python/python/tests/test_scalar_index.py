@@ -6088,41 +6088,9 @@ def test_bitmap_uncommitted_segments_can_be_committed_from_python(tmp_path, inde
     )
 
 
-def test_json_bitmap_distributed_build_uses_segments(tmp_path):
-    ds = lance.write_dataset(
-        pa.table({"doc": pa.array(['{"x":1}', '{"x":2}', '{"x":null}'], pa.json_())}),
-        tmp_path,
-        max_rows_per_file=1,
-    )
-    config = IndexConfig("json", {"target_index_type": "bitmap", "path": "x"})
-    with pytest.raises(ValueError, match="create_index_uncommitted"):
-        ds.create_scalar_index("doc", config, fragment_ids=[0])
-    with pytest.raises(ValueError, match="shard_id"):
-        ds.create_index_uncommitted("doc", config, fragment_ids=[0], shard_id=0)
-    with pytest.raises(ValueError, match="index_uuid"):
-        ds.create_index_uncommitted(
-            "doc", config, fragment_ids=[], index_uuid=str(uuid.uuid4())
-        )
-    with pytest.raises(ValueError, match="create_index_uncommitted"):
-        ds.merge_index_metadata(str(uuid.uuid4()), "BITMAP")
-
-    segments = [
-        ds.create_index_uncommitted("doc", config, fragment_ids=group)
-        for group in ([0], [1, 2])
-    ]
-    assert segments[0].uuid != segments[1].uuid
-    for segment in segments:
-        assert [f.path for f in segment.files] == ["bitmap_page_lookup.lance"]
-    ds.commit_existing_index_segments("json_bitmap", "doc", segments)
-    ds = lance.dataset(tmp_path)
-    scan = ds.scanner(filter="json_get_int(doc, 'x') = 2")
-    assert "ScalarIndex" in scan.explain_plan()
-    assert scan.count_rows() == 1
-
-
 def test_bitmap_segment_rejects_shard_parameters(tmp_path):
     ds = lance.write_dataset(pa.table({"value": [1]}), tmp_path)
-    with pytest.raises(ValueError, match="shard_id.*create_index_uncommitted"):
+    with pytest.raises(ValueError, match="shard_id.*no longer supported"):
         ds.create_index_uncommitted(
             "value", IndexConfig("bitmap", {"shard_id": 0}), fragment_ids=[0]
         )

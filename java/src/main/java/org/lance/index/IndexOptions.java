@@ -146,9 +146,8 @@ public class IndexOptions {
     }
 
     /**
-     * An output UUID, for index types that support specifying one. If omitted, a new UUID is
-     * generated. Bitmap fragment builds reject this option: build independent segments and merge
-     * the returned Index objects instead of sharing a UUID between workers.
+     * Set the output UUID for builds that accept a caller-supplied UUID. For independent segments,
+     * let Lance generate the UUID and use the returned index metadata.
      *
      * @param indexUUID indexUUID option
      */
