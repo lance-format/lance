@@ -6960,6 +6960,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_inline_projected_read_preserves_decode_batch_size() {
+        let fs = FsFixture::default();
+        let input = arrow_array::record_batch!(
+            ("value", Utf8, ["a", "bb", "ccc", "dddd", "e", "ff"]),
+            ("other", Int32, [0, 1, 2, 3, 4, 5])
+        )
+        .unwrap();
+        write_lance_file(
+            RecordBatchIterator::new([Ok(input.clone())], input.schema()),
+            &fs,
+            ConcreteFileVersion::V2_2,
+            FileWriterOptions::default(),
+        )
+        .await;
+        let scheduler = fs
+            .scheduler
+            .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+            .await
+            .unwrap();
+        let reader = FileReader::try_open(
+            scheduler,
+            None,
+            Arc::default(),
+            &test_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        let projection = versions::reader_projection_from_column_names(
+            reader.version(),
+            reader.schema(),
+            &["value"],
+        )
+        .unwrap();
+        let mut batches = reader
+            .read_stream_projected_with_inline_decode(
+                ReadBatchParams::Ranges(vec![0..2, 3..6].into()),
+                2,
+                2,
+                projection,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap();
+        let expected = input.project(&[0]).unwrap();
+        for batch in [
+            expected.slice(0, 2),
+            expected.slice(3, 2),
+            expected.slice(5, 1),
+        ] {
+            assert_eq!(batches.try_next().await.unwrap(), Some(batch));
+        }
+        assert!(batches.try_next().await.unwrap().is_none());
+        assert!(batches.try_next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn test_read_batches_page_reads_into_one_request() {
         let fs = FsFixture::default();
         // Every batch is 40 KiB of values, so the 64 KiB buffer flushes a page
