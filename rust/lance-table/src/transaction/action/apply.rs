@@ -451,10 +451,9 @@ impl<'a> ApplyState<'a> {
                 file.file_version().map_err(ApplyError::Unsupported)?;
             }
         }
-        // Rejected: with the committed flags and file versions checked above,
-        // what is left to fail is the schema and fragment list the set
-        // produced, promoting its blobs and deriving the feature flags it
-        // implies.
+        // With the committed flags and file versions checked above, what is
+        // left to fail is the schema and fragment list the set produced,
+        // promoting its blobs and deriving the feature flags it implies.
         let mut manifest = transaction
             .assemble_manifest(
                 Some(current_manifest),
@@ -481,8 +480,8 @@ impl<'a> ApplyState<'a> {
                 .verify_primary_key()
                 .map_err(ApplyError::Rejected)?;
         }
-        // Internal: it validates the committed manifest's flags, already
-        // checked on entry.
+        // It fails only on the committed manifest's flags, which entry already
+        // validated, so a failure here is a bug.
         inherit_sticky_feature_flags(&mut manifest, current_manifest)
             .map_err(ApplyError::Internal)?;
         apply_index_object_metadata_flag(&mut manifest, &indices);
@@ -3135,8 +3134,7 @@ mod tests {
         },
         "Rejected"
     )]
-    // Fails onto every version, so replaying it at the read version is
-    // harmless.
+    // Inconsistent in itself: fails on every version.
     #[case::local_token_minted_twice(
         || try_apply_onto(&backed_manifest(), Vec::new(), vec![mint_fragment(0), mint_fragment(0)]),
         "Rejected"

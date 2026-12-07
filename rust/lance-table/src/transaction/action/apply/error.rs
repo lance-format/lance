@@ -8,8 +8,8 @@ use lance_core::Error;
 /// Apply runs on state the commit path loaded ahead of it and does no IO, so
 /// nearly every failure is a [`Self::Rejected`]: the actions do not fit the
 /// version they were applied to. Each variant holds the error the caller
-/// sees, which [`From`] hands over unchanged, so a wrapped error keeps the
-/// [`Error`] kind it had before apply was classified, even where that kind
+/// sees, which [`From`] hands over unchanged, so callers that never look at
+/// the classification see the same [`Error`] kind, even where that kind
 /// reads oddly for the variant (an [`Error::InvalidInput`] inside
 /// [`Self::Internal`], say).
 ///
@@ -31,12 +31,14 @@ pub enum ApplyError {
     /// A capability apply lacks: the table uses a format or feature this
     /// version of Lance cannot maintain (an unknown data file or fragment
     /// reuse history version), the set hits an overlay or covering-index
-    /// limit, or a lineage refresh would need IO.
+    /// limit, a lineage refresh would need IO, or the build asks for stable
+    /// row ids on a table created without them.
     Unsupported(Error),
     /// The caller did not supply something apply needs (the read version's
     /// manifest, a preloaded external fragment reuse history), or committed
     /// state apply has to decode is unreadable (the fragment reuse history,
-    /// MemWAL details, sticky feature flags, row id sequences).
+    /// MemWAL details, sticky feature flags, row id sequences), or a step that
+    /// cannot fail on valid input fails anyway, a bug in apply.
     Internal(Error),
 }
 
