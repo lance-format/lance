@@ -101,8 +101,11 @@ class DeleteResult(TypedDict):
     num_deleted_rows: int
 
 
-class AlterColumn(TypedDict):
+class _AlterColumnPath(TypedDict):
     path: str
+
+
+class AlterColumn(_AlterColumnPath, total=False):
     name: Optional[str]
     nullable: Optional[bool]
     data_type: Optional[pa.DataType]
