@@ -3,7 +3,7 @@
 
 use bytes::Bytes;
 use futures::channel::oneshot;
-use futures::future::Either;
+use futures::future::{BoxFuture, Either};
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt, TryFutureExt};
 use object_store::path::Path;
@@ -15,7 +15,7 @@ use std::ops::Range;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 use lance_core::memory::{Component, register_component};
@@ -373,14 +373,17 @@ impl IoQueue {
     }
 
     fn on_iop_complete(&self) {
-        let event = {
+        let (event, should_notify) = {
             let mut state = self.state.lock().unwrap();
             state.iops_avail += 1;
-            state.scheduler_state_event()
+            let should_notify = !state.pending_requests.is_empty();
+            (state.scheduler_state_event(), should_notify)
         };
         emit_scheduler_state_event(event, &self.stats);
 
-        self.notify.notify_one();
+        if should_notify {
+            self.notify.notify_one();
+        }
     }
 
     /// Bytes admitted and not yet consumed, as the state event reports them.
@@ -390,17 +393,43 @@ impl IoQueue {
     }
 
     fn on_bytes_consumed(&self, bytes: u64, priority: u128, num_reqs: usize) {
-        let event = {
+        let (event, should_notify) = {
             let mut state = self.state.lock().unwrap();
             state.bytes_avail += bytes as i64;
             for _ in 0..num_reqs {
                 state.priorities_in_flight.remove(priority);
             }
-            state.scheduler_state_event()
+            let should_notify = !state.pending_requests.is_empty();
+            (state.scheduler_state_event(), should_notify)
         };
         emit_scheduler_state_event(event, &self.stats);
 
-        self.notify.notify_one();
+        if should_notify {
+            self.notify.notify_one();
+        }
+    }
+
+    fn try_reserve_sync(&self, num_bytes: u64, priority: u128) -> bool {
+        let event = {
+            let Ok(mut state) = self.state.try_lock() else {
+                return false;
+            };
+            if state.no_backpressure
+                || !state.pending_requests.is_empty()
+                || state.bytes_avail < num_bytes as i64
+            {
+                return false;
+            }
+            state.bytes_avail -= num_bytes as i64;
+            state.priorities_in_flight.push(priority);
+            state.scheduler_state_event()
+        };
+        emit_scheduler_state_event(event, &self.stats);
+        true
+    }
+
+    fn release_sync_reservation(&self, bytes: u64, priority: u128) {
+        self.on_bytes_consumed(bytes, priority, 1);
     }
 
     fn close(&self) {
@@ -506,6 +535,10 @@ struct MutableBatch<F: FnOnce(Response) + Send> {
     err: Option<Error>,
     // When true, report 0 bytes consumed so the backpressure budget is unaffected
     bypass_backpressure: bool,
+    // Optional sync backpressure reservation owned by this batch (used when a
+    // partially-synchronous request hands its remaining suffix to the async
+    // queue so the reservation lives until the suffix completes or is consumed).
+    sync_reservation: Option<SyncReadReservation>,
     // Queue the batch's backpressure reservation is refunded to once its response
     // is delivered or discarded (see `Response`'s `Drop`).
     io_queue: Arc<IoQueue>,
@@ -517,6 +550,7 @@ impl<F: FnOnce(Response) + Send> MutableBatch<F> {
         num_data_buffers: u32,
         priority: u128,
         bypass_backpressure: bool,
+        sync_reservation: Option<SyncReadReservation>,
         io_queue: Arc<IoQueue>,
     ) -> Self {
         Self {
@@ -528,6 +562,7 @@ impl<F: FnOnce(Response) + Send> MutableBatch<F> {
             num_delivered: 0,
             err: None,
             bypass_backpressure,
+            sync_reservation,
             io_queue,
         }
     }
@@ -567,6 +602,7 @@ impl<F: FnOnce(Response) + Send> Drop for MutableBatch<F> {
             },
             priority: self.priority,
             num_reqs: self.num_admitted,
+            _sync_reservation: self.sync_reservation.take(),
         };
         (self.when_done.take().unwrap())(response);
     }
@@ -607,9 +643,22 @@ struct IoTask {
     when_done: Box<dyn FnOnce(Result<Bytes>, bool) + Send>,
     priority: u128,
     bypass_backpressure: bool,
+    skip_sync_probe: bool,
     request_cancellation: Option<Arc<RequestCancellation>>,
     observation: Option<ReadObservation>,
     extra_stats: Option<Arc<dyn IoStatsRecorder>>,
+}
+
+fn validate_buffered_ranges(ranges: &[Range<u64>]) -> Result<()> {
+    if let Some(range) = ranges
+        .iter()
+        .find(|range| range.start > range.end || range.end - range.start > isize::MAX as u64)
+    {
+        return Err(Error::invalid_input(format!(
+            "I/O request range {range:?} cannot be read into a single buffer"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_read_length(
@@ -671,17 +720,22 @@ impl IoTask {
         reader: Arc<dyn Reader>,
         to_read: Range<u64>,
         extra_stats: Option<Arc<dyn IoStatsRecorder>>,
+        skip_sync_probe: bool,
     ) -> Result<Bytes> {
         if to_read.start == to_read.end {
             Ok(Bytes::new())
         } else {
-            let range = to_read.start as usize..to_read.end as usize;
+            let range = to_read.clone();
             let bytes_fut = match extra_stats {
                 Some(stats) if stats.records_cloud_reader_attempts() => {
-                    reader.get_range_with_stats(range, stats)
+                    if skip_sync_probe {
+                        reader.get_range_with_stats_after_sync_miss_u64(range, stats)
+                    } else {
+                        reader.get_range_with_stats_u64(range, stats)
+                    }
                 }
-                None => reader.get_range(range),
-                Some(_) => reader.get_range(range),
+                _ if skip_sync_probe => reader.get_range_after_sync_miss_u64(range),
+                _ => reader.get_range_u64(range),
             };
             IOPS_COUNTER.fetch_add(1, Ordering::Release);
             let num_bytes = to_read.end - to_read.start;
@@ -701,6 +755,7 @@ impl IoTask {
         let reader = self.reader.clone();
         let to_read = self.to_read.clone();
         let extra_stats = self.extra_stats.take();
+        let skip_sync_probe = self.skip_sync_probe;
         let mut observation = self.observation.take();
         let read = async move {
             if to_read.start != to_read.end
@@ -708,7 +763,7 @@ impl IoTask {
             {
                 observation.start();
             }
-            let bytes = Self::read(reader, to_read, extra_stats).await;
+            let bytes = Self::read(reader, to_read, extra_stats, skip_sync_probe).await;
             // Publish completion before waking the request's caller.
             drop(observation);
             bytes
@@ -980,6 +1035,8 @@ struct SubmitRequestOptions {
     bypass_backpressure: bool,
     error_mode: SchedulerErrorMode,
     extra_stats: Option<Arc<dyn IoStatsRecorder>>,
+    skip_sync_probe_idx: Option<usize>,
+    sync_reservation: Option<SyncReadReservation>,
 }
 
 impl FromStr for SchedulerErrorMode {
@@ -1033,6 +1090,7 @@ struct Response {
     priority: u128,
     num_reqs: usize,
     num_bytes: u64,
+    _sync_reservation: Option<SyncReadReservation>,
 }
 
 // Refund the batch's backpressure reservation when the response is dropped, be
@@ -1276,7 +1334,7 @@ impl ScanScheduler {
         };
         let reader = self
             .object_store
-            .open_with_size(path, file_size_bytes as usize)
+            .open_with_size_u64(path, file_size_bytes)
             .await?;
         let block_size = self.object_store.block_size() as u64;
         let max_iop_size = self.object_store.max_iop_size();
@@ -1350,6 +1408,7 @@ impl ScanScheduler {
             num_iops,
             priority,
             options.bypass_backpressure,
+            options.sync_reservation,
             io_queue.clone(),
         ))));
 
@@ -1364,6 +1423,7 @@ impl ScanScheduler {
                 to_read: iop,
                 priority,
                 bypass_backpressure: options.bypass_backpressure,
+                skip_sync_probe: options.skip_sync_probe_idx == Some(task_idx),
                 when_done: Box::new(move |data, was_admitted| {
                     let has_error = data.is_err();
                     let is_fail_fast = callback_cancellation.is_some();
@@ -1401,6 +1461,7 @@ impl ScanScheduler {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn submit_request_standard(
         &self,
         reader: Arc<dyn Reader>,
@@ -1409,6 +1470,8 @@ impl ScanScheduler {
         io_queue: &Arc<IoQueue>,
         bypass_backpressure: bool,
         extra_stats: Option<Arc<dyn IoStatsRecorder>>,
+        skip_sync_probe_idx: Option<usize>,
+        sync_reservation: Option<SyncReadReservation>,
     ) -> impl Future<Output = Result<Vec<Bytes>>> + Send + use<> {
         let (tx, rx) = oneshot::channel::<Response>();
         Self::do_submit_request(
@@ -1421,6 +1484,8 @@ impl ScanScheduler {
                 bypass_backpressure,
                 error_mode: self.error_mode,
                 extra_stats,
+                skip_sync_probe_idx,
+                sync_reservation,
             },
         );
         rx.map(|wrapped_rsp| {
@@ -1431,6 +1496,7 @@ impl ScanScheduler {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn submit_request_lite(
         &self,
         reader: Arc<dyn Reader>,
@@ -1439,17 +1505,21 @@ impl ScanScheduler {
         io_queue: &Arc<lite::IoQueue>,
         bypass_backpressure: bool,
         extra_stats: Option<Arc<dyn IoStatsRecorder>>,
+        skip_sync_probe_idx: Option<usize>,
+        sync_reservation: Option<SyncReadReservation>,
     ) -> impl Future<Output = Result<Vec<Bytes>>> + Send + use<> {
         let error_mode = self.error_mode;
         // It's important that we submit all requests _before_ we await anything
         let maybe_tasks = request
             .into_iter()
-            .map(|task| {
+            .enumerate()
+            .map(|(task_idx, task)| {
                 let reader = reader.clone();
                 let queue = io_queue.clone();
                 let requested_range = task.clone();
                 let mut observation = ReadObservation::pending(extra_stats.as_ref());
                 let task_stats = extra_stats.clone();
+                let skip_sync_probe = skip_sync_probe_idx == Some(task_idx);
                 let run_fn = Box::new(move || {
                     if requested_range.start == requested_range.end {
                         return futures::future::ready(Ok(Bytes::new())).boxed();
@@ -1462,13 +1532,17 @@ impl ScanScheduler {
                     // admission even if BestEffort polls the result later.
                     IOPS_COUNTER.fetch_add(1, Ordering::Release);
                     let num_bytes = requested_range.end - requested_range.start;
-                    let range = requested_range.start as usize..requested_range.end as usize;
+                    let range = requested_range.clone();
                     let bytes_fut = match task_stats {
                         Some(stats) if stats.records_cloud_reader_attempts() => {
-                            reader.get_range_with_stats(range, stats)
+                            if skip_sync_probe {
+                                reader.get_range_with_stats_after_sync_miss_u64(range, stats)
+                            } else {
+                                reader.get_range_with_stats_u64(range, stats)
+                            }
                         }
-                        None => reader.get_range(range),
-                        Some(_) => reader.get_range(range),
+                        _ if skip_sync_probe => reader.get_range_after_sync_miss_u64(range),
+                        _ => reader.get_range_u64(range),
                     }
                     .inspect(move |_| {
                         BYTES_READ_COUNTER.fetch_add(num_bytes, Ordering::Release);
@@ -1485,6 +1559,7 @@ impl ScanScheduler {
             .collect::<Result<Vec<_>>>();
         match maybe_tasks {
             Ok(tasks) => async move {
+                let _sync_reservation = sync_reservation;
                 if error_mode == SchedulerErrorMode::BestEffort {
                     let mut results = Vec::with_capacity(tasks.len());
                     for task in tasks {
@@ -1509,6 +1584,7 @@ impl ScanScheduler {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn submit_request_with_stats(
         &self,
         reader: Arc<dyn Reader>,
@@ -1516,6 +1592,8 @@ impl ScanScheduler {
         priority: u128,
         bypass_backpressure: bool,
         extra_stats: Option<Arc<dyn IoStatsRecorder>>,
+        skip_sync_probe_idx: Option<usize>,
+        sync_reservation: Option<SyncReadReservation>,
     ) -> impl Future<Output = Result<Vec<Bytes>>> + Send + use<> {
         match &self.io_queue {
             IoQueueType::Standard(io_queue) => {
@@ -1526,6 +1604,8 @@ impl ScanScheduler {
                     io_queue,
                     bypass_backpressure,
                     extra_stats,
+                    skip_sync_probe_idx,
+                    sync_reservation,
                 ))
             }
             IoQueueType::Lite(io_queue) => {
@@ -1536,6 +1616,8 @@ impl ScanScheduler {
                     io_queue,
                     bypass_backpressure,
                     extra_stats,
+                    skip_sync_probe_idx,
+                    sync_reservation,
                 ))
             }
         }
@@ -1548,7 +1630,18 @@ impl ScanScheduler {
         priority: u128,
         bypass_backpressure: bool,
     ) -> impl Future<Output = Result<Vec<Bytes>>> + Send + use<> {
-        self.submit_request_with_stats(reader, request, priority, bypass_backpressure, None)
+        match validate_buffered_ranges(&request) {
+            Ok(()) => Either::Right(self.submit_request_with_stats(
+                reader,
+                request,
+                priority,
+                bypass_backpressure,
+                None,
+                None,
+                None,
+            )),
+            Err(error) => Either::Left(std::future::ready(Err(error))),
+        }
     }
 
     pub fn stats(&self) -> ScanStats {
@@ -1656,11 +1749,233 @@ fn planned_requests(
     }
 }
 
+/// Maximum size of a single coalesced range served synchronously via
+/// [`FileScheduler::submit_request_or_sync`] or
+/// [`FileScheduler::try_submit_single_range_sync`]. Larger reads (such as
+/// multi-megabyte full-scan pages) stay on the async I/O scheduler so reads
+/// execute concurrently across worker threads and overlap with batch decoding.
+const MAX_SYNC_IOP_BYTES: u64 = 512 * 1024;
+/// Maximum total bytes across all coalesced ranges in a single synchronous
+/// request batch.
+const MAX_SYNC_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
+
+enum SyncReservationInner {
+    Standard {
+        io_queue: Arc<IoQueue>,
+        num_bytes: u64,
+        priority: u128,
+    },
+    Lite {
+        io_queue: Arc<lite::IoQueue>,
+        reservation: lite::BackpressureReservation,
+    },
+}
+
+/// Holds a non-blocking backpressure reservation for bytes read synchronously
+/// via [`FileScheduler::submit_request_or_sync`].
+///
+/// Dropping this reservation refunds the reserved bytes back to the scan
+/// scheduler so waiting asynchronous reads can proceed.
+pub struct SyncReadReservation {
+    inner: Option<SyncReservationInner>,
+}
+
+impl Debug for SyncReadReservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncReadReservation")
+            .field("active", &self.inner.is_some())
+            .finish()
+    }
+}
+
+impl SyncReadReservation {
+    /// Creates an empty reservation that does not track any backpressure budget.
+    pub fn noop() -> Self {
+        Self { inner: None }
+    }
+}
+
+impl Drop for SyncReadReservation {
+    fn drop(&mut self) {
+        match self.inner.take() {
+            Some(SyncReservationInner::Standard {
+                io_queue,
+                num_bytes,
+                priority,
+            }) => io_queue.release_sync_reservation(num_bytes, priority),
+            Some(SyncReservationInner::Lite {
+                io_queue,
+                reservation,
+            }) => io_queue.release_sync_reservation(reservation),
+            None => {}
+        }
+    }
+}
+
+/// Outcome of [`FileScheduler::submit_request_or_sync`].
+pub enum SubmittedRequest {
+    /// Every coalesced physical read completed synchronously without entering
+    /// the async I/O queue. Keep the [`SyncReadReservation`] alive until the
+    /// bytes are consumed (or dropped on cancellation) so scan backpressure
+    /// stays enforced.
+    Ready(Result<Vec<Bytes>>, SyncReadReservation),
+    /// At least one physical read could not be served synchronously (or
+    /// backpressure prevented synchronous admission). Any prefix ranges that
+    /// already completed synchronously are reused without re-reading.
+    Pending(BoxFuture<'static, Result<Vec<Bytes>>>),
+}
+
+fn record_sync_read_lifecycle(
+    stats: Option<&Arc<dyn IoStatsRecorder>>,
+    started_at: Option<Instant>,
+) {
+    if let (Some(stats), Some(started_at)) = (stats, started_at) {
+        stats.record_read_started(Duration::ZERO);
+        stats.record_read_completed(started_at.elapsed());
+    }
+}
+
+fn slice_request_bytes(
+    request: &[Range<u64>],
+    updated_requests: &[Range<u64>],
+    bytes_vec: &[Bytes],
+) -> Vec<Bytes> {
+    let mut updated_index = 0;
+    let mut orig_index = 0;
+    let mut final_bytes = Vec::with_capacity(request.len());
+    while (updated_index < updated_requests.len()) && (orig_index < request.len()) {
+        let updated_range = &updated_requests[updated_index];
+        let orig_range = &request[orig_index];
+
+        if orig_range.is_empty() {
+            final_bytes.push(Bytes::new());
+            orig_index += 1;
+        } else if is_overlapping(updated_range, orig_range) {
+            // Undo coalescing and splitting performed before submission.
+            let start = (orig_range.start - updated_range.start) as usize;
+            if orig_range.end <= updated_range.end {
+                let end = (orig_range.end - updated_range.start) as usize;
+                final_bytes.push(bytes_vec[updated_index].slice(start..end));
+            } else {
+                let orig_size = orig_range.end - orig_range.start;
+                let mut merged_bytes = Vec::with_capacity(orig_size as usize);
+                merged_bytes.extend_from_slice(&bytes_vec[updated_index].slice(start..));
+                let mut copy_offset = merged_bytes.len() as u64;
+                // Later ranges may overlap this one, so keep their search
+                // cursor at this range's first chunk while copying its tail.
+                let mut copy_index = updated_index;
+                while copy_offset < orig_size {
+                    copy_index += 1;
+                    let next_range = &updated_requests[copy_index];
+                    let bytes_to_take =
+                        (orig_size - copy_offset).min(next_range.end - next_range.start);
+                    merged_bytes
+                        .extend_from_slice(&bytes_vec[copy_index].slice(0..bytes_to_take as usize));
+                    copy_offset += bytes_to_take;
+                }
+                final_bytes.push(Bytes::from(merged_bytes));
+            }
+            orig_index += 1;
+        } else {
+            updated_index += 1;
+        }
+    }
+    final_bytes
+}
+
 impl FileScheduler {
     /// Forward a completed footer read to the optional scan-scoped observer.
     pub fn observe_file_tail(&self, size: u64, tail: &Bytes) {
         if let Some(observer) = &self.root.tail_observer {
             observer(self.reader.path(), size, tail);
+        }
+    }
+
+    fn plan_and_split_requests(&self, request: &[Range<u64>]) -> Vec<Range<u64>> {
+        let merged_requests = match &self.request_planner {
+            Some(planner) => planned_requests(planner, request, self.block_size),
+            None => coalesce_requests(request, self.block_size),
+        };
+
+        let mut updated_requests = Vec::with_capacity(merged_requests.len());
+        let max_iop = self.max_iop_size.min(isize::MAX as u64);
+        for req in merged_requests {
+            if req.is_empty() {
+                updated_requests.push(req);
+            } else {
+                let len = req.end - req.start;
+                let num_requests = len.div_ceil(max_iop);
+                let bytes_per_request = len / num_requests;
+                let remainder = len % num_requests;
+                let mut start = req.start;
+                for i in 0..num_requests {
+                    let end = start + bytes_per_request + u64::from(i < remainder);
+                    updated_requests.push(start..end);
+                    start = end;
+                }
+            }
+        }
+        updated_requests
+    }
+
+    fn submit_request_planned(
+        &self,
+        request: Vec<Range<u64>>,
+        updated_requests: Vec<Range<u64>>,
+        priority: u128,
+        skip_sync_probe_idx: Option<usize>,
+    ) -> impl Future<Output = Result<Vec<Bytes>>> + Send + use<> {
+        self.root.stats.record_request(&updated_requests);
+        if let Some(extra_stats) = &self.extra_stats {
+            extra_stats.record_request_transform(&request, &updated_requests);
+        }
+
+        let bytes_vec_fut = self.root.submit_request_with_stats(
+            self.reader.clone(),
+            updated_requests.clone(),
+            priority,
+            self.bypass_backpressure,
+            self.extra_stats.clone(),
+            skip_sync_probe_idx,
+            None,
+        );
+
+        async move {
+            let bytes_vec = bytes_vec_fut.await?;
+            Ok(slice_request_bytes(&request, &updated_requests, &bytes_vec))
+        }
+    }
+
+    fn try_reserve_sync_bytes(
+        &self,
+        num_bytes: u64,
+        priority: u128,
+    ) -> Option<SyncReadReservation> {
+        if self.bypass_backpressure || self.root.io_buffer_size == 0 || num_bytes == 0 {
+            return Some(SyncReadReservation::noop());
+        }
+        match &self.root.io_queue {
+            IoQueueType::Standard(io_queue) => {
+                io_queue
+                    .try_reserve_sync(num_bytes, priority)
+                    .then(|| SyncReadReservation {
+                        inner: Some(SyncReservationInner::Standard {
+                            io_queue: io_queue.clone(),
+                            num_bytes,
+                            priority,
+                        }),
+                    })
+            }
+            IoQueueType::Lite(io_queue) => {
+                io_queue
+                    .try_reserve_sync(num_bytes, priority)
+                    .map(|reservation| SyncReadReservation {
+                        inner: Some(SyncReservationInner::Lite {
+                            io_queue: io_queue.clone(),
+                            reservation,
+                        }),
+                    })
+            }
         }
     }
 
@@ -1686,6 +2001,10 @@ impl FileScheduler {
         // The final priority is a combination of the row offset and the file number
         let priority = ((self.base_priority as u128) << 64) + priority as u128;
 
+        if let Err(error) = validate_buffered_ranges(&request) {
+            return Either::Left(std::future::ready(Err(error)));
+        }
+
         if let Some((range_index, ranges)) = request
             .windows(2)
             .enumerate()
@@ -1699,94 +2018,8 @@ impl FileScheduler {
             )))));
         }
 
-        let merged_requests = match &self.request_planner {
-            Some(planner) => planned_requests(planner, &request, self.block_size),
-            None => coalesce_requests(&request, self.block_size),
-        };
-
-        let mut updated_requests = Vec::with_capacity(merged_requests.len());
-        for req in merged_requests {
-            if req.is_empty() {
-                updated_requests.push(req);
-            } else {
-                let num_requests = (req.end - req.start).div_ceil(self.max_iop_size);
-                let bytes_per_request = (req.end - req.start) / num_requests;
-                for i in 0..num_requests {
-                    let start = req.start + i * bytes_per_request;
-                    let end = if i == num_requests - 1 {
-                        // Last request is a bit bigger due to rounding
-                        req.end
-                    } else {
-                        start + bytes_per_request
-                    };
-                    updated_requests.push(start..end);
-                }
-            }
-        }
-
-        self.root.stats.record_request(&updated_requests);
-        if let Some(extra_stats) = &self.extra_stats {
-            extra_stats.record_request_transform(&request, &updated_requests);
-        }
-
-        let bytes_vec_fut = self.root.submit_request_with_stats(
-            self.reader.clone(),
-            updated_requests.clone(),
-            priority,
-            self.bypass_backpressure,
-            self.extra_stats.clone(),
-        );
-
-        let mut updated_index = 0;
-        let mut final_bytes = Vec::with_capacity(request.len());
-
-        Either::Right(async move {
-            let bytes_vec = bytes_vec_fut.await?;
-
-            let mut orig_index = 0;
-            while (updated_index < updated_requests.len()) && (orig_index < request.len()) {
-                let updated_range = &updated_requests[updated_index];
-                let orig_range = &request[orig_index];
-                let byte_offset = updated_range.start as usize;
-
-                if is_overlapping(updated_range, orig_range) {
-                    // We need to undo the coalescing and splitting done earlier
-                    let start = orig_range.start as usize - byte_offset;
-                    if orig_range.end <= updated_range.end {
-                        // The original range is fully contained in the updated range, can do
-                        // zero-copy slice
-                        let end = orig_range.end as usize - byte_offset;
-                        final_bytes.push(bytes_vec[updated_index].slice(start..end));
-                    } else {
-                        // The original read was split into multiple requests, need to copy
-                        // back into a single buffer
-                        let orig_size = orig_range.end - orig_range.start;
-                        let mut merged_bytes = Vec::with_capacity(orig_size as usize);
-                        merged_bytes.extend_from_slice(&bytes_vec[updated_index].slice(start..));
-                        let mut copy_offset = merged_bytes.len() as u64;
-                        // Later ranges may overlap this one, so keep their search
-                        // cursor at this range's first chunk while copying its tail.
-                        let mut copy_index = updated_index;
-                        while copy_offset < orig_size {
-                            copy_index += 1;
-                            let next_range = &updated_requests[copy_index];
-                            let bytes_to_take =
-                                (orig_size - copy_offset).min(next_range.end - next_range.start);
-                            merged_bytes.extend_from_slice(
-                                &bytes_vec[copy_index].slice(0..bytes_to_take as usize),
-                            );
-                            copy_offset += bytes_to_take;
-                        }
-                        final_bytes.push(Bytes::from(merged_bytes));
-                    }
-                    orig_index += 1;
-                } else {
-                    updated_index += 1;
-                }
-            }
-
-            Ok(final_bytes)
-        })
+        let updated_requests = self.plan_and_split_requests(&request);
+        Either::Right(self.submit_request_planned(request, updated_requests, priority, None))
     }
 
     /// The read-ahead budget in bytes of the scan scheduler this file reads
@@ -1896,6 +2129,277 @@ impl FileScheduler {
         }
     }
 
+    /// Synchronously submit a single byte-range request with zero `Vec` allocation.
+    ///
+    /// Returns `Some(result)` when the range can be served immediately without
+    /// blocking (for example from an in-memory store or a Linux page-cache hit).
+    /// Returns `None` when the request must fall back to the async path.
+    ///
+    /// Use this only when the returned bytes are consumed immediately (such as
+    /// footer reads). For scheduled scan requests whose bytes may wait unread
+    /// ahead of a consumer, use [`Self::submit_request_or_sync`] so scan
+    /// backpressure remains enforced.
+    pub fn try_submit_single_range_sync(&self, range: &Range<u64>) -> Option<Result<Bytes>> {
+        if self.request_planner.is_some() {
+            return None;
+        }
+        if let Err(error) = validate_buffered_ranges(std::slice::from_ref(range)) {
+            return Some(Err(error));
+        }
+        if range.is_empty() {
+            let slice = std::slice::from_ref(range);
+            self.root.stats.record_request(slice);
+            if let Some(extra_stats) = &self.extra_stats {
+                extra_stats.record_request_transform(slice, slice);
+            }
+            return Some(Ok(Bytes::new()));
+        }
+        let len = range.end - range.start;
+        if len > MAX_SYNC_IOP_BYTES || len > self.max_iop_size.min(isize::MAX as u64) {
+            return None;
+        }
+        let started_at = self
+            .extra_stats
+            .as_ref()
+            .filter(|stats| stats.records_read_lifecycle())
+            .map(|_| Instant::now());
+        let result = self.reader.try_get_range_sync(range.clone())?;
+        record_sync_read_lifecycle(self.extra_stats.as_ref(), started_at);
+        let slice = std::slice::from_ref(range);
+        self.root.stats.record_request(slice);
+        if let Some(extra_stats) = &self.extra_stats {
+            extra_stats.record_request_transform(slice, slice);
+        }
+        IOPS_COUNTER.fetch_add(1, Ordering::Release);
+        match result
+            .map_err(Error::from)
+            .and_then(|bytes| validate_read_length(self.reader.path(), range, bytes))
+        {
+            Ok(bytes) => {
+                BYTES_READ_COUNTER.fetch_add(len, Ordering::Release);
+                Some(Ok(bytes))
+            }
+            Err(err) => Some(Err(err)),
+        }
+    }
+
+    /// Attempt to fulfill a sorted byte-range request synchronously without
+    /// entering the async I/O queue or allocating a future, falling back to
+    /// asynchronous submission when any range misses or backpressure prevents
+    /// synchronous admission.
+    ///
+    /// When a multi-range request hits synchronously on a prefix of physical
+    /// ranges and misses on a later range, the already-read prefix is reused
+    /// and only the remaining suffix is submitted asynchronously.
+    pub fn submit_request_or_sync(
+        &self,
+        request: Vec<Range<u64>>,
+        priority: u64,
+    ) -> SubmittedRequest {
+        let full_priority = ((self.base_priority as u128) << 64) + priority as u128;
+
+        // Fast path for a single unsplit range with zero intermediate Vec allocations.
+        if request.len() == 1 && self.request_planner.is_none() {
+            let range = &request[0];
+            if let Err(error) = validate_buffered_ranges(std::slice::from_ref(range)) {
+                return SubmittedRequest::Ready(Err(error), SyncReadReservation::noop());
+            }
+            if range.is_empty() {
+                let slice = std::slice::from_ref(range);
+                self.root.stats.record_request(slice);
+                if let Some(extra_stats) = &self.extra_stats {
+                    extra_stats.record_request_transform(slice, slice);
+                }
+                return SubmittedRequest::Ready(
+                    Ok(vec![Bytes::new()]),
+                    SyncReadReservation::noop(),
+                );
+            }
+            let len = range.end - range.start;
+            let max_iop = self.max_iop_size.min(isize::MAX as u64);
+            if len <= max_iop {
+                let mut skip_sync_probe_idx = None;
+                if len <= MAX_SYNC_IOP_BYTES
+                    && let Some(reservation) = self.try_reserve_sync_bytes(len, full_priority)
+                {
+                    match self.try_submit_single_range_sync(range) {
+                        Some(Ok(bytes)) => {
+                            return SubmittedRequest::Ready(Ok(vec![bytes]), reservation);
+                        }
+                        Some(Err(err)) => {
+                            drop(reservation);
+                            return SubmittedRequest::Ready(Err(err), SyncReadReservation::noop());
+                        }
+                        None => {
+                            drop(reservation);
+                            skip_sync_probe_idx = Some(0);
+                        }
+                    }
+                }
+                let updated_requests = vec![range.clone()];
+                return SubmittedRequest::Pending(
+                    self.submit_request_planned(
+                        request,
+                        updated_requests,
+                        full_priority,
+                        skip_sync_probe_idx,
+                    )
+                    .boxed(),
+                );
+            }
+        }
+
+        if let Err(error) = validate_buffered_ranges(&request) {
+            return SubmittedRequest::Ready(Err(error), SyncReadReservation::noop());
+        }
+
+        if let Some((range_index, ranges)) = request
+            .windows(2)
+            .enumerate()
+            .find(|(_, ranges)| ranges[0].start > ranges[1].start)
+        {
+            return SubmittedRequest::Ready(
+                Err(Error::invalid_input(format!(
+                    "I/O request ranges must be sorted by start offset: range at index {range_index} is {:?}, but range at index {} is {:?}",
+                    ranges[0],
+                    range_index + 1,
+                    ranges[1]
+                ))),
+                SyncReadReservation::noop(),
+            );
+        }
+
+        let updated_requests = self.plan_and_split_requests(&request);
+
+        let mut planned_total_bytes = 0u64;
+        let mut sync_eligible = true;
+        for req in &updated_requests {
+            if !req.is_empty() {
+                let len = req.end - req.start;
+                if len > MAX_SYNC_IOP_BYTES {
+                    sync_eligible = false;
+                    break;
+                }
+                planned_total_bytes = planned_total_bytes.saturating_add(len);
+                if planned_total_bytes > MAX_SYNC_TOTAL_BYTES {
+                    sync_eligible = false;
+                    break;
+                }
+            }
+        }
+
+        if !sync_eligible {
+            return SubmittedRequest::Pending(
+                self.submit_request_planned(request, updated_requests, full_priority, None)
+                    .boxed(),
+            );
+        }
+
+        let Some(reservation) = self.try_reserve_sync_bytes(planned_total_bytes, full_priority)
+        else {
+            return SubmittedRequest::Pending(
+                self.submit_request_planned(request, updated_requests, full_priority, None)
+                    .boxed(),
+            );
+        };
+
+        let record_lifecycle = self
+            .extra_stats
+            .as_ref()
+            .is_some_and(|stats| stats.records_read_lifecycle());
+        let mut bytes_vec = Vec::with_capacity(updated_requests.len());
+        let mut total_iops = 0u64;
+        let mut total_bytes = 0u64;
+        for (idx, req) in updated_requests.iter().enumerate() {
+            if req.is_empty() {
+                bytes_vec.push(Bytes::new());
+                continue;
+            }
+            let started_at = record_lifecycle.then(Instant::now);
+            let Some(res) = self.reader.try_get_range_sync(req.clone()) else {
+                if total_iops == 0 {
+                    drop(reservation);
+                    return SubmittedRequest::Pending(
+                        self.submit_request_planned(
+                            request,
+                            updated_requests,
+                            full_priority,
+                            Some(idx),
+                        )
+                        .boxed(),
+                    );
+                }
+                // Reuse the already-read synchronous prefix and submit only the
+                // remaining physical ranges asynchronously so we never re-read
+                // or under-count I/O. Because `reservation` already covers both
+                // the prefix and suffix bytes, submit the suffix with
+                // `bypass_backpressure = true` so it cannot deadlock behind a
+                // blocked queue head while holding the full reservation until
+                // the future completes or is dropped.
+                self.root.stats.record_request(&updated_requests);
+                if let Some(extra_stats) = &self.extra_stats {
+                    extra_stats.record_request_transform(&request, &updated_requests);
+                }
+                IOPS_COUNTER.fetch_add(total_iops, Ordering::Release);
+                BYTES_READ_COUNTER.fetch_add(total_bytes, Ordering::Release);
+
+                let remaining_requests = updated_requests[idx..].to_vec();
+                let tail_fut = self.root.submit_request_with_stats(
+                    self.reader.clone(),
+                    remaining_requests,
+                    full_priority,
+                    true,
+                    self.extra_stats.clone(),
+                    Some(0),
+                    Some(reservation),
+                );
+                return SubmittedRequest::Pending(
+                    async move {
+                        let tail = tail_fut.await?;
+                        bytes_vec.extend(tail);
+                        Ok(slice_request_bytes(&request, &updated_requests, &bytes_vec))
+                    }
+                    .boxed(),
+                );
+            };
+            record_sync_read_lifecycle(self.extra_stats.as_ref(), started_at);
+            let bytes = match res
+                .map_err(Error::from)
+                .and_then(|bytes| validate_read_length(self.reader.path(), req, bytes))
+            {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    // Only count physical ranges actually attempted (`0..=idx`),
+                    // excluding the unsubmitted suffix.
+                    let attempted = &updated_requests[..=idx];
+                    self.root.stats.record_request(attempted);
+                    if let Some(extra_stats) = &self.extra_stats {
+                        extra_stats.record_request_transform(&request, attempted);
+                    }
+                    IOPS_COUNTER.fetch_add(total_iops + 1, Ordering::Release);
+                    BYTES_READ_COUNTER.fetch_add(total_bytes, Ordering::Release);
+                    drop(reservation);
+                    return SubmittedRequest::Ready(Err(err), SyncReadReservation::noop());
+                }
+            };
+            total_iops += 1;
+            total_bytes += req.end - req.start;
+            bytes_vec.push(bytes);
+        }
+
+        self.root.stats.record_request(&updated_requests);
+        if let Some(extra_stats) = &self.extra_stats {
+            extra_stats.record_request_transform(&request, &updated_requests);
+        }
+        if total_iops > 0 {
+            IOPS_COUNTER.fetch_add(total_iops, Ordering::Release);
+            BYTES_READ_COUNTER.fetch_add(total_bytes, Ordering::Release);
+        }
+
+        let final_bytes = slice_request_bytes(&request, &updated_requests, &bytes_vec);
+        SubmittedRequest::Ready(Ok(final_bytes), reservation)
+    }
+
     /// Submit a single IOP to the reader
     ///
     /// If you have multiple IOPS to perform then [`Self::submit_request`] is going
@@ -1919,10 +2423,23 @@ impl FileScheduler {
     pub fn reader(&self) -> &Arc<dyn Reader> {
         &self.reader
     }
+
+    /// Largest single read this scheduler issues; larger requests are split.
+    pub fn max_iop_size(&self) -> u64 {
+        self.max_iop_size
+    }
+
+    /// Whether the underlying store reads with direct I/O. See
+    /// [`ObjectStore::is_direct_io`].
+    pub fn is_direct_io(&self) -> bool {
+        self.root.object_store.is_direct_io()
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::os::unix::fs::FileExt;
     use std::{
         collections::{HashMap, VecDeque},
         io,
@@ -2015,6 +2532,7 @@ mod tests {
             when_done: Box::new(|_, _| {}),
             priority,
             bypass_backpressure,
+            skip_sync_probe: false,
             request_cancellation: None,
             observation: None,
             extra_stats: None,
@@ -2050,6 +2568,7 @@ mod tests {
             }),
             priority,
             bypass_backpressure: false,
+            skip_sync_probe: false,
             request_cancellation: Some(request_cancellation),
             observation: None,
             extra_stats: None,
@@ -2155,6 +2674,7 @@ mod tests {
             2, // num_data_buffers
             0, // priority
             false,
+            None,
             io_queue,
         );
         drop(batch);
@@ -2548,6 +3068,92 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[rstest]
+    #[case::standard(false)]
+    #[case::lite(true)]
+    #[tokio::test]
+    async fn scheduled_ranges_cross_4gib(#[case] use_lite_scheduler: bool) {
+        let boundary = 1u64 << 32;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().write_all_at(b"HEAD", 0).unwrap();
+        file.as_file()
+            .write_all_at(b"abcdefghijk", boundary - 3)
+            .unwrap();
+        let (store, path) = ObjectStore::from_uri(file.path().to_str().unwrap())
+            .await
+            .unwrap();
+        let scheduler = ScanScheduler::new(
+            store,
+            SchedulerConfig {
+                use_lite_scheduler: Some(use_lite_scheduler),
+                ..SchedulerConfig::default_for_testing()
+            },
+        );
+        let stats = Arc::new(RangeTransformStats::default());
+        let mut file_scheduler = scheduler
+            .open_file(&path, &CachedFileSize::new(boundary + 8))
+            .await
+            .unwrap()
+            .with_io_stats(stats.clone());
+        assert_eq!(
+            file_scheduler.reader().size_u64().await.unwrap(),
+            boundary + 8
+        );
+        // Force both splitting and slicing a coalesced request across the boundary.
+        file_scheduler.max_iop_size = 4;
+        let bytes = file_scheduler
+            .submit_request(
+                vec![
+                    boundary - 3..boundary + 8,
+                    boundary..boundary,
+                    boundary..boundary + 2,
+                    boundary + 2..boundary + 5,
+                ],
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            bytes,
+            vec![
+                Bytes::from_static(b"abcdefghijk"),
+                Bytes::new(),
+                Bytes::from_static(b"de"),
+                Bytes::from_static(b"fgh")
+            ]
+        );
+        let physical = stats.physical.lock().unwrap();
+        assert_eq!(physical.len(), 3);
+        assert!(
+            physical.iter().all(|r| r.end - r.start <= 4),
+            "{physical:?}"
+        );
+    }
+
+    #[rstest]
+    #[case::reversed(Range { start: 42, end: 41 })]
+    #[case::too_large(0..isize::MAX as u64 + 1)]
+    #[tokio::test]
+    async fn invalid_buffered_range_is_rejected_before_scheduling(#[case] range: Range<u64>) {
+        let store = Arc::new(ObjectStore::memory());
+        let path = Path::from("test");
+        let reader: Arc<dyn Reader> = store.open(&path).await.unwrap().into();
+        let scheduler = ScanScheduler::new(store, SchedulerConfig::default_for_testing());
+        let file = scheduler.open_reader(reader.clone());
+        for error in [
+            file.submit_single(range.clone(), 0).await.unwrap_err(),
+            scheduler
+                .submit_request(reader, vec![range.clone()], 0, false)
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(matches!(error, Error::InvalidInput { .. }));
+            assert!(error.to_string().contains(&format!("{range:?}")), "{error}");
+        }
+        assert_eq!(scheduler.stats().iops, 0);
+    }
+
     #[rstest]
     #[case::standard(false)]
     #[case::lite(true)]
@@ -2889,8 +3495,15 @@ mod tests {
             path: Path::parse("pending-lite-read").unwrap(),
         });
         let stats = Arc::new(ReadLifecycleStats::default());
-        let request =
-            scheduler.submit_request_with_stats(reader, vec![0..1], 0, false, Some(stats.clone()));
+        let request = scheduler.submit_request_with_stats(
+            reader,
+            vec![0..1],
+            0,
+            false,
+            Some(stats.clone()),
+            None,
+            None,
+        );
         let request_handle = tokio::spawn(request);
 
         wait_until("the lite read is admitted", || {
@@ -3779,6 +4392,8 @@ mod tests {
             0,
             false,
             Some(stats.clone()),
+            None,
+            None,
         );
         let request_handle = tokio::spawn(request);
 
@@ -4454,5 +5069,801 @@ mod tests {
             "lite scheduler deadlocked the follow-up request (elapsed {elapsed:?}); \
              the dropped request's reservation was not refunded"
         );
+    }
+
+    #[derive(Debug)]
+    struct ScriptedSyncReader {
+        data: Bytes,
+        path: Path,
+        hit_prefix_end: u64,
+        sync_probes: Arc<AtomicU64>,
+        sync_hits: Arc<AtomicU64>,
+        async_reads: Arc<AtomicU64>,
+    }
+
+    impl lance_core::deepsize::DeepSizeOf for ScriptedSyncReader {
+        fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
+            self.data.len()
+        }
+    }
+
+    impl Reader for ScriptedSyncReader {
+        fn path(&self) -> &Path {
+            &self.path
+        }
+
+        fn block_size(&self) -> usize {
+            4
+        }
+
+        fn io_parallelism(&self) -> usize {
+            4
+        }
+
+        fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+            let len = self.data.len();
+            Box::pin(async move { Ok(len) })
+        }
+
+        fn try_get_range_sync(&self, range: Range<u64>) -> Option<object_store::Result<Bytes>> {
+            self.sync_probes.fetch_add(1, Ordering::AcqRel);
+            if range.end <= self.hit_prefix_end {
+                self.sync_hits.fetch_add(1, Ordering::AcqRel);
+                Some(Ok(self
+                    .data
+                    .slice(range.start as usize..range.end as usize)))
+            } else {
+                None
+            }
+        }
+
+        fn get_range(
+            &self,
+            range: Range<usize>,
+        ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+            self.async_reads.fetch_add(1, Ordering::AcqRel);
+            let bytes = self.data.slice(range);
+            Box::pin(async move { Ok(bytes) })
+        }
+
+        fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
+            let data = self.data.clone();
+            Box::pin(async move { Ok(data) })
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct LifecycleCountingStats {
+        started: AtomicU64,
+        completed: AtomicU64,
+        transforms: AtomicU64,
+    }
+
+    impl IoStatsRecorder for LifecycleCountingStats {
+        fn record_request(&self, _ranges: &[Range<u64>]) {}
+
+        fn record_request_transform(&self, _requested: &[Range<u64>], _actual: &[Range<u64>]) {
+            self.transforms.fetch_add(1, Ordering::AcqRel);
+        }
+
+        fn records_read_lifecycle(&self) -> bool {
+            true
+        }
+
+        fn record_read_started(&self, _queue_wait: Duration) {
+            self.started.fetch_add(1, Ordering::AcqRel);
+        }
+
+        fn record_read_completed(&self, _service_time: Duration) {
+            self.completed.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_submit_request_or_sync_partial_hit_reuses_prefix() {
+        let data = Bytes::from((0u8..128).collect::<Vec<u8>>());
+        let sync_probes = Arc::new(AtomicU64::new(0));
+        let sync_hits = Arc::new(AtomicU64::new(0));
+        let async_reads = Arc::new(AtomicU64::new(0));
+        let reader = Arc::new(ScriptedSyncReader {
+            data: data.clone(),
+            path: Path::from("partial_hit"),
+            hit_prefix_end: 32,
+            sync_probes: sync_probes.clone(),
+            sync_hits: sync_hits.clone(),
+            async_reads: async_reads.clone(),
+        });
+
+        let store = Arc::new(ObjectStore::memory());
+        let scheduler = ScanScheduler::new(store, SchedulerConfig::new(64 * 1024));
+        let lifecycle = Arc::new(LifecycleCountingStats::default());
+        let file = scheduler
+            .open_reader(reader)
+            .with_block_size(4)
+            .with_io_stats(lifecycle.clone());
+
+        // Range 0 (0..16) hits synchronously, Range 1 (64..80) misses and must
+        // be read asynchronously without re-reading Range 0.
+        let submitted = file.submit_request_or_sync(vec![0..16, 64..80], 0);
+        let fut = match submitted {
+            SubmittedRequest::Pending(fut) => fut,
+            SubmittedRequest::Ready(_, _) => panic!("expected Pending on second-range miss"),
+        };
+        let bufs = fut.await.unwrap();
+        assert_eq!(bufs.len(), 2);
+        assert_eq!(bufs[0], data.slice(0..16));
+        assert_eq!(bufs[1], data.slice(64..80));
+
+        assert_eq!(sync_probes.load(Ordering::Acquire), 2);
+        assert_eq!(sync_hits.load(Ordering::Acquire), 1);
+        assert_eq!(async_reads.load(Ordering::Acquire), 1);
+        assert_eq!(lifecycle.started.load(Ordering::Acquire), 2);
+        assert_eq!(lifecycle.completed.load(Ordering::Acquire), 2);
+        assert_eq!(lifecycle.transforms.load(Ordering::Acquire), 1);
+        assert_eq!(scheduler.stats().iops, 2);
+        assert_eq!(scheduler.stats().bytes_read, 32);
+        assert_eq!(scheduler.reserved_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_submit_request_or_sync_single_range_miss_no_double_probe_or_spurious_lifecycle() {
+        let data = Bytes::from(vec![7u8; 64]);
+        let sync_probes = Arc::new(AtomicU64::new(0));
+        let sync_hits = Arc::new(AtomicU64::new(0));
+        let async_reads = Arc::new(AtomicU64::new(0));
+        let reader = Arc::new(ScriptedSyncReader {
+            data: data.clone(),
+            path: Path::from("single_miss"),
+            hit_prefix_end: 0, // always miss sync
+            sync_probes: sync_probes.clone(),
+            sync_hits: sync_hits.clone(),
+            async_reads: async_reads.clone(),
+        });
+
+        let store = Arc::new(ObjectStore::memory());
+        let scheduler = ScanScheduler::new(store, SchedulerConfig::new(64 * 1024));
+        let lifecycle = Arc::new(LifecycleCountingStats::default());
+        let file = scheduler
+            .open_reader(reader)
+            .with_io_stats(lifecycle.clone());
+
+        // Direct single-range miss must not emit any lifecycle events.
+        assert!(file.try_submit_single_range_sync(&(0..16)).is_none());
+        assert_eq!(sync_probes.load(Ordering::Acquire), 1);
+        assert_eq!(lifecycle.started.load(Ordering::Acquire), 0);
+        assert_eq!(lifecycle.completed.load(Ordering::Acquire), 0);
+
+        // submit_request_or_sync on a single unsplit range must probe once and
+        // emit exactly one lifecycle pair (for the async fallback read).
+        let fut = match file.submit_request_or_sync(vec![0..16], 0) {
+            SubmittedRequest::Pending(fut) => fut,
+            SubmittedRequest::Ready(_, _) => panic!("expected Pending on sync miss"),
+        };
+        let bufs = fut.await.unwrap();
+        assert_eq!(bufs, vec![data.slice(0..16)]);
+        assert_eq!(sync_probes.load(Ordering::Acquire), 2);
+        assert_eq!(sync_hits.load(Ordering::Acquire), 0);
+        assert_eq!(async_reads.load(Ordering::Acquire), 1);
+        assert_eq!(lifecycle.started.load(Ordering::Acquire), 1);
+        assert_eq!(lifecycle.completed.load(Ordering::Acquire), 1);
+        assert_eq!(lifecycle.transforms.load(Ordering::Acquire), 1);
+        assert_eq!(scheduler.reserved_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_submit_request_or_sync_byte_caps() {
+        let total_size = (MAX_SYNC_TOTAL_BYTES + 1024) as usize;
+        let data = Bytes::from(vec![42u8; total_size]);
+        let sync_probes = Arc::new(AtomicU64::new(0));
+        let sync_hits = Arc::new(AtomicU64::new(0));
+        let async_reads = Arc::new(AtomicU64::new(0));
+        let reader = Arc::new(ScriptedSyncReader {
+            data: data.clone(),
+            path: Path::from("caps"),
+            hit_prefix_end: total_size as u64,
+            sync_probes: sync_probes.clone(),
+            sync_hits: sync_hits.clone(),
+            async_reads: async_reads.clone(),
+        });
+
+        let store = Arc::new(ObjectStore::memory());
+        let scheduler = ScanScheduler::new(store, SchedulerConfig::new(0));
+        let file = scheduler.open_reader(reader).with_block_size(1);
+
+        // Exactly MAX_SYNC_IOP_BYTES -> sync hit.
+        match file.submit_request_or_sync(vec![0..MAX_SYNC_IOP_BYTES], 0) {
+            SubmittedRequest::Ready(Ok(bufs), _res) => {
+                assert_eq!(bufs[0].len(), MAX_SYNC_IOP_BYTES as usize);
+            }
+            _ => panic!("expected sync Ready at exact MAX_SYNC_IOP_BYTES"),
+        }
+        assert_eq!(async_reads.load(Ordering::Acquire), 0);
+
+        // MAX_SYNC_IOP_BYTES + 1 -> falls back to async without sync probe.
+        let probes_before = sync_probes.load(Ordering::Acquire);
+        match file.submit_request_or_sync(vec![0..(MAX_SYNC_IOP_BYTES + 1)], 1) {
+            SubmittedRequest::Pending(fut) => {
+                let bufs = fut.await.unwrap();
+                assert_eq!(bufs[0].len(), (MAX_SYNC_IOP_BYTES + 1) as usize);
+            }
+            SubmittedRequest::Ready(_, _) => panic!("expected Pending over MAX_SYNC_IOP_BYTES"),
+        }
+        assert_eq!(sync_probes.load(Ordering::Acquire), probes_before);
+        assert_eq!(async_reads.load(Ordering::Acquire), 1);
+
+        // Exactly MAX_SYNC_TOTAL_BYTES across 8 non-coalesced 512 KiB ranges -> sync hit.
+        let stride = MAX_SYNC_IOP_BYTES + 16;
+        let ranges_exact: Vec<Range<u64>> = (0..8u64)
+            .map(|i| {
+                let start = i * stride;
+                start..(start + MAX_SYNC_IOP_BYTES)
+            })
+            .collect();
+        let async_before = async_reads.load(Ordering::Acquire);
+        match file.submit_request_or_sync(ranges_exact, 2) {
+            SubmittedRequest::Ready(Ok(bufs), _res) => assert_eq!(bufs.len(), 8),
+            _ => panic!("expected sync Ready at exact MAX_SYNC_TOTAL_BYTES"),
+        }
+        assert_eq!(async_reads.load(Ordering::Acquire), async_before);
+
+        // MAX_SYNC_TOTAL_BYTES + 1 -> falls back to async without probing sync.
+        let mut ranges_over: Vec<Range<u64>> = (0..8u64)
+            .map(|i| {
+                let start = i * stride;
+                start..(start + MAX_SYNC_IOP_BYTES)
+            })
+            .collect();
+        let extra_start = 8 * stride;
+        ranges_over.push(extra_start..(extra_start + 1));
+        let probes_before = sync_probes.load(Ordering::Acquire);
+        match file.submit_request_or_sync(ranges_over, 3) {
+            SubmittedRequest::Pending(fut) => {
+                let bufs = fut.await.unwrap();
+                assert_eq!(bufs.len(), 9);
+            }
+            SubmittedRequest::Ready(_, _) => panic!("expected Pending over MAX_SYNC_TOTAL_BYTES"),
+        }
+        assert_eq!(sync_probes.load(Ordering::Acquire), probes_before);
+        assert!(async_reads.load(Ordering::Acquire) > async_before);
+    }
+
+    #[rstest]
+    #[case::standard(false)]
+    #[case::lite(true)]
+    #[tokio::test]
+    async fn test_submit_request_or_sync_respects_backpressure(#[case] use_lite: bool) {
+        let data = Bytes::from(vec![9u8; 4096]);
+        let sync_hits = Arc::new(AtomicU64::new(0));
+        let async_reads = Arc::new(AtomicU64::new(0));
+        let reader = Arc::new(ScriptedSyncReader {
+            data: data.clone(),
+            path: Path::from("bp_sync"),
+            hit_prefix_end: 4096,
+            sync_probes: Arc::new(AtomicU64::new(0)),
+            sync_hits: sync_hits.clone(),
+            async_reads: async_reads.clone(),
+        });
+
+        let store = Arc::new(ObjectStore::memory());
+        let scheduler = ScanScheduler::new(
+            store,
+            SchedulerConfig {
+                io_buffer_size_bytes: 1024,
+                use_lite_scheduler: Some(use_lite),
+            },
+        );
+        let file = scheduler.open_reader(reader).with_block_size(1);
+
+        // First two 512-byte sync reads fill the 1024-byte backpressure budget.
+        let res1 = match file.submit_request_or_sync(vec![0..512], 0) {
+            SubmittedRequest::Ready(Ok(bufs), res) => {
+                assert_eq!(bufs[0].len(), 512);
+                res
+            }
+            _ => panic!("expected first sync read to fit in budget"),
+        };
+        let res2 = match file.submit_request_or_sync(vec![512..1024], 1) {
+            SubmittedRequest::Ready(Ok(bufs), res) => {
+                assert_eq!(bufs[0].len(), 512);
+                res
+            }
+            _ => panic!("expected second sync read to fit in budget"),
+        };
+        assert_eq!(scheduler.reserved_bytes(), 1024);
+
+        // Third 512-byte read (lower priority) must fall back to async and wait
+        // until earlier reservations are released.
+        let fut3 = match file.submit_request_or_sync(vec![1024..1536], 2) {
+            SubmittedRequest::Pending(fut) => fut,
+            SubmittedRequest::Ready(_, _) => {
+                panic!("sync read bypassed full backpressure budget")
+            }
+        };
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(
+            async_reads.load(Ordering::Acquire),
+            0,
+            "third read must stay paused while backpressure budget is full"
+        );
+
+        // Dropping the first reservation refunds 512 bytes and wakes the third read.
+        drop(res1);
+        let bufs3 = timeout(Duration::from_secs(2), fut3)
+            .await
+            .expect("third read should wake after reservation drop")
+            .unwrap();
+        assert_eq!(bufs3[0].len(), 512);
+        assert_eq!(async_reads.load(Ordering::Acquire), 1);
+
+        drop(res2);
+        assert_eq!(scheduler.reserved_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_submit_request_or_sync_partial_suffix_does_not_deadlock_behind_queue_head() {
+        // Reproduces the Round-2 P1 scenario:
+        // Budget = 32 bytes.
+        // Priority 0 holds 16 bytes, priority 1 waits at queue head needing 24 bytes,
+        // and priority 2 reserves 16 bytes (sync hit on [0..8], miss on [16..24]).
+        // Priority 2's async suffix must complete without waiting on priority 0 or 1.
+        struct MidProbeReader {
+            data: Bytes,
+            path: Path,
+            on_first_hit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+            after_miss_calls: Arc<AtomicU64>,
+        }
+
+        impl std::fmt::Debug for MidProbeReader {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("MidProbeReader")
+                    .field("path", &self.path)
+                    .finish()
+            }
+        }
+
+        impl lance_core::deepsize::DeepSizeOf for MidProbeReader {
+            fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
+                self.data.len()
+            }
+        }
+
+        impl Reader for MidProbeReader {
+            fn path(&self) -> &Path {
+                &self.path
+            }
+            fn block_size(&self) -> usize {
+                1
+            }
+            fn io_parallelism(&self) -> usize {
+                4
+            }
+            fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+                Box::pin(async move { Ok(self.data.len()) })
+            }
+            fn try_get_range_sync(&self, range: Range<u64>) -> Option<object_store::Result<Bytes>> {
+                if range.end <= 8 {
+                    if let Some(cb) = self.on_first_hit.lock().unwrap().take() {
+                        cb();
+                    }
+                    Some(Ok(self
+                        .data
+                        .slice(range.start as usize..range.end as usize)))
+                } else {
+                    None
+                }
+            }
+            fn get_range(
+                &self,
+                range: Range<usize>,
+            ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+                let bytes = self.data.slice(range);
+                Box::pin(async move { Ok(bytes) })
+            }
+            fn get_range_after_sync_miss_u64(
+                &self,
+                range: Range<u64>,
+            ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+                self.after_miss_calls.fetch_add(1, Ordering::AcqRel);
+                let bytes = self.data.slice(range.start as usize..range.end as usize);
+                Box::pin(async move { Ok(bytes) })
+            }
+            fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
+                let data = self.data.clone();
+                Box::pin(async move { Ok(data) })
+            }
+        }
+
+        let store = Arc::new(ObjectStore::memory());
+        let scheduler = ScanScheduler::new(
+            store,
+            SchedulerConfig {
+                io_buffer_size_bytes: 32,
+                use_lite_scheduler: Some(false),
+            },
+        );
+        let data = Bytes::from((0u8..64).collect::<Vec<_>>());
+        let after_miss_calls = Arc::new(AtomicU64::new(0));
+
+        // Priority 0 holds 16 bytes (via a sync reader), leaving 16 bytes available.
+        let p0_reader = Arc::new(ScriptedSyncReader {
+            data: data.clone(),
+            path: Path::from("p0"),
+            hit_prefix_end: 64,
+            sync_probes: Arc::new(AtomicU64::new(0)),
+            sync_hits: Arc::new(AtomicU64::new(0)),
+            async_reads: Arc::new(AtomicU64::new(0)),
+        });
+        let p0_file = scheduler.open_reader(p0_reader.clone()).with_block_size(1);
+        let SubmittedRequest::Ready(Ok(_), p0_res) = p0_file.submit_request_or_sync(vec![0..16], 0)
+        else {
+            panic!("expected p0 sync hit")
+        };
+
+        // Enqueue priority 1 (24 bytes) while priority 2 is mid-probe so priority 1
+        // sits at the head of pending_requests before priority 2 misses on its suffix.
+        let p1_file = scheduler.open_reader(p0_reader).with_block_size(1);
+        let p1_fut_slot = Arc::new(Mutex::new(None));
+        let p1_fut_slot_cb = p1_fut_slot.clone();
+        let reader = Arc::new(MidProbeReader {
+            data: data.clone(),
+            path: Path::from("p2"),
+            on_first_hit: Mutex::new(Some(Box::new(move || {
+                let fut = p1_file.submit_request(vec![0..24], 1);
+                *p1_fut_slot_cb.lock().unwrap() = Some(fut.boxed());
+            }))),
+            after_miss_calls: after_miss_calls.clone(),
+        });
+        let p2_file = scheduler.open_reader(reader).with_block_size(1);
+
+        let p2_fut = match p2_file.submit_request_or_sync(vec![0..8, 16..24], 2) {
+            SubmittedRequest::Pending(fut) => fut,
+            SubmittedRequest::Ready(_, _) => panic!("expected Pending on suffix miss"),
+        };
+
+        // Priority 2 MUST finish even while priority 0's reservation is still held
+        // and priority 1 is blocked at the queue head.
+        let p2_bytes = timeout(Duration::from_secs(2), p2_fut)
+            .await
+            .expect("priority 2 suffix deadlocked behind blocked queue head")
+            .unwrap();
+        assert_eq!(p2_bytes, vec![data.slice(0..8), data.slice(16..24)]);
+        assert_eq!(after_miss_calls.load(Ordering::Acquire), 1);
+
+        // Once p0 is dropped, p1 also finishes cleanly.
+        drop(p0_res);
+        let p1_fut = p1_fut_slot.lock().unwrap().take().unwrap();
+        let p1_bytes = timeout(Duration::from_secs(2), p1_fut)
+            .await
+            .expect("priority 1 should complete once p0 releases budget")
+            .unwrap();
+        assert_eq!(p1_bytes, vec![data.slice(0..24)]);
+        assert_eq!(scheduler.reserved_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_submit_request_or_sync_error_excludes_unsubmitted_suffix_from_stats() {
+        #[derive(Debug)]
+        struct ErrorOnSecondRangeReader {
+            data: Bytes,
+            path: Path,
+        }
+
+        impl lance_core::deepsize::DeepSizeOf for ErrorOnSecondRangeReader {
+            fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
+                self.data.len()
+            }
+        }
+
+        impl Reader for ErrorOnSecondRangeReader {
+            fn path(&self) -> &Path {
+                &self.path
+            }
+            fn block_size(&self) -> usize {
+                1
+            }
+            fn io_parallelism(&self) -> usize {
+                4
+            }
+            fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+                Box::pin(async move { Ok(self.data.len()) })
+            }
+            fn try_get_range_sync(&self, range: Range<u64>) -> Option<object_store::Result<Bytes>> {
+                if range.start == 0 {
+                    Some(Ok(self.data.slice(0..8)))
+                } else if range.start == 16 {
+                    Some(Err(object_store::Error::Generic {
+                        store: "test",
+                        source: "boom".into(),
+                    }))
+                } else {
+                    panic!("third range must never be probed after second errors")
+                }
+            }
+            fn get_range(
+                &self,
+                _range: Range<usize>,
+            ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+                unreachable!("all attempted ranges returned Some synchronously")
+            }
+            fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
+                let data = self.data.clone();
+                Box::pin(async move { Ok(data) })
+            }
+        }
+
+        let store = Arc::new(ObjectStore::memory());
+        let scheduler = ScanScheduler::new(store, SchedulerConfig::new(4096));
+        let file = scheduler
+            .open_reader(Arc::new(ErrorOnSecondRangeReader {
+                data: Bytes::from(vec![1u8; 64]),
+                path: Path::from("err_mid"),
+            }))
+            .with_block_size(1);
+
+        match file.submit_request_or_sync(vec![0..8, 16..24, 32..48], 0) {
+            SubmittedRequest::Ready(Err(_), _) => {}
+            _ => panic!("expected synchronous error on second range"),
+        }
+        let snap = scheduler.stats();
+        assert_eq!(snap.iops, 2);
+        assert_eq!(snap.bytes_read, 16);
+        assert_eq!(scheduler.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn test_try_reserve_sync_non_blocking_under_lock_contention() {
+        let std_queue = IoQueue::new(4, 1024, IoStats::new());
+        {
+            let _guard = std_queue.state.lock().unwrap();
+            assert!(!std_queue.try_reserve_sync(64, 0));
+        }
+        assert!(std_queue.try_reserve_sync(64, 0));
+        std_queue.release_sync_reservation(64, 0);
+
+        let lite_queue = lite::IoQueue::new(4, 1024, IoStats::new());
+        lite_queue.with_locked_state(|| {
+            assert!(lite_queue.try_reserve_sync(64, 0).is_none());
+        });
+        let res = lite_queue
+            .try_reserve_sync(64, 0)
+            .expect("uncontended reserve");
+        lite_queue.release_sync_reservation(res);
+    }
+
+    #[tokio::test]
+    async fn test_submit_request_or_sync_partial_suffix_cancellation_retains_reservation_until_completion()
+     {
+        #[derive(Debug)]
+        struct GatedSuffixReader {
+            data: Bytes,
+            path: Path,
+            started: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+
+        impl lance_core::deepsize::DeepSizeOf for GatedSuffixReader {
+            fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
+                self.data.len()
+            }
+        }
+
+        impl Reader for GatedSuffixReader {
+            fn path(&self) -> &Path {
+                &self.path
+            }
+            fn block_size(&self) -> usize {
+                1
+            }
+            fn io_parallelism(&self) -> usize {
+                4
+            }
+            fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+                Box::pin(async move { Ok(self.data.len()) })
+            }
+            fn try_get_range_sync(&self, range: Range<u64>) -> Option<object_store::Result<Bytes>> {
+                if range.end <= 8 {
+                    Some(Ok(self
+                        .data
+                        .slice(range.start as usize..range.end as usize)))
+                } else {
+                    None
+                }
+            }
+            fn get_range(
+                &self,
+                range: Range<usize>,
+            ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+                let bytes = self.data.slice(range);
+                Box::pin(async move { Ok(bytes) })
+            }
+            fn get_range_after_sync_miss_u64(
+                &self,
+                range: Range<u64>,
+            ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+                let bytes = self.data.slice(range.start as usize..range.end as usize);
+                let started = self.started.clone();
+                let release = self.release.clone();
+                Box::pin(async move {
+                    let notified = release.notified();
+                    tokio::pin!(notified);
+                    let _ = notified.as_mut().enable();
+                    started.notify_one();
+                    notified.await;
+                    Ok(bytes)
+                })
+            }
+            fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
+                let data = self.data.clone();
+                Box::pin(async move { Ok(data) })
+            }
+        }
+
+        let store = Arc::new(ObjectStore::memory());
+        let scheduler = ScanScheduler::new(
+            store,
+            SchedulerConfig {
+                io_buffer_size_bytes: 64,
+                use_lite_scheduler: Some(false),
+            },
+        );
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let reader = Arc::new(GatedSuffixReader {
+            data: Bytes::from(vec![7u8; 64]),
+            path: Path::from("cancel_suffix"),
+            started: started.clone(),
+            release: release.clone(),
+        });
+        let file = scheduler.open_reader(reader).with_block_size(1);
+
+        let started_wait = started.notified();
+        tokio::pin!(started_wait);
+        let _ = started_wait.as_mut().enable();
+
+        let pending = match file.submit_request_or_sync(vec![0..8, 16..24], 0) {
+            SubmittedRequest::Pending(fut) => fut,
+            SubmittedRequest::Ready(_, _) => panic!("expected Pending on suffix miss"),
+        };
+
+        timeout(Duration::from_secs(2), started_wait)
+            .await
+            .expect("suffix read should start");
+        assert_eq!(scheduler.reserved_bytes(), 16);
+
+        // Drop the caller future while the suffix read is still in flight.
+        // The full 16-byte reservation must remain accounted until the in-flight
+        // suffix task finishes and drops its Response.
+        drop(pending);
+        tokio::task::yield_now().await;
+        assert_eq!(scheduler.reserved_bytes(), 16);
+
+        release.notify_one();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while scheduler.reserved_bytes() != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "reserved_bytes never returned to 0 after suffix finished (stuck at {})",
+                scheduler.reserved_bytes()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[rstest]
+    #[case::standard(false)]
+    #[case::lite(true)]
+    #[tokio::test]
+    async fn test_submit_request_or_sync_with_cloud_stats_uses_after_sync_miss(
+        #[case] use_lite: bool,
+    ) {
+        #[derive(Debug)]
+        struct CloudStatsRecorder;
+
+        impl IoStatsRecorder for CloudStatsRecorder {
+            fn record_request(&self, _request: &[Range<u64>]) {}
+
+            fn records_cloud_reader_attempts(&self) -> bool {
+                true
+            }
+        }
+
+        #[derive(Debug)]
+        struct StatsMissCountingReader {
+            data: Bytes,
+            path: Path,
+            sync_probes: Arc<AtomicU64>,
+            stats_calls: Arc<AtomicU64>,
+            stats_after_miss_calls: Arc<AtomicU64>,
+        }
+
+        impl lance_core::deepsize::DeepSizeOf for StatsMissCountingReader {
+            fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
+                self.data.len()
+            }
+        }
+
+        impl Reader for StatsMissCountingReader {
+            fn path(&self) -> &Path {
+                &self.path
+            }
+            fn block_size(&self) -> usize {
+                1
+            }
+            fn io_parallelism(&self) -> usize {
+                4
+            }
+            fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+                Box::pin(async move { Ok(self.data.len()) })
+            }
+            fn try_get_range_sync(
+                &self,
+                _range: Range<u64>,
+            ) -> Option<object_store::Result<Bytes>> {
+                self.sync_probes.fetch_add(1, Ordering::AcqRel);
+                None
+            }
+            fn get_range(
+                &self,
+                range: Range<usize>,
+            ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+                let bytes = self.data.slice(range);
+                Box::pin(async move { Ok(bytes) })
+            }
+            fn get_range_with_stats_u64(
+                &self,
+                range: Range<u64>,
+                _stats: Arc<dyn IoStatsRecorder>,
+            ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+                self.stats_calls.fetch_add(1, Ordering::AcqRel);
+                let bytes = self.data.slice(range.start as usize..range.end as usize);
+                Box::pin(async move { Ok(bytes) })
+            }
+            fn get_range_with_stats_after_sync_miss_u64(
+                &self,
+                range: Range<u64>,
+                _stats: Arc<dyn IoStatsRecorder>,
+            ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+                self.stats_after_miss_calls.fetch_add(1, Ordering::AcqRel);
+                let bytes = self.data.slice(range.start as usize..range.end as usize);
+                Box::pin(async move { Ok(bytes) })
+            }
+            fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
+                let data = self.data.clone();
+                Box::pin(async move { Ok(data) })
+            }
+        }
+
+        let store = Arc::new(ObjectStore::memory());
+        let scheduler = ScanScheduler::new(
+            store,
+            SchedulerConfig {
+                io_buffer_size_bytes: 4096,
+                use_lite_scheduler: Some(use_lite),
+            },
+        );
+        let sync_probes = Arc::new(AtomicU64::new(0));
+        let stats_calls = Arc::new(AtomicU64::new(0));
+        let stats_after_miss_calls = Arc::new(AtomicU64::new(0));
+        let reader = Arc::new(StatsMissCountingReader {
+            data: Bytes::from((0u8..32).collect::<Vec<_>>()),
+            path: Path::from("cloud_stats_miss"),
+            sync_probes: sync_probes.clone(),
+            stats_calls: stats_calls.clone(),
+            stats_after_miss_calls: stats_after_miss_calls.clone(),
+        });
+        let file = scheduler
+            .open_reader(reader)
+            .with_block_size(1)
+            .with_io_stats(Arc::new(CloudStatsRecorder));
+
+        let bufs = match file.submit_request_or_sync(vec![0..16], 0) {
+            SubmittedRequest::Pending(fut) => fut.await.unwrap(),
+            SubmittedRequest::Ready(_, _) => panic!("expected Pending on sync miss"),
+        };
+        assert_eq!(bufs, vec![Bytes::from((0u8..16).collect::<Vec<_>>())]);
+        assert_eq!(sync_probes.load(Ordering::Acquire), 1);
+        assert_eq!(stats_after_miss_calls.load(Ordering::Acquire), 1);
+        assert_eq!(stats_calls.load(Ordering::Acquire), 0);
+        assert_eq!(scheduler.reserved_bytes(), 0);
     }
 }

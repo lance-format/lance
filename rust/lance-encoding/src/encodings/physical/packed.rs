@@ -171,6 +171,21 @@ impl PackedStructFixedWidthMiniBlockDecompressor {
 }
 
 impl MiniBlockDecompressor for PackedStructFixedWidthMiniBlockDecompressor {
+    fn decoded_bytes_from_chunk(
+        &self,
+        _chunk_buffers: &[LanceBuffer],
+        _offset_in_chunk: u64,
+        num_rows: u64,
+    ) -> Option<u64> {
+        // Packed child widths are byte-aligned. Convert before multiplying so a
+        // representable byte count is not rejected due to an intermediate bit count.
+        let bytes_per_row = self
+            .bits_per_values
+            .iter()
+            .try_fold(0_u64, |bytes, bits| bytes.checked_add(bits / 8))?;
+        bytes_per_row.checked_mul(num_rows)
+    }
+
     fn decompress(&self, data: Vec<LanceBuffer>, num_values: u64) -> Result<DataBlock> {
         let encoded_data_block = self.array_encoding.decompress(data, num_values)?;
         let DataBlock::FixedWidth(encoded_data_block) = encoded_data_block else {
@@ -217,6 +232,16 @@ impl MiniBlockDecompressor for PackedStructFixedWidthMiniBlockDecompressor {
             block_info: BlockInfo::default(),
             validity: None,
         }))
+    }
+
+    fn estimated_size_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(
+                self.bits_per_values
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u64>()),
+            )
+            .saturating_add(self.array_encoding.estimated_size_bytes())
     }
 }
 
@@ -905,6 +930,28 @@ impl VariablePerValueDecompressor for PackedStructVariablePerValueDecompressor {
             validity: None,
         }))
     }
+
+    fn estimated_size_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(
+                self.fields
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<VariablePackedStructFieldDecoder>()),
+            )
+            .saturating_add(
+                self.fields
+                    .iter()
+                    .map(|field| match &field.kind {
+                        VariablePackedStructFieldKind::Fixed { decompressor, .. } => {
+                            decompressor.estimated_size_bytes()
+                        }
+                        VariablePackedStructFieldKind::Variable { decompressor, .. } => {
+                            decompressor.estimated_size_bytes()
+                        }
+                    })
+                    .fold(0usize, usize::saturating_add),
+            )
+    }
 }
 
 #[derive(Debug)]
@@ -1020,6 +1067,21 @@ impl FixedPerValueDecompressor for PackedStructFixedPerValueDecompressor {
             .map(|decoder| decoder.bits_per_value)
             .sum()
     }
+
+    fn estimated_size_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(
+                self.decoders
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<PackedStructFixedFieldDecoder>()),
+            )
+            .saturating_add(
+                self.decoders
+                    .iter()
+                    .map(|decoder| decoder.decompressor.estimated_size_bytes())
+                    .fold(0usize, usize::saturating_add),
+            )
+    }
 }
 
 #[cfg(test)]
@@ -1044,6 +1106,7 @@ mod tests {
     use arrow_buffer::{NullBuffer, OffsetBuffer};
     use arrow_schema::{DataType, Field as ArrowField, Fields};
     use std::collections::HashMap;
+    use std::ops::Range;
     use std::sync::Arc;
 
     fn fixed_block_from_array(array: Int64Array) -> FixedWidthDataBlock {
@@ -1610,8 +1673,13 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn fixed_packed_struct_miniblock_round_trip() -> Result<()> {
+    #[rstest::rstest]
+    #[case::empty(0..0)]
+    #[case::first(0..1)]
+    #[case::middle(1..2)]
+    #[case::suffix(1..3)]
+    #[case::full(0..3)]
+    fn fixed_packed_struct_miniblock_round_trip(#[case] range: Range<u64>) -> Result<()> {
         let id_block = fixed_i32_block_from_array(Int32Array::from(vec![1, 2, 3]));
         let value_block = fixed_block_from_array(Int64Array::from(vec![10, 20, 30]));
 
@@ -1647,24 +1715,61 @@ mod tests {
         assert_eq!(compressed.data[0].as_ref(), expected.as_slice());
 
         let decompressor = PackedStructFixedWidthMiniBlockDecompressor::try_new(packed)?;
-        let decoded = MiniBlockDecompressor::decompress(
+        let planned = decompressor.decoded_bytes_from_chunk(
+            &compressed.data,
+            range.start,
+            range.end - range.start,
+        );
+        let decoded = MiniBlockDecompressor::decompress_range(
             &decompressor,
             compressed.data,
             compressed.num_values,
+            range.clone(),
         )?;
+        assert_eq!(planned, Some(decoded.data_size()));
         let DataBlock::Struct(decoded_struct) = decoded else {
             panic!("expected struct datablock after decode");
         };
 
+        let start = range.start as usize;
+        let end = range.end as usize;
         let decoded_id = decoded_struct.children[0].as_fixed_width_ref().unwrap();
         assert_eq!(decoded_id.bits_per_value, 32);
-        assert_eq!(decoded_id.data.as_ref(), id_block.data.as_ref());
+        assert_eq!(decoded_id.data.as_ref(), &id_block.data[start * 4..end * 4]);
 
         let decoded_value = decoded_struct.children[1].as_fixed_width_ref().unwrap();
         assert_eq!(decoded_value.bits_per_value, 64);
-        assert_eq!(decoded_value.data.as_ref(), value_block.data.as_ref());
+        assert_eq!(
+            decoded_value.data.as_ref(),
+            &value_block.data[start * 8..end * 8]
+        );
 
         Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::last_fitting_count(vec![32, 64], u64::MAX / 12, Some(u64::MAX / 12 * 12))]
+    #[case::row_count_overflow(vec![32, 64], u64::MAX / 12 + 1, None)]
+    #[case::wide_value_fits_bytes(vec![u64::MAX - 7], 8, Some(u64::MAX - 7))]
+    #[case::wide_value_overflow(vec![u64::MAX - 7], 9, None)]
+    fn fixed_packed_struct_miniblock_planned_bytes_overflow(
+        #[case] bits_per_values: Vec<u64>,
+        #[case] num_rows: u64,
+        #[case] expected: Option<u64>,
+    ) {
+        let description = PackedStruct {
+            values: Some(Box::new(EncodingUtils::flat(
+                bits_per_values.iter().sum(),
+                None,
+            ))),
+            bits_per_value: bits_per_values,
+        };
+        let decompressor =
+            PackedStructFixedWidthMiniBlockDecompressor::try_new(&description).unwrap();
+        assert_eq!(
+            decompressor.decoded_bytes_from_chunk(&[], 0, num_rows),
+            expected
+        );
     }
 
     // End-to-end round trip through the file writer. Requesting full-zip on an
@@ -1732,6 +1837,59 @@ mod tests {
             "unexpected error: {err}"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn packed_struct_variable_decompressor_estimated_size_includes_fsst_child() -> Result<()> {
+        use crate::encodings::physical::binary::VariableDecoder;
+        use crate::encodings::physical::fsst::FsstPerValueDecompressor;
+
+        let mut symbol_table = vec![0_u8; fsst::fsst::FSST_SYMBOL_TABLE_SIZE];
+        let sample = b"hello world hello world hello world";
+        let _ = fsst::fsst::compress_into(&mut symbol_table, sample, &[0i32, sample.len() as i32])?;
+        let fsst_child: Arc<dyn VariablePerValueDecompressor> =
+            Arc::new(FsstPerValueDecompressor::new(
+                LanceBuffer::from(symbol_table),
+                Box::new(VariableDecoder {}),
+            ));
+        let fsst_table_size = std::mem::size_of::<fsst::fsst::FsstDecompressor>();
+        let child_est = fsst_child.estimated_size_bytes();
+        assert!(
+            child_est >= fsst_table_size,
+            "expected FSST child size ({child_est}) >= FsstDecompressor ({fsst_table_size})"
+        );
+
+        let fixed_child: Arc<dyn FixedPerValueDecompressor> = Arc::new(
+            ValueDecompressor::from_flat(&crate::format::metadata::Flat {
+                bits_per_value: 32,
+                data: None,
+            }),
+        );
+        let decompressor = PackedStructVariablePerValueDecompressor::new(vec![
+            VariablePackedStructFieldDecoder {
+                kind: VariablePackedStructFieldKind::Fixed {
+                    bits_per_value: 32,
+                    decompressor: fixed_child.clone(),
+                },
+            },
+            VariablePackedStructFieldDecoder {
+                kind: VariablePackedStructFieldKind::Variable {
+                    bits_per_length: 32,
+                    decompressor: fsst_child,
+                },
+            },
+        ]);
+
+        let est = decompressor.estimated_size_bytes();
+        let min_expected = std::mem::size_of::<PackedStructVariablePerValueDecompressor>()
+            + 2 * std::mem::size_of::<VariablePackedStructFieldDecoder>()
+            + fixed_child.estimated_size_bytes()
+            + child_est;
+        assert!(
+            est >= min_expected,
+            "packed struct estimated_size_bytes ({est}) must include field vec and FSST child ({min_expected})"
+        );
         Ok(())
     }
 }

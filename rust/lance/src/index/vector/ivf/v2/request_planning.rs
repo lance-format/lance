@@ -17,9 +17,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
-use arrow_array::ArrayRef;
+use arrow_array::{ArrayRef, UInt32Array};
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use lance_core::utils::request_planner::{RequestPlanner, RequestPlannerConfig, RequestTimeModel};
@@ -277,7 +278,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> PartitionSearchSource
                     metrics.as_ref(),
                     raw_query_context,
                     wait_for_prefilter,
-                    Some(entry),
+                    std::future::ready(Ok(entry)),
                 )
                 .await?;
             Ok(Box::new(prepared) as Box<dyn PreparedPartition>)
@@ -294,6 +295,10 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> PartitionSearchSource
         self.index
             .clone()
             .load_batch_partition(partition_id, pre_filter, metrics)
+    }
+
+    fn validate_partition_ids(&self, partitions: &UInt32Array, range: Range<usize>) -> Result<()> {
+        self.index.validate_partition_ids(partitions, range)
     }
 
     fn raw_query_context(&self, query: &ArrayRef) -> Result<Option<Arc<RabitRawQueryContext>>> {

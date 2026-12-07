@@ -35,7 +35,7 @@ nalgebra.workspace = true
 fst.workspace = true
 futures.workspace = true
 half.workspace = true
-hashbrown = { version = "0.16", default-features = false }
+hashbrown = { version = "0.16", default-features = false, features = ["default-hasher", "inline-more"] }
 hex.workspace = true
 itertools.workspace = true
 jieba-rs = { workspace = true, optional = true }
@@ -91,6 +91,7 @@ lance-datafusion-exec = { workspace = true, features = ["datagen"] }
 lance-testing.workspace = true
 libc.workspace = true
 test-log.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 rstest.workspace = true
 serial_test.workspace = true
 chrono.workspace = true
@@ -159,6 +160,10 @@ harness = false
 
 [[bench]]
 name = "kmeans"
+harness = false
+
+[[bench]]
+name = "kmeans_recompute"
 harness = false
 
 [[bench]]

@@ -5,8 +5,7 @@ use super::*;
 use arrow_array::builder::{ListBuilder, StringBuilder, StructBuilder};
 use arrow_array::types::Int32Type;
 use arrow_array::{
-    ArrayRef, Int32Array, LargeStringArray, RecordBatch, RecordBatchIterator, StringArray,
-    record_batch,
+    ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StringArray, record_batch,
 };
 use arrow_schema::{Field, Fields, Schema};
 use datafusion::datasource::memory::MemorySourceConfig;
@@ -74,10 +73,11 @@ fn restore(exec: &FlatMatchFilterExec, decoded: Arc<dyn ExecutionPlan>) -> FlatM
 }
 
 #[rstest]
-#[case::utf8(false)]
-#[case::large_utf8(true)]
+#[case::utf8(DataType::Utf8)]
+#[case::large_utf8(DataType::LargeUtf8)]
+#[case::utf8_view(DataType::Utf8View)]
 #[tokio::test]
-async fn flat_filter_binding_preserves_alias(#[case] is_large: bool) {
+async fn flat_filter_binding_preserves_alias(#[case] data_type: DataType) {
     let dataset = dataset(record_batch!(("text", Utf8, ["alpha beta"])).unwrap()).await;
     let values = vec![
         Some("alpha"),
@@ -86,11 +86,7 @@ async fn flat_filter_binding_preserves_alias(#[case] is_large: bool) {
         None,
         Some(""),
     ];
-    let text: ArrayRef = if is_large {
-        Arc::new(LargeStringArray::from(values))
-    } else {
-        Arc::new(StringArray::from(values))
-    };
+    let text = arrow::compute::cast(&StringArray::from(values), &data_type).unwrap();
     let batch = RecordBatch::try_from_iter([
         (
             "id",
@@ -218,6 +214,7 @@ async fn flat_filter_binding_preserves_resolved_documents(
 async fn flat_filter_binding_preserves_first_tokenizer(
     #[case] folded_first: bool,
     #[case] expected_ids: Vec<i32>,
+    #[values(DataType::Utf8, DataType::Utf8View)] data_type: DataType,
 ) {
     let stored = record_batch!(("text", Utf8, ["hello", "HELLO"])).unwrap();
     let mut dataset = dataset(stored).await.as_ref().clone();
@@ -243,12 +240,22 @@ async fn flat_filter_binding_preserves_first_tokenizer(
         segments.reverse();
     }
     let expected_segments = segments.iter().map(|s| s.uuid).collect::<Vec<_>>();
-    let batch = record_batch!(
-        ("id", Int32, [0, 1, 2, 3]),
-        ("text", Utf8, ["hello", "HELLO", "hello world", "other"])
-    )
+    let text = StringArray::from(vec![
+        Some("hello"),
+        Some("HELLO"),
+        Some("hello world"),
+        Some("other"),
+        None,
+    ]);
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from_iter_values(0..5)) as ArrayRef,
+        ),
+        ("text", arrow::compute::cast(&text, &data_type).unwrap()),
+    ])
     .unwrap();
-    let native = FlatMatchFilterExec::new_with_segments(
+    let native = Arc::new(FlatMatchFilterExec::new_with_segments(
         input(&batch),
         Arc::new(dataset),
         MatchQuery::new("hello".into())
@@ -257,7 +264,8 @@ async fn flat_filter_binding_preserves_first_tokenizer(
             .with_document_granularity(DocumentGranularity::Row),
         FtsSearchParams::default(),
         segments,
-    );
+    ));
+    let native_rows = rows(native.clone()).await.unwrap();
     let rebuilt = restore(&native, input(&batch));
     assert_eq!(
         rebuilt
@@ -269,7 +277,7 @@ async fn flat_filter_binding_preserves_first_tokenizer(
         expected_segments
     );
     let actual = rows(Arc::new(rebuilt)).await.unwrap();
-    assert_eq!(actual, rows(Arc::new(native)).await.unwrap());
+    assert_eq!(actual, native_rows);
     assert_eq!(
         actual["id"].as_primitive::<Int32Type>().values().as_ref(),
         expected_ids.as_slice()

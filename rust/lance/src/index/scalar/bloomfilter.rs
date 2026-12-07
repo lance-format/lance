@@ -12,9 +12,9 @@ use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_table::format::IndexMetadata;
 use roaring::RoaringBitmap;
 
-use super::segment_merge::{SegmentMerge, downcast_sources, open_dyn_sources};
+use super::segment_merge::{SegmentMerge, downcast_sources, effective_coverage, open_dyn_sources};
 use crate::index::frag_reuse::StagedRemappingPlans;
-use crate::{Dataset, Error, Result, dataset::index::LanceIndexStoreExt};
+use crate::{Dataset, Result, dataset::index::LanceIndexStoreExt};
 
 /// Merge one caller-defined group of source BloomFilter segments into a single segment.
 pub(in crate::index) async fn merge_segments(
@@ -46,27 +46,6 @@ pub(in crate::index) async fn merge_segments(
         fragment_bitmap,
         created_index,
     ))
-}
-
-/// The live fragments of each segment's coverage, the zones a merge keeps.
-pub(in crate::index) fn effective_coverage(
-    dataset: &Dataset,
-    segments: &[&IndexMetadata],
-) -> Result<Vec<RoaringBitmap>> {
-    let dataset_fragments = dataset.table_state.fragment_bitmap.as_ref();
-    segments
-        .iter()
-        .map(|segment| {
-            segment
-                .effective_fragment_bitmap(dataset_fragments)
-                .ok_or_else(|| {
-                    Error::invalid_input(format!(
-                        "CreateIndex: segment {} is missing fragment coverage",
-                        segment.uuid
-                    ))
-                })
-        })
-        .collect()
 }
 
 /// Merge the zones `segments` hold over `fragment_filters`, and the zones

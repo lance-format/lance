@@ -486,10 +486,7 @@ mod tests {
                 .expect("a sargable query");
             assert_eq!(
                 query,
-                &SargableQuery::IsIn(vec![
-                    ScalarValue::Float64(Some(-0.0)),
-                    ScalarValue::Float64(Some(0.0)),
-                ]),
+                &SargableQuery::IsIn(Arc::new(arrow_array::Float64Array::from(vec![-0.0, 0.0]))),
                 "{spelling} must reach the index as both encodings of zero"
             );
         }

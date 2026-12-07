@@ -39,6 +39,7 @@ use std::{
     sync::Arc,
 };
 
+use arrow_array::ArrayRef;
 use arrow_schema::{DataType, Field};
 use async_trait::async_trait;
 use datafusion_common::ScalarValue;
@@ -584,6 +585,16 @@ impl SargableQueryParser {
     }
 }
 
+fn in_list_array(values: &[ScalarValue]) -> Option<ArrayRef> {
+    let (first, rest) = values.split_first()?;
+    let data_type = first.data_type();
+    // iter_to_array takes metadata such as decimal scale from the first value.
+    if rest.iter().any(|value| value.data_type() != data_type) {
+        return None;
+    }
+    ScalarValue::iter_to_array(values.iter().cloned()).ok()
+}
+
 impl ScalarQueryParser for SargableQueryParser {
     fn is_valid_reference(&self, func: &Expr, data_type: &DataType) -> Option<DataType> {
         match func {
@@ -624,7 +635,7 @@ impl ScalarQueryParser for SargableQueryParser {
         if in_list.iter().any(|val| val.is_null()) {
             return None;
         }
-        let query = SargableQuery::IsIn(in_list.to_vec());
+        let query = SargableQuery::IsIn(in_list_array(in_list)?);
         Some(IndexedExpression::index_query_with_recheck(
             column.to_string(),
             self.index_name.clone(),
@@ -889,7 +900,7 @@ impl ScalarQueryParser for BloomFilterQueryParser {
     }
 
     fn visit_in_list(&self, column: &str, in_list: &[ScalarValue]) -> Option<IndexedExpression> {
-        let query = BloomFilterQuery::IsIn(in_list.to_vec());
+        let query = BloomFilterQuery::IsIn(in_list_array(in_list)?);
         Some(IndexedExpression::index_query_with_recheck(
             column.to_string(),
             self.index_name.clone(),
@@ -1823,7 +1834,7 @@ impl ScalarIndexSearch {
             Some(SargableQuery::Range(lower, upper)) => range_has_non_null_bound(lower, upper),
             Some(SargableQuery::Equals(value)) => !value.is_null(),
             Some(SargableQuery::IsIn(values)) => {
-                !values.is_empty() && values.iter().all(|value| !value.is_null())
+                !values.is_empty() && values.logical_null_count() == 0
             }
             _ => false,
         }
@@ -3411,7 +3422,10 @@ mod tests {
         atomic::{AtomicUsize, Ordering as AtomicOrdering},
     };
 
-    use arrow_array::Array;
+    use arrow_array::{
+        Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, StructArray,
+        TimestampMicrosecondArray,
+    };
     use arrow_schema::{Field, Fields, Schema};
     use chrono::Utc;
     use datafusion::physical_plan::SendableRecordBatchStream;
@@ -4194,12 +4208,12 @@ mod tests {
         // alone; at three or fewer over a bare column it becomes an `OR` chain and
         // stops exercising `maybe_scalar_list`.
         "temp IN (1.0, 2.5, 3.0, 4.0)",
-        SargableQuery::IsIn(vec![
+        SargableQuery::IsIn(ScalarValue::iter_to_array([
             f16_scalar(1.0),
             f16_scalar(2.5),
             f16_scalar(3.0),
             f16_scalar(4.0),
-        ])
+        ]).unwrap())
     )]
     fn test_float16_column_reaches_its_index(#[case] expr: &str, #[case] expected: SargableQuery) {
         let index_info = MockIndexInfoProvider::new(vec![(
@@ -4311,6 +4325,82 @@ mod tests {
             .unwrap();
     }
 
+    #[rstest]
+    #[case::rest_shape(false)]
+    #[case::mixed_nullable_operands(true)]
+    fn evaluates_deep_zoned_comparisons_on_a_two_mib_stack(#[case] mixed_operands: bool) {
+        std::thread::Builder::new()
+            .name(format!("deep-zoned-comparisons-mixed-{mixed_operands}"))
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                const HOUR_MICROS: i64 = 3_600_000_000;
+                const MIDNIGHT_UTC: i64 = 1_705_276_800_000_000;
+                let times = TimestampMicrosecondArray::from(vec![
+                    MIDNIGHT_UTC,
+                    MIDNIGHT_UTC + 8 * HOUR_MICROS,
+                    MIDNIGHT_UTC,
+                    MIDNIGHT_UTC + 8 * HOUR_MICROS,
+                    MIDNIGHT_UTC,
+                ])
+                .with_timezone("America/Los_Angeles");
+                let time_field = Arc::new(Field::new("at", times.data_type().clone(), false));
+                let events = StructArray::from(vec![(time_field, Arc::new(times) as ArrayRef)]);
+                let batch = RecordBatch::try_from_iter([
+                    (
+                        "id",
+                        Arc::new(Int64Array::from(vec![
+                            Some(0),
+                            Some(1),
+                            Some(-1),
+                            None,
+                            Some(-1),
+                        ])) as ArrayRef,
+                    ),
+                    (
+                        "other",
+                        Arc::new(Int64Array::from(vec![
+                            Some(0),
+                            Some(0),
+                            Some(0),
+                            Some(-1),
+                            None,
+                        ])) as ArrayRef,
+                    ),
+                    ("ev", Arc::new(events) as ArrayRef),
+                ])
+                .unwrap();
+                let planner = Planner::new(batch.schema());
+                let mut sql = String::from("ev.at >= timestamp '2024-01-15 00:00:00'");
+                if mixed_operands {
+                    sql.push_str(&" >= (id >= 0)".repeat(252));
+                    sql.push_str(" >= (other >= 0)");
+                } else {
+                    sql.push_str(&" >= (id >= 0)".repeat(253));
+                }
+                let filter = planner.parse_filter(&sql).unwrap();
+                assert!(!exceeds_filter_depth(&filter).unwrap());
+                let filter = planner.optimize_expr(filter).unwrap();
+                let index_info = MockIndexInfoProvider::new(vec![]);
+                let plan = create_filter_plan(filter, &index_info, true).unwrap();
+                let result = planner
+                    .create_physical_expr(plan.refine_expr.as_ref().unwrap())
+                    .unwrap()
+                    .evaluate(&batch)
+                    .unwrap()
+                    .into_array(batch.num_rows())
+                    .unwrap();
+                // Rows 3 and 4 pair a NULL comparison with a false one.
+                // SQL AND would return false for those pairs.
+                let last_row = if mixed_operands { None } else { Some(true) };
+                let expected =
+                    BooleanArray::from(vec![Some(false), Some(true), Some(true), None, last_row]);
+                assert_eq!(result.as_ref(), &expected);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     #[test]
     fn rejects_deep_non_associative_nesting() {
         let filter = (0..700).fold(col("id").eq(lit(1)), |expr, _| Expr::Not(Box::new(expr)));
@@ -4405,6 +4495,9 @@ mod tests {
         check_no_index(&index_info, "json_extract(json, 'name') = 'foo'");
         check_no_index(&index_info, "json_extract(json, 'name') = '\"foo\"'");
         check_no_index(&index_info, "json_extract(json, 'name') < 'foo'");
+        // The typed JSONPath functions are not routed to the index either.
+        check_no_index(&index_info, "json_extract_string(json, 'name') = 'foo'");
+        check_no_index(&index_info, "json_extract_string(json, '$.name') = 'foo'");
         // Root-prefixed and nested JSONPath expressions do not have the same
         // semantics as the typed accessors' literal key argument.
         check_no_index(&index_info, "json_get_string(json, '$.name') = 'foo'");
@@ -4519,67 +4612,43 @@ mod tests {
             &index_info,
             "aisle IN (5, 6, 7)",
             "aisle",
-            SargableQuery::IsIn(vec![
-                ScalarValue::UInt32(Some(5)),
-                ScalarValue::UInt32(Some(6)),
-                ScalarValue::UInt32(Some(7)),
-            ]),
+            SargableQuery::IsIn(Arc::new(arrow_array::UInt32Array::from(vec![5, 6, 7]))),
         );
         check_simple_negated(
             &index_info,
             "NOT aisle IN (5, 6, 7)",
             "aisle",
-            SargableQuery::IsIn(vec![
-                ScalarValue::UInt32(Some(5)),
-                ScalarValue::UInt32(Some(6)),
-                ScalarValue::UInt32(Some(7)),
-            ]),
+            SargableQuery::IsIn(Arc::new(arrow_array::UInt32Array::from(vec![5, 6, 7]))),
         );
         check_simple_negated(
             &index_info,
             "aisle NOT IN (5, 6, 7)",
             "aisle",
-            SargableQuery::IsIn(vec![
-                ScalarValue::UInt32(Some(5)),
-                ScalarValue::UInt32(Some(6)),
-                ScalarValue::UInt32(Some(7)),
-            ]),
+            SargableQuery::IsIn(Arc::new(arrow_array::UInt32Array::from(vec![5, 6, 7]))),
         );
         check_simple(
             &index_info,
             "aisle IN (5, 6, 7, 8, 9)",
             "aisle",
-            SargableQuery::IsIn(vec![
-                ScalarValue::UInt32(Some(5)),
-                ScalarValue::UInt32(Some(6)),
-                ScalarValue::UInt32(Some(7)),
-                ScalarValue::UInt32(Some(8)),
-                ScalarValue::UInt32(Some(9)),
-            ]),
+            SargableQuery::IsIn(Arc::new(arrow_array::UInt32Array::from(vec![
+                5, 6, 7, 8, 9,
+            ]))),
         );
         check_simple_negated(
             &index_info,
             "NOT aisle IN (5, 6, 7, 8, 9)",
             "aisle",
-            SargableQuery::IsIn(vec![
-                ScalarValue::UInt32(Some(5)),
-                ScalarValue::UInt32(Some(6)),
-                ScalarValue::UInt32(Some(7)),
-                ScalarValue::UInt32(Some(8)),
-                ScalarValue::UInt32(Some(9)),
-            ]),
+            SargableQuery::IsIn(Arc::new(arrow_array::UInt32Array::from(vec![
+                5, 6, 7, 8, 9,
+            ]))),
         );
         check_simple_negated(
             &index_info,
             "aisle NOT IN (5, 6, 7, 8, 9)",
             "aisle",
-            SargableQuery::IsIn(vec![
-                ScalarValue::UInt32(Some(5)),
-                ScalarValue::UInt32(Some(6)),
-                ScalarValue::UInt32(Some(7)),
-                ScalarValue::UInt32(Some(8)),
-                ScalarValue::UInt32(Some(9)),
-            ]),
+            SargableQuery::IsIn(Arc::new(arrow_array::UInt32Array::from(vec![
+                5, 6, 7, 8, 9,
+            ]))),
         );
         check_is_truth_value(&index_info, "on_sale is false", false, false);
         check_is_truth_value(&index_info, "on_sale is true", true, false);
@@ -7275,6 +7344,17 @@ mod tests {
         );
         let refine = indexed.refine_expr.unwrap();
         assert!(matches!(refine, Expr::IsTrue(_)), "{filter}: {refine}");
+    }
+
+    #[rstest]
+    #[case::empty(&[])]
+    #[case::mixed_types(&[ScalarValue::from(1_i32), ScalarValue::from("one")])]
+    #[case::different_scales(&[ScalarValue::Decimal128(Some(10), 10, 1), ScalarValue::Decimal128(Some(10), 10, 2)])]
+    fn in_list_parsers_decline_unrepresentable_values(#[case] values: &[ScalarValue]) {
+        let btree = SargableQueryParser::new("idx".into(), "BTree".into(), false);
+        let bloom = BloomFilterQueryParser::new("idx".into(), "BloomFilter".into(), true);
+        assert!(btree.visit_in_list("x", values).is_none());
+        assert!(bloom.visit_in_list("x", values).is_none());
     }
 
     #[test]

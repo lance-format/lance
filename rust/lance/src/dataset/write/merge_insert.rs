@@ -82,7 +82,7 @@ use futures::{
 };
 use lance_core::{
     Error, Result,
-    datatypes::SchemaCompareOptions,
+    datatypes::{BlobV2Layout, SchemaCompareOptions},
     error::{InvalidInputSnafu, box_error},
 };
 use lance_datafusion::exec::{ExecutionAnalysis, LanceExecutionOptions, OneShotPartitionStream};
@@ -90,6 +90,7 @@ use lance_file::version::ConcreteFileVersion;
 use lance_index::mem_wal::CompactedSsTable;
 use lance_select::RowAddrTreeMap;
 use lance_table::format::Fragment;
+use lance_table_runtime::blob::blob_v2_layout;
 use lance_table_runtime::write::representation::TableRepresentation;
 use snafu::ResultExt;
 use std::{
@@ -120,10 +121,11 @@ fn check_source_schema(
     source: &lance_core::datatypes::Schema,
     target: &lance_core::datatypes::Schema,
     options: &SchemaCompareOptions,
+    version: ConcreteFileVersion,
 ) -> Result<()> {
     source.check_compatible(target, options).or_else(|err| {
-        let source = super::promote_legacy_blob_schema(source)?;
-        let target = super::promote_legacy_blob_schema(target)?;
+        let (source, target) =
+            lance_table_runtime::write::blob_write_comparison_schemas(source, target, version)?;
         source.check_compatible(&target, options).map_err(|_| err)
     })
 }
@@ -138,6 +140,12 @@ pub(crate) fn canonical_source_schema(
     fn canonical_field(source: &Field, target: &Field) -> std::result::Result<Field, ArrowError> {
         let data_type = match (source.data_type(), target.data_type()) {
             (DataType::Struct(source_fields), DataType::Struct(target_fields)) => {
+                if blob_v2_layout(source) == Some(BlobV2Layout::Logical)
+                    && blob_v2_layout(target) == Some(BlobV2Layout::Logical)
+                {
+                    // The source may carry an external range absent from the target schema.
+                    return Ok(source.clone());
+                }
                 let fields = target_fields
                     .iter()
                     .map(|target_field| {
@@ -682,7 +690,8 @@ fn one_shot_provider(stream: SendableRecordBatchStream) -> Result<Arc<dyn TableP
 }
 
 /// Present a merge source with its string and binary columns in the target
-/// table's representations, converted as each scan reads them.
+/// table's representations, and its Arrow JSON text as the stored JSON,
+/// converted as each scan reads them.
 ///
 /// Returns the provider unchanged when no column needs converting, so a
 /// source that already matches keeps its statistics and filter pushdown.
@@ -692,7 +701,7 @@ fn source_in_table_representation(
     version: ConcreteFileVersion,
 ) -> Result<Arc<dyn TableProvider>> {
     let Some(representation) =
-        TableRepresentation::try_new(provider.schema().as_ref(), target, version)
+        TableRepresentation::try_new_with_json(provider.schema().as_ref(), target, version)
     else {
         return Ok(provider);
     };
@@ -707,6 +716,11 @@ fn source_in_table_representation(
 /// A merge source whose scans convert each batch to the target table's
 /// representations, partition by partition, so the order in which each
 /// partition's rows are read is the source's own.
+///
+/// The JSON encoding matters for more than storage: the source is joined
+/// against the table, whose JSON columns are read in the stored form, so a
+/// JSON key given as text has to be encoded before that join or it never
+/// compares equal to a stored document.
 #[derive(Debug)]
 struct TableRepresentationProvider {
     provider: Arc<dyn TableProvider>,
@@ -735,7 +749,11 @@ impl TableProvider for TableRepresentationProvider {
         // Filters stay above this scan: they are written against the
         // converted types, which the source does not have.
         let input = self.provider.scan(state, projection, &[], limit).await?;
-        match TableRepresentation::try_new(input.schema().as_ref(), &self.target, self.version) {
+        match TableRepresentation::try_new_with_json(
+            input.schema().as_ref(),
+            &self.target,
+            self.version,
+        ) {
             Some(representation) => Ok(Arc::new(TableRepresentationExec::new(
                 input,
                 representation,

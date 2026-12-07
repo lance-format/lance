@@ -2489,6 +2489,65 @@ async fn test_multimatch_shared_prefilter_when_first_field_is_flat_only() {
 }
 
 #[tokio::test]
+async fn test_fuzzy_and_budget_preserves_exact_groups_across_index_coverage() {
+    // All neighbors sort before "alpa", which occurs only in the indexed fragment.
+    let indexed = arrow_array::record_batch!(
+        ("body", Utf8, ["alpa beta", "aapa", "abpa", "acpa"]),
+        ("title", Utf8, ["target", "other", "other", "other"])
+    )
+    .unwrap();
+    let batch_reader = |batch: RecordBatch| {
+        let schema = batch.schema();
+        RecordBatchIterator::new([Ok(batch)].into_iter(), schema)
+    };
+    let mut dataset = Dataset::write(batch_reader(indexed), "memory://", None)
+        .await
+        .unwrap();
+    create_fragmented_fts_index(&mut dataset, "body", true).await;
+    let tail =
+        arrow_array::record_batch!(("body", Utf8, ["adpa"]), ("title", Utf8, ["other"])).unwrap();
+    dataset.append(batch_reader(tail), None).await.unwrap();
+    create_fragmented_fts_index(&mut dataset, "title", true).await;
+
+    let mut previous = Vec::new();
+    for full in [false, true] {
+        if full {
+            dataset
+                .optimize_indices(&OptimizeOptions::default())
+                .await
+                .unwrap();
+        }
+        for terms in ["alpa beta", "beta alpa"] {
+            let query: FtsQuery = MatchQuery::new(terms.into())
+                .with_column(Some("body".into()))
+                .with_operator(Operator::And)
+                .with_fuzziness(Some(1))
+                .with_max_expansions(2)
+                .into();
+            let plan = compound_fts_plan(&dataset, query.clone(), 10).await;
+            assert_eq!(plan.contains("FlatMatchQuery"), !full, "{plan}");
+            let hits = compound_fts_results(&dataset, query.clone(), Some(10)).await;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].0, 0);
+            assert!(hits[0].1 > 0.0);
+            if previous.is_empty() {
+                previous = hits;
+            } else {
+                assert_scored_rows_close("fair_fuzzy_budget", &hits, &previous);
+            }
+            let title: FtsQuery = MatchQuery::new("target".into())
+                .with_column(Some("title".into()))
+                .into();
+            let nested: FtsQuery =
+                BooleanQuery::new([(Occur::Must, query), (Occur::Must, title)]).into();
+            let hits = compound_fts_results(&dataset, nested, Some(10)).await;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].0, 0);
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_multimatch_fields_have_independent_fuzzy_expansion_budgets() {
     let batch = arrow_array::record_batch!(
         ("title", Utf8, ["alpha", "nothing"]),
@@ -9691,6 +9750,37 @@ async fn test_optimize_append_json_btree_preserves_float_type() {
 
     assert_eq!(baseline.num_rows(), 1);
     assert_eq!(indexed.num_rows(), baseline.num_rows());
+}
+
+/// The typed JSONPath functions are evaluated, not routed to a JSON index, and agree
+/// with the unindexed scan.
+#[tokio::test]
+async fn test_json_extract_typed_filters_ignore_json_index() {
+    let dataset = json_btree_dataset(
+        vec![
+            r#"{"val": 1, "user": {"name": "a", "score": 1.5, "ok": true}}"#,
+            r#"{"val": 2, "user": {"name": "b", "score": 2.5, "ok": false}}"#,
+            r#"{"val": 3, "user": {"name": "c"}}"#,
+            r#"{"val": 4}"#,
+        ],
+        "val",
+    )
+    .await;
+
+    for (predicate, expected) in [
+        ("json_extract_int(json, '$.val') >= 3", 2),
+        ("json_extract_string(json, '$.user.name') = 'b'", 1),
+        ("json_extract_float(json, '$.user.score') > 2", 1),
+        ("json_extract_bool(json, '$.user.ok')", 1),
+        ("json_extract_string(json, '$.user.missing') IS NULL", 4),
+    ] {
+        let mut scan = dataset.scan();
+        scan.filter(predicate).unwrap();
+        let plan = scan.explain_plan(false).await.unwrap();
+        assert!(!plan.contains("ScalarIndexQuery"), "{predicate}: {plan}");
+        let batch = scan.try_into_batch().await.unwrap();
+        assert_eq!(batch.num_rows(), expected, "{predicate}");
+    }
 }
 
 /// A JSON-wrapped zonemap answers in row addresses, which differ from stable

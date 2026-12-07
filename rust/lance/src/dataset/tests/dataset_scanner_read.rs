@@ -37,6 +37,7 @@ use lance_file::reader::{FileReader, FileReaderOptions};
 use lance_file::version::LanceFileVersion;
 use lance_index::IndexType;
 use lance_index::scalar::inverted::query::MatchQuery;
+use lance_index::scalar::minhash_lsh::MinHashQuery;
 use lance_index::scalar::{FullTextSearchQuery, ScalarIndexParams};
 use lance_index::vector::ApproxMode;
 use lance_index::vector::hnsw::builder::HnswBuildParams;
@@ -545,7 +546,7 @@ async fn test_list_structure_omits_image_payload(
             .unwrap();
             for page in reader.metadata().column_infos[1].page_infos.iter() {
                 let page_layout = match &page.encoding {
-                    PageEncoding::Structural(layout) => layout.clone(),
+                    PageEncoding::Structural(layout) => layout.as_ref().clone(),
                     PageEncoding::Planar(layout) if layout.sparse().is_some() => {
                         actual_layouts.insert("sparse");
                         continue;
@@ -2122,6 +2123,17 @@ async fn test_scan_order_survives_parallelism(
         batch["foo"].as_primitive::<Int32Type>().values(),
         expected.as_slice()
     );
+    let prefix: Vec<_> = scan
+        .try_into_stream_with_output_limit(Some(2))
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        concat_batches(&batch.schema(), &prefix).unwrap(),
+        batch.slice(0, 2)
+    );
 }
 
 #[tokio::test]
@@ -2138,6 +2150,23 @@ async fn test_unordered_scan_keeps_parallelism() {
     let mut values = batch["foo"].as_primitive::<Int32Type>().values().to_vec();
     values.sort_unstable();
     assert_eq!(values, (0..12_288).map(|idx| idx * 2).collect::<Vec<_>>());
+
+    let prefix: Vec<_> = scan
+        .try_into_stream_with_output_limit(Some(2))
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let prefix = concat_batches(&batch.schema(), &prefix).unwrap();
+    assert_eq!(prefix.num_rows(), 2);
+    assert!(
+        prefix["foo"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .all(|v| values.binary_search(v).is_ok())
+    );
 }
 
 #[rstest]
@@ -3104,5 +3133,531 @@ async fn test_batch_readahead_bounds_decode_concurrency() {
         source
             .to_string()
             .contains("batch_readahead must be greater than 0")
+    );
+}
+
+#[rstest]
+#[case::derived_column("double_y > 10", vec![12])]
+#[case::inline_equivalent("y * 2 > 10", vec![12])]
+#[case::conjunction("y > 1 AND double_y > 10", vec![12])]
+#[case::disjunction("y > 100 OR double_y > 10", vec![12])]
+#[case::negation("NOT (double_y <= 10)", vec![12])]
+#[case::less_than("double_y < 5", vec![2])]
+#[case::scalar_function("abs(double_y) > 10", vec![12])]
+#[case::nested_function("abs(double_y) + 1 > 11", vec![12])]
+#[tokio::test]
+async fn test_filter_on_derived_projection_column(
+    #[case] predicate: &str,
+    #[case] expected: Vec<i32>,
+) {
+    let batch = arrow_array::record_batch!(("y", Int32, [1, 5, 6])).unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .project_with_transform(&[("double_y", "y * 2")])
+        .unwrap()
+        .filter(predicate)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        result["double_y"].as_primitive::<Int32Type>().values(),
+        expected.as_slice(),
+        "predicate: {predicate}"
+    );
+}
+
+#[tokio::test]
+async fn test_filter_on_derived_column_with_nulls_and_multiple_fragments() {
+    let batch =
+        arrow_array::record_batch!(("y", Int32, [Some(1), None, Some(5), Some(6), None, Some(7)]))
+            .unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .project_with_transform(&[("double_y", "y * 2")])
+        .unwrap()
+        .filter("double_y > 10")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    let expected = vec![12, 14];
+    assert_eq!(
+        result["double_y"].as_primitive::<Int32Type>().values(),
+        expected.as_slice()
+    );
+}
+
+#[tokio::test]
+async fn test_filter_on_complex_derived_expression() {
+    let batch =
+        arrow_array::record_batch!(("a", Int32, [1, 5, 6]), ("b", Int32, [10, 20, 30])).unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .project_with_transform(&[("total", "a + b"), ("magnitude", "abs(a - 10)")])
+        .unwrap()
+        .filter("total > 20 AND magnitude > 4")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    let expected = vec![25];
+    assert_eq!(
+        result["total"].as_primitive::<Int32Type>().values(),
+        expected.as_slice()
+    );
+}
+
+#[tokio::test]
+async fn test_filter_on_derived_column_with_limit() {
+    let batch = arrow_array::record_batch!(("y", Int32, [1, 5, 6, 7, 8])).unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .project_with_transform(&[("double_y", "y * 2")])
+        .unwrap()
+        .filter("double_y > 10")
+        .unwrap()
+        .limit(Some(2), None)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    let expected = vec![12, 14];
+    assert_eq!(
+        result["double_y"].as_primitive::<Int32Type>().values(),
+        expected.as_slice()
+    );
+}
+
+#[tokio::test]
+async fn test_filter_on_unknown_column_is_still_rejected() {
+    let batch = arrow_array::record_batch!(("y", Int32, [1, 5, 6])).unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let error = dataset
+        .scan()
+        .project_with_transform(&[("double_y", "y * 2")])
+        .unwrap()
+        .filter("missing_column > 10")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, lance_core::Error::InvalidInput { .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains("missing_column"), "{error}");
+}
+
+#[tokio::test]
+async fn test_filter_on_decimal_derived_alias() {
+    let prices = arrow_array::Decimal128Array::from(vec![Some(1055_i128), Some(2000_i128)])
+        .with_precision_and_scale(15, 2)
+        .unwrap();
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "price",
+        DataType::Decimal128(15, 2),
+        true,
+    )]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(prices)]).unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .project_with_transform(&[("p", "price")])
+        .unwrap()
+        .filter("p = 10.55")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    assert_eq!(result.num_rows(), 1);
+    assert_eq!(
+        result["p"]
+            .as_primitive::<arrow_array::types::Decimal128Type>()
+            .values(),
+        &[1055]
+    );
+}
+
+#[tokio::test]
+async fn test_derived_column_filter_on_wide_schema() {
+    let columns: Vec<(String, ArrayRef)> = (0..64)
+        .map(|i| {
+            (
+                format!("c{i}"),
+                Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef,
+            )
+        })
+        .collect();
+    let batch = RecordBatch::try_from_iter(columns).unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let full_scan = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(full_scan.num_columns(), 64);
+
+    let without_filter = dataset
+        .scan()
+        .project_with_transform(&[("double_c0", "c0 * 2")])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        without_filter["double_c0"]
+            .as_primitive::<Int32Type>()
+            .values(),
+        &[2, 4, 6]
+    );
+
+    let with_filter = dataset
+        .scan()
+        .project_with_transform(&[("double_c0", "c0 * 2")])
+        .unwrap()
+        .filter("double_c0 > 4")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        with_filter["double_c0"]
+            .as_primitive::<Int32Type>()
+            .values(),
+        &[6]
+    );
+}
+
+#[rstest]
+#[case::greater_than("_rowoffset > 2", vec![40, 50])]
+#[case::less_than("_rowoffset < 2", vec![10, 20])]
+#[case::not_equal("_rowoffset <> 2", vec![10, 20, 40, 50])]
+#[case::not_in("_rowoffset NOT IN (0, 1, 2)", vec![40, 50])]
+#[case::conjunction("x > 20 AND _rowoffset > 2", vec![40, 50])]
+#[case::disjunction("x < 20 OR _rowoffset > 3", vec![10, 50])]
+#[case::negation("NOT (_rowoffset <= 2)", vec![40, 50])]
+#[case::in_list_unchanged("_rowoffset IN (1, 3)", vec![20, 40])]
+#[case::in_list_with_conjunction("x > 20 AND _rowoffset IN (1, 3)", vec![40])]
+#[case::mixed_with_takeable_conjunct("_rowoffset IN (1, 3) AND _rowoffset > 2", vec![40])]
+#[case::mixed_two_rowoffset_predicates("_rowoffset > 2 AND _rowoffset IN (3, 4)", vec![40, 50])]
+#[tokio::test]
+async fn test_filter_on_row_offset(#[case] predicate: &str, #[case] expected: Vec<i32>) {
+    let batch = arrow_array::record_batch!(("x", Int32, [10, 20, 30, 40, 50])).unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .filter(predicate)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        result["x"].as_primitive::<Int32Type>().values(),
+        expected.as_slice(),
+        "predicate: {predicate}"
+    );
+}
+
+#[tokio::test]
+async fn test_row_offset_filter_keeps_global_numbering() {
+    let batch = arrow_array::record_batch!(("x", Int32, [10, 20, 30, 40, 50])).unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .filter("x > 20 AND _rowoffset > 2")
+        .unwrap()
+        .project_with_transform(&[("o", "_rowoffset")])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    assert_eq!(result["o"].as_primitive::<UInt64Type>().values(), &[3, 4]);
+}
+
+#[tokio::test]
+async fn test_row_offset_filter_with_limit_and_offset() {
+    let batch = arrow_array::record_batch!(("x", Int32, [10, 20, 30, 40, 50])).unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .filter("_rowoffset > 1")
+        .unwrap()
+        .limit(Some(2), Some(1))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    assert_eq!(result["x"].as_primitive::<Int32Type>().values(), &[40, 50]);
+}
+
+#[tokio::test]
+async fn test_row_offset_filter_with_deletions() {
+    let batch = arrow_array::record_batch!(("x", Int32, [10, 20, 30, 40, 50, 60])).unwrap();
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset.delete("x = 20").await.unwrap();
+
+    let result = dataset
+        .scan()
+        .filter("_rowoffset > 2")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    assert_eq!(result["x"].as_primitive::<Int32Type>().values(), &[50, 60]);
+}
+
+#[tokio::test]
+async fn test_row_offset_filter_precedes_ordered_limit() {
+    let batch = arrow_array::record_batch!(("x", Int32, [10, 20, 30, 40, 50])).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["x"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+
+    let mut scan = dataset.scan();
+    scan.filter("x >= 10 AND _rowoffset > 2")
+        .unwrap()
+        .order_by(Some(vec![ColumnOrdering::asc_nulls_last("x".into())]))
+        .unwrap()
+        .limit(Some(2), None)
+        .unwrap();
+
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert!(!plan.contains("OrderedIndexScan"), "{plan}");
+
+    let result = scan.try_into_batch().await.unwrap();
+    assert_eq!(result["x"].as_primitive::<Int32Type>().values(), &[40, 50]);
+}
+
+#[tokio::test]
+async fn test_row_offset_filter_rejects_vector_search() {
+    let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+        (0..5).map(|i| Some([Some(i as f32), Some(0.0)])),
+        2,
+    );
+    let batch = RecordBatch::try_from_iter(vec![
+        (
+            "x",
+            Arc::new(Int32Array::from(vec![10, 20, 30, 40, 50])) as ArrayRef,
+        ),
+        ("vec", Arc::new(vectors) as ArrayRef),
+    ])
+    .unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let mut scan = dataset.scan();
+    scan.nearest("vec", &Float32Array::from(vec![0.0, 0.0]), 2)
+        .unwrap()
+        .use_index(false)
+        .prefilter(true)
+        .filter("_rowoffset > 2")
+        .unwrap();
+
+    let error = scan.create_plan().await.unwrap_err();
+    assert!(
+        error.to_string().contains("cannot be combined with vector"),
+        "{error}"
+    );
+}
+
+#[rstest]
+#[case::full_text("full_text")]
+#[case::minhash("minhash")]
+#[tokio::test]
+async fn test_row_offset_filter_rejects_ranked_search(#[case] kind: &str) {
+    let mut fixture = TestVectorDataset::new(LanceFileVersion::Stable, false)
+        .await
+        .unwrap();
+    fixture.make_fts_index().await.unwrap();
+
+    let mut scan = fixture.dataset.scan();
+    scan.filter("_rowoffset > 2")
+        .unwrap()
+        .limit(Some(2), None)
+        .unwrap();
+    match kind {
+        "full_text" => {
+            scan.full_text_search(FullTextSearchQuery::new("s-1".into()))
+                .unwrap();
+        }
+        "minhash" => {
+            scan.minhash_search(MinHashQuery::new("s-1", "s")).unwrap();
+        }
+        _ => unreachable!(),
+    }
+
+    let error = scan.create_plan().await.unwrap_err();
+    assert!(
+        error.to_string().contains("cannot be combined with"),
+        "{error}"
+    );
+}
+
+#[rstest]
+#[case::limit("_rowoffset > 2", Some(2), None, false, vec![40, 50])]
+#[case::limit_and_offset("_rowoffset > 1", Some(2), Some(1), false, vec![40, 50])]
+#[case::mixed_predicate("x > 20 AND _rowoffset > 2", Some(1), None, false, vec![40])]
+#[case::offset_only("_rowoffset > 2", Some(1), Some(1), false, vec![50])]
+#[case::multi_fragment("_rowoffset > 2", Some(2), None, true, vec![40, 50])]
+#[tokio::test]
+async fn test_row_offset_filter_applies_limit_after_filter(
+    #[case] predicate: &str,
+    #[case] limit: Option<i64>,
+    #[case] offset: Option<i64>,
+    #[case] multi_fragment: bool,
+    #[case] expected: Vec<i32>,
+) {
+    let batch = arrow_array::record_batch!(("x", Int32, [10, 20, 30, 40, 50])).unwrap();
+    let params = multi_fragment.then(|| WriteParams {
+        max_rows_per_file: 2,
+        ..Default::default()
+    });
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        params,
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .filter(predicate)
+        .unwrap()
+        .limit(limit, offset)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        result["x"].as_primitive::<Int32Type>().values(),
+        expected.as_slice(),
+        "predicate: {predicate}, limit: {limit:?}, offset: {offset:?}"
     );
 }

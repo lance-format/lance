@@ -2326,10 +2326,18 @@ async fn test_reserved_field_index_does_not_break_queries_or_maintenance(#[case]
         [READABLE_INDEX]
     );
 
+    let covered_fragments = dataset.manifest.fragments.clone();
     dataset
-        .append(reader(), Some(WriteParams::default()))
+        .append(
+            reader(),
+            Some(WriteParams {
+                max_rows_per_file: 5,
+                ..Default::default()
+            }),
+        )
         .await
         .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 4);
     assert_eq!(manifest_index(&dataset, "rowid_idx").await, reserved);
     dataset
         .optimize_indices(&OptimizeOptions::default())
@@ -2340,10 +2348,18 @@ async fn test_reserved_field_index_does_not_break_queries_or_maintenance(#[case]
     let metrics = compact_files(&mut dataset, CompactionOptions::default(), None)
         .await
         .unwrap();
-    assert!(metrics.fragments_removed > 0);
-    let after = manifest_index(&dataset, "rowid_idx").await;
-    assert_eq!(after.uuid, reserved.uuid);
-    assert_eq!(after.fields, reserved.fields);
+    assert_eq!(metrics.fragments_removed, 2);
+    assert_eq!(metrics.fragments_added, 1);
+    assert_eq!(manifest_index(&dataset, "rowid_idx").await, reserved);
+    for fragment in covered_fragments.iter() {
+        assert_eq!(
+            dataset
+                .get_fragment(fragment.id as usize)
+                .unwrap()
+                .metadata(),
+            fragment
+        );
+    }
     assert_eq!(dataset.count_rows(None).await.unwrap(), 20);
     assert_eq!(
         dataset
@@ -2893,20 +2909,14 @@ async fn test_a_detached_commit_does_not_erase_an_unsupported_index() {
     assert_eq!(detached.count_rows(None).await.unwrap(), 20);
 }
 
-/// Compaction bins fragments so that no rewrite group splits an index's
-/// coverage, and `recalculate_fragment_bitmap` rejects the plan if one does.
-/// Both sides therefore have to count the same indices: planning from the
-/// filtered view while the commit carries the complete one makes compaction
-/// fail outright on a dataset holding an index from a newer build.
+/// Stable row IDs do not protect an unreadable index that stores row addresses.
+/// Keep its covered fragments and metadata intact while compacting uncovered ones.
 #[tokio::test]
-async fn test_compaction_survives_an_unsupported_index() {
+async fn test_stable_row_id_compaction_preserves_unsupported_inverted_index_coverage() {
     let test_dir = tempfile::tempdir().unwrap();
     let test_uri = test_dir.path().to_str().unwrap();
 
-    // A text column alongside `two_column_reader`'s numeric ones: the only
-    // remaining row-id-domain scalar index type (Inverted) requires text;
-    // the others moved to row-address domain and no longer exercise this
-    // test.
+    // Inverted stores physical row addresses even on a stable-row-ID dataset.
     fn three_column_reader() -> impl arrow_array::RecordBatchReader + Send + 'static {
         lance_datagen::gen_batch()
             .col("id", array::step::<Int32Type>())
@@ -2925,10 +2935,6 @@ async fn test_compaction_survives_an_unsupported_index() {
         .unwrap();
     assert_eq!(dataset.get_fragments().len(), 2);
 
-    // Row-id-domain: its coverage is recalculated (not dropped) across a
-    // rewrite under stable row ids, which is exactly the property this test
-    // checks. The other scalar index types moved to row-address domain and
-    // no longer exercise it.
     let inverted_params = ScalarIndexParams::for_builtin(BuiltinIndexType::Inverted);
     dataset
         .create_index_builder(&["text"], IndexType::Inverted, &inverted_params)
@@ -2937,9 +2943,9 @@ async fn test_compaction_survives_an_unsupported_index() {
         .await
         .unwrap();
     hide_index_from_this_build(&mut dataset, "id_idx").await;
+    let covered_fragments = dataset.manifest.fragments.clone();
 
-    // A fragment the index does not cover, so a bin holding it together with
-    // the covered ones would split the index's coverage.
+    // Two uncovered fragments can still coalesce without remapping the index.
     let mut dataset = Dataset::write(
         three_column_reader(),
         test_uri,
@@ -2950,29 +2956,27 @@ async fn test_compaction_survives_an_unsupported_index() {
     )
     .await
     .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 4);
     let before = manifest_index(&dataset, "id_idx").await;
 
     let metrics = compact_files(&mut dataset, CompactionOptions::default(), None)
         .await
         .unwrap();
 
-    // Without a real rewrite the assertions below hold vacuously: an empty
-    // plan commits nothing and re-reads the manifest it started from.
-    assert_eq!(metrics.fragments_removed, 4);
-    assert_eq!(dataset.get_fragments().len(), 2);
-
-    let after = manifest_index(&dataset, "id_idx").await;
-    assert_eq!(after.uuid, before.uuid);
-    assert_eq!(after.index_version, before.index_version);
-    let live = dataset
-        .get_fragments()
-        .iter()
-        .map(|f| f.id() as u32)
-        .collect::<RoaringBitmap>();
-    assert!(
-        !after.fragment_bitmap.unwrap().is_disjoint(&live),
-        "the surviving index covers only fragments the rewrite deleted"
-    );
+    assert_eq!(metrics.fragments_removed, 2);
+    assert_eq!(metrics.fragments_added, 1);
+    assert_eq!(dataset.get_fragments().len(), 3);
+    assert_eq!(manifest_index(&dataset, "id_idx").await, before);
+    for fragment in covered_fragments.iter() {
+        assert_eq!(
+            dataset
+                .get_fragment(fragment.id as usize)
+                .unwrap()
+                .metadata(),
+            fragment
+        );
+    }
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 20);
 }
 
 /// Without stable row ids a rewrite moves every row address, so each index
@@ -2982,8 +2986,8 @@ async fn test_compaction_survives_an_unsupported_index() {
 /// longer exist. Those fragments are held back from the plan instead; the
 /// rest of the table still compacts.
 ///
-/// The stable-row-id case is the test above: there the fragment-reuse index
-/// repairs the coverage afterwards, so nothing has to be held back.
+/// The stable-row-ID case above needs the same protection for unreadable
+/// indices that may store physical row addresses.
 #[rstest]
 #[case::newer_version(UnreadableIndexKind::NewerVersion)]
 #[case::unknown_type(UnreadableIndexKind::UnknownType)]

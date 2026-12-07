@@ -204,6 +204,7 @@ struct ScopedFragmentRead {
     read_projection: Arc<Projection>,
     schemas: Arc<FragmentReadSchemas>,
     with_deleted_rows: bool,
+    ignore_deletions: bool,
     fragment_id_column: Option<FragmentIdColumn>,
     batch_size: u32,
     file_reader_options: Option<FileReaderOptions>,
@@ -218,6 +219,7 @@ struct ScopedFragmentRead {
 impl ScopedFragmentRead {
     fn frag_read_config(&self) -> FragReadConfig {
         let mut config = FragReadConfig::default()
+            .with_ignore_deletions(self.ignore_deletions)
             .with_row_id(self.with_deleted_rows || self.read_projection.with_row_id)
             .with_row_address(self.read_projection.with_row_addr)
             .with_row_last_updated_at_version(self.read_projection.with_row_last_updated_at_version)
@@ -1123,6 +1125,7 @@ impl FilteredReadStream {
         };
 
         Ok(FilteredReadInternalPlan {
+            ranges_exclude_deletions: options.fragments.is_none() && !options.with_deleted_rows,
             rows: fragments_to_read,
             filters,
             scan_range_after_filter,
@@ -1219,6 +1222,8 @@ impl FilteredReadStream {
                     })
                     .clone();
 
+                // Coalescing can widen the physical ranges across deleted rows.
+                let ignore_deletions = plan.ranges_exclude_deletions && selected_offsets.is_none();
                 scoped_fragments.push(ScopedFragmentRead {
                     fragment: Arc::new(FileFragment::from_table(
                         dataset.clone(),
@@ -1230,6 +1235,7 @@ impl FilteredReadStream {
                     read_projection,
                     schemas,
                     with_deleted_rows: options.with_deleted_rows,
+                    ignore_deletions,
                     fragment_id_column: options.fragment_id_column.clone(),
                     batch_size: default_batch_size,
                     file_reader_options: options.file_reader_options.clone(),
@@ -2723,6 +2729,9 @@ pub struct FilteredReadPlan {
 /// This avoids expensive range↔bitmap conversion
 #[derive(Clone, Debug)]
 struct FilteredReadInternalPlan {
+    /// Only internal scans over manifest descriptors guarantee live physical ranges.
+    /// Imported and row-stream plans must keep the reader's deletion check.
+    ranges_exclude_deletions: bool,
     /// Fragment ID to ranges to read (BTreeMap for deterministic order with scan_range_after_filter)
     rows: BTreeMap<u32, Vec<Range<u64>>>,
     /// Filter to apply per fragment (fragments not here don't need filtering)
@@ -3149,6 +3158,7 @@ impl FilteredReadExec {
             }
         }
         let internal_plan = FilteredReadInternalPlan {
+            ranges_exclude_deletions: false,
             rows,
             filters: plan.filters,
             scan_range_after_filter: plan.scan_range_after_filter,
@@ -3207,47 +3217,31 @@ impl FilteredReadExec {
                 let only_indexed_fragments = options.only_indexed_fragments;
                 let frag_futs = fragments
                     .iter()
-                    .map(|fragment| {
-                        let dataset = dataset.clone();
-                        let evaluated_index = evaluated_index.clone();
-                        let table = table.clone();
-                        let fragment = fragment.clone();
-                        async move {
-                            let metadata_load = if needs_fragment_offsets {
-                                FragmentMetadataLoad::Load
-                            } else if let Some(index) = &evaluated_index {
-                                index.fragment_metadata_load(&fragment, only_indexed_fragments)
-                            } else if only_indexed_fragments {
-                                FragmentMetadataLoad::Skip
-                            } else {
-                                FragmentMetadataLoad::Load
-                            };
-                            match metadata_load {
-                                FragmentMetadataLoad::Skip => Ok::<_, Error>(None),
-                                FragmentMetadataLoad::Load => Ok(Some(
-                                    // The scan-mask path is address-domain and never
-                                    // needs a `RowIdSequence` (see
-                                    // `LoadedFragment::row_id_sequence`).
-                                    FilteredReadStream::load_fragment(
-                                        dataset,
-                                        table,
-                                        fragment,
-                                        with_deleted_rows,
-                                        false,
-                                    )
-                                    .await?,
-                                )),
+                    .filter(|fragment| {
+                        needs_fragment_offsets
+                            || match &evaluated_index {
+                                Some(index) => matches!(
+                                    index.fragment_metadata_load(fragment, only_indexed_fragments),
+                                    FragmentMetadataLoad::Load
+                                ),
+                                None => !only_indexed_fragments,
                             }
-                        }
+                    })
+                    .map(|fragment| {
+                        // Scan masks contain physical addresses and never need a row-ID sequence.
+                        FilteredReadStream::load_fragment(
+                            dataset.clone(),
+                            table.clone(),
+                            fragment.clone(),
+                            with_deleted_rows,
+                            false,
+                        )
                     })
                     .collect::<Vec<_>>();
                 let loaded_fragments = futures::stream::iter(frag_futs)
                     .buffered(io_parallelism)
-                    .try_collect::<Vec<Option<_>>>()
-                    .await?
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>();
+                    .try_collect::<Vec<_>>()
+                    .await?;
 
                 // Plan the scan; the metadata loaded here drops when planning
                 // finishes — stream construction rebuilds I/O-free handles
@@ -3632,6 +3626,7 @@ impl RowStreamRead {
         }
         Ok((
             FilteredReadInternalPlan {
+                ranges_exclude_deletions: false,
                 rows,
                 filters: HashMap::new(),
                 scan_range_after_filter: None,
@@ -3808,6 +3803,7 @@ impl RowStreamRead {
         else {
             // Every key is null
             return Ok(FilteredReadInternalPlan {
+                ranges_exclude_deletions: false,
                 rows,
                 filters: HashMap::new(),
                 scan_range_after_filter: None,
@@ -3852,6 +3848,7 @@ impl RowStreamRead {
             }
         }
         Ok(FilteredReadInternalPlan {
+            ranges_exclude_deletions: false,
             rows,
             filters: HashMap::new(),
             scan_range_after_filter: None,
@@ -6510,41 +6507,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_trim_ranges() {
-        let ranges = vec![0..10, 15..25, 30..40];
-
-        assert_eq!(
-            FilteredReadStream::trim_ranges(ranges.clone(), 0..25, &(0..10)),
-            vec![0..10]
-        );
-
-        assert_eq!(
-            FilteredReadStream::trim_ranges(ranges.clone(), 0..25, &(10..15)),
-            vec![15..20]
-        );
-
-        assert_eq!(
-            FilteredReadStream::trim_ranges(ranges.clone(), 0..25, &(15..20)),
-            vec![20..25]
-        );
-
-        assert_eq!(
-            FilteredReadStream::trim_ranges(ranges, 0..25, &(15..25)),
-            vec![20..25, 30..35]
-        );
-    }
-
-    #[test]
-    fn test_full_frag_range() {
-        let dv = Arc::new(DeletionVector::Set(HashSet::from_iter([
-            13, 52, 51, 51, 17,
-        ])));
-        let ranges = FilteredReadStream::full_frag_range(53, &Some(dv));
-        let expected = vec![0..13, 14..17, 18..51];
-        assert_eq!(ranges, expected);
-    }
-
     #[rstest]
     #[case::single_outlier(8192, 1, 0, 1)]
     #[case::mixed(8160, 1, 0, 32)]
@@ -8199,6 +8161,7 @@ mod tests {
             let mut rows = BTreeMap::new();
             rows.insert(2u32, vec![0u64..5]);
             let plan = FilteredReadInternalPlan {
+                ranges_exclude_deletions: false,
                 rows,
                 filters: HashMap::new(),
                 scan_range_after_filter: None,
@@ -8254,6 +8217,7 @@ mod tests {
                 .map(|frag| (frag.id as u32, vec![0u64..10]))
                 .collect::<BTreeMap<_, _>>();
             let plan = FilteredReadInternalPlan {
+                ranges_exclude_deletions: false,
                 rows,
                 filters: HashMap::new(),
                 scan_range_after_filter: None,
@@ -9707,5 +9671,6 @@ mod tests {
         });
     }
 
+    mod deletion_scan;
     mod open_cache;
 }

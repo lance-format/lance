@@ -3,13 +3,14 @@
 
 use crate::fragment::generate_random_filename;
 use crate::{Table, WriteParams, WriteSeedHook};
+use bytes::Bytes;
 use lance_core::{Error, Result, datatypes::Schema};
 use lance_encoding::decoder::{ColumnInfo, PageInfo as DecPageInfo};
 use lance_file::reader::FileReader as LFReader;
 use lance_file::version::ConcreteFileVersion;
 use lance_file::versions as file_versions;
 use lance_file::writer::{FileWriter, FileWriterOptions};
-use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::scheduler::{FileScheduler, ScanScheduler, SchedulerConfig};
 use lance_table::format::index_seed::SEED_META_KEY_PREFIX;
 use lance_table::format::{DataFile, Fragment};
 use prost::Message;
@@ -19,6 +20,35 @@ pub(super) mod seed_carry;
 use seed_carry::{OutputSeed, OutputSeedAccumulator};
 use std::ops::Range;
 use std::sync::Arc;
+
+async fn read_page_batch(scheduler: &FileScheduler, ranges: Vec<Range<u64>>) -> Result<Vec<Bytes>> {
+    if ranges.is_empty() {
+        return Ok(Vec::new());
+    }
+    if ranges.is_sorted_by_key(|range| range.start) {
+        return scheduler.submit_request(ranges, 0).await;
+    }
+
+    // Page buffers are listed by encoding role. A tail buffer can sit after
+    // its data buffer, so submit by file offset and restore the page order.
+    let expected = ranges.len();
+    let mut order = (0..expected).collect::<Vec<_>>();
+    order.sort_unstable_by_key(|&index| (ranges[index].start, index));
+    let requests = order.iter().map(|&index| ranges[index].clone()).collect();
+    let buffers = scheduler.submit_request(requests, 0).await?;
+    if buffers.len() != expected {
+        return Err(Error::io(format!(
+            "binary copy: input at '{}' returned {} page buffers, expected {expected}",
+            scheduler.reader().path(),
+            buffers.len(),
+        )));
+    }
+    let mut restored = vec![Bytes::new(); expected];
+    for (index, buffer) in order.into_iter().zip(buffers) {
+        restored[index] = buffer;
+    }
+    Ok(restored)
+}
 
 async fn init_writer_if_necessary(
     dataset: &Table,
@@ -179,6 +209,12 @@ pub async fn rewrite_files_binary_copy(
         Some(hook) => hook.index_rows_per_zone(dataset).await?,
         None => Default::default(),
     };
+    let unindexed_rows_per_zone =
+        lance_table::feature_flags::ZoneWriteSeedsConfig::from_config(&dataset.manifest.config)
+            .map_or(
+                lance_table::format::index_seed::ROWS_PER_ZONE_DEFAULT,
+                |config| config.rows_per_zone,
+            );
 
     // Visit each fragment and all of its data files (a fragment may contain multiple files)
     for frag in fragments.iter() {
@@ -276,13 +312,9 @@ pub async fn rewrite_files_binary_copy(
                         page_index += 1;
                     }
 
-                    let bytes_vec = if batch_ranges.is_empty() {
-                        Vec::new()
-                    } else {
-                        // read many buffers at once
-                        file_scheduler.submit_request(batch_ranges, 0).await?
-                    };
-                    let mut bytes_iter = bytes_vec.into_iter();
+                    let mut bytes_iter = read_page_batch(&file_scheduler, batch_ranges)
+                        .await?
+                        .into_iter();
 
                     for (local_idx, buffer_count) in batch_counts.iter().enumerate() {
                         // Reconstruct the absolute page index within the source column:
@@ -390,7 +422,7 @@ pub async fn rewrite_files_binary_copy(
             total_rows_in_current += file_meta.num_rows;
             if total_rows_in_current >= max_rows_per_file {
                 let output_seeds = if carry_v1_seeds {
-                    seed_acc.finish(&schema, &index_rows_per_zone)?
+                    seed_acc.finish(&schema, &index_rows_per_zone, unindexed_rows_per_zone)?
                 } else {
                     seed_acc.clear();
                     Vec::new()
@@ -428,7 +460,7 @@ pub async fn rewrite_files_binary_copy(
         init_writer_if_necessary(dataset, version, &mut current_writer, &mut current_filename)
             .await?;
         let output_seeds = if carry_v1_seeds {
-            seed_acc.finish(&schema, &index_rows_per_zone)?
+            seed_acc.finish(&schema, &index_rows_per_zone, unindexed_rows_per_zone)?
         } else {
             seed_acc.clear();
             Vec::new()

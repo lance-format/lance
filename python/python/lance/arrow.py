@@ -15,8 +15,8 @@ from ._arrow.bf16 import (  # noqa: F401
     BFloat16,
     BFloat16Array,
     BFloat16Type,
-    PandasBFloat16Array,
 )
+from .dependencies import _PANDAS_AVAILABLE
 from .dependencies import numpy as np
 from .lance import bfloat16_array
 
@@ -24,7 +24,6 @@ __all__ = [
     "BFloat16",
     "BFloat16Array",
     "BFloat16Type",
-    "PandasBFloat16Array",
     "bfloat16_array",
     "cast",
     "EncodedImageType",
@@ -34,6 +33,13 @@ __all__ = [
     "ImageURIArray",
     "ImageURIType",
 ]
+
+# pandas is optional, so its bf16 extension array joins the namespace and __all__
+# only when it is installed.
+if _PANDAS_AVAILABLE:
+    from ._arrow.bf16 import PandasBFloat16Array  # noqa: F401
+
+    __all__.append("PandasBFloat16Array")
 
 
 def _is_pyarrow_string_type(t: pa.DataType) -> bool:

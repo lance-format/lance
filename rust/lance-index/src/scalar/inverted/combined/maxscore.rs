@@ -3,13 +3,13 @@
 
 //! Term-at-a-time MAXSCORE for `combined_fields`.
 
+use super::super::query::{CombinedFieldsScoring, Operator};
+use lance_core::Result;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use super::super::scorer::{BM25_DOC_WEIGHT_UPPER_BOUND, CombinedFieldsBM25Scorer};
-use super::super::wand::{
-    CompetitiveFloorMode, score_sum_cannot_compete, score_sum_upper_bound_factor,
-};
+use super::super::wand::{score_sum_upper_bound, score_sum_upper_bound_factor};
 use super::cursor::MaterializedTerm;
 use super::search::RankedDoc;
 
@@ -61,9 +61,10 @@ pub(super) fn combined_maxscore(
     cursors: &mut [MaterializedTerm],
     dl_prime: impl Fn(u64) -> f32,
     limit: usize,
-    require_all_terms: bool,
+    scoring: CombinedFieldsScoring,
     scorer: &CombinedFieldsBM25Scorer,
-) -> (BinaryHeap<Reverse<RankedDoc>>, MaxscoreStats) {
+) -> Result<(BinaryHeap<Reverse<RankedDoc>>, MaxscoreStats)> {
+    let require_all_terms = scoring.operator == Operator::And;
     let num_terms = cursors.len();
     // Index tiebreak keeps the essential split deterministic.
     let mut order: Vec<usize> = (0..num_terms).collect();
@@ -76,43 +77,80 @@ pub(super) fn combined_maxscore(
     });
 
     let bound_factor = score_sum_upper_bound_factor(num_terms);
+    // Round the raw ceiling outwards before applying the final score multiplier.
+    let upper_bound = |partial, remaining| {
+        score_sum_upper_bound(partial, remaining, bound_factor) * scoring.boost
+    };
 
     let mut top: BinaryHeap<Reverse<RankedDoc>> = BinaryHeap::new();
     let mut stats = MaxscoreStats::default();
     // The k-th score; pruning is armed only once the heap is full.
     let mut threshold = f32::NEG_INFINITY;
+    let mut nonessential_upper_bound = 0.0f64;
+    let mut split = 0usize;
+    let mut split_dirty = false;
     // Per-term contributions, fully overwritten for every scored candidate.
     let mut contrib = vec![0.0f32; num_terms];
 
     loop {
-        // Recomputed every step because `threshold` only rises.
-        let mut nonessential_upper_bound = 0.0f64;
-        let mut split = 0;
-        if top.len() >= limit {
+        if split_dirty {
+            // `threshold` only rises, so `split` only moves forward.
             while split < num_terms {
                 let bound = f64::from(cursors[order[split]].upper_bound());
-                if !score_sum_cannot_compete(
-                    0.0,
-                    nonessential_upper_bound + bound,
-                    threshold,
-                    bound_factor,
-                    CompetitiveFloorMode::Exclusive,
-                ) {
+                if upper_bound(0.0, nonessential_upper_bound + bound) > threshold {
                     break;
                 }
                 nonessential_upper_bound += bound;
                 split += 1;
             }
+            split_dirty = false;
         }
 
         // Docs matching only non-essential terms are never discovered: their
         // score cannot beat `threshold`.
-        let Some(doc) = order[split..]
-            .iter()
-            .filter_map(|&term| cursors[term].head())
-            .min()
-        else {
-            break;
+        let doc = if require_all_terms {
+            // Conjunction fast path: gallop essential cursors directly to the
+            // maximum head instead of stopping on docs missing an essential term.
+            // Pruning can exhaust the entire suffix once the heap fills.
+            let Some(mut target) = order.get(split).and_then(|&term| cursors[term].head()) else {
+                break;
+            };
+            let mut aligned = true;
+            loop {
+                let mut advanced = false;
+                for &term in &order[split..] {
+                    if cursors[term].head().is_some_and(|h| h < target) {
+                        cursors[term].advance(target);
+                    }
+                    match cursors[term].head() {
+                        Some(h) if h > target => {
+                            target = h;
+                            advanced = true;
+                        }
+                        Some(_) => {}
+                        None => {
+                            aligned = false;
+                            break;
+                        }
+                    }
+                }
+                if !aligned || !advanced {
+                    break;
+                }
+            }
+            if !aligned {
+                break;
+            }
+            target
+        } else {
+            let Some(doc) = order[split..]
+                .iter()
+                .filter_map(|&term| cursors[term].head())
+                .min()
+            else {
+                break;
+            };
+            doc
         };
         stats.discovered += 1;
 
@@ -134,14 +172,7 @@ pub(super) fn combined_maxscore(
         if require_all_terms && missing_term {
             continue;
         }
-        if top.len() >= limit
-            && score_sum_cannot_compete(
-                essential_score,
-                nonessential_upper_bound,
-                threshold,
-                bound_factor,
-                CompetitiveFloorMode::Exclusive,
-            )
+        if top.len() >= limit && upper_bound(essential_score, nonessential_upper_bound) <= threshold
         {
             stats.pruned += 1;
             continue;
@@ -157,21 +188,26 @@ pub(super) fn combined_maxscore(
         }
         stats.scored += 1;
 
-        let score: f32 = contrib.iter().sum();
+        let score = scoring.scale_score(contrib.iter().sum())?;
         // Strict `<`: a tie never displaces an incumbent, matching the prune.
         if top.len() < limit {
             top.push(Reverse(RankedDoc::new(doc, score)));
             if top.len() == limit {
                 threshold = top.peek().expect("heap is full").0.score.0;
+                split_dirty = true;
             }
         } else if top.peek().is_some_and(|worst| worst.0.score.0 < score) {
             top.pop();
             top.push(Reverse(RankedDoc::new(doc, score)));
-            threshold = top.peek().expect("heap is full").0.score.0;
+            let new_threshold = top.peek().expect("heap is full").0.score.0;
+            if new_threshold > threshold {
+                threshold = new_threshold;
+                split_dirty = true;
+            }
         }
     }
 
-    (top, stats)
+    Ok((top, stats))
 }
 
 #[cfg(test)]
@@ -217,7 +253,9 @@ mod tests {
         let build = || [term(5.0, &tied)];
 
         for limit in [1usize, 3, 5] {
-            let (top, stats) = combined_maxscore(&mut build(), dl_of, limit, false, &scorer);
+            let (top, stats) =
+                combined_maxscore(&mut build(), dl_of, limit, Operator::Or.into(), &scorer)
+                    .unwrap();
             let hits: Vec<u64> = top
                 .into_sorted_vec()
                 .into_iter()
@@ -256,6 +294,27 @@ mod tests {
             // AND keeps only docs that have both terms: rows 1, 3, 17.
             assert!(actual.len() <= 3);
         }
+    }
+
+    #[test]
+    fn test_combined_maxscore_and_zero_boost_keeps_lowest_matching_row_ids() {
+        let scorer = test_scorer();
+        let mut cursors = [
+            term(1.0, &[(0, 1.0), (2, 1.0), (4, 1.0), (6, 8.0)]),
+            term(2.0, &[(1, 1.0), (2, 1.0), (4, 1.0), (6, 8.0)]),
+        ];
+        let scoring = CombinedFieldsScoring {
+            operator: Operator::And,
+            boost: 0.0,
+        };
+        let (top, _) = combined_maxscore(&mut cursors, dl_of, 2, scoring, &scorer).unwrap();
+        let hits: Vec<_> = top
+            .into_sorted_vec()
+            .into_iter()
+            .map(|Reverse(doc)| (doc.row_id.0, doc.score.0.to_bits()))
+            .collect();
+        let zero_score = 0.0_f32.to_bits();
+        assert_eq!(hits, [(2, zero_score), (4, zero_score)]);
     }
 
     #[test]
