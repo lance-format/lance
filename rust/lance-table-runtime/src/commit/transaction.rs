@@ -85,27 +85,27 @@ pub(super) async fn build_config_for_attempt(
     Ok(config)
 }
 
-/// Applies `staged` as submitted to `read`, the version it read, to judge a
+/// Applies `submitted` to `read`, the version it read, to judge a
 /// rejection at a later version with [`classify_failed_apply`]. The outer
 /// error is a failure to prepare or build the replay at all.
 async fn replay_at_read_version(
     read: &Table,
-    staged: &Transaction,
+    submitted: &Transaction,
     build_config: &ManifestBuildConfig,
     transaction_file: &str,
     read_version_state: Option<lance_table::transaction::ReadVersionState<'_>>,
     hooks: CommitHooks<'_>,
 ) -> Result<std::result::Result<(), ApplyError>> {
-    let build_config = build_config_for_attempt(read, staged, build_config, hooks).await?;
+    let build_config = build_config_for_attempt(read, submitted, build_config, hooks).await?;
     let prepared = prepare_attempt(
         read,
-        staged,
+        submitted,
         &build_config,
         FragReuseUpdate::None,
         hooks.index,
     )
     .await?;
-    let replayed = staged.build_manifest_prepared_or_apply_error(
+    let replayed = submitted.build_manifest_prepared_or_apply_error(
         Some(read.manifest.as_ref()),
         prepared,
         transaction_file,
