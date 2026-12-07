@@ -1495,29 +1495,20 @@ pub async fn cross_column_compound_search(
 
     let prepared_leaves = Arc::new(prepared_leaves);
     let leaves_by_column = Arc::new(leaves_by_column);
-    let descriptors = columns
-        .iter()
-        .enumerate()
-        .flat_map(|(column_ordinal, (_, indices))| {
-            let mask = mask.clone();
-            indices
-                .iter()
-                .enumerate()
-                .flat_map(move |(segment_ordinal, index)| {
-                    let mask = index.restrict_mask(mask.clone());
-                    index
-                        .partitions
-                        .iter()
-                        .cloned()
-                        .map(move |partition| SourceDescriptor {
-                            column_ordinal,
-                            segment_ordinal,
-                            partition,
-                            mask: mask.clone(),
-                        })
-                })
-        })
-        .collect::<Vec<_>>();
+    let mut descriptors = Vec::new();
+    for (column_ordinal, (_, indices)) in columns.iter().enumerate() {
+        for (segment_ordinal, index) in indices.iter().enumerate() {
+            let segment_mask = index.restrict_mask(mask.clone()).await?;
+            descriptors.extend(index.partitions.iter().cloned().map(|partition| {
+                SourceDescriptor {
+                    column_ordinal,
+                    segment_ordinal,
+                    partition,
+                    mask: segment_mask.clone(),
+                }
+            }));
+        }
+    }
     let parallelism = get_num_compute_intensive_cpus().clamp(1, MAX_CONCURRENT_SOURCE_LOADS);
     let staged_candidates = if let Some((generator_leaf_ordinals, candidate_budget)) =
         staged_generator

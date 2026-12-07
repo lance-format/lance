@@ -15,8 +15,8 @@ use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::schema_evolution::ColumnAlteration;
 use crate::dataset::transaction::{DataReplacementGroup, Operation};
 use crate::dataset::{
-    AutoCleanupParams, MergeInsertBuilder, ProjectionRequest, UpdateBuilder, UpdateJoinOptions,
-    UpdateJoinStrategy,
+    AutoCleanupParams, MergeInsertBuilder, MergeInsertWriteMode, ProjectionRequest, UpdateBuilder,
+    UpdateJoinOptions, UpdateJoinStrategy,
 };
 use crate::index::DatasetIndexExt;
 use crate::{Dataset, Error};
@@ -4007,22 +4007,41 @@ async fn test_fts_index_stale_data_after_merge_insert_compact_optimize() {
     final_dataset.validate().await.unwrap();
 }
 
-/// Regression test: when rows are updated in-place, the FTS index must
-/// invalidate old entries and allow re-indexing incrementally.
-///
-/// Sequence:
-/// 1. Write fragments 1 and 2.
-/// 2. Create FTS index covering fragments 1 and 2.
-/// 3. Update fragment 1 in-place via merge_insert (DataReplacement path).
-///    This removes fragment 1 from the index's fragment_bitmap.
-/// 4. Call optimize_indices (append) to create a new index segment covering
-///    the updated fragment 1.
-/// 5. Call optimize_indices (merge) to merge both segments. The first segment
-///    contains the old, invalidated values for fragment 1; the second segment
-///    contains the new, valid values. We must keep only the new values.
+/// A stale posting in an old segment must stay invisible when a new segment
+/// reindexes the same physical row address.
+#[rstest]
+#[case::auto(MergeInsertWriteMode::Auto)]
+#[case::rewrite_columns(MergeInsertWriteMode::RewriteColumns)]
 #[tokio::test]
-async fn test_fts_index_incremental_reindex_after_in_place_update() {
-    use lance_index::scalar::{FullTextSearchQuery, inverted::InvertedIndexParams};
+async fn test_fts_index_incremental_reindex_after_in_place_update(
+    #[case] write_mode: MergeInsertWriteMode,
+) {
+    use lance_select::{RowAddrMask, RowAddrTreeMap};
+
+    async fn assert_index_hits(
+        dataset: &Dataset,
+        terms: &[(&str, &[i32])],
+        mask: Option<&RowAddrMask>,
+    ) {
+        for &(term, expected_ids) in terms {
+            let mut scan = dataset.scan();
+            if let Some(mask) = mask {
+                scan.with_row_id_prefilter(mask.clone());
+            }
+            let results = scan
+                .full_text_search(FullTextSearchQuery::new(term.to_owned()))
+                .unwrap()
+                .fast_search()
+                .try_into_batch()
+                .await
+                .unwrap();
+            assert_eq!(
+                results["id"].as_primitive::<Int32Type>().values().as_ref(),
+                expected_ids,
+                "index hits for '{term}'"
+            );
+        }
+    }
 
     let schema = Arc::new(ArrowSchema::new(vec![
         ArrowField::new("id", DataType::Int32, false),
@@ -4030,7 +4049,6 @@ async fn test_fts_index_incremental_reindex_after_in_place_update() {
         ArrowField::new("untouched", DataType::Utf8, true),
     ]));
 
-    // Step 1: Create dataset with 2 rows in separate fragments
     let batch = RecordBatch::try_new(
         schema.clone(),
         vec![
@@ -4048,42 +4066,22 @@ async fn test_fts_index_incremental_reindex_after_in_place_update() {
         reader,
         "memory://test_fts_incremental_reindex",
         Some(WriteParams {
-            max_rows_per_file: 1, // Force 2 fragments
+            max_rows_per_file: 1,
             ..Default::default()
         }),
     )
     .await
     .unwrap();
 
-    // Step 2: Create FTS inverted index on 'text'
     let params = InvertedIndexParams::default();
     dataset
         .create_index(&["text"], IndexType::Inverted, None, &params, true)
         .await
         .unwrap();
 
-    // Sanity check: "quick" and "lazy" should each return 1 result
-    let results = dataset
-        .scan()
-        .full_text_search(FullTextSearchQuery::new("quick".to_owned()))
-        .unwrap()
-        .try_into_batch()
-        .await
-        .unwrap();
-    assert_eq!(results.num_rows(), 1);
-    let results = dataset
-        .scan()
-        .full_text_search(FullTextSearchQuery::new("lazy".to_owned()))
-        .unwrap()
-        .try_into_batch()
-        .await
-        .unwrap();
-    assert_eq!(results.num_rows(), 1);
+    assert_index_hits(&dataset, &[("quick", &[0]), ("lazy", &[1])], None).await;
 
-    // Step 3: merge_insert with a partial schema in reversed column order.
-    // Omitting `untouched` triggers the RewriteColumns/DataReplacement path,
-    // which prunes the index fragment bitmap for the updated fragment.
-    // Update id=1 ("the lazy dog" -> "a speedy cat")
+    // A partial schema in reversed column order exercises field-id invalidation.
     let reversed_schema = Arc::new(ArrowSchema::new(vec![
         ArrowField::new("text", DataType::Utf8, true),
         ArrowField::new("id", DataType::Int32, false),
@@ -4099,6 +4097,7 @@ async fn test_fts_index_incremental_reindex_after_in_place_update() {
 
     let merge_job = MergeInsertBuilder::try_new(Arc::new(dataset.clone()), vec!["id".to_string()])
         .unwrap()
+        .write_mode(write_mode)
         .when_matched(WhenMatched::UpdateAll)
         .when_not_matched(WhenNotMatched::DoNothing)
         .try_build()
@@ -4111,87 +4110,76 @@ async fn test_fts_index_incremental_reindex_after_in_place_update() {
     let (dataset, _stats) = merge_job.execute(reader_to_stream(reader)).await.unwrap();
     let mut dataset = dataset.as_ref().clone();
 
-    // Step 4: First optimize_indices (append) — creates a new index segment
-    // covering the updated (previously unindexed) fragment.
+    // The column rewrite keeps the address of id=1 but removes its fragment
+    // from the old segment's coverage.
+    let segments = dataset.load_indices_by_name("text_idx").await.unwrap();
+    assert_eq!(segments.len(), 1);
+    assert_eq!(
+        segments[0]
+            .fragment_bitmap
+            .as_ref()
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>(),
+        [0]
+    );
+
     dataset
         .optimize_indices(&OptimizeOptions::append())
         .await
         .unwrap();
+    let segments = dataset.load_indices_by_name("text_idx").await.unwrap();
+    let mut coverages: Vec<Vec<_>> = segments
+        .iter()
+        .map(|s| s.fragment_bitmap.as_ref().unwrap().iter().collect())
+        .collect();
+    coverages.sort_unstable();
+    assert_eq!(coverages, [vec![0], vec![1]]);
+    let current_terms: &[(&str, &[i32])] = &[
+        ("quick", &[0]),
+        ("lazy", &[]),
+        ("speedy", &[1]),
+        ("cat", &[1]),
+    ];
+    assert_index_hits(&dataset, current_terms, None).await;
 
-    // At this point we have two index segments:
-    //  - Segment 1: original index (has old data for fragment with id=1)
-    //  - Segment 2: new delta index (has new data for the updated fragment)
-
-    // Step 5: Second optimize_indices (merge all) — merges both segments.
-    // The merge must discard old invalidated entries from segment 1 for
-    // the updated fragment and keep only the new entries from segment 2.
-    dataset
-        .optimize_indices(&OptimizeOptions::default())
-        .await
-        .unwrap();
-
-    // Step 6: Verify search correctness after merge.
-
-    // "quick" was in the original data for id=0 (not updated), should still be found.
-    let results = dataset
+    let updated = dataset
         .scan()
-        .full_text_search(FullTextSearchQuery::new("quick".to_owned()))
+        .filter("id = 1")
         .unwrap()
+        .with_row_id()
         .try_into_batch()
         .await
         .unwrap();
-    assert_eq!(
-        results.num_rows(),
-        1,
-        "Expected 1 result for 'quick' (id=0 was not updated), got {}",
-        results.num_rows()
-    );
+    let updated_row = updated[ROW_ID].as_primitive::<UInt64Type>().value(0);
+    let updated_only = RowAddrTreeMap::from_iter([updated_row]);
+    assert_index_hits(
+        &dataset,
+        &[("quick", &[]), ("lazy", &[]), ("speedy", &[1])],
+        Some(&RowAddrMask::from_allowed(updated_only.clone())),
+    )
+    .await;
+    assert_index_hits(
+        &dataset,
+        &[("quick", &[0]), ("speedy", &[])],
+        Some(&RowAddrMask::from_block(updated_only)),
+    )
+    .await;
 
-    // "lazy" was in the old text for id=1 which was updated to "a speedy cat".
-    // The old posting for "lazy" must have been filtered out during the merge.
-    let results = dataset
-        .scan()
-        .full_text_search(FullTextSearchQuery::new("lazy".to_owned()))
-        .unwrap()
-        .try_into_batch()
-        .await
-        .unwrap();
+    let options = OptimizeOptions::default().num_indices_to_merge(Some(2));
+    dataset.optimize_indices(&options).await.unwrap();
+    let segments = dataset.load_indices_by_name("text_idx").await.unwrap();
+    assert_eq!(segments.len(), 1);
     assert_eq!(
-        results.num_rows(),
-        0,
-        "Expected 0 results for 'lazy' (stale data should be filtered), got {}",
-        results.num_rows()
+        segments[0]
+            .fragment_bitmap
+            .as_ref()
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>(),
+        [0, 1]
     );
-
-    // "speedy" is in the new text for id=1, should be found.
-    let results = dataset
-        .scan()
-        .full_text_search(FullTextSearchQuery::new("speedy".to_owned()))
-        .unwrap()
-        .try_into_batch()
-        .await
-        .unwrap();
-    assert_eq!(
-        results.num_rows(),
-        1,
-        "Expected 1 result for 'speedy' (new text for id=1), got {}",
-        results.num_rows()
-    );
-
-    // "cat" is in the new text for id=1, should be found.
-    let results = dataset
-        .scan()
-        .full_text_search(FullTextSearchQuery::new("cat".to_owned()))
-        .unwrap()
-        .try_into_batch()
-        .await
-        .unwrap();
-    assert_eq!(
-        results.num_rows(),
-        1,
-        "Expected 1 result for 'cat' (new text for id=1), got {}",
-        results.num_rows()
-    );
+    assert_index_hits(&dataset, current_terms, None).await;
 }
 
 /// Regression test for https://github.com/lance-format/lance/issues/6338

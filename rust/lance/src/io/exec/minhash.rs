@@ -36,7 +36,7 @@ use lance_index::prefilter::PreFilter;
 use lance_index::scalar::ScalarIndex;
 use lance_index::scalar::minhash_lsh::{
     MinHashHit, MinHashLshIndex, MinHashLshIndexParams, MinHashQuery, QuerySignature,
-    RowAddrToRowId, SignatureGenerator, SignatureValue, TopHits, estimate_jaccard,
+    SignatureGenerator, SignatureValue, TopHits, estimate_jaccard,
 };
 use lance_index::vector::DIST_COL;
 use lance_index::vector::graph::OrderedFloat;
@@ -49,6 +49,8 @@ use super::knn::KNN_INDEX_SCHEMA;
 use super::utils::{IndexMetrics, PreFilterMasks, build_prefilter};
 use crate::Dataset;
 use crate::dataset::rowids::live_row_addr_to_row_id_lookup;
+use crate::index::prefilter::mask_selects_nothing;
+use crate::index::segment_coverage::{SegmentCoverage, SegmentRowDomain};
 use crate::index::{loading::DatasetIndexInternalExt, segment::validate_segment_params_compatible};
 
 async fn open_minhash_segment(
@@ -238,15 +240,6 @@ impl ExecutionPlan for MinHashSearchExec {
                 open_minhash_segment(&dataset, &query.column, segment, &index_metrics)
             }))
             .await?;
-            // The prefilter and the output are in the row-id domain, which on a
-            // stable-row-id dataset differs from the row addresses an index
-            // stores, so each segment translates its candidates before
-            // filtering them.
-            let row_addr_to_row_ids =
-                try_join_all(indices.iter().zip(segments.iter()).map(|(index, segment)| {
-                    segment_row_addr_to_row_id(&dataset, index.as_ref(), segment)
-                }))
-                .await?;
             let Some(first_index) = indices.first() else {
                 return empty();
             };
@@ -257,11 +250,19 @@ impl ExecutionPlan for MinHashSearchExec {
                 return empty();
             };
             let query_signature = Arc::new(query_signature);
+            let stable_ids = dataset.manifest.uses_stable_row_ids();
+            let row_domain = if stable_ids {
+                SegmentRowDomain::RowId
+            } else {
+                SegmentRowDomain::RowAddress
+            };
+            let segment_refs = segments.iter().collect::<Vec<_>>();
+            let coverage = SegmentCoverage::resolve(&dataset, &segment_refs, row_domain).await?;
             let pre_filter = build_prefilter(
                 context,
                 partition,
                 &prefilter_source,
-                dataset,
+                dataset.clone(),
                 &segments,
                 PreFilterMasks {
                     overlay_block,
@@ -275,30 +276,52 @@ impl ExecutionPlan for MinHashSearchExec {
             // Built with a loop rather than `map` so the futures own their
             // `Arc<dyn ScalarIndex>` without a higher-ranked closure lifetime.
             let mut searches = Vec::with_capacity(indices.len());
-            for (index, row_addr_to_row_id) in indices.iter().zip(row_addr_to_row_ids) {
+            for (position, (index, metadata)) in indices.iter().zip(segments.iter()).enumerate() {
                 let index: Arc<dyn ScalarIndex> = index.clone();
+                let dataset = &dataset;
+                let coverage = coverage.as_ref();
                 let mask = mask.clone();
                 let query_signature = query_signature.clone();
                 let metrics = index_metrics.clone();
                 searches.push(async move {
                     let segment = minhash_segment(index.as_ref())?;
-                    match row_addr_to_row_id {
-                        Some(row_addr_to_row_id) => {
-                            segment
-                                .search_signature_as_row_ids(
-                                    &query_signature,
-                                    limit,
-                                    &mask,
-                                    row_addr_to_row_id.as_ref(),
-                                    metrics.as_ref(),
-                                )
-                                .await
+                    if stable_ids && index.results_are_row_addresses() {
+                        // Restrict the translation itself. Addresses outside this segment's
+                        // current fragments must never enter its top-k as a live row id.
+                        let fragments = match coverage {
+                            Some(coverage) => coverage.coverage(position)?,
+                            None => metadata
+                                .fragment_bitmap
+                                .as_ref()
+                                .unwrap_or(dataset.fragment_bitmap()),
+                        };
+                        if fragments.is_empty() {
+                            return Ok(Vec::new());
                         }
-                        None => {
-                            segment
-                                .search_signature(&query_signature, limit, &mask, metrics.as_ref())
-                                .await
+                        let translate =
+                            live_row_addr_to_row_id_lookup(dataset, fragments.iter()).await?;
+                        segment
+                            .search_signature_as_row_ids(
+                                &query_signature,
+                                limit,
+                                &mask,
+                                &translate,
+                                metrics.as_ref(),
+                            )
+                            .await
+                    } else {
+                        let mask = match coverage {
+                            Some(coverage) => {
+                                coverage.search_mask(position).await?.restrict(mask).await?
+                            }
+                            None => mask,
+                        };
+                        if mask_selects_nothing(&mask) {
+                            return Ok(Vec::new());
                         }
+                        segment
+                            .search_signature(&query_signature, limit, &mask, metrics.as_ref())
+                            .await
                     }
                     .map_err(DataFusionError::from)
                 });
@@ -347,29 +370,6 @@ fn rank_order() -> LexOrdering {
         PhysicalSortExpr::new(Arc::new(Column::new(ROW_ID, 1)), ascending),
     ]
     .into()
-}
-
-/// The translation from `segment`'s stored row addresses to row ids, or
-/// `None` when the two coincide (no stable row ids).
-async fn segment_row_addr_to_row_id(
-    dataset: &Dataset,
-    index: &dyn ScalarIndex,
-    segment: &IndexMetadata,
-) -> Result<Option<Arc<RowAddrToRowId>>> {
-    if !index.results_are_row_addresses() || !dataset.manifest.uses_stable_row_ids() {
-        return Ok(None);
-    }
-    let fragment_ids = match &segment.fragment_bitmap {
-        Some(fragment_bitmap) => fragment_bitmap.iter().collect::<Vec<_>>(),
-        None => dataset
-            .manifest
-            .fragments
-            .iter()
-            .map(|fragment| fragment.id as u32)
-            .collect(),
-    };
-    let lookup = live_row_addr_to_row_id_lookup(dataset, fragment_ids).await?;
-    Ok(Some(Arc::new(lookup)))
 }
 
 fn hits_batch(hits: &[MinHashHit]) -> DataFusionResult<RecordBatch> {
@@ -607,6 +607,7 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
     use lance_core::{Error, ROW_ID};
     use lance_index::IndexType;
+    use lance_index::optimize::OptimizeOptions;
     use lance_index::scalar::inverted::query::MatchQuery;
     use lance_index::scalar::minhash_lsh::MinHashQuery;
     use lance_index::scalar::{BuiltinIndexType, FullTextSearchQuery, ScalarIndexParams};
@@ -614,7 +615,10 @@ mod tests {
     use rstest::rstest;
 
     use crate::dataset::scanner::Scanner;
-    use crate::dataset::{UpdateBuilder, WriteMode, WriteParams};
+    use crate::dataset::write::merge_insert::{WhenMatched, WhenNotMatched};
+    use crate::dataset::{
+        MergeInsertBuilder, MergeInsertWriteMode, UpdateBuilder, WriteMode, WriteParams,
+    };
     use crate::index::DatasetIndexExt;
     use crate::{Dataset, Result};
 
@@ -676,13 +680,17 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(dataset.fragments().len(), 3);
+        create_minhash_index(&mut dataset).await;
+        dataset
+    }
+
+    async fn create_minhash_index(dataset: &mut Dataset) {
         let params = ScalarIndexParams::for_builtin(BuiltinIndexType::MinHashLsh)
             .with_params(&serde_json::json!({"num_hashes": 64, "num_bands": 16}));
         dataset
             .create_index(&["text"], IndexType::MinHashLsh, None, &params, true)
             .await
             .unwrap();
-        dataset
     }
 
     /// Append `texts` as one new, unindexed fragment.
@@ -849,6 +857,81 @@ mod tests {
             .new_dataset;
         assert!(ids(&dataset, moved, 2, |_| {}).await.is_empty());
         assert_eq!(ids(&dataset, BASE, 3, |_| {}).await, vec![0, 3, 1]);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn column_rewrite_withdraws_stale_minhash_hits_before_top_k(
+        #[values(false, true)] stable_ids: bool,
+    ) {
+        let initial = arrow_array::record_batch!(
+            ("id", Int32, [0, 1]),
+            ("text", Utf8, [NEAR, BASE]),
+            ("keep", Int32, [10, 20])
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(initial.clone())], initial.schema()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 1,
+                enable_stable_row_ids: stable_ids,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        create_minhash_index(&mut dataset).await;
+        assert_eq!(ids(&dataset, BASE, 1, |_| {}).await, [1]);
+
+        let changed = "a telescope maps an isolated galaxy in deep space";
+        let update =
+            arrow_array::record_batch!(("id", Int32, [1]), ("text", Utf8, [changed])).unwrap();
+        let (dataset, _) = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".to_owned()])
+            .unwrap()
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(WhenNotMatched::DoNothing)
+            .write_mode(MergeInsertWriteMode::RewriteColumns)
+            .try_build()
+            .unwrap()
+            .execute_batches(vec![update])
+            .await
+            .unwrap();
+        let mut dataset = dataset.as_ref().clone();
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        assert!(plan(&dataset, |_| {}).await.contains("segments=2"));
+
+        // The old segment still physically holds the exact match and the near
+        // match. Filtering after its top-1 would discard both.
+        for (query, expected) in [(BASE, 0), (changed, 1)] {
+            assert_eq!(
+                ids(&dataset, query, 1, |scan| {
+                    scan.fast_search();
+                })
+                .await,
+                [expected]
+            );
+        }
+        let rewritten = dataset
+            .scan()
+            .filter("id = 1")
+            .unwrap()
+            .with_row_id()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let blocked = rewritten[ROW_ID].as_primitive::<UInt64Type>().value(0);
+        let filtered = ids(&dataset, changed, 1, |scan| {
+            scan.with_row_id_prefilter(RowAddrMask::from_block(RowAddrTreeMap::from_iter([
+                blocked,
+            ])))
+            .fast_search();
+        })
+        .await;
+        assert!(filtered.is_empty());
     }
 
     #[tokio::test]
