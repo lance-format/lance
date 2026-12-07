@@ -1532,6 +1532,7 @@ mod tests {
                     (!field.is_nullable() || i % 7 != 0).then_some(i % 3 == 0)
                 })))
             }
+            DataType::Null => arrow_array::new_null_array(&DataType::Null, rows),
             data_type => arrow_cast::cast(
                 &StringArray::from_iter((0..rows).map(|i| {
                     (!field.is_nullable() || i % 7 != 0)
@@ -2086,19 +2087,40 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::utf8_view(DataType::Utf8View)]
-    #[case::binary_view(DataType::BinaryView)]
-    #[case::fsl_utf8_view(DataType::FixedSizeList(
-        Arc::new(Field::new("item", DataType::Utf8View, true)),
-        3,
-    ))]
-    #[case::fsl_binary_view(DataType::FixedSizeList(
-        Arc::new(Field::new("item", DataType::BinaryView, true)),
-        3,
-    ))]
+    #[case::utf8_view(DataType::Utf8View, "view descriptors and buffers")]
+    #[case::binary_view(DataType::BinaryView, "view descriptors and buffers")]
+    #[case::fsl_utf8_view(
+        DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Utf8View, true)), 3,),
+        "view descriptors and buffers"
+    )]
+    #[case::fsl_binary_view(
+        DataType::FixedSizeList(Arc::new(Field::new("item", DataType::BinaryView, true)), 3,),
+        "view descriptors and buffers"
+    )]
+    #[case::fsl_utf8(
+        DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Utf8, true)), 3,),
+        "materialized buffers"
+    )]
+    #[case::fsl_binary(
+        DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Binary, true)), 3,),
+        "materialized buffers"
+    )]
+    #[case::fsl_large_utf8(
+        DataType::FixedSizeList(Arc::new(Field::new("item", DataType::LargeUtf8, true)), 3,),
+        "materialized buffers"
+    )]
+    #[case::fsl_large_binary(
+        DataType::FixedSizeList(Arc::new(Field::new("item", DataType::LargeBinary, true)), 3,),
+        "materialized buffers"
+    )]
+    #[case::dictionary(
+        DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8),),
+        "materialized buffers"
+    )]
     #[tokio::test]
-    async fn test_plan_decoded_bytes_view_unsupported(
+    async fn test_plan_decoded_bytes_unsupported_field(
         #[case] value_type: DataType,
+        #[case] error_message: &str,
         #[values(false, true)] is_fsl: bool,
         #[values(TestEncoding::StructuralU32, TestEncoding::StructuralSparse)]
         encoding: TestEncoding,
@@ -2131,7 +2153,7 @@ mod tests {
         load_struct_pages(&mut decoder, &encoded, &[0..128]).await;
         let err = decoder.decoded_bytes(128).unwrap_err();
         assert!(matches!(err, lance_core::Error::NotSupported { .. }));
-        assert!(err.to_string().contains("view descriptors and buffers"));
+        assert!(err.to_string().contains(error_message));
         let mut start = 0;
         for count in [1, 127] {
             assert_eq!(decoder.decoded_bytes(0).unwrap(), 0);
@@ -2141,7 +2163,7 @@ mod tests {
                 decoder.plan_decoded_bytes(count).unwrap_err(),
             ] {
                 assert!(matches!(err, lance_core::Error::NotSupported { .. }));
-                assert!(err.to_string().contains("view descriptors and buffers"));
+                assert!(err.to_string().contains(error_message));
                 assert!(err.to_string().contains(&value_type.to_string()));
             }
             let decoded = decoder.drain(count).unwrap().decode().unwrap();
@@ -2159,8 +2181,38 @@ mod tests {
     #[case::binary(DataType::Binary)]
     #[case::large_utf8(DataType::LargeUtf8)]
     #[case::large_binary(DataType::LargeBinary)]
+    #[case::boolean(DataType::Boolean)]
+    #[case::null(DataType::Null)]
+    #[case::fsl_boolean(DataType::FixedSizeList(
+        Arc::new(Field::new("item", DataType::Boolean, true)),
+        3,
+    ))]
+    #[case::fsl_int32(DataType::FixedSizeList(
+        Arc::new(Field::new("item", DataType::Int32, true)),
+        3,
+    ))]
+    #[case::fsl_null(DataType::FixedSizeList(
+        Arc::new(Field::new("item", DataType::Null, true)),
+        3,
+    ))]
+    #[case::nested_fsl_boolean(DataType::FixedSizeList(
+        Arc::new(Field::new(
+            "item",
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Boolean, true)), 3,),
+            true
+        )),
+        5,
+    ))]
+    #[case::nested_fsl_null(DataType::FixedSizeList(
+        Arc::new(Field::new(
+            "item",
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Null, true)), 3,),
+            true
+        )),
+        5,
+    ))]
     #[tokio::test]
-    async fn test_plan_decoded_bytes_all_null_variable(
+    async fn test_plan_decoded_bytes_all_null_fields(
         #[case] value_type: DataType,
         #[values(false, true)] is_fsl: bool,
         #[values(false, true)] has_nullable_parent: bool,
@@ -2201,7 +2253,7 @@ mod tests {
         // Keep all-null and populated pages separate so their offset bounds
         // must be combined when a later drain crosses the page boundary.
         let batches = [all_null.clone(), populated, all_null];
-        for batch in &batches {
+        for (page_num, batch) in batches.iter().enumerate() {
             let encoded = encode_batch(
                 batch,
                 Arc::new(Schema::try_from(schema.as_ref()).unwrap()),
@@ -2209,11 +2261,17 @@ mod tests {
                 &EncodingOptions::default(),
             )
             .await
-            .unwrap();
+            .unwrap_or_else(|err| panic!("Failed to encode page {page_num}: {err}"));
             load_struct_pages(&mut decoder, &encoded, &[0..128]).await;
         }
         let expected = arrow_select::concat::concat_batches(&schema, &batches).unwrap();
-        if is_fsl && encoding == TestEncoding::StructuralSparse {
+        if is_fsl
+            && matches!(
+                value_type,
+                DataType::Utf8 | DataType::Binary | DataType::LargeUtf8 | DataType::LargeBinary
+            )
+            && encoding == TestEncoding::StructuralSparse
+        {
             // Sparse FSL pages require a separate row mapping. The offset
             // bound must preserve their existing unsupported-planning error.
             for err in [
