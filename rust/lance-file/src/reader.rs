@@ -2403,6 +2403,7 @@ impl DecodeEngine {
         batch_readahead: u32,
         projection: Option<ReaderProjection>,
         filter: FilterExpression,
+        prefer_inline_decode: bool,
     ) -> Result<Pin<Box<dyn RecordBatchStream>>> {
         let plan = self.resolve_plan(projection, true).await?;
         if plan.output_schema.is_none()
@@ -2414,9 +2415,16 @@ impl DecodeEngine {
             } else {
                 filter
             };
+            // The opt-in applies the existing inline scheduling check to the
+            // whole request. Each decode still uses the caller's batch size.
+            let direct_decode_rows = if prefer_inline_decode {
+                u32::try_from(requested_rows.num_rows()).unwrap_or(batch_size)
+            } else {
+                batch_size
+            };
             if scheduler.can_decode_direct(
                 &requested_rows,
-                batch_size,
+                direct_decode_rows,
                 self.options.batch_size_bytes,
             ) {
                 let batches = scheduler
@@ -2867,6 +2875,30 @@ impl FileReader {
             batch_readahead,
             Some(projection),
             filter,
+            false,
+        ))
+        .await
+    }
+
+    /// Prefer inline decode for a small structural read, even when it spans
+    /// multiple output batches. The regular batch limits and decoder options
+    /// still apply. Larger requests use the normal parallel decode path.
+    #[doc(hidden)]
+    pub async fn read_stream_projected_with_inline_decode(
+        &self,
+        params: ReadBatchParams,
+        batch_size: u32,
+        batch_readahead: u32,
+        projection: ReaderProjection,
+        filter: FilterExpression,
+    ) -> Result<Pin<Box<dyn RecordBatchStream>>> {
+        Box::pin(self.core.read_stream_for_projection(
+            params,
+            batch_size,
+            batch_readahead,
+            Some(projection),
+            filter,
+            true,
         ))
         .await
     }
@@ -2919,6 +2951,7 @@ impl FileReader {
             batch_readahead,
             None,
             filter,
+            false,
         ))
         .await
     }

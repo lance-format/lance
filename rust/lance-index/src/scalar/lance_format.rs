@@ -384,9 +384,11 @@ impl CurrentIndexReader {
             } else {
                 batch_size.max(1).min(total_rows as u64)
             };
+        // Short cold reads can decode page-sized batches inline without a
+        // separate task for each page or a larger variable-width allocation.
         let batches = self
             .0
-            .read_stream_projected(
+            .read_stream_projected_with_inline_decode(
                 params,
                 u32::try_from(rows_per_decode).unwrap_or(u32::MAX),
                 batch_numbers.len().min(16) as u32,
