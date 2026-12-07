@@ -150,6 +150,12 @@ impl Transaction {
             )));
         }
 
+        // A committed manifest with half-set flags is broken at every version.
+        // Checked up front because assembly carries these flags into the new
+        // manifest, where a failure would read as the set's fault.
+        validate_paired_feature_flags(current_manifest).map_err(ApplyError::Internal)?;
+        validate_non_reusable_field_id_flags(current_manifest).map_err(ApplyError::Internal)?;
+
         // Snapshot taken before the actions rewrite the list, so coverage can
         // be compared against what each logical index looked like going in --
         // the same point the legacy path snapshots at, before its operation
@@ -487,11 +493,6 @@ impl<'a> ApplyState<'a> {
         } else {
             Ok(())
         };
-        // Assembly carries the committed sticky flags into the new manifest and
-        // validates them there, where a half-set flag would read as the set's
-        // fault. The committed manifest is broken at every version.
-        validate_paired_feature_flags(current_manifest).map_err(ApplyError::Internal)?;
-        validate_non_reusable_field_id_flags(current_manifest).map_err(ApplyError::Internal)?;
         // Assembly reads every data file's version to promote legacy blobs. A
         // version this Lance does not know is a capability gap, as it is for
         // DropField, not a set that misfits the table.
@@ -533,8 +534,8 @@ impl<'a> ApplyState<'a> {
                 .verify_primary_key()
                 .map_err(ApplyError::Rejected)?;
         }
-        // Internal: it validates the committed manifest's sticky flags, which
-        // no action can change.
+        // Internal: it validates the committed manifest's flags, already
+        // checked on entry.
         inherit_sticky_feature_flags(&mut manifest, current_manifest)
             .map_err(ApplyError::Internal)?;
         apply_index_object_metadata_flag(&mut manifest, &indices);
