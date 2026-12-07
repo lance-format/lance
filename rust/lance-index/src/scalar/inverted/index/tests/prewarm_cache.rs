@@ -1730,28 +1730,68 @@ async fn test_partition_scoped_load_validation_and_persistent_ids() {
     );
 
     // Preserves non-NotFound errors (e.g. transient IO/timeouts) on metadata.lance instead of
-    // rewriting them into permanent InvalidInput failures on both load and load_with_remapping.
+    // rewriting them into InvalidInput / NotSupported or masking them via legacy fallback on both
+    // scoped (`Some`) and whole-segment (`None`) opens.
+    #[derive(Debug)]
+    struct NoopBatchRemapper;
+    #[async_trait]
+    impl lance_index_core::remapping::BatchRowIdRemapper for NoopBatchRemapper {
+        async fn remap_row_ids(&self, row_ids: &[u64]) -> Result<Vec<Option<u64>>> {
+            Ok(row_ids.iter().copied().map(Some).collect())
+        }
+    }
+
     let failing_store: Arc<dyn IndexStore> = Arc::new(ScopedCountingStore {
         inner: store.clone(),
         counters: Arc::new(ScopedIoCounters::default()),
         binding_id: 99,
         fail_metadata_io: true,
     });
-    let err = InvertedIndex::load(failing_store.clone(), None, &cache)
-        .with_partition_ids(vec![5])
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(err, Error::IO { .. }),
-        "non-NotFound error on load should preserve Error::IO, got {err:?}"
+    let noop_remapper: Arc<dyn lance_index_core::remapping::BatchRowIdRemapper> =
+        Arc::new(NoopBatchRemapper);
+    let assert_transient_io = |label: &str, err: Error| {
+        assert!(
+            matches!(err, Error::IO { .. }),
+            "{label} should preserve Error::IO, got {err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains("simulated transient object store timeout"),
+            "{label} should preserve injected timeout message, got {err}"
+        );
+    };
+
+    assert_transient_io(
+        "scoped load",
+        InvertedIndex::load(failing_store.clone(), None, &cache)
+            .with_partition_ids(vec![5])
+            .await
+            .unwrap_err(),
     );
-    let err = InvertedIndex::load_with_remapping(failing_store, None, &cache)
-        .with_partition_ids(vec![5])
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(err, Error::IO { .. }),
-        "non-NotFound error on load_with_remapping should preserve Error::IO, got {err:?}"
+    assert_transient_io(
+        "unscoped load",
+        InvertedIndex::load(failing_store.clone(), None, &cache)
+            .await
+            .unwrap_err(),
+    );
+    assert_transient_io(
+        "scoped load_with_remapping",
+        InvertedIndex::load_with_remapping(failing_store.clone(), None, &cache)
+            .with_partition_ids(vec![5])
+            .await
+            .unwrap_err(),
+    );
+    assert_transient_io(
+        "unscoped load_with_remapping(None)",
+        InvertedIndex::load_with_remapping(failing_store.clone(), None, &cache)
+            .await
+            .unwrap_err(),
+    );
+    assert_transient_io(
+        "unscoped load_with_remapping(Some)",
+        InvertedIndex::load_with_remapping(failing_store, Some(noop_remapper), &cache)
+            .await
+            .unwrap_err(),
     );
 }
 
