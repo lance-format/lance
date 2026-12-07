@@ -257,6 +257,8 @@ pub struct Dataset {
     pub(crate) session: Arc<Session>,
     pub(crate) index_cache: Arc<DSIndexCache>,
     pub(crate) opened_vector_indices: crate::index::loading::OpenedVectorIndexCache,
+    /// The table and system columns filters resolve against, for `manifest`.
+    pub(crate) filter_schema: Arc<scanner::TableFilterSchema>,
 }
 
 impl std::fmt::Debug for Dataset {
@@ -537,6 +539,7 @@ impl Dataset {
             session,
             index_cache,
             opened_vector_indices: Arc::default(),
+            filter_schema: Default::default(),
         }
     }
 
@@ -591,6 +594,7 @@ impl Dataset {
             .set_manifest(&mut self.manifest, manifest, manifest_location);
         // Drop any cached live index references tied to the previous snapshot.
         self.opened_vector_indices = Arc::default();
+        self.filter_schema = Default::default();
     }
 
     /// Check out the latest version of the branch.
