@@ -1856,7 +1856,8 @@ mod tests {
             let metrics = compact_files(
                 &mut dataset,
                 CompactionOptions {
-                    target_rows_per_fragment: 20,
+                    // Two groups of source fragments each have at least 16 live rows.
+                    target_rows_per_fragment: 16,
                     ..Default::default()
                 },
                 None,
@@ -1886,26 +1887,25 @@ mod tests {
             .use_scalar_index(false)
             .try_into_batch()
             .await?;
-        let expected = full.slice(7, 7);
-        scan.limit(Some(7), Some(7))?;
+        let expected = full.slice(13, 7);
+        scan.limit(Some(7), Some(13))?;
 
         let plan = scan.create_native_plan().await?;
         let read = find_filtered_read(plan.as_ref()).expect("native scalar read");
-        assert_eq!(read.options().scan_range_after_filter, Some(7..14));
+        assert_eq!(read.options().scan_range_after_filter, Some(13..20));
         let selected = read
             .get_or_create_plan(Arc::new(TaskContext::default()))
             .await?;
         assert_eq!(selected.scan_range_after_filter, None);
-        assert_eq!(
-            selected.rows,
-            RowAddrTreeMap::from_iter(
-                expected[ROW_ADDR]
-                    .as_primitive::<UInt64Type>()
-                    .values()
-                    .iter()
-                    .copied()
-            )
+        let expected_rows = RowAddrTreeMap::from_iter(
+            expected[ROW_ADDR]
+                .as_primitive::<UInt64Type>()
+                .values()
+                .iter()
+                .copied(),
         );
+        assert_eq!(expected_rows.iter().count(), 2);
+        assert_eq!(selected.rows, expected_rows);
         assert_eq!(scan.try_into_batch().await?, expected);
         Ok(())
     }
