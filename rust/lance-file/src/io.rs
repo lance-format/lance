@@ -504,7 +504,9 @@ mod tests {
         assert!(res[1].is_empty());
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    // The sync fast path falls back to async if the I/O loop holds the queue lock.
+    // Use one runtime thread so these assertions depend only on the byte budget.
+    #[tokio::test(flavor = "current_thread")]
     async fn test_submit_request_or_sync_enforces_backpressure_when_consumer_paused() {
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::time::Duration;

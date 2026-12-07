@@ -13,7 +13,7 @@ use arrow_array::{Array, ArrayRef, GenericListArray, OffsetSizeTrait, StructArra
 use arrow_buffer::{BooleanBufferBuilder, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::DataType;
 use futures::{FutureExt, future::BoxFuture};
-use lance_arrow::deepcopy::deep_copy_nulls;
+use lance_arrow::{FieldExt, deepcopy::deep_copy_nulls};
 use lance_core::{Error, Result};
 
 use crate::{
@@ -331,6 +331,20 @@ impl StructuralFixedSizeListDecoder {
     }
 }
 
+fn has_packed_or_blob_field(field: &arrow_schema::Field) -> bool {
+    if field.is_packed_struct() || field.is_blob() {
+        return true;
+    }
+    match field.data_type() {
+        DataType::Struct(fields) => fields.iter().any(|field| has_packed_or_blob_field(field)),
+        DataType::FixedSizeList(child, _)
+        | DataType::List(child)
+        | DataType::LargeList(child)
+        | DataType::Map(child, _) => has_packed_or_blob_field(child),
+        _ => false,
+    }
+}
+
 impl StructuralFieldDecoder for StructuralFixedSizeListDecoder {
     fn max_rows_to_drain(&self, num_rows: u64, byte_budget: u64) -> Result<DrainLimit> {
         let dimension = match &self.data_type {
@@ -406,6 +420,44 @@ impl StructuralFieldDecoder for StructuralFixedSizeListDecoder {
 
     fn data_type(&self) -> &DataType {
         &self.data_type
+    }
+
+    fn decoded_bytes(&self, num_rows: u64) -> Result<u64> {
+        if num_rows == 0 {
+            return Ok(0);
+        }
+        let DataType::FixedSizeList(child_field, dimension) = &self.data_type else {
+            return Err(Error::internal(
+                "FixedSizeListDecoder has non-FSL data type",
+            ));
+        };
+        // Packed/blob page bounds omit bitmaps restored on their Struct children.
+        // Keep these compositions unsupported without changing their existing
+        // top-level estimates.
+        if has_packed_or_blob_field(child_field) {
+            return Err(Error::not_supported(
+                "FixedSizeList byte planning is unavailable for packed Struct or blob children",
+            ));
+        }
+        let dimension = u64::try_from(*dimension)
+            .ok()
+            .filter(|&dimension| dimension > 0)
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "FixedSizeList dimension must be positive, got {dimension}"
+                ))
+            })?;
+        let child_rows = num_rows.checked_mul(dimension).ok_or_else(|| {
+            Error::not_supported(format!(
+                "Planning {num_rows} FixedSizeList rows with dimension {dimension} overflows child row count"
+            ))
+        })?;
+        let child_bytes = self.child.decoded_bytes(child_rows)?;
+        // The rep/def layer may restore a bitmap even when this field has no
+        // nulls. Reserve one parent bit per row in addition to child validity.
+        child_bytes
+            .checked_add(num_rows.div_ceil(8))
+            .ok_or_else(|| Error::not_supported("FixedSizeList bytes plus validity overflowed u64"))
     }
 }
 
