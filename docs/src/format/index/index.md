@@ -402,8 +402,9 @@ A writer records the minor version of the layout it wrote; callers do not choose
   details.
 - A segment built from the contents of other segments without rereading source rows, such
   as a remap after compaction or a merge of segments, records the lowest minor version
-  among them, unless the writer rewrote the contents in a later layout, in which case it
-  records that layout's. A `Rewrite` transaction states it in
+  among them, or the latest one the writer produces if that is lower: a writer may
+  re-encode the contents in its own layout. A writer that rewrote the contents in its
+  latest layout records that minor version instead. A `Rewrite` transaction states it in
   `RewrittenIndex.new_minor_version`; a remapped segment whose transaction states none
   records 0.
 

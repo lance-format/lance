@@ -128,8 +128,9 @@ message Transaction {
       repeated IndexFile new_index_files = 5;
       /* The minor version of the new index segment's layout, to record as
        * its IndexMetadata.minor_version. A writer that carries the old
-       * segment's contents over states the old segment's minor version; one
-       * that rewrote them in a later layout states that layout's.
+       * segment's contents over states the lower of the old segment's minor
+       * version and its own latest; one that rewrote them in its latest layout
+       * states that layout's.
        *
        * Absent when the writer did not state one: the new segment then
        * records minor version 0. Not used when new_id equals old_id.
