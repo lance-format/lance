@@ -41,7 +41,9 @@ use crate::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use crate::system_index::frag_reuse::FragReuseActionInputs;
 use crate::system_index::is_system_index;
 use crate::system_index::mem_wal::{
-    CompactedSsTable, MEM_WAL_INDEX_NAME, update_mem_wal_index_compacted_sstables,
+    CompactedSsTable, MEM_WAL_INDEX_NAME, MemWalIndexDetails, advance_compacted_sstables,
+    check_distinct_compacted_shards, load_mem_wal_index_details,
+    mem_wal_index_position_for_progress, new_mem_wal_index_meta,
 };
 use crate::transaction::manifest_build::{apply_range_segments, check_blob_nesting};
 use crate::transaction::validate::{check_field_decoding_unchanged, schema_fragments_valid};
@@ -248,6 +250,9 @@ pub(super) struct ApplyState<'a> {
     /// Names of the logical indices this operation added a segment to or
     /// adjusted, whose segment sets are validated once the operation has run.
     touched_index_names: BTreeSet<String>,
+    /// Segments an [`AddIndexSegment`](super::AddIndexSegment) supplied, whose
+    /// details are the set's rather than committed state.
+    added_index_segments: HashSet<Uuid>,
 
     /// Every field a [`TombstoneFieldData`](super::TombstoneFieldData) freed,
     /// by fragment and field, so a re-encode can be checked to re-bind what it
@@ -337,6 +342,7 @@ impl<'a> ApplyState<'a> {
             reserved_fragment_ids: 0,
             reserved_row_ids: 0,
             touched_index_names: BTreeSet::new(),
+            added_index_segments: HashSet::new(),
             tombstoned_fields: HashMap::new(),
             updates_field_metadata: false,
             value_changed_fragments: BTreeSet::new(),
@@ -588,6 +594,7 @@ impl<'a> ApplyState<'a> {
             )));
         }
         self.touched_index_names.insert(segment.name.clone());
+        self.added_index_segments.insert(segment.uuid);
         self.indices.push(segment);
         Ok(())
     }
@@ -624,9 +631,28 @@ impl<'a> ApplyState<'a> {
         &mut self,
         compacted_sstables: Vec<CompactedSsTable>,
     ) -> ApplyResult<()> {
-        let new_version = self.new_version();
-        update_mem_wal_index_compacted_sstables(&mut self.indices, new_version, compacted_sstables)
-            .map_err(ApplyError::Rejected)
+        check_distinct_compacted_shards(&compacted_sstables).map_err(ApplyError::Rejected)?;
+        let position =
+            mem_wal_index_position_for_progress(&self.indices).map_err(ApplyError::Rejected)?;
+        let mut details = self.load_mem_wal_details(&self.indices[position])?;
+        advance_compacted_sstables(&mut details, compacted_sstables)
+            .map_err(ApplyError::Rejected)?;
+        // Encoding details that just decoded cannot fail on valid input.
+        self.indices[position] =
+            new_mem_wal_index_meta(self.new_version(), details).map_err(ApplyError::Internal)?;
+        Ok(())
+    }
+
+    /// Decode a MemWAL segment's details, blaming the set only for a segment
+    /// it supplied itself.
+    fn load_mem_wal_details(&self, segment: &IndexMetadata) -> ApplyResult<MemWalIndexDetails> {
+        load_mem_wal_index_details(segment.clone()).map_err(|error| {
+            if self.added_index_segments.contains(&segment.uuid) {
+                ApplyError::Rejected(error)
+            } else {
+                ApplyError::Internal(error)
+            }
+        })
     }
 
     /// Where the segment `uuid` lives, checking on the way that it really
@@ -3249,6 +3275,39 @@ mod tests {
             )
         },
         "Internal"
+    )]
+    #[case::progress_against_mem_wal_details_the_set_supplied(
+        || try_apply_onto(
+            &backed_manifest(),
+            Vec::new(),
+            vec![
+                Action::AddIndexSegment(
+                    AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                        uuid: Uuid::new_v4(),
+                        name: MEM_WAL_INDEX_NAME.into(),
+                        fields: Vec::new(),
+                        covering_fields: Vec::new(),
+                        index_details: None,
+                        index_version: 0,
+                        covered_fragments: None,
+                        files: Vec::new(),
+                        base: None,
+                        created_at: None,
+                        dataset_version: None,
+                        data_change: true,
+                    })
+                    .unwrap(),
+                ),
+                Action::UpdateCompactedSsTables(
+                    UpdateCompactedSsTables::try_new_unchecked(vec![CompactedSsTable::new(
+                        Uuid::from_u128(1),
+                        1,
+                    )])
+                    .unwrap(),
+                ),
+            ],
+        ),
+        "Rejected"
     )]
     #[case::segment_carrying_a_field_twice(
         || try_apply_onto(
