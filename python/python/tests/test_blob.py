@@ -3604,6 +3604,38 @@ def test_scanner_to_pandas_blob_empty_result(dataset_for_pandas_blob_tests):
 
 
 @pytest.mark.parametrize(
+    ("name", "limit", "ignore_metadata", "expected_index"),
+    [
+        ("doc", None, False, pd.RangeIndex(10, 14, 2, name="doc")),
+        ("doc", 1, False, pd.RangeIndex(1)),
+        ("doc", 0, False, pd.RangeIndex(0)),
+        ("doc", None, True, pd.RangeIndex(2)),
+        (("feed", "id"), None, False, pd.RangeIndex(2)),
+    ],
+)
+def test_to_pandas_blob_only_range_index(
+    tmp_path, name, limit, ignore_metadata, expected_index
+):
+    columns = pd.MultiIndex.from_tuples(
+        [("meta", pd.Timestamp("2000-01-01", tz="UTC"))]
+    )
+    frame = pd.DataFrame(
+        [[1], [2]], columns=columns, index=pd.RangeIndex(10, 14, 2, name=name)
+    )
+    table = pa.Table.from_pandas(frame).append_column(
+        lance.blob_field("payload"), lance.blob_array([b"a", b"b"])
+    )
+    ds = lance.write_dataset(
+        table, tmp_path, max_rows_per_file=1, data_storage_version="2.2"
+    )
+    scan = ds.scanner(columns=["payload"], limit=limit)
+    actual = scan.to_pandas(blob_mode="lazy", ignore_metadata=ignore_metadata)
+    pd.testing.assert_index_equal(actual.index, expected_index, exact=True)
+    assert actual.columns.tolist() == ["payload"]
+    assert [blob.readall() for blob in actual["payload"]] == [b"a", b"b"][:limit]
+
+
+@pytest.mark.parametrize(
     "index",
     [
         pd.Index([71, 93], name="docid"),
