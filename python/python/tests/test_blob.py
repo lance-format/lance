@@ -3368,6 +3368,28 @@ def test_to_pandas_without_blobs_matches_arrow_with_kwargs(
     assert actual.dtypes["id"] == pd.ArrowDtype(pa.int64())
 
 
+@pytest.mark.parametrize("blob_mode", ["descriptions", "bytes", "lazy"])
+def test_scanner_to_pandas_calls_original_stats_callback(tmp_path, blob_mode):
+    ds = lance.write_dataset(
+        _complete_blob_table([1, 2], [b"a", b"b"]),
+        tmp_path / "blobs",
+        data_storage_version="2.2",
+        max_rows_per_file=1,
+    )
+
+    class ScanLog:
+        def __init__(self):
+            self.rows = []
+
+        def record(self, stats):
+            self.rows.append(stats.all_counts["rows_scanned"])
+
+    log = ScanLog()
+    frame = ds.scanner(scan_stats_callback=log.record).to_pandas(blob_mode=blob_mode)
+    assert frame["id"].tolist() == [1, 2]
+    assert log.rows == [2]
+
+
 def test_dataset_to_pandas_blob_lazy(dataset_for_pandas_blob_tests):
     df = dataset_for_pandas_blob_tests.to_pandas()
 
@@ -3579,6 +3601,31 @@ def test_scanner_to_pandas_blob_empty_result(dataset_for_pandas_blob_tests):
 
     assert list(df.columns) == ["id", "blob"]
     assert df.empty
+
+
+@pytest.mark.parametrize(
+    "index",
+    [
+        pd.Index([71, 93], name="docid"),
+        pd.MultiIndex.from_arrays([["a", "b"], [71, 93]], names=["group", "docid"]),
+    ],
+    ids=["index", "multi_index"],
+)
+@pytest.mark.parametrize("ignore_metadata", [False, True])
+def test_to_pandas_lazy_blob_with_stored_index(tmp_path, index, ignore_metadata):
+    frame = pd.DataFrame({"score": [11, 22]}, index=index)
+    table = pa.Table.from_pandas(frame).append_column(
+        lance.blob_field("attachment"), lance.blob_array([b"x", b"y"])
+    )
+    table = table.append_column("tail", pa.array(["a", "b"]))
+    ds = lance.write_dataset(
+        table, tmp_path, data_storage_version="2.2", max_rows_per_file=1
+    )
+
+    expected = ds.to_pandas(blob_mode="bytes", ignore_metadata=ignore_metadata)
+    actual = ds.to_pandas(blob_mode="lazy", ignore_metadata=ignore_metadata)
+    actual["attachment"] = [blob.readall() for blob in actual["attachment"]]
+    pd.testing.assert_frame_equal(actual, expected)
 
 
 def test_fragment_to_pandas_blob(dataset_for_pandas_blob_tests):
@@ -3894,3 +3941,169 @@ def _read_in_8k_chunks(blob: BlobFile) -> bytes:
             break
         chunks.append(chunk)
     return b"".join(chunks)
+
+
+@pytest.mark.parametrize("with_row_address", [False, True])
+def test_blob_scan_orders_payload_bytes(tmp_path, with_row_address):
+    dataset = lance.write_dataset(
+        pa.table(
+            {"id": [0, 1, 2, 3], "blob": lance.blob_array([b"ccc", b"a", None, b"bb"])}
+        ),
+        tmp_path / "sort.lance",
+        data_storage_version="2.2",
+        max_rows_per_file=2,
+    )
+    result = dataset.to_table(
+        columns=["id"],
+        order_by=["blob"],
+        blob_handling="all_binary",
+        with_row_address=with_row_address,
+    )
+    assert result["id"].to_pylist() == [1, 3, 0, 2]
+    assert result.column_names == (["id", "_rowaddr"] if with_row_address else ["id"])
+    for blob_handling in (None, "all_descriptions"):
+        result = dataset.to_table(
+            columns=["id", "blob"], order_by=["blob"], blob_handling=blob_handling
+        )
+        assert pa.types.is_struct(result["blob"].type)
+        assert result["id"].to_pylist() == [3, 0, 1, 2]
+    assert dataset.to_table(columns=["id"], order_by=["blob.size", "id"])[
+        "id"
+    ].to_pylist() == [1, 3, 0, 2]
+
+
+@pytest.mark.parametrize("metadata_first", [False, True])
+@pytest.mark.parametrize("filter_expr", [None, "id >= 0"])
+@pytest.mark.parametrize("limit,offset", [(None, 0), (2, 0), (2, 1)])
+@pytest.mark.parametrize("project_payload", [False, True])
+@pytest.mark.parametrize("shape", ["complete", "nested", "minimal"])
+def test_blob_mixed_metadata_and_content_order(
+    tmp_path, metadata_first, filter_expr, limit, offset, project_payload, shape
+):
+    payloads = [b"c" * 32, b"a" * 32, b"b" * 32, b"z" * 16, b"", None]
+    if shape == "minimal":
+        storage_type = pa.struct([("data", pa.large_binary()), ("uri", pa.string())])
+        storage = pa.array(
+            [None if value is None else {"data": value} for value in payloads],
+            type=storage_type,
+        )
+        blob_type = BlobType.__arrow_ext_deserialize__(storage_type, b"")
+        blobs = pa.ExtensionArray.from_storage(blob_type, storage)
+    else:
+        blobs = lance.blob_array(payloads)
+    data = {"id": range(len(payloads)), "payload": blobs}
+    payload_column = "payload"
+    if shape == "nested":
+        data = {
+            "id": range(len(payloads)),
+            "meta": pa.StructArray.from_arrays([blobs], names=["payload"]),
+        }
+        payload_column = "meta.payload"
+    dataset = lance.write_dataset(
+        pa.table(data),
+        tmp_path / "mixed_sort.lance",
+        data_storage_version="2.2",
+        max_rows_per_file=2,
+    )
+    ordering = [f"{payload_column}.size", payload_column]
+    expected_ids = [4, 3, 1, 2, 0, 5]
+    if not metadata_first:
+        ordering.reverse()
+        expected_ids = [4, 1, 2, 0, 3, 5]
+    expected_ids = expected_ids[offset:][:limit]
+    result = dataset.to_table(
+        columns=["id", payload_column] if project_payload else ["id"],
+        order_by=ordering,
+        filter=filter_expr,
+        blob_handling="all_binary",
+        limit=limit,
+        offset=offset,
+    )
+    expected = {"id": expected_ids}
+    if project_payload:
+        expected[payload_column] = [payloads[index] for index in expected_ids]
+    assert result.to_pydict() == expected
+
+
+@pytest.mark.parametrize("filter_expr", [None, "id >= 0"])
+@pytest.mark.parametrize("same_column", [False, True])
+@pytest.mark.parametrize("limit,offset", [(None, 0), (3, 1)])
+def test_blob_descriptor_order_preserves_binary_output(
+    tmp_path, filter_expr, same_column, limit, offset
+):
+    dataset = lance.write_dataset(
+        pa.table(
+            {
+                "id": [0, 1, 2, 3, 4],
+                "payload": lance.blob_array([b"four", b"z", b"qq", b"bbb", None]),
+                "sort_blob": lance.blob_array([b"ccc", b"", None, b"x", b"yy"]),
+            }
+        ),
+        tmp_path / "descriptor_sort.lance",
+        data_storage_version="2.2",
+        max_rows_per_file=2,
+    )
+    sort_column = "payload" if same_column else "sort_blob"
+    result = dataset.to_table(
+        columns=["payload"],
+        filter=filter_expr,
+        order_by=[f"{sort_column}.size", "id"],
+        blob_handling="all_binary",
+        limit=limit,
+        offset=offset,
+    )
+    assert result.schema.field("payload").type == pa.large_binary()
+    expected = (
+        [b"z", b"qq", b"bbb", b"four", None]
+        if same_column
+        else [b"z", b"bbb", None, b"four", b"qq"]
+    )
+    assert result.to_pydict() == {"payload": expected[offset:][:limit]}
+
+
+@pytest.mark.parametrize(
+    "prefilter, indexed",
+    [(None, False), (False, False), (True, False), (False, True), (True, True)],
+    ids=[
+        "scan",
+        "flat-postfilter",
+        "flat-prefilter",
+        "indexed-postfilter",
+        "indexed-prefilter",
+    ],
+)
+@pytest.mark.parametrize("filter_expr", ["blob IS NOT NULL", "blob.size > 0"])
+def test_blob_filter_preserves_binary_output(tmp_path, prefilter, indexed, filter_expr):
+    vectors = pa.FixedSizeListArray.from_arrays(
+        pa.array(
+            [float(row) for row in range(32) for _ in range(2)], type=pa.float32()
+        ),
+        2,
+    )
+    payloads = [None if row % 3 == 1 else bytes([row]) for row in range(32)]
+    dataset = lance.write_dataset(
+        pa.table({"vector": vectors, "blob": lance.blob_array(payloads)}),
+        tmp_path / "vectors.lance",
+        data_storage_version="2.2",
+        max_rows_per_file=16,
+    )
+    if indexed:
+        dataset.create_index("vector", "IVF_FLAT", num_partitions=2)
+    scanner = dataset.scanner(
+        columns=["blob"],
+        filter=filter_expr,
+        prefilter=bool(prefilter),
+        nearest=(
+            {"column": "vector", "q": [0.0, 0.0], "k": 32, "nprobes": 2}
+            if prefilter is not None
+            else None
+        ),
+        blob_handling="all_binary",
+    )
+    if indexed:
+        assert "ANNSubIndex" in scanner.explain_plan()
+    result = scanner.to_table()
+    assert result["blob"].type == pa.large_binary()
+    assert sorted(result["blob"].to_pylist()) == sorted(
+        value for value in payloads if value is not None
+    )

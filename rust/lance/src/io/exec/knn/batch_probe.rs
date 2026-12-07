@@ -149,10 +149,24 @@ pub(super) async fn plan_batch_probes(
     // environment overrides, so it is selected here rather than on the CPU pool.
     let policy =
         AutoProbePolicy::from_env(&query, index.as_ref(), prefilter, segment_prefilter).await?;
-    spawn_cpu(move || -> DataFusionResult<Vec<QueryProbePlan>> {
+    let total_work = query_count
+        .saturating_mul(index.total_partitions())
+        .saturating_mul(dim);
+    let max_tasks = lance_core::utils::tokio::get_num_compute_intensive_cpus().max(1);
+    let task_count = if query_count >= 4 && total_work > 262_144 && max_tasks > 1 {
+        query_count.min(max_tasks)
+    } else {
+        1
+    };
+
+    let plan_range = move |index: Arc<dyn VectorIndex>,
+                           query: Query,
+                           start: usize,
+                           end: usize|
+          -> DataFusionResult<Vec<QueryProbePlan>> {
         let metric = index.metric_type();
-        let mut plans = Vec::with_capacity(query_count);
-        for query_index in 0..query_count {
+        let mut plans = Vec::with_capacity(end - start);
+        for query_index in start..end {
             let mut single_query = query.clone();
             single_query.key = query.key.slice(query_index * dim, dim);
             // The scanner rejects `nprobes(0)` for the batch path (the single-query
@@ -182,8 +196,30 @@ pub(super) async fn plan_batch_probes(
             });
         }
         Ok(plans)
-    })
-    .await
+    };
+
+    if task_count == 1 {
+        return spawn_cpu(move || plan_range(index, query, 0, query_count)).await;
+    }
+
+    let queries_per_task = query_count.div_ceil(task_count);
+    let mut tasks = Vec::with_capacity(task_count);
+    let mut start = 0;
+    while start < query_count {
+        let end = (start + queries_per_task).min(query_count);
+        let idx_clone = index.clone();
+        let q_clone = query.clone();
+        tasks.push(spawn_cpu(move || {
+            plan_range(idx_clone, q_clone, start, end)
+        }));
+        start = end;
+    }
+    let chunks = futures::future::try_join_all(tasks).await?;
+    let mut plans = Vec::with_capacity(query_count);
+    for mut chunk in chunks {
+        plans.append(&mut chunk);
+    }
+    Ok(plans)
 }
 
 /// Push a `search_partitions_batch` result batch into a query's bounded
@@ -237,15 +273,25 @@ pub(super) async fn search_batch(
         .iter()
         .flat_map(|parts| parts.values().iter().copied())
         .collect();
-    // The batch search loads each distinct partition once for every query that
-    // probes it, so the union is the honest "partitions searched" count.
-    metrics
-        .partitions_searched
-        .add(distinct_partitions.len() as usize);
     let index_metrics: Arc<dyn MetricsCollector> = Arc::new(metrics.index_metrics.clone());
     let per_query = index
-        .search_partitions_batch(query, partitions, q_c_dists, pre_filter, index_metrics)
+        .search_partitions_batch(
+            query,
+            partitions,
+            q_c_dists,
+            pre_filter.clone(),
+            index_metrics,
+        )
         .await?;
+    // The batch search loads each distinct partition once for every query that
+    // probes it, so the union is the honest "partitions searched" count. When
+    // the prefilter selects nothing, `search_partitions_batch` short-circuits
+    // before loading any partitions.
+    if !pre_filter.selects_nothing() {
+        metrics
+            .partitions_searched
+            .add(distinct_partitions.len() as usize);
+    }
     // A mismatch would silently drop or misattribute results.
     if per_query.len() != query_count {
         return Err(DataFusionError::Internal(format!(

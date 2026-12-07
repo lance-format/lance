@@ -531,7 +531,8 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
     each process will load the entire filtered dataset and discard the rows that are
     not assigned to it.  The resulting stream is then randomized via a reservoir
     sampler.  This does not perfectly randomize the stream but it should generate
-    a stream that is random enough for many use cases.
+    a stream that is random enough for many use cases. Each randomized filtered
+    iterator draws from its own generator seeded with the sampler's seed plus epoch.
 
     """
 
@@ -634,7 +635,7 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
             yield from shard_scan
             return
 
-        random.seed(self._seed + self._epoch)
+        rng = random.Random(self._seed + self._epoch)
         heap = []
         # We want to randomize the incoming sequence.  The normal approach
         # is to pull the whole thing in memory and run fisher-yates.  We
@@ -650,7 +651,7 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         # the default batch size
         k = 256
         for batch in shard_scan:
-            priority = random.randint(0, k * 2 - 1)
+            priority = rng.randint(0, k * 2 - 1)
             entry = PrioritizedItem(priority, batch)
             if len(heap) < k:
                 heappush(heap, entry)

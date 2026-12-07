@@ -519,6 +519,11 @@ impl FragmentReader {
     where
         F: Fn(&'a dyn GenericFileReader) -> BoxFuture<'a, Result<ReadBatchTaskStream>>,
     {
+        if batch_size == 0 {
+            return Err(Error::invalid_input(
+                "batch_size must be greater than zero".to_string(),
+            ));
+        }
         let total_num_rows = self.num_physical_rows as u32;
         // Note that the fragment length might be considerably smaller if there are deleted rows.
         // E.g. if a fragment has 100 rows but rows 0..10 are deleted we still need to make
@@ -729,6 +734,11 @@ impl FragmentReader {
         ranges: Arc<[Range<u64>]>,
         batch_size: u32,
     ) -> Result<ReadBatchFutStream> {
+        if batch_size == 0 {
+            return Err(Error::invalid_input(
+                "batch_size must be greater than zero".to_string(),
+            ));
+        }
         let total_num_rows = self.num_physical_rows as u32;
         let params = ReadBatchParams::Ranges(ranges.clone());
         // Validate physical ranges before subtracting endpoints to count rows.

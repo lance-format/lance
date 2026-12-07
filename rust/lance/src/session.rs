@@ -506,6 +506,7 @@ impl Session {
         metadata_cache: CacheSpec,
         store_registry: Arc<ObjectStoreRegistry>,
     ) -> Self {
+        let metadata_cache_is_shared = matches!(metadata_cache, CacheSpec::Backend(_));
         let index_cache = Self::build_cache(
             index_cache,
             DEFAULT_INDEX_CACHE_SIZE,
@@ -519,11 +520,14 @@ impl Session {
             CacheMetricsKind::Metadata,
         );
         let index_cache = GlobalIndexCache(index_cache);
-        let table_session =
+        let mut table_session =
             TableSession::with_caches(index_cache.0.clone(), metadata_cache, store_registry)
                 .with_index_metadata_observer(
                     crate::index::loading::warn_about_unsupported_indices,
                 );
+        if !metadata_cache_is_shared {
+            table_session = table_session.with_private_metadata_cache();
+        }
         Self {
             index_cache,
             table_session: Arc::new(table_session),

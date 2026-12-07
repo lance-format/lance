@@ -34,8 +34,10 @@ MetricType = Literal["l2", "euclidean", "dot", "cosine"]
 
 
 def _check_take_indices(indices) -> None:
-    """Reject negative take indices before they reach the unsigned bindings."""
+    """Reject negative or null take indices before they reach the bindings."""
     if isinstance(indices, (pa.Array, pa.ChunkedArray)):
+        if indices.null_count:
+            raise ValueError("indices must not contain nulls")
         if pa.types.is_signed_integer(indices.type) and indices.null_count < len(
             indices
         ):
@@ -57,6 +59,8 @@ def _check_take_indices(indices) -> None:
         return
     if isinstance(indices, (list, tuple)):
         for i in indices:
+            if i is None:
+                raise ValueError("indices must not contain nulls")
             is_integer = isinstance(i, int) or (
                 _check_for_numpy(i) and isinstance(i, np.integer)
             )

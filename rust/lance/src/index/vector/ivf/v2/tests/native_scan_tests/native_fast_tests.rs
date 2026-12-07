@@ -532,6 +532,7 @@ async fn scheduling_sizes_preserve_adversarial_cutoff_ties(#[case] parallelism: 
             pre_filter: Arc::new(NoFilter),
             control: None,
             metrics: Arc::new(NoOpMetricsCollector),
+            preloaded_probes: 0,
         };
         async move {
             let trace = Arc::new(SearchTrace {
