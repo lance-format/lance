@@ -3661,3 +3661,40 @@ async fn test_row_offset_filter_applies_limit_after_filter(
         "predicate: {predicate}, limit: {limit:?}, offset: {offset:?}"
     );
 }
+
+#[tokio::test]
+async fn test_filter_with_registered_udf() {
+    let udf = Arc::new(datafusion::logical_expr::create_udf(
+        "test_scanner_registered_udf",
+        vec![DataType::Utf8],
+        DataType::Utf8,
+        datafusion::logical_expr::Volatility::Immutable,
+        Arc::new(|args: &[datafusion::logical_expr::ColumnarValue]| Ok(args[0].clone())),
+    ));
+    lance_datafusion::udf::register_filter_function(udf).unwrap();
+
+    let batch = arrow_array::record_batch!(("s", Utf8, ["high", "low", "high"])).unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .filter("test_scanner_registered_udf(s) = 'high'")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        result["s"]
+            .as_string::<i32>()
+            .iter()
+            .map(|value| value.unwrap().to_string())
+            .collect::<Vec<_>>(),
+        vec!["high".to_string(), "high".to_string()]
+    );
+}

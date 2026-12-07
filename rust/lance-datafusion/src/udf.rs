@@ -3,17 +3,25 @@
 
 //! Datafusion user defined functions
 
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
 #[cfg(not(feature = "geo"))]
 use arrow_array::ArrayRef;
 #[cfg(not(feature = "geo"))]
 use arrow_schema::DataType;
+use datafusion::logical_expr::ScalarUDF;
 #[cfg(not(feature = "geo"))]
 use datafusion::logical_expr::{Volatility, create_udf};
 use datafusion::prelude::SessionContext;
 #[cfg(not(feature = "geo"))]
 use datafusion_functions::utils::make_scalar_function;
-#[cfg(not(feature = "geo"))]
-use std::sync::Arc;
+use lance_core::{Error, Result};
 
 pub use lance_datafusion_exec::udf::{CONTAINS_TOKENS_UDF, json};
 
@@ -24,8 +32,82 @@ mod geo;
 pub(crate) use element::rewrite_element_lambdas;
 pub use element::{ANY_ELEMENT, any_element_predicate, plan_element_predicate};
 
+static FILTER_FUNCTIONS: OnceLock<Mutex<Vec<Arc<ScalarUDF>>>> = OnceLock::new();
+static FILTER_FUNCTION_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+fn filter_functions() -> &'static Mutex<Vec<Arc<ScalarUDF>>> {
+    FILTER_FUNCTIONS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn builtin_function_names() -> &'static HashSet<String> {
+    static NAMES: OnceLock<HashSet<String>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        let ctx = SessionContext::new();
+        register_builtin_functions(&ctx);
+        ctx.state_ref()
+            .read()
+            .scalar_functions()
+            .keys()
+            .cloned()
+            .collect()
+    })
+}
+
+/// Register a function that Lance filter strings can reference.
+///
+/// Registration is process-wide: every session Lance builds afterwards includes
+/// `func`, and sessions cached before registration stop being reused. Register
+/// once before running queries that need the function. Names already used by
+/// built-in or previously registered functions are rejected.
+///
+/// ```
+/// # use std::sync::Arc;
+/// # use arrow_schema::DataType;
+/// # use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
+/// # use lance_datafusion::udf::register_filter_function;
+/// let udf = create_udf(
+///     "my_score",
+///     vec![DataType::Utf8],
+///     DataType::Utf8,
+///     Volatility::Immutable,
+///     Arc::new(|args: &[ColumnarValue]| Ok(args[0].clone())),
+/// );
+/// register_filter_function(Arc::new(udf)).unwrap();
+/// ```
+pub fn register_filter_function(func: Arc<ScalarUDF>) -> Result<()> {
+    let name = func.name();
+    if builtin_function_names().contains(name) {
+        return Err(Error::invalid_input(format!(
+            "filter function '{name}' conflicts with a built-in function"
+        )));
+    }
+    let mut functions = filter_functions()
+        .lock()
+        .map_err(|_| Error::internal("filter function registration lock poisoned"))?;
+    if functions.iter().any(|registered| registered.name() == name) {
+        return Err(Error::invalid_input(format!(
+            "filter function '{name}' is already registered"
+        )));
+    }
+    functions.push(func);
+    FILTER_FUNCTION_GENERATION.fetch_add(1, Ordering::Release);
+    Ok(())
+}
+
+pub(crate) fn filter_function_generation() -> u64 {
+    FILTER_FUNCTION_GENERATION.load(Ordering::Acquire)
+}
+
 /// Register UDF functions to datafusion context.
 pub fn register_functions(ctx: &SessionContext) {
+    register_builtin_functions(ctx);
+    let functions = filter_functions().lock().unwrap_or_else(|e| e.into_inner());
+    for func in functions.iter() {
+        ctx.register_udf(func.as_ref().clone());
+    }
+}
+
+fn register_builtin_functions(ctx: &SessionContext) {
     ctx.register_udf(CONTAINS_TOKENS_UDF.clone());
     // JSON functions
     ctx.register_udf(json::json_extract_udf());
