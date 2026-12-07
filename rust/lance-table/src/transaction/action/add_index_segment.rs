@@ -791,6 +791,31 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::carried_twice(
+        vec![FieldRef::Committed(0)],
+        vec![FieldRef::Committed(1), FieldRef::Committed(1)],
+        "more than once"
+    )]
+    #[case::carried_without_keys(Vec::new(), vec![FieldRef::Committed(1)], "no fields")]
+    fn test_a_malformed_covering_declaration_is_refused_on_construction(
+        #[case] fields: Vec<FieldRef>,
+        #[case] covering_fields: Vec<FieldRef>,
+        #[case] message: &str,
+    ) {
+        let error = AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+            covering_fields,
+            ..segment("idx", fields).into_parts()
+        })
+        .unwrap_err();
+
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains(message),
+            "unexpected error: {error}"
+        );
+    }
+
     #[test]
     fn test_a_second_segment_extends_the_same_index() {
         let manifest = two_fragment_manifest();
