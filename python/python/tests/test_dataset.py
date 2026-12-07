@@ -2394,6 +2394,98 @@ def test_count_rows(tmp_path: Path):
 
 
 @pytest.mark.parametrize(
+    ("options", "scan_ids"),
+    [
+        pytest.param({"limit": 2}, [4, 1], id="limit"),
+        pytest.param({"offset": 2}, [2, 3, 0, 5], id="offset"),
+        pytest.param({"order_by": ["id"]}, list(range(6)), id="order-by"),
+        pytest.param(
+            {"limit": 2, "filter": {"filter": pc.field("id") >= 0}},
+            [4, 1],
+            id="wrapped-arrow-filter",
+        ),
+        pytest.param(
+            {"limit": 2, "filter": {"filter": {"expr_filter": pc.field("id") >= 0}}},
+            [4, 1],
+            id="wrapped-structured-filter",
+        ),
+    ],
+)
+def test_count_rows_with_pagination_or_ordering_defaults(tmp_path, options, scan_ids):
+    dataset = lance.write_dataset(
+        pa.table({"id": [4, 1, 2, 3, 0, 5]}), tmp_path, max_rows_per_file=3
+    )
+    reopened = lance.dataset(tmp_path, default_scan_options=options)
+    predicate = pc.field("id") >= 1
+
+    assert reopened.count_rows() == 6
+    assert reopened.count_rows(filter="id >= 1") == 5
+    assert dataset.count_rows(filter=predicate) == 5
+    assert reopened.count_rows(filter=predicate) == 5
+    assert reopened.to_table()["id"].to_pylist() == scan_ids
+
+
+def test_count_rows_pagination_with_fragment_scope(tmp_path):
+    dataset = lance.write_dataset(
+        pa.table({"id": range(6)}), tmp_path, max_rows_per_file=3
+    )
+    fragment_scope = {"fragments": dataset.get_fragments()[1:]}
+    scoped = lance.dataset(tmp_path, default_scan_options=fragment_scope)
+    paginated = lance.dataset(
+        tmp_path, default_scan_options={**fragment_scope, "limit": 1}
+    )
+    predicate = pc.field("id") >= 1
+    assert scoped.count_rows(filter=predicate) == 3
+    assert paginated.count_rows(filter=predicate) == 3
+    assert paginated.to_table()["id"].to_pylist() == [3]
+
+
+def test_count_rows_pagination_uses_bound_scanner(tmp_path):
+    small = lance.write_dataset(pa.table({"id": range(2)}), tmp_path / "small")
+    lance.write_dataset(pa.table({"id": range(4)}), tmp_path / "large")
+    large = lance.dataset(tmp_path / "large", default_scan_options={"limit": 1})
+    large.scanner = small.scanner
+    assert large.count_rows(filter=pc.field("id") >= 0) == 2
+
+
+def test_count_rows_pagination_with_scanner_wrapper(tmp_path):
+    lance.write_dataset(pa.table({"id": range(6)}), tmp_path, max_rows_per_file=3)
+
+    class TailDataset(lance.LanceDataset):
+        def scanner(self, **kwargs):
+            return super().scanner(fragments=self.get_fragments()[1:], **kwargs)
+
+    tail = TailDataset(tmp_path, default_scan_options={"limit": 1})
+    assert tail.count_rows(filter=pc.field("id") >= 0) == 3
+    assert tail.scanner().to_table()["id"].to_pylist() == [3]
+
+
+def test_count_rows_pagination_keeps_scanner_version(tmp_path):
+    lance.write_dataset(pa.table({"id": range(6)}), tmp_path, max_rows_per_file=3)
+    dataset = lance.dataset(tmp_path, default_scan_options={"limit": 1})
+    predicate = pc.field("id") >= 3
+    selected = dataset.scanner(filter=predicate)
+    dataset.delete("id >= 3")
+    dataset.scanner = lambda **kwargs: selected
+
+    assert selected.to_table()["id"].to_pylist() == [3]
+    assert dataset.count_rows(filter=predicate) == 3
+
+
+def test_count_rows_keeps_pagination_for_saved_search(tmp_path):
+    vectors = pa.FixedSizeListArray.from_arrays(pa.array(range(8), pa.float32()), 2)
+    lance.write_dataset(pa.table({"id": range(4), "vector": vectors}), tmp_path)
+    search = {"nearest": {"column": "vector", "q": [0.0, 0.0], "k": 3}}
+    predicate = pc.field("id") >= 0
+
+    searched = lance.dataset(tmp_path, default_scan_options=search)
+    assert searched.count_rows(filter=predicate) == 3
+    paginated = lance.dataset(tmp_path, default_scan_options={**search, "limit": 2})
+    with pytest.raises(ValueError, match="limit/offset with aggregate"):
+        paginated.count_rows(filter=predicate)
+
+
+@pytest.mark.parametrize(
     ("predicate", "expected"),
     [(None, [3, 3]), ("a < 4", [3, 1]), (pc.field("a") < 4, [3, 1])],
     ids=["unfiltered", "sql", "arrow"],
