@@ -27,11 +27,10 @@ async fn test_write_invalid_json_reports_field_and_row(
     #[case] location: &str,
 ) {
     let extra_field = ArrowField::new("extra", DataType::Utf8, true).with_metadata(
-        [(
+        std::collections::HashMap::from([(
             ARROW_EXT_NAME_KEY.to_string(),
             ARROW_JSON_EXT_NAME.to_string(),
-        )]
-        .into(),
+        )]),
     );
     let extra: ArrayRef = Arc::new(StringArray::from(vec![
         Some(r#"{"codec":"h264"}"#),

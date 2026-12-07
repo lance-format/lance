@@ -134,6 +134,14 @@ pub trait QuantizerBuildParams: Send + Sync {
     fn use_residual(_: DistanceType) -> bool {
         false
     }
+
+    /// Whether these params already carry a precomputed quantizer artifact
+    /// (e.g. a PQ codebook trained elsewhere). When true, callers building a
+    /// quantizer can skip sampling training data: [`Quantization::build`] does
+    /// not use it.
+    fn is_precomputed(&self) -> bool {
+        false
+    }
 }
 
 impl QuantizerBuildParams for () {
@@ -444,6 +452,11 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
     /// Get the number of partitions in the storage.
     pub fn num_partitions(&self) -> usize {
         self.ivf.num_partitions()
+    }
+
+    /// Stored vector counts in partition-ID order.
+    pub fn partition_lengths(&self) -> &[u32] {
+        &self.ivf.lengths
     }
 
     /// Load one partition of vector storage.

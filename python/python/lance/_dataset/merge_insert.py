@@ -11,6 +11,7 @@ import pyarrow as pa
 
 from ..lance import _MergeInsertBuilder
 from ..types import _coerce_source
+from .scanner import _check_non_negative
 
 if TYPE_CHECKING:
     from datetime import timedelta
@@ -302,6 +303,7 @@ class MergeInsertBuilder(_MergeInsertBuilder):
 
         Default is 10.
         """
+        _check_non_negative("max_retries", max_retries)
         return super(MergeInsertBuilder, self).conflict_retries(max_retries)
 
     def retry_timeout(self, timeout: timedelta) -> "MergeInsertBuilder":

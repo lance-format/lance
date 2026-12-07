@@ -18,6 +18,7 @@ use lance_core::{
     datatypes::{Field, Projection, Schema},
 };
 use lance_file::version::ConcreteFileVersion;
+use lance_io::read_budget::BudgetReader;
 use lance_table::format::Fragment;
 
 use super::Dataset;
@@ -44,18 +45,34 @@ pub fn create_scan_stream(
     offsets: Option<Range<u64>>,
     projection: Arc<Schema>,
     config: LanceScanConfig,
+    read_budget: Option<BudgetReader>,
     metrics: &ExecutionPlanMetricsSet,
     partition: usize,
+    fragment_id_column: Option<crate::io::exec::FragmentIdColumn>,
 ) -> datafusion::error::Result<LanceStream> {
     match version {
         ConcreteFileVersion::V1 => LanceStream::try_new_v1(
-            dataset, fragments, offsets, projection, config, metrics, partition,
+            dataset,
+            fragments,
+            offsets,
+            projection,
+            config,
+            metrics,
+            partition,
+            fragment_id_column,
         ),
         ConcreteFileVersion::V2_0
         | ConcreteFileVersion::V2_1
         | ConcreteFileVersion::V2_2
         | ConcreteFileVersion::V2_3 => LanceStream::try_new_v2(
-            dataset, fragments, offsets, projection, config, metrics, partition,
+            dataset,
+            fragments,
+            offsets,
+            projection,
+            config,
+            read_budget,
+            metrics,
+            partition,
         ),
     }
 }
@@ -435,6 +452,14 @@ pub fn merge_insert_indexed_take(
                 Some(index_mapper),
             )?))
         }
+    }
+}
+
+/// Whether the file reader supports structural byte-sized decoding.
+pub fn supports_byte_bounded_decode(version: ConcreteFileVersion) -> bool {
+    match version {
+        ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 => false,
+        ConcreteFileVersion::V2_1 | ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3 => true,
     }
 }
 

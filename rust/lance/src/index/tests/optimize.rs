@@ -9,6 +9,9 @@ use crate::index::frag_reuse::{
     MissingCoverageReason, frag_reuse_entry_appending, segment_coverage_reason,
 };
 use crate::index::frag_reuse_reader::tests::{persist_fixture, prepare_partition};
+use arrow::datatypes::UInt64Type;
+use lance_core::ROW_ID;
+use lance_index::MAX_PARTITION_SIZE_FACTOR;
 use lance_index::scalar::inverted::METADATA_FILE;
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::{IndexStore, index_files_to_table};
@@ -969,15 +972,17 @@ async fn test_optimize_empty_code_fts_index_preserves_params(#[case] block_size:
 }
 
 #[rstest]
-#[case::btree(IndexType::BTree, "id", "page_lookup.lance", false)]
-#[case::fts(IndexType::Inverted, "text", "tokens.lance", false)]
-#[case::fts_036(IndexType::Inverted, "text", "tokens.lance", true)]
+#[case::btree(IndexType::BTree, "id", "page_lookup.lance", false, false)]
+#[case::fts(IndexType::Inverted, "text", "tokens.lance", false, false)]
+#[case::fts_036(IndexType::Inverted, "text", "tokens.lance", true, false)]
+#[case::fts_streamed(IndexType::Inverted, "text", "tokens.lance", false, true)]
 #[tokio::test]
 async fn test_optimize_reports_segment_open_errors(
     #[case] index_type: IndexType,
     #[case] column: &str,
     #[case] file_suffix: &str,
     #[case] has_036_type_url: bool,
+    #[case] second_segment: bool,
     #[values(false, true)] is_missing_file: bool,
 ) {
     let test_dir = TempStrDir::default();
@@ -1035,18 +1040,28 @@ async fn test_optimize_reports_segment_open_errors(
         .into_reader_rows(RowCount::from(4), BatchCount::from(1));
     dataset.append(appended, None).await.unwrap();
 
+    let options = if second_segment {
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        OptimizeOptions::merge(2)
+    } else {
+        OptimizeOptions::default()
+    };
+
     // Reopen with a fresh session so a cached index cannot hide the missing file.
     let mut dataset = Dataset::open(&test_dir).await.unwrap();
     let original = dataset.load_indices_by_name("test_idx").await.unwrap();
     let version = dataset.version().version;
-    let plan = crate::index::optimize::plan_optimize_indices(&dataset, &OptimizeOptions::default())
+    let plan = crate::index::optimize::plan_optimize_indices(&dataset, &options)
         .await
         .unwrap();
     assert_eq!(plan.tasks.len(), 1);
     assert_eq!(plan.tasks[0].reference.name, "test_idx");
 
+    let segment = &original[usize::from(second_segment)];
     if is_missing_file {
-        let segment = &original[0];
         let file = segment
             .files
             .as_ref()
@@ -1066,7 +1081,7 @@ async fn test_optimize_reports_segment_open_errors(
             .unwrap();
     }
 
-    let result = dataset.optimize_indices(&OptimizeOptions::default()).await;
+    let result = dataset.optimize_indices(&options).await;
     let dataset = Dataset::open(&test_dir).await.unwrap();
     let indices = dataset.load_indices_by_name("test_idx").await.unwrap();
     if is_missing_file {
@@ -1075,6 +1090,10 @@ async fn test_optimize_reports_segment_open_errors(
         let message = error.to_string();
         assert!(message.contains("index 'test_idx'"), "{message}");
         assert!(message.contains(&format!("column '{column}'")), "{message}");
+        assert!(
+            message.contains(&format!("segment {}", segment.uuid)),
+            "{message}"
+        );
         assert!(message.contains(file_suffix), "{message}");
         assert!(
             message.to_ascii_lowercase().contains("not found"),
@@ -1090,6 +1109,147 @@ async fn test_optimize_reports_segment_open_errors(
             .collect();
         assert_eq!(covered, RoaringBitmap::from_iter([0, 1]));
     }
+}
+
+#[tokio::test]
+async fn fm_optimize_under_tagged_history_preserves_usable_coverage() {
+    let mut dataset = gen_batch()
+        .col("i", array::step::<Int32Type>())
+        .col(
+            "text",
+            array::cycle_utf8_literals(&["hello world", "lance"]),
+        )
+        .into_ram_dataset(FragmentCount(4), FragmentRowCount(2))
+        .await
+        .unwrap();
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::Fm,
+            Some("text_idx".into()),
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::Fm),
+            false,
+        )
+        .await
+        .unwrap();
+    dataset
+        .apply_commit(
+            Transaction::new(
+                dataset.manifest.version,
+                Operation::ReserveFragments { num_fragments: 2 },
+                None,
+            ),
+            &Default::default(),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+    let old_fragments = dataset.fragments()[..2].to_vec();
+    let (transition, new_fragments) = prepare_partition(&dataset, &[0, 1], 4).await;
+    let frag_reuse_index = Some(
+        frag_reuse_entry_appending(&dataset, vec![transition])
+            .await
+            .unwrap(),
+    );
+    dataset
+        .apply_commit(
+            Transaction::new(
+                dataset.manifest.version,
+                Operation::Rewrite {
+                    groups: vec![RewriteGroup {
+                        old_fragments,
+                        new_fragments,
+                    }],
+                    rewritten_indices: vec![],
+                    frag_reuse_index,
+                },
+                None,
+            ),
+            &Default::default(),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+
+    let before = dataset.load_indices_by_name("text_idx").await.unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(
+        before[0].fragment_bitmap,
+        Some(RoaringBitmap::from_iter([2, 3]))
+    );
+    assert_eq!(
+        segment_coverage_reason(&dataset, &before[0]).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        dataset.unindexed_fragments("text_idx").await.unwrap().len(),
+        2
+    );
+
+    // Repeated maintenance must keep the directly readable segment rather than
+    // replace it with one the reader excludes for covering destinations 4 and 5.
+    for _ in 0..2 {
+        dataset
+            .optimize_indices(&OptimizeOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            dataset.load_indices_by_name("text_idx").await.unwrap(),
+            before
+        );
+        assert_eq!(
+            dataset.unindexed_fragments("text_idx").await.unwrap().len(),
+            2
+        );
+        dataset.index_statistics("text_idx").await.unwrap();
+    }
+
+    let plan = crate::index::optimize::plan_optimize_indices(&dataset, &OptimizeOptions::default())
+        .await
+        .unwrap();
+    assert!(plan.tasks.is_empty());
+    assert!(plan.merges.is_empty());
+
+    let error = dataset
+        .optimize_indices(&OptimizeOptions::default().index_names(vec!["text_idx".into()]))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+    assert!(
+        error.to_string().contains("cannot be translated"),
+        "{error}"
+    );
+
+    // Retaining history must not block a rebuild once its destinations are gone.
+    dataset.delete("i < 4").await.unwrap();
+    assert!(
+        dataset
+            .load_indices()
+            .await
+            .unwrap()
+            .iter()
+            .any(lance_table::system_index::frag_reuse::metadata::is_tagged)
+    );
+    let appended = gen_batch()
+        .col("i", array::step::<Int32Type>())
+        .col(
+            "text",
+            array::cycle_utf8_literals(&["hello world", "lance"]),
+        )
+        .into_reader_rows(RowCount::from(2), BatchCount::from(1));
+    dataset.append(appended, None).await.unwrap();
+    dataset
+        .optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap();
+    assert!(
+        dataset
+            .unindexed_fragments("text_idx")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    dataset.index_statistics("text_idx").await.unwrap();
 }
 
 #[rstest]
@@ -1494,7 +1654,13 @@ async fn test_optimize_skips_an_index_with_an_unavailable_tokenizer(
     let details = if has_manifest_tokenizer {
         InvertedIndexDetails::try_from(&params).unwrap()
     } else {
-        InvertedIndexDetails::default()
+        // Model details that carry no tokenizer configuration -- the case
+        // under test -- while still recording the posting format, which every
+        // writer of this segment's index_version does.
+        InvertedIndexDetails {
+            posting_format_version: Some(params.resolved_format_version().index_version()),
+            ..Default::default()
+        }
     };
     segment.index_details = Some(Arc::new(prost_types::Any::from_msg(&details).unwrap()));
     dataset
@@ -1770,4 +1936,170 @@ async fn test_optimize_rebuilds_dormant_vector_index_instead_of_merging_stale_ro
         distance > 1_000.0,
         "nearest distance {distance} should reflect the rewritten vectors, not stale postings"
     );
+}
+
+/// An index built on a small table and maintained only by appends: with
+/// rebalancing the appends split every partition that outgrows the target
+/// recorded at build time, so the summed partition sizes stay under the split
+/// threshold and the partition count follows the table; without it every
+/// append is a delta that keeps the build-time partitions.
+#[rstest]
+#[case::append(OptimizeOptions::append(), false)]
+#[case::append_with_rebalancing(OptimizeOptions::append().with_partition_rebalancing(), true)]
+#[tokio::test]
+async fn test_append_with_rebalancing_grows_partitions(
+    #[case] options: OptimizeOptions,
+    #[case] rebalances: bool,
+    #[values(false, true)] enable_stable_row_ids: bool,
+    #[values(false, true)] distributed: bool,
+) {
+    const DIMENSION: i32 = 4;
+    const TARGET_PARTITION_SIZE: usize = 64;
+    const INITIAL_ROWS: usize = 128;
+    const APPENDS: usize = 6;
+    const ROWS_PER_FRAGMENT: usize = 160;
+    const NUM_QUERIES: usize = 8;
+    const NPROBES: usize = 6;
+    const K: usize = 10;
+    let split_threshold = MAX_PARTITION_SIZE_FACTOR * TARGET_PARTITION_SIZE;
+    let total_rows = INITIAL_ROWS + APPENDS * 2 * ROWS_PER_FRAGMENT;
+
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "vector",
+        DataType::FixedSizeList(
+            Arc::new(Field::new("item", DataType::Float32, true)),
+            DIMENSION,
+        ),
+        false,
+    )]));
+    let batch = |rows: usize| {
+        let values = generate_random_array(rows * DIMENSION as usize);
+        let vectors = FixedSizeListArray::try_new_from_values(values, DIMENSION).unwrap();
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(vectors)]).unwrap()
+    };
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch(INITIAL_ROWS))], schema.clone()),
+        "memory://",
+        Some(WriteParams {
+            enable_stable_row_ids,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let params = VectorIndexParams::with_ivf_flat_params(
+        DistanceType::L2,
+        IvfBuildParams::with_target_partition_size(TARGET_PARTITION_SIZE),
+    );
+    dataset
+        .create_index(&["vector"], IndexType::Vector, None, &params, false)
+        .await
+        .unwrap();
+    assert_eq!(trained_partitions(&dataset).await, vec![2]);
+
+    for _ in 0..APPENDS {
+        let fragments = vec![Ok(batch(ROWS_PER_FRAGMENT)), Ok(batch(ROWS_PER_FRAGMENT))];
+        dataset
+            .append(
+                RecordBatchIterator::new(fragments, schema.clone()),
+                Some(WriteParams {
+                    max_rows_per_file: ROWS_PER_FRAGMENT,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        if distributed {
+            let plan = crate::index::optimize::plan_optimize_indices(&dataset, &options)
+                .await
+                .unwrap();
+            let mut built = Vec::new();
+            for task in &plan.tasks {
+                assert_eq!(task.enable_partition_rebalancing, rebalances);
+                built.extend(task.execute(&dataset).await.unwrap());
+            }
+            let mut merged = Vec::new();
+            for merge in &plan.merges {
+                merged.extend(merge.execute(&dataset, &built).await.unwrap());
+            }
+            crate::index::optimize::commit_optimize_indices(&mut dataset, merged, &options)
+                .await
+                .unwrap();
+        } else {
+            dataset.optimize_indices(&options).await.unwrap();
+        }
+        assert!(
+            dataset
+                .unindexed_fragments("vector_idx")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    let logical_index = dataset
+        .open_logical_vector_index("vector", "vector_idx")
+        .await
+        .unwrap();
+    let segment_partition_sizes = logical_index.as_ivf().unwrap().partition_sizes();
+    let num_partitions = segment_partition_sizes[0].1.len();
+    // Every segment shares one model, so a query probes each partition's rows
+    // summed over the segments.
+    assert!(
+        segment_partition_sizes
+            .iter()
+            .all(|(_, sizes)| sizes.len() == num_partitions)
+    );
+    let mut summed_sizes = vec![0; num_partitions];
+    for (_, sizes) in &segment_partition_sizes {
+        for (summed, size) in summed_sizes.iter_mut().zip(sizes) {
+            *summed += size;
+        }
+    }
+    assert_eq!(summed_sizes.iter().sum::<usize>(), total_rows);
+    let largest = *summed_sizes.iter().max().unwrap();
+    if rebalances {
+        assert!(
+            largest <= split_threshold,
+            "largest partition {largest} is above {split_threshold}: {summed_sizes:?}"
+        );
+        assert!(
+            num_partitions >= total_rows.div_ceil(split_threshold),
+            "{num_partitions} partitions for {total_rows} rows"
+        );
+    } else {
+        assert_eq!(num_partitions, 2);
+        assert_eq!(segment_partition_sizes.len(), 1 + APPENDS);
+        assert!(largest > split_threshold);
+    }
+
+    let queries = generate_random_array(NUM_QUERIES * DIMENSION as usize);
+    let mut hits = 0;
+    for query in queries.values().chunks(DIMENSION as usize) {
+        let query = Float32Array::from(query.to_vec());
+        let mut row_ids = Vec::with_capacity(2);
+        for use_index in [true, false] {
+            let result = dataset
+                .scan()
+                .nearest("vector", &query, K)
+                .unwrap()
+                .nprobes(NPROBES)
+                .use_index(use_index)
+                .with_row_id()
+                .try_into_batch()
+                .await
+                .unwrap();
+            row_ids.push(
+                result[ROW_ID]
+                    .as_primitive::<UInt64Type>()
+                    .values()
+                    .iter()
+                    .copied()
+                    .collect::<HashSet<_>>(),
+            );
+        }
+        hits += row_ids[0].intersection(&row_ids[1]).count();
+    }
+    let recall = hits as f32 / (NUM_QUERIES * K) as f32;
+    assert!(recall >= 0.5, "recall@{K} = {recall}");
 }

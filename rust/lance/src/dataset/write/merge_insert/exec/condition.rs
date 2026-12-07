@@ -151,7 +151,7 @@ impl MergeConditionExec {
                     (qualifier.cloned(), field.clone())
                 })
                 .collect(),
-            Default::default(),
+            std::collections::HashMap::new(),
         )?;
         let eval_df_schema = match &take {
             Some(take) => read.join(&DFSchema::try_from_qualified_schema(

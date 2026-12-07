@@ -17,7 +17,9 @@ use lance_core::{
     cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache},
     utils::deletion::DeletionVector,
 };
+use lance_io::object_store::ObjectStore;
 use lance_select::RowAddrMask;
+use lance_table::io::commit::ManifestLocation;
 use lance_table::system_index::frag_reuse::{CompactFragReuseIndex, FragReuseIndexDetails};
 use lance_table::{
     format::{
@@ -106,6 +108,7 @@ impl CacheKey for ManifestKey<'_> {
     }
 }
 
+/// A transaction key for an already-scoped cache, such as a tagged snapshot.
 #[derive(Debug)]
 pub struct TransactionKey {
     pub version: u64,
@@ -126,6 +129,53 @@ impl CacheKey for TransactionKey {
 
     fn write_key(&self, builder: &mut KeyBuilder) {
         builder.write_u64(self.version);
+    }
+}
+
+/// An ordinary transaction cache key for one published manifest generation.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct ManifestTransactionKey<'a> {
+    store: &'a str,
+    location: &'a ManifestLocation,
+    e_tag: &'a str,
+}
+
+impl<'a> ManifestTransactionKey<'a> {
+    pub fn new(store: &'a ObjectStore, location: &'a ManifestLocation) -> Option<Self> {
+        // A version number can be reused at the same path. Without an ETag,
+        // there is no evidence that two callers observed the same publication.
+        Some(Self {
+            store: &store.store_prefix,
+            location,
+            e_tag: location.e_tag.as_deref()?,
+        })
+    }
+}
+
+impl CacheKey for ManifestTransactionKey<'_> {
+    type ValueType = Transaction;
+
+    fn key(&self) -> Cow<'_, str> {
+        Cow::Owned(format!(
+            "txn/{}/{}/{}/{}",
+            self.location.version, self.store, self.location.path, self.e_tag
+        ))
+    }
+
+    fn type_name() -> &'static str {
+        TransactionKey::type_name()
+    }
+
+    fn schema() -> CacheKeySchema {
+        CacheKeySchema::new("lance.dataset.manifest-transaction-key", 1)
+    }
+
+    fn write_key(&self, builder: &mut KeyBuilder) {
+        builder.write_u64(self.location.version);
+        builder.write_str(self.store);
+        builder.write_str(self.location.path.as_ref());
+        builder.write_str(self.e_tag);
     }
 }
 
@@ -191,8 +241,8 @@ pub struct RowAddrMaskKey<'a> {
     pub version: u64,
     /// A dataset dropped and recreated at the same URI restarts its version
     /// history at 1, so the manifest e-tag distinguishes mask entries from
-    /// different dataset generations. Callers without one must not share a
-    /// cached mask.
+    /// different dataset generations. Without an e-tag, scope the cache to
+    /// the manifest's row visibility fingerprint.
     pub e_tag: Option<&'a str>,
     /// `Some(hash)` when the mask is restricted to a fragment subset; `None`
     /// when it covers all fragments in the dataset. Two consumers that ask
@@ -359,8 +409,8 @@ pub struct RowIdIndexKey<'a> {
     /// history at 1, so a long-lived session's cache can otherwise return the
     /// previous incarnation's index for a version number the new incarnation
     /// now also holds. The e-tag disambiguates generations the same way
-    /// [`ManifestKey::e_tag`] does. Callers without one must not
-    /// share the cached index at all (see `get_row_id_index`).
+    /// [`ManifestKey::e_tag`] does. Without an e-tag, scope the cache to
+    /// the manifest's row visibility fingerprint.
     pub e_tag: Option<&'a str>,
 }
 

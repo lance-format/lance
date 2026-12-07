@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use crate::Dataset;
-use crate::index::frag_reuse_reader::SegmentPlanParts;
+use crate::index::frag_reuse_reader::{CoverageMembership, SegmentOwnership, SegmentPlanParts};
 use crate::index::frag_reuse_v0_cache::{
     V0HistoryDigests, V0HistoryDigestsKey, v0_segment_cache_id,
 };
@@ -34,7 +34,7 @@ use object_store::path::Path;
 #[cfg(test)]
 use prost::Message;
 use roaring::RoaringBitmap;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -168,6 +168,10 @@ pub(crate) enum SegmentRemappingPlan {
     Translate {
         coverage: RoaringBitmap,
         excluded_fragments: RoaringBitmap,
+        /// Which stored rows the segment may translate, from its manifest
+        /// bitmap; `None` without one (a staged segment), which admits every
+        /// resolved row.
+        ownership: Option<SegmentOwnership>,
         fingerprint: [u8; 32],
     },
     /// Committed metadata exists but the reader derives no query coverage
@@ -215,6 +219,28 @@ impl std::fmt::Display for MissingCoverageReason {
     }
 }
 
+/// Why a [`CompositionPlanner`] leaves a segment out of coverage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CoverageExclusion {
+    /// `Unsupported`: the segment needs translation and its index type has no
+    /// batch remapper in this build.
+    NoBatchRemapper,
+    /// `Unsupported`: the history carries transitions this build cannot
+    /// interpret.
+    UnsupportedHistory,
+    /// A reason specific to this segment's own files or details.
+    Segment(MissingCoverageReason),
+}
+
+impl CoverageExclusion {
+    pub(crate) fn reason(self) -> MissingCoverageReason {
+        match self {
+            Self::NoBatchRemapper | Self::UnsupportedHistory => MissingCoverageReason::Unsupported,
+            Self::Segment(reason) => reason,
+        }
+    }
+}
+
 /// The plan of a registered segment the snapshot plan does not know (a
 /// stale cached plan): nothing is derived for it.
 const PLAN_MISS: SegmentRemappingPlan =
@@ -238,10 +264,15 @@ impl DeepSizeOf for FriQueryPlan {
                 SegmentRemappingPlan::Translate {
                     coverage,
                     excluded_fragments,
+                    ownership,
                     fingerprint,
                 } => {
                     coverage.serialized_size()
                         + excluded_fragments.serialized_size()
+                        + ownership.as_ref().map_or(0, |ownership| {
+                            ownership.stored.serialized_size()
+                                + ownership.descendants.serialized_size()
+                        })
                         + fingerprint.len()
                 }
                 _ => 0,
@@ -292,12 +323,15 @@ async fn fri_query_plan(
     mapping: &Arc<super::frag_reuse_reader::FragmentReuseIndex>,
 ) -> lance_core::Result<Arc<FriQueryPlan>> {
     let cache = dataset
-        .index_cache
-        .with_key_prefix(dataset.table_state.manifest_location.path.as_ref());
+        .table_state
+        .index_listing_cache(&dataset.manifest, &dataset.index_cache)
+        .map(|cache| cache.with_key_prefix(dataset.table_state.manifest_location.path.as_ref()));
     let key = FriQueryPlanKey {
         fri_uuid: &fri.uuid,
     };
-    if let Some(cached) = cache.get_with_key(&key).await {
+    if let Some(cache) = &cache
+        && let Some(cached) = cache.get_with_key(&key).await
+    {
         return Ok(cached);
     }
     // The listing's own `unverifiable` set, not a guess from the plan's
@@ -370,11 +404,20 @@ async fn fri_query_plan(
                     // mappings can merge them with this segment's
                     // contribution.
                     let parts = parts_by_uuid.remove(&source.uuid).unwrap_or_default();
-                    let fingerprint =
-                        mapping.translation_fingerprint(&coverage, &parts.excluded, &parts.path);
+                    let ownership = source
+                        .fragment_bitmap
+                        .as_ref()
+                        .map(|stored| mapping.segment_ownership(stored));
+                    let fingerprint = mapping.translation_fingerprint_with_ownership(
+                        &coverage,
+                        &parts.excluded,
+                        ownership.as_ref(),
+                        &parts.path,
+                    );
                     SegmentRemappingPlan::Translate {
                         coverage,
                         excluded_fragments: parts.excluded,
+                        ownership,
                         fingerprint,
                     }
                 } else if unverifiable.contains(&source.name) {
@@ -401,7 +444,8 @@ async fn fri_query_plan(
     // unreadable marker, holds for this call alone: caching the plan would
     // keep the segment unverifiable for the whole snapshot. Return it
     // uncached so the next call re-probes.
-    if unverifiable.is_empty()
+    if let Some(cache) = cache
+        && unverifiable.is_empty()
         && !plan.segments.values().any(|plan| {
             matches!(
                 plan,
@@ -517,6 +561,111 @@ pub(crate) async fn segment_coverage_reason(
     })
 }
 
+/// What an optimize pass that merges committed segments may commit for them
+/// under a tagged history.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum MergeClaim {
+    /// The live fragments the selected segments answer for (their derived
+    /// coverage, without the unindexed fragments): the merged file is written
+    /// for exactly these plus the unindexed fragments.
+    Admitted(RoaringBitmap),
+    /// The selected set cannot be merged as a whole; its segments stay as
+    /// they are.
+    Declined,
+}
+
+/// Whether optimize may merge the committed segments `selected` of index
+/// `index_name` with the `unindexed` fragments into one segment whose bitmap
+/// is the live coverage its file is written for.
+///
+/// Coverage is the one the snapshot's [`FriQueryPlan`] derives per segment of
+/// the logical index. The set is admitted only if:
+/// (i) every selected segment is registered in the plan; one it derives
+///     coverage (or identity) for has a stored bitmap, one the reader
+///     derives nothing for (withdrawn, superseded, or missing contributors)
+///     contributes no coverage and is replaced as before, and one this build
+///     cannot translate or interpret declines the set (the merge entry point
+///     has already opened every old segment, so such a segment fails there
+///     first);
+/// (ii) no unselected segment of the index derives coverage of a fragment a
+///      selected segment covers, so merging neither takes coverage from nor
+///      leaves a hole for a segment that stays;
+/// (iii) no unindexed fragment is covered by a selected segment.
+/// An unverifiable segment of the index declines too: its coverage, and so
+/// (ii), is unknown. The decision is for the whole set: members are never
+/// dropped or added to make it pass.
+///
+/// `None` on a table without a tagged history, where the merge commits what
+/// it did before.
+pub(crate) async fn tagged_merge_claim(
+    dataset: &Dataset,
+    index_name: &str,
+    selected: &[Uuid],
+    unindexed: &RoaringBitmap,
+) -> lance_core::Result<Option<MergeClaim>> {
+    let stored = super::loading::load_all_indices(dataset).await?;
+    let Some(fri) = stored
+        .iter()
+        .find(|entry| entry.name == FRAG_REUSE_INDEX_NAME)
+        .filter(|entry| entry.index_version != 0)
+    else {
+        return Ok(None);
+    };
+    if fri.index_version != 1 {
+        return Err(Error::not_supported(format!(
+            "FRI index_version {} is unsupported. Please upgrade to a newer version",
+            fri.index_version
+        )));
+    }
+    let mapping = super::frag_reuse_reader::FragmentReuseIndex::open(dataset, fri).await?;
+    let plan = fri_query_plan(dataset, fri, &stored, &mapping).await?;
+    let mut claim = RoaringBitmap::new();
+    let mut retained = RoaringBitmap::new();
+    let mut found = 0;
+    for entry in stored.iter().filter(|entry| entry.name == index_name) {
+        let is_selected = selected.contains(&entry.uuid);
+        let mut dormant = false;
+        let coverage = match plan.segments.get(&entry.uuid) {
+            Some(SegmentRemappingPlan::Identity) => entry
+                .fragment_bitmap
+                .as_ref()
+                .map(|bitmap| bitmap & dataset.table_state.fragment_bitmap.as_ref()),
+            Some(SegmentRemappingPlan::Translate { coverage, .. }) => Some(coverage.clone()),
+            Some(SegmentRemappingPlan::MissingCoverage(MissingCoverageReason::Unverifiable)) => {
+                return Ok(Some(MergeClaim::Declined));
+            }
+            Some(SegmentRemappingPlan::MissingCoverage(
+                MissingCoverageReason::Withdrawn | MissingCoverageReason::NoDerivedCoverage,
+            )) => {
+                dormant = true;
+                None
+            }
+            Some(SegmentRemappingPlan::MissingCoverage(_)) => None,
+            None => None,
+        };
+        match (is_selected, coverage) {
+            (true, Some(coverage)) if entry.fragment_bitmap.is_some() => {
+                found += 1;
+                claim |= coverage;
+            }
+            // An empty translation: the merge reads nothing from it and
+            // replaces it.
+            (true, None) if dormant => found += 1,
+            (true, _) => return Ok(Some(MergeClaim::Declined)),
+            (false, Some(coverage)) => retained |= coverage,
+            // The reader derives nothing for it, so it covers nothing.
+            (false, None) => {}
+        }
+    }
+    let admitted =
+        found == selected.len() && claim.is_disjoint(&retained) && claim.is_disjoint(unindexed);
+    Ok(Some(if admitted {
+        MergeClaim::Admitted(claim)
+    } else {
+        MergeClaim::Declined
+    }))
+}
+
 /// Why the reader derives no coverage for `source`, from what it can see of
 /// the segment without opening its files.
 async fn missing_coverage_reason(
@@ -568,7 +717,8 @@ pub(crate) type StagedRemappingPlans = HashMap<Uuid, SegmentRemappingPlan>;
 ///
 /// Every step is the one `fri_query_plan` runs per committed group
 /// (`may_need_translation`, `segment_plans`, `translation_fingerprint`), so a
-/// staged segment translates exactly as it would once committed: its
+/// staged segment translates as it would once committed, except for the
+/// ownership only a manifest bitmap establishes: its
 /// provenance is its stored bitmap, its siblings for direct coverage and
 /// exclusions are the other staged segments, and a destination the group only
 /// partly covers is simply absent from its coverage (the caller shrinks what it
@@ -578,6 +728,71 @@ pub(crate) async fn plan_staged_segments(
     dataset: &Dataset,
     segments: &[IndexMetadata],
 ) -> lance_core::Result<Option<StagedRemappingPlans>> {
+    let Some(mapping) = open_tagged_history(dataset).await? else {
+        return Ok(None);
+    };
+    let provenance: Vec<RoaringBitmap> = segments
+        .iter()
+        .map(|segment| {
+            segment.fragment_bitmap.clone().ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "CreateIndex: segment {} is missing fragment coverage",
+                    segment.uuid
+                ))
+            })
+        })
+        .collect::<lance_core::Result<_>>()?;
+    let parts = mapping.segment_plans(&provenance);
+    let stored = super::loading::load_all_indices(dataset).await?;
+    let manifest_bitmaps: HashMap<Uuid, &RoaringBitmap> = stored
+        .iter()
+        .filter_map(|entry| Some((entry.uuid, entry.fragment_bitmap.as_ref()?)))
+        .collect();
+    let mut plans = HashMap::with_capacity(segments.len());
+    for (segment, parts) in segments.iter().zip(parts) {
+        let plan = if !mapping.may_need_translation(segment.fragment_bitmap.as_ref()) {
+            SegmentRemappingPlan::Identity
+        } else {
+            // A committed source owns what its manifest bitmap says, whichever
+            // bitmap the caller holds. A staged source keeps admitting every
+            // resolved row: its admission is not decided here.
+            let ownership = manifest_bitmaps
+                .get(&segment.uuid)
+                .map(|stored| mapping.segment_ownership(stored));
+            let fingerprint = mapping.translation_fingerprint_with_ownership(
+                &parts.coverage,
+                &parts.excluded,
+                ownership.as_ref(),
+                &parts.path,
+            );
+            SegmentRemappingPlan::Translate {
+                coverage: parts.coverage,
+                excluded_fragments: parts.excluded,
+                ownership,
+                fingerprint,
+            }
+        };
+        plans.insert(segment.uuid, plan);
+    }
+    Ok(Some(plans))
+}
+
+/// The tagged history of this snapshot, for planning segment groups the
+/// manifest does not list; `None` on a table without one.
+async fn open_tagged_history(
+    dataset: &Dataset,
+) -> lance_core::Result<Option<Arc<super::frag_reuse_reader::FragmentReuseIndex>>> {
+    let Some(fri) = tagged_history_entry(dataset).await? else {
+        return Ok(None);
+    };
+    let mapping = super::frag_reuse_reader::FragmentReuseIndex::open(dataset, &fri).await?;
+    Ok(Some(mapping))
+}
+
+/// The tagged-history entry of this snapshot, read from the index listing
+/// alone; `None` on a table without one. Refuses a history this build cannot
+/// interpret.
+async fn tagged_history_entry(dataset: &Dataset) -> lance_core::Result<Option<IndexMetadata>> {
     let stored = super::loading::load_all_indices(dataset).await?;
     let Some(fri) = stored
         .iter()
@@ -593,35 +808,167 @@ pub(crate) async fn plan_staged_segments(
         )));
     }
     lance_index::scalar::check_batch_remapping_entry()?;
-    let mapping = super::frag_reuse_reader::FragmentReuseIndex::open(dataset, fri).await?;
-    let provenance: Vec<RoaringBitmap> = segments
-        .iter()
-        .map(|segment| {
-            segment.fragment_bitmap.clone().ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "CreateIndex: segment {} is missing fragment coverage",
-                    segment.uuid
-                ))
-            })
-        })
-        .collect::<lance_core::Result<_>>()?;
-    let parts = mapping.segment_plans(&provenance);
-    let mut plans = HashMap::with_capacity(segments.len());
-    for (segment, parts) in segments.iter().zip(parts) {
-        let plan = if !mapping.may_need_translation(segment.fragment_bitmap.as_ref()) {
-            SegmentRemappingPlan::Identity
-        } else {
-            let fingerprint =
-                mapping.translation_fingerprint(&parts.coverage, &parts.excluded, &parts.path);
-            SegmentRemappingPlan::Translate {
-                coverage: parts.coverage,
-                excluded_fragments: parts.excluded,
-                fingerprint,
-            }
-        };
-        plans.insert(segment.uuid, plan);
+    Ok(Some(fri.clone()))
+}
+
+/// A tagged history whose mapping is opened only once a decision needs it.
+pub(crate) struct TaggedHistory {
+    entry: IndexMetadata,
+    planner: Option<CompositionPlanner>,
+}
+
+impl TaggedHistory {
+    /// `None` on a table without a tagged history.
+    pub(crate) async fn find(dataset: &Dataset) -> lance_core::Result<Option<Self>> {
+        Ok(tagged_history_entry(dataset).await?.map(|entry| Self {
+            entry,
+            planner: None,
+        }))
     }
-    Ok(Some(plans))
+
+    /// The planner over this history, opening the mapping on first use.
+    pub(crate) async fn planner(
+        &mut self,
+        dataset: &Dataset,
+    ) -> lance_core::Result<&mut CompositionPlanner> {
+        let planner = match self.planner.take() {
+            Some(planner) => planner,
+            None => CompositionPlanner {
+                mapping: super::frag_reuse_reader::FragmentReuseIndex::open(dataset, &self.entry)
+                    .await?,
+                classified: HashSet::new(),
+                exclusions: HashMap::new(),
+                read_errors: HashMap::new(),
+            },
+        };
+        Ok(self.planner.insert(planner))
+    }
+
+    /// [`CompositionPlanner::take_read_error`] when the mapping is open; an
+    /// unopened mapping recorded no read error.
+    pub(crate) fn take_read_error(&mut self, uuid: &Uuid) -> Option<Error> {
+        self.planner
+            .as_mut()
+            .and_then(|planner| planner.take_read_error(uuid))
+    }
+}
+
+/// Derives what one logical index would cover on this snapshot if it consisted
+/// of a given set of segments, committed or not: the composition a commit is
+/// about to publish, before it is in any manifest.
+///
+/// Uses the reader's own rules: the membership filter of the listing
+/// (`coverage_membership`) and the coverage backtrack (`segment_plans`), so a
+/// composition covers here exactly what it covers once committed.
+pub(crate) struct CompositionPlanner {
+    mapping: Arc<super::frag_reuse_reader::FragmentReuseIndex>,
+    /// Every segment passed to [`Self::classify`]; only exclusions are
+    /// recorded, so an unclassified segment would otherwise pass as a member.
+    classified: HashSet<Uuid>,
+    /// Why the reader leaves a classified segment out of its group's coverage.
+    exclusions: HashMap<Uuid, CoverageExclusion>,
+    /// The failed read behind each `Unverifiable` exclusion, kept apart from
+    /// the structural reasons so a refusal it causes reports the failure.
+    read_errors: HashMap<Uuid, Error>,
+}
+
+impl CompositionPlanner {
+    /// Decide once, for every segment in `segments`, whether the reader lets
+    /// it take part in coverage.
+    pub(crate) async fn classify(&mut self, dataset: &Dataset, segments: &[&IndexMetadata]) {
+        for segment in segments {
+            self.classified.insert(segment.uuid);
+            match super::frag_reuse_reader::coverage_membership(dataset, &self.mapping, segment)
+                .await
+            {
+                CoverageMembership::Member => {}
+                CoverageMembership::ExcludedNoBatchRemapper => {
+                    self.exclusions
+                        .insert(segment.uuid, CoverageExclusion::NoBatchRemapper);
+                }
+                CoverageMembership::ExcludedUnsupportedHistory => {
+                    self.exclusions
+                        .insert(segment.uuid, CoverageExclusion::UnsupportedHistory);
+                }
+                CoverageMembership::Excluded(reason) => {
+                    self.exclusions
+                        .insert(segment.uuid, CoverageExclusion::Segment(reason));
+                }
+                CoverageMembership::Unverifiable(error) => {
+                    log::warn!(
+                        "index {} (segment {}): could not read its format marker ({error}); \
+                         its coverage cannot be established for this commit",
+                        segment.name,
+                        segment.uuid,
+                    );
+                    self.exclusions.insert(
+                        segment.uuid,
+                        CoverageExclusion::Segment(MissingCoverageReason::Unverifiable),
+                    );
+                    self.read_errors.insert(segment.uuid, error);
+                }
+            }
+        }
+    }
+
+    /// Why the reader leaves `segment` out of coverage, or `None` when it
+    /// takes part. Only meaningful for a segment passed to [`Self::classify`].
+    pub(crate) fn exclusion(&self, segment: &IndexMetadata) -> Option<MissingCoverageReason> {
+        self.coverage_exclusion(segment)
+            .map(CoverageExclusion::reason)
+    }
+
+    /// [`Self::exclusion`], telling the missing batch remapper of the type and
+    /// an uninterpretable history apart from a reason specific to `segment`.
+    pub(crate) fn coverage_exclusion(&self, segment: &IndexMetadata) -> Option<CoverageExclusion> {
+        debug_assert!(
+            self.classified.contains(&segment.uuid),
+            "segment {} was not classified",
+            segment.uuid
+        );
+        self.exclusions.get(&segment.uuid).copied()
+    }
+
+    /// The failed read that left the segment `uuid` out of coverage, if a
+    /// read failure rather than a structural exclusion did.
+    pub(crate) fn take_read_error(&mut self, uuid: &Uuid) -> Option<Error> {
+        self.read_errors.remove(uuid)
+    }
+
+    /// The fragments of `stored` the history can still relate to the live
+    /// fragments; see `FragmentReuseIndex::traceable_fragments`.
+    pub(crate) fn traceable_fragments(&self, stored: &RoaringBitmap) -> RoaringBitmap {
+        self.mapping.traceable_fragments(stored)
+    }
+
+    /// The live fragments each of `segments` answers for when they are the
+    /// whole logical index, in order; empty for a segment the reader leaves
+    /// out. Every segment must have been passed to [`Self::classify`].
+    pub(crate) fn coverage(&self, segments: &[&IndexMetadata]) -> Vec<RoaringBitmap> {
+        debug_assert!(
+            segments
+                .iter()
+                .all(|segment| self.classified.contains(&segment.uuid)),
+            "coverage of a segment that was not classified"
+        );
+        let members: Vec<usize> = (0..segments.len())
+            .filter(|&position| !self.exclusions.contains_key(&segments[position].uuid))
+            .collect();
+        let provenance: Vec<RoaringBitmap> = members
+            .iter()
+            .map(|&position| {
+                segments[position]
+                    .fragment_bitmap
+                    .clone()
+                    .unwrap_or_default()
+            })
+            .collect();
+        let mut coverage = vec![RoaringBitmap::new(); segments.len()];
+        for (&position, parts) in members.iter().zip(self.mapping.segment_plans(&provenance)) {
+            coverage[position] = parts.coverage;
+        }
+        coverage
+    }
 }
 
 /// Resolve the FRI remapper shared by scalar and vector index loading, with
@@ -758,6 +1105,7 @@ pub(super) async fn open_row_id_remapping_with_plan(
                         mapping,
                         RoaringBitmap::new(),
                         RoaringBitmap::new(),
+                        None,
                     )),
                     fingerprint,
                 },
@@ -766,6 +1114,7 @@ pub(super) async fn open_row_id_remapping_with_plan(
         SegmentRemappingPlan::Translate {
             coverage,
             excluded_fragments,
+            ownership,
             fingerprint,
         } => Ok(Some((
             fri.uuid,
@@ -774,6 +1123,7 @@ pub(super) async fn open_row_id_remapping_with_plan(
                     mapping,
                     coverage.clone(),
                     excluded_fragments.clone(),
+                    ownership.clone(),
                 )),
                 fingerprint: *fingerprint,
             },
@@ -5460,13 +5810,16 @@ mod tests {
                 .all(|idx| idx.name != FRAG_REUSE_INDEX_NAME)
         );
         let trim_version = dataset.manifest.version;
+        let transaction_key = crate::session::caches::ManifestTransactionKey::new(
+            &dataset.table_state.object_store,
+            dataset.manifest_location(),
+        )
+        .unwrap();
         dataset
             .table_state
             .metadata_cache
             .insert_with_key(
-                &crate::session::caches::TransactionKey {
-                    version: trim_version,
-                },
+                &transaction_key,
                 Arc::new(Transaction::new(
                     trim_version - 1,
                     Operation::ReserveFragments { num_fragments: 0 },

@@ -372,6 +372,8 @@ async fn test_replace_index_configs_reaches_the_next_memtable() {
         max_wal_flush_interval: Some(Duration::from_millis(10)),
         max_memtable_size: 64 * 1024 * 1024,
         manifest_scan_batch_size: 2,
+        // Keep the outgoing generation visible after its flush commits.
+        frozen_memtable_grace: Duration::from_secs(3600),
         ..Default::default()
     };
     let id_idx = MemIndexSpec::btree("id_idx", 0, "id");
@@ -415,8 +417,9 @@ async fn test_replace_index_configs_reaches_the_next_memtable() {
         .await
         .unwrap()
         .expect("the set changed, so a fence is returned");
-    assert!(
-        fence.frozen_generation().is_some(),
+    assert_eq!(
+        fence.frozen_generation(),
+        Some(generation),
         "a memtable holding rows is frozen so the next one carries the new set"
     );
 
@@ -425,15 +428,21 @@ async fn test_replace_index_configs_reaches_the_next_memtable() {
         .put(vec![create_test_batch(&schema, 10, 10)])
         .await
         .unwrap();
+
+    // Exercise the ordering where the background flush finishes before the read.
+    fence.wait().await.unwrap();
     let refs = writer.in_memory_memtable_refs().await.unwrap();
     assert!(
         refs.active.index_store.get_btree("id_idx").is_none(),
         "the memtable opened after the replacement must not carry the dropped index"
     );
+    let frozen = refs
+        .frozen
+        .iter()
+        .find(|memtable| memtable.generation == generation)
+        .expect("the outgoing generation remains in memory after flush");
     assert!(
-        refs.frozen
-            .iter()
-            .any(|f| f.index_store.get_btree("id_idx").is_some()),
+        frozen.index_store.get_btree("id_idx").is_some(),
         "the frozen memtable keeps the index it was written with"
     );
 

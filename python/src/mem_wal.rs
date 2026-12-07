@@ -33,6 +33,7 @@ use lance_arrow::deepcopy::deep_copy_batch;
 use lance_index::mem_wal::{
     CompactedSsTable as LanceCompactedSsTable, ShardingField, ShardingSpec,
 };
+use lance_index::scalar::FullTextSearchQuery;
 use pyo3::exceptions::{
     PyException, PyGeneratorExit, PyIOError, PyRuntimeError, PySystemExit, PyValueError,
 };
@@ -44,6 +45,7 @@ use uuid::Uuid;
 use crate::dataset::Dataset as PyDataset;
 use crate::reader::LanceReader;
 use crate::rt;
+use crate::scanner::PyFullTextQuery;
 use crate::schema::LanceSchema as PyLanceSchema;
 use crate::utils::parse_distance_type;
 
@@ -437,9 +439,11 @@ impl PyShardWriter {
 
     /// Flush pending data and close the writer.
     ///
-    /// After close(), calling put() will raise an error. A close() that failed, or was
-    /// interrupted after it took the writer, is reported again by every later close(). Leaving
-    /// a `with` block closes the writer too; see `__exit__` for which errors it raises.
+    /// After close() returns, or raises IOError for a failed flush or a recorded error, calling
+    /// put() will raise an error. A close() that failed, or was interrupted after it took the
+    /// writer, is reported again by every later close(); one interrupted before that leaves the
+    /// writer as it was. An interrupted close() raises whatever the signal handler raised.
+    /// Leaving a `with` block closes the writer too; see `__exit__` for which errors it raises.
     pub fn close(&self, py: Python<'_>) -> PyResult<()> {
         self.close_writer(py)?.map_err(CloseFailure::into_py_err)
     }
@@ -750,6 +754,23 @@ impl PyLsmScanner {
         slf.inner = Some(
             scanner
                 .filter(&expr)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+        );
+        Ok(slf)
+    }
+
+    /// Find rows matching a full-text query across all LSM levels.
+    pub fn full_text_search(
+        mut slf: PyRefMut<'_, Self>,
+        query: PyFullTextQuery,
+    ) -> PyResult<PyRefMut<'_, Self>> {
+        let scanner = slf
+            .inner
+            .take()
+            .ok_or_else(|| PyRuntimeError::new_err("Scanner has already been consumed"))?;
+        slf.inner = Some(
+            scanner
+                .full_text_search(FullTextSearchQuery::new_query(query.inner))
                 .map_err(|e| PyValueError::new_err(e.to_string()))?,
         );
         Ok(slf)
@@ -1290,7 +1311,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn interrupted_close_is_reported_by_the_next_close() {
+    fn interrupted_close_is_reported_only_after_it_took_the_writer() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             let primary_key = HashMap::from([(
@@ -1328,9 +1349,43 @@ mod tests {
             let inner = Arc::new(TokioMutex::new(Some(writer)));
             let closed_state = Arc::new(TokioMutex::new(None));
             let close_error = Arc::new(TokioMutex::new(None));
+
+            // A close dropped before it takes the writer records nothing and leaves the
+            // writer in place. Boxed so that dropping it drops the future, not only a
+            // reference to it. First it waits for `inner`, which another call holds.
+            let busy = inner.lock().await;
+            let mut close = Box::pin(PyShardWriter::close_and_record(
+                inner.clone(),
+                closed_state.clone(),
+                close_error.clone(),
+            ));
+            // A fresh coop budget, so the poll below reaches `inner` and waits there.
+            tokio::task::yield_now().await;
+            assert!(futures::poll!(close.as_mut()).is_pending());
+            drop(close);
+            drop(busy);
+            assert!(inner.lock().await.is_some());
+            assert!(close_error.lock().await.is_none());
+
+            // Then it holds `inner` but has not taken the writer, and waits for close_error.
+            let recording = close_error.lock().await;
+            let mut close = Box::pin(PyShardWriter::close_and_record(
+                inner.clone(),
+                closed_state.clone(),
+                close_error.clone(),
+            ));
+            // A fresh coop budget, so the poll below gets past `inner`.
+            tokio::task::yield_now().await;
+            assert!(futures::poll!(close.as_mut()).is_pending());
+            // The released lock goes to the close only if it is queued there.
+            drop(recording);
+            assert!(close_error.try_lock().is_err());
+            drop(close);
+            assert!(inner.lock().await.is_some());
+            assert!(close_error.lock().await.is_none());
+
             // Holding closed_state parks the close after it has taken the writer.
             let held = closed_state.lock().await;
-            // Boxed so that dropping it below drops the future, not only a reference to it.
             let mut close = Box::pin(PyShardWriter::close_and_record(
                 inner.clone(),
                 closed_state.clone(),

@@ -4,13 +4,14 @@
 //! Vector Index
 //!
 
+use self::segment_ef::SegmentEfParams;
 use crate::scalar::{RowAddrTranslator, materialize_remap};
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use std::any::Any;
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, Float32Array, RecordBatch, UInt32Array};
+use arrow_array::{ArrayRef, Float32Array, RecordBatch, UInt32Array, UInt64Array};
 use arrow_schema::Field;
 use async_trait::async_trait;
 use datafusion_execution::SendableRecordBatchStream;
@@ -40,6 +41,7 @@ pub mod pq;
 pub mod pretransform;
 pub mod quantizer;
 pub mod residual;
+pub mod segment_ef;
 pub mod shared;
 pub mod sq;
 pub mod storage;
@@ -202,9 +204,8 @@ pub struct Query {
     /// 0.1 and 0.25 select profiles targeting 80% and 90% mean partition-routing
     /// recall; 0.5 retains Auto's nominal 95% target. These are empirical targets,
     /// not per-query guarantees or end-to-end Recall@k guarantees. Intermediate
-    /// budgets interpolate geometrically between these anchors. Hamming and
-    /// larger k interpolate around their existing Auto budget without calibrated
-    /// targets. Later candidate-count expansion is unchanged.
+    /// budgets interpolate geometrically between these anchors. Larger k extrapolates
+    /// float-metric probe budgets. Hamming uses its legacy heuristic. Later candidate-count expansion is unchanged.
     /// Caller options are resolved by [`ProbeParams`] before execution: an explicit
     /// effort ignores fixed `nprobes`, while explicit minimum/maximum bounds remain.
     /// This does not control quantization accuracy, HNSW ef, or refinement.
@@ -212,8 +213,8 @@ pub struct Query {
 
     /// The number of candidates to reserve while searching.
     /// this is an optional parameter for HNSW related index types.
-    /// Unset defaults to `1.5 * k * refine_factor`, floored at
-    /// [`crate::vector::hnsw::builder::DEFAULT_MIN_EF`].
+    /// Unset defaults to `1.5 * k * refine_factor` with a partition-size
+    /// dependent floor, up to 256 for million-row graphs.
     pub ef: Option<usize>,
 
     /// If presented, apply a refine step.
@@ -250,6 +251,14 @@ pub struct Query {
     /// index types ignore this setting.
     pub approx_mode: ApproxMode,
 
+    /// How each delta segment of an index is searched relative to `ef`.
+    ///
+    /// When an index has a base segment and delta segments, every segment is
+    /// searched and their results merged. The base segment, the one covering
+    /// the most rows, is always searched with `ef`; this sets how much narrower
+    /// a delta's beam may be. The default searches every segment with `ef`.
+    /// Only HNSW sub-indexes read `ef`.
+    pub segment_ef: SegmentEfParams,
     /// How an `IVF_HNSW_RQ` graph search scores visited nodes. Other index
     /// types ignore this setting.
     pub rq_graph_scoring: RqGraphScoring,
@@ -425,7 +434,7 @@ pub trait VectorIndex: Send + Sync + std::fmt::Debug + Index {
     /// Search one partition and preserve the local offsets of emitted rows.
     ///
     /// Implementations may reject this operation. Quantized refinement uses it
-    /// only for flat IVF_RQ sub-indices.
+    /// for flat IVF_RQ and IVF_HNSW_SQ sub-indices.
     async fn search_in_partition_with_candidates(
         &self,
         _partition_id: usize,
@@ -793,6 +802,28 @@ pub trait VectorIndex: Send + Sync + std::fmt::Debug + Index {
     fn ivf_model(&self) -> &IvfModel;
     fn quantizer(&self) -> Quantizer;
     fn partition_size(&self, part_id: usize) -> usize;
+
+    /// Return the stored vector entry counts in IVF partition order, including empty partitions.
+    ///
+    /// Return `None` if this handle does not expose an IVF layout.
+    fn ivf_partition_entry_counts(&self) -> Result<Option<Vec<u64>>> {
+        Ok(None)
+    }
+
+    /// Return exact encoded payload bytes in IVF partition order.
+    ///
+    /// Returns `None` if the layout cannot attribute all payload ranges to
+    /// individual partitions. File-wide metadata is excluded.
+    fn ivf_partition_payload_bytes(&self) -> Result<Option<Vec<u64>>> {
+        Ok(None)
+    }
+
+    /// Stream stored IVF row IDs in the query handle's row-ID domain.
+    ///
+    /// Returns `None` if the index cannot enumerate its stored membership.
+    async fn ivf_row_ids(&self) -> Result<Option<stream::BoxStream<'static, Result<UInt64Array>>>> {
+        Ok(None)
+    }
 
     /// the index type of this vector index.
     fn sub_index_type(&self) -> (SubIndexType, QuantizationType);

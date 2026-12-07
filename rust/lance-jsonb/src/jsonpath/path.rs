@@ -6,9 +6,10 @@
 use crate::RawJsonb;
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::HashSet;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::fmt::Write;
+use std::ops::RangeInclusive;
 
 use crate::number::Number;
 
@@ -85,7 +86,7 @@ pub enum ArrayIndex {
 }
 
 impl ArrayIndex {
-    /// Converts an `ArrayIndex` to a `HashSet` of indices that should be selected from an Array.
+    /// Resolves this index against an Array of `length` elements.
     ///
     /// # Arguments
     ///
@@ -93,40 +94,31 @@ impl ArrayIndex {
     ///
     /// # Returns
     ///
-    /// A `HashSet<usize>` containing the indices to select.
-    pub(crate) fn to_indices(&self, length: usize) -> HashSet<usize> {
-        let length = length as i32;
-
-        let mut indices = HashSet::new();
+    /// The range of positions to select, clamped to the array bounds, or
+    /// `None` when the index selects nothing: an out-of-bounds position, or
+    /// an empty range.
+    pub(crate) fn to_range(&self, length: usize) -> Option<RangeInclusive<usize>> {
+        // `i64` arithmetic avoids overflow for extreme `i32` indices.
+        let length = length as i64;
         match self {
             Self::Index(idx) => {
                 let idx = Self::convert_index(idx, length);
-                if idx >= 0 && idx < length {
-                    indices.insert(idx as usize);
-                }
+                (0..length)
+                    .contains(&idx)
+                    .then_some(idx as usize..=idx as usize)
             }
             Self::Slice((start, end)) => {
-                let start_idx = Self::convert_index(start, length);
-                let end_idx = Self::convert_index(end, length);
-
-                let start_idx = if start_idx < 0 { 0 } else { start_idx as usize };
-                let end_idx = if end_idx >= length {
-                    (length - 1) as usize
-                } else {
-                    end_idx as usize
-                };
-                for idx in start_idx..=end_idx {
-                    indices.insert(idx);
-                }
+                let start_idx = Self::convert_index(start, length).max(0);
+                let end_idx = Self::convert_index(end, length).min(length - 1);
+                (start_idx <= end_idx).then_some(start_idx as usize..=end_idx as usize)
             }
         }
-        indices
     }
 
-    fn convert_index(index: &Index, length: i32) -> i32 {
+    fn convert_index(index: &Index, length: i64) -> i64 {
         match index {
-            Index::Index(idx) => *idx,
-            Index::LastIndex(idx) => length + *idx - 1,
+            Index::Index(idx) => i64::from(*idx),
+            Index::LastIndex(idx) => length + i64::from(*idx) - 1,
         }
     }
 }
@@ -376,13 +368,17 @@ impl Display for Path<'_> {
                 write!(f, "[*]")?;
             }
             Path::ColonField(field) => {
-                write!(f, ":{field}")?;
+                f.write_char(':')?;
+                write_name(f, field)?;
             }
             Path::DotField(field) => {
-                write!(f, ".{field}")?;
+                f.write_char('.')?;
+                write_name(f, field)?;
             }
             Path::ObjectField(field) => {
-                write!(f, "[\"{field}\"]")?;
+                f.write_char('[')?;
+                write_quoted_str(f, field)?;
+                f.write_char(']')?;
             }
             Path::ArrayIndices(indices) => {
                 write!(f, "[")?;
@@ -421,13 +417,45 @@ impl Display for PathValue<'_> {
             PathValue::Number(v) => {
                 write!(f, "{v}")
             }
-            PathValue::String(v) => {
-                write!(f, "\"{v}\"")
-            }
+            PathValue::String(v) => write_quoted_str(f, v),
             PathValue::Raw(v) => {
                 write!(f, "{}", v.to_string())
             }
         }
+    }
+}
+
+/// Characters that end an unquoted name in the JSONPath grammar.
+const RAW_NAME_DELIMITERS: &str = " ,.:{}[]()?@$|<>!=+-*/%\"'";
+
+/// Writes `s` as a double-quoted string literal that the path parser reads
+/// back as the same string.
+fn write_quoted_str(f: &mut impl Write, s: &str) -> std::fmt::Result {
+    f.write_char('"')?;
+    for c in s.chars() {
+        match c {
+            '"' => f.write_str("\\\"")?,
+            '\\' => f.write_str("\\\\")?,
+            c if c.is_control() => write!(f, "\\u{:04X}", u32::from(c))?,
+            c => f.write_char(c)?,
+        }
+    }
+    f.write_char('"')
+}
+
+/// Returns whether `c` cannot appear in an unquoted name as is: it would end
+/// the name, be skipped as whitespace, or start a different token.
+fn needs_escaping(c: char) -> bool {
+    c == '\\' || c.is_whitespace() || c.is_control() || RAW_NAME_DELIMITERS.contains(c)
+}
+
+/// Writes `name` unquoted when it reads back unchanged, and quoted otherwise.
+fn write_name(f: &mut impl Write, name: &str) -> std::fmt::Result {
+    let plain = !name.is_empty() && !name.chars().any(needs_escaping);
+    if plain {
+        f.write_str(name)
+    } else {
+        write_quoted_str(f, name)
     }
 }
 
@@ -493,6 +521,44 @@ impl Display for UnaryOperator {
     }
 }
 
+/// How tightly `op` binds, higher first: `||` yields to `&&`, which yields to
+/// the comparisons and arithmetic.
+fn precedence(op: &BinaryOperator) -> u8 {
+    match op {
+        BinaryOperator::Or => 1,
+        BinaryOperator::And => 2,
+        BinaryOperator::Eq
+        | BinaryOperator::NotEq
+        | BinaryOperator::Lt
+        | BinaryOperator::Lte
+        | BinaryOperator::Gt
+        | BinaryOperator::Gte
+        | BinaryOperator::StartsWith
+        | BinaryOperator::Add
+        | BinaryOperator::Subtract
+        | BinaryOperator::Multiply
+        | BinaryOperator::Divide
+        | BinaryOperator::Modulo => 3,
+    }
+}
+
+/// Whether `child`, an operand of `parent`, needs parentheses to be read back
+/// as the same subtree. The operators are left-associative, so an
+/// equal-precedence operand needs them on the right only.
+fn needs_parens(parent: &BinaryOperator, child: &Expr<'_>, is_right: bool) -> bool {
+    match child {
+        Expr::BinaryOp { op, .. } => {
+            let (child, parent) = (precedence(op), precedence(parent));
+            if is_right {
+                child <= parent
+            } else {
+                child < parent
+            }
+        }
+        _ => false,
+    }
+}
+
 impl Display for Expr<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -505,22 +571,17 @@ impl Display for Expr<'_> {
                 write!(f, "{v}")?;
             }
             Expr::BinaryOp { op, left, right } => {
-                if let Expr::BinaryOp { op: left_op, .. } = &**left {
-                    if left_op == &BinaryOperator::And || left_op == &BinaryOperator::Or {
-                        write!(f, "({left})")?;
-                    } else {
-                        write!(f, "{left}")?;
-                    }
+                // Parenthesize an operand only where the grammar would
+                // otherwise regroup it. A flat chain then renders flat, which
+                // keeps a large conjunction inside the parser's nesting limit.
+                if needs_parens(op, left, false) {
+                    write!(f, "({left})")?;
                 } else {
                     write!(f, "{left}")?;
                 }
                 write!(f, " {op} ")?;
-                if let Expr::BinaryOp { op: right_op, .. } = &**right {
-                    if right_op == &BinaryOperator::And || right_op == &BinaryOperator::Or {
-                        write!(f, "({right})")?;
-                    } else {
-                        write!(f, "{right}")?;
-                    }
+                if needs_parens(op, right, true) {
+                    write!(f, "({right})")?;
                 } else {
                     write!(f, "{right}")?;
                 }

@@ -6,7 +6,9 @@ use arrow_data::ArrayData;
 use arrow_schema::DataType;
 use bytes::Bytes;
 use futures::{FutureExt, StreamExt, TryStreamExt, future::BoxFuture, stream};
-use lance_core::cache::{CacheKey, CacheKeySchema, Context, DeepSizeOf, KeyBuilder, LanceCache};
+use lance_core::cache::{
+    CacheKey, CacheKeySchema, Context, DeepSizeOf, KeyBuilder, WeakLanceCache,
+};
 use lance_core::{Error, Result};
 use std::{borrow::Cow, ops::Range, sync::Arc};
 
@@ -99,15 +101,15 @@ impl CacheKey for MetadataRange {
 #[derive(Debug)]
 pub(super) struct StructuralMetadataIo {
     inner: Arc<dyn EncodingsIo>,
-    cache: Arc<LanceCache>,
+    cache: WeakLanceCache,
 }
 
 impl StructuralMetadataIo {
     pub fn wrap(
         inner: Arc<dyn EncodingsIo>,
-        cache: Option<Arc<LanceCache>>,
+        cache: Option<WeakLanceCache>,
     ) -> Arc<dyn EncodingsIo> {
-        match cache.filter(|cache| cache.capacity_bytes() != Some(0)) {
+        match cache {
             Some(cache) => Arc::new(Self { inner, cache }),
             None => inner,
         }
@@ -149,6 +151,16 @@ impl EncodingsIo for StructuralMetadataIo {
     fn with_coalesce_gap(&self, gap: u64) -> Option<Arc<dyn EncodingsIo>> {
         Some(Arc::new(Self {
             inner: self.inner.with_coalesce_gap(gap)?,
+            cache: self.cache.clone(),
+        }))
+    }
+
+    fn with_request_planner(
+        &self,
+        planner: Arc<lance_core::utils::request_planner::RequestPlanner>,
+    ) -> Option<Arc<dyn EncodingsIo>> {
+        Some(Arc::new(Self {
+            inner: self.inner.with_request_planner(planner)?,
             cache: self.cache.clone(),
         }))
     }
@@ -223,8 +235,11 @@ pub(super) mod tests {
             reads: Mutex::default(),
         });
         let cache = LanceCache::with_capacity(1024 * 1024);
-        let first =
-            StructuralMetadataIo::wrap(io.clone(), Some(Arc::new(cache.with_key_prefix("file-a"))));
+        let first_cache = cache.with_key_prefix("file-a");
+        let first = StructuralMetadataIo::wrap(
+            io.clone(),
+            Some(lance_core::cache::WeakLanceCache::from(&first_cache)),
+        );
         let ranges = vec![0..8, 40..48];
         let before = first.submit_request(ranges.clone(), 0).await.unwrap();
         let after = first
@@ -234,8 +249,11 @@ pub(super) mod tests {
         assert_eq!(before[0], after[1]);
         assert_eq!(before[1], after[0]);
         assert_eq!(io.reads.lock().unwrap().len(), 2);
-        let second =
-            StructuralMetadataIo::wrap(io.clone(), Some(Arc::new(cache.with_key_prefix("file-b"))));
+        let second_cache = cache.with_key_prefix("file-b");
+        let second = StructuralMetadataIo::wrap(
+            io.clone(),
+            Some(lance_core::cache::WeakLanceCache::from(&second_cache)),
+        );
         second.submit_single(0..8, 0).await.unwrap();
         assert_eq!(io.reads.lock().unwrap().len(), 3);
     }
