@@ -192,11 +192,11 @@ impl AddIndexSegment {
             clustering_id: None,
             metadata: Default::default(),
         };
-        // Belt and braces: `lower_covering` builds the legacy form by
-        // construction, so a failure here means the two have drifted apart.
+        // `lower_covering` passes a repeated covering field, or covering fields
+        // with no keys, straight through from the caller's declaration.
         metadata
             .validate_covering_fields()
-            .map_err(ApplyError::Internal)?;
+            .map_err(ApplyError::Rejected)?;
 
         state.add_index_segment(metadata)
     }
