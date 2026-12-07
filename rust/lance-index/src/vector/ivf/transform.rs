@@ -235,6 +235,7 @@ mod tests {
     use arrow_array::{Int32Array, cast::AsArray};
     use arrow_schema::{DataType, Field, Schema};
     use lance_arrow::FixedSizeListArrayExt;
+    use rand::{Rng, SeedableRng, rngs::SmallRng};
 
     const VECTOR_COLUMN: &str = "v";
 
@@ -295,6 +296,59 @@ mod tests {
             output.column_by_name(VECTOR_COLUMN).unwrap(),
             batch.column_by_name(VECTOR_COLUMN).unwrap()
         );
+    }
+
+    /// The same past a million centroid values, where an approximate lookup
+    /// over the centroids could stand in for the scan: on uniform 1024-d
+    /// vectors, the hardest data for one, every vector still lands with a
+    /// centroid nearest to it (up to rounding).
+    #[test]
+    fn test_assigns_the_nearest_centroid_of_a_million_centroid_values() {
+        let (num_centroids, num_vectors, dim) = (1_000, 100, 1_024);
+        let mut rng = SmallRng::seed_from_u64(42);
+        let mut uniform =
+            |len: usize| -> Vec<f32> { (0..len).map(|_| rng.random_range(-1.0f32..1.0)).collect() };
+        let centroid_values = uniform(num_centroids * dim);
+        let vector_values = uniform(num_vectors * dim);
+        let distance = |vector: &[f32], centroid: usize| -> f64 {
+            vector
+                .iter()
+                .zip(&centroid_values[centroid * dim..(centroid + 1) * dim])
+                .map(|(x, c)| (*x as f64 - *c as f64).powi(2))
+                .sum()
+        };
+        let centroids = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(centroid_values.clone()),
+            dim as i32,
+        )
+        .unwrap();
+        let vectors = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vector_values.clone()),
+            dim as i32,
+        )
+        .unwrap();
+        let schema = Schema::new(vec![Field::new(
+            VECTOR_COLUMN,
+            vectors.data_type().clone(),
+            true,
+        )]);
+        let batch = RecordBatch::try_new(schema.into(), vec![Arc::new(vectors)]).unwrap();
+
+        let output = PartitionTransformer::new(centroids, DistanceType::L2, VECTOR_COLUMN)
+            .transform(&batch)
+            .unwrap();
+
+        for (row, part_id) in part_ids_of(&output).into_iter().enumerate() {
+            let vector = &vector_values[row * dim..(row + 1) * dim];
+            let nearest = (0..num_centroids)
+                .map(|centroid| distance(vector, centroid))
+                .fold(f64::INFINITY, f64::min);
+            let assigned = distance(vector, part_id.unwrap() as usize);
+            assert!(
+                assigned <= nearest * (1.0 + 1e-5),
+                "row {row}: assigned centroid at {assigned}, nearest at {nearest}"
+            );
+        }
     }
 
     /// Loss is the accumulated centroid distance and is read back by the

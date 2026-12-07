@@ -89,6 +89,28 @@ fn prefers_flat_amx_assignment(
         && amx_fp16_available()
 }
 
+/// Whether `f32` assignment is better served by the exact flat path, which
+/// scores vectors against L2 and Dot centroid tables this large with a tiled
+/// GEMM (`gemm_membership_and_dist`, `gemm_dot_membership_and_dist` in
+/// [`crate::vector::kmeans`]), than by an approximate lookup through this index.
+///
+/// The lookup misplaces vectors, the more so the less structure the data has,
+/// and no `nprobes` setting recovers them: assigning rows to centroids k-means
+/// trained on them, it put 2.4-35% of clustered rows (512-d and 1536-d, 1,414
+/// to 8,944 centroids) and 56-69% of uniform 1024-d rows elsewhere than their
+/// nearest centroid, leaving partitions empty beside crowded ones. The GEMM is
+/// exact; it takes 1.0-6.0x the time of the lookup at its `ef = 15`, and at
+/// most 2.3x that of a lookup at `ef = 50`, which still misplaced up to 3.3% of
+/// clustered and 28% of uniform rows.
+///
+/// Lloyd iterations that balance cluster sizes under L2 do not reach the GEMM;
+/// they take the exact per-vector kernel rather than the lookup, which ignores
+/// the balance.
+fn prefers_flat_gemm_assignment(centroid_type: &DataType, distance_type: DistanceType) -> bool {
+    centroid_type == &DataType::Float32
+        && matches!(distance_type, DistanceType::L2 | DistanceType::Dot)
+}
+
 #[derive(Debug)]
 pub struct SimpleIndex {
     store: SimpleStore,
@@ -122,7 +144,8 @@ impl SimpleIndex {
     //  - `num_centroids * dimension >= 1_000_000`
     //      we benchmarked that it's 2x faster in the case of 1024 centroids and 1024 dimensions,
     //      so set the threshold to 1_000_000.
-    //  - the exact flat assignment is not already faster, see `prefers_flat_amx_assignment`
+    //  - the exact flat assignment is not already faster, see `prefers_flat_amx_assignment`,
+    //    nor exact at a comparable speed, see `prefers_flat_gemm_assignment`
     pub fn may_train_index(
         centroids: ArrayRef,
         dimension: usize,
@@ -138,7 +161,8 @@ impl SimpleIndex {
                     centroids.len() / dimension,
                     dimension,
                     distance_type,
-                ) {
+                ) || prefers_flat_gemm_assignment(centroids.data_type(), distance_type)
+                {
                     return Ok(None);
                 }
             }

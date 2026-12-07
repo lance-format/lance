@@ -83,38 +83,39 @@ fn bench_train(c: &mut Criterion) {
             })
         });
 
+        // The graph assigns `f32` vectors only when forced with
+        // `LANCE_USE_HNSW_SPEEDUP_INDEXING=enabled`: compare it with the flat
+        // path there.
         if k * dimension as usize >= 1_000_000 {
-            let index: OnceLock<SimpleIndex> = OnceLock::new();
-            group.bench_function("with_index", |b| {
-                b.iter(|| {
-                    let data = data.get_or_init(|| {
-                        let values = generate_random_array(n * dimension as usize);
-                        FixedSizeListArray::try_new_from_values(values, dimension).unwrap()
-                    });
-                    let centroids = centroids.get_or_init(|| {
-                        let values = generate_random_array(k * dimension as usize);
-                        FixedSizeListArray::try_new_from_values(values, dimension).unwrap()
-                    });
-                    let index = index.get_or_init(|| {
-                        SimpleIndex::may_train_index(
-                            centroids.values().clone(),
+            let centroids = centroids.get_or_init(|| {
+                let values = generate_random_array(k * dimension as usize);
+                FixedSizeListArray::try_new_from_values(values, dimension).unwrap()
+            });
+            if let Some(index) = SimpleIndex::may_train_index(
+                centroids.values().clone(),
+                dimension as usize,
+                DistanceType::L2,
+            )
+            .unwrap()
+            {
+                group.bench_function("with_index", |b| {
+                    b.iter(|| {
+                        let data = data.get_or_init(|| {
+                            let values = generate_random_array(n * dimension as usize);
+                            FixedSizeListArray::try_new_from_values(values, dimension).unwrap()
+                        });
+                        KMeansAlgoFloat::<Float32Type>::compute_membership_and_loss(
+                            centroids.values().as_primitive::<Float32Type>().values(),
+                            data.values().as_primitive::<Float32Type>().values(),
                             dimension as usize,
                             DistanceType::L2,
+                            0.0,
+                            None,
+                            Some(&index),
                         )
-                        .unwrap()
-                        .unwrap()
-                    });
-                    KMeansAlgoFloat::<Float32Type>::compute_membership_and_loss(
-                        centroids.values().as_primitive::<Float32Type>().values(),
-                        data.values().as_primitive::<Float32Type>().values(),
-                        dimension as usize,
-                        DistanceType::L2,
-                        0.0,
-                        None,
-                        Some(index),
-                    )
-                })
-            });
+                    })
+                });
+            }
         }
     }
 }
