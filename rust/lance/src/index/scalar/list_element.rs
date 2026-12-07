@@ -9,6 +9,8 @@
 //! plugin only sees Arrow fields, which carry no IDs, so Lance records the IDs
 //! when a segment is trained and, whenever it hands the details back, resolves
 //! them to the names the fields have now.
+//! The same IDs are declared as metadata dependencies so ordinary schema
+//! maintenance handles field removal without consulting this adapter.
 
 use std::sync::Arc;
 
@@ -19,13 +21,29 @@ use lance_index::scalar::{CreatedIndex, ScalarIndex};
 use lance_table::format::IndexMetadata;
 use prost::Message;
 
-use crate::{Error, Result};
+use super::segment_merge::{SegmentMerge, downcast_sources, open_dyn_sources};
+use crate::index::frag_reuse::StagedRemappingPlans;
+use crate::{Dataset, Error, Result};
 
 /// Whether `details` belong to a list-element index segment.
 pub fn is_list_element(details: &prost_types::Any) -> bool {
     details.type_url.rsplit_once('/').is_some_and(|(_, name)| {
         name.eq_ignore_ascii_case("lance.index.pb.ListElementIndexDetails")
     })
+}
+
+pub(in crate::index) async fn merge_segments(
+    dataset: &Dataset,
+    segments: &[IndexMetadata],
+    staged: Option<&StagedRemappingPlans>,
+) -> Result<IndexMetadata> {
+    let merge = SegmentMerge::new(dataset, "ListElement", segments)?;
+    let (coverage, filters) = merge.per_segment_filters(dataset, staged, true).await?;
+    let opened = open_dyn_sources(dataset, merge.field_path(), merge.segments(), staged).await?;
+    let sources = downcast_sources::<ListElementIndex>(&opened, merge.segments(), "ListElement")?;
+    let (uuid, store) = merge.new_store(dataset)?;
+    let created = ListElementIndex::merge_segments(&sources, &store, &filters).await?;
+    Ok(merge.build_metadata(uuid, merge.dataset_version(), coverage, created))
 }
 
 fn decode(details: &prost_types::Any) -> Result<ListElementIndexDetails> {
@@ -121,8 +139,8 @@ fn indexed_column<'a>(
 
 /// The details to open a list-element segment with: bound to the current schema
 /// when its keys still resolve, so an update reads the right children after a
-/// rename, and the stored ones otherwise. A segment that no longer resolves is
-/// never queried, but it can still be remapped by compaction.
+/// rename, and the stored ones otherwise. Schema commits decide segment
+/// retention from the complete metadata field dependencies.
 pub fn details_for_open(
     schema: &lance_core::datatypes::Schema,
     index: &IndexMetadata,
@@ -137,8 +155,8 @@ pub fn details_for_open(
     })
 }
 
-/// Whether the key fields of list-element segment `index` still resolve in
-/// `schema`. One that does not is never queried, so it is not worth updating.
+/// Whether the recorded key IDs still resolve to children of the expected types
+/// in `schema`. Renames preserve the IDs and continue to resolve.
 pub fn key_fields_resolve(
     schema: &lance_core::datatypes::Schema,
     index: &IndexMetadata,

@@ -2,22 +2,30 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use core::panic;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use arrow_array::{Array, ArrayRef, FixedSizeListArray, RecordBatch, StructArray, make_array};
 use arrow_buffer::{BooleanBuffer, NullBuffer};
 use bytes::{Buf, Bytes, BytesMut};
-use futures::{StreamExt, stream::FuturesOrdered};
+use futures::{FutureExt, StreamExt, stream::FuturesOrdered};
 use lance_core::{
     Error, Result,
     datatypes::{Field, Schema},
     utils::bit::pad_bytes,
 };
 use lance_encoding::{
+    decoder::PageEncoding,
     encoder::{
         BatchEncoder, EncodeTask, EncodedBatch, EncodedPage, EncodingOptions, FieldEncoder,
         OutOfLineBuffers,
     },
+    format::pb23::value_plane::Codec,
     repdef::RepDefBuilder,
 };
 use lance_io::{object_store::ObjectStore, traits::Writer as ObjectWriter};
@@ -37,6 +45,10 @@ use crate::{
     },
 };
 
+mod page_buffer_tail;
+
+use page_buffer_tail::{DEFERRED_BUFFER_OFFSET, PageBufferTail};
+
 const PAD_BUFFER: [u8; PAGE_BUFFER_ALIGNMENT] = [72; PAGE_BUFFER_ALIGNMENT];
 
 // V2.1+ splits large pages on read instead of write. This write-time limit is
@@ -52,14 +64,14 @@ struct PageMetadataSpill {
     path: Path,
     position: u64,
     column_buffers: Vec<Vec<u8>>,
-    column_chunks: Vec<Vec<(u64, u32)>>,
-    per_column_limit: usize,
+    column_chunks: Vec<Vec<(u64, usize)>>,
+    buffered_bytes: usize,
+    buffered_columns: Vec<usize>,
 }
 
 impl PageMetadataSpill {
     async fn new(object_store: Arc<ObjectStore>, path: Path, num_columns: usize) -> Result<Self> {
         let writer = object_store.create(&path).await?;
-        let per_column_limit = (DEFAULT_SPILL_BUFFER_LIMIT / num_columns.max(1)).max(64);
         Ok(Self {
             writer,
             object_store,
@@ -67,7 +79,8 @@ impl PageMetadataSpill {
             position: 0,
             column_buffers: vec![Vec::new(); num_columns],
             column_chunks: vec![Vec::new(); num_columns],
-            per_column_limit,
+            buffered_bytes: 0,
+            buffered_columns: Vec::new(),
         })
     }
 
@@ -76,36 +89,50 @@ impl PageMetadataSpill {
         column_index: usize,
         page: &pbfile::column_metadata::Page,
     ) -> Result<()> {
-        page.encode_length_delimited(&mut self.column_buffers[column_index])
+        let column = &mut self.column_buffers[column_index];
+        let previous_len = column.len();
+        page.encode_length_delimited(&mut *column)
             .map_err(|error| {
                 Error::io_source(Box::new(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     error,
                 )))
             })?;
-        if self.column_buffers[column_index].len() >= self.per_column_limit {
-            self.flush_column(column_index).await?;
+        if previous_len == 0 {
+            self.buffered_columns.push(column_index);
+        }
+        self.buffered_bytes += column.len() - previous_len;
+        if self.buffered_bytes >= DEFAULT_SPILL_BUFFER_LIMIT {
+            self.flush().await?;
         }
         Ok(())
     }
 
-    async fn flush_column(&mut self, column_index: usize) -> Result<()> {
-        let buffer = &self.column_buffers[column_index];
-        if buffer.is_empty() {
+    async fn flush(&mut self) -> Result<()> {
+        if self.buffered_bytes == 0 {
             return Ok(());
         }
-        let len = buffer.len();
-        self.writer.write_all(buffer).await?;
-        self.column_chunks[column_index].push((self.position, len as u32));
-        self.position += len as u64;
-        self.column_buffers[column_index].clear();
+        // A wide schema can have just a few bytes for each column. Pack them
+        // into one write, keeping each column's range independently readable.
+        let mut block = tokio::io::BufWriter::with_capacity(
+            self.buffered_bytes.min(DEFAULT_SPILL_BUFFER_LIMIT),
+            &mut self.writer,
+        );
+        for &index in &self.buffered_columns {
+            block.write_all(&self.column_buffers[index]).await?;
+        }
+        block.flush().await?;
+        for index in self.buffered_columns.drain(..) {
+            let column = std::mem::take(&mut self.column_buffers[index]);
+            self.column_chunks[index].push((self.position, column.len()));
+            self.position += column.len() as u64;
+        }
+        self.buffered_bytes = 0;
         Ok(())
     }
 
     async fn shutdown_writer(&mut self) -> Result<()> {
-        for column_index in 0..self.column_buffers.len() {
-            self.flush_column(column_index).await?;
-        }
+        self.flush().await?;
         ObjectWriter::shutdown(self.writer.as_mut()).await?;
         Ok(())
     }
@@ -142,6 +169,31 @@ fn initial_column_metadata() -> pbfile::ColumnMetadata {
     }
 }
 
+/// Marks a [`StructuralFileSink`] as poisoned if dropped before [`Self::disarm`],
+/// guaranteeing both error returns and future cancellation poison the sink.
+struct PoisonOnDrop {
+    flag: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl PoisonOnDrop {
+    fn arm(flag: Arc<AtomicBool>) -> Self {
+        Self { flag, armed: true }
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PoisonOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, Ordering::Release);
+        }
+    }
+}
+
 /// Writes the structural page and metadata representation used by v2.1+.
 ///
 /// This component does not choose a file version, field encoding strategy, or
@@ -149,21 +201,63 @@ fn initial_column_metadata() -> pbfile::ColumnMetadata {
 /// the order in which its operations are invoked.
 pub struct StructuralFileSink {
     writer: Box<dyn ObjectWriter>,
+    position: Option<u64>,
+    poisoned: Arc<AtomicBool>,
     column_metadata: Vec<pbfile::ColumnMetadata>,
     num_columns: u32,
     global_buffers: Vec<(u64, u64)>,
     page_spill: Option<PageSpillState>,
+    page_buffer_tail: Option<PageBufferTail>,
 }
 
 impl StructuralFileSink {
     pub fn new(writer: Box<dyn ObjectWriter>) -> Self {
         Self {
             writer,
+            position: None,
+            poisoned: Arc::new(AtomicBool::new(false)),
             column_metadata: Vec::new(),
             num_columns: 0,
             global_buffers: Vec::new(),
             page_spill: None,
+            page_buffer_tail: None,
         }
+    }
+
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::Acquire)
+    }
+
+    pub fn check_not_poisoned(&self) -> Result<()> {
+        if self.is_poisoned() {
+            return Err(Error::io(
+                "StructuralFileSink cannot continue after an incomplete or failed write"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn arm_poison_guard(&self) -> Result<PoisonOnDrop> {
+        self.check_not_poisoned()?;
+        Ok(PoisonOnDrop::arm(self.poisoned.clone()))
+    }
+
+    async fn current_position(&mut self) -> Result<u64> {
+        self.check_not_poisoned()?;
+        match self.position {
+            Some(pos) => Ok(pos),
+            None => {
+                let pos = self.writer.tell().await? as u64;
+                self.position = Some(pos);
+                Ok(pos)
+            }
+        }
+    }
+
+    pub(crate) fn with_page_buffer_tail(mut self, byte_budget: usize) -> Self {
+        self.page_buffer_tail = Some(PageBufferTail::new(byte_budget));
+        self
     }
 
     pub fn with_page_metadata_spill(&mut self, object_store: Arc<ObjectStore>, path: Path) {
@@ -186,30 +280,95 @@ impl StructuralFileSink {
     async fn write_aligned_buffer_to(
         writer: &mut (impl AsyncWrite + Unpin),
         buffer: &[u8],
-    ) -> Result<()> {
+    ) -> Result<u64> {
         writer.write_all(buffer).await?;
         let padding = pad_bytes::<PAGE_BUFFER_ALIGNMENT>(buffer.len());
-        writer.write_all(&PAD_BUFFER[..padding]).await?;
-        Ok(())
+        if padding > 0 {
+            writer.write_all(&PAD_BUFFER[..padding]).await?;
+        }
+        Ok((buffer.len() + padding) as u64)
     }
 
     pub async fn write_aligned_buffer(&mut self, buffer: &[u8]) -> Result<()> {
-        Self::write_aligned_buffer_to(&mut self.writer, buffer).await
-    }
-
-    pub async fn write_raw(&mut self, buffer: &[u8]) -> Result<()> {
-        self.writer.write_all(buffer).await?;
+        let pos = self.current_position().await?;
+        let guard = self.arm_poison_guard()?;
+        let written = Self::write_aligned_buffer_to(&mut self.writer, buffer).await?;
+        self.position = Some(pos + written);
+        guard.disarm();
         Ok(())
     }
 
+    pub async fn write_raw(&mut self, buffer: &[u8]) -> Result<()> {
+        let pos = self.current_position().await?;
+        let guard = self.arm_poison_guard()?;
+        self.writer.write_all(buffer).await?;
+        self.position = Some(pos + buffer.len() as u64);
+        guard.disarm();
+        Ok(())
+    }
+
+    pub async fn write_footer(
+        &mut self,
+        column_metadata_start: u64,
+        column_metadata_offsets_start: u64,
+        global_buffer_offsets_start: u64,
+        num_global_buffers: u32,
+        major_version: u16,
+        minor_version: u16,
+    ) -> Result<()> {
+        let mut footer = [0u8; 40];
+        footer[0..8].copy_from_slice(&column_metadata_start.to_le_bytes());
+        footer[8..16].copy_from_slice(&column_metadata_offsets_start.to_le_bytes());
+        footer[16..24].copy_from_slice(&global_buffer_offsets_start.to_le_bytes());
+        footer[24..28].copy_from_slice(&num_global_buffers.to_le_bytes());
+        footer[28..32].copy_from_slice(&self.num_columns.to_le_bytes());
+        footer[32..34].copy_from_slice(&major_version.to_le_bytes());
+        footer[34..36].copy_from_slice(&minor_version.to_le_bytes());
+        footer[36..40].copy_from_slice(crate::format::MAGIC);
+        self.write_raw(&footer).await
+    }
+
     pub async fn write_page(&mut self, encoded_page: EncodedPage) -> Result<()> {
+        let chunked = match &encoded_page.description {
+            PageEncoding::Planar(layout) => match layout
+                .values
+                .as_ref()
+                .and_then(|plane| plane.codec.as_ref())
+            {
+                Some(Codec::Chunked(chunked)) => Some(chunked),
+                _ => None,
+            },
+            _ => None,
+        };
+        // Chunked values start with metadata and data. Dense lists may put
+        // a repetition index after the optional dictionary. Sparse structure
+        // buffers follow the values plane and have no repetition index.
+        let repetition_index = chunked
+            .filter(|chunked| {
+                chunked
+                    .levels
+                    .as_ref()
+                    .is_some_and(|levels| levels.repetition_index_depth != 0)
+            })
+            .map(|chunked| 2 + usize::from(chunked.dictionary.is_some()));
         let buffers = encoded_page.data;
         let mut buffer_offsets = Vec::with_capacity(buffers.len());
         let mut buffer_sizes = Vec::with_capacity(buffers.len());
-        for buffer in buffers {
-            buffer_offsets.push(self.tell().await?);
+        for (buffer_index, buffer) in buffers.into_iter().enumerate() {
             buffer_sizes.push(buffer.len() as u64);
-            self.write_aligned_buffer(&buffer).await?;
+            if chunked.is_some()
+                && (buffer_index == 0 || Some(buffer_index) == repetition_index)
+                && self
+                    .page_buffer_tail
+                    .as_mut()
+                    .is_some_and(|tail| tail.defer(encoded_page.column_idx, &buffer))
+            {
+                buffer_offsets.push(DEFERRED_BUFFER_OFFSET);
+            } else {
+                let pos = self.current_position().await?;
+                buffer_offsets.push(pos);
+                self.write_aligned_buffer(&buffer).await?;
+            }
         }
         let encoded_encoding = crate::writer::encode_page_encoding(&encoded_page.description)?;
         let page = pbfile::column_metadata::Page {
@@ -245,13 +404,33 @@ impl StructuralFileSink {
         &mut self,
         mut encoding_tasks: FuturesOrdered<EncodeTask>,
     ) -> Result<()> {
+        let guard = self.arm_poison_guard()?;
+        // Encoding futures can already own work in the shared CPU pool.
+        // Dropping them on the first error would detach that work. Stop writes
+        // after failure but retain and drain every accepted encoder join.
+        let mut first_error = None;
         while let Some(encoding_task) = encoding_tasks.next().await {
-            self.write_page(encoding_task?).await?;
+            if first_error.is_some() {
+                continue;
+            }
+            let result = match encoding_task {
+                Ok(page) => self.write_page(page).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                first_error = Some(error);
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
         }
         // Reaps any upload that has already failed so the error is attributed to
-        // this batch. This does not wait for in-flight uploads; see
-        // `ObjectWriter::poll_flush`.
-        self.writer.flush().await?;
+        // this batch. Local buffered writers skip per-batch flushes to avoid
+        // issuing a blocking write(2) syscall on every small batch.
+        if self.writer.needs_batch_flush() {
+            self.writer.flush().await?;
+        }
+        guard.disarm();
         Ok(())
     }
 
@@ -273,11 +452,28 @@ impl StructuralFileSink {
     }
 
     pub async fn add_global_buffer(&mut self, buffer: Bytes) -> Result<u32> {
-        let position = self.tell().await?;
+        let position = self.current_position().await?;
         let len = buffer.len() as u64;
         self.write_aligned_buffer(&buffer).await?;
         self.global_buffers.push((position, len));
         Ok(self.global_buffers.len() as u32)
+    }
+
+    pub(crate) fn pending_encoded_bytes(&self, position: u64) -> u64 {
+        self.page_buffer_tail
+            .as_ref()
+            .map_or(0, |tail| tail.pending_bytes(position))
+    }
+
+    pub(crate) async fn flush_page_buffer_tail(&mut self) -> Result<()> {
+        let mut pos = self.current_position().await?;
+        let guard = self.arm_poison_guard()?;
+        if let Some(tail) = &mut self.page_buffer_tail {
+            tail.flush(&mut self.writer, &mut pos).await?;
+            self.position = Some(pos);
+        }
+        guard.disarm();
+        Ok(())
     }
 
     pub async fn write_global_buffers(
@@ -286,26 +482,17 @@ impl StructuralFileSink {
     ) -> Result<Vec<(u64, u64)>> {
         let descriptor_bytes = descriptor.encode_to_vec();
         let descriptor_len = descriptor_bytes.len() as u64;
-        let descriptor_position = self.tell().await?;
-        self.writer.write_all(&descriptor_bytes).await?;
+        let descriptor_position = self.current_position().await?;
+        self.write_raw(&descriptor_bytes).await?;
         let mut offsets = Vec::with_capacity(1 + self.global_buffers.len());
         offsets.push((descriptor_position, descriptor_len));
         offsets.append(&mut self.global_buffers);
         Ok(offsets)
     }
 
-    async fn write_column_metadata(
-        &mut self,
-        metadata: pbfile::ColumnMetadata,
-    ) -> Result<(u64, u64)> {
-        let metadata_bytes = metadata.encode_to_vec();
-        let position = self.tell().await?;
-        let len = metadata_bytes.len() as u64;
-        self.writer.write_all(&metadata_bytes).await?;
-        Ok((position, len))
-    }
-
     pub async fn write_column_metadatas(&mut self) -> Result<Vec<(u64, u64)>> {
+        const METADATA_FLUSH_THRESHOLD: usize = 256 * 1024;
+        let guard = self.arm_poison_guard()?;
         let metadatas = std::mem::take(&mut self.column_metadata);
         let spill_state = self.page_spill.take();
         let (spill_chunks, spill_reader) =
@@ -319,49 +506,71 @@ impl StructuralFileSink {
             };
 
         let mut metadata_positions = Vec::with_capacity(metadatas.len());
+        let mut staged = Vec::with_capacity(METADATA_FLUSH_THRESHOLD.min(metadatas.len() * 256));
         for (column_index, mut metadata) in metadatas.into_iter().enumerate() {
             if let Some(reader) = &spill_reader {
                 let mut pages = Vec::new();
                 for &(offset, len) in &spill_chunks[column_index] {
                     let data = reader
-                        .get_range(offset as usize..(offset as usize + len as usize))
+                        .get_range_u64(offset..offset + len as u64)
                         .await
                         .map_err(|error| Error::io_source(Box::new(error)))?;
                     pages.extend(decode_spilled_chunk(&data)?);
                 }
                 metadata.pages = pages;
             }
-            metadata_positions.push(self.write_column_metadata(metadata).await?);
+            if let Some(tail) = &self.page_buffer_tail {
+                tail.relocate(column_index as u32, &mut metadata.pages)?;
+            }
+            let position = self.current_position().await? + staged.len() as u64;
+            let before = staged.len();
+            metadata.encode(&mut staged).map_err(|error| {
+                Error::internal(format!("failed to encode column metadata: {error}"))
+            })?;
+            let len = (staged.len() - before) as u64;
+            metadata_positions.push((position, len));
+            if staged.len() >= METADATA_FLUSH_THRESHOLD {
+                self.write_raw(&staged).await?;
+                staged.clear();
+            }
         }
+        if !staged.is_empty() {
+            self.write_raw(&staged).await?;
+        }
+        self.page_buffer_tail = None;
+        guard.disarm();
         Ok(metadata_positions)
     }
 
     pub async fn write_offset_table(&mut self, offsets: &[(u64, u64)]) -> Result<u64> {
-        let start = self.tell().await?;
-        for (position, len) in offsets {
-            self.writer.write_u64_le(*position).await?;
-            self.writer.write_u64_le(*len).await?;
+        let start = self.current_position().await?;
+        if offsets.is_empty() {
+            return Ok(start);
         }
+        let mut packed = Vec::with_capacity(offsets.len() * 16);
+        for &(position, len) in offsets {
+            packed.extend_from_slice(&position.to_le_bytes());
+            packed.extend_from_slice(&len.to_le_bytes());
+        }
+        self.write_raw(&packed).await?;
         Ok(start)
     }
 
     pub async fn write_external_buffer(&mut self, bytes: &[u8]) -> Result<(u64, u64)> {
         const ZERO_PADDING: [u8; PAGE_BUFFER_ALIGNMENT] = [0; PAGE_BUFFER_ALIGNMENT];
-        let position = self.tell().await?;
+        let position = self.current_position().await?;
         let padding = (PAGE_BUFFER_ALIGNMENT - position as usize % PAGE_BUFFER_ALIGNMENT)
             % PAGE_BUFFER_ALIGNMENT;
-        self.writer.write_all(&ZERO_PADDING[..padding]).await?;
-        let start = position + padding as u64;
-        self.writer.write_all(bytes).await?;
+        if padding > 0 {
+            self.write_raw(&ZERO_PADDING[..padding]).await?;
+        }
+        let start = self.current_position().await?;
+        self.write_raw(bytes).await?;
         Ok((start, bytes.len() as u64))
     }
 
-    pub fn output_mut(&mut self) -> &mut dyn ObjectWriter {
-        self.writer.as_mut()
-    }
-
     pub async fn tell(&mut self) -> Result<u64> {
-        Ok(self.writer.tell().await? as u64)
+        self.current_position().await
     }
 
     pub fn num_columns(&self) -> u32 {
@@ -369,9 +578,32 @@ impl StructuralFileSink {
     }
 
     pub async fn shutdown(&mut self) -> Result<u64> {
+        let guard = self.arm_poison_guard()?;
         let result = ObjectWriter::shutdown(self.writer.as_mut()).await?;
+        guard.disarm();
         Ok(result.size as u64)
     }
+}
+
+fn field_has_non_nullable(field: &Field) -> bool {
+    !field.nullable || field.children.iter().any(field_has_non_nullable)
+}
+
+fn default_max_page_bytes() -> u64 {
+    static MAX_PAGE: OnceLock<u64> = OnceLock::new();
+    *MAX_PAGE.get_or_init(|| {
+        std::env::var(ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES)
+            .map(|value| {
+                value.parse::<u64>().unwrap_or_else(|error| {
+                    warn!(
+                        "Failed to parse {}: {}, using default",
+                        ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES, error
+                    );
+                    MAX_PAGE_BYTES as u64
+                })
+            })
+            .unwrap_or(MAX_PAGE_BYTES as u64)
+    })
 }
 
 /// Runs field encoders and row accounting without selecting a file grammar.
@@ -382,11 +614,14 @@ pub struct EncodingPipeline {
     schema: Option<Schema>,
     expected_types: Option<ExpectedTypes>,
     field_encoders: Vec<Box<dyn FieldEncoder>>,
+    field_has_non_nullable: Vec<bool>,
     field_id_to_column_indices: Vec<(u32, u32)>,
     rows_written: u64,
     field_rows_written: Vec<u64>,
     schema_metadata: HashMap<String, String>,
     options: FileWriterOptions,
+    /// Set when a deferred batch was rejected after the encoders consumed it.
+    unusable: bool,
 }
 
 impl EncodingPipeline {
@@ -395,11 +630,13 @@ impl EncodingPipeline {
             schema: None,
             expected_types: None,
             field_encoders: Vec::new(),
+            field_has_non_nullable: Vec::new(),
             field_id_to_column_indices: Vec::new(),
             rows_written: 0,
             field_rows_written: Vec::new(),
             schema_metadata: HashMap::new(),
             options,
+            unusable: false,
         }
     }
 
@@ -419,19 +656,10 @@ impl EncodingPipeline {
         } else {
             8 * 1024 * 1024
         };
-        let max_page_bytes = self.options.max_page_bytes.unwrap_or_else(|| {
-            std::env::var(ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES)
-                .map(|value| {
-                    value.parse::<u64>().unwrap_or_else(|error| {
-                        warn!(
-                            "Failed to parse {}: {}, using default",
-                            ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES, error
-                        );
-                        MAX_PAGE_BYTES as u64
-                    })
-                })
-                .unwrap_or(MAX_PAGE_BYTES as u64)
-        });
+        let max_page_bytes = self
+            .options
+            .max_page_bytes
+            .unwrap_or_else(default_max_page_bytes);
 
         EncodingOptions {
             cache_bytes_per_column,
@@ -450,6 +678,7 @@ impl EncodingPipeline {
         sink.initialize_columns(encoder.num_columns());
         self.field_rows_written = vec![0; encoder.field_encoders.len()];
         self.field_encoders = encoder.field_encoders;
+        self.field_has_non_nullable = schema.fields.iter().map(field_has_non_nullable).collect();
         self.field_id_to_column_indices = encoder.field_id_to_column_index;
         self.schema_metadata
             .extend(std::mem::take(&mut schema.metadata));
@@ -552,32 +781,30 @@ impl EncodingPipeline {
         Ok(())
     }
 
-    /// Select, by name, the array that will be encoded for each schema field.
-    ///
-    /// A batch may order its columns differently from the schema or carry extra
-    /// ones, so each field's array is pulled by name rather than by position. A
-    /// column the schema names but the batch lacks is an error. Selecting once
-    /// here lets the nullability check and the encoder share the result, so each
-    /// field is resolved by name a single time per batch rather than once for the
-    /// check and again for the encoder, as the v2.0 writer already does.
-    fn field_arrays(&self, batch: &RecordBatch) -> Result<Vec<(usize, ArrayRef)>> {
-        self.schema
-            .as_ref()
-            .unwrap()
+    /// Resolve each schema field's array from `batch` using the column indices
+    /// cached by [`ExpectedTypes::check_and_resolve_batch`], avoiding O(C^2)
+    /// linear name scans on wide batches.
+    fn field_arrays_from_indices(
+        schema: &Schema,
+        batch: &RecordBatch,
+        resolved_indices: &[Option<usize>],
+    ) -> Result<Vec<(usize, ArrayRef)>> {
+        schema
             .fields
             .iter()
+            .zip(resolved_indices)
             .enumerate()
-            .map(|(field_index, field)| {
-                let array = batch.column_by_name(&field.name).ok_or_else(|| {
-                    Error::invalid_input_source(
+            .map(|(field_index, (field, batch_col_idx))| {
+                let Some(batch_col_idx) = *batch_col_idx else {
+                    return Err(Error::invalid_input_source(
                         format!(
                             "Cannot write batch.  The batch was missing the column `{}`",
                             field.name
                         )
                         .into(),
-                    )
-                })?;
-                Ok((field_index, array.clone()))
+                    ));
+                };
+                Ok((field_index, batch.column(batch_col_idx).clone()))
             })
             .collect()
     }
@@ -588,7 +815,9 @@ impl EncodingPipeline {
     fn verify_nullability(&self, field_arrays: &[(usize, ArrayRef)]) -> Result<()> {
         let fields = &self.schema.as_ref().unwrap().fields;
         for (field_index, array) in field_arrays {
-            Self::verify_field_nullability(array.as_ref(), &fields[*field_index])?;
+            if self.field_has_non_nullable[*field_index] {
+                Self::verify_field_nullability(array.as_ref(), &fields[*field_index])?;
+            }
         }
         Ok(())
     }
@@ -623,6 +852,38 @@ impl EncodingPipeline {
         batch: &RecordBatch,
         sink: &mut StructuralFileSink,
     ) -> Result<()> {
+        match self.schedule_batch(batch, sink, false, false).await? {
+            Some(encoding_tasks) => sink.write_pages(encoding_tasks).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Whether a rejected batch left the encoders holding rows that were never counted.
+    pub fn is_unusable(&self) -> bool {
+        self.unusable
+    }
+
+    /// Start encoding `batch` and return its pending page encodes, in order.
+    ///
+    /// The pages are not written until the caller hands the tasks to
+    /// [`StructuralFileSink::write_pages`], and the caller must do so in the
+    /// order the batches were scheduled. Out-of-line buffers are positioned
+    /// from the sink's current offset, so when earlier batches are still
+    /// unwritten (`pages_pending`) a batch that needs one is rejected instead
+    /// of being written at a stale offset.
+    ///
+    /// Page encodes may be lazy: some encoders return futures that start their
+    /// work only when first polled. With `eager`, each encode is spawned now so it
+    /// runs while earlier batches are written, which is what deferring writes
+    /// needs; without it the encode starts when the pages are written.
+    #[instrument(skip_all, level = "debug")]
+    pub async fn schedule_batch(
+        &mut self,
+        batch: &RecordBatch,
+        sink: &mut StructuralFileSink,
+        pages_pending: bool,
+        eager: bool,
+    ) -> Result<Option<FuturesOrdered<EncodeTask>>> {
         debug!(
             "write_batch called with {} rows, {} columns, and {} bytes of data",
             batch.num_rows(),
@@ -633,12 +894,13 @@ impl EncodingPipeline {
             .schema
             .as_ref()
             .expect("the pipeline is initialized before writing");
-        self.expected_types
+        let resolved_indices = self
+            .expected_types
             .get_or_insert_with(|| ExpectedTypes::new(schema))
-            .check_batch(batch)?;
+            .check_and_resolve_batch(batch)?;
         let num_rows = batch.num_rows() as u64;
         if num_rows == 0 {
-            return Ok(());
+            return Ok(None);
         }
         if num_rows > u32::MAX as u64 {
             return Err(Error::invalid_input_source(
@@ -646,21 +908,32 @@ impl EncodingPipeline {
             ));
         }
 
-        // Resolve each field's array by name once, then both check nullability
-        // and encode from the same arrays: a batch may reorder or duplicate
-        // columns, so the check must see exactly what the encoder writes.
-        let field_arrays = self.field_arrays(batch)?;
+        // Resolve each field's array using the indices cached for this batch
+        // schema, then both check nullability and encode from the same arrays:
+        // a batch may reorder or duplicate columns, so the check must see
+        // exactly what the encoder writes.
+        let field_arrays = Self::field_arrays_from_indices(schema, batch, resolved_indices)?;
         self.verify_nullability(&field_arrays)?;
 
         let mut external_buffers =
             OutOfLineBuffers::new(sink.tell().await?, PAGE_BUFFER_ALIGNMENT as u64);
         let encoding_tasks = self.encode_columns(&field_arrays, &mut external_buffers)?;
-        for external_buffer in external_buffers.take_buffers() {
+        let external_buffers = external_buffers.take_buffers();
+        if pages_pending && !external_buffers.is_empty() {
+            // The encoders already hold this batch's rows, which are not counted as written.
+            self.unusable = true;
+            return Err(Error::invalid_input(
+                "a deferred batch needs out-of-line buffers while earlier batches are unwritten; \
+                 write it with write_batch instead",
+            ));
+        }
+        for external_buffer in external_buffers {
             sink.write_aligned_buffer(&external_buffer).await?;
         }
         let encoding_tasks = encoding_tasks
             .into_iter()
             .flatten()
+            .map(|task| if eager { spawn_eagerly(task) } else { task })
             .collect::<FuturesOrdered<_>>();
 
         if self.rows_written.checked_add(num_rows).is_none() {
@@ -673,7 +946,7 @@ impl EncodingPipeline {
             *field_rows += num_rows;
         }
         self.rows_written += num_rows;
-        sink.write_pages(encoding_tasks).await
+        Ok(Some(encoding_tasks))
     }
 
     pub async fn write_column(
@@ -949,8 +1222,47 @@ mod tests {
     use arrow_buffer::NullBuffer;
     use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
     use lance_core::datatypes::Schema;
+    use tokio::io::AsyncWriteExt;
 
-    use super::{EncodingPipeline, FileWriterOptions};
+    use super::{EncodingPipeline, FileWriterOptions, PageBufferTail};
+
+    #[tokio::test]
+    async fn flushed_page_buffers_are_no_longer_pending() {
+        let store = lance_io::object_store::ObjectStore::memory();
+        let path = object_store::path::Path::from("page-buffer-tail.lance");
+        let mut writer = store.create(&path).await.unwrap();
+        let mut tail = PageBufferTail::new(1024);
+        writer.write_all(&[1]).await.unwrap();
+        assert_eq!(tail.pending_bytes(1), 0);
+
+        assert!(tail.defer(0, &[2; 65]));
+        assert_eq!(tail.pending_bytes(1), 63 + 128);
+        let mut position = writer.tell().await.unwrap() as u64;
+        tail.flush(&mut writer, &mut position).await.unwrap();
+        assert_eq!(position, 192);
+        assert_eq!(writer.tell().await.unwrap() as u64, 192);
+        assert_eq!(tail.pending_bytes(position), 0);
+
+        writer.write_all(&[3]).await.unwrap();
+        position += 1;
+        assert_eq!(tail.pending_bytes(193), 0);
+        tail.flush(&mut writer, &mut position).await.unwrap();
+        assert_eq!(writer.tell().await.unwrap(), 193);
+    }
+
+    #[tokio::test]
+    async fn page_encoder_failure_drains_remaining_work() {
+        let store = lance_io::object_store::ObjectStore::memory();
+        let writer = store
+            .create(&object_store::path::Path::from("failure.lance"))
+            .await
+            .unwrap();
+        let mut sink = super::StructuralFileSink::new(writer);
+        crate::writer::writer_tests::assert_page_encoder_failure_drains(move |tasks| async move {
+            sink.write_pages(tasks).await
+        })
+        .await;
+    }
 
     /// `analysis: struct<changed: bool>` where the child is declared
     /// non-nullable, built with a nullable child so the array can carry the
@@ -972,6 +1284,43 @@ mod tests {
             true,
         )]);
         (array, Schema::try_from(&declared).unwrap())
+    }
+
+    #[tokio::test]
+    async fn sparse_columns_share_the_metadata_spill_budget() {
+        let store = Arc::new(lance_io::object_store::ObjectStore::memory());
+        let path = object_store::path::Path::from("columns.spill");
+        let mut spill = super::PageMetadataSpill::new(store.clone(), path.clone(), 4096)
+            .await
+            .unwrap();
+        let mut page = crate::format::pbfile::column_metadata::Page {
+            buffer_sizes: vec![1024; 128],
+            ..Default::default()
+        };
+        for column in [17, 4095] {
+            spill.append_page(column, &page).await.unwrap();
+        }
+        assert_eq!(spill.position, 0);
+        page.buffer_sizes
+            .resize(super::DEFAULT_SPILL_BUFFER_LIMIT, 1);
+        spill.append_page(17, &page).await.unwrap();
+        assert!(spill.position > 0);
+        spill.append_page(4095, &page).await.unwrap();
+        spill.shutdown_writer().await.unwrap();
+        let reader = store.open(&path).await.unwrap();
+        for column in [17, 4095] {
+            let mut pages = Vec::new();
+            for &(start, len) in &spill.column_chunks[column] {
+                let bytes = reader
+                    .get_range_u64(start..start + len as u64)
+                    .await
+                    .unwrap();
+                pages.extend(super::decode_spilled_chunk(&bytes).unwrap());
+            }
+            assert_eq!(pages.len(), 2);
+            assert_eq!(pages[0].buffer_sizes, vec![1024; 128]);
+            assert_eq!(pages[1], page);
+        }
     }
 
     #[test]
@@ -1119,5 +1468,548 @@ mod tests {
                     .contains("field `item` contained null values")
             );
         }
+    }
+}
+
+/// Starts `task` on the runtime now and returns a task that waits for its result.
+///
+/// Dropping the returned task does not cancel the encode.
+fn spawn_eagerly(task: EncodeTask) -> EncodeTask {
+    let handle = lance_core::utils::tokio::spawn(task);
+    async move {
+        handle
+            .await
+            .unwrap_or_else(|err| Err(Error::internal(format!("page encode task failed: {err}"))))
+    }
+    .boxed()
+}
+
+/// The error returned by a writer that discarded accepted rows and so cannot be finished.
+pub fn unusable_writer_error() -> Error {
+    Error::invalid_input(
+        "the file writer is unusable because a failed deferred write discarded accepted rows; \
+         abandon this writer and write the file again",
+    )
+}
+
+/// Runs every pending encode to completion and discards the results.
+///
+/// Called after a failed write so that no spawned encode outlives the call that
+/// failed (matching the care `write_pages` takes for the batch it was writing).
+/// Errors from the drained encodes are ignored; the caller returns the first error.
+pub async fn drain_pending_encodes(pending: &mut VecDeque<FuturesOrdered<EncodeTask>>) {
+    while let Some(mut tasks) = pending.pop_front() {
+        while tasks.next().await.is_some() {}
+    }
+}
+
+#[cfg(test)]
+mod eager_tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use super::*;
+
+    /// A lazy encode task starts only when polled; `spawn_eagerly` starts it at once.
+    #[tokio::test]
+    async fn test_spawn_eagerly_starts_before_the_task_is_awaited() {
+        let started = Arc::new(AtomicBool::new(false));
+        let flag = started.clone();
+        let lazy: EncodeTask = async move {
+            flag.store(true, Ordering::SeqCst);
+            Err(Error::internal("not a real page"))
+        }
+        .boxed();
+
+        let task = spawn_eagerly(lazy);
+        for _ in 0..100 {
+            if started.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            started.load(Ordering::SeqCst),
+            "encode did not start eagerly"
+        );
+        assert!(task.await.is_err());
+    }
+
+    /// Draining runs every pending encode to completion, even failing ones.
+    #[tokio::test]
+    async fn test_drain_pending_encodes_runs_all_tasks() {
+        let finished = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut pending = VecDeque::new();
+        for batch in 0..3 {
+            let mut tasks = FuturesOrdered::new();
+            for i in 0..3 {
+                let finished = finished.clone();
+                let task: EncodeTask = async move {
+                    tokio::task::yield_now().await;
+                    finished.fetch_add(1, Ordering::SeqCst);
+                    if batch == 0 && i == 0 {
+                        Err(Error::internal("failing encode"))
+                    } else {
+                        Err(Error::internal("not a real page"))
+                    }
+                }
+                .boxed();
+                tasks.push_back(task);
+            }
+            pending.push_back(tasks);
+        }
+        drain_pending_encodes(&mut pending).await;
+        assert!(pending.is_empty());
+        assert_eq!(finished.load(Ordering::SeqCst), 9);
+    }
+
+    #[rstest::rstest]
+    #[case::v2_2(crate::version::LanceFileVersion::V2_2)]
+    #[case::v2_3(crate::version::LanceFileVersion::V2_3)]
+    #[tokio::test]
+    async fn test_structural_writer_with_prefixed_writer_preserves_offsets(
+        #[case] version: crate::version::LanceFileVersion,
+    ) {
+        use arrow_array::{Int32Array, RecordBatch};
+        use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+        use futures::TryStreamExt;
+        use lance_core::cache::LanceCache;
+        use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+        use lance_io::utils::CachedFileSize;
+
+        use crate::reader::{FileReader, FileReaderOptions};
+        use crate::writer::{FileWriter, FileWriterOptions};
+
+        let store = Arc::new(ObjectStore::memory());
+        let path = Path::from("prefixed.lance");
+        let mut raw_writer = store.create(&path).await.unwrap();
+        // Write a 64-byte prefix before handing the writer to FileWriter.
+        raw_writer.write_all(&[0xABu8; 64]).await.unwrap();
+        assert_eq!(raw_writer.tell().await.unwrap(), 64);
+
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "id",
+            DataType::Int32,
+            false,
+        )]));
+        let lance_schema = lance_core::datatypes::Schema::try_from(arrow_schema.as_ref()).unwrap();
+        let mut writer: FileWriter = match version {
+            crate::version::LanceFileVersion::V2_2 => crate::versions::v2_2::Writer::try_new(
+                raw_writer,
+                lance_schema,
+                FileWriterOptions::default(),
+            )
+            .unwrap()
+            .into(),
+            crate::version::LanceFileVersion::V2_3 => crate::versions::v2_3::Writer::try_new(
+                raw_writer,
+                lance_schema,
+                FileWriterOptions::default(),
+            )
+            .unwrap()
+            .into(),
+            other => std::panic!("unexpected version {other:?}"),
+        };
+
+        let expected: Vec<i32> = (0..128).collect();
+        let batch = RecordBatch::try_new(
+            arrow_schema,
+            vec![Arc::new(Int32Array::from(expected.clone()))],
+        )
+        .unwrap();
+        writer.write_batch(&batch).await.unwrap();
+        writer.finish().await.unwrap();
+
+        let scheduler = ScanScheduler::new(
+            store,
+            SchedulerConfig::max_bandwidth(&ObjectStore::memory()),
+        );
+        let file_scheduler = scheduler
+            .open_file(&path, &CachedFileSize::unknown())
+            .await
+            .unwrap();
+        let reader = FileReader::try_open(
+            file_scheduler,
+            None,
+            Arc::<lance_encoding::decoder::DecoderPlugins>::default(),
+            &LanceCache::no_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        let batches: Vec<RecordBatch> = reader
+            .read_stream(
+                lance_io::ReadBatchParams::RangeFull,
+                1024,
+                1,
+                lance_encoding::decoder::FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let read_vals: Vec<i32> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(read_vals, expected);
+    }
+
+    #[tokio::test]
+    async fn test_v2_3_finish_failure_during_tail_flush_poisons_retry() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        use arrow_array::{Int32Array, RecordBatch};
+        use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+        use async_trait::async_trait;
+        use lance_io::object_writer::WriteResult;
+        use lance_io::traits::Writer as ObjectWriterTrait;
+        use tokio::io::AsyncWrite;
+
+        use crate::writer::FileWriterOptions;
+
+        struct FailOnceOnArmWriter {
+            inner: Box<dyn ObjectWriterTrait>,
+            fail_next_write: Arc<AtomicBool>,
+        }
+
+        impl AsyncWrite for FailOnceOnArmWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                if self.fail_next_write.swap(false, Ordering::AcqRel) {
+                    return Poll::Ready(Err(std::io::Error::other("injected tail write failure")));
+                }
+                Pin::new(self.inner.as_mut()).poll_write(cx, buf)
+            }
+
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(self.inner.as_mut()).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(self.inner.as_mut()).poll_shutdown(cx)
+            }
+        }
+
+        #[async_trait]
+        impl ObjectWriterTrait for FailOnceOnArmWriter {
+            async fn tell(&mut self) -> Result<usize> {
+                self.inner.tell().await
+            }
+
+            async fn shutdown(&mut self) -> Result<WriteResult> {
+                ObjectWriterTrait::shutdown(self.inner.as_mut()).await
+            }
+        }
+
+        let store = Arc::new(ObjectStore::memory());
+        let path = Path::from("tail_fail.lance");
+        let inner = store.create(&path).await.unwrap();
+        let fail_next_write = Arc::new(AtomicBool::new(false));
+        let wrapped: Box<dyn ObjectWriterTrait> = Box::new(FailOnceOnArmWriter {
+            inner,
+            fail_next_write: fail_next_write.clone(),
+        });
+
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "id",
+            DataType::Int32,
+            false,
+        )]));
+        let lance_schema = lance_core::datatypes::Schema::try_from(arrow_schema.as_ref()).unwrap();
+        let mut writer = crate::versions::v2_3::Writer::try_new(
+            wrapped,
+            lance_schema,
+            FileWriterOptions::default(),
+        )
+        .unwrap();
+
+        let batch = RecordBatch::try_new(
+            arrow_schema,
+            vec![Arc::new(Int32Array::from_iter_values(0..2048))],
+        )
+        .unwrap();
+        writer.prepare_for_flush();
+        writer.write_batch(&batch).await.unwrap();
+        assert!(writer.tell().await.unwrap() > 0);
+
+        // Fail once during finish()'s page-buffer tail flush.
+        fail_next_write.store(true, Ordering::Release);
+        let first_err = writer.finish().await.unwrap_err();
+        assert!(
+            first_err
+                .to_string()
+                .contains("injected tail write failure"),
+            "unexpected first error: {first_err}"
+        );
+
+        // Retrying finish() must fail rather than producing a file with missing tail data.
+        let second_err = writer.finish().await.unwrap_err();
+        assert!(
+            second_err.to_string().contains("cannot continue"),
+            "unexpected second error: {second_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_write_pages_and_failed_flush_poison_sink() {
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{Context, Poll};
+
+        use async_trait::async_trait;
+        use lance_io::object_store::ObjectStore;
+        use lance_io::object_writer::WriteResult;
+        use lance_io::traits::Writer as ObjectWriterTrait;
+        use object_store::path::Path;
+
+        // 1) Dropping/cancelling `write_pages` while awaiting a pending encode task
+        // must poison the sink so subsequent metadata writes / finish fail.
+        let store = Arc::new(ObjectStore::memory());
+        let writer = store
+            .create(&Path::from("cancel_pages.lance"))
+            .await
+            .unwrap();
+        let mut sink = super::StructuralFileSink::new(writer);
+        sink.initialize_columns(1);
+
+        let mut tasks = FuturesOrdered::new();
+        tasks.push_back(futures::future::pending::<Result<EncodedPage>>().boxed());
+        {
+            let mut fut = Box::pin(sink.write_pages(tasks));
+            let waker = futures::task::noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+            // Drop `fut` mid-flight to simulate cancellation.
+        }
+        let err = sink.write_column_metadatas().await.unwrap_err();
+        assert!(
+            err.to_string().contains("cannot continue"),
+            "cancelled write_pages must poison sink: {err}"
+        );
+
+        // 2) A flush error at the end of `write_pages` must also poison the sink.
+        struct FailFlushWriter {
+            inner: Box<dyn ObjectWriterTrait>,
+            fail_flush: Arc<AtomicBool>,
+        }
+
+        impl AsyncWrite for FailFlushWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Pin::new(self.inner.as_mut()).poll_write(cx, buf)
+            }
+
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if self.fail_flush.swap(false, Ordering::AcqRel) {
+                    return Poll::Ready(Err(std::io::Error::other("injected batch flush failure")));
+                }
+                Pin::new(self.inner.as_mut()).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(self.inner.as_mut()).poll_shutdown(cx)
+            }
+        }
+
+        #[async_trait]
+        impl ObjectWriterTrait for FailFlushWriter {
+            async fn tell(&mut self) -> Result<usize> {
+                self.inner.tell().await
+            }
+
+            async fn shutdown(&mut self) -> Result<WriteResult> {
+                ObjectWriterTrait::shutdown(self.inner.as_mut()).await
+            }
+        }
+
+        let inner = store.create(&Path::from("flush_fail.lance")).await.unwrap();
+        let fail_flush = Arc::new(AtomicBool::new(true));
+        let mut sink =
+            super::StructuralFileSink::new(Box::new(FailFlushWriter { inner, fail_flush }));
+        sink.initialize_columns(1);
+        let flush_err = sink.write_pages(FuturesOrdered::new()).await.unwrap_err();
+        assert!(
+            flush_err
+                .to_string()
+                .contains("injected batch flush failure"),
+            "unexpected error: {flush_err}"
+        );
+        let retry_err = sink.write_column_metadatas().await.unwrap_err();
+        assert!(
+            retry_err.to_string().contains("cannot continue"),
+            "failed flush must poison sink: {retry_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_metadata_spill_failure_poisons_sink_against_retry() {
+        use lance_encoding::buffer::LanceBuffer;
+        use lance_io::object_store::ObjectStore;
+        use object_store::path::Path;
+
+        let store = Arc::new(ObjectStore::memory());
+        let file_path = Path::from("spill_fail.lance");
+        let spill_path = Path::from("spill_sidecar.tmp");
+        let writer = store.create(&file_path).await.unwrap();
+        let mut sink = super::StructuralFileSink::new(writer);
+        sink.initialize_columns(1);
+        sink.with_page_metadata_spill(store.clone(), spill_path);
+
+        let page = EncodedPage {
+            data: vec![LanceBuffer::from(vec![1u8; 64])],
+            description: PageEncoding::Structural(Box::default()),
+            num_rows: 16,
+            column_idx: 0,
+            row_number: 0,
+        };
+        sink.write_page(page).await.unwrap();
+
+        // Point active spill state at a missing sidecar path so `open()` fails
+        // after `write_column_metadatas` takes `column_metadata` and `page_spill`.
+        match sink.page_spill.as_mut() {
+            Some(super::PageSpillState::Active(spill)) => {
+                spill.path = Path::from("missing_spill_sidecar.tmp");
+            }
+            other => std::panic!("expected Active spill state, got {}", other.is_some()),
+        }
+
+        let first_err = sink.write_column_metadatas().await.unwrap_err();
+        assert!(
+            !first_err.to_string().contains("cannot continue"),
+            "first error should come from missing spill sidecar, got: {first_err}"
+        );
+        let retry_err = sink.write_column_metadatas().await.unwrap_err();
+        assert!(
+            retry_err.to_string().contains("cannot continue"),
+            "retry after spill metadata failure must be rejected, got: {retry_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_write_pending_rejects_retry() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        use arrow_array::Int32Array;
+        use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+        use async_trait::async_trait;
+        use lance_io::object_store::ObjectStore;
+        use lance_io::object_writer::WriteResult;
+        use lance_io::traits::Writer as ObjectWriterTrait;
+        use object_store::path::Path;
+
+        struct PendingFlushWriter {
+            inner: Box<dyn ObjectWriterTrait>,
+            block_flush: bool,
+        }
+
+        impl AsyncWrite for PendingFlushWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Pin::new(self.inner.as_mut()).poll_write(cx, buf)
+            }
+
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if self.block_flush {
+                    return Poll::Pending;
+                }
+                Pin::new(self.inner.as_mut()).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(self.inner.as_mut()).poll_shutdown(cx)
+            }
+        }
+
+        #[async_trait]
+        impl ObjectWriterTrait for PendingFlushWriter {
+            async fn tell(&mut self) -> Result<usize> {
+                self.inner.tell().await
+            }
+
+            async fn shutdown(&mut self) -> Result<WriteResult> {
+                ObjectWriterTrait::shutdown(self.inner.as_mut()).await
+            }
+        }
+
+        let store = Arc::new(ObjectStore::memory());
+        let inner = store
+            .create(&Path::from("cancel_write_pending.lance"))
+            .await
+            .unwrap();
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "id",
+            DataType::Int32,
+            false,
+        )]));
+        let lance_schema = lance_core::datatypes::Schema::try_from(arrow_schema.as_ref()).unwrap();
+        let mut writer = crate::versions::v2_3::Writer::try_new(
+            Box::new(PendingFlushWriter {
+                inner,
+                block_flush: true,
+            }),
+            lance_schema,
+            crate::writer::FileWriterOptions::default(),
+        )
+        .unwrap();
+
+        let batch = RecordBatch::try_new(
+            arrow_schema,
+            vec![Arc::new(Int32Array::from_iter_values(0..1024))],
+        )
+        .unwrap();
+        writer.prepare_for_flush();
+        writer.write_batch_deferred(&batch, 1).await.unwrap();
+
+        {
+            let mut fut = Box::pin(writer.write_pending());
+            let waker = futures::task::noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+            // Drop `fut` mid-flight after popping the sole pending batch.
+        }
+
+        // Retrying `write_pending()` must fail rather than returning Ok(()).
+        assert!(writer.write_pending().await.is_err());
     }
 }

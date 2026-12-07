@@ -14,6 +14,7 @@
 //!
 use crate::pbold;
 use crate::scalar::expression::{SargableQueryParser, ScalarQueryParser};
+use crate::scalar::in_list_bytes::BorrowedBytes;
 use crate::scalar::registry::{
     BasicTrainer, QueryDomain, ScalarIndexPlugin, TrainingCriteria, TrainingOrdering,
     TrainingRequest,
@@ -23,7 +24,7 @@ use crate::scalar::{
     BuiltinIndexType, CreatedIndex, IndexFile, SargableQuery, ScalarIndexParams, UpdateCriteria,
     compute_next_prefix,
 };
-use lance_arrow_stats::StatisticsAccumulator;
+use lance_arrow::stats::StatisticsAccumulator;
 use lance_core::cache::{LanceCache, WeakLanceCache};
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_index_core::remapping::RowAddrTranslator;
@@ -39,6 +40,17 @@ use arrow_schema::{DataType, Field, Schema};
 use datafusion_common::ScalarValue;
 use datafusion_execution::SendableRecordBatchStream;
 use lance_select::{RowAddrTreeMap, RowSetOps};
+use lance_table::format::index_seed::{
+    ZONEMAP_SEED_FORMAT_VERSION as SEED_FORMAT_VERSION,
+    ZONEMAP_SEED_NULL_BITMAP_META_KEY as SEED_NULL_BITMAP_META_KEY,
+    ZONEMAP_SEED_VERSION_META_KEY as SEED_VERSION_META_KEY, decode_zonemap_null_bitmap_hex,
+    encode_zonemap_null_bitmap,
+};
+
+pub use lance_table::format::index_seed::{
+    CarriedSeed, MergeableSeed, ROWS_PER_ZONE_DEFAULT, merge_seeds_for_binary_copy,
+    parse_seed_for_binary_copy,
+};
 use std::{collections::HashMap, sync::Arc};
 
 use super::{AnyQuery, IndexStore, MetricsCollector, ScalarIndex, SearchResult};
@@ -50,7 +62,9 @@ use lance_core::Result;
 use lance_core::deepsize::DeepSizeOf;
 use roaring::RoaringBitmap;
 
-use super::zoned::{ParallelZoneTrainer, ZoneBound, ZoneProcessor, search_zones};
+use super::zoned::{
+    ParallelZoneTrainer, ZoneBound, ZoneProcessor, matching_zone_fragments, search_zones,
+};
 use std::collections::HashSet;
 
 /// `rows` without the positions of `fragments`.
@@ -71,8 +85,6 @@ fn without_fragments(
     rows.retain_fragments(kept);
     rows
 }
-pub const ROWS_PER_ZONE_DEFAULT: u64 = 8192; // 1 zone every two batches
-
 const ZONEMAP_FILENAME: &str = "zonemap.lance";
 /// The first column of [`ZONEMAP_FILENAME`]: each zone's minimum value. Its
 /// type is the type of the values the index was trained on, which is what
@@ -89,12 +101,6 @@ pub const NULL_BITMAP_POLICY_META_KEY: &str = "store_null_bitmap";
 /// The index file of a ZoneMap segment, whose schema metadata carries
 /// `rows_per_zone` and the null bitmap policy.
 pub const ZONEMAP_INDEX_FILENAME: &str = ZONEMAP_FILENAME;
-const SEED_NULL_BITMAP_META_KEY: &str = "seed_null_bitmap";
-/// Seed schema-metadata key carrying the seed format version. Absent on
-/// version 0 seeds (see `docs/src/format/index/scalar/zone_write_seeds.md`).
-const SEED_VERSION_META_KEY: &str = "version";
-/// The seed format version this writer emits.
-const SEED_FORMAT_VERSION: &str = "1";
 /// The ZoneMap index file versions this build reads and writes
 /// (`IndexMetadata.index_version`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,6 +174,16 @@ pub struct ZoneSummary {
     pub max: ScalarValue,
     pub null_count: u32,
     pub nan_count: u32,
+}
+
+/// Physical totals from a segment's persisted ZoneMap summaries.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct ZoneMapScanSummary {
+    pub zone_count: u64,
+    pub bounds: Option<(ScalarValue, ScalarValue)>,
+    pub null_count: u64,
+    pub nan_count: u64,
 }
 
 /// Basic stats about zonemap index
@@ -495,16 +511,26 @@ impl ZoneMapIndex {
     pub fn value_range_over<'a>(
         segments: impl IntoIterator<Item = &'a Self>,
     ) -> Option<(ScalarValue, ScalarValue)> {
+        Self::zone_value_range(
+            segments
+                .into_iter()
+                .map(|segment| (&segment.data_type, segment.zones.as_slice())),
+        )
+    }
+
+    fn zone_value_range<'a>(
+        segments: impl Iterator<Item = (&'a DataType, &'a [ZoneMapStatistics])>,
+    ) -> Option<(ScalarValue, ScalarValue)> {
         let mut min: Option<&ScalarValue> = None;
         let mut max: Option<&ScalarValue> = None;
-        for seg in segments.into_iter() {
-            // Nested types have no meaningful ordering
-            if seg.data_type.is_nested() {
+        for (data_type, zones) in segments {
+            if data_type.is_nested() {
                 return None;
             }
-            for zone in seg.zones.iter() {
-                // Legacy Decimal zones can contain comparable values even though their
-                // extrema were never written, so skipping them would produce a subset.
+            for zone in zones {
+                // Legacy Decimal and FixedSizeBinary zones can contain comparable values
+                // even though their extrema were never written, so skipping them would
+                // produce a subset.
                 if Self::zone_has_missing_extrema(zone) && Self::zone_has_comparable_values(zone) {
                     return None;
                 }
@@ -549,6 +575,18 @@ impl ZoneMapIndex {
     ) -> Result<bool> {
         use std::ops::Bound;
 
+        // Every value of a Null-typed column is NULL. This is inferred from
+        // the type rather than from `null_count`, which writers that read the
+        // physical null count of a `NullArray` stored as 0.
+        if self.data_type == DataType::Null {
+            return Ok(match query {
+                SargableQuery::IsNull() => true,
+                SargableQuery::Equals(target) => target.is_null(),
+                SargableQuery::IsIn(values) => values.logical_null_count() > 0,
+                _ => false,
+            });
+        }
+
         // For nested types we only track null_count; prune only when certain.
         if self.data_type.is_nested() {
             let all_null = zone.null_count as usize == zone.bound.length;
@@ -562,7 +600,7 @@ impl ZoneMapIndex {
                     }
                 }
                 SargableQuery::IsIn(values) => {
-                    if values.iter().any(|v| !v.is_null()) {
+                    if values.logical_null_count() < values.len() {
                         Ok(!all_null)
                     } else {
                         Ok(zone.null_count > 0)
@@ -714,69 +752,66 @@ impl ZoneMapIndex {
                 Ok(ordinary_possible || positive_nan_matches || negative_nan_matches)
             }
             SargableQuery::IsIn(values) => {
-                // Zone contains matching values if any value in the set falls within [min, max]
-                Ok(values.iter().any(|value| {
-                    if value.is_null() {
-                        zone.null_count > 0
-                    } else {
-                        match value {
-                            ScalarValue::Float16(Some(f)) => {
-                                if f.is_nan() {
-                                    if f.is_sign_negative() {
-                                        Self::zone_negative_nan_possible(zone)
-                                    } else {
-                                        Self::zone_positive_nan_possible(zone)
-                                    }
-                                } else if Self::zone_has_missing_extrema(zone) {
-                                    Self::zone_has_comparable_values(zone)
-                                } else if !Self::zone_has_finite_min(zone) {
-                                    false
-                                } else {
-                                    value >= &zone.min && value <= &zone.max
-                                }
-                            }
-                            ScalarValue::Float32(Some(f)) => {
-                                if f.is_nan() {
-                                    if f.is_sign_negative() {
-                                        Self::zone_negative_nan_possible(zone)
-                                    } else {
-                                        Self::zone_positive_nan_possible(zone)
-                                    }
-                                } else if Self::zone_has_missing_extrema(zone) {
-                                    Self::zone_has_comparable_values(zone)
-                                } else if !Self::zone_has_finite_min(zone) {
-                                    false
-                                } else {
-                                    value >= &zone.min && value <= &zone.max
-                                }
-                            }
-                            ScalarValue::Float64(Some(f)) => {
-                                if f.is_nan() {
-                                    if f.is_sign_negative() {
-                                        Self::zone_negative_nan_possible(zone)
-                                    } else {
-                                        Self::zone_positive_nan_possible(zone)
-                                    }
-                                } else if Self::zone_has_missing_extrema(zone) {
-                                    Self::zone_has_comparable_values(zone)
-                                } else if !Self::zone_has_finite_min(zone) {
-                                    false
-                                } else {
-                                    value >= &zone.min && value <= &zone.max
-                                }
-                            }
-                            _ => {
-                                if Self::zone_has_missing_extrema(zone) {
-                                    Self::zone_has_comparable_values(zone)
-                                } else {
-                                    Self::zone_has_finite_extrema(zone)
-                                        && value >= &zone.min
-                                        && value <= &zone.max
-                                }
-                            }
-                        }
+                let nulls = values.logical_null_count();
+                if nulls > 0 && zone.null_count > 0 {
+                    return Ok(true);
+                }
+                if nulls == values.len() {
+                    return Ok(false);
+                }
+
+                let missing_extrema = Self::zone_has_missing_extrema(zone);
+                if !values.data_type().is_floating() && missing_extrema {
+                    return Ok(Self::zone_has_comparable_values(zone));
+                }
+                if let Some((min, max)) =
+                    BorrowedBytes::from_scalar(&zone.min).zip(BorrowedBytes::from_scalar(&zone.max))
+                {
+                    // ScalarValue only compares bounds within the same string or
+                    // binary variant. FixedSizeBinary compares the bytes themselves.
+                    let bound_type = zone.min.data_type();
+                    if values.data_type() != &bound_type
+                        && !matches!(
+                            (values.data_type(), &bound_type),
+                            (DataType::FixedSizeBinary(_), DataType::FixedSizeBinary(_))
+                        )
+                    {
+                        return Ok(false);
                     }
-                }))
+                    return Ok((0..values.len()).filter(|&i| values.is_valid(i)).any(|i| {
+                        BorrowedBytes::from_array(values.as_ref(), i)
+                            .is_some_and(|value| min <= value && value <= max)
+                    }));
+                }
+
+                // Legacy floating-point zones can have a finite min and a NaN
+                // max. This still bounds ordinary probes under total ordering.
+                let has_bounds = if values.data_type().is_floating() {
+                    Self::zone_has_finite_min(zone)
+                } else {
+                    Self::zone_has_finite_extrema(zone)
+                };
+                for i in 0..values.len() {
+                    let value = ScalarValue::try_from_array(values, i)?;
+                    if value.is_null() {
+                        continue;
+                    }
+                    let matches = if Self::scalar_is_nan(&value) {
+                        if Self::scalar_is_negative_nan(&value) {
+                            Self::zone_negative_nan_possible(zone)
+                        } else {
+                            Self::zone_positive_nan_possible(zone)
+                        }
+                    } else if missing_extrema {
+                        Self::zone_has_comparable_values(zone)
+                    } else {
+                        has_bounds && zone.min <= value && value <= zone.max
+                    };
+                    if matches {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
             }
             SargableQuery::FullTextSearch(_) => Err(Error::not_supported_source(
                 "full text search is not supported for zonemap indexes".into(),
@@ -880,13 +915,72 @@ impl ZoneMapIndex {
         store: &dyn IndexStore,
         version: ZoneMapIndexVersion,
     ) -> Result<RecordBatch> {
+        let (data_type, zones, rows_per_zone) = Self::read_zone_summaries(store, version).await?;
+        zone_statistics_batch(&zones, &data_type, rows_per_zone)
+    }
+
+    async fn read_zone_summaries(
+        store: &dyn IndexStore,
+        version: ZoneMapIndexVersion,
+    ) -> Result<(DataType, Vec<ZoneMapStatistics>, u64)> {
         let index_file = store.open_index_file(ZONEMAP_FILENAME).await?;
         let zone_maps = index_file
             .read_range(0..index_file.num_rows(), None)
             .await?;
         let rows_per_zone = rows_per_zone_from_schema(index_file.schema());
         let (data_type, zones) = parse_zones(&zone_maps, version)?;
-        zone_statistics_batch(&zones, &data_type, rows_per_zone)
+        Ok((data_type, zones, rows_per_zone))
+    }
+
+    /// Aggregate stored zone summaries without reading the null bitmap.
+    pub async fn read_scan_summary(
+        store: &dyn IndexStore,
+        version: ZoneMapIndexVersion,
+        key_type: &DataType,
+    ) -> Result<Option<ZoneMapScanSummary>> {
+        let (data_type, zones, _) = Self::read_zone_summaries(store, version).await?;
+        if &data_type != key_type {
+            return Ok(None);
+        }
+        let bounds = Self::zone_value_range(std::iter::once((&data_type, zones.as_slice())));
+        let mut null_count = 0u64;
+        let mut nan_count = 0u64;
+        for zone in &zones {
+            null_count = null_count
+                .checked_add(u64::from(zone.null_count))
+                .ok_or_else(|| {
+                    Error::corrupt_file_named(ZONEMAP_FILENAME, "zone null count overflows u64")
+                })?;
+            nan_count = nan_count
+                .checked_add(u64::from(zone.nan_count))
+                .ok_or_else(|| {
+                    Error::corrupt_file_named(ZONEMAP_FILENAME, "zone NaN count overflows u64")
+                })?;
+        }
+        Ok(Some(ZoneMapScanSummary {
+            zone_count: zones.len() as u64,
+            bounds,
+            null_count,
+            nan_count,
+        }))
+    }
+
+    /// Read the stored rows per zone and null bitmap policy from the file schema.
+    ///
+    /// ```no_run
+    /// # use lance_index::scalar::{IndexStore, zonemap::ZoneMapIndex};
+    /// # async fn example(store: &dyn IndexStore) -> lance_core::Result<()> {
+    /// let (rows_per_zone, stores_null_bitmap) = ZoneMapIndex::load_merge_parameters(store).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn load_merge_parameters(store: &dyn IndexStore) -> Result<(u64, bool)> {
+        let file = store.open_index_file(ZONEMAP_FILENAME).await?;
+        let schema = file.schema();
+        Ok((
+            rows_per_zone_from_schema(schema),
+            stores_null_bitmap(schema),
+        ))
     }
 
     /// Load the scalar index from storage, decoding the file under the
@@ -917,10 +1011,7 @@ impl ZoneMapIndex {
         } else {
             None
         };
-        let store_null_bitmap = file_schema
-            .metadata
-            .get(NULL_BITMAP_POLICY_META_KEY)
-            .is_none_or(|value| value != "false");
+        let store_null_bitmap = stores_null_bitmap(file_schema);
 
         Ok(Arc::new(Self::try_from_serialized(
             zone_maps,
@@ -972,6 +1063,13 @@ fn rows_per_zone_from_schema(schema: &lance_core::datatypes::Schema) -> u64 {
         .get(ZONEMAP_SIZE_META_KEY)
         .and_then(|bs| bs.parse().ok())
         .unwrap_or(ROWS_PER_ZONE_DEFAULT)
+}
+
+fn stores_null_bitmap(schema: &lance_core::datatypes::Schema) -> bool {
+    schema
+        .metadata
+        .get(NULL_BITMAP_POLICY_META_KEY)
+        .is_none_or(|value| value != "false")
 }
 
 /// Decode the zones of a ZoneMap file under the contract of `version`,
@@ -1153,7 +1251,16 @@ impl ScalarIndex for ZoneMapIndex {
         let result = if let SargableQuery::IsNull() = query
             && let Some(null_rows) = &self.null_rows
         {
-            SearchResult::exact(null_rows.clone())
+            if self.data_type == DataType::Null {
+                // An older writer stored an empty bitmap for a Null-typed
+                // column. Every row a zone covers is NULL; offsets deleted
+                // before training are in the span too, and the deletion mask
+                // filters them out as it does rows deleted later.
+                let spans = search_zones(&self.zones, metrics, |_| Ok(true))?;
+                SearchResult::exact(spans.row_addrs().selected_rows().clone())
+            } else {
+                SearchResult::exact(null_rows.clone())
+            }
         } else {
             search_zones(&self.zones, metrics, |zone| {
                 self.evaluate_zone_against_query(zone, query)
@@ -1186,6 +1293,32 @@ impl ScalarIndex for ZoneMapIndex {
             SearchResult::AtMost(_) => SearchResult::at_most(selected).with_nulls(nulls),
             SearchResult::AtLeast(_) => SearchResult::at_least(selected).with_nulls(nulls),
         })
+    }
+
+    async fn candidate_fragment_ids(
+        &self,
+        query: &dyn AnyQuery,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<Option<RoaringBitmap>> {
+        let Some(typed_query) = query.as_any().downcast_ref::<SargableQuery>() else {
+            return Ok(None);
+        };
+        // Translating a matching zone through a row remapper can enumerate every
+        // row in the zone. Keep the segment's coverage for the worker to filter.
+        if self.fri.is_some() || self.batch_remapper.is_some() {
+            return Ok(None);
+        }
+        // Older writers could leave the null bitmap empty for a Null column.
+        if self.data_type != DataType::Null
+            && matches!(typed_query, SargableQuery::IsNull())
+            && let Some(null_rows) = &self.null_rows
+        {
+            return Ok(Some(null_rows.iter().map(|(&id, _)| id).collect()));
+        }
+        matching_zone_fragments(&self.zones, metrics, |zone| {
+            self.evaluate_zone_against_query(zone, typed_query)
+        })
+        .map(Some)
     }
 
     fn results_are_row_addresses(&self) -> bool {
@@ -1459,21 +1592,50 @@ pub async fn merge_zonemap_indices(
     dest_store: &dyn IndexStore,
     fragment_filter: &RoaringBitmap,
 ) -> Result<CreatedIndex> {
-    let first = source_indices.first().ok_or_else(|| {
+    let sources: Vec<_> = source_indices
+        .iter()
+        .map(|&source| (source, fragment_filter))
+        .collect();
+    merge_zonemap_indices_with_filters(&sources, dest_store).await
+}
+
+/// Merge caller-selected segments, keeping only the fragments listed for each source.
+/// If a source is remapped, its filter names the destination fragments.
+///
+/// ```no_run
+/// # use lance_index::scalar::{IndexStore, zonemap::{ZoneMapIndex, merge_zonemap_indices_with_filters}};
+/// # use roaring::RoaringBitmap;
+/// # async fn example(index: &ZoneMapIndex, store: &dyn IndexStore) -> lance_core::Result<()> {
+/// let coverage = RoaringBitmap::from_iter([0]);
+/// merge_zonemap_indices_with_filters(&[(index, &coverage)], store).await?;
+/// # Ok(())
+/// # }
+/// ```
+pub async fn merge_zonemap_indices_with_filters(
+    sources: &[(&ZoneMapIndex, &RoaringBitmap)],
+    dest_store: &dyn IndexStore,
+) -> Result<CreatedIndex> {
+    collect_zonemap_sources(sources)?
+        .write_segment(dest_store)
+        .await
+}
+
+/// Collect the zones retained by each source's fragment filter.
+#[doc(hidden)]
+pub fn collect_zonemap_sources(
+    sources: &[(&ZoneMapIndex, &RoaringBitmap)],
+) -> Result<ZoneMapIndexBuilder> {
+    let &(first, _) = sources.first().ok_or_else(|| {
         Error::invalid_input("merge_zonemap_indices requires at least one source index")
     })?;
     let rows_per_zone = first.rows_per_zone;
-    let use_seeds = first.use_seeds;
     let store_null_bitmap = first.store_null_bitmap;
     let data_type = first.data_type.clone();
     // The output keeps the sources' version; this entry has no source data
     // to upgrade a version 0 segment with, so mixed inputs are refused
     // before anything is written.
     let version = first.version;
-    if let Some(other) = source_indices
-        .iter()
-        .find(|source| source.version != version)
-    {
+    if let Some((other, _)) = sources.iter().find(|(source, _)| source.version != version) {
         return Err(Error::not_supported_source(
             format!(
                 "cannot merge ZoneMap segments of different file versions ({} and {}); \
@@ -1485,9 +1647,8 @@ pub async fn merge_zonemap_indices(
     }
 
     let mut zones = Vec::new();
-    let mut merged_null_rows = RowAddrTreeMap::new();
-    let mut any_missing_bitmap = false;
-    for source in source_indices {
+    let mut merged_null_rows = store_null_bitmap.then(RowAddrTreeMap::new);
+    for &(source, fragment_filter) in sources {
         if source.batch_remapper.is_some() {
             return Err(Error::not_supported(
                 "this index maintenance operation does not support asynchronous row-ID remapping",
@@ -1511,59 +1672,61 @@ pub async fn merge_zonemap_indices(
                 store_null_bitmap, source.store_null_bitmap
             )));
         }
-        let remapped_null_rows = source.null_rows.as_ref().map(|null_rows| {
-            source.fri.as_deref().map_or_else(
-                || null_rows.clone(),
-                |remapper| remapper.remap_row_addrs_tree_map(null_rows),
-            )
-        });
-        for zone in &source.zones {
-            let source_zones = source.fri.as_deref().map_or_else(
-                || Ok(vec![zone.clone()]),
-                |remapper| {
-                    remap_zone(
-                        zone,
-                        remapper,
-                        remapped_null_rows.as_ref(),
-                        source.data_type.is_nested(),
-                        Some(fragment_filter),
-                    )
-                },
-            )?;
-            // Only the runs that are kept are held to the version 1 contract.
-            let retained = source_zones.into_iter().filter(|zone| {
-                u32::try_from(zone.bound.fragment_id)
-                    .is_ok_and(|fragment_id| fragment_filter.contains(fragment_id))
-            });
-            for remapped in retained {
-                if version == ZoneMapIndexVersion::V1 {
-                    reject_inexact_remapped_zone(zone, &remapped, remapped_null_rows.is_some())?;
-                }
-                zones.push(remapped);
-            }
+        if fragment_filter.is_empty() {
+            continue;
         }
-        match remapped_null_rows {
-            Some(mut filtered) => {
-                filtered.retain_fragments(fragment_filter.iter());
-                merged_null_rows |= &filtered;
+        let previous_zone_count = zones.len();
+        let remapped_null_rows = if let Some(remapper) = source.fri.as_deref() {
+            let null_rows = source
+                .null_rows
+                .as_ref()
+                .map(|rows| remapper.remap_row_addrs_tree_map(rows));
+            for zone in &source.zones {
+                for remapped in remap_zone(
+                    zone,
+                    remapper,
+                    null_rows.as_ref(),
+                    source.data_type.is_nested(),
+                    Some(fragment_filter),
+                )? {
+                    if version == ZoneMapIndexVersion::V1 {
+                        reject_inexact_remapped_zone(zone, &remapped, null_rows.is_some())?;
+                    }
+                    zones.push(remapped);
+                }
             }
-            None => any_missing_bitmap = true,
+            null_rows
+        } else {
+            zones.extend(
+                source
+                    .zones
+                    .iter()
+                    .filter(|zone| {
+                        u32::try_from(zone.bound.fragment_id)
+                            .is_ok_and(|fragment| fragment_filter.contains(fragment))
+                    })
+                    .cloned(),
+            );
+            None
+        };
+        // Sources with no retained zones contribute no NULLs.
+        if zones.len() > previous_zone_count
+            && let Some(merged) = &mut merged_null_rows
+        {
+            match remapped_null_rows.or_else(|| source.null_rows.clone()) {
+                Some(mut filtered) => {
+                    filtered.retain_fragments(fragment_filter.iter());
+                    *merged |= &filtered;
+                }
+                None => merged_null_rows = None,
+            }
         }
     }
-    zones.sort_by_key(|zone| (zone.bound.fragment_id, zone.bound.start));
-
     let mut builder =
         ZoneMapIndexBuilder::try_new(first.builder_params(), data_type)?.with_version(version);
     builder.maps = zones;
-    builder.set_null_rows((!any_missing_bitmap).then_some(merged_null_rows));
-    let has_null_bitmap = builder.null_rows.is_some();
-    let files = builder.write_index(dest_store).await?;
-
-    Ok(CreatedIndex {
-        index_details: make_zone_map_index_details(rows_per_zone, use_seeds, has_null_bitmap),
-        index_version: version as u32,
-        files,
-    })
+    builder.set_null_rows(merged_null_rows);
+    Ok(builder)
 }
 
 /// `remap_zone` copies a zone's counts into each destination run, which is
@@ -1718,6 +1881,81 @@ impl ZoneMapIndexBuilder {
     pub fn with_version(mut self, version: ZoneMapIndexVersion) -> Self {
         self.version = version;
         self
+    }
+
+    /// Physical zone size used to train new data.
+    #[doc(hidden)]
+    pub fn rows_per_zone(&self) -> u64 {
+        self.options.rows_per_zone
+    }
+
+    /// Whether all retained zones have exact null positions and the output can keep them.
+    #[doc(hidden)]
+    pub fn keeps_null_positions(&self) -> bool {
+        self.null_rows.is_some()
+    }
+
+    /// Type of the indexed values.
+    #[doc(hidden)]
+    pub fn value_type(&self) -> &DataType {
+        &self.items_type
+    }
+
+    /// Complete the prepared segment with zones from seeds and the scan.
+    #[doc(hidden)]
+    pub async fn write_with_new_zones(
+        mut self,
+        reused: ReusedZones,
+        scanned: ScannedZones,
+        dest_store: &dyn IndexStore,
+    ) -> Result<CreatedIndex> {
+        if self.version != ZoneMapIndexVersion::CURRENT {
+            return Err(Error::not_supported_source(
+                "cannot add data to legacy ZoneMap segments; rebuild them from their data (optimize_indices) instead".into(),
+            ));
+        }
+        if let Some(rows) = self.null_rows.as_mut() {
+            if !reused.with_null_positions && !reused.zones.is_empty() {
+                return Err(Error::internal(
+                    "zone map seeds were reused without null positions for an index that keeps them",
+                ));
+            }
+            *rows |= &reused.null_rows;
+            *rows |= &scanned.null_rows;
+        }
+        let mut targets = reused.zones;
+        for piece in scanned.zones {
+            let key = (
+                piece.bound.fragment_id,
+                piece.bound.start / self.options.rows_per_zone,
+            );
+            match targets.get_mut(&key) {
+                Some(zone) => fold_zone_stats(zone, &piece)?,
+                None => {
+                    targets.insert(key, piece);
+                }
+            }
+        }
+        self.maps.extend(targets.into_values());
+        self.write_segment(dest_store).await
+    }
+
+    /// Write a complete segment and derive its metadata from the written format.
+    async fn write_segment(mut self, store: &dyn IndexStore) -> Result<CreatedIndex> {
+        self.maps
+            .sort_by_key(|zone| (zone.bound.fragment_id, zone.bound.start));
+        let index_details = make_zone_map_index_details(
+            self.options.rows_per_zone,
+            self.options.use_seeds_for(&self.items_type),
+            self.null_rows.is_some(),
+        );
+        let index_version = self.version as u32;
+        let files = self.write_index(store).await?;
+        Ok(CreatedIndex {
+            index_details,
+            index_version,
+            files,
+        })
     }
 
     /// Train the builder using the shared zone trainer.  The input stream must contain
@@ -1983,7 +2221,7 @@ impl ZoneProcessor for ZoneMapProcessor {
                         array.data_type()
                     )));
                 }
-                *null_count += array.null_count() as u64;
+                *null_count += array.logical_null_count() as u64;
             }
         }
         Ok(())
@@ -2220,6 +2458,10 @@ impl ScalarIndexPlugin for ZoneMapIndexPlugin {
         ZONEMAP_INDEX_VERSION
     }
 
+    fn supports_fragment_pruning(&self) -> bool {
+        true
+    }
+
     fn new_query_parser(
         &self,
         index_name: String,
@@ -2237,6 +2479,10 @@ impl ScalarIndexPlugin for ZoneMapIndexPlugin {
             parser
         };
         Some(Box::new(parser))
+    }
+
+    fn query_domain_recovery_support(&self, _index_details: &prost_types::Any) -> Option<bool> {
+        Some(true)
     }
 
     async fn recover_query_domain(
@@ -2377,20 +2623,34 @@ impl ScalarIndexPlugin for ZoneMapIndexPlugin {
     }
 }
 
+/// Format version emitted by [`ZoneMapSeedWriter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ZoneMapSeedVersion {
+    /// Legacy version 0 seed: omits the `"version"` schema metadata and
+    /// `negative_nan_count` column, and marks NaN-bearing float zones with
+    /// `max = +NaN`. Readable by Lance `< 15` without setting
+    /// `FLAG_ZONE_WRITE_SEEDS`.
+    V0,
+    /// Version 1 seed: records `"version" = "1"` metadata and
+    /// `negative_nan_count`, and excludes NaNs from `min`/`max`. Requires
+    /// `FLAG_ZONE_WRITE_SEEDS` on the dataset manifest.
+    #[default]
+    V1,
+}
+
 /// A seed writer that observes column values during data file writes and
 /// accumulates zone map statistics for later harvest during index updates.
 ///
 /// Zone statistics are serialized as Arrow IPC bytes and embedded in the data
 /// file footer as a global buffer, keyed by `"lance.seed.<column_name>"`.
-/// It has one output contract, seed format version 1; a target version, if
-/// one is ever added, must be refused when the writer is created, before any
-/// data file is written. Existing files' seeds are never read on the write
-/// path, so files carrying other seed versions neither block nor slow a write.
+/// Existing files' seeds are never read on the write path, so files carrying
+/// other seed versions neither block nor slow a write.
 #[derive(Debug)]
 pub struct ZoneMapSeedWriter {
     column_name: String,
     rows_per_zone: u64,
     data_type: DataType,
+    version: ZoneMapSeedVersion,
     completed_zones: Vec<ZoneMapStatistics>,
     processor: ZoneMapProcessor,
     rows_in_current_zone: u64,
@@ -2403,7 +2663,46 @@ pub struct ZoneMapSeedWriter {
 }
 
 impl ZoneMapSeedWriter {
+    /// Whether configured seed collection covers columns of `data_type`.
+    ///
+    /// Must stay in step with the statistics `ZoneMapProcessor` computes:
+    /// every type listed here must be one it accepts.
+    pub fn supports(data_type: &DataType) -> bool {
+        matches!(
+            data_type,
+            DataType::Boolean
+                | DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::UInt8
+                | DataType::UInt16
+                | DataType::UInt32
+                | DataType::UInt64
+                | DataType::Float16
+                | DataType::Float32
+                | DataType::Float64
+                | DataType::Date32
+                | DataType::Date64
+                | DataType::Time32(_)
+                | DataType::Time64(_)
+                | DataType::Timestamp(_, _)
+                | DataType::Duration(_)
+                | DataType::Utf8
+                | DataType::LargeUtf8
+                | DataType::Binary
+                | DataType::LargeBinary
+                | DataType::FixedSizeBinary(_)
+                | DataType::Decimal128(_, _)
+                | DataType::Decimal256(_, _)
+        )
+    }
+
     /// Create a new `ZoneMapSeedWriter` for the given column.
+    ///
+    /// Defaults to [`ZoneMapSeedVersion::V1`]; call [`Self::with_version`] to
+    /// emit legacy version 0 seeds for tables that have not activated
+    /// `FLAG_ZONE_WRITE_SEEDS`.
     pub fn new(
         column_name: impl Into<String>,
         rows_per_zone: u64,
@@ -2419,6 +2718,7 @@ impl ZoneMapSeedWriter {
             column_name: column_name.into(),
             rows_per_zone,
             data_type,
+            version: ZoneMapSeedVersion::V1,
             completed_zones: Vec::new(),
             processor,
             rows_in_current_zone: 0,
@@ -2426,6 +2726,12 @@ impl ZoneMapSeedWriter {
             null_offsets: RoaringBitmap::new(),
             collect_null_positions: true,
         })
+    }
+
+    /// Select the seed format version this writer emits.
+    pub fn with_version(mut self, version: ZoneMapSeedVersion) -> Self {
+        self.version = version;
+        self
     }
 
     /// Record exact null positions in the seed (the default) or only counts.
@@ -2437,6 +2743,7 @@ impl ZoneMapSeedWriter {
     fn seed_batch_from_zones(
         zones: &[ZoneMapStatistics],
         data_type: &DataType,
+        version: ZoneMapSeedVersion,
     ) -> Result<arrow_array::RecordBatch> {
         let mins = if zones.is_empty() {
             arrow_array::new_empty_array(data_type)
@@ -2445,6 +2752,18 @@ impl ZoneMapSeedWriter {
         };
         let maxs = if zones.is_empty() {
             arrow_array::new_empty_array(data_type)
+        } else if version == ZoneMapSeedVersion::V0 {
+            // Version 0 consumers expect `max = +NaN` whenever `nan_count > 0`
+            // and ignore any extra columns or version metadata.
+            datafusion_common::ScalarValue::iter_to_array(zones.iter().map(|s| {
+                if s.nan_count > 0
+                    && let Some(nan) = nan_scalar(data_type)
+                {
+                    nan
+                } else {
+                    s.max.clone()
+                }
+            }))?
         } else {
             datafusion_common::ScalarValue::iter_to_array(zones.iter().map(|s| s.max.clone()))?
         };
@@ -2452,40 +2771,60 @@ impl ZoneMapSeedWriter {
             arrow_array::UInt32Array::from_iter_values(zones.iter().map(|s| s.null_count));
         let nan_counts =
             arrow_array::UInt32Array::from_iter_values(zones.iter().map(|s| s.nan_count));
-        let negative_nan_counts = arrow_array::UInt32Array::from_iter_values(
-            zones
-                .iter()
-                .map(|s| {
-                    s.negative_nan_count.ok_or_else(|| {
-                        lance_core::Error::invalid_input(
-                            "version 1 seeds require the exact NaN sign split; a zone \
-                             without one cannot be serialized as a seed",
-                        )
-                    })
-                })
-                .collect::<Result<Vec<u32>>>()?,
-        );
         let zone_lengths =
             arrow_array::UInt64Array::from_iter_values(zones.iter().map(|s| s.bound.length as u64));
 
-        let schema = Arc::new(arrow_schema::Schema::new(vec![
-            Field::new("min", data_type.clone(), true),
-            Field::new("max", data_type.clone(), true),
-            Field::new("null_count", DataType::UInt32, false),
-            Field::new("nan_count", DataType::UInt32, false),
-            Field::new("negative_nan_count", DataType::UInt32, false),
-            Field::new("zone_length", DataType::UInt64, false),
-        ]));
-
-        let columns: Vec<ArrayRef> = vec![
-            mins,
-            maxs,
-            Arc::new(null_counts) as ArrayRef,
-            Arc::new(nan_counts) as ArrayRef,
-            Arc::new(negative_nan_counts) as ArrayRef,
-            Arc::new(zone_lengths) as ArrayRef,
-        ];
-        Ok(arrow_array::RecordBatch::try_new(schema, columns)?)
+        match version {
+            ZoneMapSeedVersion::V0 => {
+                let schema = Arc::new(arrow_schema::Schema::new(vec![
+                    Field::new("min", data_type.clone(), true),
+                    Field::new("max", data_type.clone(), true),
+                    Field::new("null_count", DataType::UInt32, false),
+                    Field::new("nan_count", DataType::UInt32, false),
+                    Field::new("zone_length", DataType::UInt64, false),
+                ]));
+                let columns: Vec<ArrayRef> = vec![
+                    mins,
+                    maxs,
+                    Arc::new(null_counts) as ArrayRef,
+                    Arc::new(nan_counts) as ArrayRef,
+                    Arc::new(zone_lengths) as ArrayRef,
+                ];
+                Ok(arrow_array::RecordBatch::try_new(schema, columns)?)
+            }
+            ZoneMapSeedVersion::V1 => {
+                let negative_nan_counts = arrow_array::UInt32Array::from_iter_values(
+                    zones
+                        .iter()
+                        .map(|s| {
+                            s.negative_nan_count.ok_or_else(|| {
+                                lance_core::Error::invalid_input(
+                                    "version 1 seeds require the exact NaN sign split; a zone \
+                                     without one cannot be serialized as a seed",
+                                )
+                            })
+                        })
+                        .collect::<Result<Vec<u32>>>()?,
+                );
+                let schema = Arc::new(arrow_schema::Schema::new(vec![
+                    Field::new("min", data_type.clone(), true),
+                    Field::new("max", data_type.clone(), true),
+                    Field::new("null_count", DataType::UInt32, false),
+                    Field::new("nan_count", DataType::UInt32, false),
+                    Field::new("negative_nan_count", DataType::UInt32, false),
+                    Field::new("zone_length", DataType::UInt64, false),
+                ]));
+                let columns: Vec<ArrayRef> = vec![
+                    mins,
+                    maxs,
+                    Arc::new(null_counts) as ArrayRef,
+                    Arc::new(nan_counts) as ArrayRef,
+                    Arc::new(negative_nan_counts) as ArrayRef,
+                    Arc::new(zone_lengths) as ArrayRef,
+                ];
+                Ok(arrow_array::RecordBatch::try_new(schema, columns)?)
+            }
+        }
     }
 
     /// Deserialize zone map seed bytes (Arrow IPC) into zone statistics and a null bitmap.
@@ -2543,7 +2882,7 @@ impl ZoneMapSeedWriter {
             .get(SEED_NULL_BITMAP_META_KEY)
             .filter(|_| decode_null_positions)
         {
-            let bitmap_bytes = hex_decode(hex).map_err(|e| {
+            let bitmap_bytes = decode_zonemap_null_bitmap_hex(hex).map_err(|e| {
                 lance_core::Error::invalid_input(format!(
                     "failed to decode seed null bitmap hex: {}",
                     e
@@ -2686,29 +3025,15 @@ impl ZoneMapSeedWriter {
     /// `deserialize_seed` can reconstruct them.
     fn with_null_positions_metadata(
         batch: RecordBatch,
-        mut null_offsets: RoaringBitmap,
+        null_offsets: RoaringBitmap,
     ) -> lance_core::Result<RecordBatch> {
-        // Run containers make contiguous null regions a few bytes each.
-        null_offsets.optimize();
-        let bitmap_bytes = if null_offsets.is_empty() {
-            Vec::default()
-        } else {
-            let mut bitmap_bytes = Vec::with_capacity(null_offsets.serialized_size());
-            null_offsets
-                .serialize_into(&mut bitmap_bytes)
-                .map_err(|e| {
-                    lance_core::Error::invalid_input(format!(
-                        "failed to serialize seed null bitmap: {}",
-                        e
-                    ))
-                })?;
-            bitmap_bytes
-        };
+        let bitmap_hex = encode_zonemap_null_bitmap(null_offsets).map_err(|e| {
+            lance_core::Error::invalid_input(format!("failed to serialize seed null bitmap: {}", e))
+        })?;
         let mut schema = batch.schema().as_ref().clone();
-        schema.metadata.insert(
-            SEED_NULL_BITMAP_META_KEY.to_string(),
-            hex_encode(&bitmap_bytes),
-        );
+        schema
+            .metadata
+            .insert(SEED_NULL_BITMAP_META_KEY.to_string(), bitmap_hex);
         Ok(RecordBatch::try_new(
             Arc::new(schema),
             batch.columns().to_vec(),
@@ -2719,12 +3044,9 @@ impl ZoneMapSeedWriter {
     /// contiguous null region instead of one per null row, so all-null and
     /// clustered-null data cost almost nothing to track. `base_offset` is the
     /// fragment-local offset of the chunk's first row.
-    fn record_null_runs(&mut self, chunk: &ArrayRef, base_offset: u32) {
-        let len = chunk.len() as u32;
-        let Some(nulls) = chunk.nulls() else {
-            return;
-        };
-        // The validity buffer marks valid rows; the gaps between its set runs
+    fn record_null_runs(&mut self, nulls: &arrow::buffer::NullBuffer, base_offset: u32) {
+        let len = nulls.len() as u32;
+        // The logical validity marks valid rows; the gaps between its set runs
         // are the null runs.
         let mut cursor = 0u32;
         for (start, end) in nulls.inner().set_slices() {
@@ -2749,6 +3071,10 @@ impl IndexSeedWriter for ZoneMapSeedWriter {
 
     fn observe_batch(&mut self, values: &ArrayRef) -> lance_core::Result<()> {
         let mut offset = 0usize;
+        // Logical nulls: a `NullArray` has no validity buffer at all.
+        let nulls = values
+            .logical_nulls()
+            .filter(|nulls| self.collect_null_positions && nulls.null_count() > 0);
 
         while offset < values.len() {
             let remaining_in_zone = self.rows_per_zone - self.rows_in_current_zone;
@@ -2756,9 +3082,12 @@ impl IndexSeedWriter for ZoneMapSeedWriter {
             let chunk = values.slice(offset, chunk_len);
             self.processor.process_chunk(&chunk)?;
 
-            if self.collect_null_positions && chunk.null_count() > 0 {
-                let base_offset = (self.next_zone_start + self.rows_in_current_zone) as u32;
-                self.record_null_runs(&chunk, base_offset);
+            if let Some(nulls) = &nulls {
+                let chunk_nulls = nulls.slice(offset, chunk_len);
+                if chunk_nulls.null_count() > 0 {
+                    let base_offset = (self.next_zone_start + self.rows_in_current_zone) as u32;
+                    self.record_null_runs(&chunk_nulls, base_offset);
+                }
             }
 
             self.rows_in_current_zone += chunk_len as u64;
@@ -2802,19 +3131,25 @@ impl IndexSeedWriter for ZoneMapSeedWriter {
             return Ok(None);
         }
 
-        let batch = Self::seed_batch_from_zones(&self.completed_zones, &self.data_type)?;
+        let batch =
+            Self::seed_batch_from_zones(&self.completed_zones, &self.data_type, self.version)?;
 
         let batch = if self.collect_null_positions {
             Self::with_null_positions_metadata(batch, std::mem::take(&mut self.null_offsets))?
         } else {
             batch
         };
-        let mut schema = batch.schema().as_ref().clone();
-        schema.metadata.insert(
-            SEED_VERSION_META_KEY.to_string(),
-            SEED_FORMAT_VERSION.to_string(),
-        );
-        let batch = RecordBatch::try_new(Arc::new(schema), batch.columns().to_vec())?;
+        let batch = match self.version {
+            ZoneMapSeedVersion::V0 => batch,
+            ZoneMapSeedVersion::V1 => {
+                let mut schema = batch.schema().as_ref().clone();
+                schema.metadata.insert(
+                    SEED_VERSION_META_KEY.to_string(),
+                    SEED_FORMAT_VERSION.to_string(),
+                );
+                RecordBatch::try_new(Arc::new(schema), batch.columns().to_vec())?
+            }
+        };
 
         // Serialize to Arrow IPC
         let mut buf = Cursor::new(Vec::new());
@@ -2851,9 +3186,12 @@ impl IndexSeedWriter for ZoneMapSeedWriter {
     }
 
     /// Version 1 seeds change how `max` and zone positions are read, so a
-    /// reader must declare support for them.
+    /// reader must declare support for them. Version 0 seeds require no flag.
     fn required_feature_flags(&self) -> u64 {
-        lance_table::feature_flags::FLAG_ZONE_WRITE_SEEDS
+        match self.version {
+            ZoneMapSeedVersion::V0 => 0,
+            ZoneMapSeedVersion::V1 => lance_table::feature_flags::FLAG_ZONE_WRITE_SEEDS,
+        }
     }
 }
 
@@ -3007,330 +3345,6 @@ impl ReusedZones {
             Ok(SeedOutcome::Partial(placement.uncovered))
         }
     }
-}
-
-/// A zone write seed parsed and shape-validated for binary-copy carrying.
-///
-/// Binary-copy compaction moves whole data files' pages verbatim, so an
-/// output file's correct seed is the concatenation of its inputs' zone
-/// records in copy order. Parsing proves the buffer really is a zone map
-/// seed of a supported version whose statistics satisfy that version's
-/// layout contract; merging refuses anything it cannot reproduce exactly.
-#[derive(Debug)]
-pub struct MergeableSeed {
-    /// `None` is version 0; `"1"` is version 1. Other versions classify as
-    /// [`CarriedSeed::UnsupportedVersion`] before any statistic is read.
-    version: Option<String>,
-    /// The zone records under a metadata-free schema, so sources concatenate.
-    batch: RecordBatch,
-    /// Exact null offsets within the covered rows; `None` when the source
-    /// predates the bitmap.
-    null_bitmap: Option<RoaringBitmap>,
-    /// Checked sum of `zone_length`: the rows this seed covers.
-    total_rows: u64,
-    /// The collection granularity the locator declares (write-time
-    /// configuration, not a layout rule).
-    rows_per_zone: u64,
-}
-
-impl MergeableSeed {
-    /// The rows this seed covers; the caller must check it against the file's
-    /// physical row count before treating the seed as complete coverage.
-    pub fn total_rows(&self) -> u64 {
-        self.total_rows
-    }
-
-    /// Whether this seed declares format version 1 (finite bounds plus exact
-    /// NaN sign counts, locatable by zone length).
-    pub fn is_version_1(&self) -> bool {
-        self.version.as_deref() == Some(SEED_FORMAT_VERSION)
-    }
-
-    /// The collection granularity the source's locator declared.
-    pub fn rows_per_zone(&self) -> u64 {
-        self.rows_per_zone
-    }
-
-    /// Exact null offsets within the covered rows, when the source recorded them.
-    pub fn null_bitmap(&self) -> Option<&RoaringBitmap> {
-        self.null_bitmap.as_ref()
-    }
-}
-
-/// What a seed buffer turned out to be when parsed for binary-copy carrying.
-#[derive(Debug)]
-pub enum CarriedSeed {
-    /// A seed of a supported version whose statistics passed validation.
-    Supported(MergeableSeed),
-    /// A seed declaring a format version this build cannot interpret. It is
-    /// a recognized seed (so it does not disqualify the file), but its column
-    /// is copied without a seed: unknown statistics are never relabeled.
-    UnsupportedVersion(String),
-}
-
-fn seed_parse_error(message: impl std::fmt::Display) -> lance_core::Error {
-    lance_core::Error::invalid_input(format!("zone map seed: {}", message))
-}
-
-/// Parse and validate one seed buffer for binary-copy carrying.
-///
-/// `rows_per_zone` is the collection granularity the locator declares
-/// (`<buffer_index>:<rows_per_zone>`); zones are located by their lengths,
-/// never by it. A buffer whose `version` metadata this build does not
-/// support classifies as [`CarriedSeed::UnsupportedVersion`] without its
-/// statistics being read. An error means the buffer must be neither carried
-/// nor silently dropped: an unrecognized shape, or statistics that
-/// contradict the layout (zero-length zones, counts beyond the zone, a
-/// bitmap outside the covered rows). The caller then refuses binary copy for
-/// the file, preserving the existing protection against unknown global
-/// buffers.
-pub fn parse_seed_for_binary_copy(bytes: &bytes::Bytes, rows_per_zone: u64) -> Result<CarriedSeed> {
-    if rows_per_zone == 0 {
-        return Err(seed_parse_error("locator declares rows_per_zone 0"));
-    }
-    use arrow_ipc::reader::FileReader;
-    use std::io::Cursor;
-
-    let mut reader = FileReader::try_new(Cursor::new(bytes.as_ref()), None)
-        .map_err(|e| seed_parse_error(format!("not a readable IPC buffer: {}", e)))?;
-    let schema = reader.schema();
-    let version = schema.metadata.get(SEED_VERSION_META_KEY).cloned();
-    let is_v1 = match version.as_deref() {
-        None => false,
-        Some(SEED_FORMAT_VERSION) => true,
-        Some(other) => return Ok(CarriedSeed::UnsupportedVersion(other.to_string())),
-    };
-    let null_bitmap_hex = schema.metadata.get(SEED_NULL_BITMAP_META_KEY).cloned();
-
-    let batch = match reader.next() {
-        Some(Ok(batch)) => batch,
-        Some(Err(e)) => {
-            return Err(seed_parse_error(format!("unreadable zone batch: {}", e)));
-        }
-        None => return Err(seed_parse_error("no zone batch")),
-    };
-    if reader.next().is_some() {
-        return Err(seed_parse_error("more than one zone batch"));
-    }
-
-    let expected_columns = if is_v1 { 6 } else { 5 };
-    if batch.num_columns() != expected_columns {
-        return Err(seed_parse_error(format!(
-            "expected {} columns, found {}",
-            expected_columns,
-            batch.num_columns()
-        )));
-    }
-    let min_col = batch
-        .column_by_name("min")
-        .ok_or_else(|| seed_parse_error("missing 'min' column"))?;
-    let max_col = batch
-        .column_by_name("max")
-        .ok_or_else(|| seed_parse_error("missing 'max' column"))?;
-    if min_col.data_type() != max_col.data_type() {
-        return Err(seed_parse_error("'min' and 'max' column types differ"));
-    }
-    let null_count_col = batch
-        .column_by_name("null_count")
-        .and_then(|col| col.as_any().downcast_ref::<UInt32Array>())
-        .ok_or_else(|| seed_parse_error("missing or mistyped 'null_count' column"))?
-        .clone();
-    let nan_count_col = batch
-        .column_by_name("nan_count")
-        .and_then(|col| col.as_any().downcast_ref::<UInt32Array>())
-        .ok_or_else(|| seed_parse_error("missing or mistyped 'nan_count' column"))?
-        .clone();
-    let zone_length_col = batch
-        .column_by_name("zone_length")
-        .and_then(|col| col.as_any().downcast_ref::<UInt64Array>())
-        .ok_or_else(|| seed_parse_error("missing or mistyped 'zone_length' column"))?
-        .clone();
-    let negative_nan_count_col = if is_v1 {
-        Some(
-            batch
-                .column_by_name("negative_nan_count")
-                .and_then(|col| col.as_any().downcast_ref::<UInt32Array>())
-                .ok_or_else(|| seed_parse_error("missing or mistyped 'negative_nan_count' column"))?
-                .clone(),
-        )
-    } else {
-        None
-    };
-    // The count columns are non-null by contract; `min`/`max` are nullable
-    // (a null bound means unknown or no ordinary values).
-    for name in [
-        "null_count",
-        "nan_count",
-        "negative_nan_count",
-        "zone_length",
-    ] {
-        if let Some(col) = batch.column_by_name(name)
-            && col.null_count() > 0
-        {
-            return Err(seed_parse_error(format!(
-                "'{}' column must be non-null",
-                name
-            )));
-        }
-    }
-
-    let num_zones = batch.num_rows();
-    if num_zones == 0 {
-        return Err(seed_parse_error("zero zones"));
-    }
-    let mut total_rows: u64 = 0;
-    for i in 0..num_zones {
-        let zone_length = zone_length_col.value(i);
-        if zone_length == 0 {
-            return Err(seed_parse_error(format!("zone {} has zero length", i)));
-        }
-        let null_count = null_count_col.value(i);
-        let nan_count = nan_count_col.value(i);
-        if u64::from(null_count) + u64::from(nan_count) > zone_length {
-            return Err(seed_parse_error(format!(
-                "zone {} counts exceed zone_length: null_count={} nan_count={} zone_length={}",
-                i, null_count, nan_count, zone_length
-            )));
-        }
-        if let Some(negative) = negative_nan_count_col.as_ref().map(|col| col.value(i))
-            && negative > nan_count
-        {
-            return Err(seed_parse_error(format!(
-                "zone {} negative_nan_count {} exceeds nan_count {}",
-                i, negative, nan_count
-            )));
-        }
-        total_rows = total_rows
-            .checked_add(zone_length)
-            .ok_or_else(|| seed_parse_error("zone_length sum overflows u64"))?;
-    }
-
-    let null_bitmap = match null_bitmap_hex {
-        None => None,
-        Some(hex) => {
-            let bitmap_bytes = hex_decode(&hex)
-                .map_err(|e| seed_parse_error(format!("bad null bitmap hex: {}", e)))?;
-            let bitmap = if bitmap_bytes.is_empty() {
-                RoaringBitmap::default()
-            } else {
-                RoaringBitmap::deserialize_from(bitmap_bytes.as_slice())
-                    .map_err(|e| seed_parse_error(format!("bad null bitmap: {}", e)))?
-            };
-            if let Some(max) = bitmap.max()
-                && u64::from(max) >= total_rows
-            {
-                return Err(seed_parse_error(format!(
-                    "null bitmap offset {} outside the {} covered rows",
-                    max, total_rows
-                )));
-            }
-            Some(bitmap)
-        }
-    };
-
-    // A metadata-free schema, so batches from different sources concatenate.
-    let canonical_schema = Arc::new(arrow_schema::Schema::new(batch.schema().fields().clone()));
-    let batch = RecordBatch::try_new(canonical_schema, batch.columns().to_vec())?;
-
-    Ok(CarriedSeed::Supported(MergeableSeed {
-        version,
-        batch,
-        null_bitmap,
-        total_rows,
-        rows_per_zone,
-    }))
-}
-
-/// Merge the seeds of the files an output binary-copies, in copy order, into
-/// the output file's seed.
-///
-/// Every record keeps its original statistics; nothing is recomputed or
-/// re-chunked. Zones are located by their lengths, so sources collected at
-/// different granularities concatenate freely and short zones may land
-/// anywhere in the output (the caller picks the output locator's
-/// `rows_per_zone` from the current configuration). `Ok(None)` means the
-/// sources cannot be carried: any version 0 source (no implicit format
-/// conversion) or mismatched value types.
-///
-/// The null bitmap is the union of the sources' bitmaps shifted by each
-/// source's cumulative row offset; any source without a bitmap leaves the
-/// output without one (absence is "unknown", never zero).
-pub fn merge_seeds_for_binary_copy(sources: &[&MergeableSeed]) -> Result<Option<bytes::Bytes>> {
-    use arrow_ipc::writer::FileWriter;
-    use std::io::Cursor;
-
-    let Some(first) = sources.first() else {
-        return Ok(None);
-    };
-    if sources
-        .iter()
-        .any(|source| !source.is_version_1() || source.batch.schema() != first.batch.schema())
-    {
-        return Ok(None);
-    }
-
-    let mut null_bitmap = sources
-        .iter()
-        .all(|source| source.null_bitmap.is_some())
-        .then(RoaringBitmap::new);
-    let mut offset: u64 = 0;
-    for source in sources {
-        if let Some(merged) = null_bitmap.as_mut() {
-            for value in source.null_bitmap.as_ref().expect("checked above") {
-                let shifted = offset
-                    .checked_add(u64::from(value))
-                    .and_then(|shifted| u32::try_from(shifted).ok());
-                let Some(shifted) = shifted else {
-                    // The offsets no longer fit the bitmap's 32-bit space.
-                    return Ok(None);
-                };
-                merged.insert(shifted);
-            }
-        }
-        offset = offset
-            .checked_add(source.total_rows)
-            .ok_or_else(|| seed_parse_error("merged row count overflows u64"))?;
-    }
-
-    let batches: Vec<&RecordBatch> = sources.iter().map(|source| &source.batch).collect();
-    let merged = arrow_select::concat::concat_batches(&first.batch.schema(), batches)
-        .map_err(|e| seed_parse_error(format!("failed to concatenate zone records: {}", e)))?;
-
-    let mut schema = merged.schema().as_ref().clone();
-    schema.metadata.insert(
-        SEED_VERSION_META_KEY.to_string(),
-        SEED_FORMAT_VERSION.to_string(),
-    );
-    if let Some(mut bitmap) = null_bitmap {
-        bitmap.optimize();
-        let bitmap_bytes = if bitmap.is_empty() {
-            Vec::default()
-        } else {
-            let mut bitmap_bytes = Vec::with_capacity(bitmap.serialized_size());
-            bitmap
-                .serialize_into(&mut bitmap_bytes)
-                .map_err(|e| seed_parse_error(format!("failed to serialize null bitmap: {}", e)))?;
-            bitmap_bytes
-        };
-        schema.metadata.insert(
-            SEED_NULL_BITMAP_META_KEY.to_string(),
-            hex_encode(&bitmap_bytes),
-        );
-    }
-    let batch = RecordBatch::try_new(Arc::new(schema), merged.columns().to_vec())?;
-
-    let mut buf = Cursor::new(Vec::new());
-    {
-        let mut writer = FileWriter::try_new(&mut buf, batch.schema_ref())
-            .map_err(|e| seed_parse_error(format!("failed to create IPC writer: {}", e)))?;
-        writer
-            .write(&batch)
-            .map_err(|e| seed_parse_error(format!("failed to write IPC batch: {}", e)))?;
-        writer
-            .finish()
-            .map_err(|e| seed_parse_error(format!("failed to finish IPC writer: {}", e)))?;
-    }
-    Ok(Some(bytes::Bytes::from(buf.into_inner())))
 }
 
 /// The record size a seed was written with, from its locator.
@@ -3622,6 +3636,53 @@ impl ZoneMapSegmentBase<'_> {
             Self::Update(index) => index.null_rows.is_some(),
         }
     }
+
+    /// Prepare the builder before training new zones.
+    #[doc(hidden)]
+    pub fn into_builder(
+        self,
+        data_type: &DataType,
+        refreshed_fragments: &[u64],
+    ) -> Result<ZoneMapIndexBuilder> {
+        let builder = match self {
+            ZoneMapSegmentBase::New(params) => {
+                let keep_positions = params.store_null_bitmap;
+                let mut builder = ZoneMapIndexBuilder::try_new(params, data_type.clone())?;
+                builder.set_null_rows(keep_positions.then(RowAddrTreeMap::new));
+                builder
+            }
+            ZoneMapSegmentBase::Update(index) => {
+                if index.version != ZoneMapIndexVersion::CURRENT {
+                    return Err(Error::not_supported_source(
+                        format!(
+                            "cannot update a version {} ZoneMap segment in place; rebuild it from its \
+                             data (optimize_indices) instead",
+                            index.version as u32
+                        )
+                        .into(),
+                    ));
+                }
+                let refreshed: HashSet<u64> = refreshed_fragments.iter().copied().collect();
+                let mut builder =
+                    ZoneMapIndexBuilder::try_new(index.builder_params(), index.data_type.clone())?;
+                builder.maps.extend(
+                    index
+                        .zones
+                        .iter()
+                        .filter(|zone| !refreshed.contains(&zone.bound.fragment_id))
+                        .cloned(),
+                );
+                builder.set_null_rows(
+                    index
+                        .null_rows
+                        .as_ref()
+                        .map(|rows| without_fragments(rows, refreshed.iter().copied())),
+                );
+                builder
+            }
+        };
+        Ok(builder)
+    }
 }
 
 /// Zone statistics produced by scanning rows, ready to complete the zones
@@ -3720,102 +3781,9 @@ pub async fn write_zonemap_segment(
     refreshed_fragments: &[u64],
     dest_store: &dyn IndexStore,
 ) -> Result<CreatedIndex> {
-    let keep_positions = base.keeps_null_positions();
-    let (existing, mut params) = match base {
-        ZoneMapSegmentBase::New(params) => (None, params),
-        ZoneMapSegmentBase::Update(index) => (Some(index), index.builder_params()),
-    };
-    // The output is a version 1 file; an older base cannot contribute its
-    // zones to it (the dataset path rebuilds such a segment from its data).
-    if let Some(index) = existing
-        && index.version != ZoneMapIndexVersion::V1
-    {
-        return Err(Error::not_supported_source(
-            format!(
-                "cannot update a version {} ZoneMap segment in place; rebuild it from its \
-                 data (optimize_indices) instead",
-                index.version as u32
-            )
-            .into(),
-        ));
-    }
-    let data_type = existing.map_or(data_type, |index| &index.data_type);
-    params.use_seeds = Some(params.use_seeds_for(data_type));
-    if keep_positions && !reused.with_null_positions && !reused.zones.is_empty() {
-        return Err(Error::internal(
-            "zone map seeds were reused without null positions for an index that keeps them",
-        ));
-    }
-
-    let refreshed: HashSet<u64> = refreshed_fragments.iter().copied().collect();
-    let mut zones: Vec<ZoneMapStatistics> = existing
-        .map(|index| {
-            index
-                .zones
-                .iter()
-                .filter(|zone| !refreshed.contains(&zone.bound.fragment_id))
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut null_rows = keep_positions.then(|| {
-        let mut rows = existing
-            .and_then(|index| index.null_rows.as_ref())
-            .map(|rows| without_fragments(rows, refreshed.iter().copied()))
-            .unwrap_or_default();
-        rows |= &reused.null_rows;
-        rows
-    });
-    let mut targets = reused.zones;
-    for piece in scanned.zones {
-        let key = (
-            piece.bound.fragment_id,
-            piece.bound.start / params.rows_per_zone,
-        );
-        match targets.get_mut(&key) {
-            Some(zone) => fold_zone_stats(zone, &piece)?,
-            None => {
-                targets.insert(key, piece);
-            }
-        }
-    }
-    if let Some(rows) = null_rows.as_mut() {
-        *rows |= &scanned.null_rows;
-    }
-    zones.extend(targets.into_values());
-    zones.sort_by_key(|zone| (zone.bound.fragment_id, zone.bound.start));
-
-    let rows_per_zone = params.rows_per_zone;
-    let use_seeds = params.use_seeds.unwrap_or(false);
-    let mut builder = ZoneMapIndexBuilder::try_new(params, data_type.clone())?;
-    builder.maps = zones;
-    builder.set_null_rows(null_rows);
-    let has_null_bitmap = builder.null_rows.is_some();
-    let files = builder.write_index(dest_store).await?;
-    Ok(CreatedIndex {
-        index_details: make_zone_map_index_details(rows_per_zone, use_seeds, has_null_bitmap),
-        index_version: ZONEMAP_INDEX_VERSION,
-        files,
-    })
-}
-
-fn hex_encode(data: &[u8]) -> String {
-    data.iter().map(|b| format!("{:02x}", b)).collect()
-}
-
-fn hex_decode(s: &str) -> std::result::Result<Vec<u8>, String> {
-    if s.is_empty() {
-        return Ok(Vec::default());
-    }
-    if !s.len().is_multiple_of(2) {
-        return Err(format!("odd hex length: {}", s.len()));
-    }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| {
-            u8::from_str_radix(&s[i..i + 2], 16).map_err(|e| format!("invalid hex at {}: {}", i, e))
-        })
-        .collect()
+    base.into_builder(data_type, refreshed_fragments)?
+        .write_with_new_zones(reused, scanned, dest_store)
+        .await
 }
 
 #[cfg(test)]

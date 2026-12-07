@@ -1,10 +1,10 @@
 [package]
 name = "pylance"
-version = "15.0.0-beta.25"
+version = "16.0.0-beta.10"
 edition = "2024"
 authors = ["Lance Devs <dev@lance.org>"]
 license = "Apache-2.0"
-rust-version = "1.94"
+rust-version = "1.98.0"
 exclude = ["python/lance/conftest.py"]
 publish = false
 
@@ -27,12 +27,8 @@ arrow-schema = "59.2.0"
 object_store = "0.14.2"
 url = "2.5.7"
 datafusion = { version = "55.0.0", default-features = false }
-datafusion-ffi = "55.0.0"
+datafusion-ffi = { version = "55.0.0", default-features = false }
 datafusion-common = "55.0.0"
-# Keep the Python FFI build on the working Brotli allocator resolution until
-# datafusion-ffi no longer enables datafusion-proto/default.
-# See https://github.com/lance-format/lance/issues/7271.
-alloc-stdlib = "=0.2.2"
 async-trait = "0.1"
 chrono = "0.4.42"
 env_logger = "0.11.7"
@@ -69,7 +65,6 @@ metrics-util = "0.19"
 prost = "0.14.1"
 prost-types = "0.14.1"
 pyo3 = { version = "0.29", features = [
-    "abi3-py310",
     "py-clone",
     "chrono",
 ] }
@@ -86,9 +81,13 @@ tracing = { version = "0.1" }
 bytes = "1.11.1"
 
 [features]
-default = ["extension-module"]
+default = ["extension-module", "stable-abi"]
 datagen = ["lance-datagen"]
 extension-module = ["pyo3/extension-module"]
+# Free-threaded CPython cannot load abi3 extensions, so its wheels (e.g.
+# cp315t) are built with `--no-default-features --features free-threaded`.
+stable-abi = ["pyo3/abi3-py310"]
+free-threaded = ["extension-module"]
 fp16kernels = ["lance/fp16kernels"]
 
 [profile.ci]

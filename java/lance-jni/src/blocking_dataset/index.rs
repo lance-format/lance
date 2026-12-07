@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::{BlockingDataset, NATIVE_DATASET, clone_dataset};
+use crate::arrow_compat::reject_java_narrow_decimals;
 use crate::blocking_scanner::build_full_text_search_query;
 use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
@@ -208,6 +209,7 @@ fn inner_create_index<'local>(
     let batch_reader = if let Some(arrow_stream_addr) = arrow_stream_addr_opt {
         let stream_ptr = arrow_stream_addr as *mut FFI_ArrowArrayStream;
         let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
+        reject_java_narrow_decimals(&arrow::record_batch::RecordBatchReader::schema(&reader))?;
         Some(reader)
     } else {
         None
@@ -660,6 +662,9 @@ pub(crate) fn optimize_options_from_java(
     if !java_options.is_null() {
         options.num_indices_to_merge =
             env.get_optional_usize_from_method(java_options, "getNumIndicesToMerge")?;
+        options.enable_partition_rebalancing = env
+            .call_method(java_options, "isEnablePartitionRebalancing", "()Z", &[])?
+            .z()?;
 
         // getIndexNames(): Optional<List<String>>
         let index_names_obj = env
@@ -888,10 +893,11 @@ pub extern "system" fn Java_org_lance_Dataset_nativeGetFtsGlobalStatistics(
     mut env: JNIEnv,
     java_dataset: JObject,
     query_obj: JObject,
+    index_name_obj: JObject,
 ) -> jbyteArray {
     ok_or_throw_with_return!(
         env,
-        inner_get_fts_global_statistics(&mut env, java_dataset, query_obj),
+        inner_get_fts_global_statistics(&mut env, java_dataset, query_obj, index_name_obj),
         std::ptr::null_mut()
     )
 }
@@ -900,6 +906,7 @@ fn inner_get_fts_global_statistics(
     env: &mut JNIEnv,
     java_dataset: JObject,
     query_obj: JObject,
+    index_name_obj: JObject,
 ) -> Result<jbyteArray> {
     let query = build_full_text_search_query(env, query_obj)?;
     let mut scanner = {
@@ -907,6 +914,9 @@ fn inner_get_fts_global_statistics(
         dataset.inner.scan()
     };
     scanner.full_text_search(FullTextSearchQuery::new_query(query))?;
+    if let Some(index_name) = env.get_string_opt(&index_name_obj)? {
+        scanner.with_fts_index_name(index_name)?;
+    }
     let statistics = block_on(scanner.fts_global_statistics())?;
     Ok(**env.byte_array_from_slice(&statistics)?)
 }

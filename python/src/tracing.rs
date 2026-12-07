@@ -23,6 +23,7 @@ use pyo3::IntoPyObject;
 use pyo3::PyErr;
 use pyo3::PyResult;
 use pyo3::Python;
+use pyo3::exceptions::PyRuntimeError;
 use pyo3::pyfunction;
 use pyo3::pymethods;
 use pyo3::types::PyDict;
@@ -38,11 +39,11 @@ use std::sync::mpsc;
 use std::sync::mpsc::TryRecvError;
 use std::sync::mpsc::TrySendError;
 use std::thread::JoinHandle;
-use tracing::Event;
 use tracing::field::Field;
 use tracing::field::Visit;
 use tracing::span;
 use tracing::subscriber;
+use tracing::{Event, Level};
 use tracing_chrome::ChromeLayer;
 use tracing_chrome::{ChromeLayerBuilder, TraceStyle};
 use tracing_subscriber::Registry;
@@ -99,17 +100,15 @@ impl From<TraceEvent> for PyTraceEvent {
 
 struct LoggingPassthroughState {
     inner: Option<ChromeLayer<Registry>>,
-    level: log::Level,
     callback_sender: Option<mpsc::SyncSender<TraceEvent>>,
     callback_handle: Option<JoinHandle<()>>,
     warned_about_overflow: AtomicBool,
 }
 
 impl LoggingPassthroughState {
-    fn new(level: log::Level) -> Self {
+    fn new() -> Self {
         Self {
             inner: None,
-            level,
             callback_sender: None,
             callback_handle: None,
             warned_about_overflow: AtomicBool::new(false),
@@ -120,9 +119,13 @@ impl LoggingPassthroughState {
         self.inner = Some(inner);
     }
 
-    fn set_callback(&mut self, callback: Py<PyAny>) {
+    fn set_callback(&mut self, callback: Py<PyAny>) -> PyResult<()> {
         if self.callback_sender.is_some() {
-            panic!("Callback already set");
+            // Panicking here would poison SUBSCRIBER and every later span would panic too.
+            return Err(PyRuntimeError::new_err(
+                "A trace event callback is already registered; call \
+                 lance.tracing.shutdown_tracing() before registering another one",
+            ));
         }
         let (sender, receiver) = mpsc::sync_channel(1000);
         self.callback_sender = Some(sender);
@@ -161,14 +164,18 @@ impl LoggingPassthroughState {
                 });
             }
         }));
+        Ok(())
     }
 
     fn shutdown(&mut self) {
         if let Some(handle) = self.callback_handle.take() {
             // This will signal the callback handler to exit
             self.callback_sender.take();
-            // Wait for remaining trace events to be processed
-            handle.join().unwrap();
+            // Wait for remaining trace events to be processed. A callback thread that
+            // panicked must not panic here too: that would poison SUBSCRIBER.
+            if handle.join().is_err() {
+                log::warn!("The trace event callback thread panicked");
+            }
         }
     }
 }
@@ -254,9 +261,16 @@ impl tracing_subscriber::Layer<Registry> for LoggingPassthroughRef {
         let mut fields = EventToStr::default();
         event.record(&mut fields);
         let log_target = trace_event_log_target(event.metadata().target());
+        let log_level = match *event.metadata().level() {
+            Level::TRACE => log::Level::Trace,
+            Level::DEBUG => log::Level::Debug,
+            Level::INFO => log::Level::Info,
+            Level::WARN => log::Level::Warn,
+            Level::ERROR => log::Level::Error,
+        };
         log::log!(
             target: &log_target,
-            state.level,
+            log_level,
             "target=\"{}\" {}",
             event.metadata().target(),
             fields.str
@@ -366,7 +380,7 @@ pub fn initialize_tracing(level: log::Level) {
     SUBSCRIBER
         .write()
         .unwrap()
-        .replace(LoggingPassthroughState::new(level));
+        .replace(LoggingPassthroughState::new());
 
     let subscriber =
         Registry::default().with(LoggingPassthroughRef(SUBSCRIBER.clone()).with_filter(filter));
@@ -375,13 +389,13 @@ pub fn initialize_tracing(level: log::Level) {
 
 #[pyfunction]
 #[pyo3(signature=(callback))]
-pub fn capture_trace_events(callback: Py<PyAny>, py: Python<'_>) {
+pub fn capture_trace_events(callback: Py<PyAny>, py: Python<'_>) -> PyResult<()> {
     SUBSCRIBER
         .write()
         .unwrap()
         .as_mut()
         .unwrap()
-        .set_callback(callback.clone_ref(py));
+        .set_callback(callback.clone_ref(py))
 }
 
 #[pyfunction]

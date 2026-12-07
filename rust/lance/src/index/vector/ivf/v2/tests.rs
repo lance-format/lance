@@ -12,11 +12,11 @@ use std::{
 };
 
 use all_asserts::{assert_ge, assert_lt};
-use arrow::datatypes::{Float64Type, UInt8Type, UInt32Type, UInt64Type};
+use arrow::datatypes::{Float64Type, Int32Type, UInt8Type, UInt32Type, UInt64Type};
 use arrow::{array::AsArray, datatypes::Float32Type};
 use arrow_array::{
-    Array, ArrayRef, ArrowPrimitiveType, FixedSizeListArray, Float32Array, Int64Array, ListArray,
-    PrimitiveArray, RecordBatch, RecordBatchIterator, UInt32Array, UInt64Array,
+    Array, ArrayRef, ArrowPrimitiveType, FixedSizeListArray, Float32Array, Int32Array, Int64Array,
+    ListArray, PrimitiveArray, RecordBatch, RecordBatchIterator, UInt32Array, UInt64Array,
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
@@ -35,14 +35,17 @@ use lance_index::vector::v3::subindex::IvfSubIndex;
 
 use crate::dataset::{InsertBuilder, UpdateBuilder, WriteMode, WriteParams};
 use crate::index::DatasetIndexExt;
-use crate::index::loading::DatasetIndexInternalExt;
+use crate::index::loading::{DatasetIndexInternalExt, IvfIndexStateCacheKey};
 use crate::index::prefilter::DatasetPreFilter;
 use crate::index::vector::details::{
     target_partition_size_from_details, vector_index_details_default,
 };
+use crate::index::vector::ivf::compatibility::{VectorQueryContract, vector_segment_contract};
+use crate::index::vector::ivf::v2::rabit_scan::RabitCacheLayout;
 use crate::index::vector::ivf::v2::{
     IVFPartitionKey, IvfFlatIndex, IvfHnswSqIndex, IvfPq, IvfStateEntryBox, PartitionEntry,
 };
+use crate::session::Session;
 use crate::session::index_caches::{DerivedIndexListingKey, QueryIndexListingKey};
 use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount, copy_test_data_to_tmp};
 use crate::{
@@ -57,8 +60,8 @@ use lance_core::cache::{CacheBackend, CacheCodecImpl, LanceCache, WeakLanceCache
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
-use lance_core::{ROW_ID, Result};
-use lance_datagen::{Dimension, RowCount, Seed, array, gen_batch};
+use lance_core::{Error, ROW_ID, Result};
+use lance_datagen::{BatchCount, Dimension, RowCount, Seed, array, gen_batch};
 use lance_encoding::decoder::DecoderPlugins;
 use lance_file::reader::{FileReader, FileReaderOptions};
 use lance_index::IndexType;
@@ -75,6 +78,7 @@ use lance_index::vector::ivf::IvfBuildParams;
 use lance_index::vector::kmeans::{KMeansParams, train_kmeans};
 use lance_index::vector::pq::{PQBuildParams, ProductQuantizer};
 use lance_index::vector::quantizer::{Quantization, QuantizerMetadata};
+use lance_index::vector::segment_ef::{SegmentEfParams, SegmentEfPolicy};
 use lance_index::vector::sq::ScalarQuantizer;
 use lance_index::vector::sq::builder::SQBuildParams;
 use lance_index::vector::{
@@ -382,6 +386,170 @@ async fn test_partition_coverage_is_only_built_for_capable_filters() {
     assert!(entry.partition_rows_accounted.load(Ordering::Acquire));
 }
 
+const SEGMENT_DATASET_ROWS: u64 = 1200;
+
+/// A three-fragment dataset with an IVF_HNSW_FLAT index over two partitions.
+async fn segment_dataset(uri: &str) -> Dataset {
+    let reader = gen_batch()
+        .with_seed(Seed(7))
+        .col("id", array::step::<UInt64Type>())
+        .col(
+            "vector",
+            array::rand_vec::<Float32Type>(Dimension::from(16)),
+        )
+        .into_reader_rows(RowCount::from(SEGMENT_DATASET_ROWS), BatchCount::from(1));
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: 400,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let params = VectorIndexParams::ivf_hnsw(
+        DistanceType::L2,
+        IvfBuildParams::new(2),
+        HnswBuildParams::default().num_edges(12).ef_construction(40),
+    );
+    dataset
+        .create_index(&["vector"], IndexType::Vector, None, &params, true)
+        .await
+        .unwrap();
+    dataset
+}
+
+/// Narrower beams on the delta segments still find each query's own row: on an
+/// easy dataset every policy returns the same top-1 as searching every segment
+/// with the full `ef`.
+#[tokio::test]
+async fn test_segment_ef_policies_keep_top1_across_delta_segments() {
+    let test_dir = TempStrDir::default();
+    let mut dataset = segment_dataset(test_dir.as_str()).await;
+    let appended = gen_batch()
+        .with_seed(Seed(8))
+        .col(
+            "id",
+            array::step_custom::<UInt64Type>(SEGMENT_DATASET_ROWS, 1),
+        )
+        .col(
+            "vector",
+            array::rand_vec::<Float32Type>(Dimension::from(16)),
+        )
+        .into_reader_rows(RowCount::from(200), BatchCount::from(2));
+    dataset.append(appended, None).await.unwrap();
+    dataset
+        .optimize_indices(&OptimizeOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        dataset
+            .load_indices_by_name("vector_idx")
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let vectors = dataset
+        .scan()
+        .project(&["id", "vector"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let ids = vectors["id"].as_primitive::<UInt64Type>().clone();
+    let vectors = vectors["vector"].as_fixed_size_list().clone();
+    let top1 = |params: SegmentEfParams, row: usize| {
+        let dataset = dataset.clone();
+        let query = vectors.value(row);
+        async move {
+            let mut scan = dataset.scan();
+            scan.nearest("vector", query.as_ref(), 1)
+                .unwrap()
+                .minimum_nprobes(2)
+                .ef(64)
+                .segment_ef(params)
+                .unwrap();
+            let batch = scan.try_into_batch().await.unwrap();
+            batch["id"].as_primitive::<UInt64Type>().value(0)
+        }
+    };
+    let policies = [
+        SegmentEfPolicy::Capped { divisor: 4 },
+        SegmentEfPolicy::Proportional { multiplier: 4.0 },
+    ];
+    // Rows from the base segment and from the delta segment.
+    for row in (0..ids.len()).step_by(97) {
+        let full = top1(
+            SegmentEfParams {
+                policy: SegmentEfPolicy::Uniform,
+                ..Default::default()
+            },
+            row,
+        )
+        .await;
+        assert_eq!(full, ids.value(row));
+        for policy in policies {
+            let params = SegmentEfParams {
+                policy,
+                floor: 10,
+                scale_floor_by_dead: false,
+            };
+            assert_eq!(top1(params, row).await, full, "{policy:?} row {row}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_partition_coverage_cache_does_not_retain_transient_storage() {
+    let entry = |num_rows: usize| {
+        let vectors = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![0.0_f32; num_rows * 4]),
+            4,
+        )
+        .unwrap();
+        let mut entry = PartitionEntry::<FlatIndex, FlatQuantizer>::new(
+            FlatIndex::default(),
+            FlatFloatStorage::new(vectors, DistanceType::L2),
+        );
+        entry.cache_whole_partition = false;
+        Arc::new(entry)
+    };
+    let cache = LanceCache::with_capacity(1 << 20);
+    let weak_cache = WeakLanceCache::from(&cache.with_key_prefix("translation-a"));
+    let first = entry(4);
+    let weak_entry = Arc::downgrade(&first);
+    let rows =
+        super::IVFIndex::<FlatIndex, FlatQuantizer>::cache_partition_rows(&weak_cache, 0, &first)
+            .await
+            .unwrap();
+    assert_eq!(rows.as_ref(), &(0..4_u64).collect::<RowAddrTreeMap>());
+    drop(first);
+    assert!(weak_entry.upgrade().is_none());
+    let second = entry(4);
+    let cached_rows =
+        super::IVFIndex::<FlatIndex, FlatQuantizer>::cache_partition_rows(&weak_cache, 0, &second)
+            .await
+            .unwrap();
+    assert!(Arc::ptr_eq(&rows, &cached_rows));
+    assert!(second.partition_rows.get().is_none());
+    let changed_cache = WeakLanceCache::from(&cache.with_key_prefix("translation-b"));
+    let changed_rows = super::IVFIndex::<FlatIndex, FlatQuantizer>::cache_partition_rows(
+        &changed_cache,
+        0,
+        &entry(2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        changed_rows.as_ref(),
+        &(0..2_u64).collect::<RowAddrTreeMap>()
+    );
+    assert!(!Arc::ptr_eq(&rows, &changed_rows));
+}
+
 #[rstest]
 #[case::below_two_tasks(vec![600, 600], 1024, 8, vec![0..2])]
 #[case::one_partition(vec![5000], 1024, 8, vec![0..1])]
@@ -498,7 +666,8 @@ async fn test_state_entry_carries_quantizer_before_admission() {
     let mut encoded = Vec::new();
     codec
         .serialize(
-            &(Arc::new(IvfStateEntryBox(exported.0.clone())) as lance_core::cache::CacheEntry),
+            &(Arc::new(IvfStateEntryBox::new(exported.state.clone()))
+                as lance_core::cache::CacheEntry),
             &mut encoded,
         )
         .unwrap();
@@ -511,13 +680,13 @@ async fn test_state_entry_carries_quantizer_before_admission() {
     for entry in [Arc::new(exported), decoded] {
         // Without this the size check below would also hold for an entry that
         // never got a quantizer.
-        assert!(entry.0.has_quantizer());
+        assert!(entry.state.has_quantizer());
         let charged = entry.deep_size_of();
         entry
-            .0
+            .state
             .reconstruct(
-                dataset.object_store.clone(),
-                dataset.metadata_cache.as_ref(),
+                dataset.table_state.object_store.clone(),
+                dataset.table_state.metadata_cache.as_ref(),
                 LanceCache::no_cache(),
                 None,
                 super::IvfOpenContext::default(),
@@ -525,6 +694,123 @@ async fn test_state_entry_carries_quantizer_before_admission() {
             .await
             .unwrap();
         assert_eq!(entry.deep_size_of(), charged);
+    }
+}
+
+#[tokio::test]
+async fn test_state_entry_accounts_for_retained_query_scratch() {
+    const NUM_ROWS: usize = 2048;
+    const K: usize = 10;
+    let (batch, schema) = make_seeded_vector_batch(NUM_ROWS);
+    let query = Query {
+        column: "vector".to_owned(),
+        key: batch["vector"].as_fixed_size_list().value(0),
+        k: K,
+        lower_bound: None,
+        upper_bound: None,
+        minimum_nprobes: 1,
+        maximum_nprobes: Some(1),
+        search_effort: 0.5,
+        ef: None,
+        refine_factor: None,
+        metric_type: Some(DistanceType::L2),
+        use_index: true,
+        query_parallelism: DEFAULT_QUERY_PARALLELISM,
+        dist_q_c: 0.0,
+        approx_mode: Default::default(),
+        segment_ef: Default::default(),
+        rq_graph_scoring: Default::default(),
+    };
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: NUM_ROWS / 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vector_idx".to_owned()),
+            &VectorIndexParams::ivf_flat(1, DistanceType::L2),
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(dataset.fragments().len(), 2);
+    let uuid = dataset.load_indices_by_name("vector_idx").await.unwrap()[0].uuid;
+    let (exported, index_path) = {
+        let index = dataset
+            .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        let index = index.as_any().downcast_ref::<IvfFlatIndex>().unwrap();
+        (Arc::new(index.to_state_entry()), index.index_path.clone())
+    };
+    let object_store = dataset.table_state.object_store.clone();
+    let metadata_cache = dataset.table_state.metadata_cache.clone();
+    dataset.index_cache.clear().await;
+    drop(dataset);
+
+    let codec = lance_core::cache::CacheCodec::from_impl::<IvfStateEntryBox>();
+    let mut encoded = Vec::new();
+    codec
+        .serialize(
+            &(exported.clone() as lance_core::cache::CacheEntry),
+            &mut encoded,
+        )
+        .unwrap();
+    let decoded = codec
+        .deserialize(&bytes::Bytes::from(encoded))
+        .hit()
+        .unwrap()
+        .downcast::<IvfStateEntryBox>()
+        .unwrap();
+
+    let key = IvfIndexStateCacheKey::new(&uuid, &object_store.store_prefix, &index_path);
+    for entry in [exported, decoded] {
+        let cache = LanceCache::with_capacity(64 * 1024 * 1024);
+        cache.insert_with_key(&key, entry).await;
+        let charged = cache.size_bytes().await;
+        let entry = cache.get_with_key(&key).await.unwrap();
+        let index = entry
+            .state
+            .reconstruct(
+                object_store.clone(),
+                metadata_cache.as_ref(),
+                LanceCache::no_cache(),
+                None,
+                super::IvfOpenContext::default(),
+            )
+            .await
+            .unwrap();
+        let result = index
+            .search_in_partition(0, &query, Arc::new(NoFilter), &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        assert_eq!(result.num_rows(), K);
+        let flat = index.as_any().downcast_ref::<IvfFlatIndex>().unwrap();
+        let pool = Arc::downgrade(&flat.scratch_pool);
+        drop(index);
+        drop(entry);
+
+        let retained = pool.upgrade().unwrap().with_scratch(|scratch| {
+            assert!(scratch.distances.capacity() >= NUM_ROWS);
+            scratch.deep_size_of()
+        });
+        assert!(
+            charged >= retained,
+            "state admitted for {charged} bytes retains {retained} scratch bytes"
+        );
+        cache.clear().await;
+        assert!(cache.get_with_key(&key).await.is_none());
+        // Dropping Moka also flushes deferred reclamation of invalidated entries.
+        drop(cache);
+        assert!(pool.upgrade().is_none());
     }
 }
 
@@ -554,6 +840,7 @@ async fn test_batch_partition_prefilter_preserves_bulk_scoring(#[case] bits: Opt
         query_parallelism: DEFAULT_QUERY_PARALLELISM,
         dist_q_c: 0.0,
         approx_mode: Default::default(),
+        segment_ef: Default::default(),
         rq_graph_scoring: Default::default(),
     };
     let mut dataset = Dataset::write(
@@ -746,15 +1033,13 @@ async fn test_batch_partition_prefilter_preserves_bulk_scoring(#[case] bits: Opt
 
 #[test]
 fn test_rotated_partition_centroid_slice_borrows_cache() {
-    let cache = super::RabitSearchCache {
-        rotated_centroids: vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
-        code_dim: 2,
-    };
+    let cache = super::RabitSearchCache::from_precomputed(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 2);
 
     let centroid = super::rotated_partition_centroid_slice(Some(&cache), 1).unwrap();
+    let centroid_again = super::rotated_partition_centroid_slice(Some(&cache), 1).unwrap();
 
     assert_eq!(centroid, &[3.0, 4.0]);
-    assert_eq!(centroid.as_ptr(), cache.rotated_centroids[2..].as_ptr());
+    assert_eq!(centroid.as_ptr(), centroid_again.as_ptr());
     assert!(super::rotated_partition_centroid_slice(Some(&cache), 3).is_none());
     assert!(super::rotated_partition_centroid_slice(None, 0).is_none());
 }
@@ -1284,6 +1569,63 @@ fn make_seeded_vector_batch(num_rows: usize) -> (RecordBatch, SchemaRef) {
 }
 
 #[rstest]
+#[tokio::test]
+async fn refined_ivf_flat_keeps_nearest_live_rows(#[values(false, true)] stable_row_ids: bool) {
+    const K: usize = 5;
+    let (batch, schema) = make_seeded_vector_batch(240);
+    let query = batch["vector"].as_fixed_size_list().value(0);
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            enable_stable_row_ids: stable_row_ids,
+            max_rows_per_file: 40,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            None,
+            &VectorIndexParams::ivf_flat(4, DistanceType::L2),
+            true,
+        )
+        .await
+        .unwrap();
+
+    // The same physical index outlives both partial and whole-fragment deletes.
+    for deleted_prefix in [1, 12, 72, 204] {
+        dataset
+            .delete(&format!("id < {deleted_prefix}"))
+            .await
+            .unwrap();
+        let expected = ground_truth(&dataset, "vector", query.as_ref(), K, DistanceType::L2).await;
+        let indexed = dataset
+            .scan()
+            .nearest("vector", query.as_ref(), K)
+            .unwrap()
+            .nprobes(4)
+            .refine(3)
+            .fast_search()
+            .with_row_id()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let actual: HashSet<u64> = indexed[ROW_ID]
+            .as_primitive::<UInt64Type>()
+            .values()
+            .iter()
+            .copied()
+            .collect();
+        assert_eq!(indexed.num_rows(), K);
+        assert_eq!(actual, expected, "deleted prefix {deleted_prefix}");
+    }
+}
+
+#[rstest]
 #[case::flat(None)]
 #[case::pq4(Some(4))]
 #[case::pq8(Some(8))]
@@ -1349,12 +1691,17 @@ async fn test_pairwise_partition_replay_has_no_source_io(#[case] bits: Option<us
         .unwrap();
     let session = dataset.session();
     let store = session.spill_store();
-    dataset.object_store.as_ref().io_stats_incremental();
+    dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
     let memory = index
         .prepare_pairwise_partition(0, BATCH_SIZE, 16 * 1024 * 1024, store)
         .await
         .unwrap();
     let memory_bytes = dataset
+        .table_state
         .object_store
         .as_ref()
         .io_stats_incremental()
@@ -1364,6 +1711,7 @@ async fn test_pairwise_partition_replay_has_no_source_io(#[case] bits: Option<us
         .await
         .unwrap();
     let spilled_bytes = dataset
+        .table_state
         .object_store
         .as_ref()
         .io_stats_incremental()
@@ -1376,7 +1724,11 @@ async fn test_pairwise_partition_replay_has_no_source_io(#[case] bits: Option<us
         spilled_bytes < 2 * memory_bytes,
         "spilled preparation read {spilled_bytes} bytes, in-memory {memory_bytes}"
     );
-    dataset.object_store.as_ref().io_stats_incremental();
+    dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
     let mut seen = HashSet::new();
     for _ in 0..3 {
         for batch_id in 0..NUM_ROWS.div_ceil(BATCH_SIZE) {
@@ -1392,7 +1744,11 @@ async fn test_pairwise_partition_replay_has_no_source_io(#[case] bits: Option<us
         }
     }
     assert_eq!(seen, (0..NUM_ROWS as u64).collect::<HashSet<u64>>());
-    let stats = dataset.object_store.as_ref().io_stats_incremental();
+    let stats = dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
     assert_eq!(
         stats.read_iops, 0,
         "replay must not reread the source index"
@@ -2593,6 +2949,7 @@ async fn test_distributed_vector_build_commits_multiple_segments_and_preserves_q
             .join(lance_index::INDEX_FILE_NAME);
         assert!(
             ds_split
+                .table_state
                 .object_store
                 .as_ref()
                 .exists(&segment_index)
@@ -3830,8 +4187,8 @@ async fn test_raw_index_commit_reads_each_segment_of_a_mixed_index(
     if matches!(commit, MixedIndexCommit::AddAfterACommit) {
         dataset.delete("false").await.unwrap();
         let saved = lance_table::io::manifest::read_manifest_indexes(
-            &dataset.object_store,
-            &dataset.manifest_location,
+            &dataset.table_state.object_store,
+            &dataset.table_state.manifest_location,
             &dataset.manifest,
         )
         .await
@@ -4199,8 +4556,6 @@ async fn test_vector_segment_contract_read_from_file_metadata(
     #[case] params: VectorIndexParams,
     #[case] index_type: IndexType,
 ) {
-    use crate::index::vector::ivf::{VectorQueryContract, vector_segment_contract};
-
     let mut dataset = write_small_vector_dataset("memory://").await;
     let segment = dataset
         .create_index_builder(&["vector"], IndexType::Vector, &params)
@@ -4232,6 +4587,134 @@ async fn test_vector_segment_contract_read_from_file_metadata(
     assert_eq!(opened.metric_type(), params.metric_type);
 }
 
+#[tokio::test]
+async fn test_vector_index_types_use_physical_files_and_cache_only_types() {
+    use crate::index::vector::details::vector_index_details;
+
+    let mut dataset = write_small_vector_dataset("memory://").await;
+    let flat = VectorIndexParams::ivf_flat(2, DistanceType::Cosine);
+    let rq = VectorIndexParams::ivf_rq(2, 1, DistanceType::Cosine);
+    let mut rq_segment = build_vector_segment(&mut dataset, &rq, vec![0, 1]).await;
+    let flat_segment = build_vector_segment(&mut dataset, &flat, vec![2, 3]).await;
+    // A single-segment raw commit may supply syntactically valid details
+    // copied from another index. A query still searches the actual RQ file.
+    rq_segment.index_details = Some(Arc::new(vector_index_details(&flat, Some(64))));
+    let (rq_uuid, flat_uuid) = (rq_segment.uuid, flat_segment.uuid);
+    let mut dataset = commit_raw_index_segments(
+        &dataset,
+        vec![("rq", rq_segment), ("flat", flat_segment)],
+        vec![],
+        false,
+    )
+    .await
+    .unwrap();
+    dataset.load_indices().await.unwrap();
+    let _ = dataset.table_state.object_store.io_stats_incremental();
+    let uuids = [flat_uuid, rq_uuid, flat_uuid];
+    let expected = vec![IndexType::IvfFlat, IndexType::IvfRq, IndexType::IvfFlat];
+    assert_eq!(
+        dataset.vector_index_types("vector", &uuids).await.unwrap(),
+        expected
+    );
+    let cold = dataset.table_state.object_store.io_stats_incremental();
+    assert!(!cold.requests.is_empty());
+    for uuid in [flat_uuid, rq_uuid] {
+        let path = format!("/{uuid}/{}", lance_index::INDEX_FILE_NAME);
+        assert!(
+            cold.requests
+                .iter()
+                .any(|r| r.path.as_ref().ends_with(&path))
+        );
+    }
+    assert!(
+        cold.requests
+            .iter()
+            .all(|r| !r.path.as_ref().ends_with(INDEX_AUXILIARY_FILE_NAME))
+    );
+    assert_eq!(
+        dataset.vector_index_types("vector", &uuids).await.unwrap(),
+        expected
+    );
+    assert_eq!(
+        dataset
+            .table_state
+            .object_store
+            .io_stats_incremental()
+            .read_iops,
+        0
+    );
+    assert!(dataset.vector_index_types("vector2", &uuids).await.is_err());
+
+    dataset.drop_index("rq").await.unwrap();
+    assert!(matches!(
+        dataset.vector_index_types("vector", &[rq_uuid]).await,
+        Err(lance_core::Error::IndexNotFound { .. })
+    ));
+}
+
+#[tokio::test]
+async fn test_ivf_partition_shape_per_segment_only_reads_index_file() {
+    let mut dataset = write_small_vector_dataset("memory://").await;
+    let mut entries = Vec::new();
+    let mut expected = Vec::new();
+    for (count, ids) in [(2, vec![0, 1]), (4, vec![2, 3])] {
+        let params = VectorIndexParams::ivf_flat(count, DistanceType::L2);
+        let segment = build_vector_segment(&mut dataset, &params, ids).await;
+        expected.push((segment.uuid, (count, 16)));
+        entries.push(("vector_idx", segment));
+    }
+    let mut dataset = commit_raw_index_segments(&dataset, entries, vec![], false)
+        .await
+        .unwrap();
+    dataset.load_indices().await.unwrap();
+    let _ = dataset.table_state.object_store.io_stats_incremental();
+    for (uuid, shape) in &expected {
+        assert_eq!(dataset.ivf_partition_shape(uuid).await.unwrap(), *shape);
+        let cold = dataset.table_state.object_store.io_stats_incremental();
+        let filename = format!("/{uuid}/{}", lance_index::INDEX_FILE_NAME);
+        assert!(!cold.requests.is_empty());
+        assert!(
+            cold.requests
+                .iter()
+                .all(|request| request.path.as_ref().ends_with(&filename))
+        );
+        assert_eq!(dataset.ivf_partition_shape(uuid).await.unwrap(), *shape);
+        assert_eq!(
+            dataset
+                .table_state
+                .object_store
+                .io_stats_incremental()
+                .read_iops,
+            0
+        );
+    }
+    dataset.drop_index("vector_idx").await.unwrap();
+    assert!(matches!(
+        dataset.ivf_partition_shape(&expected[0].0).await,
+        Err(lance_core::Error::IndexNotFound { .. })
+    ));
+}
+
+#[tokio::test]
+async fn test_vector_index_types_use_legacy_query_opener() {
+    let dataset = write_legacy_v1_dataset("memory://").await;
+    let segment = build_legacy_v1_segment(&dataset, DistanceType::L2, vec![0, 1]).await;
+    let uuid = segment.uuid;
+    let dataset = commit_raw_index_segments(&dataset, vec![("legacy", segment)], vec![], false)
+        .await
+        .unwrap();
+    // The (0, 2) index-file format supports several index types and extensions.
+    let opened = dataset
+        .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert_eq!(opened.index_type(), IndexType::IvfHnswPq);
+    assert_eq!(
+        dataset.vector_index_types("vector", &[uuid]).await.unwrap(),
+        [opened.index_type()]
+    );
+}
+
 /// The format version in the footer of a segment's index file, which decides
 /// the reader that opens the segment.
 async fn index_file_version(dataset: &Dataset, segment: &IndexMetadata) -> (u16, u16) {
@@ -4240,7 +4723,7 @@ async fn index_file_version(dataset: &Dataset, segment: &IndexMetadata) -> (u16,
         .unwrap()
         .join(segment.uuid.to_string())
         .join(lance_index::INDEX_FILE_NAME);
-    let reader = dataset.object_store.open(&path).await.unwrap();
+    let reader = dataset.table_state.object_store.open(&path).await.unwrap();
     let footer = lance_io::utils::read_last_block(reader.as_ref())
         .await
         .unwrap();
@@ -4398,7 +4881,7 @@ async fn test_optimize_legacy_v1_hnsw_pq_refuses_incremental_optimize_and_retrai
     ));
     assert_eq!(
         segments[0].fragment_bitmap.as_ref().unwrap(),
-        dataset.fragment_bitmap.as_ref()
+        dataset.table_state.fragment_bitmap.as_ref()
     );
 }
 
@@ -4677,7 +5160,7 @@ async fn test_merge_index_metadata_reports_progress() {
 
     let progress = Arc::new(RecordingProgress::default());
     let merged_segment = crate::index::vector::ivf::merge_segments_with_progress(
-        dataset.object_store.as_ref(),
+        dataset.table_state.object_store.as_ref(),
         &dataset.indices_dir(),
         segments,
         progress.clone(),
@@ -4811,7 +5294,7 @@ async fn test_distributed_ivf_sq_worker_training_respects_fragment_filter() {
         .unwrap();
 
     let scheduler = ScanScheduler::new(
-        Arc::new(dataset.object_store.as_ref().clone()),
+        Arc::new(dataset.table_state.object_store.as_ref().clone()),
         SchedulerConfig::default_for_testing(),
     );
     let sq_meta = get_sq_metadata(&dataset, scheduler, &segment.uuid.to_string()).await;
@@ -5275,6 +5758,89 @@ async fn test_build_ivf_flat(
     Box::pin(test_delete_all_rows(params)).await;
 }
 
+/// Dot and cosine IVF builds over several fragments, whose training and
+/// partition assignment score `f32` vectors with the tiled GEMM, keep recall
+/// when a query probes only a few of the partitions.
+#[rstest]
+#[case::dot(DistanceType::Dot)]
+#[case::cosine(DistanceType::Cosine)]
+#[tokio::test]
+async fn test_build_ivf_flat_multi_fragment_partial_probes(#[case] distance_type: DistanceType) {
+    const NUM_ROWS: usize = 4096;
+    const DIMENSION: usize = 32;
+    const NUM_CLUSTERS: usize = 16;
+    const NPROBES: usize = 2;
+    const K: usize = 10;
+    const NUM_QUERIES: usize = 10;
+
+    // Unit vectors around unit cluster centers, so the nearest vectors under
+    // Dot and cosine share a cluster and a well-assigned IVF finds them.
+    let mut rng = StdRng::seed_from_u64(17);
+    let centers: Vec<f32> = (0..NUM_CLUSTERS * DIMENSION)
+        .map(|_| rng.random_range(-1.0..1.0))
+        .collect();
+    let values: Vec<f32> = (0..NUM_ROWS)
+        .flat_map(|row| {
+            let center = &centers[(row % NUM_CLUSTERS) * DIMENSION..][..DIMENSION];
+            center
+                .iter()
+                .map(|value| value + rng.random_range(-0.3..0.3))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let vectors =
+        FixedSizeListArray::try_new_from_values(Float32Array::from(values), DIMENSION as i32)
+            .unwrap();
+    let vectors = normalize_fsl(&vectors).unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "vector",
+        vectors.data_type().clone(),
+        false,
+    )]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(vectors.clone())]).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: NUM_ROWS / 4,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 4);
+
+    let params = VectorIndexParams::ivf_flat(NUM_CLUSTERS, distance_type);
+    dataset
+        .create_index(&["vector"], IndexType::Vector, None, &params, true)
+        .await
+        .unwrap();
+
+    let mut hits = 0;
+    for query_index in 0..NUM_QUERIES {
+        let query = vectors.value(query_index * 97);
+        let result = dataset
+            .scan()
+            .with_row_id()
+            .nearest("vector", query.as_primitive::<Float32Type>(), K)
+            .unwrap()
+            .minimum_nprobes(NPROBES)
+            .maximum_nprobes(NPROBES)
+            .try_into_batch()
+            .await
+            .unwrap();
+        let truth = ground_truth(&dataset, "vector", &query, K, distance_type).await;
+        hits += result[ROW_ID]
+            .as_primitive::<UInt64Type>()
+            .values()
+            .iter()
+            .filter(|row_id| truth.contains(row_id))
+            .count();
+    }
+    let recall = hits as f32 / (NUM_QUERIES * K) as f32;
+    assert_ge!(recall, 0.5, "recall: {recall}");
+}
+
 #[rstest]
 #[case::l2(4, DistanceType::L2)]
 #[case::cosine(4, DistanceType::Cosine)]
@@ -5546,6 +6112,7 @@ async fn test_score_partition_candidates_matches_accurate_native_search(
         dist_q_c: f32::NAN,
         approx_mode: ApproxMode::Fast,
         rq_graph_scoring: Default::default(),
+        segment_ef: Default::default(),
     };
     let (partition_ids, centroid_distances) = index.find_partitions(&query).unwrap();
     let partition_position = (0..partition_ids.len())
@@ -5756,6 +6323,7 @@ async fn test_selected_scoring_excludes_null_and_non_finite_stored_vectors(#[cas
         dist_q_c: 0.0,
         approx_mode: ApproxMode::Accurate,
         rq_graph_scoring: Default::default(),
+        segment_ef: Default::default(),
     };
     let scored = index
         .score_partition_candidates(0, &query, &[0, 1, 2, 3], &NoOpMetricsCollector)
@@ -6412,7 +6980,7 @@ async fn test_storage_open_fetches_ivf_and_quantizer_buffers_together() {
 
     let in_flight = Arc::new(AtomicUsize::new(0));
     let max_in_flight = Arc::new(AtomicUsize::new(0));
-    let mut probed = dataset.object_store.as_ref().clone();
+    let mut probed = dataset.table_state.object_store.as_ref().clone();
     probed.inner = Arc::new(ConcurrencyProbeStore {
         target: probed.inner.clone(),
         in_flight: in_flight.clone(),
@@ -6521,6 +7089,78 @@ async fn test_hnsw_partition_load_reads_only_graph_columns() {
     assert_hnsw_columns(&dataset, "after delta merge").await;
 }
 
+/// HNSW may leave storage rows its graph never reached, so a graph shorter
+/// than its partition's storage must still load when no row-ID remapping
+/// dropped any row.
+#[tokio::test]
+async fn test_hnsw_prefix_graph_loads_without_dropped_rows() {
+    use lance_arrow::RecordBatchExt;
+    use lance_index::vector::hnsw::builder::HnswQueryParams;
+
+    let test_dir = TempStrDir::default();
+    let dataset = build_ivf_hnsw_sq(test_dir.as_str(), 1).await;
+    let index = open_ivf_hnsw_sq(&dataset).await;
+    let original = index.as_any().downcast_ref::<IvfHnswSqIndex>().unwrap();
+    let storage = original.load_partition_storage(0, None).await.unwrap();
+    let prefix = storage.len() / 2;
+
+    let mut metadata: HnswMetadata = serde_json::from_str(&original.sub_index_metadata[0]).unwrap();
+    metadata.entry_point = 0;
+    metadata.params.max_level = 1;
+    metadata.level_offsets = vec![0, prefix];
+    let metadata_json = serde_json::to_string(&metadata).unwrap();
+    let graph_batch = original
+        .read_sub_index_batch(0, None, None)
+        .await
+        .unwrap()
+        .slice(0, prefix)
+        .add_metadata(HNSW_METADATA_KEY.to_owned(), metadata_json.clone())
+        .unwrap();
+    let graph = HNSW::load(graph_batch).unwrap();
+    assert_eq!(graph.len(), prefix);
+    let query = Arc::new(Float32Array::from(vec![0.5; DIM])) as ArrayRef;
+    let params = HnswQueryParams {
+        ef: 50,
+        lower_bound: None,
+        upper_bound: None,
+        dist_q_c: 0.0,
+        use_acorn: false,
+        rq_graph_scoring: Default::default(),
+    };
+    let (found, _) = graph
+        .search_basic(query, 10, &params, None, &storage)
+        .unwrap();
+    assert!(!found.is_empty(), "the prefix graph should be searchable");
+
+    let mut ivf = original.ivf.clone();
+    ivf.lengths[0] = prefix as u32;
+    let shorter = IvfHnswSqIndex::from_cached_state(
+        original.uri.clone(),
+        original.index_path.clone(),
+        original.uuid,
+        ivf,
+        original.reader.clone(),
+        lance_index::vector::storage::IvfQuantizationStorage::<ScalarQuantizer>::try_new(
+            original.storage.reader().clone(),
+            None,
+        )
+        .await
+        .unwrap(),
+        vec![metadata_json].into(),
+        original.distance_type,
+        LanceCache::no_cache(),
+        original.raw_cache.clone(),
+        original.io_parallelism,
+        original.rq_search_cache.clone(),
+        original.scratch_pool.clone(),
+        original.origin_latency,
+    )
+    .unwrap();
+    let entry = shorter.load_partition_entry(0, None).await.unwrap();
+    assert_eq!(entry.index.len(), prefix);
+    assert_eq!(entry.storage.len(), storage.len());
+}
+
 /// The saving is the point of the change, so pin it: reading a real
 /// partition range through the declared projection must move strictly fewer
 /// bytes than the full-schema read the index used to perform.
@@ -6544,7 +7184,7 @@ async fn test_hnsw_read_projection_moves_fewer_bytes() {
 
     let row_range = hnsw.ivf.row_range(0);
     assert!(!row_range.is_empty(), "partition 0 should hold rows");
-    let store = dataset.object_store.as_ref();
+    let store = dataset.table_state.object_store.as_ref();
 
     let read_bytes_for = async |projection: lance_file::reader::ReaderProjection| {
         let _ = store.io_stats_incremental();
@@ -7040,6 +7680,7 @@ async fn test_global_topk_search_bounds_in_flight_prepared_partitions() {
         query_parallelism: DEFAULT_QUERY_PARALLELISM,
         dist_q_c: 0.0,
         approx_mode: Default::default(),
+        segment_ef: Default::default(),
         rq_graph_scoring: Default::default(),
     };
     let (partitions, q_c_dists) = index.find_partitions(&query).unwrap();
@@ -7607,6 +8248,19 @@ async fn test_pq_storage_backwards_compat() {
     // Just make sure we can query the index.
     let dataset = Dataset::open(test_uri).await.unwrap();
     let query_vec = Float32Array::from(vec![0_f32; 32]);
+    let indices = dataset.load_indices_by_name("vec_idx").await.unwrap();
+    assert_eq!(indices.len(), 1);
+    let mut fast_scan = dataset.scan();
+    fast_scan
+        .nearest("vec", &query_vec, 1)
+        .unwrap()
+        .fast_search();
+    let plan = fast_scan.explain_plan(false).await.unwrap();
+    assert!(
+        plan.contains("ANNSubIndex") || plan.contains("ANNIvfPartition"),
+        "{plan}"
+    );
+    assert_eq!(fast_scan.try_into_batch().await.unwrap().num_rows(), 1);
     let search_result = dataset
         .scan()
         .nearest("vec", &query_vec, 5)
@@ -7675,6 +8329,189 @@ async fn test_pq_storage_backwards_compat() {
 
     let pq_meta: ProductQuantizationMetadata = get_pq_metadata(&dataset, scheduler.clone()).await;
     assert!(pq_meta.buffer_index().is_some());
+}
+
+/// IVF_HNSW_PQ indices that 0.18.2 and 0.24.1 wrote in the v3 index layout,
+/// whose PQ storage metadata names the bit width `num_bits` and, before
+/// 0.19.2, has no `transposed`. The 0.24.1 index has empty details that are
+/// filled in from this metadata, so without it the search silently scans. See
+/// `datagen.py` next to each fixture.
+#[rstest]
+#[case::v0_18_2("v0.18.2/ivf_hnsw_pq")]
+#[case::v0_24_1("v0.24.1/ivf_hnsw_pq")]
+#[tokio::test]
+async fn test_pre_0_25_ivf_hnsw_pq_search(#[case] fixture: &str) {
+    const K: usize = 10;
+    let test_dir = copy_test_data_to_tmp(fixture).unwrap();
+    let dataset = Dataset::open(&test_dir.path_str()).await.unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+    let rows = dataset
+        .scan()
+        .project(&["vector"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let vectors = rows["vector"].as_fixed_size_list();
+
+    let mut found = 0;
+    let mut expected = 0;
+    for row in (0..rows.num_rows()).step_by(32) {
+        let query = vectors.value(row);
+        let search = |use_index: bool| {
+            let dataset = dataset.clone();
+            let query = query.clone();
+            async move {
+                let mut scanner = dataset.scan();
+                scanner
+                    .project(&["i"])
+                    .unwrap()
+                    .nearest("vector", query.as_ref(), K)
+                    .unwrap()
+                    .use_index(use_index);
+                let plan = scanner.explain_plan(false).await.unwrap();
+                let ids = scanner.try_into_batch().await.unwrap()["i"]
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .to_vec();
+                (plan, ids)
+            }
+        };
+        let (plan, ids) = search(true).await;
+        assert!(plan.contains("ANNSubIndex: name=vector_idx,"), "{plan}");
+        let (_, exact) = search(false).await;
+        found += ids.iter().filter(|id| exact.contains(id)).count();
+        expected += exact.len();
+    }
+    let recall = found as f32 / expected as f32;
+    assert!(recall >= 0.5, "recall {recall} over {expected} neighbors");
+}
+
+/// The 0.24.1 graphs hold upper-level edges to nodes missing from that level,
+/// which merging new rows into them, with or without first repairing deleted
+/// nodes out, must not walk into.
+#[rstest]
+#[case::append(None)]
+#[case::delete_and_append(Some("i < 40"))]
+#[tokio::test]
+async fn test_v0_24_1_ivf_hnsw_pq_optimize_merges_graphs(#[case] delete: Option<&str>) {
+    let test_dir = copy_test_data_to_tmp("v0.24.1/ivf_hnsw_pq").unwrap();
+    let mut dataset = Dataset::open(&test_dir.path_str()).await.unwrap();
+    if let Some(predicate) = delete {
+        dataset.delete(predicate).await.unwrap();
+    }
+    let new_rows = 64;
+    let vectors = generate_random_array_with_seed::<Float32Type>(new_rows * 8, [7; 32]);
+    let batch = RecordBatch::try_new(
+        Arc::new(dataset.schema().into()),
+        vec![
+            Arc::new(Int32Array::from_iter_values(256..256 + new_rows as i32)),
+            Arc::new(FixedSizeListArray::try_new_from_values(vectors, 8).unwrap()),
+        ],
+    )
+    .unwrap();
+    let mut dataset = InsertBuilder::new(Arc::new(dataset))
+        .with_params(&WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        })
+        .execute(vec![batch])
+        .await
+        .unwrap();
+    dataset
+        .optimize_indices(&OptimizeOptions::merge(1))
+        .await
+        .unwrap();
+    assert_eq!(dataset.load_indices().await.unwrap().len(), 1);
+
+    let rows = dataset
+        .scan()
+        .project(&["i", "vector"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let ids = rows["i"].as_primitive::<Int32Type>();
+    let vectors = rows["vector"].as_fixed_size_list();
+    let mut found = 0;
+    let mut queries = 0;
+    for row in (0..rows.num_rows()).step_by(8) {
+        let results = dataset
+            .scan()
+            .project(&["i"])
+            .unwrap()
+            .nearest("vector", vectors.value(row).as_ref(), 10)
+            .unwrap()
+            .minimum_nprobes(2)
+            .try_into_batch()
+            .await
+            .unwrap();
+        found += results["i"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .contains(&ids.value(row)) as usize;
+        queries += 1;
+    }
+    assert!(found * 10 >= queries * 9, "found {found} of {queries}");
+}
+
+/// Legacy (0,2) IVF_HNSW_PQ files from releases before 0.25 are refused with a
+/// request to rebuild. Compaction still succeeds, with or without deferred
+/// remap, leaving these indices unremapped as before, and searches keep asking
+/// for a rebuild instead of silently returning no rows.
+#[rstest]
+#[case::eager_remap(false)]
+#[case::deferred_remap(true)]
+#[tokio::test]
+async fn test_pre_0_25_legacy_ivf_hnsw_pq_asks_for_rebuild(#[case] defer_index_remap: bool) {
+    let test_dir = copy_test_data_to_tmp("v0.16.1/legacy_ivf_hnsw_pq").unwrap();
+    let mut dataset = Dataset::open(&test_dir.path_str()).await.unwrap();
+    let query = Float32Array::from(vec![0.0; 8]);
+    let search_error = |dataset: Dataset, metric: DistanceType| {
+        let query = query.clone();
+        async move {
+            let mut scanner = dataset.scan();
+            scanner
+                .nearest("vector", &query, 10)
+                .unwrap()
+                .distance_metric(metric);
+            scanner.try_into_batch().await.unwrap_err().to_string()
+        }
+    };
+    for (index_name, metric) in [("l2_idx", DistanceType::L2), ("dot_idx", DistanceType::Dot)] {
+        let index = dataset
+            .load_index_by_name(index_name)
+            .await
+            .unwrap()
+            .unwrap();
+        let err = dataset
+            .open_vector_index("vector", &index.uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, lance_core::Error::NotSupported { .. }),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("rebuild the index"), "{err}");
+        let err = search_error(dataset.clone(), metric).await;
+        assert!(err.contains("rebuild the index"), "{err}");
+    }
+
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            defer_index_remap,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 1);
+    for metric in [DistanceType::L2, DistanceType::Dot] {
+        let err = search_error(dataset.clone(), metric).await;
+        assert!(err.contains("rebuild the index"), "{err}");
+    }
 }
 
 #[tokio::test]
@@ -8571,8 +9408,17 @@ async fn test_optimize_split_after_delete_with_stable_row_ids() {
     IvfBuildParams::new(4),
     RQBuildParams::with_rotation_type(5, RQRotationType::Fast),
 ))]
+#[case::ivf_hnsw_rq(VectorIndexParams::with_ivf_hnsw_rq_params(
+    DistanceType::L2,
+    IvfBuildParams::new(4),
+    HnswBuildParams::default(),
+    RQBuildParams::with_rotation_type(5, RQRotationType::Fast),
+))]
 #[tokio::test]
-async fn test_prewarm_vector_index(#[case] params: VectorIndexParams) {
+async fn test_prewarm_vector_index(
+    #[case] params: VectorIndexParams,
+    #[values(false, true)] scoped: bool,
+) {
     use lance_io::assert_io_eq;
 
     const INDEX_NAME: &str = "my_idx";
@@ -8598,7 +9444,20 @@ async fn test_prewarm_vector_index(#[case] params: VectorIndexParams) {
         .unwrap();
 
     // Reopen to avoid carrying index state in memory from index creation.
-    let dataset = Dataset::open(test_uri).await.unwrap();
+    let dataset = crate::DatasetBuilder::from_uri(test_uri)
+        .with_index_cache_backend(Arc::new(
+            lance_core::cache::QuickCacheBackend::with_capacity(64 * 1024 * 1024),
+        ))
+        .load()
+        .await
+        .unwrap();
+    let warm = || async {
+        if scoped {
+            dataset.prewarm_index_with_cache_budget(INDEX_NAME).await
+        } else {
+            dataset.prewarm_index(INDEX_NAME).await
+        }
+    };
     let indices = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
     assert_eq!(indices.len(), 2, "expected two index deltas");
     let unique_uuids: HashSet<_> = indices.iter().map(|meta| meta.uuid).collect();
@@ -8613,21 +9472,26 @@ async fn test_prewarm_vector_index(#[case] params: VectorIndexParams) {
     let before_prewarm = dataset.session().cache_diagnostics();
 
     // Reset IO stats after index creation.
-    dataset.object_store.as_ref().io_stats_incremental();
+    dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
 
-    // Concurrent prewarms should single-flight each partition through the
-    // cache loader and leave a complete warm cache for both callers.
-    let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        tokio::join!(
-            dataset.prewarm_index(INDEX_NAME),
-            dataset.prewarm_index(INDEX_NAME)
-        )
-    })
+    // Concurrent requests must leave a complete warm cache for both callers.
+    let (first, second) = Box::pin(tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        async { tokio::join!(warm(), warm()) },
+    ))
     .await
     .expect("concurrent prewarms deadlocked");
     first.unwrap();
     second.unwrap();
-    let stats = dataset.object_store.as_ref().io_stats_incremental();
+    let stats = dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
     assert!(
         stats.read_iops > 0,
         "prewarm should have read from disk, but read_iops was 0"
@@ -8656,7 +9520,11 @@ async fn test_prewarm_vector_index(#[case] params: VectorIndexParams) {
         .try_into_batch()
         .await
         .unwrap();
-    let stats = dataset.object_store.as_ref().io_stats_incremental();
+    let stats = dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
     assert_io_eq!(
         stats,
         read_iops,
@@ -8674,10 +9542,201 @@ async fn test_prewarm_vector_index(#[case] params: VectorIndexParams) {
         after_prewarm.index.activity.warm.loads_succeeded
     );
 
-    // Second prewarm should not need IO (already cached).
-    dataset.prewarm_index(INDEX_NAME).await.unwrap();
-    let stats = dataset.object_store.as_ref().io_stats_incremental();
-    assert_io_eq!(stats, read_iops, 0, "second prewarm should not perform IO");
+    warm().await.unwrap();
+    let after_second_warm = dataset.session().cache_diagnostics();
+    assert_eq!(
+        after_query.index.activity.warm.loads_succeeded,
+        after_second_warm.index.activity.warm.loads_succeeded,
+        "prewarm need not reload resident partitions"
+    );
+    if !scoped {
+        let stats = dataset
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_incremental();
+        assert_io_eq!(stats, read_iops, 0, "second prewarm should not perform IO");
+    }
+}
+
+#[rstest]
+#[case::ivf_pq(VectorIndexParams::with_ivf_pq_params(
+    DistanceType::L2,
+    IvfBuildParams { max_iters: 4, sample_rate: LIGHTWEIGHT_IVF_SAMPLE_RATE, ..IvfBuildParams::new(4) },
+    PQBuildParams { max_iters: 4, ..PQBuildParams::new(16, 4) },
+))]
+#[case::ivf_rq(VectorIndexParams::with_ivf_rq_params(
+    DistanceType::L2,
+    IvfBuildParams { max_iters: 4, sample_rate: LIGHTWEIGHT_IVF_SAMPLE_RATE, ..IvfBuildParams::new(4) },
+    RQBuildParams::with_rotation_type(5, RQRotationType::Fast),
+))]
+#[tokio::test]
+async fn test_prewarm_selected_vector_partitions(#[case] params: VectorIndexParams) {
+    const INDEX_NAME: &str = "selected_partitions";
+    let dir = TempStrDir::default();
+    let (schema, batches) = make_two_fragment_batches();
+    let vectors = batches[0]["vector"].as_fixed_size_list().clone();
+    let mut dataset = write_dataset_from_batches(dir.as_str(), schema, batches).await;
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some(INDEX_NAME.to_owned()),
+            &params,
+            false,
+        )
+        .await
+        .unwrap();
+    let dataset = native_resident_tests::open_with_session(
+        dir.as_str(),
+        Session::default().with_rabit_scan_factory(Arc::new(
+            native_scan_tests::NativeScanFactory::Whole(RabitCacheLayout::Planes),
+        )),
+    )
+    .await;
+    let metadata = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
+    let index = dataset
+        .open_vector_index("vector", &metadata[0].uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert_eq!(index.total_partitions(), 4);
+    let store = dataset.object_store(None).await.unwrap();
+    store.io_stats_incremental();
+    let before = dataset.session().cache_diagnostics();
+
+    index.prewarm_partitions(&[]).await.unwrap();
+    let error = index.prewarm_partitions(&[0, 4]).await.unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }));
+    assert!(error.to_string().contains("partition_id=4"));
+    assert_eq!(store.io_stats_incremental().read_iops, 0);
+    assert_eq!(
+        dataset
+            .session()
+            .cache_diagnostics()
+            .index
+            .activity
+            .warm
+            .loads_succeeded,
+        before.index.activity.warm.loads_succeeded
+    );
+
+    index.prewarm_partitions(&[2, 0, 2]).await.unwrap();
+    assert!(store.io_stats_incremental().read_iops > 0);
+    let after = dataset.session().cache_diagnostics();
+    assert!(after.index.activity.warm.loads_succeeded > before.index.activity.warm.loads_succeeded);
+    for partition_id in 0..4 {
+        let selected = matches!(partition_id, 0 | 2);
+        if let Some(native) = index
+            .as_any()
+            .downcast_ref::<super::IVFIndex<FlatIndex, RabitQuantizer>>()
+        {
+            assert!(native.uses_rabit_plane_cache());
+            for plane in [0, 1] {
+                let cached = native
+                    .raw_cache
+                    .get_with_key(&native.storage.plane_key(partition_id, plane))
+                    .await
+                    .is_some();
+                assert_eq!(cached, selected, "partition {partition_id} plane {plane}");
+            }
+        } else {
+            let pq = index
+                .as_any()
+                .downcast_ref::<super::IVFIndex<FlatIndex, ProductQuantizer>>()
+                .unwrap();
+            let cached = pq
+                .index_cache
+                .get_with_key(&IVFPartitionKey::<FlatIndex, ProductQuantizer>::new(
+                    partition_id,
+                ))
+                .await
+                .is_some();
+            assert_eq!(cached, selected, "partition {partition_id}");
+        }
+    }
+    index.prewarm_partitions(&[0, 2]).await.unwrap();
+    assert_eq!(store.io_stats_incremental().read_iops, 0);
+    assert_eq!(
+        dataset
+            .session()
+            .cache_diagnostics()
+            .index
+            .activity
+            .warm
+            .loads_succeeded,
+        after.index.activity.warm.loads_succeeded
+    );
+
+    let mut query = Query {
+        column: "vector".to_owned(),
+        key: vectors.value(0),
+        k: 10,
+        lower_bound: None,
+        upper_bound: None,
+        minimum_nprobes: 4,
+        maximum_nprobes: Some(4),
+        search_effort: 0.5,
+        ef: None,
+        refine_factor: None,
+        metric_type: Some(DistanceType::L2),
+        use_index: true,
+        query_parallelism: DEFAULT_QUERY_PARALLELISM,
+        dist_q_c: f32::NAN,
+        approx_mode: ApproxMode::Accurate,
+        rq_graph_scoring: Default::default(),
+        segment_ef: Default::default(),
+    };
+    let (partitions, centroid_distances) = index.find_partitions(&query).unwrap();
+    let before_query = dataset.session().cache_diagnostics();
+    for partition_id in [0, 2] {
+        let position = partitions
+            .values()
+            .iter()
+            .position(|&id| id as usize == partition_id)
+            .unwrap();
+        query.dist_q_c = centroid_distances.value(position);
+        let results = index
+            .search_in_partition(
+                partition_id,
+                &query,
+                Arc::new(NoFilter),
+                &NoOpMetricsCollector,
+            )
+            .await
+            .unwrap();
+        assert!(results.num_rows() > 0);
+    }
+    assert_eq!(store.io_stats_incremental().read_iops, 0);
+    let after_query = dataset.session().cache_diagnostics();
+    assert!(after_query.index.activity.hits > before_query.index.activity.hits);
+    assert_eq!(
+        after_query.index.activity.warm.loads_succeeded,
+        before_query.index.activity.warm.loads_succeeded
+    );
+
+    let mut hits = 0;
+    for row in 0..8 {
+        let query = vectors.value(row);
+        let truth = ground_truth(&dataset, "vector", query.as_ref(), 10, DistanceType::L2).await;
+        let results = dataset
+            .scan()
+            .nearest("vector", query.as_primitive::<Float32Type>(), 10)
+            .unwrap()
+            .nprobes(4)
+            .project(&["_rowid"])
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        hits += results["_rowid"]
+            .as_primitive::<UInt64Type>()
+            .values()
+            .iter()
+            .filter(|id| truth.contains(id))
+            .count();
+    }
+    let recall_at_10 = hits as f64 / 80.0;
+    assert!(recall_at_10 >= 0.5, "recall@10={recall_at_10}");
 }
 
 /// Index-cache backend that can drop partition entries on demand.
@@ -8884,6 +9943,23 @@ impl lance_core::cache::CacheBackend for PartitionBypassCacheBackend {
         ),
         <PartitionEntry<HNSW, RabitQuantizer> as CacheCodecImpl>::TYPE_ID
     )]
+#[case::ivf_hnsw_pq(
+        VectorIndexParams::with_ivf_hnsw_pq_params(
+            DistanceType::L2,
+            IvfBuildParams::new(4),
+            HnswBuildParams::default(),
+            PQBuildParams::default(),
+        ),
+        <PartitionEntry<HNSW, ProductQuantizer> as CacheCodecImpl>::TYPE_ID
+    )]
+#[case::ivf_hnsw_flat(
+        VectorIndexParams::ivf_hnsw(
+            DistanceType::L2,
+            IvfBuildParams::new(4),
+            HnswBuildParams::default(),
+        ),
+        <PartitionEntry<HNSW, FlatQuantizer> as CacheCodecImpl>::TYPE_ID
+    )]
 #[tokio::test]
 async fn test_prewarm_and_query_with_serializing_backend(
     #[case] params: VectorIndexParams,
@@ -8941,8 +10017,8 @@ async fn test_prewarm_and_query_with_serializing_backend(
     );
     let query_key = QueryIndexListingKey(DerivedIndexListingKey {
         version: dataset.manifest.version,
-        store_identity: &dataset.object_store.store_prefix,
-        e_tag: dataset.manifest_location.e_tag.as_deref(),
+        store_identity: &dataset.table_state.object_store.store_prefix,
+        e_tag: dataset.table_state.manifest_location.e_tag.as_deref(),
     });
     assert!(
         dataset.index_cache.get_with_key(&query_key).await.is_some(),
@@ -9023,7 +10099,11 @@ async fn test_prewarm_and_query_with_serializing_backend(
         "serialized IVF query recall is below threshold: {recall}"
     );
 
-    dataset.object_store.as_ref().io_stats_incremental();
+    dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
     dataset
         .scan()
         .nearest("vector", &q, 10)
@@ -9035,7 +10115,11 @@ async fn test_prewarm_and_query_with_serializing_backend(
         .try_into_batch()
         .await
         .unwrap();
-    let stats = dataset.object_store.as_ref().io_stats_incremental();
+    let stats = dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
     assert_io_eq!(
         stats,
         read_iops,
@@ -9104,6 +10188,14 @@ async fn test_shallow_clone_ivf_rq_uses_resolved_index_directory() {
         .await
         .unwrap();
 
+    assert_eq!(
+        cloned
+            .vector_index_types("vector", &[index_meta.uuid])
+            .await
+            .unwrap(),
+        [IndexType::IvfRq]
+    );
+
     let results = cloned
         .scan()
         .nearest("vector", &query, 20)
@@ -9123,6 +10215,184 @@ async fn test_shallow_clone_ivf_rq_uses_resolved_index_directory() {
     assert_ge!(recall, 0.5);
 }
 
+/// Searches that plan their partition reads with WaRP return what loading
+/// each partition on its own returns, from fewer reads, and cache the
+/// partitions they load. The build may train fewer partitions than asked
+/// for so few rows; every search probes all of them.
+///
+/// IVF_PQ uses four-dimensional sub-vectors to limit quantization error
+/// across random training initializations before exact reranking.
+#[rstest]
+#[case::ivf_pq(VectorIndexParams::ivf_pq(16, 8, 8, DistanceType::L2, 2))]
+#[case::ivf_sq(VectorIndexParams::with_ivf_sq_params(
+    DistanceType::L2,
+    IvfBuildParams::new(16),
+    SQBuildParams::default(),
+))]
+#[case::ivf_flat(VectorIndexParams::ivf_flat(16, DistanceType::L2))]
+#[tokio::test]
+async fn test_request_planner_preloads_partitions(
+    #[case] params: VectorIndexParams,
+    #[values(false, true)] filtered: bool,
+) {
+    struct IoMetrics(lance_io::scheduler::IoStats);
+    impl lance_index::metrics::MetricsCollector for IoMetrics {
+        fn record_parts_loaded(&self, _: usize) {}
+        fn record_index_loads(&self, _: usize) {}
+        fn record_comparisons(&self, _: usize) {}
+        fn io_stats(&self) -> Option<lance_io::scheduler::IoStats> {
+            Some(self.0.clone())
+        }
+    }
+    const NUM_PARTITIONS: usize = 16;
+    const K: usize = 10;
+    let dir = TempStrDir::default();
+    let mut dataset = gen_batch()
+        .col("id", array::step::<arrow::datatypes::Int64Type>())
+        .col(
+            "vector",
+            array::rand_vec::<Float32Type>(Dimension::from(32)),
+        )
+        .into_dataset(
+            dir.as_str(),
+            FragmentCount::from(3),
+            FragmentRowCount::from(1000),
+        )
+        .await
+        .unwrap();
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("idx".to_owned()),
+            &params,
+            true,
+        )
+        .await
+        .unwrap();
+    let planned_session = || {
+        crate::session::Session::default()
+            .with_ivf_request_planner(Some(crate::session::RequestPlannerConfig::default()))
+    };
+    let query_vector = Float32Array::from_iter_values((0..32).map(|i| (i % 7) as f32 / 7.0));
+
+    // The full query pipeline returns the same rows and distances.
+    let search = |dataset: Dataset, use_index: bool| {
+        let query_vector = query_vector.clone();
+        async move {
+            let mut scan = dataset.scan();
+            scan.nearest("vector", &query_vector, K)
+                .unwrap()
+                .minimum_nprobes(NUM_PARTITIONS)
+                .use_index(use_index)
+                .refine(5)
+                .with_row_id()
+                .project(&["id"])
+                .unwrap();
+            if filtered {
+                scan.prefilter(true).filter("id % 3 = 0").unwrap();
+            }
+            scan.try_into_batch().await.unwrap()
+        }
+    };
+    let expected = search(dataset.clone(), true).await;
+    let planned = search(
+        native_resident_tests::open_with_session(dir.as_str(), planned_session()).await,
+        true,
+    )
+    .await;
+    assert_eq!(expected.num_rows(), K);
+    assert_eq!(planned, expected);
+    let row_ids = |batch: &RecordBatch| -> HashSet<u64> {
+        batch[ROW_ID]
+            .as_primitive::<UInt64Type>()
+            .values()
+            .iter()
+            .copied()
+            .collect()
+    };
+    let exact = row_ids(&search(dataset.clone(), false).await);
+    let recall = row_ids(&planned).intersection(&exact).count() as f32 / K as f32;
+    assert_ge!(recall, 0.5);
+
+    // Searching every partition of a freshly opened index reads each one
+    // with its own request unless the reads are planned.
+    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let search_partitions = |session: crate::session::Session| {
+        let query_vector = query_vector.clone();
+        let uri = dir.as_str().to_owned();
+        async move {
+            let dataset = native_resident_tests::open_with_session(&uri, session).await;
+            let index = dataset
+                .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
+                .await
+                .unwrap();
+            let query = Query {
+                column: "vector".to_string(),
+                key: Arc::new(query_vector),
+                k: K,
+                lower_bound: None,
+                upper_bound: None,
+                minimum_nprobes: NUM_PARTITIONS,
+                maximum_nprobes: Some(NUM_PARTITIONS),
+                search_effort: 0.5,
+                ef: None,
+                segment_ef: Default::default(),
+                refine_factor: None,
+                metric_type: Some(DistanceType::L2),
+                use_index: true,
+                query_parallelism: DEFAULT_QUERY_PARALLELISM,
+                dist_q_c: 0.0,
+                approx_mode: Default::default(),
+                rq_graph_scoring: Default::default(),
+            };
+            let (partitions, q_c_dists) = index.find_partitions(&query).unwrap();
+            let num_partitions = partitions.len();
+            let (partitions, q_c_dists) = (Arc::new(partitions), Arc::new(q_c_dists));
+            let mut runs = Vec::new();
+            for _ in 0..2 {
+                let io_stats = lance_io::scheduler::IoStats::new();
+                let results = index
+                    .clone()
+                    .search_partitions(
+                        query.clone(),
+                        partitions.clone(),
+                        q_c_dists.clone(),
+                        0,
+                        num_partitions,
+                        Arc::new(NoFilter),
+                        None,
+                        Arc::new(IoMetrics(io_stats.clone())),
+                    )
+                    .await
+                    .unwrap()
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap();
+                runs.push((results, io_stats.snapshot()));
+            }
+            (num_partitions, runs)
+        }
+    };
+    let (num_partitions, baseline) = search_partitions(crate::session::Session::default()).await;
+    let (_, planned) = search_partitions(planned_session()).await;
+    assert_ge!(num_partitions, NUM_PARTITIONS / 2);
+    for ((baseline_results, _), (planned_results, _)) in baseline.iter().zip(&planned) {
+        assert_eq!(planned_results, baseline_results);
+    }
+    let (baseline_cold, planned_cold) = (&baseline[0].1, &planned[0].1);
+    assert_ge!(baseline_cold.iops, num_partitions as u64);
+    assert_lt!(
+        planned_cold.iops * 4,
+        baseline_cold.iops,
+        "planned {planned_cold:?}, per partition {baseline_cold:?}"
+    );
+    // The planned search cached every partition it loaded.
+    assert_eq!(planned[1].1.iops, 0, "{:?}", planned[1].1);
+}
+
+mod empty_prefilter_tests;
+mod native_fast_cache_tests;
 mod native_prewarm_tests;
 mod native_resident_tests;
 mod native_scan_tests;

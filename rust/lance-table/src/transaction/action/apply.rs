@@ -25,8 +25,10 @@
 
 use super::{CompositeOperation, FieldId, FieldRef, Ref};
 use crate::feature_flags::{
-    FLAG_MANAGED_BLOBS, apply_index_object_metadata_flag, inherit_sticky_feature_flags,
-    managed_blobs_enabled, validate_auto_cleanup_config,
+    FLAG_MANAGED_BLOBS, ZONE_WRITE_SEEDS_CONFIG_PREFIX, apply_index_object_metadata_flag,
+    apply_zone_write_seeds_version_config, inherit_sticky_feature_flags, managed_blobs_enabled,
+    settings_with_prefix, validate_auto_cleanup_config, validate_written_auto_cleanup_interval,
+    validate_zone_write_seeds_config,
 };
 use crate::format::overlay::staleness::field_affects_index;
 use crate::format::{
@@ -41,12 +43,12 @@ use crate::system_index::mem_wal::{
     CompactedSsTable, MEM_WAL_INDEX_NAME, update_mem_wal_index_compacted_sstables,
 };
 use crate::transaction::manifest_build::{apply_range_segments, check_blob_nesting};
-use crate::transaction::validate::schema_fragments_valid;
+use crate::transaction::validate::{check_field_decoding_unchanged, schema_fragments_valid};
 use crate::transaction::{FragReuseUpdate, LogicalIndexSegments, ReadVersionState, Transaction};
 use lance_core::datatypes::{Field, Schema};
 use lance_core::{Error, Result, is_system_column};
 use roaring::RoaringTreemap;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -82,7 +84,7 @@ impl Transaction {
         // `build_manifest_with_read_version`: `migrate_to_stable_row_ids`
         // activates the flag with an `Operation::Merge`, so an action set
         // never carries that watermark.
-        if config.use_stable_row_ids && !current_manifest.uses_stable_row_ids() {
+        if config.use_stable_row_ids() && !current_manifest.uses_stable_row_ids() {
             return Err(Error::not_supported_source(
                 "This dataset was not created with the stable row ids feature.  Please run \
                  `migrate_to_stable_row_ids` before attempting to use stable row ids"
@@ -194,6 +196,11 @@ pub(super) struct ApplyState<'a> {
     /// to be written back over the assembled manifest.
     config: HashMap<String, String>,
     table_metadata: HashMap<String, String>,
+    auto_cleanup_interval_written: bool,
+    /// Whether an action in this operation wrote or deleted
+    /// [`ZONE_WRITE_SEEDS_VERSION_KEY`](crate::feature_flags::ZONE_WRITE_SEEDS_VERSION_KEY).
+    /// An inherited value, even `"1"`, is not an opt-in.
+    zone_write_seeds_version_written: bool,
 
     /// The highest id handed out so far in each space, by the version being
     /// committed on top of or by this operation. Kept as marks rather than
@@ -235,6 +242,10 @@ pub(super) struct ApplyState<'a> {
     /// by fragment and field, so a re-encode can be checked to re-bind what it
     /// tombstoned.
     tombstoned_fields: HashMap<(u64, i32), TombstonedField>,
+
+    /// Whether a [`ConfigUpdate`](super::ConfigUpdate) changed field metadata,
+    /// the only way an operation can change how a committed field decodes.
+    updates_field_metadata: bool,
 
     /// Committed fragments whose values a data-changing action changed in
     /// place, which on a stable row id table leaves their row versions stale,
@@ -302,6 +313,8 @@ impl<'a> ApplyState<'a> {
             existing_base_paths: manifest.base_paths.clone(),
             config: manifest.config.clone(),
             table_metadata: manifest.table_metadata.clone(),
+            auto_cleanup_interval_written: false,
+            zone_write_seeds_version_written: false,
             fragment_high_water: manifest.max_fragment_id(),
             field_high_water: manifest.max_field_id(),
             base_high_water: max_base_id(manifest),
@@ -314,6 +327,7 @@ impl<'a> ApplyState<'a> {
             reserved_row_ids: 0,
             touched_index_names: BTreeSet::new(),
             tombstoned_fields: HashMap::new(),
+            updates_field_metadata: false,
             value_changed_fragments: BTreeSet::new(),
             restamped_fragments: BTreeSet::new(),
             removed_fragments: HashMap::new(),
@@ -357,6 +371,9 @@ impl<'a> ApplyState<'a> {
             field_high_water,
             config: dataset_config,
             table_metadata,
+            auto_cleanup_interval_written,
+            zone_write_seeds_version_written,
+            updates_field_metadata,
             ..
         } = self;
 
@@ -387,6 +404,15 @@ impl<'a> ApplyState<'a> {
             )?;
         }
 
+        // Compared before assembly, which may promote a blob to v2 on its own,
+        // and raised after the blob nesting check, which has the more specific
+        // error. Against the current manifest, so a field that was empty when
+        // the edit began but that a concurrent append filled is still covered.
+        let decoding_check = if updates_field_metadata {
+            check_field_decoding_unchanged(&current_manifest.schema, &schema)
+        } else {
+            Ok(())
+        };
         let mut manifest = transaction.assemble_manifest(
             Some(current_manifest),
             schema,
@@ -400,6 +426,7 @@ impl<'a> ApplyState<'a> {
         )?;
         // After assembly, which may promote a blob to v2.
         check_blob_nesting(&manifest, Some(current_manifest))?;
+        decoding_check?;
         // Checked on the final schema because several actions shape the key: a
         // ConfigUpdate declares it, an AlterField can loosen a key column's
         // nullability. A table whose key was invalid before this check existed
@@ -421,17 +448,24 @@ impl<'a> ApplyState<'a> {
         manifest.table_metadata = table_metadata;
         // Only a change is validated: settings inherited as they were, even
         // invalid ones, must not block an unrelated commit.
-        if auto_cleanup_settings(&current_manifest.config)
-            != auto_cleanup_settings(&manifest.config)
+        if settings_with_prefix(&current_manifest.config, AUTO_CLEANUP_CONFIG_PREFIX)
+            != settings_with_prefix(&manifest.config, AUTO_CLEANUP_CONFIG_PREFIX)
         {
             validate_auto_cleanup_config(&manifest)?;
         }
+        if settings_with_prefix(&current_manifest.config, ZONE_WRITE_SEEDS_CONFIG_PREFIX)
+            != settings_with_prefix(&manifest.config, ZONE_WRITE_SEEDS_CONFIG_PREFIX)
+        {
+            validate_zone_write_seeds_config(&manifest)?;
+        }
+        validate_written_auto_cleanup_interval(&manifest, auto_cleanup_interval_written)?;
         // Both read the final schema and config, so they come after those land.
         apply_range_segments(&mut manifest, Some(current_manifest))?;
         if managed_blobs_enabled(&manifest.schema)? {
             manifest.reader_feature_flags |= FLAG_MANAGED_BLOBS;
             manifest.writer_feature_flags |= FLAG_MANAGED_BLOBS;
         }
+        apply_zone_write_seeds_version_config(&mut manifest, zone_write_seeds_version_written)?;
 
         // The assembly derives the marks from what the manifest still holds,
         // which misses ids this operation reserved or minted and then
@@ -454,7 +488,8 @@ impl<'a> ApplyState<'a> {
             *current = (*current).max(field_high_water);
         }
 
-        manifest.transaction_file = Some(transaction_file_path.to_string());
+        manifest.transaction_file =
+            (!transaction_file_path.is_empty()).then(|| transaction_file_path.to_string());
         if let Some(next_row_id) = next_row_id {
             manifest.next_row_id = next_row_id;
         }
@@ -571,7 +606,7 @@ impl<'a> ApplyState<'a> {
     /// Row lineage the caller read ahead of time for fragments whose lineage
     /// lives in a data file, which applying cannot read itself.
     pub(super) fn spilled_row_lineage(&self) -> &'a SpilledRowLineage {
-        &self.build_config.spilled_row_lineage
+        self.build_config.spilled_row_lineage()
     }
 
     pub(super) fn schema(&self) -> &Schema {
@@ -580,6 +615,13 @@ impl<'a> ApplyState<'a> {
 
     pub(super) fn schema_mut(&mut self) -> &mut Schema {
         &mut self.schema
+    }
+
+    /// Record that a [`ConfigUpdate`](super::ConfigUpdate) changed field
+    /// metadata, so the commit checks that no committed field decodes
+    /// differently.
+    pub(super) fn note_field_metadata_update(&mut self) {
+        self.updates_field_metadata = true;
     }
 
     /// Check that a field may take `name` under `parent_id` (or at the top
@@ -628,6 +670,16 @@ impl<'a> ApplyState<'a> {
 
     pub(super) fn config_mut(&mut self) -> &mut HashMap<String, String> {
         &mut self.config
+    }
+
+    pub(super) fn mark_auto_cleanup_interval_written(&mut self) {
+        self.auto_cleanup_interval_written = true;
+    }
+
+    /// Record that this operation itself writes or deletes the zone write seed
+    /// version key, as opposed to inheriting it from the current manifest.
+    pub(super) fn mark_zone_write_seeds_version_written(&mut self) {
+        self.zone_write_seeds_version_written = true;
     }
 
     pub(super) fn table_metadata_mut(&mut self) -> &mut HashMap<String, String> {
@@ -1406,13 +1458,7 @@ fn check_schema(schema: &Schema) -> Result<()> {
     schema.validate()
 }
 
-fn auto_cleanup_settings(config: &HashMap<String, String>) -> BTreeMap<&str, &str> {
-    config
-        .iter()
-        .filter(|(key, _)| key.starts_with("lance.auto_cleanup."))
-        .map(|(key, value)| (key.as_str(), value.as_str()))
-        .collect()
-}
+const AUTO_CLEANUP_CONFIG_PREFIX: &str = "lance.auto_cleanup.";
 
 /// Refuse an index action naming the fragment reuse history. The history is
 /// not an index on the action path -- its own actions append to and trim it,

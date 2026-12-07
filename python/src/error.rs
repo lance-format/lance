@@ -52,6 +52,17 @@ fn commit_conflict_error(py: Python<'_>, err: &LanceError, retryable: bool) -> P
     }
 }
 
+pub(crate) fn io_or_commit_conflict(err: LanceError) -> PyErr {
+    match err.find_root() {
+        root @ (LanceError::RetryableCommitConflict { .. }
+        | LanceError::CommitConflict { .. }
+        | LanceError::IncompatibleTransaction { .. }) => {
+            Python::attach(|py| commit_conflict_error(py, root, commit_conflict_retryable(root)))
+        }
+        _ => PyIOError::new_err(err.to_string()),
+    }
+}
+
 /// Try to convert a NamespaceError to the corresponding Python exception.
 /// Returns the appropriate Python exception from lance_namespace.errors module.
 fn namespace_error_to_pyerr(py: Python<'_>, ns_err: &NamespaceError) -> PyErr {
@@ -166,17 +177,6 @@ impl<T> PythonErrorExt<T> for std::result::Result<T, LanceError> {
     }
 
     fn io_or_commit_conflict_error(self) -> PyResult<T> {
-        let Err(err) = &self else {
-            return Ok(self.unwrap());
-        };
-        match err.find_root() {
-            root @ (LanceError::RetryableCommitConflict { .. }
-            | LanceError::CommitConflict { .. }
-            | LanceError::IncompatibleTransaction { .. }) => {
-                let retryable = commit_conflict_retryable(root);
-                Python::attach(|py| Err(commit_conflict_error(py, root, retryable)))
-            }
-            _ => Err(PyIOError::new_err(err.to_string())),
-        }
+        self.map_err(io_or_commit_conflict)
     }
 }

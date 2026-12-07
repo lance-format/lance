@@ -124,6 +124,30 @@ impl BatchRefineExec {
         })
     }
 
+    /// The query this node refines against: the caller's `k`, refine factor and
+    /// exact-distance bounds, not the widened candidate query of its input.
+    pub fn query(&self) -> &Query {
+        &self.query
+    }
+
+    /// Rebuild this node with a different per-query `k`.
+    ///
+    /// Only the refined cut moves: a caller widening the result past
+    /// `k * refine_factor` must also widen the input's candidate count, or the
+    /// refine has no more candidates to keep.
+    pub fn with_k(&self, k: usize) -> Result<Self> {
+        let mut query = self.query.clone();
+        query.k = k;
+        let mut node = Self::try_new(
+            self.dataset.clone(),
+            self.input.clone(),
+            query,
+            self.query_count,
+        )?;
+        node.rows_per_take = self.rows_per_take;
+        Ok(node)
+    }
+
     async fn refine(
         self: Arc<Self>,
         mut input: SendableRecordBatchStream,
@@ -505,6 +529,7 @@ mod tests {
             dist_q_c: 0.0,
             approx_mode: Default::default(),
             rq_graph_scoring: Default::default(),
+            segment_ef: Default::default(),
         };
         let input = if scenario == "empty" {
             candidates.slice(0, 0)
@@ -575,5 +600,43 @@ mod tests {
                 candidates.div_ceil(rows_per_take)
             }
         );
+    }
+
+    #[tokio::test]
+    async fn test_batch_refine_with_k() {
+        let data = gen_batch()
+            .col("vec", array::rand_vec::<Float32Type>(Dimension::from(1)))
+            .into_reader_rows(RowCount::from(1), BatchCount::from(1));
+        let dataset = Arc::new(Dataset::write(data, "memory://", None).await.unwrap());
+        let input = Arc::new(TestingExec::new(vec![
+            record_batch!((QUERY_INDEX_COL, Int32, [0]), (ROW_ID, UInt64, [0])).unwrap(),
+        ]));
+        let query = Query {
+            column: "vec".to_string(),
+            key: Arc::new(Float32Array::from(vec![0.0])),
+            k: 1,
+            lower_bound: None,
+            upper_bound: None,
+            minimum_nprobes: 1,
+            maximum_nprobes: Some(1),
+            search_effort: 0.5,
+            ef: None,
+            refine_factor: Some(3),
+            metric_type: Some(DistanceType::L2),
+            use_index: true,
+            query_parallelism: 1,
+            dist_q_c: 0.0,
+            approx_mode: Default::default(),
+            rq_graph_scoring: Default::default(),
+            segment_ef: Default::default(),
+        };
+        let mut node = BatchRefineExec::try_new(dataset, input, query, 1).unwrap();
+        node.rows_per_take = 1;
+
+        let widened = node.with_k(2).unwrap();
+        assert_eq!(widened.query().k, 2);
+        assert_eq!(widened.query().refine_factor, Some(3));
+        assert_eq!(widened.rows_per_take, 1);
+        assert!(node.with_k(0).is_err());
     }
 }

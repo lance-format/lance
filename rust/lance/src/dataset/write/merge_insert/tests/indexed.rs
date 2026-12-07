@@ -3,6 +3,230 @@
 
 use super::*;
 use async_trait::async_trait;
+use datafusion::execution::memory_pool::PeakRecordingPool;
+use lance_datafusion::exec::{
+    ExecutionMetricValue, new_session_context, new_session_context_with_memory_tracking,
+};
+
+#[tokio::test]
+async fn test_indexed_merge_insert_spills_wide_source() {
+    const POOL_BYTES: u64 = 512 * 1024;
+    const ROWS_PER_BATCH: u64 = 64;
+    const BATCHES: u32 = 16;
+    const ROWS: u64 = ROWS_PER_BATCH * BATCHES as u64;
+    const UPDATES: u64 = 768;
+    const INSERTS: u64 = ROWS - UPDATES;
+
+    // The vector payload alone is twice the pool. Reverse source keys exercise
+    // merging sorted spill files, with inserts before updates in join order.
+    let data = |keys, value, updated| {
+        lance_datagen::gen_batch()
+            .col("id", keys)
+            .col(
+                "payload",
+                array::cycle_vec(array::fill::<UInt32Type>(value), Dimension::from(256)),
+            )
+            .col("updated", updated)
+    };
+    let target = data(
+        array::step_custom::<UInt64Type>(INSERTS, 1),
+        0,
+        array::fill::<UInt32Type>(0),
+    )
+    .col("untouched", array::fill::<UInt32Type>(7))
+    .into_reader_rows(RowCount::from(UPDATES), BatchCount::from(1));
+    let mut dataset = Dataset::write(
+        target,
+        "memory://",
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: (UPDATES / 8) as usize,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["id"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    let mut job = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".into()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        // A one-shot source takes the indexed replay path before the probe.
+        .conflict_retries(0)
+        .try_build()
+        .unwrap();
+    job.spill_execution_options.mem_pool_size = Some(POOL_BYTES);
+    let session = new_session_context_with_memory_tracking(&job.spill_execution_options).unwrap();
+    let scope = analysis::AnalysisScope::observing_subplan_starts(job.dataset.uri());
+    job.spill_session_context = SessionContext::new_with_config_rt(
+        session
+            .copied_config()
+            // Keep fragment-sort output batches proportional to this small fixture.
+            .with_batch_size(ROWS_PER_BATCH as usize)
+            .with_extension(scope.clone()),
+        session.runtime_env(),
+    );
+    let source: Box<dyn RecordBatchReader + Send> = Box::new(
+        data(
+            array::cycle::<UInt64Type>((0..ROWS).rev().collect()),
+            1,
+            array::step_custom::<UInt32Type>(1, 1),
+        )
+        .into_reader_rows(RowCount::from(ROWS_PER_BATCH), BatchCount::from(BATCHES)),
+    );
+    let (dataset, stats) = job.execute_reader(source).await.unwrap();
+    assert_eq!(
+        (stats.num_updated_rows, stats.num_inserted_rows),
+        (UPDATES, INSERTS)
+    );
+
+    // Only the wide source and the small address-only probe have been replayed here.
+    {
+        let starts = scope.subplan_starts.as_ref().unwrap().lock().unwrap();
+        let source_sort = starts
+            .iter()
+            .find(|start| start.purpose == "indexed_source_sort")
+            .unwrap();
+        assert!(source_sort.replay_bytes_written > POOL_BYTES);
+    }
+    // The join and replay have their own spill counters. Check each SortExec directly.
+    let plans = scope.plans();
+    for (stage, minimum) in [
+        ("indexed_source_sort", 2),
+        ("indexed_join", 1),
+        ("fragment_update_sort", 1),
+    ] {
+        let plan = plans.iter().find(|plan| plan.purpose == stage).unwrap();
+        let sort = plan
+            .execution
+            .operators
+            .iter()
+            .find(|op| op.name == "SortExec")
+            .unwrap();
+        let spills: usize = sort
+            .metrics
+            .iter()
+            .filter_map(|metric| match (&*metric.name, &metric.value) {
+                ("spill_count", ExecutionMetricValue::Count(count)) => Some(*count),
+                _ => None,
+            })
+            .sum();
+        assert!(
+            spills >= minimum,
+            "{stage} spilled {spills} files, expected at least {minimum}"
+        );
+    }
+    let pool = session.runtime_env().memory_pool.clone();
+    let peak = PeakRecordingPool::from_pool(pool.as_ref())
+        .unwrap()
+        .max_reserved();
+    assert!(
+        (1..=POOL_BYTES as usize).contains(&peak),
+        "reserved {peak} bytes in a {POOL_BYTES}-byte pool; operator memory peaks: {:?}",
+        plans
+            .iter()
+            .flat_map(|plan| plan.execution.operators.iter().flat_map(|op| {
+                op.metrics
+                    .iter()
+                    .filter_map(move |metric| match metric.value {
+                        ExecutionMetricValue::PeakMemoryBytes(bytes) => Some((&op.name, bytes)),
+                        _ => None,
+                    })
+            }))
+            .collect::<Vec<_>>()
+    );
+
+    let batch = dataset
+        .scan()
+        .with_row_id()
+        .project(&["id", "updated", "untouched"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let ids = batch["id"].as_primitive::<UInt64Type>();
+    let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>();
+    let updated = batch["updated"].as_primitive::<UInt32Type>();
+    let untouched = batch["untouched"].as_primitive::<UInt32Type>();
+    assert_eq!(
+        (ids.null_count(), row_ids.null_count(), updated.null_count()),
+        (0, 0, 0)
+    );
+    let mut distinct_ids = row_ids.values().to_vec();
+    distinct_ids.sort_unstable();
+    distinct_ids.dedup();
+    assert_eq!(distinct_ids.len(), ROWS as usize);
+    let mut keys = ids.values().to_vec();
+    keys.sort_unstable();
+    assert_eq!(keys, (0..ROWS).collect::<Vec<_>>());
+    for (i, &id) in ids.values().iter().enumerate() {
+        assert_eq!(u64::from(updated.value(i)), ROWS - id);
+        if id >= INSERTS {
+            assert_eq!(row_ids.value(i), id - INSERTS);
+            assert!(!untouched.is_null(i));
+            assert_eq!(untouched.value(i), 7);
+        } else {
+            assert!(row_ids.value(i) >= UPDATES);
+            assert!(untouched.is_null(i));
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_indexed_merge_insert_updates_row_above_rechunk_target() {
+    // Omit "untouched" from the update so the payload goes through the fragment sort.
+    let target = record_batch!(
+        ("id", UInt32, [1]),
+        ("payload", Utf8, ["old"]),
+        ("untouched", UInt32, [7])
+    )
+    .unwrap();
+    let schema = target.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(target)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["id"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    let mut job = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".into()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .try_build()
+        .unwrap();
+    job.spill_execution_options.mem_pool_size = Some(512 * 1024);
+    job.spill_session_context = new_session_context(&job.spill_execution_options);
+    let budget = MergeInsertBudget::new(&job.spill_execution_options);
+    let payload = "x".repeat(budget.batch_bytes + 1);
+    let source = record_batch!(("id", UInt32, [1]), ("payload", Utf8, [payload.as_str()])).unwrap();
+
+    let (dataset, stats) = job.execute_batches(vec![source]).await.unwrap();
+    assert_eq!(stats.num_updated_rows, 1);
+    let batch = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(batch.num_rows(), 1);
+    assert_eq!(batch["payload"].as_string::<i32>().value(0), payload);
+    assert_eq!(batch["untouched"].as_primitive::<UInt32Type>().value(0), 7);
+}
 
 #[tokio::test]
 async fn test_indexed_merge_insert() {
@@ -1391,6 +1615,308 @@ async fn test_merge_insert_use_index() {
     assert_eq!(updated_count, 3);
 }
 
+/// A LABEL_LIST index answers list membership, not equality on the whole list,
+/// so a merge keyed on the list column must join without probing it.
+#[tokio::test]
+async fn test_merge_insert_on_label_list_indexed_key() {
+    let tags = |rows: &[&[&str]]| {
+        let mut builder = ListBuilder::new(StringBuilder::new());
+        for row in rows {
+            for tag in *row {
+                builder.values().append_value(tag);
+            }
+            builder.append(true);
+        }
+        Arc::new(builder.finish()) as ArrayRef
+    };
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(
+            "tags",
+            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+            true,
+        ),
+        Field::new("value", DataType::Int32, false),
+    ]));
+    let target = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            tags(&[&["a"], &["a", "b"], &["c"]]),
+            Arc::new(Int32Array::from(vec![1, 2, 3])),
+        ],
+    )
+    .unwrap();
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(target)], schema.clone()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["tags"],
+        IndexType::LabelList,
+        None,
+        &ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::LabelList),
+        false,
+    )
+    .await
+    .unwrap();
+
+    let source = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            tags(&[&["a", "b"], &["d"]]),
+            Arc::new(Int32Array::from(vec![20, 40])),
+        ],
+    )
+    .unwrap();
+    let (ds, stats) = MergeInsertBuilder::try_new(Arc::new(ds), vec!["tags".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .try_build()
+        .unwrap()
+        .execute_reader(Box::new(RecordBatchIterator::new(
+            vec![Ok(source)],
+            schema.clone(),
+        )))
+        .await
+        .unwrap();
+    assert_eq!(stats.num_updated_rows, 1);
+    assert_eq!(stats.num_inserted_rows, 1);
+
+    let batch = ds
+        .scan()
+        .project(&["value"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let mut values = batch["value"].as_primitive::<Int32Type>().values().to_vec();
+    values.sort();
+    assert_eq!(values, vec![1, 3, 20, 40]);
+}
+
+/// A JSON index answers equality on the value at a path, not on the whole
+/// document, so a merge keyed on the JSON column must join without probing it.
+#[tokio::test]
+async fn test_merge_insert_on_json_indexed_key() {
+    let metadata: HashMap<String, String> = [(
+        lance_arrow::ARROW_EXT_NAME_KEY.to_string(),
+        lance_arrow::json::ARROW_JSON_EXT_NAME.to_string(),
+    )]
+    .into();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("json", DataType::Utf8, false).with_metadata(metadata),
+        Field::new("value", DataType::Int32, false),
+    ]));
+    let docs = |rows: &[(&str, i32)]| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(
+                    rows.iter().map(|(doc, _)| *doc).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int32Array::from(
+                    rows.iter().map(|(_, value)| *value).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .unwrap()
+    };
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new(
+            vec![Ok(docs(&[
+                (r#"{"p":"a"}"#, 1),
+                (r#"{"p":"b"}"#, 2),
+                (r#"{"p":"c"}"#, 3),
+            ]))],
+            schema.clone(),
+        ),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["json"],
+        IndexType::Scalar,
+        None,
+        &ScalarIndexParams::new("json".to_string()).with_params(&serde_json::json!({
+            "target_index_type": "btree",
+            "path": "p",
+        })),
+        false,
+    )
+    .await
+    .unwrap();
+
+    // One source document matches a target document; the other is new. The
+    // source is given in the stored JSONB form, which is what the join
+    // compares against the target column.
+    let source = lance_arrow::json::convert_json_columns(&docs(&[
+        (r#"{"p":"b"}"#, 20),
+        (r#"{"p":"d"}"#, 40),
+    ]))
+    .unwrap();
+    let (ds, stats) = MergeInsertBuilder::try_new(Arc::new(ds), vec!["json".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .try_build()
+        .unwrap()
+        .execute_reader(Box::new(RecordBatchIterator::new(
+            vec![Ok(source.clone())],
+            source.schema(),
+        )))
+        .await
+        .unwrap();
+    assert_eq!(stats.num_updated_rows, 1);
+    assert_eq!(stats.num_inserted_rows, 1);
+
+    let batch = ds
+        .scan()
+        .project(&["value"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let mut values = batch["value"].as_primitive::<Int32Type>().values().to_vec();
+    values.sort();
+    assert_eq!(values, vec![1, 3, 20, 40]);
+}
+
+/// Lance v0.19.2 wrote LABEL_LIST indices without index details. A merge keyed
+/// on the list column must still join on whole lists instead of probing such
+/// an index for membership.
+#[tokio::test]
+async fn test_merge_insert_on_label_list_key_index_without_details() {
+    use crate::dataset::transaction::Transaction;
+
+    let tags = |rows: &[&[&str]]| {
+        let mut builder = ListBuilder::new(StringBuilder::new());
+        for row in rows {
+            for tag in *row {
+                builder.values().append_value(tag);
+            }
+            builder.append(true);
+        }
+        Arc::new(builder.finish()) as ArrayRef
+    };
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(
+            "tags",
+            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+            true,
+        ),
+        Field::new("value", DataType::Int32, false),
+    ]));
+    let target = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            tags(&[&["a"], &["a", "b"], &["c"]]),
+            Arc::new(Int32Array::from(vec![1, 2, 3])),
+        ],
+    )
+    .unwrap();
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(target)], schema.clone()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["tags"],
+        IndexType::LabelList,
+        None,
+        &ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::LabelList),
+        false,
+    )
+    .await
+    .unwrap();
+
+    // A v0.19.2 manifest has no index details and records index version 0.
+    let old_indices = ds.load_indices().await.unwrap().as_ref().clone();
+    assert_eq!(old_indices.len(), 1);
+    let index_name = old_indices[0].name.clone();
+    let mut new_indices = old_indices.clone();
+    for index in &mut new_indices {
+        index.index_details = None;
+        index.index_version = 0;
+    }
+    let transaction = Transaction::new(
+        ds.manifest.version,
+        Operation::CreateIndex {
+            new_indices,
+            removed_indices: old_indices,
+        },
+        None,
+    );
+    ds.apply_commit(transaction, &Default::default(), &Default::default())
+        .await
+        .unwrap();
+    let indices = ds.load_indices_by_name(&index_name).await.unwrap();
+    assert_eq!(indices.len(), 1);
+    assert!(indices[0].index_details.is_none());
+
+    // An equal list updates its row, and a distinct list that shares the label
+    // `a` is inserted.
+    let source = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            tags(&[&["a", "b"], &["a", "c"]]),
+            Arc::new(Int32Array::from(vec![20, 40])),
+        ],
+    )
+    .unwrap();
+    let (ds, stats) = MergeInsertBuilder::try_new(Arc::new(ds), vec!["tags".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .try_build()
+        .unwrap()
+        .execute_reader(Box::new(RecordBatchIterator::new(
+            vec![Ok(source)],
+            schema.clone(),
+        )))
+        .await
+        .unwrap();
+    assert_eq!(stats.num_updated_rows, 1);
+    assert_eq!(stats.num_inserted_rows, 1);
+
+    let batch = ds.scan().try_into_batch().await.unwrap();
+    let mut rows = (0..batch.num_rows())
+        .map(|i| {
+            let tags = batch["tags"].as_list::<i32>().value(i);
+            let tags = tags
+                .as_string::<i32>()
+                .iter()
+                .map(|tag| tag.unwrap().to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let value = batch["value"].as_primitive::<Int32Type>().value(i);
+            (tags, value)
+        })
+        .collect::<Vec<_>>();
+    rows.sort();
+    assert_eq!(
+        rows,
+        vec![
+            ("a".to_string(), 1),
+            ("a,b".to_string(), 20),
+            ("a,c".to_string(), 40),
+            ("c".to_string(), 3),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn test_full_schema_upsert_fragment_bitmap() {
     let schema = Arc::new(Schema::new(vec![
@@ -2766,4 +3292,97 @@ async fn test_indexed_merge_insert_overlaid_keys(
             1,
         );
     }
+}
+
+/// Outer-join nullability in the condition schema must not trigger primary-key
+/// validation, including when the primary key is nested.
+/// <https://github.com/lance-format/lance/issues/11211>
+/// <https://github.com/lance-format/lance/issues/11279>
+#[rstest::rstest]
+#[case::flat(false)]
+#[case::nested(true)]
+#[tokio::test]
+async fn test_indexed_merge_insert_update_if_primary_key(#[case] is_nested: bool) {
+    let id_field =
+        Field::new("id", DataType::Utf8, false).with_metadata(std::collections::HashMap::from([(
+            lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY.to_string(),
+            "true".to_string(),
+        )]));
+    let info_fields = arrow_schema::Fields::from(vec![id_field.clone()]);
+    // The nested case joins on a separate top-level column; nested join keys
+    // are not supported by merge_insert.
+    let join_key = if is_nested { "key" } else { "id" };
+    let mut fields = if is_nested {
+        vec![
+            Field::new(join_key, DataType::Utf8, false),
+            Field::new("info", DataType::Struct(info_fields.clone()), false),
+        ]
+    } else {
+        vec![id_field]
+    };
+    fields.push(Field::new("ts", DataType::Int64, false));
+    let schema = Arc::new(Schema::new(fields));
+    let batch = |ids: &[&str], timestamps: &[i64]| {
+        let ids = Arc::new(StringArray::from(ids.to_vec()));
+        let mut columns: Vec<ArrayRef> = vec![ids.clone()];
+        if is_nested {
+            columns.push(Arc::new(StructArray::new(
+                info_fields.clone(),
+                vec![ids],
+                None,
+            )));
+        }
+        columns.push(Arc::new(Int64Array::from(timestamps.to_vec())));
+        RecordBatch::try_new(schema.clone(), columns).unwrap()
+    };
+
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new([Ok(batch(&["a", "b", "d"], &[1, 1, 1]))], schema.clone()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ds.get_fragments().len(), 3);
+    ds.create_index(
+        &[join_key],
+        IndexType::BTree,
+        None,
+        &ScalarIndexParams::default(),
+        false,
+    )
+    .await
+    .unwrap();
+    let ds = Arc::new(ds);
+
+    let (ds, stats) = MergeInsertBuilder::try_new(ds.clone(), vec![join_key.to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::update_if(&ds, "target.ts <= source.ts").unwrap())
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .try_build()
+        .unwrap()
+        .execute_reader(Box::new(RecordBatchIterator::new(
+            [Ok(batch(&["b", "c", "d"], &[2, 2, 0]))],
+            schema.clone(),
+        )))
+        .await
+        .unwrap();
+    assert_eq!(stats.num_inserted_rows, 1);
+    assert_eq!(stats.num_updated_rows, 1);
+    let actual = ds
+        .scan()
+        .order_by(Some(vec![ColumnOrdering::asc_nulls_first(
+            join_key.to_string(),
+        )]))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let expected = batch(&["a", "b", "c", "d"], &[1, 2, 2, 1]);
+    assert_eq!(actual.columns(), expected.columns());
+    ds.schema().verify_primary_key().unwrap();
+    assert_eq!(ds.schema().unenforced_primary_key().len(), 1);
 }

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import gc
 import math
+import operator
 import random
 import warnings
 from abc import ABC, abstractmethod
@@ -14,6 +15,7 @@ from heapq import heappush, heappushpop
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
+    Any,
     Dict,
     Generic,
     Iterable,
@@ -28,6 +30,7 @@ import pyarrow.compute as pc
 
 import lance
 from lance.dependencies import numpy as np
+from lance.dependencies import torch
 from lance.log import LOGGER
 
 if TYPE_CHECKING:
@@ -117,13 +120,18 @@ def _efficient_sample(
 def _filtered_efficient_sample(
     dataset: lance.LanceDataset,
     n: int,
-    columns: List[str],
+    columns: Union[List[str], Dict[str, str]],
     batch_size: int,
     target_takes: int,
     filter: str,
+    with_row_id: bool,
 ) -> Generator[pa.RecordBatch, None, None]:
     if n == 0:
         return
+    if isinstance(columns, dict):
+        raise NotImplementedError(
+            f"Partial filtered sampling requires column names, got {columns!r}"
+        )
 
     total_records = len(dataset)
     shard_size = math.ceil(n / target_takes)
@@ -143,6 +151,7 @@ def _filtered_efficient_sample(
             offset=start,
             limit=(end - start),
             batch_size=shard_size,
+            **({"with_row_id": True} if with_row_id else {}),
         )
         if len(columns) == 1 and filter.lower() == f"{columns[0]} is not null".lower():
             table = pc.drop_null(table)
@@ -176,10 +185,12 @@ def _filtered_efficient_sample(
 def maybe_sample(
     dataset: Union[str, Path, lance.LanceDataset],
     n: int,
-    columns: Union[list[str], str],
+    columns: Union[list[str], dict[str, str], str],
     batch_size: int = 10240,
     max_takes: int = 2048,
     filt: Optional[str] = None,
+    *,
+    with_row_id: bool = False,
 ) -> Generator[pa.RecordBatch, None, None]:
     """Sample n records from the dataset.
 
@@ -203,6 +214,10 @@ def maybe_sample(
         The filter to apply to the dataset, by default None.  If a filter is provided,
         then we will first load all row ids in memory and then batch through the ids
         in random order until enough matches have been found.
+    with_row_id : bool, optional
+        Include the dataset row ID. For example,
+        ``maybe_sample(dataset, 10, "value", with_row_id=True)`` yields
+        batches with ``value`` and ``_rowid`` columns.
 
     Returns
     -------
@@ -228,13 +243,24 @@ def maybe_sample(
     if n >= len(dataset):
         # Dont have enough data in the dataset. Just do a full scan
         yield from dataset.to_batches(
-            columns=columns, batch_size=batch_size, filter=filt
+            columns=columns,
+            batch_size=batch_size,
+            filter=filt,
+            **({"with_row_id": True} if with_row_id else {}),
         )
-    elif filt is not None:
+        return
+    if filt is not None:
         yield from _filtered_efficient_sample(
-            dataset, n, columns, batch_size, max_takes, filt
+            dataset, n, columns, batch_size, max_takes, filt, with_row_id
         )
-    elif n > max_takes:
+        return
+
+    if with_row_id and "_rowid" not in columns:
+        if isinstance(columns, dict):
+            columns = {**columns, "_rowid": "_rowid"}
+        else:
+            columns = [*columns, "_rowid"]
+    if n > max_takes:
         yield from _efficient_sample(dataset, n, columns, batch_size, max_takes)
     else:
         # Floyd's algorithm samples without allocating a population-sized permutation.
@@ -304,6 +330,88 @@ class Sampler(ABC):
         pass
 
 
+class _SharedEpoch:
+    """Epoch storage that can reach persistent DataLoader workers.
+
+    The epoch is a plain int until :class:`lance.torch.data.LanceDataset` calls
+    :meth:`_share_epoch_with_workers`. A persistent worker keeps the sampler copy
+    it received at startup, so an int set by ``set_epoch`` in the main process
+    never reaches it. Torch's multiprocessing pickler sends a shared-memory tensor
+    as a handle to the same storage, so once shared, DataLoader workers and
+    shallow copies of the sampler read the epoch the main process last set.
+    """
+
+    _epoch_value: Union[int, torch.Tensor] = 0
+
+    @property
+    def _epoch(self) -> int:
+        return int(self._epoch_value)
+
+    @_epoch.setter
+    def _epoch(self, epoch: int) -> None:
+        try:
+            epoch = operator.index(epoch)
+        except TypeError:
+            # Earlier releases accepted float epochs, so keep accepting integral
+            # ones and reject the rest rather than truncating them.
+            if isinstance(epoch, float) and epoch.is_integer():
+                epoch = int(epoch)
+            else:
+                raise TypeError(f"epoch must be an integer, got {epoch!r}") from None
+        if isinstance(self._epoch_value, int):
+            self._epoch_value = epoch
+        else:
+            # The tensor is an inference tensor when it was created or copied
+            # inside inference mode, and those only accept in-place updates
+            # there. A normal tensor updated there stays normal and shared.
+            with torch.inference_mode():
+                self._epoch_value.fill_(epoch)
+
+    def set_epoch(self, epoch: int):
+        """Set the epoch that is combined with ``seed`` to shuffle.
+
+        Call it before each epoch. Once the sampler is passed to
+        :class:`lance.torch.data.LanceDataset`, DataLoader workers and shallow
+        copies of the sampler share one epoch, so per-worker epochs set in
+        ``worker_init_fn`` overwrite each other. Copies made with :mod:`pickle` or
+        :func:`copy.deepcopy` keep an independent epoch.
+        """
+        self._epoch = epoch
+
+    def __setstate__(self, state: Any) -> None:
+        # A subclass with __slots__ pickles as (__dict__, slots).
+        state, slots = state if isinstance(state, tuple) else (state, None)
+        state = dict(state or {})
+        # Samplers pickled by earlier releases stored the epoch as ``_epoch``,
+        # which the property now shadows.
+        legacy_epoch = state.pop("_epoch", None)
+        self.__dict__.update(state)
+        for name, value in (slots or {}).items():
+            setattr(self, name, value)
+        if legacy_epoch is not None and "_epoch_value" not in state:
+            self._epoch = legacy_epoch
+
+    def _share_epoch_with_workers(self) -> None:
+        value = self._epoch_value
+        if not isinstance(value, int) and value.device.type == "meta":
+            raise ValueError(
+                "the sampler's epoch is a tensor on the meta device and has no "
+                "value; load the sampler onto the CPU"
+            )
+        # Shared memory is CPU only, so pin the tensor there: a default device
+        # (e.g. CUDA) or torch.load(map_location=...) must not redirect it.
+        if isinstance(value, int) or value.device.type != "cpu":
+            self._epoch_value = torch.tensor(
+                int(value), dtype=torch.int64, device="cpu"
+            )
+        # A deep copy of a shared sampler holds an unshared tensor. A tensor
+        # received from another process is already shared, and sharing it again
+        # under a strategy other than the sender's would move it to new storage
+        # the sender never writes.
+        if not self._epoch_value.is_shared():
+            self._epoch_value.share_memory_()
+
+
 class FragmentSampler(Sampler):
     """Sampling over Fragments.
 
@@ -351,7 +459,7 @@ class FullScanSampler(FragmentSampler):
             yield fragment
 
 
-class ShardedFragmentSampler(FragmentSampler):
+class ShardedFragmentSampler(FragmentSampler, _SharedEpoch):
     """Sharded fragments by rank and world_size.
 
     Each rank / process will process a subset of the fragments.
@@ -382,9 +490,6 @@ class ShardedFragmentSampler(FragmentSampler):
         self._seed = seed
         self._epoch = 0
 
-    def set_epoch(self, epoch: int):
-        self._epoch = epoch
-
     @staticmethod
     def from_torch(randomize: bool = False, seed: int = 0) -> ShardedFragmentSampler:
         """Use from a PyTorch distributed environment.
@@ -408,7 +513,7 @@ class ShardedFragmentSampler(FragmentSampler):
             yield fragments[idx]
 
 
-class ShardedBatchSampler(Sampler):
+class ShardedBatchSampler(Sampler, _SharedEpoch):
     """Sharded batch sampler.
 
     Each rank / process will process a subset of the batches.
@@ -426,7 +531,8 @@ class ShardedBatchSampler(Sampler):
     each process will load the entire filtered dataset and discard the rows that are
     not assigned to it.  The resulting stream is then randomized via a reservoir
     sampler.  This does not perfectly randomize the stream but it should generate
-    a stream that is random enough for many use cases.
+    a stream that is random enough for many use cases. Each randomized filtered
+    iterator draws from its own generator seeded with the sampler's seed plus epoch.
 
     """
 
@@ -441,9 +547,6 @@ class ShardedBatchSampler(Sampler):
 
     def __len__(self):
         return self._len
-
-    def set_epoch(self, epoch: int):
-        self._epoch = epoch
 
     @staticmethod
     def from_torch(randomize: bool = False, seed: int = 0) -> ShardedBatchSampler:
@@ -530,8 +633,9 @@ class ShardedBatchSampler(Sampler):
         )
         if not self._randomize:
             yield from shard_scan
+            return
 
-        random.seed(self._seed + self._epoch)
+        rng = random.Random(self._seed + self._epoch)
         heap = []
         # We want to randomize the incoming sequence.  The normal approach
         # is to pull the whole thing in memory and run fisher-yates.  We
@@ -547,7 +651,7 @@ class ShardedBatchSampler(Sampler):
         # the default batch size
         k = 256
         for batch in shard_scan:
-            priority = random.randint(0, k * 2 - 1)
+            priority = rng.randint(0, k * 2 - 1)
             entry = PrioritizedItem(priority, batch)
             if len(heap) < k:
                 heappush(heap, entry)
@@ -566,21 +670,16 @@ class ShardedBatchSampler(Sampler):
     ) -> Generator[pa.RecordBatch, None, None]:
         total = dataset.count_rows()
 
-        def _gen_ranges():
-            for start in range(
-                self._rank * batch_size,
-                total,
-                self._world_size * batch_size,
-            ):
-                yield start, min(start + batch_size, total)
-
-        ranges = list(_gen_ranges())
+        starts: Union[range, List[int]] = range(
+            self._rank * batch_size, total, self._world_size * batch_size
+        )
         if self._randomize:
+            starts = list(starts)
             random.seed(self._seed + self._epoch)
-            random.shuffle(ranges)
+            random.shuffle(starts)
 
         return dataset._ds.take_scan(
-            ranges,
+            ((start, min(start + batch_size, total)) for start in starts),
             columns=columns,
             batch_readahead=batch_readahead,
         )

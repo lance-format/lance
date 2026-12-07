@@ -15,42 +15,50 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion_physical_expr::{Distribution, EquivalenceProperties, Partitioning, PhysicalExpr};
 use futures::stream::{self};
-use futures::{FutureExt, StreamExt};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use lance_core::utils::tracing::StreamTracingExt;
 use lance_select::RowAddrMask;
 use lance_table::format::IndexMetadata;
+use roaring::RoaringBitmap;
 
 use crate::Dataset;
-use crate::index::scalar::inverted::{load_segment_details, load_segments};
+use crate::index::frag_reuse::resolve_query_segment_coverages;
+use crate::index::scalar::inverted::{
+    load_segment_details, load_segment_params, load_segments_with_index_name,
+};
 use crate::io::exec::PreFilterSource;
 use crate::io::exec::utils::{
-    PreFilterMasks, build_prefilter, build_prefilter_restricted_to_fragments,
+    PreFilterMasks, build_prefilter_in_domain, build_prefilter_restricted_to_fragments_in_domain,
 };
 use lance_index::prefilter::PreFilter;
+use lance_index::scalar::ScalarIndex;
 use lance_index::scalar::inverted::document_tokenizer::LanceTokenizer;
 use lance_index::scalar::inverted::query::{
     CombinedFieldsQuery, FtsSearchParams, Tokens, try_collect_query_tokens,
 };
 use lance_index::scalar::inverted::{
     CombinedCorpusStats, CombinedFieldColumn, CombinedFieldsBM25Scorer, DocumentGranularity,
-    FTS_SCHEMA, build_combined_bm25_scorer, combined_fields_search, validate_combined_tokenizers,
+    FTS_SCHEMA, InvertedIndexParams, build_combined_bm25_scorer, combined_fields_search,
 };
 use lance_select::{RowAddrTreeMap, RowSetOps};
 use tracing::instrument;
 
 use super::corpus::SharedFtsScorer;
 use super::query_tokens::{TokenizedQuery, fmt_tokenized_query, record_tokenized_query};
-use super::segments::{combined_columns_the_prefilter_may_match, open_fts_segments};
-use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
+use super::segments::{
+    combined_columns_the_prefilter_may_match, cutoff_tie_unresolved, finalize_row_ids_and_scores,
+    fts_needs_row_addr_translation, fts_row_addr_to_row_id_for_addrs,
+    fts_segments_are_address_domain, open_fts_segments, widen_limit_for_tie_rerank,
+};
+use super::selection::{FtsIndexMetrics, FtsSegmentSelection, validate_index_name};
 
 /// Cross-field BM25F full-text search (`combined_fields`).
 ///
 /// Unlike a `MultiMatch` plan (one [`super::MatchQueryExec`] per column fused by a
 /// `max` aggregate, i.e. `best_fields`), this is a single node: it opens every
 /// target column's segments, blends their corpus statistics, and runs one merged
-/// scan so term statistics are shared across fields. Per-column boosts are baked
-/// into the blended term frequency, so there is no post-scan boost multiplier or
-/// `AggregateExec(max)`. Emits `(ROW_ID, SCORE)` in [`FTS_SCHEMA`].
+/// scan so term statistics are shared across fields. Per-column weights shape
+/// the blend and the query boost scales its final score. Emits `(ROW_ID, SCORE)` in [`FTS_SCHEMA`].
 ///
 /// Reconstruct the leaf with its complete candidate scope and scorer override.
 /// A shared scorer must be reconnected by the enclosing corpus owner; it is not
@@ -66,6 +74,9 @@ use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
 ///     exec.dataset().clone(), exec.query().clone(), exec.params().clone(),
 ///     exec.prefilter_source().clone(),
 /// ).with_external_mask(exec.external_mask().cloned());
+/// if let Some(index_name) = exec.index_name() {
+///     rebuilt = rebuilt.with_index_name(index_name)?;
+/// }
 /// if let Some(fragments) = exec.covered_fragments() {
 ///     rebuilt = rebuilt.with_covered_fragments(fragments.clone());
 /// }
@@ -83,6 +94,7 @@ use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
 pub struct CombinedFieldsQueryExec {
     dataset: Arc<Dataset>,
     query: CombinedFieldsQuery,
+    index_name: Option<String>,
     /// Tokens `execute()` actually produced, for `analyze_plan`. One snapshot
     /// covers every target column because `validate_combined_tokenizers`
     /// requires them to share a tokenizer, so the scan tokenizes once.
@@ -108,6 +120,30 @@ pub struct CombinedFieldsQueryExec {
 }
 
 impl CombinedFieldsQueryExec {
+    /// Select one logical index for a single-field BM25F query.
+    ///
+    /// A name cannot select indices for multiple fields. See [`Self`] for a
+    /// reconstruction example that preserves this selection.
+    pub fn with_index_name(mut self, index_name: impl Into<String>) -> DataFusionResult<Self> {
+        let index_name = index_name.into();
+        validate_index_name(&index_name, None)?;
+        if self.query.column_names().len() != 1 {
+            return Err(DataFusionError::Plan(format!(
+                "FTS index_name '{index_name}' requires exactly one field, got {}",
+                self.query.column_names().len()
+            )));
+        }
+        self.index_name = Some(index_name);
+        self.tokenized_query = Arc::new(OnceLock::new());
+        Ok(self)
+    }
+
+    /// Explicit logical index name, or `None` for per-field default selection.
+    /// Preserve it during reconstruction; see [`Self`].
+    pub fn index_name(&self) -> Option<&str> {
+        self.index_name.as_deref()
+    }
+
     pub fn new(
         dataset: Arc<Dataset>,
         query: CombinedFieldsQuery,
@@ -123,6 +159,7 @@ impl CombinedFieldsQueryExec {
         Self {
             dataset,
             query,
+            index_name: None,
             tokenized_query: Arc::new(OnceLock::new()),
             params,
             prefilter_source,
@@ -255,6 +292,7 @@ impl CombinedFieldsQueryExec {
         Self {
             dataset: self.dataset.clone(),
             query: self.query.clone(),
+            index_name: self.index_name.clone(),
             tokenized_query: self.tokenized_query.clone(),
             params: self.params.clone(),
             prefilter_source,
@@ -318,6 +356,12 @@ pub(super) enum CombinedFieldsIndexRequirement {
     AtLeastOneColumn,
 }
 
+/// The logical index constraint and presence requirement for a BM25F scan.
+pub(super) struct CombinedFieldsIndexSelection<'a> {
+    pub(super) requirement: CombinedFieldsIndexRequirement,
+    pub(super) index_name: Option<&'a str>,
+}
+
 /// What [`open_combined_fields_scan`] hands back to either `combined_fields` exec.
 pub(super) struct CombinedFieldsScan {
     pub(super) columns: Vec<CombinedFieldColumn>,
@@ -328,34 +372,40 @@ pub(super) struct CombinedFieldsScan {
     pub(super) tokenizer: Box<dyn LanceTokenizer>,
 }
 
-/// Open every target column's segments, pair each with its boost, and tokenize
-/// the query once.
+/// Open target columns' segments, pair each with its boost, validate tokenizer
+/// consistency across every committed segment, and tokenize the query once.
 ///
-/// Always every committed segment at row granularity: BM25F blends the target
-/// columns per row, and query planning rejects a column that only has a
-/// list-element index. The query stores each column together with its weight, so
-/// no column can be dropped here for want of one.
-///
-/// Both sides count the opened segments toward parts searched: the flat side needs
-/// them for the tokenizer and the blended corpus statistics, the indexed side for
-/// scoring.
+/// When `selected_fragments` is `None`, every committed row-granularity segment
+/// is opened (required whenever local corpus statistics must be computed from
+/// the opened indexes). When `selected_fragments` is `Some(fragments)`, only
+/// segments whose resolved query-time fragment coverage overlaps `fragments`
+/// (or whose coverage cannot be resolved) are opened; omitted segments still
+/// participate in full tokenizer validation through bounded concurrent cached
+/// parameter loads (`load_segment_params`).
 ///
 /// `stale_rows` is empty, or one entry per target column in query column order.
 /// See [`CombinedFieldColumn::stale_rows`].
 pub(super) async fn open_combined_fields_scan(
     dataset: &Dataset,
     query: &CombinedFieldsQuery,
-    index_requirement: CombinedFieldsIndexRequirement,
+    selected_fragments: Option<&RoaringBitmap>,
+    index_selection: CombinedFieldsIndexSelection<'_>,
     stale_rows: &[Arc<RowAddrTreeMap>],
     tokenized_query: &OnceLock<TokenizedQuery>,
     metrics: &FtsIndexMetrics,
 ) -> DataFusionResult<CombinedFieldsScan> {
     let mut columns = Vec::with_capacity(query.column_names().len());
     let mut all_segments = Vec::new();
+    let mut reference_tokenizer: Option<(&str, InvertedIndexParams)> = None;
+
     for (slot, (column, weight)) in query.weighted_columns().enumerate() {
-        let segments = match index_requirement {
+        let mut selection = FtsSegmentSelection::all_committed();
+        if let Some(index_name) = index_selection.index_name {
+            selection = selection.with_index_name(index_name.to_owned())?;
+        }
+        let segments = match index_selection.requirement {
             CombinedFieldsIndexRequirement::EveryColumn => Some(
-                FtsSegmentSelection::AllCommitted
+                selection
                     .resolve(
                         dataset,
                         column,
@@ -364,33 +414,112 @@ pub(super) async fn open_combined_fields_scan(
                     )
                     .await?,
             ),
-            CombinedFieldsIndexRequirement::AtLeastOneColumn => {
-                load_segments(dataset, column, DocumentGranularity::Row)
-                    .await?
-                    .map(Arc::from)
-            }
+            CombinedFieldsIndexRequirement::AtLeastOneColumn => load_segments_with_index_name(
+                dataset,
+                column,
+                DocumentGranularity::Row,
+                index_selection.index_name,
+            )
+            .await?
+            .map(Arc::from),
         };
-        let indices = match segments {
+        let (indices, omitted_segments) = match segments {
             Some(segments) => {
-                let _details = load_segment_details(dataset, column, &segments).await?;
-                let indices =
-                    open_fts_segments(dataset, column, &segments, &metrics.index_metrics).await?;
-                all_segments.extend(segments.iter().cloned());
-                indices
+                let (selected, omitted): (Vec<IndexMetadata>, Vec<IndexMetadata>) =
+                    match selected_fragments {
+                        None => (segments.iter().cloned().collect(), Vec::new()),
+                        Some(fragments) if fragments.is_empty() => {
+                            (Vec::new(), segments.iter().cloned().collect())
+                        }
+                        Some(fragments) => {
+                            let refs: Vec<&IndexMetadata> = segments.iter().collect();
+                            match resolve_query_segment_coverages(dataset, &refs).await {
+                                Ok(coverages) => {
+                                    let mut selected = Vec::new();
+                                    let mut omitted = Vec::new();
+                                    for (segment, coverage) in segments.iter().zip(coverages) {
+                                        if coverage.is_disjoint(fragments) {
+                                            omitted.push(segment.clone());
+                                        } else {
+                                            selected.push(segment.clone());
+                                        }
+                                    }
+                                    (selected, omitted)
+                                }
+                                Err(_) => (segments.iter().cloned().collect(), Vec::new()),
+                            }
+                        }
+                    };
+                let indices = if selected.is_empty() {
+                    Vec::new()
+                } else {
+                    let _details = load_segment_details(dataset, column, &selected).await?;
+                    let indices =
+                        open_fts_segments(dataset, column, &selected, &metrics.index_metrics)
+                            .await?;
+                    all_segments.extend(selected);
+                    indices
+                };
+                (indices, omitted)
             }
-            None => Vec::new(),
+            None => (Vec::new(), Vec::new()),
+        };
+
+        let mut field_params = Vec::with_capacity(indices.len() + omitted_segments.len());
+        for index in &indices {
+            field_params.push(index.params().clone());
+        }
+        if !omitted_segments.is_empty() {
+            let omitted_loaded: Vec<InvertedIndexParams> = stream::iter(omitted_segments)
+                .map(|segment| async move { load_segment_params(dataset, &segment).await })
+                .buffered(dataset.table_state.object_store.io_parallelism())
+                .try_collect()
+                .await?;
+            field_params.extend(omitted_loaded);
+        }
+        for params in field_params {
+            if let Some((reference, expected)) = &reference_tokenizer {
+                if !expected.same_tokenization(&params) {
+                    return Err(DataFusionError::Execution(format!(
+                        "combined_fields requires every target column to share the same tokenizer/index configuration; column '{column}' differs from column '{reference}'"
+                    )));
+                }
+            } else {
+                reference_tokenizer = Some((column, params));
+            }
+        }
+
+        // `stale_rows` is built by the scanner in row-id domain (the
+        // convention every prefilter source and external mask follows), but
+        // it is checked here against this column's own index directly --
+        // `bm25_row_stats_for_terms` compares it to the index's stored
+        // identifiers, physical addresses for the address-domain index every
+        // fresh build now produces (see `INVERTED_ROW_ADDR_DOMAIN_VERSION`).
+        //
+        // Translate only where the two domains can actually differ, matching
+        // `row_id_mask_to_row_addr_domain`: without stable row ids a row id is
+        // already that address, and translating anyway would reject a
+        // legitimate whole-fragment entry as a mislabelled mask. The domain is
+        // this column's own, which is what its stats are compared against; a
+        // query whose columns disagree is rejected below, where their segments
+        // are resolved together.
+        let column_is_address_domain = dataset.manifest.uses_stable_row_ids()
+            && indices
+                .first()
+                .is_some_and(|index| index.results_are_row_addresses());
+        let column_stale_rows = match stale_rows.get(slot).filter(|rows| !rows.is_empty()) {
+            Some(rows) if column_is_address_domain => Some(Arc::new(
+                crate::io::exec::utils::translate_treemap_to_row_addr_domain(dataset, rows).await?,
+            )),
+            other => other.cloned(),
         };
         columns.push(CombinedFieldColumn {
             column: column.to_string(),
             weight,
             indices,
-            stale_rows: stale_rows
-                .get(slot)
-                .filter(|rows| !rows.is_empty())
-                .cloned(),
+            stale_rows: column_stale_rows,
         });
     }
-    validate_combined_tokenizers(&columns)?;
     metrics.record_parts_searched(
         columns
             .iter()
@@ -400,25 +529,20 @@ pub(super) async fn open_combined_fields_scan(
     );
 
     // Fields share a tokenizer (validated above), so tokenize once.
-    let first_index = columns
-        .iter()
-        .find_map(|column| column.indices.first())
-        .ok_or_else(|| match index_requirement {
-            // Not a user error: `EveryColumn` resolution already failed for any
-            // column without an index, and `CombinedFieldsQuery::try_new` rejects
-            // an empty column list, so reaching this means one of those two
-            // guarantees broke.
-            CombinedFieldsIndexRequirement::EveryColumn => DataFusionError::Internal(
-                "combined_fields query reached execution with no target columns".to_string(),
-            ),
-            CombinedFieldsIndexRequirement::AtLeastOneColumn => {
-                DataFusionError::Execution(format!(
-                    "combined_fields requires an inverted index on at least one of {:?}",
-                    query.column_names().collect::<Vec<_>>()
-                ))
-            }
-        })?;
-    let mut tokenizer = first_index.tokenizer();
+    let (_, params) = reference_tokenizer.ok_or_else(|| match index_selection.requirement {
+        // Not a user error: `EveryColumn` resolution already failed for any
+        // column without an index, and `CombinedFieldsQuery::try_new` rejects
+        // an empty column list, so reaching this means one of those two
+        // guarantees broke.
+        CombinedFieldsIndexRequirement::EveryColumn => DataFusionError::Internal(
+            "combined_fields query reached execution with no target columns".to_string(),
+        ),
+        CombinedFieldsIndexRequirement::AtLeastOneColumn => DataFusionError::Execution(format!(
+            "combined_fields requires an inverted index on at least one of {:?}",
+            query.column_names().collect::<Vec<_>>()
+        )),
+    })?;
+    let mut tokenizer = tokenizer_for_scan(&columns, &params)?;
     let tokens = try_collect_query_tokens(query.terms(), &mut tokenizer)?;
     record_tokenized_query(tokenized_query, &tokens);
 
@@ -428,6 +552,21 @@ pub(super) async fn open_combined_fields_scan(
         tokens,
         tokenizer,
     })
+}
+
+/// Reuse a cached tokenizer from an already-opened index whenever one is
+/// available (preserving dictionary sharing for heavy tokenizers such as Jieba
+/// on warm queries); only construct from persisted parameters when scoped
+/// execution opened zero segments.
+fn tokenizer_for_scan(
+    columns: &[CombinedFieldColumn],
+    fallback_params: &InvertedIndexParams,
+) -> DataFusionResult<Box<dyn LanceTokenizer>> {
+    if let Some(index) = columns.iter().find_map(|column| column.indices.first()) {
+        Ok(index.tokenizer())
+    } else {
+        fallback_params.build().map_err(Into::into)
+    }
 }
 
 impl ExecutionPlan for CombinedFieldsQueryExec {
@@ -478,6 +617,7 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
         context: Arc<datafusion::execution::TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
         let query = self.query.clone();
+        let index_name = self.index_name.clone();
         let tokenized_query = self.tokenized_query.clone();
         let params = self.params.clone();
         let ds = self.dataset.clone();
@@ -493,9 +633,13 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
         let metrics = Arc::new(FtsIndexMetrics::new(&self.metrics, partition));
         let stream = stream::once(async move {
             let _timer = metrics.baseline_metrics.elapsed_compute().timer();
-            let address_domain = !ds.manifest.uses_stable_row_ids();
             let ds_for_scope = ds.clone();
 
+            let selected_fragments = if preset_base_scorer.is_some() {
+                covered_fragments.as_ref()
+            } else {
+                None
+            };
             let CombinedFieldsScan {
                 columns,
                 segments: all_segments,
@@ -504,7 +648,11 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
             } = open_combined_fields_scan(
                 &ds,
                 &query,
-                CombinedFieldsIndexRequirement::EveryColumn,
+                selected_fragments,
+                CombinedFieldsIndexSelection {
+                    requirement: CombinedFieldsIndexRequirement::EveryColumn,
+                    index_name: index_name.as_deref(),
+                },
                 // Nothing to subtract: this side either scores against index
                 // statistics alone or against the scorer the flat sibling built,
                 // and only that sibling folds a stale row in.
@@ -513,30 +661,51 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
                 metrics.as_ref(),
             )
             .await?;
+            // `all_segments` spans every target column, so this is also what
+            // rejects two columns' indexes that disagree on the domain: their
+            // postings are merged on the stored identifier alone.
+            let address_domain = fts_segments_are_address_domain(&ds_for_scope, &all_segments)?;
+            let translating = fts_needs_row_addr_translation(&ds_for_scope, address_domain);
+
+            if preset_base_scorer.is_some()
+                && covered_fragments
+                    .as_ref()
+                    .is_some_and(RoaringBitmap::is_empty)
+            {
+                return Ok::<_, DataFusionError>(RecordBatch::new_empty(FTS_SCHEMA.clone()));
+            }
 
             // With mixed coverage the planner supplies the fragments every target
             // column indexes, and the scan is restricted to exactly those: the
             // rest go to the flat sibling. Otherwise the prefilter spans the union
             // of the target columns' segments.
             let mut pre_filter = match covered_fragments {
-                Some(covered) => build_prefilter_restricted_to_fragments(
-                    context.clone(),
-                    partition,
-                    &prefilter_source,
-                    ds,
-                    covered,
-                    masks,
-                    &exec_metrics,
-                )?,
-                None => build_prefilter(
-                    context.clone(),
-                    partition,
-                    &prefilter_source,
-                    ds,
-                    &all_segments,
-                    masks,
-                    &exec_metrics,
-                )?,
+                Some(covered) => {
+                    build_prefilter_restricted_to_fragments_in_domain(
+                        context.clone(),
+                        partition,
+                        &prefilter_source,
+                        ds,
+                        covered,
+                        masks,
+                        &exec_metrics,
+                        address_domain,
+                    )
+                    .await?
+                }
+                None => {
+                    build_prefilter_in_domain(
+                        context.clone(),
+                        partition,
+                        &prefilter_source,
+                        ds,
+                        &all_segments,
+                        masks,
+                        &exec_metrics,
+                        address_domain,
+                    )
+                    .await?
+                }
             };
             let deleted_fragments = columns.iter().flat_map(|column| &column.indices).fold(
                 roaring::RoaringBitmap::new(),
@@ -584,16 +753,58 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
                 &metrics,
             )
             .await;
+            // Hold a tie group at the cutoff whole so it can be ordered by
+            // row id after translation; see `finalize_row_ids_and_scores`.
+            let search_params = match widen_limit_for_tie_rerank(params.limit, translating) {
+                widened if widened != params.limit => {
+                    let mut widened_params = params.clone();
+                    widened_params.limit = widened;
+                    widened_params
+                }
+                _ => params.clone(),
+            };
             let (doc_ids, scores) = combined_fields_search(
                 &columns,
                 &tokens,
-                &params,
-                query.operator(),
+                &search_params,
+                &query,
                 scorer.as_ref(),
-                pre_filter,
+                pre_filter.clone(),
                 metrics.as_ref(),
             )
             .await?;
+            // A tie larger than the widened cap cannot be ordered from what
+            // came back, so complete it exactly rather than truncating it at an
+            // arbitrary address.
+            let (doc_ids, scores) =
+                if cutoff_tie_unresolved(&scores, params.limit, search_params.limit) {
+                    let mut exact_params = params.clone();
+                    exact_params.limit = None;
+                    combined_fields_search(
+                        &columns,
+                        &tokens,
+                        &exact_params,
+                        &query,
+                        scorer.as_ref(),
+                        pre_filter,
+                        metrics.as_ref(),
+                    )
+                    .await?
+                } else {
+                    (doc_ids, scores)
+                };
+            let row_addr_to_row_id = fts_row_addr_to_row_id_for_addrs(
+                &ds_for_scope,
+                address_domain,
+                doc_ids.iter().copied(),
+            )
+            .await?;
+            let (doc_ids, scores) = finalize_row_ids_and_scores(
+                doc_ids,
+                scores,
+                row_addr_to_row_id.as_deref(),
+                params.limit,
+            );
             metrics.baseline_metrics.record_output(doc_ids.len());
 
             let batch = RecordBatch::try_new(
@@ -622,5 +833,84 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
 
     fn supports_limit_pushdown(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::DatasetIndexExt;
+    use arrow_array::{RecordBatchIterator, record_batch};
+    use lance_index::IndexType;
+
+    #[tokio::test]
+    async fn tokenizer_for_scan_reuses_opened_index_and_falls_back_when_empty() {
+        let batch = record_batch!(
+            ("title", Utf8, ["alpha beta"]),
+            ("body", Utf8, ["gamma delta"])
+        )
+        .unwrap();
+        let schema = batch.schema();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        let valid_params = InvertedIndexParams::default();
+        for column in ["title", "body"] {
+            dataset
+                .create_index(&[column], IndexType::Inverted, None, &valid_params, true)
+                .await
+                .unwrap();
+        }
+        let query = CombinedFieldsQuery::try_new(
+            "alpha".to_string(),
+            vec!["title".to_string(), "body".to_string()],
+        )
+        .unwrap();
+        let metrics_set = ExecutionPlanMetricsSet::new();
+        let metrics = FtsIndexMetrics::new(&metrics_set, 0);
+        let scan = open_combined_fields_scan(
+            &dataset,
+            &query,
+            None,
+            CombinedFieldsIndexSelection {
+                requirement: CombinedFieldsIndexRequirement::EveryColumn,
+                index_name: None,
+            },
+            &[],
+            &OnceLock::new(),
+            &metrics,
+        )
+        .await
+        .unwrap();
+        assert!(!scan.columns[0].indices.is_empty());
+
+        // Passing invalid fallback params proves an opened index's cached
+        // tokenizer is cloned rather than rebuilt from InvertedIndexParams.
+        let invalid_params =
+            InvertedIndexParams::default().base_tokenizer("nonexistent_tokenizer".to_string());
+        let mut reused = tokenizer_for_scan(&scan.columns, &invalid_params)
+            .expect("opened index tokenizer should be cloned without calling params.build()");
+        let tokens = try_collect_query_tokens("alpha", &mut reused).unwrap();
+        assert_eq!(tokens.len(), 1);
+
+        // When scoped execution opens zero segments, parameter-based
+        // construction is used.
+        let empty_columns = vec![CombinedFieldColumn {
+            column: "title".to_string(),
+            weight: 1.0,
+            indices: Vec::new(),
+            stale_rows: None,
+        }];
+        let mut built = tokenizer_for_scan(&empty_columns, &valid_params)
+            .expect("zero-segment scan should build tokenizer from params");
+        assert_eq!(
+            try_collect_query_tokens("alpha", &mut built).unwrap().len(),
+            1
+        );
+        assert!(tokenizer_for_scan(&empty_columns, &invalid_params).is_err());
     }
 }
