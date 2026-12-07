@@ -106,9 +106,9 @@ class _AlterColumnPath(TypedDict):
 
 
 class AlterColumn(_AlterColumnPath, total=False):
-    name: Optional[str]
-    nullable: Optional[bool]
-    data_type: Optional[pa.DataType]
+    name: str
+    nullable: bool
+    data_type: pa.DataType
 
 
 class ExecuteResult(TypedDict):
