@@ -841,7 +841,7 @@ impl PartitionedStrides {
         self.total_entries
     }
 
-    /// Total number of expanded [`BucketSlice`] descriptors stored in this plan.
+    /// Total number of expanded `BucketSlice` descriptors stored in this plan.
     pub fn num_descriptors(&self) -> usize {
         self.slices.len()
     }
@@ -1455,6 +1455,8 @@ mod tests {
         let mut strides = Vec::new();
         let num_tokens = 12usize;
         let frags = [0_u64, 1, 5, 17];
+        let mut observed_tokens: std::collections::HashMap<u64, std::collections::HashSet<usize>> =
+            std::collections::HashMap::new();
         for token in 0..num_tokens {
             let mut token_strides = Vec::new();
             for part in 0..4usize {
@@ -1464,9 +1466,15 @@ mod tests {
                     // Span two 16K buckets per fragment
                     for bucket_off in [0_u64, 20_000] {
                         for local in 0..64_u64 {
+                            // Omit 3 tokens per row across all partitions so every row exercises
+                            // leading, interior, or trailing missing-similarity folds.
+                            if token % 4 == ((local + frag) % 4) as usize {
+                                continue;
+                            }
                             if (local + token as u64 * 3 + part as u64 * 5 + frag).is_multiple_of(3)
                             {
                                 let rid = (frag << 32) | (bucket_off + local);
+                                observed_tokens.entry(rid).or_default().insert(token);
                                 row_ids.push(rid);
                                 sims.push(
                                     ((rid.wrapping_mul(17) ^ (token as u64 * 131 + part as u64))
@@ -1481,6 +1489,13 @@ mod tests {
             }
             strides.push(token_strides);
         }
+        assert!(!observed_tokens.is_empty());
+        assert!(
+            observed_tokens
+                .values()
+                .all(|toks| !toks.is_empty() && toks.len() < num_tokens),
+            "every row in the multi-bucket fixture must have at least one missing token"
+        );
         let missing: Vec<f32> = (0..num_tokens).map(|t| 0.13 + t as f32 * 0.023).collect();
         let eligible = |score: f32| score <= (num_tokens as f32) * 0.75;
         let expected = sorted_merge_oracle(&strides, &missing, eligible, 25);
@@ -1494,7 +1509,15 @@ mod tests {
 
         for max_ranges in [1, 2, 3, 4, 8, 32] {
             let ranges = plan.split_bucket_ranges(max_ranges);
-            assert!(!ranges.is_empty() && ranges.len() <= max_ranges.min(plan.num_buckets()));
+            let expected_max = max_ranges.min(plan.num_buckets());
+            assert!(!ranges.is_empty() && ranges.len() <= expected_max);
+            if max_ranges >= 2 {
+                assert!(
+                    ranges.len() >= 2,
+                    "expected multiple ranges for max_ranges={max_ranges}, got {}",
+                    ranges.len()
+                );
+            }
             let tops = ranges
                 .into_iter()
                 .map(|r| plan.reduce_buckets(r, eligible, 25))

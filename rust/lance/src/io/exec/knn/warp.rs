@@ -1315,8 +1315,10 @@ mod tests {
     /// multi-range parallel partitioned execution and sparse fallback execution.
     #[tokio::test]
     async fn test_warp_top_k_matches_sorted_merge_dense_and_sparse() {
-        // Dense multi-bucket (> MIN_ROWS_PER_RANGE) to exercise parallel `spawn_cpu` buckets.
+        // Dense multi-bucket (>= 3 * MIN_ROWS_PER_RANGE) with genuine missing tokens per row
+        // to exercise parallel multi-range `spawn_cpu` + `merge_top_k` execution.
         let num_tokens = 8usize;
+        let mut observed_tokens: HashMap<u64, HashSet<usize>> = HashMap::new();
         let dense_strides: Vec<Vec<Stride>> = (0..num_tokens)
             .map(|token| {
                 (0..3usize)
@@ -1324,9 +1326,15 @@ mod tests {
                         let mut row_ids = Vec::new();
                         let mut similarities = Vec::new();
                         for frag in 0..4_u64 {
-                            for off in 0..200_u64 {
-                                if (off + token as u64 + part as u64) % 2 == 0 {
+                            for off in 0..800_u64 {
+                                // Omit 2 tokens per row across all partitions so every row
+                                // exercises leading, interior, or trailing missing-similarity folds.
+                                if token % 4 == ((off + frag) % 4) as usize {
+                                    continue;
+                                }
+                                if (off + token as u64 + part as u64).is_multiple_of(2) {
                                     let rid = (frag << 32) | off;
+                                    observed_tokens.entry(rid).or_default().insert(token);
                                     row_ids.push(rid);
                                     similarities.push(
                                         ((off * 13 + token as u64 * 7 + part as u64 * 3 + frag)
@@ -1344,6 +1352,21 @@ mod tests {
                     .collect()
             })
             .collect();
+        let total_entries: usize = dense_strides
+            .iter()
+            .flat_map(|ts| ts.iter())
+            .map(|s| s.row_ids.len())
+            .sum();
+        assert!(
+            total_entries >= 3 * 8192,
+            "dense fixture must exceed 2 * MIN_ROWS_PER_RANGE so warp_top_k splits into multiple ranges (got {total_entries})"
+        );
+        assert!(
+            observed_tokens
+                .values()
+                .all(|toks| !toks.is_empty() && toks.len() < num_tokens),
+            "every row in the dense fixture must have at least one missing token"
+        );
         let missing: Vec<f32> = (0..num_tokens).map(|t| 0.15 + t as f32 * 0.02).collect();
         let range = DistanceRange {
             lower: Some(1.5),
