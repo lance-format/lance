@@ -4,7 +4,7 @@
 //! Utilities for working with datafusion execution plans
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     num::NonZero,
     pin::Pin,
     sync::{Arc, Mutex},
@@ -795,7 +795,20 @@ impl ExecutionSummaryCounts {
     }
 }
 
+/// Add the metrics of every node of a plan to `counts`. A node under several
+/// parents, such as a prefilter that full-text fields share, is added once.
 pub fn collect_execution_metrics(node: &dyn ExecutionPlan, counts: &mut ExecutionSummaryCounts) {
+    collect_unvisited_metrics(node, &mut HashSet::new(), counts);
+}
+
+fn collect_unvisited_metrics(
+    node: &dyn ExecutionPlan,
+    visited: &mut HashSet<*const ()>,
+    counts: &mut ExecutionSummaryCounts,
+) {
+    if !visited.insert(std::ptr::from_ref(node).cast()) {
+        return;
+    }
     if let Some(metrics) = node.metrics() {
         // These are specialized DataFusion variants, excluded by iter_counts().
         for metric in metrics.iter() {
@@ -852,7 +865,7 @@ pub fn collect_execution_metrics(node: &dyn ExecutionPlan, counts: &mut Executio
         }
     }
     for child in node.children() {
-        collect_execution_metrics(child.as_ref(), counts);
+        collect_unvisited_metrics(child.as_ref(), visited, counts);
     }
 }
 
@@ -1224,8 +1237,11 @@ mod tests {
     use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr, expressions::col};
     use datafusion_physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder};
     use datafusion_physical_plan::sorts::sort::SortExec;
+    use datafusion_physical_plan::union::UnionExec;
     use futures::TryStreamExt;
     use rstest::rstest;
+
+    use crate::utils::SCALAR_INDEX_EVALUATIONS_METRIC;
 
     #[rstest]
     #[case::complete(ExecutionOutcome::Complete, true, true)]
@@ -1418,6 +1434,41 @@ mod tests {
             })
             .collect();
         assert_eq!(peaks, vec![(Some(0), 1024), (Some(1), 512)]);
+    }
+
+    /// A shared node is added once; two nodes with equal metrics each add theirs.
+    #[rstest]
+    #[case::one_source_under_both_parents(true, 1)]
+    #[case::a_source_for_each_parent(false, 2)]
+    fn test_summary_adds_a_shared_node_once(#[case] is_shared: bool, #[case] expected: usize) {
+        let source = || -> Arc<dyn ExecutionPlan> {
+            let metrics = ExecutionPlanMetricsSet::new();
+            MetricBuilder::new(&metrics)
+                .counter(INDICES_LOADED_METRIC, 0)
+                .add(1);
+            MetricBuilder::new(&metrics)
+                .counter(SCALAR_INDEX_EVALUATIONS_METRIC, 0)
+                .add(1);
+            let batch = record_batch!(("x", Int32, [1])).unwrap();
+            Arc::new(MetricTestExec {
+                input: Arc::new(OneShotExec::from_batch(batch)),
+                metrics,
+            })
+        };
+        let parent = |input| -> Arc<dyn ExecutionPlan> {
+            Arc::new(MetricTestExec {
+                input,
+                metrics: ExecutionPlanMetricsSet::new(),
+            })
+        };
+        let first = source();
+        let second = if is_shared { first.clone() } else { source() };
+        let plan = UnionExec::try_new(vec![parent(first), parent(second)]).unwrap();
+
+        let mut counts = ExecutionSummaryCounts::default();
+        collect_execution_metrics(plan.as_ref(), &mut counts);
+        assert_eq!(counts.indices_loaded, expected);
+        assert_eq!(counts.all_counts[SCALAR_INDEX_EVALUATIONS_METRIC], expected);
     }
 
     #[test]
