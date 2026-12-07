@@ -2097,7 +2097,30 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
         }
         let data_type = self.field.data_type();
         let bits_per_value = fixed_value_bits(data_type)?;
-        if matches!(data_type, DataType::Struct(_) | DataType::Dictionary(_, _))
+        // A variable packed struct can bound its flat child buffers in the
+        // page decompressor. Nested children can have additional validity and
+        // offset buffers. A fixed packed struct uses a different page layout.
+        let variable = |field: &Arc<ArrowField>| {
+            matches!(
+                field.data_type(),
+                DataType::Binary | DataType::LargeBinary | DataType::Utf8 | DataType::LargeUtf8
+            )
+        };
+        let packed_children = match data_type {
+            DataType::Struct(fields)
+                if fields.iter().any(variable)
+                    && fields.iter().all(|field| {
+                        variable(field)
+                            || !field.data_type().is_nested()
+                                && field.data_type().byte_width_opt().is_some()
+                    }) =>
+            {
+                fields.len() as u64
+            }
+            _ => 0,
+        };
+        if matches!(data_type, DataType::Struct(_)) && packed_children == 0
+            || matches!(data_type, DataType::Dictionary(_, _))
             || matches!(data_type, DataType::FixedSizeList(..)) && bits_per_value.is_none()
         {
             return Err(Error::not_supported(format!(
@@ -2137,9 +2160,12 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
             estimate.max_items,
             self.field.is_nullable() || self.has_nullable_ancestor,
         )?;
-        estimate.bytes = estimate
-            .bytes
-            .checked_add(validity)
+        // Packed structs push parent validity down into their child
+        // buffers after decompression. Size those bitmaps by child items.
+        estimate.bytes = packed_children
+            .checked_mul(estimate.max_items.div_ceil(8))
+            .and_then(|children| estimate.bytes.checked_add(children))
+            .and_then(|bytes| bytes.checked_add(validity))
             .ok_or_else(|| Error::not_supported("Repeated field validity overflowed u64"))?;
         Ok(estimate)
     }

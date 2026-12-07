@@ -284,6 +284,12 @@ impl VariablePerValueDecompressor for FsstPerValueDecompressor {
         }
     }
 
+    fn decoded_size_upper_bound(&self, encoded_bytes: u64) -> Option<u64> {
+        self.inner_decompressor
+            .decoded_size_upper_bound(encoded_bytes)?
+            .checked_mul(8)
+    }
+
     fn decompressed_size(
         &self,
         data: &[u8],

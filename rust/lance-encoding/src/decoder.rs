@@ -6048,14 +6048,191 @@ mod tests {
         assert_eq!(estimate_bytes_per_row(&struct_type), 16.0);
     }
 
-    async fn encode_structural_batch(batch: &RecordBatch) -> EncodedBatch {
-        let version = TestEncoding::StructuralU16;
+    async fn encode_structural_batch(batch: &RecordBatch, encoding: TestEncoding) -> EncodedBatch {
         let options = EncodingOptions::default();
-        let strategy = test_encoding_strategy(version);
+        let strategy = test_encoding_strategy(encoding);
         let schema = Schema::try_from(batch.schema().as_ref()).unwrap();
         encode_batch(batch, Arc::new(schema), strategy.as_ref(), &options)
             .await
             .unwrap()
+    }
+
+    async fn byte_bounded_tasks(
+        encoded: EncodedBatch,
+        selected: RequestedRows,
+        limit: u64,
+    ) -> BoxStream<'static, ReadBatchTask> {
+        let pool = PageSchedulerPool::new(Arc::new(lance_core::cache::LanceCache::no_cache()));
+        let scheduler = ReusableStructuralScheduler::try_new(
+            &encoded.schema,
+            &encoded.top_level_columns,
+            &encoded.page_table,
+            &DecoderConfig::default(),
+            &pool,
+        )
+        .unwrap();
+        let batch_size = selected.num_rows() as u32;
+        scheduler
+            .schedule_and_decode_with_limit(
+                selected,
+                FilterExpression::no_filter(),
+                batch_size,
+                None,
+                Arc::new(BufferScheduler::new(encoded.data)),
+                Some(limit),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[rstest::rstest]
+    #[case::flat(false, 64 * 1024, true)]
+    #[case::repeated(true, 64 * 1024, true)]
+    #[case::repeated_small_budget(true, 16 * 1024, true)]
+    #[case::repeated_frame_compression(true, 16 * 1024, false)]
+    #[tokio::test]
+    async fn bounded_packed_descriptor_take(
+        #[case] repeated: bool,
+        #[case] budget: usize,
+        #[case] plain_uri: bool,
+    ) {
+        use crate::constants::COMPRESSION_META_KEY;
+        use crate::format::metadata::compressive_encoding::Compression;
+        use arrow_array::{ListArray, StructArray, UInt8Array, UInt64Array};
+        use arrow_buffer::{NullBuffer, OffsetBuffer};
+        use lance_core::datatypes::BLOB_V2_DESC_FIELDS;
+        use std::collections::HashMap;
+
+        const ROWS: usize = 384;
+        const LARGE: usize = 133;
+        const LONG_LIST: usize = 223;
+        let lengths = (0..ROWS).map(|row| match row {
+            LONG_LIST if repeated => 4096,
+            _ if repeated && row % 17 == 0 => 0,
+            _ if repeated => row % 3,
+            _ => 1,
+        });
+        let parents: Vec<_> = lengths
+            .clone()
+            .enumerate()
+            .flat_map(|(row, len)| std::iter::repeat_n(row, len))
+            .collect();
+        let count = parents.len();
+        let uris = StringArray::from_iter_values(parents.iter().map(|&row| {
+            if row == LARGE {
+                "x".repeat(128 * 1024)
+            } else {
+                format!("file:///data/{row}")
+            }
+        }));
+        let fields: arrow_schema::Fields = BLOB_V2_DESC_FIELDS
+            .iter()
+            .map(|field| {
+                if plain_uri && field.data_type() == &DataType::Utf8 {
+                    let field = field.as_ref().clone().with_metadata(HashMap::from([(
+                        COMPRESSION_META_KEY.to_string(),
+                        "none".to_string(),
+                    )]));
+                    Arc::new(field)
+                } else {
+                    field.clone()
+                }
+            })
+            .collect();
+        let values = StructArray::new(
+            fields.clone(),
+            vec![
+                Arc::new(UInt8Array::from(vec![2; count])),
+                Arc::new(UInt64Array::from(vec![0; count])),
+                Arc::new(UInt64Array::from(vec![16; count])),
+                Arc::new(UInt32Array::from(vec![0; count])),
+                Arc::new(uris),
+            ],
+            Some(NullBuffer::from_iter(
+                parents.iter().map(|row| row % 13 != 0),
+            )),
+        );
+        let field = ArrowField::new("item", DataType::Struct(fields), true)
+            .with_metadata(HashMap::from([("packed".into(), "true".into())]));
+        let (field, array): (_, ArrayRef) = if repeated {
+            let field = Arc::new(field);
+            let values = ListArray::new(
+                field.clone(),
+                OffsetBuffer::<i32>::from_lengths(lengths),
+                Arc::new(values),
+                Some(NullBuffer::from_iter((0..ROWS).map(|row| row % 17 != 0))),
+            );
+            (
+                ArrowField::new("assets", DataType::List(field), true),
+                Arc::new(values),
+            )
+        } else {
+            (field, Arc::new(values))
+        };
+        let batch =
+            RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![field])), vec![array]).unwrap();
+        let selected: Vec<_> = (2..ROWS as u64)
+            .filter(|row| row % 7 != 0 || *row == LARGE as u64)
+            .collect();
+        let expected =
+            arrow_select::take::take(batch.column(0), &UInt64Array::from(selected.clone()), None)
+                .unwrap();
+        let encoded = encode_structural_batch(&batch, TestEncoding::StructuralU32).await;
+        let PageEncoding::Structural(page) = &encoded.page_table[0].page_infos[0].encoding else {
+            panic!("expected a structural page");
+        };
+        let Some(metadata::page_layout::Layout::FullZipLayout(page)) = &page.layout else {
+            panic!("expected FullZip packed values");
+        };
+        let Some(Compression::VariablePackedStruct(packed)) =
+            &page.value_compression.as_ref().unwrap().compression
+        else {
+            panic!("expected variable packed struct");
+        };
+        let uri = &packed
+            .fields
+            .last()
+            .unwrap()
+            .value
+            .as_ref()
+            .unwrap()
+            .compression;
+        assert!(
+            matches!(uri, Some(Compression::Variable(_))) && plain_uri
+                || matches!(uri, Some(Compression::General(_))) && !plain_uri,
+            "unexpected URI compression {uri:?}"
+        );
+        let mut tasks = byte_bounded_tasks(
+            encoded,
+            RequestedRows::Indices(selected.clone()),
+            budget as u64,
+        )
+        .await;
+        let mut start = 0;
+        let mut largest = [0; 2];
+        while let Some(task) = tasks.next().await {
+            let rows = task.num_rows as usize;
+            let decoded = task.task.await.unwrap();
+            assert_eq!(
+                decoded.column(0).as_ref(),
+                expected.slice(start, rows).as_ref()
+            );
+            let span = &selected[start..start + rows];
+            if span.contains(&(LARGE as u64)) || repeated && span.contains(&(LONG_LIST as u64)) {
+                assert_eq!(rows, 1);
+            } else {
+                let side = usize::from(selected[start] > LARGE as u64);
+                largest[side] = largest[side].max(rows);
+                assert!(decoded.column(0).get_buffer_memory_size() <= budget);
+            }
+            start += rows;
+        }
+        assert_eq!(start, selected.len());
+        if plain_uri {
+            assert!(largest.iter().all(|&rows| rows >= 8), "{largest:?}");
+        } else {
+            assert_eq!(largest, [1, 1]);
+        }
     }
 
     #[rstest::rstest]
@@ -6117,33 +6294,19 @@ mod tests {
             ("caption", Arc::new(captions) as ArrayRef),
         ])
         .unwrap();
-        let encoded = encode_structural_batch(&batch).await;
+        let encoded = encode_structural_batch(&batch, TestEncoding::StructuralU16).await;
         if dim == 128 {
             assert!(matches!(&encoded.page_table[0].page_infos[0].encoding,
             PageEncoding::Structural(page) if matches!(
                 page.layout, Some(metadata::page_layout::Layout::FullZipLayout(_))
             )));
         }
-        let pool = PageSchedulerPool::new(Arc::new(lance_core::cache::LanceCache::no_cache()));
-        let scheduler = ReusableStructuralScheduler::try_new(
-            &encoded.schema,
-            &encoded.top_level_columns,
-            &encoded.page_table,
-            &DecoderConfig::default(),
-            &pool,
+        let mut stream = byte_bounded_tasks(
+            encoded,
+            RequestedRows::Ranges(vec![0..ROWS as u64]),
+            BUDGET as u64,
         )
-        .unwrap();
-        let mut stream = scheduler
-            .schedule_and_decode_with_limit(
-                RequestedRows::Ranges(vec![0..ROWS as u64]),
-                FilterExpression::no_filter(),
-                ROWS as u32,
-                None,
-                Arc::new(BufferScheduler::new(encoded.data)),
-                Some(BUDGET as u64),
-            )
-            .await
-            .unwrap();
+        .await;
         let mut task_count = 0;
         let mut start = 0;
         let mut before = 0;
@@ -6186,7 +6349,7 @@ mod tests {
         batch_size: u32,
         batch_size_bytes: Option<u64>,
     ) -> BoxStream<'static, ReadBatchTask> {
-        let encoded = encode_structural_batch(batch).await;
+        let encoded = encode_structural_batch(batch, TestEncoding::StructuralU16).await;
         let io_scheduler =
             Arc::new(BufferScheduler::new(encoded.data.clone())) as Arc<dyn EncodingsIo>;
         let cache = Arc::new(lance_core::cache::LanceCache::with_capacity(
@@ -6440,7 +6603,7 @@ mod tests {
             ),
         ])
         .unwrap();
-        let encoded = encode_structural_batch(&input).await;
+        let encoded = encode_structural_batch(&input, TestEncoding::StructuralU16).await;
         let mut tasks = schedule_and_decode(
             encoded.page_table,
             RequestedRows::Ranges(std::iter::once(0..encoded.num_rows).collect()),

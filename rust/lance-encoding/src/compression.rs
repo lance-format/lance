@@ -1856,6 +1856,12 @@ pub trait VariablePerValueDecompressor: std::fmt::Debug + Send + Sync {
         false
     }
 
+    /// Upper bound on decoded value bytes when only the total encoded byte count is known.
+    /// Packed children share a buffer, so their frame headers are unavailable before unpacking.
+    fn decoded_size_upper_bound(&self, _encoded_bytes: u64) -> Option<u64> {
+        None
+    }
+
     /// Returns an exact count or conservative upper bound on the total decompressed
     /// size for a slice of `num_values` compressed values.
     ///
@@ -1868,23 +1874,13 @@ pub trait VariablePerValueDecompressor: std::fmt::Debug + Send + Sync {
     /// size headers (LZ4, Zstd), or apply a fixed multiplier (FSST, plain).
     ///
     /// Returns `None` when no exact count or reliable upper bound is available.
-    ///
-    /// # Known gaps (byte-budget planning accuracy)
-    ///
-    /// The following cases currently return `None`:
-    ///
-    /// - **`PackedStructVariablePerValueDecompressor`** (full-zip path): packed struct
-    ///   layout is a column-to-row transformation rather than compression, so the
-    ///   decompressed size equals the sum of per-field decoded sizes.  We do not yet
-    ///   walk the field descriptors to compute this; the decompressor currently
-    ///   returns `None`.
     fn decompressed_size(
         &self,
-        _data: &[u8],
+        data: &[u8],
         _offsets_bytes: &[u8],
         _bits_per_offset: u8,
     ) -> Option<u64> {
-        None
+        self.decoded_size_upper_bound(u64::try_from(data.len()).ok()?)
     }
 }
 

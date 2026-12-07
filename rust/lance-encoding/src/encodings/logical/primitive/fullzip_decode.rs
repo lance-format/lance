@@ -1810,6 +1810,35 @@ impl StructuralPageDecoder for VariableFullZipDecoder {
         })
     }
 
+    fn decoded_repeated_bytes(
+        &self,
+        num_rows: u64,
+        _bits_per_value: Option<u64>,
+    ) -> Result<crate::decoder::RepeatedSizeEstimate> {
+        let bytes = self.decoded_bytes(num_rows)?;
+        let max_items = match &self.row_index {
+            VariableFullZipRowIndex::Flat => num_rows,
+            VariableFullZipRowIndex::Indexed {
+                repdef_starts,
+                visible_item_counts,
+                ..
+            } => {
+                // decoded_bytes validated this prefix against the page's row index.
+                let start = self.current_idx;
+                let end = start + num_rows as usize;
+                let levels = repdef_starts[end] - repdef_starts[start];
+                // Empty lists have a level marker but no value. A flat item can
+                // have a value without a level when control words are omitted.
+                (levels as u64).max(visible_item_counts[end] - visible_item_counts[start])
+            }
+        };
+        let bytes = max_items
+            .checked_mul(4) // one u16 for each repetition and definition level
+            .and_then(|levels| bytes.checked_add(levels))
+            .ok_or_else(|| Error::not_supported("Repeated FullZip bytes overflowed u64"))?;
+        Ok(crate::decoder::RepeatedSizeEstimate { bytes, max_items })
+    }
+
     fn drain(&mut self, num_rows: u64) -> Result<Box<dyn DecodePageTask>> {
         let start = self.current_idx;
         let end = start + num_rows as usize;

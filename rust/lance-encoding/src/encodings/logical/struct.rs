@@ -1786,7 +1786,7 @@ mod tests {
     #[case::sparse(true, true, STRUCTURAL_ENCODING_SPARSE)]
     #[case::variable_fullzip(true, true, STRUCTURAL_ENCODING_FULLZIP)]
     #[tokio::test]
-    async fn test_plan_decoded_bytes_list_unsupported_layout(
+    async fn test_plan_decoded_bytes_list_layout(
         #[case] is_nullable: bool,
         #[case] has_values: bool,
         #[case] layout: &str,
@@ -1824,24 +1824,19 @@ mod tests {
         let mut decoder =
             StructuralStructDecoder::new(batch.schema().fields.clone(), true, true, false).unwrap();
         load_struct_pages(&mut decoder, &encoded, &[0..32]).await;
-        let err = decoder.plan_decoded_bytes(32).unwrap_err();
-        assert!(matches!(err, lance_core::Error::NotSupported { .. }));
-        assert!(
-            err.to_string()
-                .contains("Repeated byte planning is unavailable")
-        );
-        assert_eq!(
-            RecordBatch::from(
-                decoder
-                    .drain(32)
-                    .unwrap()
-                    .decode()
-                    .unwrap()
-                    .array
-                    .as_struct()
-            ),
-            batch
-        );
+        let plan = decoder.plan_decoded_bytes(32);
+        let decoded = decoder.drain(32).unwrap().decode().unwrap().array;
+        if layout == STRUCTURAL_ENCODING_FULLZIP {
+            assert!(plan.unwrap()[7] >= logical_buffer_bytes(&decoded.to_data()));
+        } else {
+            let err = plan.unwrap_err();
+            assert!(matches!(err, lance_core::Error::NotSupported { .. }));
+            assert!(
+                err.to_string()
+                    .contains("Repeated byte planning is unavailable")
+            );
+        }
+        assert_eq!(RecordBatch::from(decoded.as_struct()), batch);
     }
 
     #[rstest::rstest]
