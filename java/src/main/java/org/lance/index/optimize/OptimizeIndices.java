@@ -43,7 +43,7 @@ import java.util.stream.Collectors;
  * OptimizeOptions#getMaxRowsPerSegment()} every index is one task: the single-process optimize over
  * all of its segments and all of its unindexed fragments, with the caller's options, and a merge
  * that passes the result through. With a bound set, an index whose kind can merge segments (vector,
- * BTree, Bitmap, BloomFilter, NGram, RTree, Inverted, LabelList) is split: tasks build one
+ * BTree, Bitmap, BloomFilter, NGram, RTree, Inverted, LabelList, ZoneMap) is split: tasks build one
  * uncommitted segment each over a group of fragments, and merges combine the task results of their
  * group with the committed segments they absorb into one segment. Other indices stay one task, and
  * an index a split build cannot handle is skipped with a warning unless {@link
@@ -55,6 +55,9 @@ import java.util.stream.Collectors;
  *
  * <p>LabelList segments must match the identifier domain written by the dataset. Incompatible
  * groups use one unsplit task.
+ *
+ * <p>Split ZoneMap optimize merges compatible v1 segments. Selected v0 or incompatible segments
+ * stay in one task so the single-process optimize can rebuild them.
  *
  * <p>An ordinary commit publishes every merged segment in one transaction anchored at the plan's
  * read version, so conflict detection covers everything committed since the plan was made. Results

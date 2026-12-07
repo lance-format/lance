@@ -158,16 +158,19 @@ def _snapshot_scanner_builder(builder: "ScannerBuilder") -> Dict[str, Any]:
     handling modes or injects `_rowaddr` for lazy blob export.
     """
 
-    def snapshot_value(value: Any) -> Any:
+    def snapshot_value(key: str, value: Any) -> Any:
+        if key == "_scan_stats_callback":
+            # A bound callback must still notify the caller's original object.
+            return value
+        if key == "_fragments" and value is not None:
+            return tuple(value)
         try:
             return copy.deepcopy(value)
         except (TypeError, AttributeError):
             return value
 
     return {
-        key: tuple(value)
-        if key == "_fragments" and value is not None
-        else snapshot_value(value)
+        key: snapshot_value(key, value)
         for key, value in vars(builder).items()
         if key != "ds"
     }
@@ -189,6 +192,36 @@ def _scanner_from_snapshot(
         else:
             setattr(builder, key, value)
     return builder.to_scanner()
+
+
+def _without_pagination_and_ordering(scanner: Any) -> Any:
+    """Drop limit, offset, and ordering from an ordinary scan before counting.
+
+    They shape the output without changing which rows match, and the count
+    aggregate rejects them. Search scans keep them because limit can decide
+    how many results are ranked.
+    """
+    if type(scanner) is not LanceScanner or scanner._snapshot is None:
+        return scanner
+    snapshot = scanner._snapshot
+    output_options = ("_limit", "_offset", "_orderings")
+    search_options = (
+        "_nearest",
+        "_minhash_query",
+        "_full_text_query",
+        "_search_filter",
+    )
+    if all(snapshot.get(key) is None for key in output_options) or any(
+        snapshot.get(key) is not None for key in search_options
+    ):
+        return scanner
+    # Clone the native scan to keep the dataset version it captured; the
+    # Python dataset handle may have moved to another version since.
+    return LanceScanner(
+        scanner._scanner.without_pagination_and_ordering(),
+        scanner._ds,
+        {**snapshot, **dict.fromkeys(output_options)},
+    )
 
 
 def _is_null_blob_description(description: Any) -> bool:
@@ -780,6 +813,16 @@ def _build_vector_search_query(
     }
 
 
+def _check_positive(name: str, value: Optional[int]) -> None:
+    if value is not None and int(value) <= 0:
+        raise ValueError(f"{name} must be greater than 0")
+
+
+def _check_non_negative(name: str, value: Optional[int]) -> None:
+    if value is not None and int(value) < 0:
+        raise ValueError(f"{name} must be non-negative")
+
+
 class ScannerBuilder:
     def __init__(self, ds: LanceDataset):
         self.ds = ds
@@ -859,6 +902,7 @@ class ScannerBuilder:
         If a byte limit is also configured, both limits apply and the one
         reached first determines the batch size.
         """
+        _check_positive("batch_size", batch_size)
         self._batch_size = batch_size
         return self
 
@@ -873,6 +917,7 @@ class ScannerBuilder:
         ``FileReaderOptions``.  A scanner-level setting takes precedence
         over the dataset-level default.
         """
+        _check_non_negative("batch_size_bytes", batch_size_bytes)
         self._batch_size_bytes = batch_size_bytes
         return self
 
@@ -895,6 +940,7 @@ class ScannerBuilder:
 
         This parameter is only used when reading v2 files
         """
+        _check_non_negative("io_buffer_size", io_buffer_size)
         self._io_buffer_size = io_buffer_size
         return self
 
@@ -1133,9 +1179,15 @@ class ScannerBuilder:
         ``offset + limit`` live rows, instead of sorting every row.  This applies
         when the scan has no filter or a filter that the same index answers
         exactly.  An index named in :meth:`ignored_scalar_indices` never serves
-        the read.  ``"off"`` always sorts.  Names are case-insensitive, and the
-        scanner rejects any other name with a ``ValueError``.  Other uses of
-        scalar indices are not affected.
+        the read.  ``"off"`` always sorts.  ``"required"`` plans as ``"auto"``
+        does, but when the scan cannot serve ``order_by`` from an index, it raises
+        ``ValueError`` instead of sorting.  The message says why, for example that
+        the scan has no limit.  Under ``"auto"`` and ``"off"``,
+        ``explain_plan(verbose=True)`` prints the same reason after the plan.
+        Under ``"required"``, ``explain_plan`` raises the same ``ValueError`` that
+        planning does.  A scan without ``order_by`` is not affected.
+        Names are case-insensitive, and the scanner rejects any other name with a
+        ``ValueError``.  Other uses of scalar indices are not affected.
         """
         self._ordered_index = mode
         return self

@@ -5997,6 +5997,13 @@ pub(crate) mod tests {
             .as_ref()
             .io_stats_incremental();
 
+        assert_eq!(full_metadata_stats.read_iops, 1);
+        assert!(
+            fragment.metadata().files[0]
+                .file_metadata_size_bytes
+                .is_some()
+        );
+
         assert!(
             full_metadata_stats.read_bytes > narrow_metadata_stats.read_bytes * 4,
             "expected narrow lazy metadata read to fetch much less than full metadata, narrow={} bytes, full={} bytes",

@@ -8,10 +8,13 @@ use lance_core::utils::address::RowAddress;
 use lance_select::{RowAddrMask, RowAddrSelection};
 use roaring::RoaringBitmap;
 
+use crate::dataset::rowids::bitmap_builder::PortableRoaring;
+
 const MAX_DENSE_EXPANSION: u64 = 16;
 const MAX_SMALL_DENSE_BYTES: u64 = 128 * 1024;
 const EXTRA_DENSE_BUDGET: u64 = 4 * 1024 * 1024;
-const MAX_PREPARATION_VALUES_PER_PROBE_ROW: u64 = 16;
+const MAX_TOTAL_DENSE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_PREPARATION_WORDS_PER_PROBE_ROW: u64 = 16;
 
 pub struct PreparedRowAddrMask {
     allow: bool,
@@ -26,8 +29,25 @@ enum FragmentSelection {
     Dense { base: u32, words: Vec<u64> },
 }
 
+fn optimize_sparse_bitmap(bitmap: &RoaringBitmap) -> RoaringBitmap {
+    let mut cloned = bitmap.clone();
+    if !cloned.is_full() {
+        let stats = cloned.statistics();
+        let expanded_bytes = (u64::from(stats.n_run_containers) * 8192)
+            .min(u64::from(stats.n_values_run_containers) * 2);
+        if expanded_bytes <= stats.n_bytes_run_containers * 4 {
+            cloned.remove_run_compression();
+        }
+    }
+    cloned
+}
+
 impl FragmentSelection {
-    fn prepare(selection: &RowAddrSelection, extra_dense_budget: &mut u64) -> Self {
+    fn prepare(
+        selection: &RowAddrSelection,
+        extra_dense_budget: &mut u64,
+        scratch: &mut Vec<u8>,
+    ) -> Self {
         let bitmap = match selection {
             RowAddrSelection::Full => return Self::Full,
             RowAddrSelection::Partial(bitmap) if bitmap.is_full() => return Self::Full,
@@ -47,14 +67,13 @@ impl FragmentSelection {
                 || dense_bytes > *extra_dense_budget
                 || bitmap.len() > (u64::from(max) - u64::from(min)).div_ceil(2)
             {
-                return Self::Sparse(bitmap.clone());
+                return Self::Sparse(optimize_sparse_bitmap(bitmap));
             }
             *extra_dense_budget -= dense_bytes;
         }
-        let mut words = vec![0; num_words as usize];
-        for row in bitmap {
-            words[((row - base) / 64) as usize] |= 1u64 << (row % 64);
-        }
+        let mut words = vec![0u64; num_words as usize];
+        let portable = PortableRoaring::parse(bitmap, scratch);
+        portable.copy_into_dense_words(bitmap, base, &mut words);
         Self::Dense { base, words }
     }
 
@@ -76,14 +95,48 @@ impl PreparedRowAddrMask {
         let rows = match mask.as_ref() {
             RowAddrMask::AllowList(rows) | RowAddrMask::BlockList(rows) => rows,
         };
-        let budget = (probe_rows as u64).saturating_mul(MAX_PREPARATION_VALUES_PER_PROBE_ROW);
-        let mut values = 0_u64;
+        let word_budget = (probe_rows as u64).saturating_mul(MAX_PREPARATION_WORDS_PER_PROBE_ROW);
+        let mut work_words = 0_u64;
+        let mut total_dense_bytes = 0_u64;
+        let mut extra_dense_budget = EXTRA_DENSE_BUDGET;
         for (_, selection) in rows.iter() {
-            values = values.saturating_add(match selection {
-                RowAddrSelection::Full => 1,
-                RowAddrSelection::Partial(bitmap) => bitmap.len().saturating_add(1),
-            });
-            if values > budget {
+            let (frag_words, frag_dense_bytes) = match selection {
+                RowAddrSelection::Full => (1u64, 0u64),
+                RowAddrSelection::Partial(bitmap) if bitmap.is_full() => (1u64, 0u64),
+                RowAddrSelection::Partial(bitmap) => {
+                    if let Some((min, max)) = bitmap.min().zip(bitmap.max()) {
+                        if bitmap.len() == u64::from(max) - u64::from(min) + 1 {
+                            (1u64, 0u64)
+                        } else {
+                            let base = min / 64 * 64;
+                            let num_words = (u64::from(max) - u64::from(base)) / 64 + 1;
+                            let dense_bytes = num_words * 8;
+                            let serialized = bitmap.serialized_size() as u64;
+                            let use_dense = if dense_bytes <= serialized * MAX_DENSE_EXPANSION {
+                                true
+                            } else if dense_bytes <= MAX_SMALL_DENSE_BYTES
+                                && dense_bytes <= extra_dense_budget
+                                && bitmap.len() <= (u64::from(max) - u64::from(min)).div_ceil(2)
+                            {
+                                extra_dense_budget -= dense_bytes;
+                                true
+                            } else {
+                                false
+                            };
+                            if use_dense {
+                                (num_words.saturating_add(1), dense_bytes)
+                            } else {
+                                (serialized.div_ceil(8).saturating_add(1), 0u64)
+                            }
+                        }
+                    } else {
+                        (1u64, 0u64)
+                    }
+                }
+            };
+            work_words = work_words.saturating_add(frag_words);
+            total_dense_bytes = total_dense_bytes.saturating_add(frag_dense_bytes);
+            if work_words > word_budget || total_dense_bytes > MAX_TOTAL_DENSE_BYTES {
                 return Self {
                     allow: false,
                     roaring: Some(mask.clone()),
@@ -100,13 +153,12 @@ impl PreparedRowAddrMask {
     }
 
     fn new(mask: &RowAddrMask) -> Self {
-        let mut mask = mask.clone();
-        let (rows, allow) = match &mut mask {
+        let (rows, allow) = match mask {
             RowAddrMask::AllowList(rows) => (rows, true),
             RowAddrMask::BlockList(rows) => (rows, false),
         };
-        rows.optimize_for_lookup();
         let mut extra_dense_budget = EXTRA_DENSE_BUDGET;
+        let mut scratch = Vec::new();
         Self {
             allow,
             roaring: None,
@@ -115,7 +167,11 @@ impl PreparedRowAddrMask {
                 .map(|(&fragment, selection)| {
                     (
                         fragment,
-                        FragmentSelection::prepare(selection, &mut extra_dense_budget),
+                        FragmentSelection::prepare(
+                            selection,
+                            &mut extra_dense_budget,
+                            &mut scratch,
+                        ),
                     )
                 })
                 .collect(),

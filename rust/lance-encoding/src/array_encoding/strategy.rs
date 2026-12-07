@@ -608,6 +608,24 @@ impl ArrayFieldEncodingStrategy {
     }
 }
 
+/// Released 2.0 readers cannot parse the `decimal:32` and `decimal:64` logical
+/// types at any depth, including inside a packed struct, so the 2.0 grammar
+/// refuses a field that holds one anywhere in its tree.
+fn reject_decimal32_and_decimal64(field: &Field) -> Result<()> {
+    if field.logical_type.is_decimal32_or_decimal64() {
+        return Err(Error::invalid_input(format!(
+            "field '{}' has data type {}, which the selected file format cannot store; \
+             write Decimal32 and Decimal64 columns with file version 2.3 or later",
+            field.name,
+            field.data_type()
+        )));
+    }
+    field
+        .children
+        .iter()
+        .try_for_each(reject_decimal32_and_decimal64)
+}
+
 impl Default for ArrayFieldEncodingStrategy {
     fn default() -> Self {
         Self::new()
@@ -625,6 +643,9 @@ impl FieldEncodingStrategy for ArrayFieldEncodingStrategy {
         column_index: &mut ColumnIndexSequence,
         context: &FieldEncodingContext<'_>,
     ) -> Result<Box<dyn FieldEncoder>> {
+        // Children recurse through `create_field_encoder_raw`, not back through
+        // here, so check the whole tree once up front.
+        reject_decimal32_and_decimal64(field)?;
         let encoder = self.create_field_encoder_raw(field, column_index, context)?;
         Ok(Box::new(ValidatingFieldEncoder::new(
             encoder,
