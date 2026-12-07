@@ -45,13 +45,13 @@ Maintainers with GitHub write access are additionally encouraged to:
 | Matt Basta             | mattbasta            | Runway AI         |                     |                                                    |
 | Giuseppe Battista      | giusedroid           | AWS               |                     |                                                    |
 | Timothy Carambat       | timothycarambat      | Anything LLM      |                     |                                                    |
-| Ayush Chaurasia        | AyushExel            | LanceDB           |                     |                                                    |
+| Ayush Chaurasia        | AyushExel            |                   |                     |                                                    |
 | Chongchen Chen         | chenkovsky           | MiraclePlus       |                     |                                                    |
-| Akela Drissner-Schmid  | akelad               | dltHub            |                     |                                                    |
+| Akela Drissner-Schmid  | akelad               | Enam Co.          |                     |                                                    |
 | Ty Dunn                | TyDunn               | Continue          |                     |                                                    |
 | Enwei Jiao             | jiaoew1991           | Luma.ai           | ✓                   | Milvus Maintainer                                  |
 | Bryan Keller           | bryanck              | Netflix           |                     | Apache Iceberg Committer                           |
-| Aman Kishore           | AmanKishore          | Harvey.ai         |                     |                                                    |
+| Aman Kishore           | AmanKishore          | Niteshift         |                     |                                                    |
 | Sangwu Lee             | RE-N-Y               | Krea.ai           |                     |                                                    |
 | Jeremy Leibs           | jleibs               | Genesis AI        |                     |                                                    |
 | Haocheng Liu           | HaochengLIU          | Seven Research    | ✓                   |                                                    |
@@ -59,8 +59,8 @@ Maintainers with GitHub write access are additionally encouraged to:
 | Dan Rammer             | hamersaw             | LanceDB           | ✓                   |                                                    |
 | Rong Rong              | walterddr            | Google DeepMind   |                     | Apache Pinot PMC Member, Apache Flink Committer    |
 | Nat Roth               | nrothGIT             | Meta AI           |                     |                                                    |
-| Kevin Shaffer-Morrison | kevinshaffermorrison | AWS               |                     |                                                    |
-| Noah Shpak             | noahshpak            | Thinking Machines |                     |                                                    |
+| Kevin Shaffer-Morrison | kevinshaffermorrison | Supabase          |                     |                                                    |
+| Noah Shpak             | noahshpak            | Meta              |                     |                                                    |
 | Chunxu Tang            | ChunxuTang           | Google            |                     | PrestoDB Committer                                 |
 | Ankit Vij              | ankitvij-db          | Databricks        |                     |                                                    |
 | Beinan Wang            | beinan               | Microsoft AI      |                     | Alluxio PMC Member, Presto TSC Member              |
