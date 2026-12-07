@@ -1337,7 +1337,8 @@ mod tests {
     use lance_index::scalar::BuiltinIndexType;
     use lance_index::scalar::{
         AnyQuery, BloomFilterQuery, FullTextSearchQuery, LabelListQuery, SargableQuery,
-        SearchResult, TextQuery, TokenQuery, inverted::tokenizer::InvertedIndexParams,
+        SearchResult, TextQuery, TokenQuery, bitmap::BITMAP_LOOKUP_NAME,
+        inverted::tokenizer::InvertedIndexParams, json::JsonQuery,
     };
     use lance_index::vector::bq::RQBuildParams;
     use lance_index::vector::hnsw::builder::HnswBuildParams;
@@ -2956,18 +2957,6 @@ mod tests {
             ("write_btree_index", StageIo::Write),
         ]
     )]
-    #[case::bitmap(
-        "id",
-        IndexType::Bitmap,
-        ScalarIndexParams::for_builtin(BuiltinIndexType::Bitmap),
-        None,
-        true,
-        &[
-            ("load_data", StageIo::Any),
-            ("sort_values", StageIo::Read),
-            ("write_bitmap_index", StageIo::Write),
-        ]
-    )]
     #[case::bitmap_segment(
         "id",
         IndexType::Bitmap,
@@ -3623,105 +3612,84 @@ mod tests {
         assert_eq!(matched, 64);
     }
 
-    fn bitmap_build_test_batch() -> RecordBatch {
-        let batch = arrow_array::record_batch!(
-            ("id", Int32, [0, 1, 2, 3, 4, 5]),
-            (
-                "category",
-                Int32,
-                [Some(1), None, Some(3), Some(1), Some(3), None]
-            ),
-            (
-                "doc",
-                Utf8,
-                [
-                    r#"{"x":1}"#,
-                    r#"{"x":null}"#,
-                    r#"{"x":3}"#,
-                    r#"{"x":1}"#,
-                    r#"{"x":3}"#,
-                    r#"{"x":null}"#
-                ]
-            )
-        )
-        .unwrap();
-        let mut fields = batch.schema().fields().to_vec();
-        fields[2] = Arc::new(fields[2].as_ref().clone().with_metadata(HashMap::from([(
+    #[tokio::test]
+    async fn test_json_bitmap_builds_and_commits_fragment_segments() {
+        let json_metadata = HashMap::from([(
             lance_arrow::ARROW_EXT_NAME_KEY.to_string(),
             lance_arrow::json::ARROW_JSON_EXT_NAME.to_string(),
-        )])));
-        RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), batch.columns().to_vec()).unwrap()
-    }
-
-    #[rstest]
-    #[case::bitmap(IndexType::Bitmap, false, vec![0, 1])]
-    #[case::scalar(IndexType::Scalar, false, vec![0, 1])]
-    #[case::json_single_fragment(IndexType::Scalar, true, vec![0])]
-    #[case::json_multiple_fragments(IndexType::Scalar, true, vec![0, 1])]
-    #[tokio::test]
-    async fn test_bitmap_execute_uncommitted_writes_canonical_segment(
-        #[case] index_type: IndexType,
-        #[case] is_json: bool,
-        #[case] fragments: Vec<u32>,
-    ) {
-        let batch = bitmap_build_test_batch();
-        let mut dataset = Dataset::write(
-            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
-            "memory://",
-            Some(WriteParams {
-                max_rows_per_file: 2,
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
-        let (column, expression, params) = if is_json {
-            (
+        )]);
+        let mut dataset = gen_batch()
+            .col("id", lance_datagen::array::step::<Int32Type>())
+            .col(
                 "doc",
-                "json_get_int(doc, 'x')",
-                ScalarIndexParams::new("json".into()).with_params(&serde_json::json!({
-                    "target_index_type": "bitmap", "path": "x"
-                })),
+                lance_datagen::array::cycle_utf8_literals(&[r#"{"x":3}"#, r#"{"x":null}"#])
+                    .with_metadata(json_metadata),
             )
-        } else {
-            (
-                "category",
-                "category",
-                ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::Bitmap),
-            )
-        };
-        let expected_fragments = fragments.iter().copied().collect();
-        let segment = CreateIndexBuilder::new(&mut dataset, &[column], index_type, &params)
-            .name("bitmap_segment".into())
-            .fragments(fragments)
-            .execute_uncommitted()
+            .into_ram_dataset(FragmentCount::from(3), FragmentRowCount::from(2))
             .await
             .unwrap();
-        assert_eq!(segment.fragment_bitmap, Some(expected_fragments));
-        let files = segment.files.as_ref().unwrap();
-        assert_eq!(files.len(), 1);
-        assert_eq!(
-            files[0].path,
-            lance_index::scalar::bitmap::BITMAP_LOOKUP_NAME
-        );
+        let params = ScalarIndexParams::new("json".into()).with_params(&serde_json::json!({
+            "target_index_type": "bitmap",
+            "path": "x"
+        }));
+        let mut segments = Vec::new();
+        for fragments in [vec![0], vec![1, 2]] {
+            let segment =
+                CreateIndexBuilder::new(&mut dataset, &["doc"], IndexType::Scalar, &params)
+                    .name("bitmap_segment".into())
+                    .fragments(fragments.clone())
+                    .execute_uncommitted()
+                    .await
+                    .unwrap();
+            assert_eq!(segment.fragment_bitmap, Some(fragments.iter().collect()));
+            let files = segment.files.as_ref().unwrap();
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].path, BITMAP_LOOKUP_NAME);
+
+            // The scanner restricts hits to the advertised coverage, so look up the
+            // postings directly to catch rows from fragments we did not select.
+            let index = crate::index::scalar::open_scalar_index(
+                &dataset,
+                "doc",
+                &segment,
+                &NoOpMetricsCollector,
+            )
+            .await
+            .unwrap();
+            for (offset, predicate) in [
+                (0, SargableQuery::Equals(ScalarValue::Int64(Some(3)))),
+                (1, SargableQuery::IsNull()),
+            ] {
+                let query = JsonQuery::new(Arc::new(predicate), "x".into());
+                let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
+                let SearchResult::Exact(mask) = result else {
+                    panic!("expected exact result, got {result:?}");
+                };
+                let actual = mask.true_rows().row_addrs().unwrap().collect::<Vec<_>>();
+                let expected = fragments
+                    .iter()
+                    .map(|&fragment| RowAddress::new_from_parts(fragment, offset))
+                    .collect::<Vec<_>>();
+                assert_eq!(actual, expected);
+            }
+            segments.push(segment);
+        }
 
         dataset
-            .commit_existing_index_segments("bitmap_segment", column, vec![segment])
+            .commit_existing_index_segments("bitmap_segment", "doc", segments)
             .await
             .unwrap();
         let mut scan = dataset.scan();
         scan.project(&["id"])
             .unwrap()
-            .filter(&format!("{expression} = 3 OR {expression} IS NULL"))
+            .filter("json_get_int(doc, 'x') = 3")
             .unwrap();
-        assert!(
-            scan.explain_plan(false)
-                .await
-                .unwrap()
-                .contains("ScalarIndex")
-        );
-        let actual = scan.try_into_batch().await.unwrap();
-        assert_eq!(actual["id"].as_ref(), &Int32Array::from(vec![1, 2, 4, 5]));
+        let plan = scan.explain_plan(false).await.unwrap();
+        assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+        let results = scan.try_into_batch().await.unwrap();
+        let mut ids = results["id"].as_primitive::<Int32Type>().values().to_vec();
+        ids.sort_unstable();
+        assert_eq!(ids, [0, 2, 4]);
     }
 
     #[rstest]
@@ -3737,13 +3705,17 @@ mod tests {
     fn test_bitmap_fragment_build_rejects_caller_uuid(
         #[case] index_type: IndexType,
         #[case] params: ScalarIndexParams,
-        #[values(&[][..], &[0][..])] fragments: &[u32],
     ) {
         let uuid = Uuid::new_v4();
-        let err = ensure_index_uuid_allowed(index_type, &params, Some(fragments), Some(&uuid))
-            .unwrap_err();
-        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
-        assert!(err.to_string().contains("index_uuid"), "{err}");
+        for fragments in [&[][..], &[0][..]] {
+            let err = ensure_index_uuid_allowed(index_type, &params, Some(fragments), Some(&uuid))
+                .unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+            assert!(
+                err.to_string().contains("index_uuid is no longer accepted"),
+                "{err}"
+            );
+        }
         ensure_index_uuid_allowed(index_type, &params, None, Some(&uuid)).unwrap();
     }
 
