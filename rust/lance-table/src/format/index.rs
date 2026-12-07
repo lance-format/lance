@@ -321,6 +321,23 @@ impl IndexMetadata {
             .unwrap_or_default()
     }
 
+    /// Returns a map of relative file paths to their persisted Lance file
+    /// metadata tail size hints (bytes from schema/global-buffers start to EOF).
+    pub fn file_metadata_size_map(&self) -> HashMap<String, u64> {
+        self.files
+            .as_ref()
+            .map(|files| {
+                files
+                    .iter()
+                    .filter_map(|f| {
+                        f.file_metadata_size_bytes
+                            .map(|meta_size| (f.path.clone(), meta_size.get()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Returns the total size of all files in this index segment in bytes.
     /// Returns None if file information is not available.
     pub fn total_size_bytes(&self) -> Option<u64> {

@@ -619,12 +619,41 @@ public class VectorIndexTest {
       assertEquals(
           Set.of(fragments.get(0).getId(), fragments.get(1).getId()),
           new HashSet<>(merged.fragments().orElseThrow()));
+      Map<String, IndexFile> mergedFiles = new java.util.HashMap<>();
+      for (IndexFile f : merged.getFiles().orElseThrow()) {
+        mergedFiles.put(f.getPath(), f);
+      }
+      for (String expectedFile : List.of("index.idx", "auxiliary.idx")) {
+        IndexFile f = mergedFiles.get(expectedFile);
+        assertNotNull(f, "merged segment missing " + expectedFile);
+        long metaSize = f.getFileMetadataSizeBytes().orElseThrow();
+        assertTrue(metaSize > 0 && metaSize <= f.getSizeBytes());
+      }
       assertEquals(
           1,
           dataset
               .commitExistingIndexSegments(
                   TestVectorDataset.indexName, TestVectorDataset.vectorColumnName, List.of(merged))
               .size());
+      try (RootAllocator reopenAllocator = new RootAllocator();
+          Dataset reopened = Dataset.open(dataset.uri(), reopenAllocator)) {
+        Index committed =
+            reopened.getIndexes().stream()
+                .filter(idx -> TestVectorDataset.indexName.equals(idx.name()))
+                .findFirst()
+                .orElseThrow();
+        Map<String, IndexFile> committedFiles = new java.util.HashMap<>();
+        for (IndexFile f : committed.getFiles().orElseThrow()) {
+          committedFiles.put(f.getPath(), f);
+        }
+        for (String expectedFile : List.of("index.idx", "auxiliary.idx")) {
+          IndexFile f = committedFiles.get(expectedFile);
+          assertNotNull(f, "committed segment missing " + expectedFile);
+          assertEquals(
+              mergedFiles.get(expectedFile).getFileMetadataSizeBytes(),
+              f.getFileMetadataSizeBytes());
+        }
+      }
 
       float[] key = new float[32];
       for (int i = 0; i < key.length; i++) {

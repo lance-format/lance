@@ -10,8 +10,13 @@ use lance_io::utils::{read_last_block, read_version};
 /// stable row ids, and an optimize pass that only appends a delta reads no existing
 /// row at all. Such a pass must therefore build no filter, and a pass that does
 /// merge must build one and reuse it across partitions.
+#[rstest::rstest]
+#[case::automatic(OptimizeOptions::new())]
+#[case::fixed(OptimizeOptions::append())]
 #[tokio::test]
-async fn test_optimize_builds_merge_filters_only_when_merging() {
+async fn test_optimize_builds_merge_filters_only_when_merging(
+    #[case] append_options: OptimizeOptions,
+) {
     let test_dir = TempStrDir::default();
     let test_uri = test_dir.as_str();
 
@@ -85,7 +90,7 @@ async fn test_optimize_builds_merge_filters_only_when_merging() {
         Some(new_data(unindexed.clone()).await),
         "vector",
         &sources,
-        &OptimizeOptions::new(),
+        &append_options,
         None,
     )
     .await

@@ -47,7 +47,7 @@ use super::{
     global_heap_to_batch, rotated_partition_centroid_slice,
 };
 
-pub(super) type RabitIndex = IVFIndex<FlatIndex, RabitQuantizer>;
+pub(crate) type RabitIndex = IVFIndex<FlatIndex, RabitQuantizer>;
 
 /// Creates runtime execution state for an opened RaBitQ index with current plane storage.
 ///
@@ -239,6 +239,7 @@ pub struct RabitScanContext {
 pub struct RabitPreparedPartition(PreparedRabitPartition);
 
 enum PreparedRabitPartition {
+    Empty,
     Ordinary(PreparedPartitionSearch<FlatIndex, RabitQuantizer>),
     Planes {
         sign: Box<RabitSignPartition>,
@@ -403,19 +404,19 @@ impl RabitScanContext {
             extra_bytes = None;
             self.index.load_query_partition(partition_id, metrics).await
         };
-        let mut prepared = self
-            .index
-            .prepare_partition(
-                partition_id,
-                query,
-                dist_q_c,
-                self.pre_filter.clone(),
-                metrics,
-                self.raw_query.clone(),
-                !shared_heap,
-                load,
-            )
-            .await?;
+        // Keep the partition read and prefilter join on the heap so the
+        // preparation stream can hold small futures for in-flight partitions.
+        let mut prepared = Box::pin(self.index.prepare_partition(
+            partition_id,
+            query,
+            dist_q_c,
+            self.pre_filter.clone(),
+            metrics,
+            self.raw_query.clone(),
+            !shared_heap,
+            load,
+        ))
+        .await?;
         // Match the eager charge after the partition filter is prepared.
         if let Some(extra) = extra_bytes {
             let Some(bytes) = prepared.part_entry.size_bytes().checked_add(extra) else {
@@ -450,6 +451,10 @@ impl RabitScanContext {
         partition_id: usize,
         dist_q_c: f32,
     ) -> Result<RabitPreparedPartition> {
+        self.index.validate_query_partition_id(partition_id)?;
+        if self.pre_filter.selects_nothing() {
+            return Ok(RabitPreparedPartition(PreparedRabitPartition::Empty));
+        }
         if let Some(signs) = self.prepare_fast_signs(partition_id, dist_q_c).await? {
             return Ok(RabitPreparedPartition(PreparedRabitPartition::Ordinary(
                 signs,
@@ -687,6 +692,7 @@ impl RabitScanContext {
         heap: &mut BinaryHeap<OrderedNode<u64>>,
     ) -> Result<()> {
         match prepared.0 {
+            PreparedRabitPartition::Empty => Ok(()),
             PreparedRabitPartition::Ordinary(prepared) => {
                 self.index.scratch_pool.with_scratch(|scratch| {
                     prepared.accumulate_into(heap, scratch, self.metrics.as_ref())

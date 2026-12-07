@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::sync::atomic::AtomicUsize;
+use std::thread::{self, ThreadId};
+
 use super::super::partition::validate_no_impact_scorer_upper_bound;
 use super::*;
 
@@ -84,6 +87,104 @@ async fn test_bm25_search_uses_global_idf() {
             expected_idf
         );
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_resident_phrase_miss_uses_cpu_pool() {
+    struct ScoringMetrics {
+        runtime_thread: ThreadId,
+        comparisons: AtomicUsize,
+        runtime_comparisons: AtomicUsize,
+    }
+
+    impl MetricsCollector for ScoringMetrics {
+        fn record_parts_loaded(&self, _: usize) {}
+
+        fn record_index_loads(&self, _: usize) {}
+
+        fn record_comparisons(&self, count: usize) {
+            self.comparisons.fetch_add(count, Ordering::Relaxed);
+            if thread::current().id() == self.runtime_thread {
+                self.runtime_comparisons.fetch_add(count, Ordering::Relaxed);
+            }
+        }
+    }
+
+    let tmpdir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        tmpdir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let index_params = InvertedIndexParams::default().with_position(true);
+    let format = index_params.resolved_format_version();
+    let block_size = index_params.posting_block_size();
+    let mut builder = InnerBuilder::new_with_format_version_and_block_size(
+        0,
+        true,
+        TokenSetFormat::default(),
+        format,
+        block_size,
+    );
+    let num_docs = (4 * block_size) as u32;
+    for doc_id in 0..num_docs {
+        builder.docs.append(u64::from(doc_id), 3);
+    }
+    // Every document contains both terms, but they are never adjacent.
+    for (term, position) in [("alpha", 0), ("beta", 2)] {
+        builder.tokens.get_or_add(term);
+        let mut postings = PostingListBuilder::new_with_posting_tail_codec_and_block_size(
+            true,
+            format.posting_tail_codec(),
+            block_size,
+        );
+        for doc_id in 0..num_docs {
+            postings.add(doc_id, PositionRecorder::Position(vec![position].into()));
+        }
+        builder.posting_lists.push(postings);
+    }
+    builder.write(store.as_ref()).await.unwrap();
+    write_test_metadata(&store, vec![0], index_params).await;
+    let cache = LanceCache::with_capacity(4 * 1024 * 1024);
+    let index = InvertedIndex::load(store, None, &cache).await.unwrap();
+    let prewarm = index
+        .prewarm_with_options_result(&FtsPrewarmOptions::new().with_position(true))
+        .await
+        .unwrap();
+    assert!(prewarm.fully_resident);
+
+    let metrics = Arc::new(ScoringMetrics {
+        runtime_thread: thread::current().id(),
+        comparisons: AtomicUsize::new(0),
+        runtime_comparisons: AtomicUsize::new(0),
+    });
+    let tokens = Arc::new(Tokens::new(
+        vec!["alpha".to_owned(), "beta".to_owned()],
+        DocType::Text,
+    ));
+    let params = Arc::new(
+        FtsSearchParams::new()
+            .with_limit(Some(10))
+            .with_phrase_slop(Some(0)),
+    );
+    let (row_ids, _) = index
+        .bm25_search(
+            tokens,
+            params,
+            Operator::And,
+            Arc::new(NoFilter),
+            metrics.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(row_ids.is_empty());
+    assert!(metrics.comparisons.load(Ordering::Relaxed) > 0);
+    assert_eq!(
+        metrics.runtime_comparisons.load(Ordering::Relaxed),
+        0,
+        "phrase scoring occupied the current-thread Tokio runtime"
+    );
 }
 
 async fn write_test_partition_with_optional_impacts(
@@ -752,6 +853,60 @@ async fn test_resident_modern_search_loads_partition_stats_without_global_stats(
             .iter()
             .all(|partition| partition.docs.cached_stats().is_some())
     );
+}
+
+#[test]
+fn rescore_folds_positions_in_term_index_order() {
+    let scorer = MemBM25Scorer::new(1_000, 100, HashMap::from([("alpha".to_owned(), 1)]));
+    let doc_length = 10;
+    let doc_weight = scorer.doc_weight(1, doc_length);
+    assert!(doc_weight.is_finite() && doc_weight > 0.0);
+
+    // One dominant position and three small ones. A left-to-right fold drops
+    // the small terms, so this fixture distinguishes it from summing the
+    // first position alone and the rest separately.
+    let idf_by_position = vec![
+        1.0e8 / doc_weight,
+        3.0 / doc_weight,
+        3.0 / doc_weight,
+        3.0 / doc_weight,
+    ];
+    let position_scores = idf_by_position
+        .iter()
+        .map(|idf| idf * doc_weight)
+        .collect::<Vec<_>>();
+    let folded = position_scores
+        .iter()
+        .fold(0.0_f32, |sum, score| sum + score);
+    let first_position_alone = position_scores[0]
+        + position_scores[1..]
+            .iter()
+            .fold(0.0_f32, |sum, score| sum + score);
+    assert_ne!(
+        folded.to_bits(),
+        first_position_alone.to_bits(),
+        "fixture must distinguish folding positions from summing expansions first"
+    );
+
+    let freqs = (0..4).map(|term_index| (term_index, 1)).collect::<Vec<_>>();
+    let scored = rescore_partition_candidates(
+        PartitionCandidates {
+            idf_by_position,
+            grouped_expansions: Vec::new(),
+            candidates: vec![DocCandidate {
+                document: 42u64,
+                posting_doc_id: 42,
+                freqs,
+                doc_length,
+            }],
+        },
+        &scorer,
+    );
+
+    // Term indices are the order WAND folded when it admitted the document,
+    // so rescoring must fold the same way or a threshold could reject a document
+    // that this score would have kept.
+    assert_eq!(scored, vec![(42u64, folded)]);
 }
 
 async fn search_test_impact_partition(

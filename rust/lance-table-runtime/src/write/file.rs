@@ -16,7 +16,9 @@ use lance_file::versions::v1::writer::{
 };
 use lance_file::{
     versions as file_versions,
-    writer::{self as current_writer, FileWriteSummary, FileWriter, FileWriterOptions},
+    writer::{
+        self as current_writer, FileWriteResult, FileWriteSummary, FileWriter, FileWriterOptions,
+    },
 };
 use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
 use lance_io::traits::Writer;
@@ -27,6 +29,7 @@ use object_store::ObjectStoreExt;
 use object_store::path::Path;
 
 use super::bases::blob_v2_external_base_resolver;
+use super::schema::validate_decimal32_and_decimal64;
 use super::schema_adapter::SchemaAdapter;
 use super::{ExternalBlobMode, WriteParams};
 use crate::Table;
@@ -226,15 +229,19 @@ impl V2WriterAdapter {
 
     /// Finish the blob sidecars and the data file.
     pub(crate) async fn finish_file(&mut self) -> Result<FileWriteSummary> {
+        Ok(self.finish_file_with_metadata_size().await?.summary())
+    }
+
+    async fn finish_file_with_metadata_size(&mut self) -> Result<FileWriteResult> {
         let result = async {
             if let Some(pre) = self.preprocessor.as_mut() {
                 pre.finish().await?;
             }
-            let summary = self.writer.finish().await?;
+            let write_result = self.writer.finish_with_metadata_size().await?;
             if let Some(promotion) = &self.promotion {
                 promotion.promote().await?;
             }
-            Ok(summary)
+            Ok(write_result)
         }
         .await;
         if result.is_err()
@@ -315,7 +322,8 @@ impl GenericWriter for V2WriterAdapter {
             .iter()
             .map(|(_, column_index)| *column_index as i32)
             .collect::<Vec<_>>();
-        let write_summary = self.finish_file().await?;
+        let write_result = self.finish_file_with_metadata_size().await?;
+        let write_summary = write_result.summary();
         let mut data_file = self
             .data_file
             .take()
@@ -323,6 +331,7 @@ impl GenericWriter for V2WriterAdapter {
         data_file.fields = field_ids.into();
         data_file.column_indices = column_indices.into();
         data_file.file_size_bytes = NonZero::new(write_summary.size_bytes).into();
+        data_file.file_metadata_size_bytes = Some(write_result.metadata_size_bytes());
         let num_rows = u32::try_from(write_summary.num_rows).map_err(|_| {
             Error::internal(format!(
                 "data file has {} rows, exceeding the fragment capacity of {} rows",
@@ -612,6 +621,7 @@ pub async fn open_writer(
     base_dir: &Path,
     options: WriterOptions,
 ) -> Result<Box<dyn GenericWriter>> {
+    validate_decimal32_and_decimal64(schema, version)?;
     match version {
         ConcreteFileVersion::V1 => open_v1_writer(object_store, schema, base_dir, options).await,
         ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1 => {

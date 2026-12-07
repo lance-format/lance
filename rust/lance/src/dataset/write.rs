@@ -43,12 +43,16 @@ pub use super::progress::{WriteProgressFn, WriteStats};
 pub use commit::{CommitBuilder, DEFAULT_COMMIT_TIMEOUT};
 pub use delete::{DeleteBuilder, DeleteResult, UncommittedDelete};
 pub use insert::InsertBuilder;
+pub use lance_table::feature_flags::ZONE_WRITE_SEEDS_VERSION_KEY;
 pub use lance_table_runtime::write::{
     AutoCleanupParams, ExternalBlobMode, GenericWriter, PRIMARY_BASE_ID, TargetBaseInfo, WriteMode,
 };
 pub(crate) use lance_table_runtime::write::{
-    cleanup_data_fragments, dictionary_budget, promote_legacy_blob_schema,
-    validate_and_resolve_target_bases_with_primary,
+    cleanup_data_fragments, dictionary_budget, validate_and_resolve_target_bases_with_primary,
+};
+pub use seeds::{
+    ZONE_WRITE_SEEDS_ENABLED_KEY, ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY,
+    ZONE_WRITE_SEEDS_STORE_NULL_BITMAP_KEY,
 };
 
 /// Dataset write parameters with a Lance session.

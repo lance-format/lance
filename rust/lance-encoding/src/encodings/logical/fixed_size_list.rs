@@ -182,6 +182,112 @@ impl StructuralFieldScheduler for StructuralFixedSizeListScheduler {
 }
 
 #[derive(Debug)]
+pub(crate) struct ReusableFixedSizeListScheduler {
+    child: Box<dyn crate::decoder::ReusableFieldScheduler>,
+    dimension: u64,
+}
+
+impl ReusableFixedSizeListScheduler {
+    pub(crate) fn new(
+        child: Box<dyn crate::decoder::ReusableFieldScheduler>,
+        dimension: i32,
+    ) -> Self {
+        Self {
+            child,
+            dimension: dimension as u64,
+        }
+    }
+
+    fn child_ranges(&self, ranges: &[Range<u64>]) -> Result<Vec<Range<u64>>> {
+        ranges
+            .iter()
+            .map(|range| {
+                let start = range.start.checked_mul(self.dimension).ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "fixed-size-list child range start overflowed: {} * {}",
+                        range.start, self.dimension
+                    ))
+                })?;
+                let end = range.end.checked_mul(self.dimension).ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "fixed-size-list child range end overflowed: {} * {}",
+                        range.end, self.dimension
+                    ))
+                })?;
+                Ok(start..end)
+            })
+            .collect()
+    }
+}
+
+impl StructuralFieldScheduler for ReusableFixedSizeListScheduler {
+    fn schedule_ranges<'a>(
+        &'a self,
+        ranges: &[Range<u64>],
+        filter: &FilterExpression,
+    ) -> Result<Box<dyn StructuralSchedulingJob + 'a>> {
+        let child_ranges = self.child_ranges(ranges)?;
+        let child = self.child.schedule_ranges(&child_ranges, filter)?;
+        Ok(Box::new(StructuralFixedSizeListSchedulingJob::new(
+            child,
+            self.dimension,
+        )))
+    }
+
+    fn initialize<'a>(
+        &'a mut self,
+        requested_ranges: Option<&'a [Range<u64>]>,
+        filter: &'a FilterExpression,
+        context: &'a SchedulerContext,
+    ) -> BoxFuture<'a, Result<()>> {
+        let child_ranges = match requested_ranges.map(|ranges| self.child_ranges(ranges)) {
+            Some(Ok(child_ranges)) => Some(child_ranges),
+            Some(Err(error)) => return std::future::ready(Err(error)).boxed(),
+            None => None,
+        };
+        async move {
+            self.child
+                .initialize(child_ranges.as_deref(), filter, context)
+                .await
+        }
+        .boxed()
+    }
+}
+
+impl crate::decoder::ReusableFieldScheduler for ReusableFixedSizeListScheduler {
+    fn try_pin_initialized(
+        &self,
+        requested_ranges: Option<&[Range<u64>]>,
+        pinned: &mut crate::decoder::PinnedPages,
+    ) -> bool {
+        match requested_ranges.map(|ranges| self.child_ranges(ranges)) {
+            Some(Ok(child_ranges)) => self.child.try_pin_initialized(Some(&child_ranges), pinned),
+            Some(Err(_)) => false,
+            None => self.child.try_pin_initialized(None, pinned),
+        }
+    }
+
+    fn initialize_and_pin<'a>(
+        &'a self,
+        requested_ranges: Option<&'a [Range<u64>]>,
+        filter: &'a FilterExpression,
+        context: &'a SchedulerContext,
+    ) -> BoxFuture<'a, Result<crate::decoder::PinnedPages>> {
+        let child_ranges = match requested_ranges.map(|ranges| self.child_ranges(ranges)) {
+            Some(Ok(child_ranges)) => Some(child_ranges),
+            Some(Err(error)) => return std::future::ready(Err(error)).boxed(),
+            None => None,
+        };
+        async move {
+            self.child
+                .initialize_and_pin(child_ranges.as_deref(), filter, context)
+                .await
+        }
+        .boxed()
+    }
+}
+
+#[derive(Debug)]
 struct StructuralFixedSizeListSchedulingJob<'a> {
     child: Box<dyn StructuralSchedulingJob + 'a>,
     dimension: u64,
