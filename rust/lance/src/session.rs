@@ -15,6 +15,7 @@ use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 use lance_index::IndexType;
 use lance_io::object_store::ObjectStoreRegistry;
+use lance_io::read_budget::ReadMemoryBudget;
 use lance_io::spill::SpillStore;
 
 pub use lance_core::utils::request_planner::{
@@ -400,6 +401,66 @@ impl Session {
         self.datafusion_session
             .as_ref()
             .and_then(|session| session.downcast_ref())
+    }
+
+    /// Bounds the memory that data reads of this session's datasets hold to
+    /// `limit_bytes`. The index and metadata caches are bounded by their own
+    /// capacities and are not counted.
+    ///
+    /// Each read reserves the bytes it is about to load and waits while read
+    /// ahead would exceed the limit. A read that holds nothing still proceeds
+    /// when its next unit does not fit, one query at a time, so the limit can
+    /// be exceeded by what that query needs at once. [`Dataset::take`] is
+    /// charged without waiting, since its caller may hold a paused scan.
+    ///
+    /// Readers belong to the query whose DataFusion task context they run
+    /// with, and the readers of one query share its permission to go over the
+    /// limit, so give each execution its own task context.
+    ///
+    /// It limits what reads admit, not the process's memory. It does not
+    /// count index loads, operators after the scan such as sorts and joins,
+    /// or output a read has handed on. Datasets share one limit when they are
+    /// opened with the same session:
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance::dataset::builder::DatasetBuilder;
+    /// # use lance::session::Session;
+    /// # async fn open(first: &str, second: &str) -> lance::Result<()> {
+    /// let session = Arc::new(Session::default().with_read_memory_limit(2 << 30));
+    /// let first = DatasetBuilder::from_uri(first)
+    ///     .with_session(session.clone())
+    ///     .load()
+    ///     .await?;
+    /// let second = DatasetBuilder::from_uri(second)
+    ///     .with_session(session)
+    ///     .load()
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// [`Dataset::take`]: crate::Dataset::take
+    pub fn with_read_memory_limit(self, limit_bytes: u64) -> Self {
+        self.with_read_memory_budget(ReadMemoryBudget::new(limit_bytes))
+    }
+
+    /// [`Self::with_read_memory_limit`] with a budget configured beyond its
+    /// limit, such as how many units it splits reads into, or with a budget
+    /// another session already uses, so the reads of both share one limit.
+    pub fn with_read_memory_budget(mut self, budget: impl Into<Arc<ReadMemoryBudget>>) -> Self {
+        self.table_session = Arc::new(
+            self.table_session
+                .as_ref()
+                .clone()
+                .with_read_budget(budget.into()),
+        );
+        self
+    }
+
+    /// The budget bounding the memory of this session's reads, if any.
+    pub fn read_budget(&self) -> Option<&Arc<ReadMemoryBudget>> {
+        self.table_session.read_budget()
     }
 
     /// Return a reference to the session's spill store.

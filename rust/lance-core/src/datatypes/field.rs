@@ -20,7 +20,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field as ArrowField};
 use lance_arrow::{
-    ARROW_EXT_NAME_KEY, BLOB_META_KEY, BLOB_V2_EXT_NAME, DataTypeExt,
+    ARROW_EXT_NAME_KEY, BLOB_META_KEY, BLOB_V2_EXT_NAME, DataTypeExt, FieldEncodingConfig,
     json::{is_arrow_json_field, is_json_field},
 };
 
@@ -1326,14 +1326,11 @@ impl Field {
         None
     }
 
-    // Check if field has metadata `packed` set to true, this check is case insensitive.
+    /// Check whether metadata enables packed struct encoding.
+    ///
+    /// See [`FieldEncodingConfig::from_metadata`] for accepted keys and values.
     pub fn is_packed_struct(&self) -> bool {
-        PACKED_KEYS.iter().any(|key| {
-            self.metadata
-                .get(*key)
-                .map(|value| str_is_truthy(value))
-                .unwrap_or(false)
-        })
+        FieldEncodingConfig::from_metadata(&self.metadata).is_packed
     }
 
     /// Return true if the field is a leaf field.

@@ -1166,7 +1166,7 @@ async fn test_batch_size_bytes_across_data_files() {
 // Payloads vary per row so they do not collapse under compression.
 // The legacy `lance-encoding:blob` metadata marker is rejected for file
 // version >= 2.2, so fixtures must use the v2 logical array.
-fn v2_blob_array(rows: usize, base: usize) -> ArrayRef {
+pub(super) fn v2_blob_array(rows: usize, base: usize) -> ArrayRef {
     let mut builder = BlobArrayBuilder::new(rows);
     for r in 0..rows {
         let seed = (base + r).wrapping_mul(2654435761);

@@ -22,7 +22,7 @@ impl RowStreamRead {
             .filter_map(|(i, key)| key.map(|key| (key, i as u32)))
             .collect();
         if positions.len() != keys.len() - keys.null_count() {
-            let admission = self.materialization_context.admission();
+            let admission = self.materialization_context.admission(None);
             let batches = self
                 .execute_batch(batch, batch_index, admission, decode_parallelism)
                 .await?;
@@ -165,8 +165,20 @@ impl RowStreamRead {
         };
         let batches = if let Some(rows) = fixed_row_limit.filter(|&rows| rows < batch_target_rows) {
             StrictBatchSizeStream::new(input, rows).left_stream()
+        } else if self.scan_budget.is_none() {
+            coalesce_batches(input, batch_target_rows)
+                .left_stream()
+                .right_stream()
         } else {
-            coalesce_batches(input, batch_target_rows).right_stream()
+            let this = self.clone();
+            // Each batch is read under one reservation, so a large input batch
+            // is split too.
+            futures::stream::once(async move {
+                StrictBatchSizeStream::new(input, this.budgeted_batch_rows(batch_target_rows).await)
+            })
+            .flatten()
+            .right_stream()
+            .right_stream()
         };
         let batches = if self.source.read_options.unordered_row_stream
             && self.source.materialization_output_schema.is_none()
@@ -195,12 +207,16 @@ impl RowStreamRead {
                 .map(move |(batch_index, batch)| {
                     let batch = batch?;
                     let this = self.clone();
-                    let admission = this.materialization_context.admission();
+                    let admission = this.materialization_context.admission(
+                        this.scan_budget
+                            .as_ref()
+                            .map(|scan_budget| scan_budget.payload_reader().admission()),
+                    );
                     let decode_parallelism = this.decode_parallelism();
                     DataFusionResult::Ok(
                         // SpawnedTask aborts on drop: cancelling the query
                         // cancels in-flight batches
-                        SpawnedTask::spawn(
+                        SpawnedTask::spawn(capture_compute_concurrency(
                             this.execute_batch(
                                 batch,
                                 batch_index as u32,
@@ -208,7 +224,7 @@ impl RowStreamRead {
                                 decode_parallelism,
                             )
                             .in_current_span(),
-                        )
+                        ))
                         .map(|res| match res {
                             Ok(result) => result,
                             Err(join_error) => Err(DataFusionError::External(Box::new(join_error))),

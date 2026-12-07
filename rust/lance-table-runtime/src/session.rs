@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use lance_core::cache::{CacheMetricsKind, LanceCache, QuickCacheBackend, QuickCacheShardPolicy};
 use lance_io::object_store::ObjectStoreRegistry;
+use lance_io::read_budget::ReadMemoryBudget;
 use lance_io::spill::{LocalSpillStore, SpillStore};
 use lance_table::format::{IndexMetadata, Manifest};
 
@@ -50,6 +51,8 @@ pub struct TableSession {
     pub(crate) require_manifest_etag: bool,
     unregistered_external_blob_policy: UnregisteredExternalBlobPolicy,
     index_metadata_observer: Option<fn(&Manifest, &[IndexMetadata])>,
+    /// Bounds the memory that reads of this session's tables hold.
+    read_budget: Option<Arc<ReadMemoryBudget>>,
 }
 
 impl TableSession {
@@ -76,6 +79,7 @@ impl TableSession {
             spill_store: Arc::new(LocalSpillStore::default()),
             require_manifest_etag: false,
             unregistered_external_blob_policy: UnregisteredExternalBlobPolicy::Allow,
+            read_budget: None,
             index_metadata_observer: None,
         }
     }
@@ -273,6 +277,17 @@ impl TableSession {
         self
     }
 
+    /// Bounds the memory that reads of this session's tables hold.
+    pub fn with_read_budget(mut self, budget: Arc<ReadMemoryBudget>) -> Self {
+        self.read_budget = Some(budget);
+        self
+    }
+
+    /// The budget bounding the memory of this session's reads, if any.
+    pub fn read_budget(&self) -> Option<&Arc<ReadMemoryBudget>> {
+        self.read_budget.as_ref()
+    }
+
     /// The policy for external blob descriptors without a registered base.
     pub fn unregistered_external_blob_policy(&self) -> UnregisteredExternalBlobPolicy {
         self.unregistered_external_blob_policy
@@ -286,6 +301,7 @@ impl std::fmt::Debug for TableSession {
                 "unregistered_external_blob_policy",
                 &self.unregistered_external_blob_policy,
             )
+            .field("read_budget", &self.read_budget)
             .finish_non_exhaustive()
     }
 }
