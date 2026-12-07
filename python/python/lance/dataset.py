@@ -4993,7 +4993,7 @@ class LanceDataset(pa.dataset.Dataset):
         Callers should:
 
         1. run :meth:`create_index_uncommitted` on each worker with that worker's
-           assigned ``fragment_ids`` and let Lance choose the segment UUID
+           assigned ``fragment_ids``
         2. collect the returned :class:`Index` objects
         3. optionally merge caller-defined groups with
            :meth:`merge_existing_index_segments`
