@@ -18,12 +18,14 @@ use lance_core::utils::address::RowAddress;
 use lance_core::{Error, datatypes::Schema};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::ObjectStore;
-use lance_table::format::{Fragment, IndexFile, IndexMetadata, Manifest, ManifestBuildConfig};
+use lance_table::format::{
+    DETACHED_VERSION_MASK, Fragment, IndexFile, IndexMetadata, Manifest, ManifestBuildConfig,
+};
 use lance_table::io::commit::{
     CommitConfig, CommitError, CommitHandler, ConditionalPutCommitHandler, ManifestLocation,
     ManifestNamingScheme, ManifestWriter, migrate_scheme_to_v2,
 };
-use lance_table::io::manifest::read_manifest_indexes;
+use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
 use lance_table::system_index::frag_reuse::{
     FragDigest, FragReuseGroup, FragReuseIndexDetails, FragReuseVersion,
 };
@@ -36,7 +38,7 @@ use object_store::{
 use roaring::{RoaringBitmap, RoaringTreemap};
 use uuid::Uuid;
 
-use super::{CommitHooks, CommitTransactionOptions, commit_transaction};
+use super::{CommitHooks, CommitTransactionOptions, commit_transaction, read_transaction_file};
 use crate::test_util::{test_commit_table, write_file};
 use crate::{CommitBuilder, Table};
 
@@ -74,6 +76,10 @@ enum InjectedConflict {
     BeforeWrite,
     AfterWrite,
     AfterWriteWithoutVerification,
+    /// The manifest write lands, then reports a non-conflict error, while the
+    /// landed manifest stays invisible to verification (an eventually
+    /// consistent store): the commit outcome reads as Absent.
+    AfterWriteErrorHidden,
 }
 
 #[derive(Debug)]
@@ -125,6 +131,16 @@ impl CommitHandler for ConflictHandler {
         {
             return Err(Error::io("injected manifest verification read error"));
         }
+        if matches!(self.conflict, InjectedConflict::AfterWriteErrorHidden)
+            && self.attempts.load(Ordering::Relaxed) > 0
+            && version & DETACHED_VERSION_MASK != 0
+        {
+            // Not-found is definitive for this handler, so verification reads
+            // CommitOutcome::Absent even though the manifest already landed.
+            return Err(Error::not_found(format!(
+                "manifest for version {version} (injected)"
+            )));
+        }
         ConditionalPutCommitHandler
             .resolve_version_location(base_path, version, object_store)
             .await
@@ -156,7 +172,14 @@ impl CommitHandler for ConflictHandler {
             )
             .await?;
         if inject_conflict {
-            return Err(CommitError::CommitConflict);
+            return match self.conflict {
+                // The write landed, but the caller saw a transport-style
+                // failure whose outcome must be verified.
+                InjectedConflict::AfterWriteErrorHidden => Err(CommitError::OtherError(Error::io(
+                    "injected manifest write failure",
+                ))),
+                _ => Err(CommitError::CommitConflict),
+            };
         }
         Ok(location)
     }
@@ -812,6 +835,82 @@ async fn failed_resubmission_keeps_spilled_transaction(#[case] is_detached: bool
         assert_eq!(transactions.len(), 1);
         assert_eq!(transactions[0].1.as_ref(), &recorded);
     }
+}
+
+/// A detached commit whose manifest write lands but reports an error, and
+/// whose landed manifest is invisible to verification (CommitOutcome::Absent),
+/// must not delete the transaction file: a landed manifest references it by
+/// path, so deleting it would corrupt that version.
+#[tokio::test]
+async fn detached_commit_absent_verification_keeps_transaction_file() {
+    let initial = test_commit_table(4, 2).await;
+    let mut staged = append_transaction(&initial, "staged.lance", &[4]).await;
+    // Force reads to use the external file rather than the inline transaction.
+    staged.transaction_properties = Some(Arc::new(HashMap::from([(
+        "payload".into(),
+        "x".repeat(super::MAX_INLINE_TRANSACTION_BYTES + 1),
+    )])));
+
+    let handler = Arc::new(ConflictHandler {
+        conflict: InjectedConflict::AfterWriteErrorHidden,
+        ..Default::default()
+    });
+    let error = CommitBuilder::new(Arc::new(initial.clone()))
+        .with_detached(true)
+        .with_commit_handler(handler.clone())
+        .execute(staged.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::IO { .. }), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("injected manifest write failure"),
+        "{error}"
+    );
+
+    // The manifest landed at the attempt's random detached version and
+    // references the transaction file by path. Detached manifests use the
+    // `d{version}.manifest` naming, which ManifestLocation cannot parse.
+    let versions = initial.state.base.clone().join("_versions");
+    let landed: Vec<Path> = initial
+        .state
+        .object_store
+        .inner
+        .list(Some(&versions))
+        .filter_map(|meta| async move {
+            let meta = meta.ok()?;
+            let filename = meta.location.filename()?;
+            ManifestNamingScheme::parse_detached_version(filename).map(|_| meta.location)
+        })
+        .collect()
+        .await;
+    assert_eq!(landed.len(), 1, "the attempt's manifest must have landed");
+    let manifest = read_manifest(&initial.state.object_store, &landed[0], None)
+        .await
+        .unwrap();
+    let transaction_file = manifest
+        .transaction_file
+        .as_deref()
+        .expect("spilled transaction must be referenced by the landed manifest");
+    let transaction_path = initial.transactions_dir().join(transaction_file);
+    assert!(
+        initial
+            .state
+            .object_store
+            .exists(&transaction_path)
+            .await
+            .unwrap(),
+        "the transaction file the landed manifest references must survive a non-definitive Absent outcome"
+    );
+    let recorded = read_transaction_file(
+        &initial.state.object_store,
+        &initial.state.base,
+        transaction_file,
+    )
+    .await
+    .unwrap();
+    assert_eq!(recorded.uuid, staged.uuid);
 }
 
 fn opaque_segment(name: &str, fragment_bitmap: Option<RoaringBitmap>) -> IndexMetadata {

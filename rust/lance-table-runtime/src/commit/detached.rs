@@ -100,6 +100,13 @@ async fn do_commit_detached_transaction(
     // We still do a loop since we may have conflicts in the random version we pick
     let mut backoff = Backoff::default();
     let start = Instant::now();
+    // Whether verification ever observed CommitOutcome::Absent for an attempt:
+    // an outstanding manifest write may still complete after that observation,
+    // so the transaction file cannot be reclaimed — a landed manifest
+    // references it by path, and deleting it would corrupt that version.
+    // Sticky: a later attempt's definitive outcome says nothing about an
+    // earlier attempt whose write is still outstanding.
+    let mut may_still_land = false;
     while backoff.attempt() < commit_config.num_retries {
         // Pick a random u64 with the highest bit set to indicate it is detached
         let random_version = rng().random::<u64>() | DETACHED_VERSION_MASK;
@@ -260,7 +267,9 @@ async fn do_commit_detached_transaction(
                         return Ok((*committed_manifest, location));
                     }
                     CommitOutcome::Foreign { .. } if commit_handler.is_manifest_write_once() => {}
-                    CommitOutcome::Absent => {}
+                    CommitOutcome::Absent => {
+                        may_still_land = true;
+                    }
                     CommitOutcome::Foreign { .. } | CommitOutcome::Unknown => {
                         return Err(Error::commit_status_unknown_source(
                             manifest.version,
@@ -272,16 +281,28 @@ async fn do_commit_detached_transaction(
                     }
                 }
                 if start.elapsed() > retry_timeout {
-                    cleanup_transaction_file(object_store, &dataset.state.base, &transaction_file)
+                    if !may_still_land {
+                        cleanup_transaction_file(
+                            object_store,
+                            &dataset.state.base,
+                            &transaction_file,
+                        )
                         .await;
+                    }
                     return Err(timeout_error(retry_timeout, backoff.attempt() + 1));
                 }
                 let sleep_fut = tokio::time::sleep(backoff.next_backoff());
                 if let Err(error) =
                     maybe_timeout(backoff.attempt(), start, retry_timeout, sleep_fut).await
                 {
-                    cleanup_transaction_file(object_store, &dataset.state.base, &transaction_file)
+                    if !may_still_land {
+                        cleanup_transaction_file(
+                            object_store,
+                            &dataset.state.base,
+                            &transaction_file,
+                        )
                         .await;
+                    }
                     return Err(error);
                 }
                 // The inline copy was moved into the failed attempt; rebuild
@@ -314,7 +335,9 @@ async fn do_commit_detached_transaction(
                         return Ok((*committed_manifest, location));
                     }
                     CommitOutcome::Foreign { .. } if commit_handler.is_manifest_write_once() => {}
-                    CommitOutcome::Absent => {}
+                    CommitOutcome::Absent => {
+                        may_still_land = true;
+                    }
                     CommitOutcome::Foreign { .. } | CommitOutcome::Unknown => {
                         return Err(Error::commit_status_unknown_source(
                             manifest.version,
@@ -322,8 +345,10 @@ async fn do_commit_detached_transaction(
                         ));
                     }
                 }
-                cleanup_transaction_file(object_store, &dataset.state.base, &transaction_file)
-                    .await;
+                if !may_still_land {
+                    cleanup_transaction_file(object_store, &dataset.state.base, &transaction_file)
+                        .await;
+                }
                 return Err(err);
             }
         }
@@ -331,7 +356,9 @@ async fn do_commit_detached_transaction(
 
     // This should be extremely unlikely.  There should not be *that* many detached commits.  If
     // this happens then it seems more likely there is a bug in our random u64 generation.
-    cleanup_transaction_file(object_store, &dataset.state.base, &transaction_file).await;
+    if !may_still_land {
+        cleanup_transaction_file(object_store, &dataset.state.base, &transaction_file).await;
+    }
     Err(Error::commit_conflict_source(
         0,
         format!(
