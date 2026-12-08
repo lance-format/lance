@@ -21,10 +21,9 @@
 //! paths cannot drift apart.
 //!
 //! With a bound set, an index whose kind can merge segments (vector, BTree,
-//! Bitmap, BloomFilter, FMIndex, NGram, MinHash LSH, RTree, Inverted, LabelList,
-//! ZoneMap) is split: tasks build one uncommitted segment each over a group of
-//! fragments, encoded against the model of a reference segment. Merges combine
-//! the task results
+//! Bitmap, BloomFilter, FMIndex, NGram, MinHash LSH, RTree, Inverted, LabelList, ZoneMap) is split:
+//! tasks build one uncommitted segment each over a group of fragments, encoded
+//! against the model of a reference segment; merges combine the task results
 //! that carry their `group` with the committed segments they list into one
 //! segment. A task that is the only input of its merge folds those old
 //! segments in itself, in one pass. Separately, a scalar kind that moved to the
@@ -132,10 +131,9 @@ use super::memory_progress::observing_progress;
 use super::scalar;
 use super::segment::{
     index_is_usable, index_type_is_known, retain_committed_inverted_files,
-    segment_has_bloomfilter_details, segment_has_fmindex_details, segment_has_inverted_details,
-    segment_has_label_list_details, segment_has_merge_primitive, segment_has_minhashlsh_details,
-    segment_has_vector_details, segment_has_zonemap_details, unsupported_index_version,
-    validate_segment_metadata,
+    segment_has_bloomfilter_details, segment_has_inverted_details, segment_has_label_list_details,
+    segment_has_merge_primitive, segment_has_minhashlsh_details, segment_has_vector_details,
+    segment_has_zonemap_details, unsupported_index_version, validate_segment_metadata,
 };
 use super::vector::details::{vector_index_details, vector_params_from_details};
 use super::vector::ivf::{
@@ -833,10 +831,7 @@ pub(crate) async fn plan_optimize_indices_or_skip(
         // BloomFilter splits only where its segments merge by their zones.
         // That reads their metadata, so it waits until the index is known to
         // be available.
-        // Keep the existing unsplit path for FMIndex on tagged tables.
-        // The partition merge cannot translate tagged addresses.
         let split = split
-            && !(tagged && segment_has_fmindex_details(last))
             && (!segment_has_bloomfilter_details(last)
                 || bloomfilter_split_merges(dataset, tagged, &segments, options).await?);
         if !split {
