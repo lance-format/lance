@@ -354,6 +354,14 @@ class LanceDataset(torch.utils.data.IterableDataset):
 
         self._blob_columns = self._blob_columns()
         if self._blob_columns:
+            if (
+                isinstance(columns, dict)
+                and columns.get("_rowid", "_rowid").strip() != "_rowid"
+            ):
+                raise ValueError(
+                    "columns cannot map '_rowid' to another expression when blob "
+                    "columns are selected, because blobs are read by row ID"
+                )
             self.with_row_id = True
 
         # As Shared Dataset

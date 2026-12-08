@@ -701,6 +701,22 @@ def test_dict_columns(tmp_path: Path):
     torch_ds = LanceDataset(dataset, batch_size=4, columns={"doubled": "int * 2"})
     assert torch.cat(list(torch_ds)).tolist() == [i * 2 for i in range(8)]
 
+    # Blobs are read by _rowid, so a projection must not replace it.
+    with pytest.raises(ValueError, match="_rowid"):
+        LanceDataset(
+            dataset, batch_size=4, columns={"_rowid": "7 - int", "blob": "val"}
+        )
+
+    seen.clear()
+    torch_ds = LanceDataset(
+        dataset,
+        batch_size=4,
+        columns={"doubled": "int * 2", "_rowid": "_rowid", "blob": "val"},
+        to_tensor_fn=to_tensor_fn,
+    )
+    assert torch.cat(list(torch_ds)).tolist() == [i * 2 for i in range(8)]
+    assert seen == payloads
+
 
 def test_blob_api(tmp_path: Path):
     ints = pa.array(range(100), type=pa.int64())
