@@ -1164,9 +1164,10 @@ mod tests {
         );
 
         // A visible null struct still occupies a full fixed-width frame.
+        let (fixed_frames, _) = fixed_buf.as_chunks::<24>();
         let interleaved: Vec<u8> = [0, 1, 0]
             .into_iter()
-            .zip(fixed_buf.chunks_exact(24))
+            .zip(fixed_frames)
             .flat_map(|(definition, frame)| {
                 std::iter::once(definition).chain(frame.iter().copied())
             })
