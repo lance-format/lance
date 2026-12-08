@@ -4,7 +4,7 @@
 //! The commits that landed after a pending transaction read, seen as one
 //! change of state, and the check of a pending [`Footprint`] against it.
 
-use super::{Attribution, ConfigMap, Conflict, ConflictCause, Footprint, Part, Verdict};
+use super::{ConfigMap, Conflict, ConflictCause, Footprint, Part, Verdict};
 use crate::format::overlay::DataOverlayFile;
 use crate::format::overlay::staleness::field_affects_index;
 use crate::format::{DataFile, DeletionFile, Fragment, Manifest, RowDatasetVersionMeta, RowIdMeta};
@@ -246,11 +246,10 @@ impl Footprint {
 
     /// Why this transaction cannot land at the end of `window`, if it cannot.
     ///
-    /// A compatible transaction has every part and forbid checked once, as it
-    /// must anyway; a conflicting one is checked no further, so every
-    /// conflicting step is counted at no extra cost. A committed
-    /// transaction that cannot state what it touched is checked for last, so
-    /// that a change the manifests do show explains the conflict instead.
+    /// Every part and forbid is checked, as a compatible transaction needs
+    /// anyway, so every conflicting step is counted. A committed transaction
+    /// that cannot state what it touched is checked last, so a change the
+    /// manifests show explains the conflict instead.
     fn conflict_in(&self, window: &Window<'_>) -> Option<Conflict> {
         if self.did.opaque {
             return Some(Conflict {
@@ -262,128 +261,68 @@ impl Footprint {
         }
         let committed = &window.committed;
         if let Some(index) = committed.iter().position(|theirs| theirs.did.reset_table) {
-            return Some(self.whole_conflict(
-                ConflictCause::TableReset,
-                Some(Attribution { index, step: None }),
-            ));
+            return Some(Self::whole_conflict(ConflictCause::TableReset, index));
         }
 
-        // Every part is checked whether or not it conflicts, as a compatible
-        // transaction must be, so counting every conflicting step costs nothing
-        // extra. Forbids of a step already counted are skipped once a cause is
-        // known.
         let mut steps: BTreeSet<usize> = BTreeSet::new();
         let mut changed: Option<&Part> = None;
-        for (part, step) in &self.parts {
+        for (part, part_steps) in &self.parts {
             if window.changed(part) {
-                steps.insert(*step);
+                steps.extend(part_steps);
                 if changed.is_none_or(|plainest| part < plainest) {
                     changed = Some(part);
                 }
             }
         }
-        let mut cause =
-            changed.map(|part| (ConflictCause::Changed(part.clone()), window.attribute(part)));
-
+        let mut collision = None;
+        // The commits that did something a forbid names.
+        let mut offenders = BTreeSet::new();
         for (index, theirs) in committed.iter().enumerate() {
             for (forbid, step) in &self.forbids {
-                if cause.is_some() && steps.contains(step) {
-                    continue;
-                }
                 if forbid.occurs_in(&theirs.did, &window.since.schema) {
                     steps.insert(*step);
-                    cause.get_or_insert_with(|| {
-                        (
-                            ConflictCause::Collision(forbid.collision()),
-                            Some(Attribution { index, step: None }),
-                        )
-                    });
+                    offenders.insert(index);
+                    collision.get_or_insert_with(|| forbid.collision());
                 }
             }
         }
 
-        if let Some((cause, committed)) = cause {
-            let named = steps.len().min(Conflict::MAX_STEPS);
-            return Some(Conflict {
-                steps: steps.iter().copied().take(named).collect(),
-                more_steps: steps.len() - named,
-                cause,
-                committed,
-            });
-        }
-        committed
-            .iter()
-            .position(|theirs| theirs.did.opaque)
-            .map(|index| {
-                self.whole_conflict(
-                    ConflictCause::CommittedUnstated,
-                    Some(Attribution { index, step: None }),
-                )
-            })
-    }
-
-    /// A conflict with the whole of this transaction rather than a part of
-    /// it, which names its first steps.
-    fn whole_conflict(&self, cause: ConflictCause, committed: Option<Attribution>) -> Conflict {
-        let named = self.steps.min(Conflict::MAX_STEPS);
-        Conflict {
-            steps: (0..named).collect(),
-            more_steps: self.steps - named,
-            cause,
-            committed,
-        }
-    }
-}
-
-impl Window<'_> {
-    /// The committed transaction that changed `part`: the first whose
-    /// footprint touches it, else the first that touches the same fragment
-    /// or field. Failing that, a committed transaction whose footprint cannot
-    /// be stated, if it is the only one, or the only committed transaction.
-    fn attribute(&self, part: &Part) -> Option<Attribution> {
-        let touching = |touches: &dyn Fn(&Part) -> bool| {
-            self.committed
-                .iter()
-                .enumerate()
-                .find_map(|(index, theirs)| {
-                    theirs
-                        .parts
-                        .iter()
-                        .filter(|(theirs, _)| touches(theirs))
-                        .map(|(_, step)| *step)
-                        .min()
-                        .map(|step| Attribution {
-                            index,
-                            step: Some(step),
-                        })
-                })
-        };
-        touching(&|theirs| theirs == part)
-            .or_else(|| {
-                part.fragment()
-                    .and_then(|fragment| touching(&|theirs| theirs.fragment() == Some(fragment)))
-            })
-            .or_else(|| {
-                part.field()
-                    .and_then(|field| touching(&|theirs| theirs.field() == Some(field)))
-            })
-            .or_else(|| {
-                let mut opaque = self
-                    .committed
+        let cause = match (changed, collision) {
+            (Some(part), _) => ConflictCause::Changed(part.clone()),
+            (None, Some(collision)) => ConflictCause::Collision(collision),
+            (None, None) => {
+                return committed
                     .iter()
-                    .enumerate()
-                    .filter(|(_, theirs)| theirs.did.opaque);
-                match (opaque.next(), opaque.next()) {
-                    (Some((index, _)), None) => Some(Attribution { index, step: None }),
-                    _ => None,
-                }
-            })
-            .or_else(|| {
-                (self.committed.len() == 1).then_some(Attribution {
-                    index: 0,
-                    step: None,
-                })
-            })
+                    .position(|theirs| theirs.did.opaque)
+                    .map(|index| Self::whole_conflict(ConflictCause::CommittedUnstated, index));
+            }
+        };
+        // A changed part could be any commit's doing, so only a lone commit,
+        // or a lone offender when no part changed, is named.
+        let culprit = if committed.len() == 1 {
+            Some(0)
+        } else if changed.is_none() && offenders.len() == 1 {
+            offenders.first().copied()
+        } else {
+            None
+        };
+        let named = steps.len().min(Conflict::MAX_STEPS);
+        Some(Conflict {
+            steps: steps.iter().copied().take(named).collect(),
+            more_steps: steps.len() - named,
+            cause,
+            committed: culprit,
+        })
+    }
+
+    /// A conflict of the whole transaction with the commit at `index`.
+    fn whole_conflict(cause: ConflictCause, index: usize) -> Conflict {
+        Conflict {
+            steps: vec![],
+            more_steps: 0,
+            cause,
+            committed: Some(index),
+        }
     }
 }
 

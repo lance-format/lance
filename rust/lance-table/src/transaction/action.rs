@@ -151,7 +151,7 @@ pub use config_update::{ConfigUpdate, FieldMetadataUpdate};
 pub use drop_field::DropField;
 pub use drop_index::DropIndex;
 pub use footprint::{
-    Attribution, Collision, ConfigMap, Conflict, ConflictCause, Footprint, Part, Verdict, Window,
+    Collision, ConfigMap, Conflict, ConflictCause, Footprint, Part, Verdict, Window,
 };
 pub use refresh_row_version_metadata::RefreshRowVersionMetadata;
 pub use remove_fragment::RemoveFragment;

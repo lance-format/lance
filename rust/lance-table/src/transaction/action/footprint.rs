@@ -187,40 +187,6 @@ enum Forbid {
     OverlaySuperseded { fragment: u64, field: i32 },
 }
 
-impl Part {
-    /// The fragment this part is in, if it is in one.
-    fn fragment(&self) -> Option<u64> {
-        match self {
-            Self::FragmentExists(fragment)
-            | Self::DataFiles(fragment)
-            | Self::Overlays(fragment)
-            | Self::RowVersions(fragment)
-            | Self::Deletions(fragment)
-            | Self::FieldData { fragment, .. }
-            | Self::IndexedFieldData { fragment, .. }
-            | Self::Cells { fragment, .. } => Some(*fragment),
-            _ => None,
-        }
-    }
-
-    /// The field this part is about, if it is about one.
-    fn field(&self) -> Option<i32> {
-        match self {
-            Self::FieldData { field, .. }
-            | Self::IndexedFieldData { field, .. }
-            | Self::Cells { field, .. }
-            | Self::FieldExists(field)
-            | Self::FieldDefinition(field)
-            | Self::MapEntry {
-                map: ConfigMap::Field(field),
-                ..
-            }
-            | Self::Map(ConfigMap::Field(field)) => Some(*field),
-            _ => None,
-        }
-    }
-}
-
 impl Forbid {
     /// Whether `theirs` did what this forbids, relating fields through
     /// `schema`, the window's `since` schema.
@@ -299,15 +265,13 @@ impl Forbid {
 /// Derived at conflict time and never serialized, so the rule can change
 /// without a format change.
 ///
-/// Each part and forbid keeps the index of the step that first added it, so a
-/// conflict can name the step the user knows rather than an action. Recording
-/// it costs nothing beyond the index: the footprint is built step by step
-/// anyway.
+/// Each part and forbid keeps the steps that added it, so a conflict can name
+/// the steps the user knows rather than actions.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Footprint {
-    /// Every part this transaction reads or writes, with the step that first
-    /// needed it.
-    parts: HashMap<Part, usize>,
+    /// Every part this transaction reads or writes, with the steps that need
+    /// it.
+    parts: HashMap<Part, Vec<usize>>,
     /// What it did that the manifests do not show.
     did: Did,
     /// What the committed transactions must not have done, each with the step
@@ -317,8 +281,6 @@ pub struct Footprint {
     opaque_step: Option<usize>,
     /// The step the actions being recorded belong to.
     step: usize,
-    /// How many steps the transaction has.
-    steps: usize,
 }
 
 /// A claim about which keys a transaction inserts, and over which columns.
@@ -394,34 +356,27 @@ pub enum Verdict {
 }
 
 /// Why a pending transaction cannot land, in terms a user can be told: which
-/// of its steps, what collided, and which committed transaction it collided
-/// with.
+/// of its steps, what collided, and with which committed transaction, when
+/// that is known.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Conflict {
     /// The pending transaction's steps that conflict, by index, lowest first.
-    /// At most [`Conflict::MAX_STEPS`].
+    /// At most [`Conflict::MAX_STEPS`]. Empty when the whole transaction
+    /// conflicts.
     pub steps: Vec<usize>,
     /// How many more steps conflict beyond `steps`.
     pub more_steps: usize,
     /// What collided. When several things did, the plainest.
     pub cause: ConflictCause,
-    /// The committed transaction the conflict is attributed to, or `None`
-    /// when no single one can be blamed.
-    pub committed: Option<Attribution>,
+    /// The index, among the window's committed transactions, of the one that
+    /// caused the conflict. `None` unless it is certain: the window holds
+    /// only what changed between two manifests, not which commit changed it.
+    pub committed: Option<usize>,
 }
 
 impl Conflict {
     /// How many conflicting steps a conflict names.
     pub const MAX_STEPS: usize = 3;
-}
-
-/// A committed transaction a conflict is attributed to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Attribution {
-    /// Its index among the window's committed transactions.
-    pub index: usize,
-    /// The step of it that touched what collided, when known.
-    pub step: Option<usize>,
 }
 
 /// What collided.
@@ -480,7 +435,10 @@ impl Footprint {
 
     /// Record that this transaction needs `part` unchanged since it read.
     pub(super) fn touch(&mut self, part: Part) {
-        self.parts.entry(part).or_insert(self.step);
+        let steps = self.parts.entry(part).or_default();
+        if !steps.contains(&self.step) {
+            steps.push(self.step);
+        }
     }
 
     fn forbid(&mut self, forbid: Forbid) {
@@ -832,10 +790,7 @@ fn committed_fragments(fragments: impl IntoIterator<Item = Ref>) -> HashSet<u64>
 
 impl From<&CompositeOperation> for Footprint {
     fn from(composite_operation: &CompositeOperation) -> Self {
-        let mut footprint = Self {
-            steps: composite_operation.steps.len(),
-            ..Self::default()
-        };
+        let mut footprint = Self::default();
         let actions = || {
             composite_operation
                 .steps

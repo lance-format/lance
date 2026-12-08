@@ -20,9 +20,8 @@ use lance_table::transaction::{Operation, Transaction};
 const LISTED_COMMITS: usize = 3;
 
 /// The message for `conflict`, which `ours` met against `committed`, the
-/// transactions committed since it read in version order, the ones the
-/// conflict's attribution indexes. Field names come from `read_schema`, the
-/// schema `ours` was written against.
+/// transactions committed since it read in version order. Field names come
+/// from `read_schema`, the schema `ours` was written against.
 pub fn window_conflict_message(
     conflict: &Conflict,
     ours: &CompositeOperation,
@@ -30,19 +29,14 @@ pub fn window_conflict_message(
     committed: &[(u64, &Transaction)],
 ) -> String {
     let steps = Steps::named(ours, &conflict.steps, conflict.more_steps);
-    let attribution = conflict.committed.or_else(|| {
-        (committed.len() == 1).then_some(lance_table::transaction::action::Attribution {
-            index: 0,
-            step: None,
-        })
-    });
-    let theirs = match attribution.and_then(|theirs| Some((theirs, committed.get(theirs.index)?))) {
-        Some((attribution, (version, transaction))) => format!(
-            "{} (version {version})",
-            concurrent(transaction, attribution.step)
-        ),
+    let theirs = match conflict.committed.and_then(|index| committed.get(index)) {
+        Some((version, transaction)) => {
+            format!("{} (version {version})", concurrent(transaction))
+        }
         None => match (committed.first(), committed.last()) {
-            (Some((first, _)), Some((last, _))) => format!("commits in versions {first}–{last}"),
+            (Some((first, _)), Some((last, _))) => {
+                format!("concurrent commits in versions {first}–{last}")
+            }
             _ => "concurrent commits".to_string(),
         },
     };
@@ -64,7 +58,7 @@ pub fn named_conflict_message(ours: &Operation, theirs: &Transaction, version: u
     format!(
         "Commit conflict: this {} conflicts with {} (version {version}). Retry the operation.",
         ours.name(),
-        concurrent(theirs, None)
+        concurrent(theirs)
     )
 }
 
@@ -78,10 +72,7 @@ pub fn replay_conflict_message(
     commits: &[(u64, &Transaction)],
     reason: &str,
 ) -> String {
-    let steps = match step {
-        Some(step) => Steps::named(ours, &[step], 0),
-        None => Steps::named(ours, &[], 0),
-    };
+    let steps = Steps::named(ours, Vec::from_iter(step).as_slice(), 0);
     let mut listed = commits
         .iter()
         .take(LISTED_COMMITS)
@@ -106,22 +97,15 @@ pub fn replay_conflict_message(
 /// Some steps of an action set, as a message names them.
 struct Steps<'a> {
     operation: &'a CompositeOperation,
+    /// Empty for the whole operation.
     indices: Vec<usize>,
     more: usize,
 }
 
 impl<'a> Steps<'a> {
     /// `indices` of `operation`'s steps, and `more` besides. With no indices,
-    /// the whole operation: its first steps, and how many more it has.
+    /// the whole operation, which is named as a whole, not by listing steps.
     fn named(operation: &'a CompositeOperation, indices: &[usize], more: usize) -> Self {
-        if indices.is_empty() {
-            let named = operation.steps.len().min(Conflict::MAX_STEPS);
-            return Self {
-                operation,
-                indices: (0..named).collect(),
-                more: operation.steps.len() - named,
-            };
-        }
         Self {
             operation,
             indices: indices.to_vec(),
@@ -135,10 +119,12 @@ impl<'a> Steps<'a> {
 
     /// How a cause refers back to these steps.
     fn subject(&self) -> Subject {
-        if self.plural() {
-            Subject::Plural
+        if self.indices.is_empty() {
+            Subject::Operation
+        } else if self.plural() {
+            Subject::Steps
         } else {
-            Subject::Singular
+            Subject::Step
         }
     }
 }
@@ -178,23 +164,25 @@ impl std::fmt::Display for Steps<'_> {
 
 #[derive(Clone, Copy)]
 enum Subject {
-    Singular,
-    Plural,
+    Step,
+    Steps,
+    Operation,
 }
 
 impl Subject {
     fn noun(self) -> &'static str {
         match self {
-            Self::Singular => "this step",
-            Self::Plural => "these steps",
+            Self::Step => "this step",
+            Self::Steps => "these steps",
+            Self::Operation => "this operation",
         }
     }
 
     /// `verb`, agreeing with the subject: `write` or `writes`.
     fn verb(self, verb: &str) -> String {
         match self {
-            Self::Singular => format!("{verb}s"),
-            Self::Plural => verb.to_string(),
+            Self::Step | Self::Operation => format!("{verb}s"),
+            Self::Steps => verb.to_string(),
         }
     }
 
@@ -221,22 +209,13 @@ fn step_label(operation: &CompositeOperation, index: usize) -> String {
     }
 }
 
-/// A concurrent commit: an action set by the step that collided when that is
-/// known, else by its steps; anything else by its operation.
-fn concurrent(transaction: &Transaction, step: Option<usize>) -> String {
+/// A concurrent commit, as [`commit_label`] names it.
+fn concurrent(transaction: &Transaction) -> String {
     match &transaction.operation {
-        Operation::CompositeOperation(operation) => {
-            let steps = match step {
-                Some(step) => Steps::named(operation, &[step], 0),
-                None => Steps::named(operation, &[], 0),
-            };
-            if steps.plural() {
-                format!("concurrent {steps}")
-            } else {
-                format!("a concurrent {steps}")
-            }
+        Operation::CompositeOperation(operation) if operation.steps.len() == 1 => {
+            format!("a concurrent {}", step_label(operation, 0))
         }
-        operation => format!("a concurrent {}", operation.name()),
+        _ => format!("a concurrent {}", commit_label(transaction)),
     }
 }
 

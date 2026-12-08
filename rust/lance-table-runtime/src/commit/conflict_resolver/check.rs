@@ -135,8 +135,11 @@ impl<'a> TransactionRebase<'a> {
             Verdict::Compatible => Ok(()),
             Verdict::Conflict(conflict) => {
                 let read_schema = self.read_schema.as_ref().unwrap_or(&since.schema);
+                let version = conflict
+                    .committed
+                    .map_or(latest_version, |index| committed[index].0);
                 Err(Error::retryable_commit_conflict_source(
-                    latest_version,
+                    version,
                     message::window_conflict_message(&conflict, ours, read_schema, committed)
                         .into(),
                 ))

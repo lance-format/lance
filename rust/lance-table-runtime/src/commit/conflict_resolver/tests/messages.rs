@@ -9,7 +9,7 @@ use crate::commit::conflict_resolver::message::{
     named_conflict_message, replay_conflict_message, window_conflict_message,
 };
 use lance_table::transaction::action::{
-    Attribution, CompositeOperation, ConfigMap, Conflict, ConflictCause, Part, UserStep,
+    CompositeOperation, ConfigMap, Conflict, ConflictCause, Part, UserStep,
 };
 
 fn read_schema() -> lance_core::datatypes::Schema {
@@ -50,10 +50,7 @@ fn test_a_window_conflict_names_the_step_the_commit_and_the_field() {
         steps: vec![0],
         more_steps: 0,
         cause: ConflictCause::Changed(Part::FieldExists(1)),
-        committed: Some(Attribution {
-            index: 1,
-            step: None,
-        }),
+        committed: Some(1),
     };
     let append = action_set("load new rows");
     let delete = delete();
@@ -78,10 +75,7 @@ fn test_a_window_conflict_names_a_concurrent_step() {
         steps: vec![0],
         more_steps: 0,
         cause: ConflictCause::Changed(Part::Deletions(12)),
-        committed: Some(Attribution {
-            index: 0,
-            step: Some(0),
-        }),
+        committed: Some(0),
     };
     let theirs = action_set("delete duplicates");
 
@@ -125,8 +119,8 @@ fn test_a_window_conflict_names_several_steps_and_a_range_of_commits() {
     assert_eq!(
         message,
         "Commit conflict: steps \"add column 'a'\", an unnamed step (2 of 6), \"add column 'b'\" \
-         and 2 more conflict with commits in versions 6–8: config key 'owner' was changed. Retry the \
-         operation."
+         and 2 more conflict with concurrent commits in versions 6–8: config key 'owner' was \
+         changed. Retry the operation."
     );
 }
 
@@ -171,8 +165,10 @@ fn test_a_named_operation_names_the_concurrent_step() {
     );
 }
 
+/// Which of a concurrent action set's steps collided is not known, so it is
+/// named by its size rather than by guessing at its steps.
 #[test]
-fn test_a_named_operation_names_several_concurrent_steps() {
+fn test_a_named_operation_counts_the_steps_of_a_concurrent_action_set() {
     let theirs = Transaction::new_from_version(
         5,
         Operation::CompositeOperation(steps(&["add column 'b'", "", "c", "d"])),
@@ -182,7 +178,52 @@ fn test_a_named_operation_names_several_concurrent_steps() {
 
     assert_eq!(
         message,
-        "Commit conflict: this Delete conflicts with concurrent steps \"add column 'b'\", an \
-         unnamed step (2 of 4), \"c\" and 1 more (version 7). Retry the operation."
+        "Commit conflict: this Delete conflicts with a concurrent operation of 4 steps \
+         (version 7). Retry the operation."
+    );
+}
+
+/// A conflict of the whole operation, such as a concurrent overwrite, names
+/// the operation rather than its first steps.
+#[test]
+fn test_a_whole_operation_conflict_names_no_steps() {
+    let conflict = Conflict {
+        steps: vec![],
+        more_steps: 0,
+        cause: ConflictCause::TableReset,
+        committed: Some(0),
+    };
+    let delete = delete();
+
+    let message = window_conflict_message(
+        &conflict,
+        &steps(&["a", "b", "c", "d"]),
+        &read_schema(),
+        &[(7, &delete)],
+    );
+
+    assert_eq!(
+        message,
+        "Commit conflict: this operation conflicts with a concurrent Delete (version 7): the \
+         table was overwritten. Retry the operation."
+    );
+}
+
+/// A rejection of the manifest the steps built together names no step.
+#[test]
+fn test_a_replay_conflict_without_a_step_names_the_operation() {
+    let delete = delete();
+
+    let message = replay_conflict_message(
+        None,
+        &steps(&["a", "b"]),
+        &[(6, &delete)],
+        "the primary key no longer holds",
+    );
+
+    assert_eq!(
+        message,
+        "Commit conflict: this operation no longer applies after concurrent commits (version 6 \
+         Delete): the primary key no longer holds. Retry the operation."
     );
 }

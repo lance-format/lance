@@ -1529,28 +1529,34 @@ fn steps_writing(keys: &[&str]) -> Operation {
     ))
 }
 
-/// The conflict `ours` meets landing after `theirs`, both read at `table()`.
-fn conflict(ours: &Operation, theirs: &Operation) -> Conflict {
+/// The conflict `ours`, read at `table()`, meets landing after `committed`,
+/// each committed on the one before.
+fn conflict(ours: &Operation, committed: &[Operation]) -> Conflict {
     let read = table();
-    let committed = Transaction::new(read.version, theirs.clone(), None);
-    let latest = committed
-        .build_manifest(Some(&read), vec![], "tx.txn", &default_build_config())
-        .unwrap()
-        .0;
-    let window = Window::new(&read, &latest, vec![Footprint::of(&committed)]);
+    let mut latest = read.clone();
+    let mut footprints = vec![];
+    for theirs in committed {
+        let theirs = Transaction::new(latest.version, theirs.clone(), None);
+        latest = theirs
+            .build_manifest(Some(&latest), vec![], "tx.txn", &default_build_config())
+            .unwrap()
+            .0;
+        footprints.push(Footprint::of(&theirs));
+    }
+    let window = Window::new(&read, &latest, footprints);
     match Footprint::of(&Transaction::new(read.version, ours.clone(), None)).check(&window) {
         Verdict::Conflict(conflict) => conflict,
-        Verdict::Compatible => panic!("{ours:?} lands after {theirs:?}"),
+        Verdict::Compatible => panic!("{ours:?} lands after {committed:?}"),
     }
 }
 
 /// A conflict names the step of ours that touched what changed, and the
-/// committed transaction and step that changed it.
+/// committed transaction when it is the only one.
 #[test]
-fn test_a_conflict_is_attributed_to_steps_on_both_sides() {
+fn test_a_conflict_names_the_step_and_a_lone_commit() {
     let found = conflict(
         &steps_writing(&["a", "b", "c"]),
-        &steps_writing(&["x", "b"]),
+        &[steps_writing(&["x", "b"])],
     );
 
     assert_eq!(found.steps, vec![1]);
@@ -1562,19 +1568,35 @@ fn test_a_conflict_is_attributed_to_steps_on_both_sides() {
             key: "b".into(),
         })
     );
-    assert_eq!(
-        found.committed,
-        Some(Attribution {
-            index: 0,
-            step: Some(1),
-        })
-    );
+    assert_eq!(found.committed, Some(0));
 }
 
-/// A forbid that fires is attributed to the committed transaction whose
-/// facts trip it.
+/// The window shows what changed, not which commit changed it, so with
+/// several commits a changed part names none of them.
 #[test]
-fn test_a_collision_is_attributed_to_the_committed_transaction() {
+fn test_a_changed_part_names_no_commit_among_several() {
+    let found = conflict(
+        &steps_writing(&["a", "b"]),
+        &[steps_writing(&["a"]), steps_writing(&["b"])],
+    );
+
+    assert_eq!(found.steps, vec![0, 1]);
+    assert_eq!(found.committed, None);
+}
+
+/// Every step that needs a changed part conflicts, not just the first.
+#[test]
+fn test_every_step_sharing_a_changed_part_is_named() {
+    let found = conflict(&steps_writing(&["a", "b", "a"]), &[steps_writing(&["a"])]);
+
+    assert_eq!(found.steps, vec![0, 2]);
+}
+
+/// A forbid that fires names the committed transaction whose facts trip it.
+#[rstest]
+#[case::lone_commit(vec![append()])]
+#[case::lone_offender(vec![steps_writing(&["x"]), append()])]
+fn test_a_collision_names_the_commit_that_tripped_it(#[case] committed: Vec<Operation>) {
     let ours = Operation::CompositeOperation(CompositeOperation::new(vec![
         UserStep::new("tag", config_actions("t")),
         UserStep::new(
@@ -1585,7 +1607,7 @@ fn test_a_collision_is_attributed_to_the_committed_transaction() {
         ),
     ]));
 
-    let found = conflict(&ours, &append());
+    let found = conflict(&ours, &committed);
 
     assert_eq!(found.steps, vec![1]);
     assert!(
@@ -1596,7 +1618,7 @@ fn test_a_collision_is_attributed_to_the_committed_transaction() {
         "{:?}",
         found.cause
     );
-    assert_eq!(found.committed.map(|theirs| theirs.index), Some(0));
+    assert_eq!(found.committed, Some(committed.len() - 1));
 }
 
 /// Up to three conflicting steps are named, the lowest first, and the rest
@@ -1605,7 +1627,7 @@ fn test_a_collision_is_attributed_to_the_committed_transaction() {
 fn test_a_conflict_names_three_steps_and_counts_the_rest() {
     let keys = ["a", "b", "c", "d", "e"];
 
-    let found = conflict(&steps_writing(&keys), &steps_writing(&keys));
+    let found = conflict(&steps_writing(&keys), &[steps_writing(&keys)]);
 
     assert_eq!(found.steps, vec![0, 1, 2]);
     assert_eq!(found.more_steps, 2);
