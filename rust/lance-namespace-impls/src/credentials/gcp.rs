@@ -647,6 +647,9 @@ impl GcpCredentialVendor {
         let condition = if prefix.is_empty() {
             None
         } else {
+            // The prefix goes into CEL string literals, where a `'` or `\` in an
+            // object name would change the expression.
+            let prefix = escape_cel_string(prefix);
             let prefix_trimmed = prefix.trim_end_matches('/');
             let list_prefix_attr =
                 "api.getAttribute('storage.googleapis.com/objectListPrefix', '')";
@@ -1141,6 +1144,21 @@ async fn request_metadata_access_token(http_client: &Client, hostname: &str) -> 
     Ok(token_response.access_token)
 }
 
+/// Escape a value for a single-quoted CEL string literal.
+fn escape_cel_string(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '\\' => escaped.push_str("\\\\"),
+            '\'' => escaped.push_str("\\'"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            _ => escaped.push(c),
+        }
+    }
+    escaped
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1208,6 +1226,29 @@ OdQGUgjzRG0WEXA7DLt8T3TyhC8ZQD/uMpSPjVKVjA5cOwYM82X7tqCMC3Yy7CxP
         let (_, prefix) = GcpCredentialVendor::parse_gcs_uri("gs://my-bucket/my%20data/t.lance")
             .expect("should parse");
         assert_eq!(prefix, "my data/t.lance");
+    }
+
+    /// A `'` or `\` in an object name must stay inside the CEL string literals
+    /// of the access boundary.
+    #[test]
+    fn test_build_access_boundary_escapes_quotes() {
+        let (bucket, prefix) = GcpCredentialVendor::parse_gcs_uri("gs://my-bucket/it%27s/a%5Cb")
+            .expect("should parse");
+        assert_eq!(prefix, r"it's/a\b");
+
+        let boundary =
+            GcpCredentialVendor::build_access_boundary(&bucket, &prefix, VendedPermission::Read);
+        let condition = boundary.access_boundary.access_boundary_rules[0]
+            .availability_condition
+            .as_ref()
+            .unwrap();
+        let list_attr = "api.getAttribute('storage.googleapis.com/objectListPrefix', '')";
+        assert_eq!(
+            condition.expression,
+            format!(
+                r"resource.name.startsWith('projects/_/buckets/my-bucket/objects/it\'s/a\\b/') || {list_attr} == 'it\'s/a\\b' || {list_attr}.startsWith('it\'s/a\\b/')"
+            )
+        );
     }
 
     #[test]

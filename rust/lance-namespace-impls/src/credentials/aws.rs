@@ -236,6 +236,9 @@ impl AwsCredentialVendor {
     /// - `Write`: Full read and write access (no delete)
     /// - `Admin`: Full read, write, and delete access
     fn build_policy(bucket: &str, prefix: &str, permission: VendedPermission) -> String {
+        // An object key may contain `*`, `?` or `$`, which are wildcards or start
+        // a policy variable in IAM, so the credentials could reach other keys.
+        let prefix = escape_policy_literal(prefix);
         let prefix_trimmed = prefix.trim_end_matches('/');
         let base_path = if prefix.is_empty() {
             format!("arn:aws:s3:::{}/*", bucket)
@@ -663,6 +666,24 @@ impl CredentialVendor for AwsCredentialVendor {
     }
 }
 
+/// Escape `*`, `?` and `$` so an IAM policy matches them literally.
+///
+/// See <https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_variables.html#policy-vars-specialchars>.
+fn escape_policy_literal(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '*' | '?' | '$' => {
+                escaped.push_str("${");
+                escaped.push(c);
+                escaped.push('}');
+            }
+            _ => escaped.push(c),
+        }
+    }
+    escaped
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -704,6 +725,33 @@ mod tests {
             policy.contains("arn:aws:s3:::my-bucket/my data/t.lance/*"),
             "unexpected policy: {policy}"
         );
+    }
+
+    /// `*`, `?` and `$` in a key are IAM wildcards or start a policy variable,
+    /// so the policy must match them literally to stay within the table.
+    #[test]
+    fn test_build_policy_matches_wildcard_characters_literally() {
+        let (bucket, prefix) = AwsCredentialVendor::parse_s3_uri("s3://my-bucket/a%2A/b%3F%24c")
+            .expect("should parse");
+        assert_eq!(prefix, "a*/b?$c");
+
+        let policy: serde_json::Value = serde_json::from_str(&AwsCredentialVendor::build_policy(
+            &bucket,
+            &prefix,
+            VendedPermission::Admin,
+        ))
+        .unwrap();
+        let statements = policy["Statement"].as_array().unwrap();
+        assert_eq!(
+            statements[0]["Condition"]["StringLike"]["s3:prefix"],
+            "a${*}/b${?}${$}c/*"
+        );
+        for statement in &statements[2..] {
+            assert_eq!(
+                statement["Resource"],
+                "arn:aws:s3:::my-bucket/a${*}/b${?}${$}c/*"
+            );
+        }
     }
 
     #[test]
