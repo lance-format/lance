@@ -630,8 +630,11 @@
       ctx.fillStyle = "#A1A1AA";
       spaced(ctx, it[0], xx, yy, 2.2);
       if (it[4]) {   // a logo in place of the text, sized to sit like a line of it
-        var lh = 26, lw = lh * it[4].width / it[4].height;
-        if (lw > room - 20) { lw = room - 20; lh = lw * it[4].height / it[4].width; }
+        // Equal area, not equal height: at one height a wide wordmark looks far
+        // heavier than a compact or stacked logo. Clamped so none gets tall.
+        var ratio = it[4].width / it[4].height;
+        var lh = Math.min(40, Math.max(18, Math.sqrt(3600 / ratio))), lw = lh * ratio;
+        if (lw > room - 20) { lw = room - 20; lh = lw / ratio; }
         ctx.drawImage(it[4], xx, yy + 14, lw, lh);
         return;
       }
