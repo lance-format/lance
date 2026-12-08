@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
@@ -32,26 +33,36 @@ use super::GenericFileReader;
 /// Request the legacy descriptor layout for the blobs a file stores that way.
 /// Adaptation belongs at the dataset boundary so the released file readers
 /// retain their original behavior.
-pub(super) fn legacy_blob_read_schema(schema: &Schema, legacy_blobs: &HashSet<i32>) -> Schema {
+pub(super) fn legacy_blob_read_schema<'a>(
+    schema: &'a Schema,
+    legacy_blobs: &HashSet<i32>,
+) -> Cow<'a, Schema> {
     fn adapt(field: &mut LanceField, legacy_blobs: &HashSet<i32>) {
         if field.is_blob_v2() && legacy_blobs.contains(&field.id) {
-            field.metadata.remove(lance_arrow::ARROW_EXT_NAME_KEY);
+            // Drop the Blob v2 packing marker along with its descriptor children.
+            field.metadata.clone_from(&BLOB_DESC_LANCE_FIELD.metadata);
             field
-                .metadata
-                .insert(lance_arrow::BLOB_META_KEY.to_string(), "true".to_string());
-            field.logical_type = BLOB_DESC_LANCE_FIELD.logical_type.clone();
-            field.children = BLOB_DESC_LANCE_FIELD.children.clone();
+                .logical_type
+                .clone_from(&BLOB_DESC_LANCE_FIELD.logical_type);
+            field.children.clone_from(&BLOB_DESC_LANCE_FIELD.children);
         } else {
             for child in &mut field.children {
                 adapt(child, legacy_blobs);
             }
         }
     }
+    if legacy_blobs.is_empty()
+        || !schema
+            .fields_pre_order()
+            .any(|field| field.is_blob_v2() && legacy_blobs.contains(&field.id))
+    {
+        return Cow::Borrowed(schema);
+    }
     let mut schema = schema.clone();
     for field in &mut schema.fields {
         adapt(field, legacy_blobs);
     }
-    schema
+    Cow::Owned(schema)
 }
 
 /// A legacy payload is an Inline Blob v2 extent in the same data file. Normalize
@@ -156,10 +167,10 @@ fn normalize_legacy_blob_batch(
 /// The single-fragment writers skip the Blob v2 promotion, so a 2.2 file can keep
 /// a legacy blob column after the table has promoted it. Only the legacy encoder
 /// writes blob page layouts, and the decoder dispatches on the same signal.
-pub(super) fn legacy_blob_fields(
+pub(super) fn legacy_blob_fields<'a>(
     projection: &Schema,
     field_id_to_column_idx: &BTreeMap<u32, u32>,
-    column_infos: &[Arc<ColumnInfo>],
+    column_at_physical_index: impl Fn(u32) -> Option<&'a ColumnInfo>,
 ) -> HashSet<i32> {
     projection
         .fields_pre_order()
@@ -167,7 +178,7 @@ pub(super) fn legacy_blob_fields(
             field.is_blob_v2()
                 && field_id_to_column_idx
                     .get(&(field.id as u32))
-                    .and_then(|column_index| column_infos.get(*column_index as usize))
+                    .and_then(|&column_index| column_at_physical_index(column_index))
                     .is_some_and(|column| {
                         column.page_infos.iter().any(|page| {
                             matches!(
@@ -252,17 +263,11 @@ impl Reader {
         batch_size: u32,
         output_schema: Arc<Schema>,
     ) -> Result<ReadBatchTaskStream> {
-        let has_legacy_blobs = output_schema
-            .fields_pre_order()
-            .any(|field| field.is_blob_v2() && self.legacy_blobs.contains(&field.id));
-        let physical_schema = if has_legacy_blobs {
-            legacy_blob_read_schema(&output_schema, &self.legacy_blobs)
-        } else {
-            output_schema.as_ref().clone()
-        };
+        let physical_schema = legacy_blob_read_schema(&output_schema, &self.legacy_blobs);
+        let has_legacy_blobs = matches!(&physical_schema, Cow::Owned(_));
         let projection = file_versions::reader_projection_from_field_ids(
             reader.version(),
-            &physical_schema,
+            physical_schema.as_ref(),
             self.field_id_to_column_idx.as_ref(),
         )?;
         let legacy_blobs = self.legacy_blobs.clone();
@@ -454,9 +459,10 @@ impl GenericFileReader for Reader {
         projection: Arc<Schema>,
     ) -> BoxFuture<'_, Result<ReadEstimate>> {
         async move {
+            let physical_schema = legacy_blob_read_schema(&projection, &self.legacy_blobs);
             let projection = file_versions::reader_projection_from_field_ids(
                 self.reader.version(),
-                projection.as_ref(),
+                physical_schema.as_ref(),
                 self.field_id_to_column_idx.as_ref(),
             )?;
             self.reader.estimate_read(&ranges, Some(projection)).await

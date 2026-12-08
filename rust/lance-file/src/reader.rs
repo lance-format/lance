@@ -247,6 +247,8 @@ impl DeepSizeOf for CachedFileMetadata {
 #[derive(Debug, DeepSizeOf)]
 pub struct FileMetadataIndex {
     pub(crate) file_schema: Arc<Schema>,
+    /// Only a schema read from the file descriptor establishes the stored column layout.
+    pub(crate) has_stored_schema: bool,
     pub(crate) num_rows: u64,
     pub(crate) file_buffers: Vec<BufferDescriptor>,
     pub(crate) column_metadata_offsets: Arc<[(u64, u64)]>,
@@ -273,6 +275,55 @@ impl FileMetadataIndex {
     /// Returns the number of physical columns in the file.
     pub fn num_columns(&self) -> u32 {
         self.num_columns
+    }
+
+    /// Load decoded metadata for distinct physical columns in the requested order.
+    /// Each [`ColumnInfo::index`] remains the column's index in the file. Pass
+    /// the same `path` and `cache` used to open the projected reader to share
+    /// its per-column metadata cache.
+    pub async fn read_column_infos(
+        &self,
+        io: &dyn EncodingsIo,
+        path: &Path,
+        cache: &LanceCache,
+        column_indices: &[u32],
+    ) -> Result<Vec<Arc<ColumnInfo>>> {
+        self.validate_column_indices(column_indices)?;
+        let decode_column = versions::read_projection(self.version)?
+            .indexed_column_decoder()
+            .ok_or_else(|| {
+                Error::not_supported(format!(
+                    "Indexed column metadata is unavailable for file version {}",
+                    self.version
+                ))
+            })?;
+        let cache = cache.with_key_prefix(path.as_ref());
+        FileMetadataProvider::load_indexed_column_infos(
+            self,
+            io,
+            &cache,
+            column_indices,
+            decode_column,
+        )
+        .await
+    }
+
+    fn validate_column_indices(&self, column_indices: &[u32]) -> Result<()> {
+        let mut seen = BTreeSet::new();
+        for &index in column_indices {
+            if !seen.insert(index) {
+                return Err(Error::invalid_input(format!(
+                    "The projection specified the column index {index} more than once"
+                )));
+            }
+            if index >= self.num_columns {
+                return Err(Error::invalid_input(format!(
+                    "The projection specified the column index {index} but there are only {} columns in the file",
+                    self.num_columns
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -365,8 +416,8 @@ pub struct ReaderProjection {
     ///
     ///   In other words, this should be a DFS listing of the desired schema.
     ///
-    /// In Lance File Version 2.1 we only need ids for leaf fields.  Any structural
-    /// fields are completely transparent.
+    /// In Lance File Version 2.1 and later, ordinary structural fields are
+    /// transparent. Each leaf, Blob, or packed struct has one physical index.
     ///
     /// For example, if the goal is to load:
     ///
@@ -394,9 +445,18 @@ impl ReaderProjection {
     ///
     /// The caller must already have selected a file format that supports indexed
     /// metadata. This method only evaluates the projection shape and selectivity.
+    /// The reader verifies any opaque fields against the stored schema at open.
     pub fn prefers_indexed_metadata(&self, total_columns: usize) -> bool {
         FileMetadataProvider::projection_matches_indexed_metadata(self)
             && self.column_indices.len().saturating_mul(4) < total_columns
+    }
+
+    /// Whether the projection includes a blob or packed struct, whose stored
+    /// layout must be checked before using indexed metadata.
+    pub fn has_opaque_fields(&self) -> bool {
+        self.schema
+            .fields_pre_order()
+            .any(|field| field.is_blob() || field.is_packed_struct())
     }
 }
 
@@ -451,6 +511,10 @@ pub(crate) trait ReadProjection: Debug + Send + Sync {
         projection: &ReaderProjection,
         metadata_index: &FileMetadataIndex,
     ) -> Result<()>;
+
+    fn indexed_column_decoder(&self) -> Option<structural::DecodeColumn> {
+        None
+    }
 
     fn read_length(&self, prepared: &PreparedProjection) -> Result<u64>;
 
@@ -569,28 +633,6 @@ pub(crate) struct Footer {
 
 /// Size in bytes of the current-format file footer, excluding metadata tables.
 pub const FOOTER_LEN: usize = 40;
-
-// Count the V2.1 physical columns required to reconstruct a projected field.
-// This is the same DFS shape consumed by `ColumnInfoIter`: ordinary structural
-// nodes are transparent and leaves contribute columns. Indexed metadata loading
-// can therefore compact any ordinary structural projection into 0..N while
-// preserving this order.
-//
-// Blob and packed-struct fields remain unsupported by indexed projection. Their
-// opaque decode semantics are handled by the existing full-metadata reader.
-fn indexed_projection_column_count(field: &Field) -> Option<usize> {
-    if field.is_blob() || field.is_packed_struct() {
-        return None;
-    }
-
-    if field.children.is_empty() {
-        return Some(1);
-    }
-
-    field.children.iter().try_fold(0usize, |count, child| {
-        count.checked_add(indexed_projection_column_count(child)?)
-    })
-}
 
 // The reader combines a projection's columns into rectangular batches, so they
 // must all have the same length.  Returns that common length, or a descriptive
@@ -1447,6 +1489,7 @@ impl FileReader {
         let tail_offset = file_len - tail_bytes.len() as u64;
         let (footer, file_version, gbo_table) =
             Self::read_current_footer(scheduler, &tail_bytes, file_len).await?;
+        let has_stored_schema = known_schema.is_none();
         let (file_schema, num_rows) = match known_schema {
             Some((file_schema, num_rows)) => {
                 // The caller's schema skips the file's descriptor, so apply the
@@ -1494,6 +1537,7 @@ impl FileReader {
 
         Ok(FileMetadataIndex {
             file_schema,
+            has_stored_schema,
             num_rows,
             file_buffers: gbo_table,
             column_metadata_offsets,
@@ -1971,10 +2015,9 @@ impl FileMetadataProvider {
             .schema
             .fields
             .iter()
-            .try_fold(0usize, |count, field| {
-                count.checked_add(indexed_projection_column_count(field)?)
-            })
-            == Some(projection.column_indices.len())
+            .map(structural::physical_column_count)
+            .sum::<usize>()
+            == projection.column_indices.len()
     }
 
     pub(crate) fn validate_indexed_projection_structure(
@@ -1987,22 +2030,7 @@ impl FileMetadataProvider {
                     .to_string(),
             ));
         }
-        let mut column_indices_seen = BTreeSet::new();
-        for column_index in &projection.column_indices {
-            if !column_indices_seen.insert(*column_index) {
-                return Err(Error::invalid_input(format!(
-                    "The projection specified the column index {} more than once",
-                    column_index
-                )));
-            }
-            if *column_index >= metadata_index.num_columns {
-                return Err(Error::invalid_input(format!(
-                    "The projection specified the column index {} but there are only {} columns in the file",
-                    column_index, metadata_index.num_columns
-                )));
-            }
-        }
-        Ok(())
+        metadata_index.validate_column_indices(&projection.column_indices)
     }
 
     pub(crate) fn indexed_projection_error(
@@ -2010,7 +2038,7 @@ impl FileMetadataProvider {
         metadata_index: &FileMetadataIndex,
     ) -> Error {
         Error::not_supported(format!(
-            "lazy column metadata loading requires a V2.1+ ordinary structural projection without blob or packed-struct fields whose physical-column count matches the projection; got file version {:?}, {} schema fields, and {} column indices",
+            "lazy column metadata loading requires a V2.1+ structural projection whose physical-column count matches the projection; got file version {:?}, {} schema fields, and {} column indices",
             metadata_index.version,
             projection.schema.fields.len(),
             projection.column_indices.len()
@@ -2054,8 +2082,8 @@ impl FileMetadataProvider {
 
     pub(crate) async fn load_indexed_column_infos<F>(
         metadata_index: &FileMetadataIndex,
-        io: &Arc<dyn EncodingsIo>,
-        cache: &Arc<LanceCache>,
+        io: &dyn EncodingsIo,
+        cache: &LanceCache,
         column_indices: &[u32],
         decode_column: F,
     ) -> Result<Vec<Arc<ColumnInfo>>>
@@ -3207,7 +3235,11 @@ impl ProjectedFileReader {
         filter: FilterExpression,
     ) -> Result<Pin<Box<dyn Stream<Item = ReadBatchTask> + Send>>> {
         Box::pin(async move {
-            let plan = self.core.resolve_plan(projection, false).await?;
+            let expand_blobs = matches!(
+                &self.core.metadata_provider,
+                FileMetadataProvider::Indexed(index) if index.has_stored_schema
+            );
+            let plan = self.core.resolve_plan(projection, expand_blobs).await?;
             self.core
                 .read_plan_tasks(&plan, params, batch_size, filter)
                 .await
@@ -6888,6 +6920,159 @@ mod tests {
         assert_eq!(expected, collect_read_tasks(tasks, 16).await);
     }
 
+    #[rstest]
+    #[case::legacy_blob(ConcreteFileVersion::V2_1, true)]
+    #[case::blob_v2_2(ConcreteFileVersion::V2_2, true)]
+    #[case::blob_v2_3(ConcreteFileVersion::V2_3, true)]
+    #[case::packed_struct(ConcreteFileVersion::V2_3, false)]
+    #[tokio::test]
+    async fn test_lazy_reader_loads_only_selected_opaque_column_metadata(
+        #[case] version: ConcreteFileVersion,
+        #[case] is_blob: bool,
+    ) {
+        const TARGET_INDEX: usize = 37;
+        const NUM_COLUMNS: usize = 80;
+        let payloads = [Some(b"first".as_slice()), None, Some(b"second".as_slice())];
+        let (field, values): (Field, ArrayRef) = match (is_blob, version) {
+            (true, ConcreteFileVersion::V2_1) => (
+                Field::new("target", DataType::LargeBinary, true)
+                    .with_metadata(HashMap::from([(BLOB_META_KEY.to_string(), "true".into())])),
+                Arc::new(LargeBinaryArray::from(payloads.to_vec())),
+            ),
+            (true, _) => (
+                prepared_blob_field("target"),
+                Arc::new(prepared_blob_array(&payloads)),
+            ),
+            (false, _) => {
+                let fields = Fields::from(vec![
+                    Field::new("left", DataType::Int32, false),
+                    Field::new("right", DataType::Int32, false),
+                ]);
+                let packed = StructArray::new(
+                    fields.clone(),
+                    vec![
+                        Arc::new(Int32Array::from(vec![2, 5, 8])),
+                        Arc::new(Int32Array::from(vec![1, 3, 7])),
+                    ],
+                    None,
+                );
+                (
+                    Field::new("target", DataType::Struct(fields), false).with_metadata(
+                        HashMap::from([("lance-encoding:packed".into(), "true".into())]),
+                    ),
+                    Arc::new(packed),
+                )
+            }
+        };
+        let mut columns = (0..NUM_COLUMNS - 1)
+            .map(|column| Field::new(format!("c{column}"), DataType::Int32, false))
+            .collect::<Vec<_>>();
+        columns.insert(TARGET_INDEX, field);
+        let filler = Arc::new(Int32Array::from(vec![100, 101, 102])) as ArrayRef;
+        let mut arrays = vec![filler; NUM_COLUMNS - 1];
+        arrays.insert(TARGET_INDEX, values.clone());
+        let schema = Arc::new(ArrowSchema::new(columns));
+        let batch = RecordBatch::try_new(schema.clone(), arrays).unwrap();
+        let fs = FsFixture::default();
+        write_lance_file(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            &fs,
+            version,
+            FileWriterOptions::default(),
+        )
+        .await;
+
+        // Read only the footer initially so the tail cannot satisfy a column read.
+        let file = fs.object_store.open(&fs.tmp_path).await.unwrap();
+        let scheduler = fs
+            .scheduler
+            .open_reader(file.into())
+            .with_block_size(0)
+            .with_metadata_read_size(super::FOOTER_LEN)
+            .unwrap();
+        fs.object_store.io_stats_incremental();
+        let index = Arc::new(FileReader::read_metadata_index(&scheduler).await.unwrap());
+        let mut projection =
+            versions::reader_projection_from_column_names(version, &index.file_schema, &["target"])
+                .unwrap();
+        assert_eq!(projection.column_indices, [TARGET_INDEX as u32]);
+        let field = &mut Arc::make_mut(&mut projection.schema).fields[0];
+        field.name = "output".into();
+        field.id = 0;
+
+        let io = Arc::new(crate::LanceEncodingsIo::new(scheduler));
+        let reader = ProjectedFileReader::try_open_with_metadata_index(
+            io.clone(),
+            (*fs.tmp_path).clone(),
+            Some(projection.clone()),
+            Arc::<DecoderPlugins>::default(),
+            index.clone(),
+            &test_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        let tasks = reader
+            .read_tasks(
+                ReadBatchParams::RangeFull,
+                1024,
+                None,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap();
+        let batches = collect_read_tasks(tasks, 1).await;
+        let batch = concat_batches(&batches[0].schema(), &batches).unwrap();
+        let actual = &batch["output"];
+        if is_blob && version != ConcreteFileVersion::V2_1 {
+            assert_descriptor(actual.as_struct(), &[Some(5), None, Some(6)], 1);
+        } else {
+            assert_eq!(actual.to_data(), values.to_data());
+        }
+        assert_eq!(batch.num_rows(), 3);
+
+        let (offset, length) = index.column_metadata_offsets[TARGET_INDEX];
+        let metadata_start = index.column_metadata_offsets[0].0;
+        let (last_offset, last_length) = index.column_metadata_offsets[NUM_COLUMNS - 1];
+        let stats = fs.object_store.io_stats_incremental();
+        let ranges = stats
+            .requests
+            .into_iter()
+            .filter_map(|request| request.range)
+            .filter(|range| range.start < last_offset + last_length && range.end > metadata_start)
+            .collect::<Vec<_>>();
+        assert_eq!(ranges, [offset..offset + length]);
+
+        if !is_blob {
+            for reorder in [false, true] {
+                let mut incomplete = projection.clone();
+                let children = &mut Arc::make_mut(&mut incomplete.schema).fields[0].children;
+                if reorder {
+                    children.swap(0, 1);
+                } else {
+                    children.truncate(1);
+                }
+                let error = ProjectedFileReader::try_open_with_metadata_index(
+                    io.clone(),
+                    (*fs.tmp_path).clone(),
+                    Some(incomplete),
+                    Arc::<DecoderPlugins>::default(),
+                    index.clone(),
+                    &test_cache(),
+                    FileReaderOptions::default(),
+                )
+                .await
+                .unwrap_err();
+                assert!(matches!(error, lance_core::Error::NotSupported { .. }));
+                assert!(
+                    error
+                        .to_string()
+                        .contains("stored layout of physical column 37")
+                );
+            }
+        }
+    }
+
     async fn assert_lazy_projection_matches_eager_and_reads_metadata_subset(
         fs: &FsFixture,
         projection: ReaderProjection,
@@ -7142,11 +7327,13 @@ mod tests {
         Arc::make_mut(&mut projection.schema).fields[0]
             .metadata
             .insert(metadata_key.to_string(), "true".to_string());
-        assert!(!projection.prefers_indexed_metadata(100));
+        // A matching count is only a prefilter. The file's column layout
+        // rejects the forged marker even when the projection claims one column.
+        assert!(projection.prefers_indexed_metadata(100));
 
         let err = ProjectedFileReader::try_open(
-            file_scheduler,
-            Some(projection),
+            file_scheduler.clone(),
+            Some(projection.clone()),
             Arc::<DecoderPlugins>::default(),
             &test_cache(),
             FileReaderOptions::default(),
@@ -7157,6 +7344,29 @@ mod tests {
             matches!(err, lance_core::Error::NotSupported { .. }),
             "expected NotSupported for {metadata_key}, got {err:?}"
         );
+        assert!(err.to_string().contains("stored layout of physical column"));
+
+        let index = projection.column_indices[0];
+        for (indices, message) in [
+            (vec![index, index], "more than once"),
+            (vec![u32::MAX], "columns in the file"),
+        ] {
+            let invalid = ReaderProjection {
+                schema: projection.schema.clone(),
+                column_indices: indices,
+            };
+            let error = ProjectedFileReader::try_open(
+                file_scheduler.clone(),
+                Some(invalid),
+                Arc::<DecoderPlugins>::default(),
+                &test_cache(),
+                FileReaderOptions::default(),
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
+            assert!(error.to_string().contains(message), "{error}");
+        }
     }
 
     // The projection-length validation lives in `DecodeEngine`, shared by the
@@ -8768,7 +8978,7 @@ mod tests {
         #[case] field: &str,
         #[case] children: Vec<&str>,
         #[case] expected_sizes: [Option<u64>; 3],
-        #[values(false, true)] blocking: bool,
+        #[values("eager", "blocking", "indexed")] read_mode: &str,
     ) {
         let fs = FsFixture::default();
         write_blob_v2_raw_file(&fs, false, true).await;
@@ -8777,49 +8987,67 @@ mod tests {
             .open_file(&fs.tmp_path, &CachedFileSize::unknown())
             .await
             .unwrap();
-        let reader = FileReader::try_open(
-            scheduler,
-            None,
-            Arc::<DecoderPlugins>::default(),
-            &test_cache(),
-            FileReaderOptions::default(),
-        )
-        .await
-        .unwrap();
+        let file_schema = FileReader::read_schema(&scheduler).await.unwrap();
         let paths: Vec<_> = std::iter::once("id".to_owned())
             .chain(children.iter().map(|child| format!("{field}.{child}")))
             .collect();
         let projection = versions::reader_projection_from_column_names(
             ConcreteFileVersion::V2_2,
-            reader.schema(),
+            &file_schema,
             &paths.iter().map(String::as_str).collect::<Vec<_>>(),
         )
         .unwrap();
         let schema = Arc::new(ArrowSchema::from(projection.schema.as_ref()));
         let params = lance_io::ReadBatchParams::RangeFull;
-        let batches = if blocking {
-            tokio::task::spawn_blocking(move || {
-                reader
-                    .read_stream_projected_blocking(
-                        params,
-                        2,
-                        Some(projection),
-                        FilterExpression::no_filter(),
-                    )
-                    .unwrap()
-                    .collect::<ArrowResult<Vec<_>>>()
-                    .unwrap()
-            })
+        let batches = if read_mode == "indexed" {
+            let reader = ProjectedFileReader::try_open(
+                scheduler,
+                Some(projection),
+                Arc::<DecoderPlugins>::default(),
+                &test_cache(),
+                FileReaderOptions::default(),
+            )
             .await
-            .unwrap()
+            .unwrap();
+            let tasks = reader
+                .read_tasks(params, 2, None, FilterExpression::no_filter())
+                .await
+                .unwrap();
+            collect_read_tasks(tasks, 1).await
         } else {
-            reader
-                .read_stream_projected(params, 2, 1, projection, FilterExpression::no_filter())
+            let reader = FileReader::try_open(
+                scheduler,
+                None,
+                Arc::<DecoderPlugins>::default(),
+                &test_cache(),
+                FileReaderOptions::default(),
+            )
+            .await
+            .unwrap();
+            if read_mode == "blocking" {
+                tokio::task::spawn_blocking(move || {
+                    reader
+                        .read_stream_projected_blocking(
+                            params,
+                            2,
+                            Some(projection),
+                            FilterExpression::no_filter(),
+                        )
+                        .unwrap()
+                        .collect::<ArrowResult<Vec<_>>>()
+                        .unwrap()
+                })
                 .await
                 .unwrap()
-                .try_collect::<Vec<_>>()
-                .await
-                .unwrap()
+            } else {
+                reader
+                    .read_stream_projected(params, 2, 1, projection, FilterExpression::no_filter())
+                    .await
+                    .unwrap()
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap()
+            }
         };
         let batch = concat_batches(&schema, &batches).unwrap();
         assert_eq!(
