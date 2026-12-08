@@ -3,7 +3,7 @@
 
 //! Assert that no concurrent commit inserted a colliding key.
 
-use super::apply::ApplyState;
+use super::apply::{ApplyError, ApplyResult, ApplyState};
 use super::assert_cells_unchanged::check_assertable;
 use super::proto::required;
 use super::{FieldRef, Footprint};
@@ -86,11 +86,11 @@ impl AssertUniqueKeys {
     /// still resolved and looked up, so an assertion naming a field that is not
     /// there fails at the commit that carries it rather than silently guarding
     /// nothing.
-    pub(super) fn apply(&self, state: &mut ApplyState) -> Result<()> {
+    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
         for key_field in &self.key_fields {
             let field_id = state.resolve_schema_field(*key_field, "AssertUniqueKeys")?;
             let field = state.schema().field_by_id(field_id).ok_or_else(|| {
-                Error::invalid_input(format!(
+                ApplyError::rejected(format!(
                     "AssertUniqueKeys names key field {field_id}, which is not in the schema"
                 ))
             })?;
