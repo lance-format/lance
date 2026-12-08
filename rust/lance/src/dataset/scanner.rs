@@ -417,6 +417,35 @@ impl ExprFilter {
         full_arrow_schema: impl FnOnce() -> Result<SchemaRef>,
         derived_columns: &HashMap<String, Expr>,
     ) -> Result<Expr> {
+        self.to_datafusion_with_arrow_impl(dataset_schema, full_arrow_schema, derived_columns, true)
+    }
+
+    /// Parse and resolve the filter expression WITHOUT running DataFusion's optimizer
+    /// (constant folding), so callers such as cursor pagination can inspect pre-folding
+    /// function volatility (e.g. SQL `now()`, `current_timestamp()`).
+    #[cfg_attr(not(feature = "substrait"), allow(unused_variables))]
+    pub(crate) fn to_datafusion_with_arrow_unoptimized(
+        &self,
+        dataset_schema: &Schema,
+        full_arrow_schema: impl FnOnce() -> Result<SchemaRef>,
+        derived_columns: &HashMap<String, Expr>,
+    ) -> Result<Expr> {
+        self.to_datafusion_with_arrow_impl(
+            dataset_schema,
+            full_arrow_schema,
+            derived_columns,
+            false,
+        )
+    }
+
+    #[cfg_attr(not(feature = "substrait"), allow(unused_variables))]
+    fn to_datafusion_with_arrow_impl(
+        &self,
+        dataset_schema: &Schema,
+        full_arrow_schema: impl FnOnce() -> Result<SchemaRef>,
+        derived_columns: &HashMap<String, Expr>,
+        optimize: bool,
+    ) -> Result<Expr> {
         match self {
             Self::Sql(sql) => {
                 let schema = full_arrow_schema()?;
@@ -442,10 +471,13 @@ impl ExprFilter {
                     ));
                 }
 
-                let optimized = planner.optimize_expr(filter).map_err(|e| {
-                    Error::invalid_input(format!("Error optimizing sql filter: {sql} ({e})"))
-                })?;
-                Ok(optimized)
+                if optimize {
+                    planner.optimize_expr(filter).map_err(|e| {
+                        Error::invalid_input(format!("Error optimizing sql filter: {sql} ({e})"))
+                    })
+                } else {
+                    Ok(filter)
+                }
             }
             #[cfg(feature = "substrait")]
             Self::Substrait(expr) => {
@@ -456,12 +488,16 @@ impl ExprFilter {
                 let expr = parse_substrait(expr, schema.clone(), &ctx.state())
                     .now_or_never()
                     .expect("could not parse the Substrait filter in a synchronous fashion")?;
-                let planner = Planner::new(schema);
-                planner.optimize_expr(expr.clone()).map_err(|e| {
-                    Error::invalid_input(format!(
-                        "Error optimizing substrait filter: {expr:?} ({e})"
-                    ))
-                })
+                if optimize {
+                    let planner = Planner::new(schema);
+                    planner.optimize_expr(expr.clone()).map_err(|e| {
+                        Error::invalid_input(format!(
+                            "Error optimizing substrait filter: {expr:?} ({e})"
+                        ))
+                    })
+                } else {
+                    Ok(expr)
+                }
             }
             #[cfg(not(feature = "substrait"))]
             Self::Substrait(_) => Err(Error::not_supported_source(

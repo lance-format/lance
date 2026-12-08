@@ -115,6 +115,20 @@ impl Scanner {
         }
     }
 
+    pub(super) fn get_raw_expr_filter(&self) -> Result<Option<Expr>> {
+        if let Some(filter) = &self.filter.expr_filter {
+            let filter_schema = self.filterable_schema()?;
+            let derived_columns = inlinable_derived_columns(&self.projection_plan, &filter_schema)?;
+            Ok(Some(filter.to_datafusion_with_arrow_unoptimized(
+                self.dataset.schema(),
+                || Ok(filter_schema),
+                &derived_columns,
+            )?))
+        } else {
+            Ok(None)
+        }
+    }
+
     fn extra_columns(
         &self,
         fts_document_granularity: Option<DocumentGranularity>,
@@ -674,7 +688,7 @@ impl Scanner {
         }
     }
 
-    fn validate_options(&self) -> Result<()> {
+    pub(super) fn validate_options(&self) -> Result<()> {
         if let Some(index_name) = self.fts_index_name()
             && self.full_text_query.is_none()
             && !matches!(self.filter.query_filter, Some(QueryFilter::Fts(_)))
@@ -1103,6 +1117,11 @@ impl Scanner {
         session: Option<&dyn Session>,
         native_execution: bool,
     ) -> Result<PlanWithDecline> {
+        if self.pagination.is_some() {
+            return Err(Error::invalid_input(
+                "paginated scans require try_into_stream_with_metadata to receive next_page_token",
+            ));
+        }
         log::trace!("creating scanner plan");
         self.validate_options()?;
         if let Some(rows) = &self.physical_row_addr_prefilter {
