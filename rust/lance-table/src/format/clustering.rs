@@ -17,6 +17,13 @@ use lance_core::{Error, Result};
 use crate::format::pb;
 use crate::format::{Fragment, IndexMetadata, Manifest};
 
+mod identity;
+
+pub use identity::{
+    ENFORCED_CLUSTERING_KEY, IDENTITY_CLUSTERING_CONFIG_KEY, IDENTITY_PROVIDER_NAME,
+    IDENTITY_VALUE_KEY, IdentityClusteringProvider, IdentityKeyType, IdentityKeyValue,
+};
+
 /// An immutable clustering definition referenced by fragment and index
 /// segment `clustering_id`.
 #[derive(Debug, Clone, PartialEq, Eq, DeepSizeOf)]

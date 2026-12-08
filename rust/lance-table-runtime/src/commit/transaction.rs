@@ -32,6 +32,7 @@ use crate::caches::{IndexMetadataKey, ManifestTransactionKey};
 use crate::frag_reuse::history::{ReadSnapshot, validate_frag_reuse_history};
 use crate::rowids::load_spilled_row_lineage;
 
+use super::clustering;
 use super::conflict_resolver::{self, AppendIdempotencyKey, TransactionRebase};
 use super::index::{index_usability, load_attempt_indices, validate_new_segments};
 use super::migration::{check_fragment_ids, fix_schema, migrate_indices, migrate_manifest};
@@ -1003,6 +1004,11 @@ async fn commit_transaction_inner(
             Some(read_version_dataset.schema()),
         )?;
         validate_operation(Some(&dataset.manifest), &attempt_transaction.operation)?;
+        Box::pin(clustering::validate_operation(
+            &dataset,
+            &attempt_transaction.operation,
+        ))
+        .await?;
 
         // Recomputed every attempt: the rebase above may have rewritten the
         // transaction.
@@ -1111,14 +1117,25 @@ async fn commit_transaction_inner(
         // Boxed with its cleanup: an error held across the cleanup's await
         // would be stored in the commit future itself.
         Box::pin(async {
-            let checked = validate_new_segments(
-                hooks.index,
-                &dataset,
-                &attempt_transaction.operation,
+            let checked = match clustering::validate_transition(
+                &dataset.manifest,
                 &manifest,
+                &attempt_transaction.operation,
                 &indices,
-            )
-            .await;
+                false,
+            ) {
+                Ok(()) => {
+                    validate_new_segments(
+                        hooks.index,
+                        &dataset,
+                        &attempt_transaction.operation,
+                        &manifest,
+                        &indices,
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            };
             if checked.is_err() {
                 cleanup_transaction_file(
                     object_store,

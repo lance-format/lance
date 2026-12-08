@@ -20,6 +20,7 @@ use rand::{Rng, rng};
 use crate::Table;
 use crate::frag_reuse::history::{ReadSnapshot, validate_frag_reuse_history};
 
+use super::clustering;
 use super::index::validate_new_segments;
 use super::migration::{check_fragment_ids, fix_schema, migrate_indices, migrate_manifest};
 use super::publish::{
@@ -58,6 +59,11 @@ async fn do_commit_detached_transaction(
     let transaction = &transaction;
     validate_detached_non_reusable_field_ids(&dataset.manifest, &transaction.operation)?;
     validate_operation(Some(&dataset.manifest), &transaction.operation)?;
+    Box::pin(clustering::validate_operation(
+        dataset,
+        &transaction.operation,
+    ))
+    .await?;
     // Detached commits skip the rebase pipeline, so a rewrite's transition
     // intent would never be assembled or validated (a dummy intent plus a
     // hand-built entry would satisfy the manifest chokepoint unvalidated).
@@ -146,14 +152,25 @@ async fn do_commit_detached_transaction(
         // Boxed with its cleanup: an error held across the cleanup's await
         // would be stored in the commit future itself.
         Box::pin(async {
-            let checked = validate_new_segments(
-                hooks.index,
-                dataset,
-                &transaction.operation,
+            let checked = match clustering::validate_transition(
+                &dataset.manifest,
                 &manifest,
+                &transaction.operation,
                 &indices,
-            )
-            .await;
+                true,
+            ) {
+                Ok(()) => {
+                    validate_new_segments(
+                        hooks.index,
+                        dataset,
+                        &transaction.operation,
+                        &manifest,
+                        &indices,
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            };
             if checked.is_err() {
                 cleanup_transaction_file(object_store, &dataset.state.base, &transaction_file)
                     .await;

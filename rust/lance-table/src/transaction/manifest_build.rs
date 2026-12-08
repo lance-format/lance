@@ -14,11 +14,12 @@ use crate::feature_flags::{
     AUTO_CLEANUP_INTERVAL_KEY, FLAG_COVERED_INDEX_METADATA, FLAG_FRAGMENT_REUSE_INDEX,
     FLAG_INDEPENDENT_COVERING_FIELDS, FLAG_MANAGED_BLOBS, FLAG_NON_REUSABLE_FIELD_IDS,
     FLAG_STABLE_ROW_IDS, ZONE_WRITE_SEEDS_CONFIG_PREFIX, ZONE_WRITE_SEEDS_VERSION_KEY,
-    apply_feature_flags, apply_index_object_metadata_flag, apply_row_addr_index_feature_flag,
-    apply_zone_write_seeds_version_config, ensure_can_read_manifest, ensure_can_write_manifest,
-    inherit_sticky_feature_flags, managed_blobs_enabled, settings_with_prefix,
-    validate_auto_cleanup_config, validate_non_reusable_field_id_flags,
-    validate_written_auto_cleanup_interval, validate_zone_write_seeds_config,
+    apply_enforced_clustering_feature_flag, apply_feature_flags, apply_index_object_metadata_flag,
+    apply_row_addr_index_feature_flag, apply_zone_write_seeds_version_config,
+    ensure_can_read_manifest, ensure_can_write_manifest, inherit_sticky_feature_flags,
+    managed_blobs_enabled, settings_with_prefix, validate_auto_cleanup_config,
+    validate_non_reusable_field_id_flags, validate_written_auto_cleanup_interval,
+    validate_zone_write_seeds_config,
 };
 use crate::format::clustering::{ChangedReferences, validate_clustering_of};
 
@@ -2190,6 +2191,7 @@ impl Transaction {
             validate_zone_write_seeds_config(&manifest)?;
         }
         validate_written_auto_cleanup_interval(&manifest, auto_cleanup_interval_written)?;
+        apply_enforced_clustering_feature_flag(&mut manifest);
 
         apply_range_segments(&mut manifest, current_manifest)?;
 

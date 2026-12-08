@@ -65,6 +65,7 @@ pub(crate) mod blob;
 pub(crate) use lance_table_runtime::branch_location;
 pub mod builder;
 pub mod cleanup;
+mod clustering;
 pub mod compaction_stats;
 mod data_file;
 pub mod deletions;
