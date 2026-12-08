@@ -74,3 +74,21 @@ def test_iterable_dataset(tmp_path: Path):
 
     assert len(ds1) == len(ds2)
     assert ds1.schema == ds2.schema
+
+
+def test_write_hf_dataset_with_indices_mapping(tmp_path: Path):
+    # select, filter, shuffle and train_test_split keep the full backing table
+    # and record the chosen rows in an indices mapping.
+    hf_ds = datasets.Dataset.from_dict({"id": list(range(10))})
+    split = hf_ds.train_test_split(test_size=0.3, seed=0)["test"]
+    for i, view in enumerate(
+        [
+            hf_ds.select([7, 2, 5]),
+            hf_ds.filter(lambda row: row["id"] % 3 == 0),
+            hf_ds.shuffle(seed=42),
+            split,
+            hf_ds.select([]),
+        ]
+    ):
+        ds = lance.write_dataset(view, tmp_path / f"ds{i}.lance")
+        assert ds.to_table()["id"].to_pylist() == list(view["id"])
