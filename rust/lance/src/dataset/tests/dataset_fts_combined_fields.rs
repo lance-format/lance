@@ -3013,6 +3013,105 @@ async fn test_fts_row_id_domain_segment_is_queryable_under_stable_row_ids() {
     assert_eq!(ids, vec![2]);
 }
 
+/// Make every target column of the two-fragment fixture a legacy row-id-domain
+/// segment. Each column's index is replaced in place, so a query spanning them
+/// sees one agreed (legacy) domain rather than a mixed one.
+async fn commit_legacy_segments_for(ds: &mut Dataset, columns: &[&str]) {
+    for column in columns {
+        let index_name = format!("{column}_idx");
+        let legacy =
+            legacy_row_id_segment(ds, &index_name, column, second_fragment_addr_to_row_id()).await;
+        ds.commit_existing_index_segments(&index_name, column, vec![legacy])
+            .await
+            .unwrap();
+    }
+}
+
+/// A `combined_fields` query over legacy segments has to leave the node in the
+/// row addresses the plan fetches by.
+///
+/// `combined_fields_search` returns the identifiers its segments store, which
+/// for a legacy index are row ids. Emitting those under `FTS_SCHEMA`'s
+/// `_rowaddr` would have the take read row id 2 as a physical address, and the
+/// only matching row -- which lives at `1 << 32` -- would vanish.
+#[tokio::test]
+async fn test_fts_combined_fields_legacy_segments_return_their_rows() {
+    let dir = TempStrDir::default();
+    let mut ds = two_fragment_domain_fixture(&dir).await;
+    commit_legacy_segments_for(&mut ds, &["title", "body"]).await;
+
+    let hits =
+        fts_result_id_scores(&ds, combined_query("alpha beta", Operator::And), Some(10)).await;
+    assert_eq!(
+        hits.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![2],
+        "a legacy combined_fields query lost its only matching row"
+    );
+}
+
+/// The WAND exactness certificate must not convert a legacy segment's hits on
+/// its own: every outcome of that branch leaves through the node's single
+/// conversion boundary, and converting twice looks a row address up as a row
+/// id and drops the hit.
+#[tokio::test]
+async fn test_fts_multi_match_legacy_segments_return_their_rows() {
+    let dir = TempStrDir::default();
+    let mut ds = two_fragment_domain_fixture(&dir).await;
+    commit_legacy_segments_for(&mut ds, &["title", "body"]).await;
+
+    let query: FtsQuery =
+        MultiMatchQuery::try_new("alpha".into(), vec!["title".into(), "body".into()])
+            .unwrap()
+            .into();
+    // Bounded, so the certificate path runs; it is the path that used to
+    // convert early.
+    let hits = fts_result_id_scores(&ds, query, Some(1)).await;
+    assert_eq!(
+        hits.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![2],
+        "a bounded legacy MultiMatch query lost its only matching row"
+    );
+}
+
+/// An overlay that rewrites a row with the same text must not move anyone's
+/// score: the index subtracts the row's pre-overlay statistics and the flat arm
+/// folds its current ones back in, so it counts once either way.
+///
+/// The subtraction set reaches a legacy index in the row ids it stores. Handing
+/// it row addresses instead would miss every lookup, subtract nothing, and
+/// leave the flat arm's copy double-counted.
+#[tokio::test]
+async fn test_fts_combined_fields_legacy_overlay_stats_subtract_once() {
+    use super::dataset_overlay_index_masking::commit_overlay;
+    use lance_table::format::overlay::OverlayCoverage;
+
+    let dir = TempStrDir::default();
+    let mut ds = two_fragment_domain_fixture(&dir).await;
+    let before = fts_result_id_scores(&ds, combined_query("alpha beta", Operator::And), None).await;
+    commit_legacy_segments_for(&mut ds, &["title", "body"]).await;
+
+    // Fragment 1, row offset 0 (id = 2): rewritten with the text it already
+    // has. Fields 1 and 2 are `title` and `body`.
+    let ds = commit_overlay(
+        ds,
+        "legacy_same_value_overlay",
+        1,
+        &[1, 2],
+        OverlayCoverage::dense(roaring::RoaringBitmap::from_iter([0])),
+        vec![
+            Arc::new(StringArray::from(vec!["alpha"])),
+            Arc::new(StringArray::from(vec!["beta"])),
+        ],
+    )
+    .await;
+
+    let after = fts_result_id_scores(&ds, combined_query("alpha beta", Operator::And), None).await;
+    assert_eq!(
+        after, before,
+        "an overlay that changed no searchable value moved the BM25F scores"
+    );
+}
+
 /// `optimize_indices` refuses to merge segments whose domains disagree. This
 /// pins the other half: publishing one named index that holds both is refused
 /// at commit time too, so a mixed *within-index* set is not a state Lance's

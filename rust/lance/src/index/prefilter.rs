@@ -595,8 +595,8 @@ impl DatasetPreFilter {
 
     /// [`Self::create_restricted_deletion_mask`] in the row-address domain, for
     /// a caller matching the mask against physical addresses rather than row
-    /// ids (`force_address_domain`: see
-    /// [`Self::new_with_filter_future_in_domain`]).
+    /// ids -- the FTS flat arm, whose rows carry `_rowaddr`. Without stable row
+    /// ids the two domains coincide and this is the same mask.
     pub fn create_restricted_deletion_mask_in_row_addr_domain(
         dataset: Arc<Dataset>,
         fragments: RoaringBitmap,

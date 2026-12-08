@@ -65,7 +65,7 @@ use super::segments::{
     cutoff_tie_unresolved, exhaustive_limit, finalize_row_addrs_and_scores,
     fts_completes_cutoff_ties, fts_segments_are_address_domain, open_fts_segments,
     open_fts_segments_with_partitions, search_prepared_segments, segments_the_prefilter_may_match,
-    translate_legacy_row_ids, translate_legacy_row_ids_and_scores, widen_limit_for_tie_rerank,
+    translate_legacy_row_ids_and_scores, widen_limit_for_tie_rerank,
 };
 use super::selection::{FtsIndexMetrics, FtsSegmentSelection, validate_index_name};
 
@@ -1491,9 +1491,13 @@ impl ExecutionPlan for CompoundQueryExec {
                     documents.iter_mut().for_each(|document| {
                         document.score.0 *= match_query.boost;
                     });
-                    if !address_domain {
-                        translate_legacy_row_ids(&dataset_for_scope, &mut documents).await?;
-                    }
+                    // Not converted here: every outcome of this branch -- both
+                    // certificates, the completion probe and the exact fallback
+                    // -- leaves through the one boundary below, and converting
+                    // twice would look a row address up as a row id and drop
+                    // the hit. A legacy segment therefore certifies and
+                    // tiebreaks on the row ids it stores, which is the
+                    // identifier it cut its own top-k by.
                     match classify_wand_exactness_certificate(&mut documents, limit, wand_limit) {
                         WandExactnessCertificate::Exhaustive => {
                             finish_wand_documents(documents, limit)
@@ -1535,10 +1539,6 @@ impl ExecutionPlan for CompoundQueryExec {
                                 completion.iter_mut().for_each(|document| {
                                     document.score.0 *= match_query.boost;
                                 });
-                                if !address_domain {
-                                    translate_legacy_row_ids(&dataset_for_scope, &mut completion)
-                                        .await?;
-                                }
                                 match classify_wand_exactness_certificate(
                                     &mut completion,
                                     limit,
@@ -1691,6 +1691,11 @@ impl ExecutionPlan for CompoundQueryExec {
                     }
                 }
             };
+            // The one conversion boundary for this node. Every branch above --
+            // prepared leaves, the WAND certificate and its completion probe,
+            // the exact fallback -- arrives in the domain its segments store,
+            // and leaves here in the row addresses the plan ranks and fetches
+            // on.
             let (row_ids, scores) = if address_domain {
                 (row_ids, scores)
             } else {

@@ -31,6 +31,7 @@ use crate::io::exec::utils::{
     PreFilterMasks, build_prefilter_in_domain, build_prefilter_restricted_to_fragments_in_domain,
 };
 use lance_index::prefilter::PreFilter;
+use lance_index::scalar::ScalarIndex;
 use lance_index::scalar::inverted::document_tokenizer::LanceTokenizer;
 use lance_index::scalar::inverted::query::{
     CombinedFieldsQuery, FtsSearchParams, Tokens, try_collect_query_tokens,
@@ -47,7 +48,7 @@ use super::query_tokens::{TokenizedQuery, fmt_tokenized_query, record_tokenized_
 use super::segments::{
     combined_columns_the_prefilter_may_match, cutoff_tie_unresolved, finalize_row_addrs_and_scores,
     fts_completes_cutoff_ties, fts_segments_are_address_domain, open_fts_segments,
-    widen_limit_for_tie_rerank,
+    translate_legacy_row_ids_and_scores, widen_limit_for_tie_rerank,
 };
 use super::selection::{FtsIndexMetrics, FtsSegmentSelection, validate_index_name};
 
@@ -488,15 +489,35 @@ pub(super) async fn open_combined_fields_scan(
             }
         }
 
-        // The scanner builds `stale_rows` by row address, which is what
-        // `bm25_row_stats_for_terms` compares them to: it looks each one up in
-        // this column's own `docs` to subtract its pre-overlay statistics. The
-        // flat sibling allows the same set through an address-domain stats mask,
-        // so each stale row counts exactly once and neither side translates.
-        let column_stale_rows = stale_rows
-            .get(slot)
-            .filter(|rows| !rows.is_empty())
-            .cloned();
+        // The scanner builds `stale_rows` by row address, which is the domain
+        // the flat sibling's own stats mask is read in, so that side takes the
+        // set unchanged. This side does not: `bm25_row_stats_for_terms` looks
+        // each row up in *this column's* `docs` to subtract its pre-overlay
+        // statistics, and `docs` is keyed by whatever that index stores (see
+        // `CombinedFieldColumn::stale_rows`).
+        //
+        // That is the address for anything built since
+        // `INVERTED_ROW_ADDR_DOMAIN_VERSION`, and the row id for an index
+        // written before it. Handing a legacy index addresses would subtract
+        // nothing -- every lookup misses -- while the flat arm folds the
+        // overlaid row in again, so an overlay that changed no searchable value
+        // would still move every BM25F score. The domain is this column's own;
+        // a query whose columns disagree is rejected where their segments are
+        // resolved together.
+        let column_stale_rows = match stale_rows.get(slot).filter(|rows| !rows.is_empty()) {
+            Some(rows)
+                if dataset.manifest.uses_stable_row_ids()
+                    && indices
+                        .first()
+                        .is_some_and(|index| !index.results_are_row_addresses()) =>
+            {
+                Some(Arc::new(
+                    crate::dataset::rowids::translate_addr_treemap_to_row_ids(dataset, rows)
+                        .await?,
+                ))
+            }
+            other => other.cloned(),
+        };
         columns.push(CombinedFieldColumn {
             column: column.to_string(),
             weight,
@@ -781,6 +802,15 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
                 } else {
                     (doc_ids, scores)
                 };
+            // The one conversion boundary for this node: legacy segments
+            // searched and merged in the row ids they store, and everything
+            // above here -- the re-rank, the emitted `_rowaddr` column, the
+            // take -- is in the address domain.
+            let (doc_ids, scores) = if address_domain {
+                (doc_ids, scores)
+            } else {
+                translate_legacy_row_ids_and_scores(&ds_for_scope, doc_ids, scores).await?
+            };
             let (doc_ids, scores) =
                 finalize_row_addrs_and_scores(doc_ids, scores, completing_ties, params.limit);
             metrics.baseline_metrics.record_output(doc_ids.len());
