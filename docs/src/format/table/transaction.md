@@ -206,14 +206,15 @@ These operations conflict with index creation:
 - Restore
 - UpdateMemWalState
 
-Data replacement operations will conflict with index creation if the column being replaced is being indexed. Rewrite operations
+Data replacement operations will conflict with index creation if the column being replaced is in the
+[dependency set](../index/index.md#index-dependency-set) of the index being created. Rewrite operations
 will conflict with index creation if the rewritten fragments are covered by the index. This is because an index refers to row
 addresses and the rewrite operation changes the row addresses. However, if a fragment reuse index is being used, or if the stable
 row ids feature is enable, then the rewrite operation is compatible with index creation. As a result, these are the operations
 that are retryable conflicts with index creation:
 
 - Rewrite (only if overlapping fragments, no stable row ids, and no fragment reuse index)
-- DataReplacement (only if the column being replaced is being indexed and `data_change` is not false)
+- DataReplacement (only if the column being replaced is in the index's [dependency set](../index/index.md#index-dependency-set) and `data_change` is not false)
 
 Some indices are special singleton indices. For example, the fragment reuse index and the mem wal index. If a conflict occurs
 between two operations that are modifying the same singleton index, then we must rebase the operation and merge the indexes.
@@ -485,7 +486,8 @@ groups left it), not to the fragment as the writer read it:
 `data_change` says whether the new files change any value. When it is absent, as in every transaction written before
 the field existed, it means true. A replacement that changes data:
 
-- withdraws, from every index on a replaced field, its coverage of the target fragments;
+- withdraws, from every index whose [dependency set](../index/index.md#index-dependency-set) includes a replaced field, its
+  coverage of the target fragments;
 - tombstones the replaced fields in the target fragments' overlays committed at or before its read version, since the
   new base values supersede them (see [DataOverlay](#dataoverlay));
 - with stable row IDs, sets the last-updated-at version of every row in the target fragments to the new version.
@@ -526,7 +528,7 @@ again against the new version, while one that changes data would need new values
 The following operations are retryable conflicts with DataReplacement:
 
 - DataReplacement (only if same field and overlapping fragments)
-- CreateIndex (only if the field being replaced is being indexed, and `data_change` is not false)
+- CreateIndex (only if the field being replaced is in the new index's [dependency set](../index/index.md#index-dependency-set), and `data_change` is not false)
 - Rewrite (only if overlapping fragments)
 - Update (only if it rewrites rows out of a target fragment, or rewrites one of the replaced fields in place)
 - Merge (always)
@@ -775,7 +777,8 @@ from one of its sources, conflict.
 
 An `AddIndexSegment` requires the data it covers, and so does an
 `AdjustIndexCoverage` for the fragments it adds: a concurrent commit that
-replaces those fields' values in place (an `AddDataFile` or a
+replaces in place the values of a field in the segment's
+[dependency set](../index/index.md#index-dependency-set) (an `AddDataFile` or a
 `TombstoneFieldData` with `data_unchanged` false, or an `AlterField` of one of the
 fields) conflicts with it, because a reader cannot tell from the metadata that
 the indexed values changed. Removing a whole fragment does not conflict with
