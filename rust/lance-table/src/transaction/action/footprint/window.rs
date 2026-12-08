@@ -256,7 +256,7 @@ impl Footprint {
                 steps: self.opaque_step.into_iter().collect(),
                 more_steps: 0,
                 cause: ConflictCause::Unstated,
-                committed: None,
+                committed: (window.committed.len() == 1).then_some(0),
             });
         }
         let committed = &window.committed;
