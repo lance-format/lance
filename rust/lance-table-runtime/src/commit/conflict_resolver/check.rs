@@ -120,13 +120,14 @@ impl<'a> TransactionRebase<'a> {
         latest: &Manifest,
         committed: &[(u64, &Transaction)],
     ) -> Result<()> {
+        let pending = Footprint::of(&self.transaction, since);
         if matches!(self.transaction.operation, Operation::CompositeOperation(_)) {
-            return self.check_window(since, latest, committed, |_| true);
+            return self.check_window(&pending, since, latest, committed, |_| true);
         }
-        let stated = !Footprint::of(&self.transaction, since).is_opaque();
+        let stated = !pending.is_opaque();
         for (index, &(version, transaction)) in committed.iter().enumerate() {
             if stated && matches!(transaction.operation, Operation::CompositeOperation(_)) {
-                self.check_window(since, latest, committed, |other| other == index)?;
+                self.check_window(&pending, since, latest, committed, |other| other == index)?;
                 self.record_row_changes(transaction, version);
             } else {
                 self.check_txn(transaction, version)?;
@@ -135,12 +136,14 @@ impl<'a> TransactionRebase<'a> {
         Ok(())
     }
 
-    /// Check this transaction against the change from `since` to `latest`,
-    /// holding it to what the commits in `committed` that `stated` picks
-    /// did. The rest count toward the window but state nothing, so a change
-    /// is never blamed on one commit while others could have made it.
+    /// Check `pending`, this transaction's footprint, against the change from
+    /// `since` to `latest`, holding it to what the commits in `committed` that
+    /// `stated` picks did. The rest count toward the window but state nothing,
+    /// so a change is never blamed on one commit while others could have made
+    /// it.
     fn check_window(
         &self,
+        pending: &Footprint,
         since: &Manifest,
         latest: &Manifest,
         committed: &[(u64, &Transaction)],
@@ -164,7 +167,6 @@ impl<'a> TransactionRebase<'a> {
                 }
             })
             .collect();
-        let pending = Footprint::of(&self.transaction, since);
         match pending.check(&Window::new(since, latest, footprints)) {
             Verdict::Compatible => Ok(()),
             Verdict::Conflict(conflict) => {
