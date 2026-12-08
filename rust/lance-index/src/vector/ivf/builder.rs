@@ -16,6 +16,7 @@ use lance_core::error::{Error, Result};
 
 use crate::vector::kmeans::KMeansAlgorithm;
 use lance_io::stream::RecordBatchStream;
+use lance_linalg::distance::DistanceType;
 
 /// Parameters to build IVF partitions
 #[derive(Debug, Clone)]
@@ -70,18 +71,18 @@ pub struct IvfBuildParams {
     pub streaming_refine_passes: usize,
 
     /// The clustering each node of hierarchical k-means runs when IVF trains
-    /// more than 256 partitions from a sample. Defaults to
-    /// [`KMeansAlgorithm::Lloyd`], bounded by [`Self::max_iters`].
+    /// more than 256 partitions from a sample. When unset, the L2 and cosine
+    /// metrics use [`KMeansAlgorithm::EMeans`] and every other metric uses
+    /// [`KMeansAlgorithm::Lloyd`], see [`Self::resolve_kmeans_algorithm`].
     ///
-    /// [`KMeansAlgorithm::EMeans`] must be selected explicitly and supports
-    /// only the L2 and cosine metrics. An index build with another metric
-    /// rejects it, even when supplied [`Self::centroids`] skip training. Its
-    /// nodes train for
+    /// e-means supports only the L2 and cosine metrics. An index build with
+    /// another metric rejects it, even when supplied [`Self::centroids`] skip
+    /// training. Its nodes train for
     /// [`EMeansParams::epochs`](crate::vector::kmeans::emeans::EMeansParams::epochs)
-    /// and ignore [`Self::max_iters`]. Training 256 or fewer partitions,
-    /// streaming training and retraining from supplied [`Self::centroids`]
-    /// always run Lloyd.
-    pub kmeans_algorithm: KMeansAlgorithm,
+    /// and ignore [`Self::max_iters`], which bounds only Lloyd. Training 256 or
+    /// fewer partitions, streaming training and retraining from supplied
+    /// [`Self::centroids`] always run Lloyd.
+    pub kmeans_algorithm: Option<KMeansAlgorithm>,
 
     /// Precomputed partitions file (row_id -> partition_id)
     /// mutually exclusive with `precomputed_shuffle_buffers`
@@ -147,7 +148,7 @@ impl Default for IvfBuildParams {
             streaming_sample_rate: None,
             streaming_coreset_rate: None,
             streaming_refine_passes: 0,
-            kmeans_algorithm: KMeansAlgorithm::Lloyd,
+            kmeans_algorithm: None,
             precomputed_partitions_file: None,
             precomputed_shuffle_buffers: None,
             precomputed_partition_artifact_uri: None,
@@ -159,6 +160,22 @@ impl Default for IvfBuildParams {
 }
 
 impl IvfBuildParams {
+    /// The clustering IVF trains with under `metric`: [`Self::kmeans_algorithm`]
+    /// when set, otherwise e-means for L2 and cosine and Lloyd for every other
+    /// metric. Errors when e-means is set for a metric it does not support.
+    pub fn resolve_kmeans_algorithm(&self, metric: DistanceType) -> Result<KMeansAlgorithm> {
+        match &self.kmeans_algorithm {
+            Some(algorithm) => {
+                algorithm.validate_metric(metric, "IVF")?;
+                Ok(algorithm.clone())
+            }
+            None if matches!(metric, DistanceType::L2 | DistanceType::Cosine) => {
+                Ok(KMeansAlgorithm::EMeans(Default::default()))
+            }
+            None => Ok(KMeansAlgorithm::Lloyd),
+        }
+    }
+
     /// Create a new instance of `IvfBuildParams`.
     pub fn new(num_partitions: usize) -> Self {
         Self {
@@ -318,6 +335,46 @@ mod tests {
     fn centroids(num_partitions: usize) -> Arc<FixedSizeListArray> {
         let values = Float32Array::from(vec![0.0_f32; num_partitions * 2]);
         Arc::new(FixedSizeListArray::try_new_from_values(values, 2).unwrap())
+    }
+
+    #[rstest]
+    #[case::l2_default(DistanceType::L2, None, Some(true))]
+    #[case::cosine_default(DistanceType::Cosine, None, Some(true))]
+    #[case::dot_default(DistanceType::Dot, None, Some(false))]
+    #[case::hamming_default(DistanceType::Hamming, None, Some(false))]
+    #[case::l2_lloyd(DistanceType::L2, Some(KMeansAlgorithm::Lloyd), Some(false))]
+    #[case::dot_lloyd(DistanceType::Dot, Some(KMeansAlgorithm::Lloyd), Some(false))]
+    #[case::dot_emeans(
+        DistanceType::Dot,
+        Some(KMeansAlgorithm::EMeans(Default::default())),
+        None
+    )]
+    fn test_resolve_kmeans_algorithm(
+        #[case] metric: DistanceType,
+        #[case] kmeans_algorithm: Option<KMeansAlgorithm>,
+        #[case] expect_emeans: Option<bool>,
+    ) {
+        let params = IvfBuildParams {
+            kmeans_algorithm,
+            ..IvfBuildParams::new(1024)
+        };
+        let resolved = params.resolve_kmeans_algorithm(metric);
+        match expect_emeans {
+            Some(emeans) => assert_eq!(
+                matches!(resolved.unwrap(), KMeansAlgorithm::EMeans(_)),
+                emeans
+            ),
+            None => {
+                let err = resolved.unwrap_err();
+                assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+                assert!(
+                    err.to_string().contains(
+                        "IVF kmeans_algorithm e-means supports only the l2 and cosine metrics, got dot"
+                    ),
+                    "{err}"
+                );
+            }
+        }
     }
 
     fn buffers() -> (Path, Vec<String>) {

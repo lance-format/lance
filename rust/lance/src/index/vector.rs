@@ -847,9 +847,9 @@ async fn prepare_vector_segment_build(
     // training, and PQ trains with L2 whatever the metric.
     for stage in stages {
         match stage {
-            StageParams::Ivf(ivf) => ivf
-                .kmeans_algorithm
-                .validate_metric(params.metric_type, "IVF")?,
+            StageParams::Ivf(ivf) => {
+                ivf.resolve_kmeans_algorithm(params.metric_type)?;
+            }
             StageParams::PQ(pq) => pq
                 .kmeans_algorithm
                 .validate_metric(params.metric_type, "PQ")?,
@@ -3270,38 +3270,41 @@ mod tests {
 
     /// e-means supports only L2 and cosine. Supplied IVF centroids skip IVF
     /// training, and PQ trains with L2 whatever the metric, so neither trainer
-    /// would see the dot metric unless the build checks it first.
+    /// would see the dot metric unless the build checks it first. Left unset,
+    /// IVF picks Lloyd for dot.
     #[rstest::rstest]
-    #[case::trained_lloyd(false, KMeansAlgorithm::Lloyd, KMeansAlgorithm::Lloyd, None)]
-    #[case::supplied_lloyd(true, KMeansAlgorithm::Lloyd, KMeansAlgorithm::Lloyd, None)]
+    #[case::trained_default(false, None, KMeansAlgorithm::Lloyd, None)]
+    #[case::supplied_default(true, None, KMeansAlgorithm::Lloyd, None)]
+    #[case::trained_lloyd(false, Some(KMeansAlgorithm::Lloyd), KMeansAlgorithm::Lloyd, None)]
+    #[case::supplied_lloyd(true, Some(KMeansAlgorithm::Lloyd), KMeansAlgorithm::Lloyd, None)]
     #[case::trained_emeans(
         false,
-        KMeansAlgorithm::EMeans(Default::default()),
+        Some(KMeansAlgorithm::EMeans(Default::default())),
         KMeansAlgorithm::EMeans(Default::default()),
         Some("IVF")
     )]
     #[case::supplied_emeans(
         true,
-        KMeansAlgorithm::EMeans(Default::default()),
+        Some(KMeansAlgorithm::EMeans(Default::default())),
         KMeansAlgorithm::EMeans(Default::default()),
         Some("IVF")
     )]
     #[case::trained_pq_emeans(
         false,
-        KMeansAlgorithm::Lloyd,
+        Some(KMeansAlgorithm::Lloyd),
         KMeansAlgorithm::EMeans(Default::default()),
         Some("PQ")
     )]
     #[case::supplied_pq_emeans(
         true,
-        KMeansAlgorithm::Lloyd,
+        Some(KMeansAlgorithm::Lloyd),
         KMeansAlgorithm::EMeans(Default::default()),
         Some("PQ")
     )]
     #[tokio::test]
     async fn test_build_ivf_pq_checks_kmeans_algorithm_metric(
         #[case] supply_centroids: bool,
-        #[case] ivf_algorithm: KMeansAlgorithm,
+        #[case] ivf_algorithm: Option<KMeansAlgorithm>,
         #[case] pq_algorithm: KMeansAlgorithm,
         #[case] rejected_trainer: Option<&str>,
     ) {
