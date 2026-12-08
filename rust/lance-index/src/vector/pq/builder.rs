@@ -176,9 +176,14 @@ impl PQBuildParams {
         let max_training_rows = self.try_sample_size()?;
         let training_rows = data.len().min(max_training_rows);
         let dimension = data.value_length() as usize;
-        if self.num_sub_vectors == 0 || !dimension.is_multiple_of(self.num_sub_vectors) {
+        if self.num_sub_vectors == 0 {
+            return Err(Error::invalid_input(
+                "num_sub_vectors must be positive, got 0".to_string(),
+            ));
+        }
+        if !dimension.is_multiple_of(self.num_sub_vectors) {
             return Err(Error::invalid_input(format!(
-                "num_sub_vectors must be positive and divide vector dimension {}, but got {}",
+                "num_sub_vectors must divide vector dimension {}, but got {}",
                 dimension, self.num_sub_vectors
             )));
         }
