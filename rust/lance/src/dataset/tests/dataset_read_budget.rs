@@ -14,9 +14,9 @@ use arrow::compute::{concat_batches, sort_to_indices, take_record_batch};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Int32Type};
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, FixedSizeListArray, Float32Array, Int32Array, Int64Array,
-    ListArray, MapArray, RecordBatch, RecordBatchIterator, StringArray, StructArray, UInt8Array,
-    UInt64Array,
+    Array, ArrayRef, BinaryArray, BooleanArray, FixedSizeListArray, Float32Array, Int32Array,
+    Int64Array, ListArray, MapArray, RecordBatch, RecordBatchIterator, StringArray, StructArray,
+    UInt8Array, UInt64Array,
 };
 use arrow_buffer::OffsetBuffer;
 use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema};
@@ -2133,6 +2133,162 @@ async fn test_row_stream_nested_list_and_list_of_empty_binary_capacity_bounded()
             }
         }
         assert_eq!(total_rows, REPEATS);
+        assert_released(&dataset);
+    }
+
+    // --- Case 3: List<Binary> with 4,095 valid empty binaries × 193 (offset +4B reserve doubling) ---
+    {
+        const ELEMS: usize = 4095;
+        const REPEATS: usize = 193;
+
+        let dir = TempStrDir::default();
+        let bin_field = Arc::new(Field::new("item", DataType::Binary, false));
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "bins",
+            DataType::List(bin_field.clone()),
+            false,
+        )]));
+        let empty_bins = Arc::new(BinaryArray::from(vec![b"".as_slice(); ELEMS])) as ArrayRef;
+        let list_array = ListArray::new(
+            bin_field,
+            OffsetBuffer::new(vec![0i32, ELEMS as i32].into()),
+            empty_bins,
+            None,
+        );
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(list_array)]).unwrap();
+        let params = WriteParams {
+            max_rows_per_file: 1,
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        };
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            &dir,
+            Some(params),
+        )
+        .await
+        .unwrap();
+
+        let dataset = open(&dir, Some(LIMIT)).await;
+        let input_batch = RecordBatch::try_from_iter([(
+            ROW_ID,
+            Arc::new(UInt64Array::from(vec![0u64; REPEATS])) as ArrayRef,
+        )])
+        .unwrap();
+        let input_schema = input_batch.schema();
+        let input =
+            MemorySourceConfig::try_new_exec(&[vec![input_batch]], input_schema, None).unwrap();
+        let options = FilteredReadOptions::basic_full_read(&dataset).with_batch_size(512);
+        let plan = FilteredReadExec::try_new(dataset.clone(), options, Some(input)).unwrap();
+        let batches = within(300, collect(&plan)).await;
+
+        assert!(
+            batches.len() >= 2,
+            "expected List<Binary> (4095 empty × 193) to split before offset +4B reserve doubling"
+        );
+        let mut total_rows = 0usize;
+        for batch in &batches {
+            let col = batch["bins"].as_list::<i32>();
+            let total_cap = total_array_buffer_capacity(&col.to_data());
+            assert!(
+                total_cap <= UNIT_BYTES,
+                "List<Binary> 4095×193 take buffer capacity {total_cap} exceeded {UNIT_BYTES} (rows={})",
+                batch.num_rows()
+            );
+            for i in 0..batch.num_rows() {
+                assert_eq!(col.value_length(i) as usize, ELEMS);
+                total_rows += 1;
+            }
+        }
+        assert_eq!(total_rows, REPEATS);
+        assert_released(&dataset);
+    }
+
+    // --- Case 4: List<Boolean> with nullable children (65,535 & 65,536 alternating 120× each) ---
+    {
+        const LEN0: usize = 65_535;
+        const LEN1: usize = 65_536;
+        const PAIRS: usize = 120;
+
+        let dir = TempStrDir::default();
+        let bool_field = Arc::new(Field::new("item", DataType::Boolean, true));
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "bools",
+            DataType::List(bool_field.clone()),
+            false,
+        )]));
+        let mut bool_vals = Vec::with_capacity(LEN0 + LEN1);
+        bool_vals.push(None);
+        bool_vals.extend(std::iter::repeat_n(Some(true), LEN0 - 1));
+        bool_vals.push(None);
+        bool_vals.extend(std::iter::repeat_n(Some(false), LEN1 - 1));
+        let child = Arc::new(BooleanArray::from(bool_vals)) as ArrayRef;
+        let list_array = ListArray::new(
+            bool_field,
+            OffsetBuffer::new(vec![0i32, LEN0 as i32, (LEN0 + LEN1) as i32].into()),
+            child,
+            None,
+        );
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(list_array)]).unwrap();
+        let params = WriteParams {
+            max_rows_per_file: 2,
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        };
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            &dir,
+            Some(params),
+        )
+        .await
+        .unwrap();
+
+        let dataset = open(&dir, Some(LIMIT)).await;
+        let mut keys = Vec::with_capacity(PAIRS * 2);
+        for _ in 0..PAIRS {
+            keys.push(0u64);
+            keys.push(1u64);
+        }
+        let input_batch =
+            RecordBatch::try_from_iter([(ROW_ID, Arc::new(UInt64Array::from(keys)) as ArrayRef)])
+                .unwrap();
+        let input_schema = input_batch.schema();
+        let input =
+            MemorySourceConfig::try_new_exec(&[vec![input_batch]], input_schema, None).unwrap();
+        let options = FilteredReadOptions::basic_full_read(&dataset).with_batch_size(512);
+        let plan = FilteredReadExec::try_new(dataset.clone(), options, Some(input)).unwrap();
+        let batches = within(300, collect(&plan)).await;
+
+        assert!(
+            batches.len() >= 2,
+            "expected List<Boolean> (65535/65536 × 120) to split before unrounded validity bitmap doubling"
+        );
+        let mut total_rows = 0usize;
+        let mut len0_count = 0usize;
+        let mut len1_count = 0usize;
+        for batch in &batches {
+            let col = batch["bools"].as_list::<i32>();
+            let total_cap = total_array_buffer_capacity(&col.to_data());
+            assert!(
+                total_cap <= UNIT_BYTES,
+                "List<Boolean> validity take buffer capacity {total_cap} exceeded {UNIT_BYTES} (rows={})",
+                batch.num_rows()
+            );
+            for i in 0..batch.num_rows() {
+                let slice = col.value(i);
+                assert_eq!(slice.null_count(), 1);
+                if slice.len() == LEN0 {
+                    len0_count += 1;
+                } else {
+                    assert_eq!(slice.len(), LEN1);
+                    len1_count += 1;
+                }
+                total_rows += 1;
+            }
+        }
+        assert_eq!(len0_count, PAIRS);
+        assert_eq!(len1_count, PAIRS);
+        assert_eq!(total_rows, PAIRS * 2);
         assert_released(&dataset);
     }
 }

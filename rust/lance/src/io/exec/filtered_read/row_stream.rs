@@ -44,16 +44,21 @@ fn chunk_base_overhead(schema: &ArrowSchema) -> u64 {
 /// One `MutableBuffer` allocated inside Arrow's `MutableArrayData::new` tree
 /// during `take_list` / `take_map`.
 enum BufferInit {
-    /// `round_up_64(root_init_elems * mult + base)`
+    /// `MutableBuffer::new`: `round_up_64(root_init_elems * mult + base)`
     Bytes { mult: u64, base: u64 },
-    /// `round_up_64((root_init_elems * mult).div_ceil(8))`
+    /// `MutableBuffer::new` for `Boolean` values: `round_up_64((root_init_elems * mult).div_ceil(8))`
     Bits { mult: u64 },
+    /// `MutableBuffer::from_len_zeroed` for null bitmaps: unrounded `(root_init_elems * mult).div_ceil(8)`
+    UnroundedBits { mult: u64 },
 }
 
 struct MutableBufferModel {
     init: BufferInit,
     /// Fixed initial bytes written before rows are appended (e.g. initial `0` offset).
     base_bytes: u64,
+    /// Extra bytes reserved transiently on append beyond written length (e.g.
+    /// Arrow `try_extend_offsets` reserves `size_of_val(offsets)` = `+ offset_width`).
+    extra_reserve_bytes: u64,
     is_bits: bool,
     /// Actual bytes (or bits, when `is_bits`) appended for each source row `0..source_rows`.
     row_amount: Vec<u64>,
@@ -68,16 +73,18 @@ impl MutableBufferModel {
             BufferInit::Bits { mult } => {
                 round_up_64(root_init_elems.saturating_mul(mult).div_ceil(8))
             }
+            BufferInit::UnroundedBits { mult } => root_init_elems.saturating_mul(mult).div_ceil(8),
         };
         let actual_raw = if self.is_bits {
             chunk_amount.div_ceil(8)
         } else {
             chunk_amount.saturating_add(self.base_bytes)
         };
-        if actual_raw <= init {
+        let peak_required = actual_raw.saturating_add(self.extra_reserve_bytes);
+        if peak_required <= init {
             init
         } else {
-            round_up_64(actual_raw).saturating_mul(2)
+            round_up_64(peak_required).saturating_mul(2)
         }
     }
 }
@@ -98,9 +105,12 @@ fn collect_mutable_buffers(
     let range_elems =
         |r: Option<(usize, usize)>| r.map_or(0u64, |(s, e)| e.saturating_sub(s) as u64);
     if use_nulls {
+        // `MutableArrayData::new` allocates validity bitmaps via
+        // `MutableBuffer::from_len_zeroed(ceil(capacity, 8))` without 64-byte rounding.
         out.push(MutableBufferModel {
-            init: BufferInit::Bits { mult: cap_mult },
+            init: BufferInit::UnroundedBits { mult: cap_mult },
             base_bytes: 0,
+            extra_reserve_bytes: 0,
             is_bits: true,
             row_amount: row_ranges.iter().copied().map(range_elems).collect(),
         });
@@ -112,6 +122,7 @@ fn collect_mutable_buffers(
             out.push(MutableBufferModel {
                 init: BufferInit::Bits { mult: cap_mult },
                 base_bytes: 0,
+                extra_reserve_bytes: 0,
                 is_bits: true,
                 row_amount: row_ranges.iter().copied().map(range_elems).collect(),
             });
@@ -124,6 +135,7 @@ fn collect_mutable_buffers(
                     base: 4,
                 },
                 base_bytes: 4,
+                extra_reserve_bytes: 4,
                 is_bits: false,
                 row_amount: row_ranges
                     .iter()
@@ -138,6 +150,7 @@ fn collect_mutable_buffers(
                     base: 0,
                 },
                 base_bytes: 0,
+                extra_reserve_bytes: 0,
                 is_bits: false,
                 row_amount: row_ranges
                     .iter()
@@ -154,6 +167,7 @@ fn collect_mutable_buffers(
                     base: 4,
                 },
                 base_bytes: 4,
+                extra_reserve_bytes: 4,
                 is_bits: false,
                 row_amount: row_ranges
                     .iter()
@@ -167,6 +181,7 @@ fn collect_mutable_buffers(
                     base: 0,
                 },
                 base_bytes: 0,
+                extra_reserve_bytes: 0,
                 is_bits: false,
                 row_amount: row_ranges
                     .iter()
@@ -183,6 +198,7 @@ fn collect_mutable_buffers(
                     base: 8,
                 },
                 base_bytes: 8,
+                extra_reserve_bytes: 8,
                 is_bits: false,
                 row_amount: row_ranges
                     .iter()
@@ -196,6 +212,7 @@ fn collect_mutable_buffers(
                     base: 0,
                 },
                 base_bytes: 0,
+                extra_reserve_bytes: 0,
                 is_bits: false,
                 row_amount: row_ranges
                     .iter()
@@ -212,6 +229,7 @@ fn collect_mutable_buffers(
                     base: 8,
                 },
                 base_bytes: 8,
+                extra_reserve_bytes: 8,
                 is_bits: false,
                 row_amount: row_ranges
                     .iter()
@@ -225,6 +243,7 @@ fn collect_mutable_buffers(
                     base: 0,
                 },
                 base_bytes: 0,
+                extra_reserve_bytes: 0,
                 is_bits: false,
                 row_amount: row_ranges
                     .iter()
@@ -240,6 +259,7 @@ fn collect_mutable_buffers(
                     base: 0,
                 },
                 base_bytes: 0,
+                extra_reserve_bytes: 0,
                 is_bits: false,
                 row_amount: row_ranges
                     .iter()
@@ -278,6 +298,7 @@ fn collect_mutable_buffers(
                     base: 4,
                 },
                 base_bytes: 4,
+                extra_reserve_bytes: 4,
                 is_bits: false,
                 row_amount: row_ranges
                     .iter()
@@ -307,6 +328,7 @@ fn collect_mutable_buffers(
                     base: 8,
                 },
                 base_bytes: 8,
+                extra_reserve_bytes: 8,
                 is_bits: false,
                 row_amount: row_ranges
                     .iter()
@@ -336,6 +358,7 @@ fn collect_mutable_buffers(
                     base: 4,
                 },
                 base_bytes: 4,
+                extra_reserve_bytes: 4,
                 is_bits: false,
                 row_amount: row_ranges
                     .iter()
@@ -358,6 +381,7 @@ fn collect_mutable_buffers(
                     base: 0,
                 },
                 base_bytes: 0,
+                extra_reserve_bytes: 0,
                 is_bits: false,
                 row_amount: row_ranges
                     .iter()
@@ -381,6 +405,7 @@ fn collect_mutable_buffers(
                     base: 0,
                 },
                 base_bytes: 0,
+                extra_reserve_bytes: 0,
                 is_bits: false,
                 row_amount: row_ranges
                     .iter()
