@@ -233,7 +233,7 @@ fn removal_with_an_append(fragment: u64) -> Operation {
     set(actions)
 }
 
-/// [`moving_update`] asserting the keys in `hashes` over `a`.
+/// An append asserting the keys in `hashes` over `a`.
 fn merge_insert(hashes: &[u64]) -> Operation {
     let mut actions = append_actions();
     actions.push(key_assertion(hashes));

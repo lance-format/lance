@@ -78,7 +78,7 @@ impl RemoveFragment {
             if self.data_change {
                 footprint.remove_fragment(id);
             } else {
-                footprint.move_rows_out_of(id);
+                footprint.compact_fragment(id);
             }
         }
     }

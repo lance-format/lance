@@ -227,12 +227,12 @@ impl Forbid {
                 let mut over_same_columns = theirs
                     .inserted_keys
                     .iter()
-                    .filter(|theirs| theirs.key_fields == ours.key_fields)
+                    .filter(|their_keys| their_keys.key_fields == ours.key_fields)
                     .peekable();
                 let may_collide = theirs.inserted_rows
                     && (over_same_columns.peek().is_none()
-                        || over_same_columns.any(|theirs| {
-                            !matches!(ours.filter.intersects(&theirs.filter), Ok((false, _)))
+                        || over_same_columns.any(|their_keys| {
+                            !matches!(ours.filter.intersects(&their_keys.filter), Ok((false, _)))
                         }));
                 wrote_a_key_column || may_collide
             }
@@ -351,8 +351,7 @@ impl IndexWrite {
 /// What it takes for a pending transaction to land on the latest version.
 ///
 /// Its own type rather than a `Result`: a conflict is a verdict, not a
-/// failure of the check, and is to carry structured detail for the commit
-/// error rather than a sentence.
+/// failure of the check.
 #[derive(Debug)]
 pub enum Verdict {
     /// Nothing it depends on changed; it lands as it is.
@@ -519,7 +518,7 @@ impl Footprint {
     /// into a fragment of its own, as a compaction does. The rows carry
     /// whatever the fragment held when it read, so nothing written into it
     /// since can be discarded.
-    pub(super) fn move_rows_out_of(&mut self, fragment: u64) {
+    pub(super) fn compact_fragment(&mut self, fragment: u64) {
         self.read_whole_fragment(fragment);
     }
 
