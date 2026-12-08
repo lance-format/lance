@@ -650,6 +650,35 @@ async fn test_list_all_tables() {
 }
 
 #[tokio::test]
+async fn test_list_all_tables_paginates() {
+    use lance_namespace::models::ListTablesRequest;
+
+    let (namespace, _temp_dir) = create_test_namespace().await;
+    for name in ["alpha", "beta", "gamma"] {
+        create_scalar_table(&namespace, name).await;
+    }
+
+    let mut tables = Vec::new();
+    let mut page_token = None;
+    loop {
+        let request = ListTablesRequest {
+            id: Some(vec![]),
+            page_token: page_token.clone(),
+            limit: Some(2),
+            ..Default::default()
+        };
+        let response = namespace.list_all_tables(request).await.unwrap();
+        assert!(response.tables.len() <= 2);
+        tables.extend(response.tables);
+        page_token = response.page_token;
+        if page_token.is_none() {
+            break;
+        }
+    }
+    assert_eq!(tables, vec!["alpha", "beta", "gamma"]);
+}
+
+#[tokio::test]
 async fn test_restore_table() {
     use lance_namespace::models::RestoreTableRequest;
 
