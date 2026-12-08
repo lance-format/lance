@@ -756,7 +756,13 @@ impl InvertedIndex {
         metrics: Arc<dyn MetricsCollector>,
         after: Option<crate::scalar::inverted::query::FtsSearchAfter>,
         row_id_to_addr: Option<crate::scalar::inverted::query::RowIdToAddrFn>,
+        memory_pool: Option<Arc<dyn datafusion_execution::memory_pool::MemoryPool>>,
     ) -> Result<Vec<(u64, f32)>> {
+        if self.params.get_document_granularity().is_list_element() {
+            return Err(Error::invalid_input(
+                "bm25_search_prepared_after does not support ListElement document granularity",
+            ));
+        }
         if params.wand_factor != 1.0 {
             return Err(Error::invalid_input(format!(
                 "bm25_search_prepared_after requires exact wand_factor == 1.0, got {}",
@@ -833,6 +839,7 @@ impl InvertedIndex {
             term_ids,
             after,
             row_id_to_addr,
+            memory_pool,
         )
         .await
     }
@@ -897,7 +904,7 @@ impl InvertedIndex {
                                 Error::internal("legacy index contains modern partition documents")
                             })?;
                             let use_global_scorer = impact_safe || exact_scoring_required;
-                            let threshold = if use_global_scorer && grouped_expansions.is_empty() {
+                            let threshold = if use_global_scorer {
                                 impact_shared_threshold
                             } else {
                                 Arc::new(AtomicU32::new(f32::NEG_INFINITY.to_bits()))
@@ -943,8 +950,10 @@ impl InvertedIndex {
                         {
                             let idf_by_position =
                                 idf_by_position(&postings, impact_scorer.as_ref());
-                            let exact_wand_score =
-                                use_global_scorer && grouped_expansions.is_empty();
+                            // `PostingIterator::score` evaluates `grouped_terms` directly via
+                            // `impact_scorer` in query order, so `use_global_scorer` keeps
+                            // grouped fuzzy AND strictly O(limit) inside `TopKCollector`.
+                            let exact_wand_score = use_global_scorer;
                             let candidates = if exact_wand_score {
                                 part.bm25_search_legacy_with_search_after(
                                     docs.as_ref(),
@@ -1033,6 +1042,7 @@ impl InvertedIndex {
         term_ids: Option<SegmentTermIds<'_>>,
         after: Option<crate::scalar::inverted::query::FtsSearchAfter>,
         row_id_to_addr: Option<crate::scalar::inverted::query::RowIdToAddrFn>,
+        memory_pool: Option<Arc<dyn datafusion_execution::memory_pool::MemoryPool>>,
     ) -> Result<Vec<(u64, f32)>> {
         use crate::scalar::inverted::query::normalize_fts_score;
 
@@ -1085,22 +1095,41 @@ impl InvertedIndex {
                 let impact_shared_threshold = impact_shared_threshold.clone();
                 let shared_norm_addends = shared_norm_addends.clone();
                 let row_id_to_addr = row_id_to_addr.clone();
+                let memory_pool = memory_pool.clone();
                 async move {
                     let load_tokens = tokens.clone();
                     let load_params = params.clone();
                     let load_mask = mask.clone();
                     let load_metrics = metrics.clone();
+                    let load_memory_pool = memory_pool.clone();
                     let loads = chunk.into_iter().map(move |(partition_ordinal, part)| {
                         let tokens = load_tokens.clone();
                         let params = load_params.clone();
                         let mask = load_mask.clone();
                         let metrics = load_metrics.clone();
+                        let memory_pool = load_memory_pool.clone();
                         let partition_term_ids =
                             term_ids.map(|term_ids| term_ids.partition(partition_ordinal));
                         async move {
                             let documents = part.docs.modern().ok_or_else(|| {
                                 Error::internal("modern index contains legacy partition documents")
                             })?;
+                            let addr_bytes = documents.address_projection_decode_bytes();
+                            let is_cold_addr = documents.resident_address_projection().is_none();
+                            let addr_reservation = if is_cold_addr
+                                && addr_bytes > 0
+                                && let Some(pool) = &memory_pool
+                            {
+                                let reservation =
+                                    datafusion_execution::memory_pool::MemoryConsumer::new(
+                                        "FtsSearchAfterAddressProjection",
+                                    )
+                                    .register(pool);
+                                reservation.try_grow(addr_bytes)?;
+                                Some(reservation)
+                            } else {
+                                None
+                            };
                             let materialize_selected = operator == Operator::Or
                                 && mask.max_len().is_some_and(|selected| {
                                     u128::from(selected).saturating_mul(100)
@@ -1151,6 +1180,8 @@ impl InvertedIndex {
                                 visibility,
                                 postings,
                                 address_projection,
+                                addr_bytes,
+                                addr_reservation,
                             )))
                         }
                     });
@@ -1161,10 +1192,20 @@ impl InvertedIndex {
                     let results = super::scheduling::score_ready_partitions(
                         loads,
                         chunk_size,
-                        |(_, _, _, postings, _)| postings.approx_retained_bytes(),
+                        |(_, _, _, postings, _, addr_bytes, _)| {
+                            postings.approx_retained_bytes().saturating_add(*addr_bytes)
+                        },
                         move |loaded| {
                             let mut results = Vec::with_capacity(loaded.len());
-                            for (part, lengths, visibility, postings, address_projection) in loaded
+                            for (
+                                part,
+                                lengths,
+                                visibility,
+                                postings,
+                                address_projection,
+                                _addr_bytes,
+                                _addr_reservation,
+                            ) in loaded
                             {
                                 let LoadedPostings {
                                     postings,
@@ -1178,8 +1219,10 @@ impl InvertedIndex {
                                     continue;
                                 }
                                 let use_global_scorer = impact_safe || exact_scoring_required;
-                                let exact_wand_score =
-                                    use_global_scorer && grouped_expansions.is_empty();
+                                // `PostingIterator::score` evaluates `grouped_terms` directly via
+                                // `impact_scorer` in query order, so `use_global_scorer` keeps
+                                // grouped fuzzy AND strictly O(limit) inside `TopKCollector`.
+                                let exact_wand_score = use_global_scorer;
                                 let threshold = if exact_wand_score {
                                     impact_shared_threshold.clone()
                                 } else {

@@ -1352,7 +1352,7 @@ mod tests {
             );
         }
 
-        // Fail-closed guard: FullTextSearchQuery::limit is forbidden with paginate().
+        // Fail-closed guard: FullTextSearchQuery::limit is Unsupported with paginate().
         let mut q_lim = q1.clone();
         q_lim.limit = Some(5);
         let mut s_lim = dataset.scan();
@@ -1364,7 +1364,9 @@ mod tests {
             s_lim
                 .try_into_stream_with_metadata(MetadataRequest::new())
                 .await,
-            Err(MetadataExecutionError::Execution(_))
+            Err(MetadataExecutionError::Pagination(
+                PaginationError::Unsupported { .. }
+            ))
         ));
 
         // Fail-closed guard: wand_factor != 1.0 is Unsupported.
@@ -1685,5 +1687,374 @@ mod tests {
                 .await,
             Err(MetadataExecutionError::Execution(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn test_boolean_should_score_is_independent_of_child_delivery_order() {
+        // Gate 2 R1 Finding 2: 3 `should` clauses with scores 0.1, 0.2, 0.4
+        // sum to 0x3f333333 vs 0x3f333334 depending on addition order.
+        // Reversing child delivery order must produce bit-identical `_score`.
+        use crate::io::exec::fts::{BoolSlot, BooleanQueryExec, build_boolean_query_children};
+        use arrow_array::Float32Array;
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+        use datafusion::physical_plan::{
+            DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
+        };
+        use datafusion_physical_expr::{EquivalenceProperties, Partitioning};
+        use lance_index::scalar::inverted::FTS_SCHEMA;
+        use lance_index::scalar::inverted::query::FtsSearchParams;
+
+        #[derive(Debug)]
+        struct DelayedScoreExec {
+            score: f32,
+            delay_ms: u64,
+            props: Arc<PlanProperties>,
+        }
+        impl DelayedScoreExec {
+            fn arc(score: f32, delay_ms: u64) -> Arc<dyn ExecutionPlan> {
+                let props = Arc::new(PlanProperties::new(
+                    EquivalenceProperties::new(FTS_SCHEMA.clone()),
+                    Partitioning::UnknownPartitioning(1),
+                    datafusion::physical_plan::execution_plan::EmissionType::Final,
+                    datafusion::physical_plan::execution_plan::Boundedness::Bounded,
+                ));
+                Arc::new(Self {
+                    score,
+                    delay_ms,
+                    props,
+                })
+            }
+        }
+        impl DisplayAs for DelayedScoreExec {
+            fn fmt_as(
+                &self,
+                _t: DisplayFormatType,
+                f: &mut std::fmt::Formatter,
+            ) -> std::fmt::Result {
+                write!(f, "DelayedScoreExec({})", self.score)
+            }
+        }
+        impl ExecutionPlan for DelayedScoreExec {
+            fn name(&self) -> &str {
+                "DelayedScoreExec"
+            }
+            fn properties(&self) -> &Arc<PlanProperties> {
+                &self.props
+            }
+            fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+                vec![]
+            }
+            fn apply_expressions(
+                &self,
+                _f: &mut dyn FnMut(
+                    &Arc<dyn datafusion_physical_expr::PhysicalExpr>,
+                ) -> datafusion::error::Result<
+                    datafusion::common::tree_node::TreeNodeRecursion,
+                >,
+            ) -> datafusion::error::Result<datafusion::common::tree_node::TreeNodeRecursion>
+            {
+                Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+            }
+            fn with_new_children(
+                self: Arc<Self>,
+                _children: Vec<Arc<dyn ExecutionPlan>>,
+            ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+                Ok(self)
+            }
+            fn execute(
+                &self,
+                _partition: usize,
+                _context: Arc<TaskContext>,
+            ) -> datafusion::error::Result<SendableRecordBatchStream> {
+                let score = self.score;
+                let delay_ms = self.delay_ms;
+                let st = futures::stream::once(async move {
+                    if delay_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    }
+                    let batch = RecordBatch::try_new(
+                        FTS_SCHEMA.clone(),
+                        vec![
+                            Arc::new(UInt64Array::from(vec![42u64])),
+                            Arc::new(Float32Array::from(vec![score])),
+                        ],
+                    )?;
+                    Ok(batch)
+                });
+                Ok(Box::pin(RecordBatchStreamAdapter::new(
+                    FTS_SCHEMA.clone(),
+                    st,
+                )))
+            }
+        }
+
+        // Confirm the raw float non-associativity precondition:
+        // `(0.1 + 0.2) + 0.4 = 0x3f333334`, whereas `(0.4 + 0.1) + 0.2 = 0x3f333333`.
+        let forward_bits = ((0.1_f32 + 0.2_f32) + 0.4_f32).to_bits();
+        let reordered_bits = ((0.4_f32 + 0.1_f32) + 0.2_f32).to_bits();
+        assert_ne!(forward_bits, reordered_bits);
+
+        let run = |delays: [u64; 3]| async move {
+            let children = vec![
+                DelayedScoreExec::arc(0.1_f32, delays[0]),
+                DelayedScoreExec::arc(0.2_f32, delays[1]),
+                DelayedScoreExec::arc(0.4_f32, delays[2]),
+            ];
+            let should = build_boolean_query_children(BoolSlot::Should, children)
+                .unwrap()
+                .unwrap();
+            let must_not = build_boolean_query_children(BoolSlot::MustNot, vec![])
+                .unwrap()
+                .unwrap();
+            let exec = BooleanQueryExec::new(
+                BooleanQuery::new([]),
+                FtsSearchParams::new(),
+                should,
+                None,
+                must_not,
+            );
+            let ctx = Arc::new(TaskContext::default());
+            let batches: Vec<RecordBatch> =
+                exec.execute(0, ctx).unwrap().try_collect().await.unwrap();
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches[0].num_columns(), 2);
+            batches[0]
+                .column_by_name(SCORE_COL)
+                .unwrap()
+                .as_primitive::<Float32Type>()
+                .value(0)
+                .to_bits()
+        };
+
+        // Delivery order 0.1 -> 0.2 -> 0.4 vs 0.4 -> 0.1 -> 0.2 must both produce `forward_bits`.
+        let bits_forward_arrival = run([0, 10, 20]).await;
+        let bits_reordered_arrival = run([15, 45, 0]).await;
+        assert_eq!(bits_forward_arrival, forward_bits);
+        assert_eq!(bits_reordered_arrival, forward_bits);
+    }
+
+    #[tokio::test]
+    async fn test_fts_pagination_fast_search_scalar_index_selection_query_mismatch() {
+        // Gate 2 R1 Finding 3: under `fast_search`, changing scalar-index selection
+        // (disabling scalar index or ignoring a partial scalar index) changes which
+        // fragments are eligible and must be rejected with `QueryMismatch`.
+        use lance_index::scalar::ScalarIndexParams;
+
+        init_mock_clock();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("cat", DataType::Utf8, false),
+            Field::new("text", DataType::Utf8, false),
+        ]));
+        let make_batch = |start: i32| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from((start..start + 10).collect::<Vec<_>>())),
+                    Arc::new(StringArray::from(vec!["a"; 10])),
+                    Arc::new(StringArray::from(vec!["quick brown fox"; 10])),
+                ],
+            )
+            .unwrap()
+        };
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(make_batch(0))], schema.clone()),
+            "memory://fts_fast_search_scalar_fp",
+            None,
+        )
+        .await
+        .unwrap();
+        // Partial scalar BTree index covering only fragment 0.
+        ds.create_index(
+            &["cat"],
+            IndexType::BTree,
+            Some("cat_btree".to_owned()),
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+        // Append fragment 1 (not covered by cat_btree), then build full FTS index.
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(make_batch(10))], schema),
+            "memory://fts_fast_search_scalar_fp",
+            Some(WriteParams {
+                mode: WriteMode::Append,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        ds.create_index(
+            &["text"],
+            IndexType::Inverted,
+            None,
+            &InvertedIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+        let ds = Arc::new(ds);
+        let q = FullTextSearchQuery::new_query(FtsQuery::Match(
+            MatchQuery::new("quick".to_owned()).with_column(Some("text".to_owned())),
+        ));
+
+        // Page 1 with fast_search + scalar index enabled.
+        let mut s1 = ds.scan();
+        s1.full_text_search(q.clone())
+            .unwrap()
+            .filter("cat = 'a'")
+            .unwrap()
+            .prefilter(true)
+            .fast_search()
+            .paginate(PageRequest::new(NonZeroUsize::new(3).unwrap()));
+        let tok1 = s1
+            .try_into_stream_with_metadata(MetadataRequest::new())
+            .await
+            .unwrap()
+            .finish()
+            .await
+            .unwrap()
+            .next_page_token
+            .expect("page 1 token");
+
+        // Page 2 disables scalar index -> QueryMismatch.
+        let mut s_no_idx = ds.scan();
+        s_no_idx
+            .full_text_search(q.clone())
+            .unwrap()
+            .filter("cat = 'a'")
+            .unwrap()
+            .prefilter(true)
+            .fast_search()
+            .use_scalar_index(false)
+            .paginate(
+                PageRequest::new(NonZeroUsize::new(3).unwrap()).with_page_token(tok1.clone()),
+            );
+        assert!(matches!(
+            s_no_idx
+                .try_into_stream_with_metadata(MetadataRequest::new())
+                .await,
+            Err(MetadataExecutionError::Pagination(
+                PaginationError::QueryMismatch { .. }
+            ))
+        ));
+
+        // Page 2 ignores `cat_btree` -> QueryMismatch.
+        let mut s_ignored = ds.scan();
+        s_ignored
+            .full_text_search(q)
+            .unwrap()
+            .filter("cat = 'a'")
+            .unwrap()
+            .prefilter(true)
+            .fast_search()
+            .with_ignored_scalar_indices(["cat_btree"])
+            .paginate(PageRequest::new(NonZeroUsize::new(3).unwrap()).with_page_token(tok1));
+        assert!(matches!(
+            s_ignored
+                .try_into_stream_with_metadata(MetadataRequest::new())
+                .await,
+            Err(MetadataExecutionError::Pagination(
+                PaginationError::QueryMismatch { .. }
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_fts_pagination_score_alias_autoprojection_blob_budget_no_premature_read() {
+        // Gate 2 R1 Finding 7: projecting `payload` and `_score AS s` with scoring
+        // autoprojection enabled emits BOTH `s` and `_score` (8 bytes total).
+        // When `max_page_bytes` sits at `row0_bytes` (so row 0 + row 1 exceeds budget
+        // only when both score columns are counted), Phase B must NOT touch row 1's
+        // deleted external blob file on Page 1.
+        use crate::blob::{BlobArrayBuilder, blob_field};
+        use lance_file::version::LanceFileVersion;
+
+        init_mock_clock();
+        let dir = tempfile::tempdir().unwrap();
+        let ext_dir = dir.path().join("ext_blobs");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        let row0_ext = ext_dir.join("row0.bin");
+        let row1_ext = ext_dir.join("row1.bin");
+        std::fs::write(&row0_ext, [b'A'; 100]).unwrap();
+        std::fs::write(&row1_ext, [b'B'; 10]).unwrap();
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("text", DataType::Utf8, false),
+            blob_field("payload", true),
+        ]));
+        let mut blobs = BlobArrayBuilder::new(2);
+        blobs
+            .push_uri(format!("file://{}", row0_ext.display()))
+            .unwrap();
+        blobs
+            .push_uri(format!("file://{}", row1_ext.display()))
+            .unwrap();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec![
+                    "quick brown fox",
+                    "quick brown fox",
+                ])),
+                blobs.finish().unwrap(),
+            ],
+        )
+        .unwrap();
+        let ds_uri = dir
+            .path()
+            .join("blob_alias_ds")
+            .to_string_lossy()
+            .to_string();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            &ds_uri,
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                allow_external_blob_outside_bases: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        ds.create_index(
+            &["text"],
+            IndexType::Inverted,
+            None,
+            &InvertedIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+        let ds = Arc::new(ds);
+
+        // Delete row 1's external blob backing file so any premature read of row 1 fails!
+        std::fs::remove_file(&row1_ext).unwrap();
+
+        // Row 0 actual output bytes: payload (100 + 8 offset) + s (4) + _score (4) = 116.
+        // Row 1 known bytes (external with size=0): payload (8 offset) + s (4) + _score (4) = 16.
+        // Set budget = 116 + 12 = 128:
+        //   - If only 1 score were counted for row 1 (8 + 4 = 12): 116 + 12 <= 128 -> would read row 1 and FAIL!
+        //   - Counting both `s` and auto-projected `_score` (8 + 8 = 16): 116 + 16 = 132 > 128 -> stops BEFORE row 1!
+        let q = FullTextSearchQuery::new_query(FtsQuery::Match(
+            MatchQuery::new("quick".to_owned()).with_column(Some("text".to_owned())),
+        ));
+        let mut scan = ds.scan();
+        scan.full_text_search(q)
+            .unwrap()
+            .blob_handling(BlobHandling::AllBinary)
+            .project_with_transform(&[("payload", "payload"), ("s", "_score")])
+            .unwrap()
+            .paginate(PageRequest::new(NonZeroUsize::new(2).unwrap()).with_max_page_bytes(128));
+        let res = scan
+            .try_into_stream_with_metadata(MetadataRequest::new())
+            .await
+            .unwrap();
+        let batches: Vec<RecordBatch> = res.try_collect().await.unwrap();
+        let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, 1);
+        assert!(batches[0].schema().field_with_name("s").is_ok());
+        assert!(batches[0].schema().field_with_name(SCORE_COL).is_ok());
     }
 }

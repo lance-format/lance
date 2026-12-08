@@ -2664,3 +2664,266 @@ async fn direct_whole_positions_match_committed_arrow_streams() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn test_bm25_search_prepared_after_rejects_list_element_granularity() {
+    // Gate 2 R1 Finding 4: public `bm25_search_prepared_after` must reject
+    // `ListElement` indices directly because `(score, _rowaddr)` cannot
+    // distinguish multiple matching elements within one row.
+    let object_store = ObjectStore::memory();
+    let directory = object_store::path::Path::from("list_elem_index");
+    let store = Arc::new(LanceIndexStore::new(
+        Arc::new(object_store),
+        directory,
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let schema = Arc::new(arrow_schema::Schema::new(vec![
+        Field::new("text", DataType::Utf8, true),
+        Field::new(lance_core::ROW_ADDR, DataType::UInt64, false),
+        Field::new(doc_index_storage_column(0), DataType::UInt32, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(StringArray::from(vec!["alpha", "alpha"])),
+            Arc::new(UInt64Array::from(vec![0u64, 0u64])),
+            Arc::new(UInt32Array::from(vec![0u32, 1u32])),
+        ],
+    )
+    .unwrap();
+    let mut builder = InvertedIndexBuilder::new(
+        InvertedIndexParams::default().document_granularity(DocumentGranularity::ListElement),
+    );
+    let stream = Box::pin(RecordBatchStreamAdapter::new(
+        schema,
+        stream::once(async move { Ok(batch) }),
+    ));
+    builder.update(stream, store.as_ref(), None).await.unwrap();
+
+    let index = InvertedIndex::load(store, None, &LanceCache::no_cache())
+        .await
+        .unwrap();
+    assert!(index.params.get_document_granularity().is_list_element());
+    let tokens = Tokens::new(vec!["alpha".to_owned()], DocType::Text);
+    let params = Arc::new(FtsSearchParams::new().with_limit(Some(1)));
+    let prepared = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query(
+            std::slice::from_ref(&index),
+            tokens,
+            &params,
+            None,
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let err = index
+        .bm25_search_prepared_after(
+            prepared,
+            params,
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, lance_core::Error::InvalidInput { .. }),
+        "expected InvalidInput for ListElement granularity, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_bm25_search_prepared_after_cold_address_projection_memory_admission() {
+    // Gate 2 R1 Finding 5: loading a cold modern partition's address projection
+    // must reserve its decode bytes from the supplied DataFusion MemoryPool
+    // before decoding `ROW_ID`, failing cleanly on a tight memory budget.
+    use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    let object_store = ObjectStore::memory();
+    let directory = object_store::path::Path::from("cold_addr_pool_index");
+    let store = Arc::new(LanceIndexStore::new(
+        Arc::new(object_store),
+        directory,
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let rows: Vec<(&str, &str, u64)> = (0..128u64).map(|r| ("alpha", "beta", r)).collect();
+    write_pair_partition(&store, 0, &rows).await;
+    write_test_metadata(&store, vec![0], InvertedIndexParams::default()).await;
+
+    let index = InvertedIndex::load(store, None, &LanceCache::no_cache())
+        .await
+        .unwrap();
+    let tokens = Tokens::new(vec!["alpha".to_owned()], DocType::Text);
+    let params = Arc::new(FtsSearchParams::new().with_limit(Some(1)));
+    let prepared = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query(
+            std::slice::from_ref(&index),
+            tokens,
+            &params,
+            None,
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+
+    // 128 docs * 8 bytes = 1024 bytes; a 128-byte pool must reject BEFORE decode.
+    let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128));
+    let err = index
+        .bm25_search_prepared_after(
+            prepared.clone(),
+            params.clone(),
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+            None,
+            Some(tiny_pool),
+        )
+        .await
+        .unwrap_err();
+    let msg = err.to_string().to_lowercase();
+    assert!(
+        msg.contains("resources exhausted") || msg.contains("memory"),
+        "expected memory-limit resource error, got: {err}"
+    );
+    // Verify the cold address projection was NOT loaded after rejection.
+    assert!(
+        index.partitions[0]
+            .docs
+            .modern()
+            .unwrap()
+            .resident_address_projection()
+            .is_none(),
+        "cold address projection must not be decoded when reservation fails"
+    );
+
+    // With a sufficient pool, the same query succeeds and releases its reservation.
+    let ok_pool = Arc::new(GreedyMemoryPool::new(64 * 1024));
+    let hits = index
+        .bm25_search_prepared_after(
+            prepared,
+            params,
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+            None,
+            Some(ok_pool.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(ok_pool.reserved(), 0);
+}
+
+#[tokio::test]
+async fn test_bm25_search_prepared_after_grouped_fuzzy_and_bounded_exact() {
+    // Gate 2 R1 Finding 6: grouped fuzzy AND must execute with bounded O(limit)
+    // TopKCollector admission rather than falling back to `with_limit(None)`,
+    // while matching the full exact oracle bit-for-bit across all pages.
+    let object_store = ObjectStore::memory();
+    let directory = object_store::path::Path::from("grouped_fuzzy_and_index");
+    let store = Arc::new(LanceIndexStore::new(
+        Arc::new(object_store),
+        directory,
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let rows: Vec<(&str, &str, u64)> = (0..256u64)
+        .map(|r| {
+            let first = if r % 2 == 0 { "alpha" } else { "alphe" };
+            (first, "beta", 256 - r)
+        })
+        .collect();
+    write_pair_partition(&store, 0, &rows).await;
+    write_test_metadata(&store, vec![0], InvertedIndexParams::default()).await;
+
+    let index = InvertedIndex::load(store, None, &LanceCache::no_cache())
+        .await
+        .unwrap();
+    let tokens = Tokens::new(vec!["alpha".to_owned(), "beta".to_owned()], DocType::Text);
+    let base_params = FtsSearchParams::new()
+        .with_fuzziness(Some(1))
+        .with_max_expansions(10);
+    let prepared = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query_with_operator(
+            std::slice::from_ref(&index),
+            tokens,
+            &base_params,
+            Operator::And,
+            None,
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+
+    let full_docs = index
+        .bm25_search_prepared_documents(
+            prepared.clone(),
+            Arc::new(base_params.clone().with_limit(None)),
+            Operator::And,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+        )
+        .await
+        .unwrap();
+    let mut oracle: Vec<(u64, u32)> = full_docs
+        .into_iter()
+        .map(|d| {
+            (
+                d.row_id,
+                crate::scalar::inverted::normalize_fts_score(d.score.0).to_bits(),
+            )
+        })
+        .collect();
+    oracle.sort_unstable_by(|a, b| {
+        f32::from_bits(b.1)
+            .total_cmp(&f32::from_bits(a.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    assert_eq!(oracle.len(), 256);
+
+    for page_size in [1usize, 7] {
+        let mut after: Option<FtsSearchAfter> = None;
+        let mut paged: Vec<(u64, u32)> = Vec::new();
+        loop {
+            let hits = index
+                .bm25_search_prepared_after(
+                    prepared.clone(),
+                    Arc::new(base_params.clone().with_limit(Some(page_size))),
+                    Operator::And,
+                    Arc::new(NoFilter),
+                    Arc::new(NoOpMetricsCollector),
+                    after,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            if hits.is_empty() {
+                break;
+            }
+            assert!(hits.len() <= page_size);
+            for &(addr, score) in &hits {
+                paged.push((
+                    addr,
+                    crate::scalar::inverted::normalize_fts_score(score).to_bits(),
+                ));
+            }
+            if hits.len() < page_size {
+                break;
+            }
+            let &(last_addr, last_score) = hits.last().unwrap();
+            after = Some(FtsSearchAfter::new(last_score, last_addr));
+        }
+        assert_eq!(
+            paged, oracle,
+            "grouped fuzzy AND mismatch for page_size={page_size}"
+        );
+    }
+}

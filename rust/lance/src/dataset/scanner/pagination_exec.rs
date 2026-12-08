@@ -1313,6 +1313,49 @@ impl Scanner {
         owned.push(("ordered_results", vec![u8::from(self.ordered_results)]));
         owned.push(("fast_search", vec![u8::from(self.fast_search)]));
         owned.push(("prefilter", vec![u8::from(self.prefilter)]));
+        // Under `fast_search`, scalar index selection determines which unindexed
+        // fragments are skipped during filter planning; bind the cursor token to it.
+        if self.fast_search {
+            let mut scalar_buf = Vec::new();
+            scalar_buf.push(u8::from(self.use_scalar_index));
+            let mut ignored: Vec<&str> = self
+                .ignored_scalar_index_names
+                .iter()
+                .map(String::as_str)
+                .collect();
+            ignored.sort_unstable();
+            scalar_buf.extend_from_slice(&(ignored.len() as u64).to_le_bytes());
+            for name in ignored {
+                encode_len_bytes(&mut scalar_buf, name.as_bytes());
+            }
+            match &self.scalar_index_selection {
+                Some(sel) => {
+                    scalar_buf.push(1);
+                    encode_len_bytes(&mut scalar_buf, sel.index_name.as_bytes());
+                    let mut seg_uuids: Vec<uuid::Uuid> =
+                        sel.segments.iter().map(|s| s.uuid).collect();
+                    seg_uuids.sort_unstable();
+                    scalar_buf.extend_from_slice(&(seg_uuids.len() as u64).to_le_bytes());
+                    for uuid in seg_uuids {
+                        scalar_buf.extend_from_slice(uuid.as_bytes());
+                    }
+                    match &sel.segment_uuids {
+                        Some(explicit) => {
+                            scalar_buf.push(1);
+                            let mut ids: Vec<uuid::Uuid> = explicit.iter().copied().collect();
+                            ids.sort_unstable();
+                            scalar_buf.extend_from_slice(&(ids.len() as u64).to_le_bytes());
+                            for uuid in ids {
+                                scalar_buf.extend_from_slice(uuid.as_bytes());
+                            }
+                        }
+                        None => scalar_buf.push(0),
+                    }
+                }
+                None => scalar_buf.push(0),
+            }
+            owned.push(("fast_search_scalar_index_scope", scalar_buf));
+        }
 
         let refs: Vec<(&str, &[u8])> = owned.iter().map(|(k, v)| (*k, v.as_slice())).collect();
         compute_query_fingerprint(&refs)
@@ -1437,10 +1480,9 @@ impl Scanner {
         let (resolved_fts, fts_query_fp) = match &self.full_text_query {
             Some(fts) => {
                 if fts.limit.is_some() {
-                    return Err(Error::invalid_input(
+                    return Err(unsupported(
                         "paginate() cannot be combined with FullTextSearchQuery::limit; use page_size or max_results() instead",
-                    )
-                    .into());
+                    ));
                 }
                 if fts.wand_factor.is_some_and(|w| w != 1.0) {
                     return Err(unsupported(
@@ -2394,6 +2436,25 @@ impl Scanner {
                     has_custom_output_exprs = true;
                 }
             } else {
+                has_custom_output_exprs = true;
+            }
+        }
+        // Mirror `calculate_final_projection` (`plan.rs:222`): when scoring
+        // autoprojection is enabled and no output column is named `_score`
+        // (including when `_score` was aliased as `s`), an extra `_score`
+        // output column is appended to the final batch.
+        if scores.is_some()
+            && self.autoproject_scoring_columns
+            && self.full_text_query.is_some()
+            && self
+                .projection_plan
+                .requested_output_expr
+                .iter()
+                .all(|out_col| out_col.name != SCORE_COL)
+        {
+            let count = col_multiplicity.entry(SCORE_COL).or_insert(0);
+            *count += 1;
+            if *count > 1 {
                 has_custom_output_exprs = true;
             }
         }

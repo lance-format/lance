@@ -6,19 +6,21 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_schema::SchemaRef;
-use datafusion::common::NullEquality;
+use arrow_array::{cast::AsArray, types::UInt32Type};
+use arrow_schema::{Schema as ArrowSchema, SchemaRef};
 use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::{NullEquality, ScalarValue};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
-use datafusion_physical_expr::expressions::Column;
+use datafusion_physical_expr::expressions::{Column, Literal};
 use datafusion_physical_expr::{Distribution, EquivalenceProperties, Partitioning, PhysicalExpr};
 use datafusion_physical_plan::joins::{HashJoinExec, PartitionMode};
 use futures::stream::{self};
@@ -252,13 +254,62 @@ pub fn build_boolean_query_children(
     build_boolean_query_children_with_schema(slot, children, FTS_SCHEMA.clone())
 }
 
+/// Internal column tag attached to multi-child `BoolSlot::Should` branches
+/// before `UnionExec -> RepartitionExec` so `BooleanQueryExec` sums floating-point
+/// clause scores in canonical query order regardless of concurrent batch arrival.
+const SHOULD_ORDINAL_COL: &str = "_should_ordinal";
+
 pub fn build_boolean_query_children_with_schema(
     slot: BoolSlot,
     mut children: Vec<Arc<dyn ExecutionPlan>>,
     schema: SchemaRef,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     match slot {
-        BoolSlot::Should | BoolSlot::MustNot => {
+        BoolSlot::Should => {
+            if children.is_empty() {
+                Ok(Some(Arc::new(EmptyExec::new(schema))))
+            } else if children.len() == 1 {
+                Ok(Some(children.pop().unwrap()))
+            } else {
+                let tagged = children
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ordinal, child)| {
+                        let child_schema = child.schema();
+                        let mut exprs: Vec<(Arc<dyn PhysicalExpr>, String)> = child_schema
+                            .fields()
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, field)| {
+                                (
+                                    Arc::new(Column::new(field.name(), idx))
+                                        as Arc<dyn PhysicalExpr>,
+                                    field.name().clone(),
+                                )
+                            })
+                            .collect();
+                        let ordinal = u32::try_from(ordinal).map_err(|_| {
+                            lance_core::Error::invalid_input(
+                                "boolean should clause count exceeds u32 capacity",
+                            )
+                        })?;
+                        exprs.push((
+                            Arc::new(Literal::new(ScalarValue::UInt32(Some(ordinal))))
+                                as Arc<dyn PhysicalExpr>,
+                            SHOULD_ORDINAL_COL.to_owned(),
+                        ));
+                        Ok(Arc::new(ProjectionExec::try_new(exprs, child)?)
+                            as Arc<dyn ExecutionPlan>)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let unioned = UnionExec::try_new(tagged)?;
+                Ok(Some(Arc::new(RepartitionExec::try_new(
+                    unioned,
+                    Partitioning::RoundRobinBatch(1),
+                )?)))
+            }
+        }
+        BoolSlot::MustNot => {
             if children.is_empty() {
                 Ok(Some(Arc::new(EmptyExec::new(schema))))
             } else if children.len() == 1 {
@@ -353,7 +404,21 @@ impl BooleanQueryExec {
         must: Option<Arc<dyn ExecutionPlan>>,
         must_not: Arc<dyn ExecutionPlan>,
     ) -> Self {
-        let schema = should.schema();
+        let should_schema = should.schema();
+        let schema = if should_schema.field_with_name(SHOULD_ORDINAL_COL).is_ok() {
+            let fields = should_schema
+                .fields()
+                .iter()
+                .filter(|f| f.name() != SHOULD_ORDINAL_COL)
+                .cloned()
+                .collect::<Vec<_>>();
+            Arc::new(ArrowSchema::new_with_metadata(
+                fields,
+                should_schema.metadata().clone(),
+            ))
+        } else {
+            should_schema
+        };
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema.clone()),
             Partitioning::RoundRobinBatch(1),
@@ -506,13 +571,56 @@ impl ExecutionPlan for BooleanQueryExec {
                 }
             }
 
-            // add the scores from the should clause
+            // Add the scores from the should clause. When `_should_ordinal` is
+            // present (multi-child Union + Repartition), accumulate per-clause
+            // scores and fold in canonical query-clause order so floating-point
+            // rounding is independent of concurrent batch arrival order.
+            let mut ordered_should: HashMap<_, Vec<(u32, f32)>> = HashMap::new();
             while let Some(batch) = should.try_next().await? {
                 let _timer = elapsed_time.timer();
-                for (key, score) in batch_scored_document_keys(&batch)? {
-                    let entry = res.entry(key).and_modify(|value| *value += score);
-                    if !has_must {
-                        entry.or_insert(score);
+                if let Some(ordinals) = batch
+                    .column_by_name(SHOULD_ORDINAL_COL)
+                    .map(|col| col.as_primitive::<UInt32Type>())
+                {
+                    for (row_idx, (key, score)) in
+                        batch_scored_document_keys(&batch)?.into_iter().enumerate()
+                    {
+                        if has_must && !res.contains_key(&key) {
+                            continue;
+                        }
+                        ordered_should
+                            .entry(key)
+                            .or_default()
+                            .push((ordinals.value(row_idx), score));
+                    }
+                } else {
+                    for (key, score) in batch_scored_document_keys(&batch)? {
+                        let entry = res.entry(key).and_modify(|value| *value += score);
+                        if !has_must {
+                            entry.or_insert(score);
+                        }
+                    }
+                }
+            }
+            if !ordered_should.is_empty() {
+                let _timer = elapsed_time.timer();
+                for (key, mut contribs) in ordered_should {
+                    contribs
+                        .sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+                    if has_must {
+                        if let Some(base) = res.get_mut(&key) {
+                            for (_, score) in contribs {
+                                *base += score;
+                            }
+                        }
+                    } else {
+                        let mut iter = contribs.into_iter();
+                        if let Some((_, first)) = iter.next() {
+                            let total = iter.fold(first, |acc, (_, score)| acc + score);
+                            res.entry(key)
+                                .and_modify(|value| *value += total)
+                                .or_insert(total);
+                        }
                     }
                 }
             }

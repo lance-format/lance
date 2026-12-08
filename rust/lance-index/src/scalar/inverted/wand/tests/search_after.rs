@@ -300,3 +300,211 @@ fn test_search_after_phrase_ties_across_blocks(#[case] slop: u32) -> Result<()> 
     assert_eq!(collected, expected);
     Ok(())
 }
+
+#[test]
+fn test_search_after_maxscore_two_term_f64_vs_f32_rounding_counterexample() -> Result<()> {
+    // Gate 2 R1 Finding 1: 1,024 equal-length documents, term DFs 768 and 389.
+    // With unit doc weights, f64 sum of the two IDFs is 1.255591332912445 while
+    // f32 addition rounds UP to 1.2555913925170898. Without outward f32 rounding
+    // of MaxScore's prefix bound, MaxScore skips later blocks holding equal-score
+    // winners with smaller `_rowaddr`s.
+    use crate::scalar::inverted::scorer::idf;
+
+    const NUM_DOCS: usize = 1024;
+    const PAGE_SIZE: usize = 3;
+
+    let w_a = idf(768, NUM_DOCS);
+    let w_b = idf(389, NUM_DOCS);
+    let f64_sum = f64::from(w_a) + f64::from(w_b);
+    let f32_sum = w_a + w_b;
+    assert!(
+        f64_sum < f64::from(f32_sum),
+        "counterexample requires f64_sum ({f64_sum}) < f32_sum ({f32_sum})"
+    );
+
+    // Every doc appears in both postings (equal length 1, freq 1), across 8
+    // compressed impact blocks; reverse `_rowaddr` so the true winner (smallest
+    // `_rowaddr`) lives in the LAST compressed block.
+    let doc_ids: Vec<u32> = (0..NUM_DOCS as u32).collect();
+    let freqs = vec![1u32; NUM_DOCS];
+    let lengths = vec![1u32; NUM_DOCS];
+    let list_a =
+        generate_impact_posting_list_with_freqs(doc_ids.clone(), freqs.clone(), lengths.clone());
+    let list_b = generate_impact_posting_list_with_freqs(doc_ids, freqs, lengths);
+
+    let row_addrs: Vec<u64> = (0..NUM_DOCS).map(|i| (NUM_DOCS - i) as u64).collect();
+    let mut docs = DocSet::default();
+    for &addr in &row_addrs {
+        docs.append(addr, 1);
+    }
+
+    struct FixedWeightUnitScorer {
+        w_a: f32,
+        w_b: f32,
+    }
+    impl Scorer for FixedWeightUnitScorer {
+        fn query_weight(&self, token: &str) -> f32 {
+            if token == "a" { self.w_a } else { self.w_b }
+        }
+        fn doc_weight(&self, _freq: u32, _doc_tokens: u32) -> f32 {
+            1.0
+        }
+        fn doc_weight_upper_bound(&self) -> Option<f32> {
+            Some(1.0)
+        }
+    }
+
+    let scorer = FixedWeightUnitScorer { w_a, w_b };
+    let params = FtsSearchParams::new().with_limit(Some(PAGE_SIZE));
+    let mut after: Option<FtsSearchAfter> = None;
+    let mut collected: Vec<(u64, f32)> = Vec::new();
+
+    loop {
+        let postings = vec![
+            PostingIterator::with_query_weight("a".to_owned(), 0, 0, w_a, list_a.clone(), NUM_DOCS),
+            PostingIterator::with_query_weight("b".to_owned(), 1, 1, w_b, list_b.clone(), NUM_DOCS),
+        ];
+        let resolver = |key: u64| Ok(Some(key));
+        let mut wand = Wand::new(
+            Operator::Or,
+            postings.into_iter(),
+            &docs,
+            FixedWeightUnitScorer { w_a, w_b },
+        )
+        .with_search_after(SearchAfterConfig {
+            after,
+            resolve_row_addr: &resolver,
+        });
+        let hits = wand.search(&params, &NoOpMetricsCollector)?;
+        if hits.is_empty() {
+            break;
+        }
+        let mut scored: Vec<(u64, f32)> = hits
+            .iter()
+            .map(|hit| {
+                let mut freqs = hit.freqs.clone();
+                freqs.sort_unstable_by_key(|(term_idx, _)| *term_idx);
+                let s = freqs.iter().fold(0.0_f32, |acc, (term_idx, freq)| {
+                    let qw = if *term_idx == 0 {
+                        scorer.w_a
+                    } else {
+                        scorer.w_b
+                    };
+                    acc + qw * scorer.doc_weight(*freq, hit.doc_length)
+                });
+                (hit.document, normalize_fts_score(s))
+            })
+            .collect();
+        scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        collected.extend(scored.iter().copied());
+        if scored.len() < PAGE_SIZE {
+            break;
+        }
+        let &(last_doc, last_score) = scored.last().unwrap();
+        after = Some(FtsSearchAfter::new(last_score, last_doc));
+    }
+
+    let mut expected: Vec<(u64, f32)> = row_addrs
+        .into_iter()
+        .map(|addr| (addr, normalize_fts_score(f32_sum)))
+        .collect();
+    expected.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    assert_eq!(collected, expected);
+    Ok(())
+}
+
+#[test]
+fn test_zero_score_single_term_maxscore_parity_between_ordinary_and_search_after() -> Result<()> {
+    // Gate 2 R1 Finding 8: a term present in all 10M docs has `idf == 0.0_f32`.
+    // Both ordinary MaxScore and search-after MaxScore must agree on admitting
+    // valid zero-score matches when the heap is not yet full.
+    use crate::scalar::inverted::scorer::idf;
+
+    let zero_idf = idf(10_000_000, 10_000_000);
+    assert_eq!(zero_idf, 0.0_f32);
+
+    const NUM_DOCS: usize = 256;
+    const PAGE_SIZE: usize = 16;
+
+    let doc_ids: Vec<u32> = (0..NUM_DOCS as u32).collect();
+    let freqs = vec![1u32; NUM_DOCS];
+    let lengths = vec![2u32; NUM_DOCS];
+    let list = generate_impact_posting_list_with_freqs(doc_ids, freqs, lengths);
+
+    let row_addrs: Vec<u64> = (0..NUM_DOCS).map(|i| (NUM_DOCS - i) as u64).collect();
+    let mut docs = DocSet::default();
+    for &addr in &row_addrs {
+        docs.append(addr, 2);
+    }
+
+    struct ZeroIdfScorer;
+    impl Scorer for ZeroIdfScorer {
+        fn query_weight(&self, _token: &str) -> f32 {
+            0.0
+        }
+        fn doc_weight(&self, _freq: u32, _doc_tokens: u32) -> f32 {
+            1.0
+        }
+        fn doc_weight_upper_bound(&self) -> Option<f32> {
+            Some(1.0)
+        }
+    }
+
+    // 1. Ordinary MaxScore with limit = NUM_DOCS must admit every zero-score match.
+    let ordinary_posting = PostingIterator::with_query_weight(
+        "common".to_owned(),
+        0,
+        0,
+        zero_idf,
+        list.clone(),
+        NUM_DOCS,
+    );
+    let mut ordinary_wand = Wand::new(
+        Operator::Or,
+        std::iter::once(ordinary_posting),
+        &docs,
+        ZeroIdfScorer,
+    );
+    let ordinary_hits = ordinary_wand.search(
+        &FtsSearchParams::new().with_limit(Some(NUM_DOCS)),
+        &NoOpMetricsCollector,
+    )?;
+    assert_eq!(ordinary_hits.len(), NUM_DOCS);
+
+    // 2. Paginated search-after must emit the exact same 256 docs in `_rowaddr ASC` order.
+    let params = FtsSearchParams::new().with_limit(Some(PAGE_SIZE));
+    let mut after: Option<FtsSearchAfter> = None;
+    let mut paged: Vec<u64> = Vec::new();
+    loop {
+        let posting = PostingIterator::with_query_weight(
+            "common".to_owned(),
+            0,
+            0,
+            zero_idf,
+            list.clone(),
+            NUM_DOCS,
+        );
+        let resolver = |key: u64| Ok(Some(key));
+        let mut wand = Wand::new(Operator::Or, std::iter::once(posting), &docs, ZeroIdfScorer)
+            .with_search_after(SearchAfterConfig {
+                after,
+                resolve_row_addr: &resolver,
+            });
+        let hits = wand.search(&params, &NoOpMetricsCollector)?;
+        if hits.is_empty() {
+            break;
+        }
+        let mut page_addrs: Vec<u64> = hits.into_iter().map(|h| h.document).collect();
+        page_addrs.sort_unstable();
+        paged.extend_from_slice(&page_addrs);
+        if page_addrs.len() < PAGE_SIZE {
+            break;
+        }
+        after = Some(FtsSearchAfter::new(0.0, *page_addrs.last().unwrap()));
+    }
+
+    let mut expected = row_addrs;
+    expected.sort_unstable();
+    assert_eq!(paged, expected);
+    Ok(())
+}

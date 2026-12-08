@@ -1717,6 +1717,16 @@ impl PartitionDocuments {
         self.num_docs
     }
 
+    /// Approximate bytes decoded when materializing a cold address projection.
+    pub(crate) fn address_projection_decode_bytes(&self) -> usize {
+        let raw = self.num_docs.saturating_mul(std::mem::size_of::<u64>());
+        if self.batch_remapper.is_some() || self.remapper.is_some() {
+            raw.saturating_mul(2)
+        } else {
+            raw
+        }
+    }
+
     pub(crate) fn identity_column(&self) -> &'static str {
         self.identity_column
     }

@@ -68,6 +68,7 @@ pub async fn execute_indexed_fts_search_after(
         return Ok(Vec::new());
     };
 
+    let memory_pool = Some(Arc::clone(context.memory_pool()));
     let mut pre_filter = build_prefilter_in_domain(
         context,
         0,
@@ -173,6 +174,7 @@ pub async fn execute_indexed_fts_search_after(
         limit,
         after,
         row_id_to_addr,
+        memory_pool,
     )
     .await
 }
@@ -188,6 +190,7 @@ async fn search_segments_after(
     limit: usize,
     after: Option<FtsSearchAfter>,
     row_id_to_addr: Option<RowIdToAddrFn>,
+    memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
 ) -> Result<Vec<(u64, f32)>> {
     if indices.len() == 1 {
         let mut results = indices[0]
@@ -199,6 +202,7 @@ async fn search_segments_after(
                 metrics,
                 after,
                 row_id_to_addr,
+                memory_pool,
             )
             .await?;
         results.truncate(limit);
@@ -212,6 +216,7 @@ async fn search_segments_after(
         let pre_filter = Arc::clone(&pre_filter);
         let metrics = Arc::clone(&metrics);
         let row_id_to_addr = row_id_to_addr.clone();
+        let memory_pool = memory_pool.clone();
         async move {
             index
                 .bm25_search_prepared_after(
@@ -222,6 +227,7 @@ async fn search_segments_after(
                     metrics,
                     after,
                     row_id_to_addr,
+                    memory_pool,
                 )
                 .await
         }
