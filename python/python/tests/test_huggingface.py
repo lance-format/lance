@@ -24,6 +24,34 @@ def test_write_hf_dataset(tmp_path: Path):
     assert ds.schema == hf_ds.features.arrow_schema
 
 
+def test_write_selected_hf_rows(tmp_path: Path):
+    source = datasets.Dataset.from_dict(
+        {"id": [0, 1, 2, 3, 4], "value": ["a", None, "c", "d", "e"]}
+    )
+    selected = source.select([4, 1, 4, 0])
+    ds = lance.write_dataset(selected, tmp_path, max_rows_per_file=2)
+
+    expected = pa.table(
+        {"id": [4, 1, 4, 0], "value": ["e", None, "e", "a"]},
+        schema=source.features.arrow_schema,
+    )
+    assert ds.to_table().equals(expected, check_metadata=True)
+
+
+def test_selected_hf_rows_stream_large_payloads():
+    from lance.types import _coerce_reader
+
+    payloads = [b"a" * 32_768, b"b" * 32_768]
+    source = datasets.Dataset.from_dict({"payload": payloads})
+    selected = source.select([1, 0] * 300)
+
+    with _coerce_reader(selected) as reader:
+        first = reader.read_next_batch()
+        assert first.num_rows < len(selected)
+        assert first.column("payload")[0].as_py() == payloads[1]
+        assert first.num_rows + sum(batch.num_rows for batch in reader) == len(selected)
+
+
 @pytest.mark.cuda
 def test_image_hf_dataset(tmp_path: Path):
     import lance.torch.data
