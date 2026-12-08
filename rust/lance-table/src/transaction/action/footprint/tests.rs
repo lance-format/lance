@@ -1703,7 +1703,7 @@ fn test_an_opaque_commit_names_itself_when_nothing_else_explains() {
 
 /// Every conflicting step is reported, the lowest first.
 #[test]
-fn test_a_conflict_names_three_steps_and_counts_the_rest() {
+fn test_a_conflict_reports_every_step_lowest_first() {
     let keys = ["a", "b", "c", "d", "e"];
 
     let found = conflict(&steps_writing(&keys), &[steps_writing(&keys)]);

@@ -110,7 +110,7 @@ impl<'a> TransactionRebase<'a> {
     ///
     /// An action set is checked once, against the change from `since` to
     /// `latest` (see [`Footprint`]). A named operation among the commits has
-    /// an opaque footprint, so it conflicts, and the error still names it.
+    /// an opaque footprint, so the set conflicts with it.
     /// Anything else is checked pair by pair, as [`Self::check_txn`] does.
     pub fn check_txns(
         &mut self,

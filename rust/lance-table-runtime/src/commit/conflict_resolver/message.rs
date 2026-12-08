@@ -222,7 +222,8 @@ fn step_label(operation: &CompositeOperation, index: usize) -> String {
     }
 }
 
-/// A concurrent commit, as [`commit_label`] names it.
+/// A concurrent commit in a sentence: a lone step as a step, anything else as
+/// [`commit_label`] names it.
 fn concurrent(transaction: &Transaction) -> String {
     match &transaction.operation {
         Operation::CompositeOperation(operation) if operation.steps.len() == 1 => {
