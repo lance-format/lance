@@ -100,6 +100,7 @@ use super::column_width::{self, MeasuredWidths};
 use super::read_budget::{
     self, ReadUnit, ScanBudget, UnitAdmission, UnitReservation, UnitSplitter,
 };
+use super::scalar_index::ScalarIndexExec;
 use super::utils::{
     IoMetrics, estimated_bytes_per_row, estimated_total_byte_size, schema_fixes_width,
 };
@@ -1909,44 +1910,35 @@ impl FilteredReadStream {
     where
         S: Stream<Item = Result<RecordBatch>>,
     {
-        let start = range.start as usize;
-        let end = range.end as usize;
-        let rows_seen = Arc::new(AtomicUsize::new(0));
-        let rows_seen_clone = rows_seen.clone();
-
-        stream
-            .take_while(move |_| {
-                let rows_seen = rows_seen.load(Ordering::Relaxed);
-                future::ready(rows_seen <= end)
-            })
-            .try_filter_map(move |batch| {
-                if batch.num_rows() == 0 {
-                    return future::ready(Ok(None));
-                }
-
-                let batch_rows = batch.num_rows();
-                let current_position = rows_seen_clone.fetch_add(batch_rows, Ordering::Relaxed);
-                let batch_end = current_position + batch_rows;
-
-                if batch_end <= start || current_position >= end {
-                    return future::ready(Ok(None));
-                }
-
-                let skip = start.saturating_sub(current_position);
-                let end_pos = (end - current_position).min(batch_rows);
-                let take = end_pos.saturating_sub(skip);
-
-                if take == 0 {
-                    return future::ready(Ok(None));
-                }
-
-                let result = if skip == 0 && take == batch_rows {
-                    batch
-                } else {
-                    batch.slice(skip, take)
+        let take = range.end.saturating_sub(range.start);
+        futures::stream::try_unfold(
+            (take > 0).then_some((Box::pin(stream), range.start, take)),
+            |state| async move {
+                let Some((mut stream, mut remaining_skip, mut remaining_take)) = state else {
+                    return Ok(None);
                 };
-                future::ready(Ok(Some(result)))
-            })
+                while let Some(batch) = stream.try_next().await? {
+                    let rows = batch.num_rows() as u64;
+                    let skip = remaining_skip.min(rows);
+                    remaining_skip -= skip;
+                    let take = remaining_take.min(rows - skip);
+                    if take == 0 {
+                        continue;
+                    }
+                    let batch = if take == rows {
+                        batch
+                    } else {
+                        batch.slice(skip as usize, take as usize)
+                    };
+                    remaining_take -= take;
+                    // Release pending I/O as soon as we yield the final batch.
+                    let next =
+                        (remaining_take > 0).then_some((stream, remaining_skip, remaining_take));
+                    return Ok(Some((batch, next)));
+                }
+                Ok(None)
+            },
+        )
     }
 }
 
@@ -3278,6 +3270,44 @@ impl FilteredReadExec {
         self.input.row_set_plan()
     }
 
+    pub(crate) fn with_native_scalar_index_range(&self, range: Range<u64>) -> Result<Option<Self>> {
+        let options = &self.options;
+        if !self.dataset.manifest.uses_stable_row_ids()
+            || !self
+                .index_input()
+                .is_some_and(|input| input.is::<ScalarIndexExec>())
+            || self.plan.get().is_some()
+            || !matches!(
+                options.threading_mode,
+                FilteredReadThreadingMode::OnePartitionMultipleThreads(_)
+            )
+            || options.full_filter.is_none()
+            || options.refine_filter.is_some()
+            || options.scan_range_before_filter.is_some()
+            || options.scan_range_after_filter.is_some()
+            || options.physical_row_addr_prefilter.is_some()
+            || options.overlay_block.is_some()
+            || options.with_deleted_rows
+        {
+            return Ok(None);
+        }
+        // Ranges are keyed by fragment ID. Two occurrences of the same fragment
+        // can require different slices, so leave that page to the outer limit.
+        if let Some(fragments) = &options.fragments {
+            let mut ids = HashSet::with_capacity(fragments.len());
+            if !fragments
+                .iter()
+                .all(|fragment| ids.insert(fragment.id as u32))
+            {
+                return Ok(None);
+            }
+        }
+
+        let options = options.clone().with_scan_range_after_filter(range)?;
+        let read = Self::try_new(self.dataset.clone(), options, self.index_input().cloned())?;
+        Ok(Some(self.carry_measured_width(read)))
+    }
+
     pub fn row_stream_input(&self) -> Option<&Arc<dyn ExecutionPlan>> {
         match &self.input {
             RowSelector::RowStream(source) => Some(&source.plan),
@@ -4430,11 +4460,15 @@ impl ExecutionPlan for FilteredReadExec {
                 .scan_range_before_filter
                 .as_ref()
                 .map(|range| (range.end - range.start) as usize)
-        } else {
+        } else if !self.dataset.manifest.uses_stable_row_ids() {
             self.options
                 .scan_range_after_filter
                 .as_ref()
                 .map(|range| (range.end - range.start) as usize)
+        } else {
+            // An existing stable-ID page cannot be replaced by with_fetch.
+            // Keep DataFusion from treating a tighter outer limit as satisfied.
+            None
         }
     }
 
@@ -4553,6 +4587,58 @@ mod tests {
     };
 
     use super::*;
+
+    #[rstest]
+    #[case::exact_end(1..4, false, 2)]
+    #[case::error_inside_page(1..5, true, 3)]
+    #[case::empty_page(3..3, false, 0)]
+    #[tokio::test]
+    async fn test_hard_range_releases_upstream_at_page_end(
+        #[case] range: Range<u64>,
+        #[case] expect_error: bool,
+        #[case] expected_polls: usize,
+    ) {
+        struct CountDrop(Arc<AtomicUsize>);
+
+        impl Drop for CountDrop {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let guard = CountDrop(drops.clone());
+        let counted_polls = polls.clone();
+        let mut batches = [
+            Ok(arrow_array::record_batch!(("idx", Int32, [0, 1])).unwrap()),
+            Ok(arrow_array::record_batch!(("idx", Int32, [2, 3])).unwrap()),
+            Err(Error::internal("upstream read error".to_string())),
+        ]
+        .into_iter();
+        let upstream = futures::stream::poll_fn(move |_| {
+            let _keep_alive = &guard;
+            counted_polls.fetch_add(1, Ordering::Relaxed);
+            Poll::Ready(batches.next())
+        });
+        let mut page = Box::pin(FilteredReadStream::apply_hard_range(upstream, range));
+        if expected_polls != 0 {
+            let first = page.try_next().await.unwrap().unwrap();
+            assert_eq!(first["idx"].as_primitive::<Int32Type>().values(), &[1]);
+            let last = page.try_next().await.unwrap().unwrap();
+            assert_eq!(last["idx"].as_primitive::<Int32Type>().values(), &[2, 3]);
+        }
+        if expect_error {
+            let error = page.try_next().await.unwrap_err();
+            assert!(matches!(error, Error::Internal { .. }));
+            assert!(error.to_string().contains("upstream read error"));
+        } else {
+            assert_eq!(drops.load(Ordering::Relaxed), 1);
+            assert!(page.try_next().await.unwrap().is_none());
+        }
+        assert_eq!(polls.load(Ordering::Relaxed), expected_polls);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn indexed_fragment_window_uses_heaviest_physical_projection() {

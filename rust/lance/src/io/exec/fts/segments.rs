@@ -6,6 +6,7 @@
 //! Segment algorithms live in `lance-index`; this module only adapts dataset
 //! metadata and prefilters into calls on opened inverted indexes.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use futures::TryStreamExt;
@@ -20,13 +21,14 @@ use lance_index::scalar::inverted::query::{FtsSearchParams, Operator, Tokens};
 use lance_index::scalar::inverted::{CombinedFieldColumn, InvertedIndex, MemBM25Scorer};
 use lance_select::RowAddrMask;
 use lance_table::format::IndexMetadata;
+use uuid::Uuid;
 
 use super::matches::PreparedMatch;
 use super::selection::FtsIndexMetrics;
 use crate::Dataset;
 use crate::dataset::rowids::live_row_addr_to_row_id_lookup;
-use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::prefilter::prefilter_may_match_segment;
+use crate::index::scalar::open_inverted_index_partitions;
 use crate::index::segment_coverage::{SegmentCoverage, SegmentRowDomain};
 
 /// The translation from a stored physical row address to its row id.
@@ -126,21 +128,19 @@ pub(super) async fn open_fts_segment(
     coverage: Option<(&SegmentCoverage, usize)>,
     metrics: &dyn MetricsCollector,
 ) -> Result<Arc<InvertedIndex>> {
-    let open = async {
-        let index = dataset
-            .open_scalar_index(column, &segment.uuid, metrics)
-            .await?;
-        index
-            .as_any()
-            .downcast_ref::<InvertedIndex>()
-            .cloned()
-            .ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "Index for column {} and segment {} is not an inverted index",
-                    column, segment.uuid
-                ))
-            })
-    };
+    open_fts_segment_with_partitions(dataset, column, segment, None, coverage, metrics).await
+}
+
+async fn open_fts_segment_with_partitions(
+    dataset: &Dataset,
+    column: &str,
+    segment: &IndexMetadata,
+    partition_ids: Option<&[u64]>,
+    coverage: Option<(&SegmentCoverage, usize)>,
+    metrics: &dyn MetricsCollector,
+) -> Result<Arc<InvertedIndex>> {
+    let open =
+        open_inverted_index_partitions(dataset, column, &segment.uuid, partition_ids, metrics);
     let allowed_rows = async {
         match coverage {
             Some((coverage, index)) => Ok(Some(coverage.search_mask(index).await?)),
@@ -170,6 +170,18 @@ pub(super) async fn open_fts_segments(
     segments: &[IndexMetadata],
     metrics: &dyn MetricsCollector,
 ) -> Result<Vec<Arc<InvertedIndex>>> {
+    open_fts_segments_with_partitions(dataset, column, segments, None, metrics).await
+}
+
+/// Like [`open_fts_segments`], optionally scoping individual segments to an
+/// explicit non-empty subset of physical postings-partition IDs.
+pub(super) async fn open_fts_segments_with_partitions(
+    dataset: &Dataset,
+    column: &str,
+    segments: &[IndexMetadata],
+    partition_scopes: Option<&BTreeMap<Uuid, Vec<u64>>>,
+    metrics: &dyn MetricsCollector,
+) -> Result<Vec<Arc<InvertedIndex>>> {
     let segment_refs = segments.iter().collect::<Vec<_>>();
     // Row ids are physical addresses on a table without stable row ids. After an
     // in-place update, only the segment that currently covers the fragment may
@@ -182,7 +194,10 @@ pub(super) async fn open_fts_segments(
     let coverage = SegmentCoverage::resolve(dataset, &segment_refs, row_domain).await?;
     try_join_all(segments.iter().enumerate().map(|(index, segment)| {
         let coverage = coverage.as_ref().map(|coverage| (coverage, index));
-        open_fts_segment(dataset, column, segment, coverage, metrics)
+        let part_ids = partition_scopes
+            .and_then(|scopes| scopes.get(&segment.uuid))
+            .map(Vec::as_slice);
+        open_fts_segment_with_partitions(dataset, column, segment, part_ids, coverage, metrics)
     }))
     .await
 }

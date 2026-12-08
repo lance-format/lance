@@ -41,7 +41,7 @@ pub use lance_datafusion_exec::exec::{
 };
 use lance_datafusion_exec::exec::{new_runtime_env, new_session_config, track_execution_memory};
 
-use crate::udf::register_functions;
+use crate::udf::{filter_function_generation, register_functions};
 
 struct TracedExec {
     input: Arc<dyn ExecutionPlan>,
@@ -153,6 +153,7 @@ struct SessionContextCacheKey {
     mem_pool_size: u64,
     max_temp_directory_size: u64,
     target_partition: Option<usize>,
+    filter_function_generation: u64,
 }
 
 impl SessionContextCacheKey {
@@ -161,6 +162,7 @@ impl SessionContextCacheKey {
             mem_pool_size: options.mem_pool_size(),
             max_temp_directory_size: options.max_temp_directory_size(),
             target_partition: options.target_partition,
+            filter_function_generation: filter_function_generation(),
         }
     }
 }
@@ -840,6 +842,225 @@ mod tests {
         }
 
         assert_eq!(reservations.len(), 3);
+    }
+
+    fn test_udf(name: &str) -> Arc<datafusion::logical_expr::ScalarUDF> {
+        Arc::new(datafusion::logical_expr::create_udf(
+            name,
+            vec![arrow_schema::DataType::Utf8],
+            arrow_schema::DataType::Utf8,
+            datafusion::logical_expr::Volatility::Immutable,
+            Arc::new(|args: &[datafusion::logical_expr::ColumnarValue]| Ok(args[0].clone())),
+        ))
+    }
+
+    #[test]
+    fn test_registered_filter_function_survives_cache_eviction() {
+        let _lock = CACHE_TEST_LOCK.lock().unwrap();
+        let cache = get_session_cache();
+        cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+
+        crate::udf::register_filter_function(test_udf("test_filter_udf_echo")).unwrap();
+
+        let default_options = LanceExecutionOptions::default();
+        let _session = get_session_context(&default_options);
+        let schema = Arc::new(ArrowSchema::new(vec![arrow_schema::Field::new(
+            "s",
+            arrow_schema::DataType::Utf8,
+            false,
+        )]));
+        let planner = crate::planner::Planner::new(schema.clone());
+        let expr = planner.parse_expr("test_filter_udf_echo(s)").unwrap();
+        let physical = planner.create_physical_expr(&expr).unwrap();
+        let batch = arrow_array::RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(arrow_array::StringArray::from(vec!["a", "b"]))],
+        )
+        .unwrap();
+        let result = physical.evaluate(&batch).unwrap().into_array(2).unwrap();
+        assert_eq!(result.as_ref(), batch.column(0).as_ref());
+
+        for i in 0..4 {
+            let options = LanceExecutionOptions {
+                mem_pool_size: Some((i + 1) as u64 * 3_000_000_001),
+                ..Default::default()
+            };
+            let _ = get_session_context(&options);
+        }
+        cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+
+        assert!(
+            crate::planner::Planner::new(schema)
+                .parse_expr("test_filter_udf_echo(s)")
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn test_register_filter_function_rejects_conflicts() {
+        let _lock = CACHE_TEST_LOCK.lock().unwrap();
+        let generation = crate::udf::filter_function_generation();
+
+        crate::udf::register_filter_function(test_udf("test_filter_udf_conflict")).unwrap();
+        assert_eq!(crate::udf::filter_function_generation(), generation + 1);
+
+        let err =
+            crate::udf::register_filter_function(test_udf("test_filter_udf_conflict")).unwrap_err();
+        assert!(err.to_string().contains("already registered"), "{err}");
+
+        let err = crate::udf::register_filter_function(test_udf("json_exists")).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("conflicts with a built-in function"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_register_filter_function_rejects_alias_collisions() {
+        use arrow_array::cast::AsArray;
+        let _lock = CACHE_TEST_LOCK.lock().unwrap();
+
+        let schema = Arc::new(ArrowSchema::new(vec![arrow_schema::Field::new(
+            "s",
+            arrow_schema::DataType::Utf8,
+            false,
+        )]));
+        let batch = arrow_array::RecordBatch::try_new(
+            schema,
+            vec![Arc::new(arrow_array::StringArray::from(vec!["MiXeD"]))],
+        )
+        .unwrap();
+        let evaluate_lower = || {
+            let planner = crate::planner::Planner::new(batch.schema());
+            let expr = planner.parse_expr("lower(s)").unwrap();
+            planner
+                .create_physical_expr(&expr)
+                .unwrap()
+                .evaluate(&batch)
+                .unwrap()
+                .into_array(1)
+                .unwrap()
+                .as_string::<i32>()
+                .value(0)
+                .to_string()
+        };
+        assert_eq!(evaluate_lower(), "mixed");
+
+        let echo = datafusion::logical_expr::create_udf(
+            "test_filter_udf_alias_echo",
+            vec![arrow_schema::DataType::Utf8],
+            arrow_schema::DataType::Utf8,
+            datafusion::logical_expr::Volatility::Immutable,
+            Arc::new(|args: &[datafusion::logical_expr::ColumnarValue]| Ok(args[0].clone())),
+        )
+        .with_aliases(["lower"]);
+        let err = crate::udf::register_filter_function(Arc::new(echo)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("conflicts with a built-in function"),
+            "{err}"
+        );
+        assert_eq!(evaluate_lower(), "mixed");
+
+        let reserved = datafusion::logical_expr::create_udf(
+            "test_filter_udf_reserved",
+            vec![arrow_schema::DataType::Utf8],
+            arrow_schema::DataType::Utf8,
+            datafusion::logical_expr::Volatility::Immutable,
+            Arc::new(|args: &[datafusion::logical_expr::ColumnarValue]| Ok(args[0].clone())),
+        )
+        .with_aliases(["test_filter_udf_reserved_alias"]);
+        crate::udf::register_filter_function(Arc::new(reserved)).unwrap();
+
+        let colliding_alias = datafusion::logical_expr::create_udf(
+            "test_filter_udf_other",
+            vec![arrow_schema::DataType::Utf8],
+            arrow_schema::DataType::Utf8,
+            datafusion::logical_expr::Volatility::Immutable,
+            Arc::new(|args: &[datafusion::logical_expr::ColumnarValue]| Ok(args[0].clone())),
+        )
+        .with_aliases(["test_filter_udf_reserved_alias"]);
+        let err = crate::udf::register_filter_function(Arc::new(colliding_alias)).unwrap_err();
+        assert!(err.to_string().contains("already registered"), "{err}");
+
+        let err = crate::udf::register_filter_function(test_udf("test_filter_udf_reserved_alias"))
+            .unwrap_err();
+        assert!(err.to_string().contains("already registered"), "{err}");
+    }
+
+    #[test]
+    fn test_register_filter_function_rejects_reserved_names() {
+        let _lock = CACHE_TEST_LOCK.lock().unwrap();
+
+        for name in [
+            crate::planner::IS_VALID_FUNCTION,
+            crate::planner::CAST_LIST_F16_FUNCTION,
+        ] {
+            for variant in [name.to_string(), name.to_ascii_uppercase()] {
+                let err = crate::udf::register_filter_function(test_udf(&variant)).unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("conflicts with a built-in function"),
+                    "{err}"
+                );
+            }
+        }
+
+        let aliased = datafusion::logical_expr::create_udf(
+            "test_filter_udf_reserved_name_alias",
+            vec![arrow_schema::DataType::Utf8],
+            arrow_schema::DataType::Utf8,
+            datafusion::logical_expr::Volatility::Immutable,
+            Arc::new(|args: &[datafusion::logical_expr::ColumnarValue]| Ok(args[0].clone())),
+        )
+        .with_aliases(["IS_VALID"]);
+        let err = crate::udf::register_filter_function(Arc::new(aliased)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("conflicts with a built-in function"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_reserved_filter_names_match_planner_behavior() {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            arrow_schema::Field::new("s", arrow_schema::DataType::Utf8, false),
+            arrow_schema::Field::new(
+                "vec",
+                arrow_schema::DataType::FixedSizeList(
+                    Arc::new(arrow_schema::Field::new(
+                        "item",
+                        arrow_schema::DataType::Float32,
+                        true,
+                    )),
+                    2,
+                ),
+                false,
+            ),
+        ]));
+        let planner = crate::planner::Planner::new(schema);
+
+        let expr = planner
+            .parse_expr(&format!("{}(s)", crate::planner::IS_VALID_FUNCTION))
+            .unwrap();
+        assert!(
+            matches!(expr, datafusion::logical_expr::Expr::IsNotNull(_)),
+            "{expr}"
+        );
+
+        let expr = planner
+            .parse_expr(&format!("{}(vec)", crate::planner::CAST_LIST_F16_FUNCTION))
+            .unwrap();
+        assert!(
+            matches!(
+                expr,
+                datafusion::logical_expr::Expr::ScalarFunction(ref call)
+                    if call.func.name() == crate::planner::CAST_LIST_F16_FUNCTION
+            ),
+            "{expr}"
+        );
     }
 
     #[test]

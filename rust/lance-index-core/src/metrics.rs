@@ -98,6 +98,8 @@ pub trait MetricsCollector: Send + Sync {
 
     /// Record selected physical segment identities, including cache-served opens.
     fn record_index_segments(&self, _segments: &[String]) {}
+    /// Record a scalar predicate search as it starts, including a cache-served search.
+    fn record_scalar_index_evaluation(&self) {}
     /// Record a coarse stage duration; existing collectors may ignore timings.
     fn record_timing(&self, _stage: IndexTiming, _duration: Duration) {}
 

@@ -1606,6 +1606,20 @@ impl WeakLanceCache {
         self.upgrade()?.capacity_bytes()
     }
 
+    /// Whether the cache is live and can retain entries. A backend with
+    /// unreported capacity is treated as enabled.
+    ///
+    /// ```
+    /// use lance_core::cache::{LanceCache, WeakLanceCache};
+    /// let cache = LanceCache::with_capacity(4096);
+    /// assert!(WeakLanceCache::from(&cache).is_enabled());
+    /// assert!(!WeakLanceCache::from(&LanceCache::no_cache()).is_enabled());
+    /// ```
+    pub fn is_enabled(&self) -> bool {
+        self.upgrade()
+            .is_some_and(|cache| cache.capacity_bytes() != Some(0))
+    }
+
     pub fn try_get_immediate_with_key<K>(&self, cache_key: &K) -> Option<Arc<K::ValueType>>
     where
         K: CacheKey,

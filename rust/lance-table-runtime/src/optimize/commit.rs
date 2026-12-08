@@ -318,14 +318,15 @@ pub(super) async fn commit_fresh_compaction(
     )
     .await;
     if result.is_err() {
+        let cleanup_bases = target_bases.values().cloned().collect::<Vec<_>>();
+        let cleanup_ref = (!cleanup_bases.is_empty()).then_some(cleanup_bases.as_slice());
         if publication.rewrite == CompactionPhaseOutcome::NotPublished {
             // These are the resources used to write the files on the read snapshot.
-            let cleanup_bases = target_bases.values().cloned().collect::<Vec<_>>();
-            cleanup_data_fragments(&store, &base, Some(&cleanup_bases), &rewritten).await;
+            cleanup_data_fragments(&store, &base, cleanup_ref, &rewritten).await;
             created_blob_payloads.delete_all().await;
         }
         if publication.repack == CompactionPhaseOutcome::NotPublished {
-            cleanup_data_fragments(&store, &base, None, &repacked).await;
+            cleanup_data_fragments(&store, &base, cleanup_ref, &repacked).await;
         }
     }
     result
