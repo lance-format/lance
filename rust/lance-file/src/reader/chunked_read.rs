@@ -47,13 +47,24 @@ fn split_chunks(range: &Range<u64>) -> Vec<Range<u64>> {
     chunks
 }
 
+fn validate_range_len(range: &Range<u64>) -> Result<usize> {
+    if range.start > range.end {
+        return Err(Error::invalid_input(format!(
+            "Invalid byte range {range:?}: start is after end"
+        )));
+    }
+    let total = range.end - range.start;
+    if total > isize::MAX as u64 {
+        return Err(Error::invalid_input(format!(
+            "Byte range {range:?} exceeds maximum buffer allocation size ({})",
+            isize::MAX
+        )));
+    }
+    Ok(total as usize)
+}
+
 fn verify_chunk_len(chunk: &Range<u64>, bytes: &Bytes) -> Result<()> {
-    let expected = usize::try_from(chunk.end - chunk.start).map_err(|_| {
-        Error::invalid_input(format!(
-            "Chunk range {}..{} exceeds platform buffer size",
-            chunk.start, chunk.end
-        ))
-    })?;
+    let expected = validate_range_len(chunk)?;
     if bytes.len() != expected {
         return Err(Error::io(format!(
             "Short or mismatched chunk read for range {}..{}: expected {} bytes, got {}",
@@ -78,12 +89,7 @@ pub(super) async fn read_range_chunked_scheduler(
     range: Range<u64>,
     priority: u64,
 ) -> Result<Bytes> {
-    if range.start > range.end {
-        return Err(Error::invalid_input(format!(
-            "Invalid byte range {}..{}: start is after end",
-            range.start, range.end
-        )));
-    }
+    let total_usize = validate_range_len(&range)?;
     let total = range.end - range.start;
     if total == 0 {
         return Ok(Bytes::new());
@@ -95,12 +101,6 @@ pub(super) async fn read_range_chunked_scheduler(
     }
 
     let chunks = split_chunks(&range);
-    let total_usize = usize::try_from(total).map_err(|_| {
-        Error::invalid_input(format!(
-            "Range {}..{} exceeds platform buffer size",
-            range.start, range.end
-        ))
-    })?;
     let parts: Vec<Bytes> = stream::iter(chunks.into_iter().map(|chunk| async move {
         let bytes = scheduler.submit_single(chunk.clone(), priority).await?;
         verify_chunk_len(&chunk, &bytes)?;
@@ -124,12 +124,7 @@ pub(super) async fn read_range_chunked_io(
     range: Range<u64>,
     priority: u64,
 ) -> Result<Bytes> {
-    if range.start > range.end {
-        return Err(Error::invalid_input(format!(
-            "Invalid byte range {}..{}: start is after end",
-            range.start, range.end
-        )));
-    }
+    let total_usize = validate_range_len(&range)?;
     let total = range.end - range.start;
     if total == 0 {
         return Ok(Bytes::new());
@@ -144,12 +139,6 @@ pub(super) async fn read_range_chunked_io(
     }
 
     let chunks = split_chunks(&range);
-    let total_usize = usize::try_from(total).map_err(|_| {
-        Error::invalid_input(format!(
-            "Range {}..{} exceeds platform buffer size",
-            range.start, range.end
-        ))
-    })?;
     let parts: Vec<Bytes> = stream::iter(chunks.into_iter().map(|chunk| {
         let io = io.clone();
         async move {
@@ -201,7 +190,10 @@ mod tests {
 
     impl MockChunkIo {
         fn new(size: usize) -> Self {
-            let buf: Vec<u8> = (0..size).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+            // Non-periodic across 1 MiB chunk boundaries so reordering any chunks fails equality.
+            let buf: Vec<u8> = (0..size)
+                .map(|i| (((i >> 20) ^ (i >> 12) ^ (i * 31 + 7)) & 0xff) as u8)
+                .collect();
             Self {
                 data: Bytes::from(buf),
                 delay: Duration::from_millis(5),
@@ -355,7 +347,10 @@ mod tests {
         let dir = TempStdDir::default();
         let file_path = dir.join("chunked_3mib.bin");
         let size = 3 * 1024 * 1024 + 513;
-        let payload: Vec<u8> = (0..size).map(|i| ((i * 19 + 3) & 0xff) as u8).collect();
+        // Non-periodic across 1 MiB chunk boundaries so reordering any chunks fails equality.
+        let payload: Vec<u8> = (0..size)
+            .map(|i| (((i >> 20) ^ (i >> 12) ^ (i * 19 + 3)) & 0xff) as u8)
+            .collect();
         std::fs::write(&file_path, &payload).unwrap();
 
         let store = Arc::new(ObjectStore::local().with_max_iop_size_for_test(256 * 1024));
@@ -379,5 +374,63 @@ mod tests {
             stats_after.read_iops,
             stats_before.read_iops
         );
+    }
+
+    #[tokio::test]
+    async fn test_chunked_rejects_invalid_and_oversized_ranges_before_io() {
+        let _guard = ENV_LOCK.lock().await;
+        // SAFETY: Serialized via ENV_LOCK in this test module.
+        unsafe {
+            std::env::remove_var("LANCE_PARALLEL_TAIL_READ");
+        }
+
+        let oversized = Range {
+            start: 0u64,
+            end: (isize::MAX as u64) + 1,
+        };
+        let reversed = Range {
+            start: 42u64,
+            end: 41u64,
+        };
+
+        // 1. EncodingsIo path must fail before any submission.
+        let mock = Arc::new(MockChunkIo::new(64));
+        let io: Arc<dyn EncodingsIo> = mock.clone();
+        for range in [reversed.clone(), oversized.clone()] {
+            let err = read_range_chunked_io(&io, range.clone(), 0)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidInput { .. }),
+                "expected InvalidInput for {range:?}, got {err:?}"
+            );
+        }
+        assert_eq!(
+            mock.submissions.load(Ordering::SeqCst),
+            0,
+            "invalid/oversized ranges must be rejected before submitting any I/O"
+        );
+
+        // 2. FileScheduler path must fail before scheduling any IOP.
+        let store = Arc::new(ObjectStore::memory());
+        let path = ObjPath::from("oversized_range_guard");
+        store.put(&path, b"payload").await.unwrap();
+        let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::default_for_testing());
+        let file_sched = scheduler
+            .open_file(&path, &CachedFileSize::new(7))
+            .await
+            .unwrap();
+        let _ = store.io_stats_incremental();
+        for range in [reversed, oversized] {
+            let err = read_range_chunked_scheduler(&file_sched, range.clone(), 0)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidInput { .. }),
+                "expected InvalidInput for {range:?}, got {err:?}"
+            );
+        }
+        assert_eq!(scheduler.stats().iops, 0);
+        assert_eq!(store.io_stats_incremental().read_iops, 0);
     }
 }
