@@ -1997,7 +1997,7 @@ mod tests {
         }
 
         // Open error on a nonexistent fragment ID must propagate cleanly.
-        let bad_addr = ((999u64) << 32) | 0u64;
+        let bad_addr = 999u64 << 32;
         let bad_schema = Arc::new(ArrowSchema::new(vec![Field::new(
             ROW_ADDR,
             DataType::UInt64,
