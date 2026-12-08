@@ -26,7 +26,7 @@ const PARALLEL_CHUNK_SIZE_BYTES: u64 = 1024 * 1024;
 /// `ScanScheduler` may split one logical submission into multiple physical reads.)
 const PARALLEL_CHUNK_MAX_CONCURRENCY: usize = 16;
 
-pub(crate) fn parallel_tail_read_enabled() -> bool {
+pub(super) fn parallel_tail_read_enabled() -> bool {
     match std::env::var("LANCE_PARALLEL_TAIL_READ") {
         Ok(value) => !matches!(
             value.trim(),
@@ -73,7 +73,7 @@ fn verify_chunk_len(chunk: &Range<u64>, bytes: &Bytes) -> Result<()> {
 /// futures and propagates the original error (already-submitted scheduler
 /// requests may still complete in the background, bounded by
 /// `PARALLEL_CHUNK_MAX_CONCURRENCY`).
-pub(crate) async fn read_range_chunked_scheduler(
+pub(super) async fn read_range_chunked_scheduler(
     scheduler: &FileScheduler,
     range: Range<u64>,
     priority: u64,
@@ -119,7 +119,7 @@ pub(crate) async fn read_range_chunked_scheduler(
 
 /// Reads `range` from an `EncodingsIo`, splitting ranges `>= 2 MiB` into
 /// independent bounded `1 MiB` logical submissions when enabled.
-pub(crate) async fn read_range_chunked_io(
+pub(super) async fn read_range_chunked_io(
     io: &Arc<dyn EncodingsIo>,
     range: Range<u64>,
     priority: u64,
@@ -255,6 +255,7 @@ mod tests {
     #[tokio::test]
     async fn test_chunked_io_small_range_and_kill_switch() {
         let _guard = ENV_LOCK.lock().await;
+        // SAFETY: Serialized via ENV_LOCK in this test module.
         unsafe {
             std::env::remove_var("LANCE_PARALLEL_TAIL_READ");
         }
@@ -269,12 +270,14 @@ mod tests {
         assert_eq!(mock.submissions.load(Ordering::SeqCst), 1);
 
         // Kill-switch forces single submission even for >= 2 MiB.
+        // SAFETY: Serialized via ENV_LOCK in this test module.
         unsafe {
             std::env::set_var("LANCE_PARALLEL_TAIL_READ", "0");
         }
         let full = read_range_chunked_io(&io, 0..(3 * 1024 * 1024), 0)
             .await
             .unwrap();
+        // SAFETY: Serialized via ENV_LOCK in this test module.
         unsafe {
             std::env::remove_var("LANCE_PARALLEL_TAIL_READ");
         }
@@ -285,6 +288,7 @@ mod tests {
     #[tokio::test]
     async fn test_chunked_io_bounds_logical_concurrency_at_16() {
         let _guard = ENV_LOCK.lock().await;
+        // SAFETY: Serialized via ENV_LOCK in this test module.
         unsafe {
             std::env::remove_var("LANCE_PARALLEL_TAIL_READ");
         }
@@ -310,6 +314,7 @@ mod tests {
     #[tokio::test]
     async fn test_chunked_io_propagates_error_and_rejects_short_read() {
         let _guard = ENV_LOCK.lock().await;
+        // SAFETY: Serialized via ENV_LOCK in this test module.
         unsafe {
             std::env::remove_var("LANCE_PARALLEL_TAIL_READ");
         }
@@ -343,6 +348,7 @@ mod tests {
     #[tokio::test]
     async fn test_chunked_scheduler_with_small_max_iop_size_physical_split() {
         let _guard = ENV_LOCK.lock().await;
+        // SAFETY: Serialized via ENV_LOCK in this test module.
         unsafe {
             std::env::remove_var("LANCE_PARALLEL_TAIL_READ");
         }
