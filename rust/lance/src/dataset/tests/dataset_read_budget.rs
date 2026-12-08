@@ -1699,7 +1699,7 @@ async fn test_row_stream_repeated_wide_key_chunked_gather_bounds(#[case] unorder
     assert_released(&dataset);
 }
 
-fn total_array_buffer_capacity(data: &arrow_array::ArrayData) -> usize {
+fn total_array_buffer_capacity(data: &arrow::array::ArrayData) -> usize {
     let own: usize = data.buffers().iter().map(|b| b.capacity()).sum();
     let null: usize = data.nulls().map_or(0, |n| n.buffer().capacity());
     let children: usize = data
