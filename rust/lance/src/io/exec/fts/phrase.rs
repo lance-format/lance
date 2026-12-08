@@ -29,7 +29,7 @@ use lance_index::scalar::inverted::query::{
     FtsSearchParams, PhraseQuery, try_collect_query_tokens,
 };
 use lance_index::scalar::inverted::{
-    DocumentGranularity, MemBM25Scorer, build_global_bm25_scorer, fts_schema,
+    DocumentGranularity, FtsIdentityDomain, MemBM25Scorer, build_global_bm25_scorer, fts_schema,
 };
 use tracing::instrument;
 use uuid::Uuid;
@@ -38,10 +38,9 @@ use super::corpus::SharedFtsScorer;
 use super::matches::scored_documents_batch;
 use super::query_tokens::{TokenizedQuery, fmt_tokenized_query, record_tokenized_query};
 use super::segments::{
-    cutoff_may_be_tied, cutoff_tie_unresolved, fts_needs_row_addr_translation,
-    fts_row_addr_to_row_id_for_addrs, fts_segments_are_address_domain,
-    open_fts_segments_with_partitions, search_segments, segments_the_prefilter_may_match,
-    widen_limit_for_tie_rerank,
+    cutoff_may_be_tied, cutoff_tie_unresolved, fts_completes_cutoff_ties,
+    fts_segments_are_address_domain, open_fts_segments_with_partitions, search_segments,
+    segments_the_prefilter_may_match, translate_legacy_row_ids, widen_limit_for_tie_rerank,
 };
 use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
 
@@ -195,7 +194,7 @@ impl PhraseQueryExec {
         prefilter_source: PreFilterSource,
         document_granularity: DocumentGranularity,
     ) -> Self {
-        let schema = fts_schema(document_granularity);
+        let schema = fts_schema(document_granularity, FtsIdentityDomain::RowAddr);
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema.clone()),
             Partitioning::RoundRobinBatch(1),
@@ -251,7 +250,7 @@ impl PhraseQueryExec {
         segments: Vec<IndexMetadata>,
         document_granularity: DocumentGranularity,
     ) -> Self {
-        let schema = fts_schema(document_granularity);
+        let schema = fts_schema(document_granularity, FtsIdentityDomain::RowAddr);
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema.clone()),
             Partitioning::RoundRobinBatch(1),
@@ -321,7 +320,7 @@ impl PhraseQueryExec {
         segment_uuids: Vec<Uuid>,
         document_granularity: DocumentGranularity,
     ) -> Self {
-        let schema = fts_schema(document_granularity);
+        let schema = fts_schema(document_granularity, FtsIdentityDomain::RowAddr);
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema.clone()),
             Partitioning::RoundRobinBatch(1),
@@ -622,6 +621,9 @@ impl ExecutionPlan for PhraseQueryExec {
                     external_mask,
                 },
                 &metrics_set,
+                // The whole FTS path is address domain
+                // (`fts_segments_are_address_domain`), so the masks pushed into the
+                // index's own search are read in that domain.
                 address_domain,
             )
             .await?;
@@ -679,12 +681,13 @@ impl ExecutionPlan for PhraseQueryExec {
             .await;
             let tokens = Arc::new(tokens);
             let params = Arc::new(params);
-            let translating = fts_needs_row_addr_translation(&ds_for_scope, address_domain);
-            // Selection ranks ties by stored row address, so any tie at the
-            // cutoff has to survive translation intact before `_rowid` order is
-            // restored; see `finalize_row_ids_and_scores`.
+            let completing_ties = fts_completes_cutoff_ties(&ds_for_scope, address_domain);
+            // Selection cuts a tie on the posting doc id, which is not the
+            // `_rowaddr` the plan sorts on, so a tie at the cutoff has to
+            // survive the search intact to be re-ranked; see
+            // `fts_completes_cutoff_ties`.
             let requested_limit = params.limit;
-            let params = match widen_limit_for_tie_rerank(requested_limit, translating) {
+            let params = match widen_limit_for_tie_rerank(requested_limit, completing_ties) {
                 widened if widened != requested_limit => {
                     let mut widened_params = params.as_ref().clone();
                     widened_params.limit = widened;
@@ -728,19 +731,12 @@ impl ExecutionPlan for PhraseQueryExec {
                     .await?;
                 }
             }
+            if !address_domain {
+                translate_legacy_row_ids(&ds_for_scope, &mut documents).await?;
+            }
             metrics.baseline_metrics.record_output(documents.len());
-            let row_addr_to_row_id = fts_row_addr_to_row_id_for_addrs(
-                &ds_for_scope,
-                address_domain,
-                documents.iter().map(|document| document.row_id),
-            )
-            .await?;
-            let batch = scored_documents_batch(
-                schema,
-                documents,
-                row_addr_to_row_id.as_deref(),
-                requested_limit,
-            )?;
+            let batch =
+                scored_documents_batch(schema, documents, completing_ties, requested_limit)?;
             Ok::<_, DataFusionError>(batch)
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(

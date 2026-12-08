@@ -31,7 +31,6 @@ use crate::io::exec::utils::{
     PreFilterMasks, build_prefilter_in_domain, build_prefilter_restricted_to_fragments_in_domain,
 };
 use lance_index::prefilter::PreFilter;
-use lance_index::scalar::ScalarIndex;
 use lance_index::scalar::inverted::document_tokenizer::LanceTokenizer;
 use lance_index::scalar::inverted::query::{
     CombinedFieldsQuery, FtsSearchParams, Tokens, try_collect_query_tokens,
@@ -46,9 +45,9 @@ use tracing::instrument;
 use super::corpus::SharedFtsScorer;
 use super::query_tokens::{TokenizedQuery, fmt_tokenized_query, record_tokenized_query};
 use super::segments::{
-    combined_columns_the_prefilter_may_match, cutoff_tie_unresolved, finalize_row_ids_and_scores,
-    fts_needs_row_addr_translation, fts_row_addr_to_row_id_for_addrs,
-    fts_segments_are_address_domain, open_fts_segments, widen_limit_for_tie_rerank,
+    combined_columns_the_prefilter_may_match, cutoff_tie_unresolved, finalize_row_addrs_and_scores,
+    fts_completes_cutoff_ties, fts_segments_are_address_domain, open_fts_segments,
+    widen_limit_for_tie_rerank,
 };
 use super::selection::{FtsIndexMetrics, FtsSegmentSelection, validate_index_name};
 
@@ -383,8 +382,8 @@ pub(super) struct CombinedFieldsScan {
 /// participate in full tokenizer validation through bounded concurrent cached
 /// parameter loads (`load_segment_params`).
 ///
-/// `stale_rows` is empty, or one entry per target column in query column order.
-/// See [`CombinedFieldColumn::stale_rows`].
+/// `stale_rows` is empty, or one entry per target column in query column order,
+/// by row address. See [`CombinedFieldColumn::stale_rows`].
 pub(super) async fn open_combined_fields_scan(
     dataset: &Dataset,
     query: &CombinedFieldsQuery,
@@ -489,30 +488,15 @@ pub(super) async fn open_combined_fields_scan(
             }
         }
 
-        // `stale_rows` is built by the scanner in row-id domain (the
-        // convention every prefilter source and external mask follows), but
-        // it is checked here against this column's own index directly --
-        // `bm25_row_stats_for_terms` compares it to the index's stored
-        // identifiers, physical addresses for the address-domain index every
-        // fresh build now produces (see `INVERTED_ROW_ADDR_DOMAIN_VERSION`).
-        //
-        // Translate only where the two domains can actually differ, matching
-        // `row_id_mask_to_row_addr_domain`: without stable row ids a row id is
-        // already that address, and translating anyway would reject a
-        // legitimate whole-fragment entry as a mislabelled mask. The domain is
-        // this column's own, which is what its stats are compared against; a
-        // query whose columns disagree is rejected below, where their segments
-        // are resolved together.
-        let column_is_address_domain = dataset.manifest.uses_stable_row_ids()
-            && indices
-                .first()
-                .is_some_and(|index| index.results_are_row_addresses());
-        let column_stale_rows = match stale_rows.get(slot).filter(|rows| !rows.is_empty()) {
-            Some(rows) if column_is_address_domain => Some(Arc::new(
-                crate::io::exec::utils::translate_treemap_to_row_addr_domain(dataset, rows).await?,
-            )),
-            other => other.cloned(),
-        };
+        // The scanner builds `stale_rows` by row address, which is what
+        // `bm25_row_stats_for_terms` compares them to: it looks each one up in
+        // this column's own `docs` to subtract its pre-overlay statistics. The
+        // flat sibling allows the same set through an address-domain stats mask,
+        // so each stale row counts exactly once and neither side translates.
+        let column_stale_rows = stale_rows
+            .get(slot)
+            .filter(|rows| !rows.is_empty())
+            .cloned();
         columns.push(CombinedFieldColumn {
             column: column.to_string(),
             weight,
@@ -665,7 +649,7 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
             // rejects two columns' indexes that disagree on the domain: their
             // postings are merged on the stored identifier alone.
             let address_domain = fts_segments_are_address_domain(&ds_for_scope, &all_segments)?;
-            let translating = fts_needs_row_addr_translation(&ds_for_scope, address_domain);
+            let completing_ties = fts_completes_cutoff_ties(&ds_for_scope, address_domain);
 
             if preset_base_scorer.is_some()
                 && covered_fragments
@@ -689,6 +673,9 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
                         covered,
                         masks,
                         &exec_metrics,
+                        // The whole FTS path is address domain
+                        // (`fts_segments_are_address_domain`), so the masks pushed
+                        // into the index's own search are read in that domain.
                         address_domain,
                     )
                     .await?
@@ -753,9 +740,10 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
                 &metrics,
             )
             .await;
-            // Hold a tie group at the cutoff whole so it can be ordered by
-            // row id after translation; see `finalize_row_ids_and_scores`.
-            let search_params = match widen_limit_for_tie_rerank(params.limit, translating) {
+            // Hold a tie group at the cutoff whole so the survivors can be
+            // ordered on the `_rowaddr` the plan sorts by; see
+            // `fts_completes_cutoff_ties`.
+            let search_params = match widen_limit_for_tie_rerank(params.limit, completing_ties) {
                 widened if widened != params.limit => {
                     let mut widened_params = params.clone();
                     widened_params.limit = widened;
@@ -793,18 +781,8 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
                 } else {
                     (doc_ids, scores)
                 };
-            let row_addr_to_row_id = fts_row_addr_to_row_id_for_addrs(
-                &ds_for_scope,
-                address_domain,
-                doc_ids.iter().copied(),
-            )
-            .await?;
-            let (doc_ids, scores) = finalize_row_ids_and_scores(
-                doc_ids,
-                scores,
-                row_addr_to_row_id.as_deref(),
-                params.limit,
-            );
+            let (doc_ids, scores) =
+                finalize_row_addrs_and_scores(doc_ids, scores, completing_ties, params.limit);
             metrics.baseline_metrics.record_output(doc_ids.len());
 
             let batch = RecordBatch::try_new(

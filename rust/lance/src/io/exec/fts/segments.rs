@@ -26,13 +26,9 @@ use uuid::Uuid;
 use super::matches::PreparedMatch;
 use super::selection::FtsIndexMetrics;
 use crate::Dataset;
-use crate::dataset::rowids::live_row_addr_to_row_id_lookup;
 use crate::index::prefilter::prefilter_may_match_segment;
 use crate::index::scalar::open_inverted_index_partitions;
 use crate::index::segment_coverage::{SegmentCoverage, SegmentRowDomain};
-
-/// The translation from a stored physical row address to its row id.
-pub(super) type RowAddrToRowId = dyn Fn(u64) -> Option<u64> + Send + Sync;
 
 /// Whether `segments`' own stored identifiers are physical row addresses, for
 /// code that must pick between an address-domain and a row-id-domain
@@ -70,7 +66,11 @@ pub(super) fn fts_segments_are_address_domain(
     if !dataset.manifest.uses_stable_row_ids() {
         return Ok(true);
     }
-    shared_segment_domain(segments)
+    let address_domain = shared_segment_domain(segments)?;
+    if !address_domain && let Some(first) = segments.first() {
+        warn_legacy_row_id_segments(first);
+    }
+    Ok(address_domain)
 }
 
 /// The one domain every segment in `segments` agrees on, or an error naming
@@ -115,6 +115,99 @@ fn shared_segment_domain(segments: &[IndexMetadata]) -> Result<bool> {
         )));
     }
     Ok(first_is_row_addrs)
+}
+
+/// Warn once per process: a workload reading a legacy index reads it on every
+/// query, and the operator only needs telling once.
+fn warn_legacy_row_id_segments(segment: &IndexMetadata) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    log::warn!(
+        "Full-text index '{}' ({}, index_version {}) stores row ids, which predates \
+         INVERTED_ROW_ADDR_DOMAIN_VERSION. Querying it on a dataset with stable row IDs costs a \
+         row-id lookup per hit; support will be removed in a future release. Rebuild it with \
+         create_index(..., replace: true).",
+        segment.name,
+        segment.uuid,
+        segment.index_version,
+    );
+}
+
+/// Convert a legacy segment's hits from the row ids it stores into the row
+/// addresses the rest of the plan ranks, pages and fetches on.
+///
+/// Only reachable when [`fts_segments_are_address_domain`] answered `false`:
+/// an index written before `INVERTED_ROW_ADDR_DOMAIN_VERSION`, on a dataset
+/// with stable row ids. Everything inside the index still reads and prefilters
+/// in that segment's own domain -- this converts only the result, once the
+/// search has already cut to its limit, so the cost is one lookup per
+/// *surviving* candidate rather than per match.
+///
+/// A row id with no live address was deleted after the segment was written;
+/// its hit is dropped, as the prefilter would have dropped it had the index
+/// known about the deletion.
+pub(super) async fn translate_legacy_row_ids(
+    dataset: &Dataset,
+    documents: &mut Vec<ScoredDoc>,
+) -> Result<()> {
+    if documents.is_empty() {
+        return Ok(());
+    }
+    let row_id_index = legacy_row_id_index(dataset).await?;
+    let mut translated = Vec::with_capacity(documents.len());
+    for document in documents.drain(..) {
+        if let Some(address) = row_id_index.get(document.row_id)? {
+            translated.push(ScoredDoc {
+                row_id: u64::from(address),
+                ..document
+            });
+        }
+    }
+    *documents = translated;
+    Ok(())
+}
+
+/// [`translate_legacy_row_ids`] for the `(identity, score)` pair the compound
+/// and cross-field searches return instead of [`ScoredDoc`]s. The two vectors
+/// stay aligned, and a hit whose row id no longer resolves is dropped from
+/// both.
+pub(super) async fn translate_legacy_row_ids_and_scores(
+    dataset: &Dataset,
+    row_ids: Vec<u64>,
+    scores: Vec<f32>,
+) -> Result<(Vec<u64>, Vec<f32>)> {
+    if row_ids.is_empty() {
+        return Ok((row_ids, scores));
+    }
+    let row_id_index = legacy_row_id_index(dataset).await?;
+    let mut translated_ids = Vec::with_capacity(row_ids.len());
+    let mut translated_scores = Vec::with_capacity(scores.len());
+    for (row_id, score) in row_ids.into_iter().zip(scores) {
+        if let Some(address) = row_id_index.get(row_id)? {
+            translated_ids.push(u64::from(address));
+            translated_scores.push(score);
+        }
+    }
+    Ok((translated_ids, translated_scores))
+}
+
+/// The dataset's row id index, which a legacy FTS index needs to place its
+/// hits. A dataset with stable row ids always has one; the error is for a
+/// manifest that somehow lost it, where answering would mean inventing
+/// addresses.
+async fn legacy_row_id_index(dataset: &Dataset) -> Result<Arc<lance_table::rowids::RowIdIndex>> {
+    crate::dataset::rowids::get_row_id_index(dataset)
+        .await?
+        .ok_or_else(|| {
+            Error::invalid_input(
+                "an FTS index that stores row ids needs the dataset's row id index to answer a \
+                 query, and this dataset has none; rebuild the index with \
+                 create_index(..., replace: true)"
+                    .to_string(),
+            )
+        })
 }
 
 /// Open one FTS segment as an [`InvertedIndex`].
@@ -215,53 +308,6 @@ pub(super) async fn open_fts_segments_with_partitions(
     .await
 }
 
-/// Build the row-address-to-row-id translation this query's final output
-/// needs, for a query whose segments resolved to `address_domain` via
-/// [`fts_segments_are_address_domain`]. Taking the resolved domain rather
-/// than re-deriving one from a representative index keeps the translation of
-/// the results and the domain the postings and masks were read in from
-/// drifting apart -- on a multi-column query they are not the same index.
-///
-/// `None` (a no-op) when the two coincide: no stable row ids, or a
-/// row-id-domain segment. The latter is a transient state right after a
-/// dataset turns stable row ids on, before its existing segments are next
-/// rebuilt or merged -- that does not happen eagerly, so a query can still
-/// land here with a row-id-domain segment under stable row ids, and the
-/// segment's own values are already row ids needing no translation.
-///
-/// Unlike MinHash's per-segment lookup (`live_row_addr_to_row_id_lookup`
-/// scoped to one segment's own fragments), FTS merges per-segment top-k hits
-/// into one global ranking before this can run, so it must already cover
-/// every fragment any segment of the index could answer from; this uses the
-/// dataset's whole current fragment set rather than tracking each query's
-/// narrower per-segment union.
-/// Whether FTS results in `address_domain` must be translated from physical
-/// row addresses to stable row IDs before returning.
-pub(super) fn fts_needs_row_addr_translation(dataset: &Dataset, address_domain: bool) -> bool {
-    dataset.manifest.uses_stable_row_ids() && address_domain
-}
-
-/// Build the `row_addr -> row_id` lookup table lazily for ONLY the fragments
-/// present in `row_addrs`, avoiding loading every fragment's `row_id_sequence`
-/// and `deletion_vector` on every bounded FTS query.
-pub(super) async fn fts_row_addr_to_row_id_for_addrs(
-    dataset: &Dataset,
-    address_domain: bool,
-    row_addrs: impl IntoIterator<Item = u64>,
-) -> Result<Option<Arc<RowAddrToRowId>>> {
-    if !fts_needs_row_addr_translation(dataset, address_domain) {
-        return Ok(None);
-    }
-    let mut fragment_ids: Vec<u32> = row_addrs
-        .into_iter()
-        .map(|addr| lance_core::utils::address::RowAddress::from(addr).fragment_id())
-        .collect();
-    fragment_ids.sort_unstable();
-    fragment_ids.dedup();
-    let lookup = live_row_addr_to_row_id_lookup(dataset, fragment_ids).await?;
-    Ok(Some(Arc::new(lookup)))
-}
-
 /// Extra candidates to retain past a query's own `limit` so that a tie
 /// straddling the top-k cutoff survives long enough to be re-ranked on row id.
 ///
@@ -271,11 +317,14 @@ pub(super) async fn fts_row_addr_to_row_id_for_addrs(
 pub(super) const FTS_TIE_RERANK_BUDGET: usize = 128;
 
 /// The limit a search should actually run with, given the one the query asked
-/// for. Widened only when results will be translated afterward, so a query
-/// that needs no translation pays nothing.
-pub(super) fn widen_limit_for_tie_rerank(limit: Option<usize>, translating: bool) -> Option<usize> {
+/// for. Widened only for a query that re-ranks its survivors afterwards (see
+/// [`fts_completes_cutoff_ties`]), so a query that does not pays nothing.
+pub(super) fn widen_limit_for_tie_rerank(
+    limit: Option<usize>,
+    completing_ties: bool,
+) -> Option<usize> {
     match limit {
-        Some(limit) if translating => Some(limit.saturating_add(FTS_TIE_RERANK_BUDGET)),
+        Some(limit) if completing_ties => Some(limit.saturating_add(FTS_TIE_RERANK_BUDGET)),
         other => other,
     }
 }
@@ -353,67 +402,70 @@ pub(super) fn exhaustive_limit(dataset: &Dataset) -> usize {
     total.max(1)
 }
 
-/// Translate a final `(row_ids, scores)` pair out of the index's stored domain
-/// and put it back into the order a caller sees, dropping unresolvable rows
-/// and keeping the two vectors aligned.
+/// Whether a query's results are re-ranked onto the plan's sort key before
+/// `limit` is applied, and its search widened so a tie group at the cutoff
+/// survives to be re-ranked.
 ///
-/// Selection ranks by `(score DESC, stored identifier ASC)` and cannot do
-/// otherwise: `combined_maxscore` discovers candidates in ascending stored-id
-/// order (`.min()` over the cursor heads), and its pruning is only sound
-/// because a candidate that ties the threshold arrives after -- and so loses
-/// to -- every incumbent. Once that stored identifier is a row address, the
-/// order selection imposes among tied scores is physical, while the plan above
-/// sorts by `(score DESC, _rowid ASC)`. Paging through a tie would then skip
-/// and repeat rows, because each page's selection keeps the lowest *address*
-/// while the sort reorders by *row id*.
+/// Every FTS node now emits the row address its postings store, and the plan
+/// above sorts on `(score DESC, _rowaddr ASC)`. Selection does not cut on that
+/// key: a partition keeps the lowest *posting doc id* of a tie, and doc id
+/// order equals address order only while a partition's addresses ascend with
+/// its doc ids -- which a fragment-reuse remap, a parallel build or a
+/// consolidation all break (see `AddressDocIdLookup::build`, which tests
+/// exactly that and falls back to a sorted view). So a bounded search's result
+/// is not in general a prefix of the order the plan emits in, and a tie
+/// straddling the cutoff can be cut on a key the sort disagrees with.
 ///
-/// Re-ranking the survivors here settles it: with [`FTS_TIE_RERANK_BUDGET`]
-/// extra candidates retained (see [`widen_limit_for_tie_rerank`]), a tie group
-/// at the cutoff is held whole, translated, and ordered by row id before
-/// `limit` is applied -- so the rows that survive are the ones the plan's own
-/// ordering would have picked. Translating earlier, inside selection, is not
-/// an option: it would key the heap on row ids while candidates still arrive
-/// in address order, breaking the invariant the pruning rests on.
-pub(super) fn finalize_row_ids_and_scores(
-    row_ids: Vec<u64>,
+/// This is the same mismatch a dataset without stable row ids has always had,
+/// and it is not what this gate is about. The gate preserves the *status quo*:
+/// datasets with stable row ids pay for exact tie completion today, because
+/// their results used to be translated into the row-id domain and re-ranked
+/// there, and they keep paying for it -- re-ranked on the address now, which
+/// is the key the plan actually sorts on, so the two finally agree. Datasets
+/// without stable row ids never paid for it and still do not. Extending it to
+/// them would widen every bounded search by
+/// [`FTS_TIE_RERANK_BUDGET`] candidates and belongs in its own change.
+pub(super) fn fts_completes_cutoff_ties(dataset: &Dataset, address_domain: bool) -> bool {
+    dataset.manifest.uses_stable_row_ids() && address_domain
+}
+
+/// Put a final `(row_addrs, scores)` pair into the order the plan above emits
+/// in -- `(score DESC, _rowaddr ASC)` -- and apply `limit` to it.
+///
+/// `rerank` is [`fts_completes_cutoff_ties`]' answer for the query. When it is
+/// false the search ran at the caller's own limit and nothing was held back,
+/// so there is no tie group to settle and the result is returned untouched.
+///
+/// When it is true the search ran [`FTS_TIE_RERANK_BUDGET`] candidates wide
+/// (see [`widen_limit_for_tie_rerank`]), which holds a tie group at the cutoff
+/// whole; ordering those survivors by address and then truncating picks the
+/// rows the plan's own sort would have picked, so paging through the tie
+/// neither skips nor repeats.
+///
+/// Re-ranking inside selection is not an option and never was: the heap's
+/// pruning is only sound because a candidate that ties the threshold arrives
+/// after -- and so loses to -- every incumbent, which is a statement about the
+/// order candidates are *discovered* in, not the order they are emitted in.
+pub(super) fn finalize_row_addrs_and_scores(
+    row_addrs: Vec<u64>,
     scores: Vec<f32>,
-    row_addr_to_row_id: Option<&RowAddrToRowId>,
+    rerank: bool,
     limit: Option<usize>,
 ) -> (Vec<u64>, Vec<f32>) {
-    if row_addr_to_row_id.is_none() {
-        // Stored identifiers are already row ids, so selection ordered by the
-        // same key the plan sorts on and the limit was never widened.
-        return (row_ids, scores);
+    if !rerank {
+        return (row_addrs, scores);
     }
-    let (row_ids, scores) = translate_row_ids_and_scores(row_ids, scores, row_addr_to_row_id);
-    let mut ranked = row_ids.into_iter().zip(scores).collect::<Vec<_>>();
-    ranked.sort_by(|(left_row, left_score), (right_row, right_score)| {
+    let mut ranked = row_addrs.into_iter().zip(scores).collect::<Vec<_>>();
+    ranked.sort_by(|(left_addr, left_score), (right_addr, right_score)| {
         right_score
             .partial_cmp(left_score)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| left_row.cmp(right_row))
+            .then_with(|| left_addr.cmp(right_addr))
     });
     if let Some(limit) = limit {
         ranked.truncate(limit);
     }
     ranked.into_iter().unzip()
-}
-
-/// Translate and drop unresolvable rows from a final `(row_ids, scores)`
-/// result pair, keeping the two aligned. A `None` translator is a no-op.
-pub(super) fn translate_row_ids_and_scores(
-    row_ids: Vec<u64>,
-    scores: Vec<f32>,
-    row_addr_to_row_id: Option<&RowAddrToRowId>,
-) -> (Vec<u64>, Vec<f32>) {
-    let Some(translate) = row_addr_to_row_id else {
-        return (row_ids, scores);
-    };
-    row_ids
-        .into_iter()
-        .zip(scores)
-        .filter_map(|(row_id, score)| translate(row_id).map(|row_id| (row_id, score)))
-        .unzip()
 }
 
 /// Open all committed FTS segments without resolving live-row coverage.
