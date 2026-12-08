@@ -150,6 +150,52 @@ pub(in crate::index) fn constrained_vector_batch_bytes() -> Option<usize> {
     constrained_vector_batch_bytes_for_limit(lance_core::memory::cgroup_memory_limit_bytes())
 }
 
+#[cfg(any(test, target_os = "linux"))]
+fn parse_meminfo_total_bytes(meminfo: &str) -> Option<u64> {
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let mut parts = rest.split_whitespace();
+            return match (parts.next(), parts.next()) {
+                (Some(num), Some("kB")) => num.parse::<u64>().ok()?.checked_mul(1024),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+fn host_memory_total_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        parse_meminfo_total_bytes(&std::fs::read_to_string("/proc/meminfo").ok()?)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+pub(in crate::index) fn effective_memory_limit_bytes_from(
+    cgroup_limit: Option<u64>,
+    host_total: Option<u64>,
+) -> Option<u64> {
+    match (cgroup_limit, host_total) {
+        (Some(cg), Some(host)) => Some(cg.min(host)),
+        (Some(cg), None) => Some(cg),
+        (None, Some(host)) => Some(host),
+        (None, None) => None,
+    }
+}
+
+/// Tightest finite memory ceiling for this process: the cgroup limit when set,
+/// bounded by (or falling back to) Linux host `MemTotal` when uncapped.
+pub(in crate::index) fn effective_memory_limit_bytes() -> Option<u64> {
+    effective_memory_limit_bytes_from(
+        lance_core::memory::cgroup_memory_limit_bytes(),
+        host_memory_total_bytes(),
+    )
+}
+
 pub(super) fn constrained_split_sample_bytes_for_limit(memory_limit: Option<u64>) -> Option<usize> {
     let batch_bytes = constrained_vector_batch_bytes_for_limit(memory_limit)?;
     let limit = memory_limit?;
@@ -235,6 +281,8 @@ const PARTITION_BUILD_ENTRIES_PER_WORKER: usize = 2;
 struct FreshPartitionBuildLimits {
     window_bytes: usize,
     decoded_budget_bytes: usize,
+    /// Optional explicit worker concurrency override (`None` uses compute CPUs).
+    concurrency: Option<usize>,
 }
 
 impl Default for FreshPartitionBuildLimits {
@@ -242,6 +290,23 @@ impl Default for FreshPartitionBuildLimits {
         Self {
             window_bytes: DEFAULT_PARTITION_WINDOW_BYTES,
             decoded_budget_bytes: PARTITION_BUILD_BUDGET_BYTES,
+            concurrency: None,
+        }
+    }
+}
+
+impl FreshPartitionBuildLimits {
+    fn for_memory_limit(memory_limit: Option<u64>) -> Self {
+        match lance_core::memory::constrained_cgroup_limit_bytes(memory_limit) {
+            Some(limit) => Self {
+                window_bytes: (limit / 32).clamp(1024 * 1024, DEFAULT_PARTITION_WINDOW_BYTES as u64)
+                    as usize,
+                decoded_budget_bytes: (limit / 16)
+                    .clamp(2 * 1024 * 1024, PARTITION_BUILD_BUDGET_BYTES as u64)
+                    as usize,
+                concurrency: Some(1),
+            },
+            None => Self::default(),
         }
     }
 }
@@ -1247,7 +1312,10 @@ fn build_fresh_partitions_windowed(
     build_partition: BuildPartitionFn,
     limits: FreshPartitionBuildLimits,
 ) -> Result<BuildStream> {
-    let concurrency = get_num_compute_intensive_cpus().max(1);
+    let concurrency = limits
+        .concurrency
+        .unwrap_or_else(get_num_compute_intensive_cpus)
+        .max(1);
     let max_entries = concurrency.saturating_mul(PARTITION_BUILD_ENTRIES_PER_WORKER);
     let cpu_permits = Arc::new(Semaphore::new(concurrency));
     let jobs = stream::try_unfold(0usize, move |next_partition_id| {
@@ -1924,6 +1992,8 @@ async fn shuffle_transformed(
             .map_err(|err| Error::internal(format!("split shuffle read task failed: {err}")))?
         });
         (data.boxed(), 1)
+    } else if constrained_vector_batch_bytes().is_some() {
+        (data, 1)
     } else {
         (data, get_num_compute_intensive_cpus())
     };
@@ -2909,6 +2979,7 @@ mod tests {
             FreshPartitionBuildLimits {
                 window_bytes: 2,
                 decoded_budget_bytes: 4,
+                concurrency: None,
             },
         )
         .unwrap();
@@ -2966,6 +3037,7 @@ mod tests {
                 FreshPartitionBuildLimits {
                     window_bytes: 1,
                     decoded_budget_bytes: num_partitions,
+                    concurrency: None,
                 },
             )
             .unwrap();
@@ -5197,5 +5269,177 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_effective_memory_limit_and_fresh_partition_limits() {
+        assert_eq!(
+            parse_meminfo_total_bytes("MemTotal:       65536000 kB\nMemFree: 1000 kB\n"),
+            Some(65_536_000 * 1024)
+        );
+        assert_eq!(parse_meminfo_total_bytes("MemFree: 1000 kB\n"), None);
+        assert_eq!(
+            effective_memory_limit_bytes_from(Some(512), Some(1024)),
+            Some(512)
+        );
+        assert_eq!(
+            effective_memory_limit_bytes_from(Some(2048), Some(1024)),
+            Some(1024)
+        );
+        assert_eq!(
+            effective_memory_limit_bytes_from(None, Some(1024)),
+            Some(1024)
+        );
+        assert_eq!(effective_memory_limit_bytes_from(None, None), None);
+
+        // Constrained (< 2 GiB) scales window/budget and pins concurrency to 1.
+        let lim_384 = FreshPartitionBuildLimits::for_memory_limit(Some(384 * 1024 * 1024));
+        assert_eq!(lim_384.window_bytes, 12 * 1024 * 1024);
+        assert_eq!(lim_384.decoded_budget_bytes, 24 * 1024 * 1024);
+        assert_eq!(lim_384.concurrency, Some(1));
+
+        // Exact 2 GiB and uncapped keep defaults.
+        let lim_2g = FreshPartitionBuildLimits::for_memory_limit(Some(2 * 1024 * 1024 * 1024));
+        assert_eq!(lim_2g.window_bytes, DEFAULT_PARTITION_WINDOW_BYTES);
+        assert_eq!(lim_2g.decoded_budget_bytes, PARTITION_BUILD_BUDGET_BYTES);
+        assert_eq!(lim_2g.concurrency, None);
+    }
+
+    #[tokio::test]
+    async fn fresh_partition_build_concurrency_one_oversized_and_error_recovery() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        struct FaultyOversizedReader {
+            batches: Vec<RecordBatch>,
+            fail_once: Arc<AtomicBool>,
+        }
+
+        #[async_trait::async_trait]
+        impl ShuffleReader for FaultyOversizedReader {
+            async fn read_partition(
+                &self,
+                partition_id: usize,
+            ) -> Result<Option<Box<dyn RecordBatchStream + Unpin + 'static>>> {
+                let batch = self.batches[partition_id].clone();
+                Ok(Some(Box::new(RecordBatchStreamAdapter::new(
+                    batch.schema(),
+                    stream::iter([Ok(batch)]),
+                ))))
+            }
+
+            fn plan_partition_window(
+                &self,
+                start_partition_id: usize,
+                max_decoded_bytes: usize,
+            ) -> Result<lance_index::vector::v3::shuffler::ShufflePartitionWindowPlan> {
+                // Partition 0+1 fit in window 1 (2 bytes); partition 2 is an oversized
+                // singleton exceeding decoded_budget_bytes; partition 3 is window 3.
+                let (end, est) = match start_partition_id {
+                    0 => (2.min(self.batches.len()), max_decoded_bytes.min(2)),
+                    2 => (3, max_decoded_bytes * 4),
+                    p => (p + 1, 1),
+                };
+                Ok(
+                    lance_index::vector::v3::shuffler::ShufflePartitionWindowPlan {
+                        partition_range: start_partition_id..end,
+                        estimated_decoded_bytes: est,
+                    },
+                )
+            }
+
+            async fn read_partition_window(
+                &self,
+                start_partition_id: usize,
+                max_decoded_bytes: usize,
+            ) -> Result<lance_index::vector::v3::shuffler::ShufflePartitionWindow> {
+                if start_partition_id == 2 && self.fail_once.swap(false, Ordering::SeqCst) {
+                    return Err(Error::io("injected transient read failure".to_string()));
+                }
+                let plan = self.plan_partition_window(start_partition_id, max_decoded_bytes)?;
+                let mut partitions = Vec::new();
+                for pid in plan.partition_range.clone() {
+                    partitions.push(lance_index::vector::v3::shuffler::ShufflePartition {
+                        partition_id: pid,
+                        data: self.read_partition(pid).await?,
+                    });
+                }
+                Ok(lance_index::vector::v3::shuffler::ShufflePartitionWindow {
+                    partition_range: plan.partition_range,
+                    partitions,
+                    materialized_decoded_bytes: Some(plan.estimated_decoded_bytes),
+                })
+            }
+
+            fn partition_size(&self, partition_id: usize) -> Result<usize> {
+                Ok(self.batches[partition_id].num_rows())
+            }
+
+            fn total_loss(&self) -> Option<f64> {
+                Some(0.0)
+            }
+        }
+
+        let num_partitions = 4;
+        let fail_once = Arc::new(AtomicBool::new(true));
+        let reader = Arc::new(FaultyOversizedReader {
+            batches: (0..num_partitions).map(flat_partition_batch).collect(),
+            fail_once: fail_once.clone(),
+        });
+        let limits = FreshPartitionBuildLimits {
+            window_bytes: 2,
+            decoded_budget_bytes: 2,
+            concurrency: Some(1),
+        };
+        let make_builder = || {
+            pipeline::build_partition_fn::<FlatIndex, FlatQuantizer>(
+                DistanceType::L2,
+                FlatQuantizer::new(2, DistanceType::L2),
+                (),
+                "vector".to_string(),
+                None,
+                None,
+            )
+        };
+
+        // First attempt hits injected read error on the oversized singleton window without hanging.
+        let mut first_stream =
+            build_fresh_partitions_windowed(reader.clone(), num_partitions, make_builder(), limits)
+                .unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(res) = first_stream.try_next().await? {
+                let _ = res;
+            }
+            Ok::<_, Error>(())
+        })
+        .await
+        .expect("erroring concurrency=1 stream must not deadlock")
+        .unwrap_err();
+        assert!(err.to_string().contains("injected transient read failure"));
+        drop(first_stream);
+
+        // Retry completes all windows (including the oversized singleton) and preserves every row id.
+        let mut retry_stream =
+            build_fresh_partitions_windowed(reader, num_partitions, make_builder(), limits)
+                .unwrap();
+        let row_ids = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut ordered = OrderedPartitionResults::new(num_partitions);
+            let mut seen_row_ids = Vec::new();
+            while let Some(result) = retry_stream.try_next().await.unwrap() {
+                ordered.push(result.value.partition_id, result).unwrap();
+                while let Some((_pid, result)) = ordered.pop_next() {
+                    let built = result.value.built.unwrap();
+                    for batch in built.storage_batches.unwrap() {
+                        let col = batch[ROW_ID].as_primitive::<UInt64Type>();
+                        seen_row_ids.extend(col.values().iter().copied());
+                    }
+                }
+            }
+            ordered.finish().unwrap();
+            seen_row_ids
+        })
+        .await
+        .expect("concurrency=1 windowed merge with oversized singleton must not deadlock");
+        assert_eq!(row_ids, vec![0, 1, 2, 3]);
     }
 }
