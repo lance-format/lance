@@ -232,7 +232,8 @@ impl OrderedIndexScanExec {
     }
 
     /// Like [`Self::try_new_with_segments`], with an optional orthogonal key-order
-    /// resume bound (`resume_after`) passed through [`OrderedScalarIndex::search_ordered_from`].
+    /// resume bound (`resume_after`) passed through
+    /// [`lance_index::scalar::OrderedScalarIndex::search_ordered_from`].
     pub async fn try_new_with_segments_from(
         dataset: Arc<Dataset>,
         segments: Vec<IndexMetadata>,

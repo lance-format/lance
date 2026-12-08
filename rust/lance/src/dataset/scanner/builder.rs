@@ -140,7 +140,7 @@ impl Scanner {
 
     /// Configure snapshot-bound cursor pagination for this scan.
     ///
-    /// Mutually exclusive with [`Self::limit`] and [`Self::offset`]. Execute the
+    /// Mutually exclusive with [`Self::limit`] (including offsets). Execute the
     /// scan with [`Self::try_into_stream_with_metadata`] to observe
     /// [`QueryMetadata::next_page_token`](super::QueryMetadata::next_page_token)
     /// at successful end-of-stream.

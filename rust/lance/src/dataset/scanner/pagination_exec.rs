@@ -1756,6 +1756,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::Dataset;
     use crate::dataset::scanner::{HitRelation, MetadataAccessError, TotalHits};
     use crate::dataset::{WriteMode, WriteParams};
     use crate::index::DatasetIndexExt;
@@ -2259,9 +2260,15 @@ mod tests {
         let uri = dir.path().join("btree_ds").to_string_lossy().to_string();
         let ds_mut = write_multi_fragment_dataset(&uri, false).await;
         let mut ds = Arc::try_unwrap(ds_mut).unwrap();
-        ds.optimize_indices(&OptimizeOptions::append())
-            .await
-            .unwrap();
+        ds.create_index(
+            &["ts"],
+            IndexType::BTree,
+            Some("ts_btree".to_owned()),
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
         // Append another fragment and build a second B-tree segment to exercise multi-segment merge.
         let schema = Arc::new(Schema::from(ds.schema()));
         let extra = RecordBatch::try_new(
@@ -2319,7 +2326,8 @@ mod tests {
             .unwrap();
         let expected_ids = extract_i32_col(&oracle_batches, "id");
 
-        // Page with page_size = 1 (worst-case equal-key tie boundary across segments & NULLs).
+        // Page with page_size = 1 (worst-case equal-key tie boundary across segments & NULLs),
+        // requiring OrderedIndexScanExec + EqualKeyTieSortExec (no silent sort fallback).
         let (paged, _) = collect_all_pages(
             &ds,
             1,
@@ -2327,7 +2335,8 @@ mod tests {
                 s.project(&["id", "ts"])
                     .unwrap()
                     .order_by(Some(vec![ordering.clone()]))
-                    .unwrap();
+                    .unwrap()
+                    .ordered_index(OrderedIndexMode::Required);
             },
             None,
             None,
