@@ -12,10 +12,24 @@ use crate::scalar::inverted::builder::ScoredDoc;
 
 use super::doc_source::DocCandidate;
 
-/// Top-k heap entry: (scored doc, doc length, posting doc id, frequency slot).
+/// Top-k heap entry: (scored doc, posting doc id, doc length, frequency slot).
 /// The (term, freq) pairs live outside the heap so heap churn moves a compact
 /// tuple instead of a `Vec`.
-type TopKHeap = BinaryHeap<Reverse<(ScoredDoc, u32, u64, u32)>>;
+///
+/// The cut's key is the whole order a partition's consumer ranks on: score
+/// first, then the lower posting doc id. `ScoredDoc` compares the score alone,
+/// so the posting doc id sits next in the tuple and carries the tie -- and it
+/// is stored *reversed*, so the derived lexicographic order ranks a higher doc
+/// id lower. The heap's smallest element is then the lowest score with the
+/// highest doc id, which is exactly the candidate a full heap should evict.
+/// Lucene's `HitQueue.lessThan` breaks its own ties the same way round.
+///
+/// Get that direction wrong and a full heap evicts the *best* member of a tie
+/// rather than the worst: with `limit = 2` and arrivals `(5, doc 0)`,
+/// `(5, doc 1)`, `(9, doc 2)`, popping the lowest doc id leaves `{(5, 1),
+/// (9, 2)}` when `{(5, 0), (9, 2)}` is the top two. Doc lengths and slots never
+/// decide anything here, because a doc id is unique within a partition.
+type TopKHeap = BinaryHeap<Reverse<(ScoredDoc, Reverse<u64>, u32, u32)>>;
 
 /// Reusable (term, freq) storage for live heap candidates. Replacing the k-th
 /// result reuses its slot and retained `Vec` capacity, so memory stays bounded
@@ -112,6 +126,12 @@ impl TopKCollector {
             };
             // Preserve the existing collector semantics for non-finite custom
             // scorer output: only a strictly greater raw f32 replaces k-th.
+            //
+            // Rejecting a candidate that *ties* k-th is also what the cut's key
+            // asks for, not merely a cheap approximation of it: a partition
+            // discovers candidates in ascending doc id order, so a tie arriving
+            // now has a higher doc id than every incumbent and loses to all of
+            // them under `(score DESC, doc id ASC)`.
             if doc.score.0.partial_cmp(&kth_score) != Some(std::cmp::Ordering::Greater) {
                 return Ok(false);
             }
@@ -126,8 +146,12 @@ impl TopKCollector {
             self.frequency_slots.push(pairs)?
         };
 
-        self.heap
-            .push(Reverse((doc, doc_length, posting_doc_id, frequency_slot)));
+        self.heap.push(Reverse((
+            doc,
+            Reverse(posting_doc_id),
+            doc_length,
+            frequency_slot,
+        )));
         Ok(true)
     }
 
@@ -160,7 +184,7 @@ impl TopKCollector {
         } = self;
         heap.into_iter()
             .map(
-                |Reverse((doc, doc_length, posting_doc_id, frequency_slot))| {
+                |Reverse((doc, Reverse(posting_doc_id), doc_length, frequency_slot))| {
                     Ok(DocCandidate {
                         document: to_candidate(doc.row_id),
                         posting_doc_id,

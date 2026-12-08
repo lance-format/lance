@@ -1459,6 +1459,10 @@ impl ScalarIndex for BitmapIndex {
     fn derive_index_params(&self) -> Result<ScalarIndexParams> {
         Ok(ScalarIndexParams::for_builtin(BuiltinIndexType::Bitmap))
     }
+
+    fn training_data_type(&self) -> Option<DataType> {
+        Some(self.value_type.clone())
+    }
 }
 
 /// Buffers serialized (key, bitmap) pairs and flushes them as record batches
@@ -1469,10 +1473,6 @@ pub(crate) struct BitmapBatchWriter {
     serialized: Vec<Vec<u8>>,
     bytes: usize,
     num_bitmaps: usize,
-    /// Flush threshold override. Exists only so tests can drive the multi-batch
-    /// path without writing 32 MiB; release builds read the constant directly
-    /// via [`Self::max_buffered_bytes`].
-    #[cfg(test)]
     max_buffered_bytes: usize,
     /// Record batches handed to `file` so far, so tests can assert the writer
     /// actually flushed rather than buffering everything.
@@ -1491,7 +1491,6 @@ impl BitmapBatchWriter {
             serialized: Vec::new(),
             bytes: 0,
             num_bitmaps: 0,
-            #[cfg(test)]
             max_buffered_bytes: MAX_BUFFERED_BYTES,
             #[cfg(test)]
             batches_written: 0,
@@ -1499,21 +1498,9 @@ impl BitmapBatchWriter {
         }
     }
 
-    #[cfg(test)]
-    fn with_max_buffered_bytes(mut self, bytes: usize) -> Self {
-        self.max_buffered_bytes = bytes;
+    pub(super) fn with_max_buffered_bytes(mut self, bytes: usize) -> Self {
+        self.max_buffered_bytes = bytes.min(MAX_BUFFERED_BYTES);
         self
-    }
-
-    fn max_buffered_bytes(&self) -> usize {
-        #[cfg(test)]
-        {
-            self.max_buffered_bytes
-        }
-        #[cfg(not(test))]
-        {
-            MAX_BUFFERED_BYTES
-        }
     }
 
     #[cfg(test)]
@@ -1557,7 +1544,7 @@ impl BitmapBatchWriter {
         // budget would otherwise ignore -- ~22% low for small postings.
         let size = buf.len() + key.size() + std::mem::size_of::<Vec<u8>>();
 
-        if self.bytes + size > self.max_buffered_bytes() {
+        if self.bytes + size > self.max_buffered_bytes {
             self.flush().await?;
         }
 

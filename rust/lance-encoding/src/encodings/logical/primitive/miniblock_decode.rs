@@ -1615,23 +1615,28 @@ impl MiniBlockDecoder {
             .dictionary
             .as_ref()
             .map_or(0, |values| values.data_size());
-        if matches!(value_layout, RepeatedValueLayout::RetainedDictionary) {
-            // Enclosing nullable List/Struct layers each allocate an Arrow
-            // bitmap. Field composition counts their logical bits; reserve
-            // allocation rounding here using the loaded structural metadata.
-            // The first layer is the key validity, accounted for by the field.
-            for _ in self
-                .def_meaning
-                .iter()
-                .skip(1)
-                .filter(|layer| !layer.is_all_valid())
-            {
-                estimate.bytes = estimate.bytes.checked_add(64).ok_or_else(|| {
-                    Error::not_supported(
-                        "Repeated dictionary ancestor bitmap padding overflowed u64",
-                    )
-                })?;
-            }
+        // Field composition counts logical validity bits. Each nullable layer
+        // can also retain Arrow's 64-byte bitmap allocation rounding, including
+        // FSL and ancestors outside a field decoder's own schema subtree.
+        // Retained dictionaries already account for key validity in the field.
+        let skip_leaf = usize::from(matches!(
+            value_layout,
+            RepeatedValueLayout::RetainedDictionary
+        ));
+        for _ in self
+            .def_meaning
+            .iter()
+            .skip(skip_leaf)
+            .filter(|layer| !layer.is_all_valid())
+        {
+            estimate.bytes = estimate.bytes.checked_add(64).ok_or_else(|| {
+                Error::not_supported("Repeated validity bitmap padding overflowed u64")
+            })?;
+        }
+        if matches!(value_layout, RepeatedValueLayout::Plain(Some(1))) {
+            estimate.bytes = estimate.bytes.checked_add(64).ok_or_else(|| {
+                Error::not_supported("Repeated Boolean bitmap padding overflowed u64")
+            })?;
         }
         // Scheduling already used the repetition index to locate these chunks.
         // Count whole boundary chunks, including continuations with no row starts.
@@ -3204,6 +3209,7 @@ mod tests {
         #[case] is_unsupported: bool,
         #[values(false, true)] has_dictionary: bool,
         #[values(false, true)] has_continuations: bool,
+        #[values(false, true)] is_nullable: bool,
     ) {
         #[derive(Debug)]
         struct MetadataOnly;
@@ -3244,11 +3250,19 @@ mod tests {
             rep_decompressor: Some(Arc::new(MetadataOnly)),
             def_decompressor: None,
             value_decompressor: Arc::new(MetadataOnly),
-            def_meaning: Arc::from([
-                DefinitionInterpretation::AllValidItem,
-                DefinitionInterpretation::EmptyableList,
-                DefinitionInterpretation::AllValidList,
-            ]),
+            def_meaning: if is_nullable {
+                Arc::from([
+                    DefinitionInterpretation::NullableItem,
+                    DefinitionInterpretation::NullableAndEmptyableList,
+                    DefinitionInterpretation::NullableList,
+                ])
+            } else {
+                Arc::from([
+                    DefinitionInterpretation::AllValidItem,
+                    DefinitionInterpretation::EmptyableList,
+                    DefinitionInterpretation::AllValidList,
+                ])
+            },
             loaded_chunks: (0..num_chunks)
                 .map(|chunk_idx| LoadedChunk {
                     byte_range: 0..chunk.len() as u64,
@@ -3304,7 +3318,10 @@ mod tests {
             };
             assert_eq!(
                 estimate.bytes,
-                dictionary_bytes + per_chunk * num_chunks as u64
+                dictionary_bytes
+                    + per_chunk * num_chunks as u64
+                    + u64::from(is_nullable) * 3 * 64
+                    + u64::from(bits_per_value == Some(1)) * 64
             );
         }
         assert_eq!(
@@ -3319,7 +3336,9 @@ mod tests {
             // and retain the dictionary once even across continuation chunks.
             assert_eq!(
                 retained.bytes,
-                dictionary_bytes + (64 * 8 + chunk.len() as u64) * num_chunks as u64
+                dictionary_bytes
+                    + (64 * 8 + chunk.len() as u64) * num_chunks as u64
+                    + u64::from(is_nullable) * 2 * 64
             );
             assert_eq!(
                 decoder.decoded_repeated_dictionary_bytes(1).unwrap(),

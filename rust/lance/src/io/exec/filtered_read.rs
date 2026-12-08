@@ -7,6 +7,8 @@ mod row_stream;
 
 use budgeted::SharedUnits;
 use opened_fragment::{FragmentOpener, OpenedFragmentRead};
+#[cfg(test)]
+pub(crate) use row_stream::GatherProbe;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
@@ -98,7 +100,7 @@ use read_schemas::FragmentReadSchemas;
 use super::FragmentIdColumn;
 use super::column_width::{self, MeasuredWidths};
 use super::read_budget::{
-    self, ReadUnit, ScanBudget, UnitAdmission, UnitReservation, UnitSplitter,
+    self, GateProbe, ReadUnit, ScanBudget, UnitAdmission, UnitReservation, UnitSplitter,
 };
 use super::scalar_index::ScalarIndexExec;
 use super::utils::{
@@ -2045,6 +2047,8 @@ pub struct FilteredReadOptions {
     pub(crate) selected_page_rows: Option<usize>,
     #[cfg(test)]
     decode_probe: Option<Arc<row_stream::DecodeProbe>>,
+    #[cfg(test)]
+    gather_probe: Option<Arc<row_stream::GatherProbe>>,
     /// The range of rows to read before applying the filter.
     pub scan_range_before_filter: Option<Range<u64>>,
     /// The range of rows to read after applying the filter.
@@ -2150,6 +2154,8 @@ impl FilteredReadOptions {
             selected_page_rows: None,
             #[cfg(test)]
             decode_probe: None,
+            #[cfg(test)]
+            gather_probe: None,
             scan_range_before_filter: None,
             scan_range_after_filter: None,
             with_deleted_rows: false,
@@ -3924,53 +3930,6 @@ impl RowStreamRead {
             Some(copies) => attached.with_reservation(Arc::new(copies)),
             None => attached,
         })
-    }
-
-    async fn execute_batch(
-        self: Arc<Self>,
-        batch: RecordBatch,
-        batch_index: u32,
-        admission: crate::dataset::blob::BlobMaterializationAdmission,
-        decode_parallelism: usize,
-    ) -> DataFusionResult<Vec<MaterializedBlobBatch>> {
-        if batch.num_rows() == 0 {
-            return Ok(vec![MaterializedBlobBatch::unreserved(
-                RecordBatch::new_empty(self.output_schema.clone()),
-            )]);
-        }
-        let (internal_plan, options) = self.plan_batch(self.key_array(&batch, "input")?).await?;
-        let read = self.planned_read(internal_plan, options, batch_index)?;
-        let read_batches = read.collect_all(decode_parallelism).await?;
-        let read_data = MaterializedBlobBatch::concat(&read.output_schema, read_batches)?;
-        let attached = self.attach_columns(batch, read_data)?;
-        let batch_size_bytes = self
-            .source
-            .read_options
-            .file_reader_options
-            .as_ref()
-            .and_then(|o| o.batch_size_bytes);
-        let result = if let Some(output_schema) = &self.source.materialization_output_schema {
-            let (batch, reservations) = attached.into_parts();
-            reservations.into_iter().fold(
-                crate::dataset::blob::materialize_blob_v2_binary_batch_with_admission(
-                    &self.dataset,
-                    output_schema,
-                    batch,
-                    &self.materialization_context,
-                    admission,
-                )
-                .await?,
-                MaterializedBlobBatch::with_reservation,
-            )
-        } else {
-            drop(admission);
-            attached
-        };
-        if let Some(budget) = batch_size_bytes {
-            Ok(result.split_by_bytes((budget * 2) as usize)?)
-        } else {
-            Ok(vec![result])
-        }
     }
 }
 
