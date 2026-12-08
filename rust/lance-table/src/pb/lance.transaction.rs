@@ -1121,9 +1121,9 @@ impl ::prost::Name for TrimFragReuse {
 /// Drops the entire schema, schema metadata, all fragments, and all indices,
 /// including the fragment reuse history;
 /// preserves table config, table metadata, and base paths (change those via
-/// ConfigUpdate / AddBase in the same operation). Its write footprint spans the
-/// whole schema, all fragments, and all indices, so it conflicts with any
-/// concurrent change to them (DROP TABLE-style exclusivity).
+/// ConfigUpdate / AddBase in the same operation). A concurrent change that
+/// landed before it is overwritten; one that read before it and lands after
+/// it conflicts.
 ///
 /// Actions before it in the same operation are allowed; it discards their
 /// changes to the schema, fragments, and indices. A committed reference after
