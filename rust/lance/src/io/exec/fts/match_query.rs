@@ -3,6 +3,7 @@
 
 //! Single-field Match execution node.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use crate::index::IndexEntry;
@@ -40,8 +41,9 @@ use super::query_tokens::{
 };
 use super::segments::{
     cutoff_may_be_tied, cutoff_tie_unresolved, fts_needs_row_addr_translation,
-    fts_row_addr_to_row_id_for_addrs, fts_segments_are_address_domain, open_fts_segments,
-    search_prepared_segments, segments_the_prefilter_may_match, widen_limit_for_tie_rerank,
+    fts_row_addr_to_row_id_for_addrs, fts_segments_are_address_domain,
+    open_fts_segments_with_partitions, search_prepared_segments, segments_the_prefilter_may_match,
+    widen_limit_for_tie_rerank,
 };
 use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
 
@@ -78,6 +80,9 @@ use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
 /// }.with_external_mask(exec.external_mask().cloned());
 /// if let Some(index_name) = exec.index_name() {
 ///     rebuilt = rebuilt.with_index_name(index_name)?;
+/// }
+/// if let Some(scopes) = exec.segment_partition_scopes() {
+///     rebuilt = rebuilt.with_segment_partition_scopes(scopes.clone())?;
 /// }
 /// if let Some(mask) = exec.overlay_block() {
 ///     rebuilt = rebuilt.with_overlay_block(mask.clone());
@@ -171,6 +176,27 @@ impl MatchQueryExec {
     /// Preserve it when reconstructing this node; see [`Self`].
     pub fn index_name(&self) -> Option<&str> {
         self.segment_selection.index_name()
+    }
+
+    /// Restrict execution of specific selected segments to explicit physical
+    /// postings-partition IDs.
+    ///
+    /// Segments omitted from `scopes` are searched whole. Passing an empty map
+    /// clears any partition scope. Requires an explicit segment selection
+    /// (`new_with_segments*` or `new_with_segment_uuids*`). Duplicate partition
+    /// IDs are deduplicated and sorted ascending.
+    pub fn with_segment_partition_scopes(
+        mut self,
+        scopes: BTreeMap<Uuid, Vec<u64>>,
+    ) -> DataFusionResult<Self> {
+        self.segment_selection = self.segment_selection.with_partition_scopes(scopes)?;
+        Ok(self)
+    }
+
+    /// Explicit per-segment postings-partition scopes, or `None` when every
+    /// selected segment is searched whole.
+    pub fn segment_partition_scopes(&self) -> Option<&BTreeMap<Uuid, Vec<u64>>> {
+        self.segment_selection.partition_scopes()
     }
 
     /// Merge the fuzzy fields from `query` into `params` so that the stored
@@ -692,8 +718,14 @@ impl ExecutionPlan for MatchQueryExec {
             };
             let address_domain = fts_segments_are_address_domain(&ds, &segments)?;
             let ds_for_scope = ds.clone();
-            let indices =
-                open_fts_segments(&ds, &column, &segments, &metrics.index_metrics).await?;
+            let indices = open_fts_segments_with_partitions(
+                &ds,
+                &column,
+                &segments,
+                segment_selection.partition_scopes(),
+                &metrics.index_metrics,
+            )
+            .await?;
 
             let mut pre_filter = build_prefilter_in_domain(
                 context.clone(),
@@ -831,7 +863,7 @@ impl ExecutionPlan for MatchQueryExec {
             if cutoff_may_be_tied(documents.len(), requested_limit, prepared.params.limit) {
                 let mut scores = documents
                     .iter()
-                    .map(|document| document.score.0)
+                    .map(|document| document.score.0 * query.boost)
                     .collect::<Vec<_>>();
                 scores.sort_unstable_by(|left, right| right.total_cmp(left));
                 if cutoff_tie_unresolved(&scores, requested_limit, prepared.params.limit) {

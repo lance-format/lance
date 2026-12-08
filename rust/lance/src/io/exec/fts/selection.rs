@@ -3,7 +3,7 @@
 
 //! Exact FTS segment selection and execution metrics.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::index::IndexEntry;
@@ -34,6 +34,7 @@ pub const FTS_SEGMENT_BIND_DURATION_METRIC: &str = "fts_segment_bind_duration";
 pub(super) struct FtsSegmentSelection {
     mode: FtsSegmentSelectionMode,
     index_name: Option<String>,
+    partition_scopes: Option<BTreeMap<Uuid, Vec<u64>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +49,7 @@ impl FtsSegmentSelection {
         Self {
             mode: FtsSegmentSelectionMode::AllCommitted,
             index_name: None,
+            partition_scopes: None,
         }
     }
 
@@ -55,6 +57,7 @@ impl FtsSegmentSelection {
         Self {
             mode: FtsSegmentSelectionMode::ExactResolved(segments),
             index_name: None,
+            partition_scopes: None,
         }
     }
 
@@ -74,7 +77,46 @@ impl FtsSegmentSelection {
         Self {
             mode: FtsSegmentSelectionMode::ExactUuids(Arc::from(uuids)),
             index_name: None,
+            partition_scopes: None,
         }
+    }
+
+    pub(super) fn with_partition_scopes(
+        mut self,
+        scopes: BTreeMap<Uuid, Vec<u64>>,
+    ) -> DataFusionResult<Self> {
+        if scopes.is_empty() {
+            self.partition_scopes = None;
+            return Ok(self);
+        }
+        let Some(selected_uuids) = self.explicit_segment_uuids() else {
+            return Err(DataFusionError::Plan(
+                "FTS segment_partition_scopes requires an explicit segment selection".to_string(),
+            ));
+        };
+        let selected_set: HashSet<Uuid> = selected_uuids.into_iter().collect();
+        let mut normalized = BTreeMap::new();
+        for (uuid, mut ids) in scopes {
+            if !selected_set.contains(&uuid) {
+                return Err(DataFusionError::Plan(format!(
+                    "FTS segment_partition_scopes references unselected segment {uuid}"
+                )));
+            }
+            if ids.is_empty() {
+                return Err(DataFusionError::Plan(format!(
+                    "FTS segment_partition_scopes for segment {uuid} must not be empty"
+                )));
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            normalized.insert(uuid, ids);
+        }
+        self.partition_scopes = Some(normalized);
+        Ok(self)
+    }
+
+    pub(super) fn partition_scopes(&self) -> Option<&BTreeMap<Uuid, Vec<u64>>> {
+        self.partition_scopes.as_ref()
     }
 
     pub(super) fn preset_segments(&self) -> Option<&[IndexEntry]> {
@@ -93,6 +135,12 @@ impl FtsSegmentSelection {
         dataset: &Dataset,
         resolved: &[IndexEntry],
     ) -> DataFusionResult<bool> {
+        // Any intra-segment partition scope narrows the search to a subset of
+        // physical postings partitions, so local vocabulary/scorer expansion
+        // cannot represent the full committed corpus.
+        if self.partition_scopes.is_some() {
+            return Ok(false);
+        }
         if self.searches_all_committed() {
             return Ok(true);
         }
@@ -147,86 +195,19 @@ impl FtsSegmentSelection {
                     format!("No Inverted index found for column {}", column,),
                 )
             }),
-            FtsSegmentSelectionMode::ExactResolved(segments) => Ok(segments.clone()),
+            FtsSegmentSelectionMode::ExactResolved(segments) => {
+                if self.partition_scopes.is_some() {
+                    let uuids: Vec<Uuid> = segments
+                        .iter()
+                        .map(|segment| segment.metadata.uuid)
+                        .collect();
+                    resolve_exact_uuids(dataset, column, &uuids, segment_bind_duration).await
+                } else {
+                    Ok(segments.clone())
+                }
+            }
             FtsSegmentSelectionMode::ExactUuids(uuids) => {
-                let _timer = segment_bind_duration.timer();
-                let dataset_version = dataset.version_id();
-                if uuids.is_empty() {
-                    return Err(DataFusionError::Execution(format!(
-                        "Exact FTS segment selection for column {} at dataset version {} \
-                         requires at least one segment UUID",
-                        column, dataset_version
-                    )));
-                }
-
-                let field = resolve_fts_field(dataset.schema(), column, DocumentGranularity::Row)?;
-                let requested = uuids.iter().copied().collect::<HashSet<_>>();
-                let committed_segments = dataset.load_indices().await?;
-                let mut segments_by_uuid = HashMap::with_capacity(uuids.len());
-                for segment in committed_segments
-                    .iter()
-                    .filter(|segment| requested.contains(&segment.metadata.uuid))
-                {
-                    let uuid = segment.metadata.uuid;
-                    if segments_by_uuid.insert(uuid, segment).is_some() {
-                        return Err(DataFusionError::Execution(format!(
-                            "FTS metadata for column {} at dataset version {} contains duplicate \
-                             segment UUID {}",
-                            column, dataset_version, uuid
-                        )));
-                    }
-                }
-
-                let mut resolved: Vec<IndexEntry> = Vec::with_capacity(uuids.len());
-                for uuid in uuids.iter() {
-                    let segment = segments_by_uuid.get(uuid).ok_or_else(|| {
-                        DataFusionError::Execution(format!(
-                            "Requested FTS segment UUID {} for column {} is not committed in \
-                             dataset version {}",
-                            uuid, column, dataset_version
-                        ))
-                    })?;
-                    let details =
-                        fetch_index_details(dataset, &field.canonical_path, &segment.metadata)
-                            .await?;
-                    if !is_inverted_details_type(&details.type_url) {
-                        return Err(DataFusionError::Execution(format!(
-                            "Requested FTS segment UUID {uuid} from index {} for column {column} \
-                             at dataset version {dataset_version} is not an Inverted index \
-                             (details type {})",
-                            segment.metadata.name, details.type_url
-                        )));
-                    }
-                    let inputs = input_field_ids(&segment.metadata)?;
-                    if inputs.as_ref() != [field.final_field_id] {
-                        return Err(DataFusionError::Execution(format!(
-                            "Requested FTS segment UUID {uuid} from index {} at dataset version \
-                             {dataset_version} does not index column {column} (field {}); \
-                             indexed input fields are {inputs:?}",
-                            segment.metadata.name, field.final_field_id
-                        )));
-                    }
-                    if let Some(first) = resolved.first() {
-                        if segment.metadata.name != first.metadata.name {
-                            return Err(DataFusionError::Execution(format!(
-                                "Exact FTS segments for column {column} at dataset version \
-                                 {dataset_version} must belong to a single logical index; \
-                                 segment {} belongs to {} but segment {uuid} belongs to {}",
-                                first.metadata.uuid, first.metadata.name, segment.metadata.name
-                            )));
-                        }
-                        if !segment.metadata.declares_same_fields(&first.metadata) {
-                            return Err(DataFusionError::Execution(format!(
-                                "FTS index {} for column {column} at dataset version \
-                                 {dataset_version} has inconsistent fields across segments \
-                                 {} and {uuid}",
-                                segment.metadata.name, first.metadata.uuid
-                            )));
-                        }
-                    }
-                    resolved.push((*segment).clone());
-                }
-                Ok(Arc::from(resolved))
+                resolve_exact_uuids(dataset, column, uuids, segment_bind_duration).await
             }
         }?;
         if let Some(index_name) = self.index_name() {
@@ -242,6 +223,98 @@ impl FtsSegmentSelection {
         }
         Ok(segments)
     }
+}
+
+async fn resolve_exact_uuids(
+    dataset: &Dataset,
+    column: &str,
+    uuids: &[Uuid],
+    segment_bind_duration: &Time,
+) -> DataFusionResult<Arc<[IndexEntry]>> {
+    let _timer = segment_bind_duration.timer();
+    let dataset_version = dataset.version_id();
+    if uuids.is_empty() {
+        return Err(DataFusionError::Execution(format!(
+            "Exact FTS segment selection for column {} at dataset version {} \
+             requires at least one segment UUID",
+            column, dataset_version
+        )));
+    }
+
+    let field = resolve_fts_field(dataset.schema(), column, DocumentGranularity::Row)?;
+    let requested = uuids.iter().copied().collect::<HashSet<_>>();
+    if requested.len() != uuids.len() {
+        return Err(DataFusionError::Execution(format!(
+            "Exact FTS segment selection for column {} at dataset version {} \
+             contains duplicate segment UUIDs",
+            column, dataset_version
+        )));
+    }
+    let committed_segments = dataset.load_indices().await?;
+    let mut segments_by_uuid = HashMap::with_capacity(uuids.len());
+    for segment in committed_segments
+        .iter()
+        .filter(|segment| requested.contains(&segment.metadata.uuid))
+    {
+        let uuid = segment.metadata.uuid;
+        if segments_by_uuid.insert(uuid, segment).is_some() {
+            return Err(DataFusionError::Execution(format!(
+                "FTS metadata for column {} at dataset version {} contains duplicate \
+                 segment UUID {}",
+                column, dataset_version, uuid
+            )));
+        }
+    }
+
+    let mut resolved: Vec<IndexEntry> = Vec::with_capacity(uuids.len());
+    for uuid in uuids.iter() {
+        let segment = segments_by_uuid.get(uuid).ok_or_else(|| {
+            DataFusionError::Execution(format!(
+                "Requested FTS segment UUID {} for column {} is not committed in \
+                 dataset version {}",
+                uuid, column, dataset_version
+            ))
+        })?;
+        let details =
+            fetch_index_details(dataset, &field.canonical_path, &segment.metadata).await?;
+        if !is_inverted_details_type(&details.type_url) {
+            return Err(DataFusionError::Execution(format!(
+                "Requested FTS segment UUID {uuid} from index {} for column {column} \
+                 at dataset version {dataset_version} is not an Inverted index \
+                 (details type {})",
+                segment.metadata.name, details.type_url
+            )));
+        }
+        let inputs = input_field_ids(&segment.metadata)?;
+        if inputs.as_ref() != [field.final_field_id] {
+            return Err(DataFusionError::Execution(format!(
+                "Requested FTS segment UUID {uuid} from index {} at dataset version \
+                 {dataset_version} does not index column {column} (field {}); \
+                 indexed input fields are {inputs:?}",
+                segment.metadata.name, field.final_field_id
+            )));
+        }
+        if let Some(first) = resolved.first() {
+            if segment.metadata.name != first.metadata.name {
+                return Err(DataFusionError::Execution(format!(
+                    "Exact FTS segments for column {column} at dataset version \
+                     {dataset_version} must belong to a single logical index; \
+                     segment {} belongs to {} but segment {uuid} belongs to {}",
+                    first.metadata.uuid, first.metadata.name, segment.metadata.name
+                )));
+            }
+            if !segment.metadata.declares_same_fields(&first.metadata) {
+                return Err(DataFusionError::Execution(format!(
+                    "FTS index {} for column {column} at dataset version \
+                     {dataset_version} has inconsistent fields across segments \
+                     {} and {uuid}",
+                    segment.metadata.name, first.metadata.uuid
+                )));
+            }
+        }
+        resolved.push((*segment).clone());
+    }
+    Ok(Arc::from(resolved))
 }
 
 /// Validate the explicit name without imposing snapshot membership on supplied metadata.

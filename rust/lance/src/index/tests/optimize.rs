@@ -1258,6 +1258,19 @@ async fn fm_optimize_under_tagged_history_preserves_usable_coverage() {
         )
         .into_reader_rows(RowCount::from(2), BatchCount::from(1));
     dataset.append(appended, None).await.unwrap();
+
+    let bounded = OptimizeOptions::default().max_rows_per_task(Some(2));
+    let plan = crate::index::optimize::plan_optimize_indices(&dataset, &bounded)
+        .await
+        .unwrap();
+    assert!(plan.tasks.is_empty() && plan.merges.is_empty());
+    let error = dataset
+        .optimize_indices(&bounded.index_names(vec!["text_idx".into()]))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+    assert!(error.to_string().contains("as a split build"), "{error}");
+
     dataset
         .optimize_indices(&OptimizeOptions::default())
         .await

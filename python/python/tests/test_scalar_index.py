@@ -4042,6 +4042,55 @@ def test_json_index():
     )
 
 
+@pytest.mark.parametrize(
+    "target,defer_index_remap",
+    [
+        ("bitmap", False),
+        ("ngram", False),
+        ("ngram", True),
+    ],
+)
+def test_optimize_json_index_after_append(target, defer_index_remap):
+    if target == "bitmap":
+        old, new = 7, 7
+        predicate = "json_get_int(doc, 'x') = 7"
+    else:
+        old, new = "old needle", "new needle"
+        predicate = "contains(json_get_string(doc, 'x'), 'needle')"
+
+    def rows(ids, value):
+        return pa.table(
+            {
+                "id": ids,
+                "doc": pa.array([json.dumps({"x": value})] * len(ids), type=pa.json_()),
+            }
+        )
+
+    old_ids = [0, 1] if defer_index_remap else [0]
+    ds = lance.write_dataset(rows(old_ids, old), "memory://", max_rows_per_file=1)
+    ds.create_scalar_index(
+        "doc",
+        IndexConfig("json", {"target_index_type": target, "path": "x"}),
+        name="json_idx",
+    )
+    if defer_index_remap:
+        metrics = ds.optimize.compact_files(
+            target_rows_per_fragment=2, defer_index_remap=True
+        )
+        assert metrics.fragments_removed == 2
+
+    new_id = len(old_ids)
+    ds.insert(rows([new_id], new))
+    assert ds.stats.index_stats("json_idx")["num_unindexed_rows"] == 1
+
+    ds.optimize.optimize_indices()
+
+    assert ds.stats.index_stats("json_idx")["num_unindexed_rows"] == 0
+    scan = ds.scanner(columns=["id"], filter=predicate)
+    assert "ScalarIndexQuery" in scan.explain_plan()
+    assert sorted(scan.to_table()["id"].to_pylist()) == [*old_ids, new_id]
+
+
 def test_json_index_non_exact_floats():
     # A JSON-path btree index is trained on the value extracted from the JSON
     # column, not on the raw column itself, so the index build must sort by
@@ -6784,6 +6833,75 @@ def test_scan_statistics_callback(tmp_path):
         assert isinstance(value, int)
 
 
+@pytest.mark.parametrize("data_storage_version", ["stable", "legacy"])
+def test_scan_counts_scalar_index_evaluations_apart_from_loads(
+    tmp_path: Path, data_storage_version: str
+):
+    def rows(start):
+        values = range(start, start + 100)
+        return pa.table({"a": values, "b": [value % 10 for value in values]})
+
+    dataset = lance.write_dataset(
+        rows(0), tmp_path, data_storage_version=data_storage_version
+    )
+    dataset.create_scalar_index("a", "BTREE")
+    dataset.create_scalar_index("b", "BTREE")
+    dataset = lance.write_dataset(rows(100), tmp_path, mode="append")
+    indexed, unindexed = dataset.get_fragments()
+    # Legacy files take index results through another plan node.
+    is_legacy = data_storage_version == "legacy"
+
+    def evaluations_and_loads(filter, fragment, expected):
+        summaries = []
+        scanner = dataset.scanner(
+            filter=filter, fragments=[fragment], scan_stats_callback=summaries.append
+        )
+        assert ("MaterializeIndex" in scanner.explain_plan()) == is_legacy
+        assert scanner.to_table()["a"].to_pylist() == expected
+        stats = summaries[0]
+        evaluations = stats.all_counts.get("scalar_index_evaluations", 0)
+        return evaluations, stats.indices_loaded
+
+    assert evaluations_and_loads("a = 7", indexed, [7]) == (1, 1)
+    # Served from the index cache: nothing is loaded, but the search counts.
+    assert evaluations_and_loads("a = 7", indexed, [7]) == (1, 0)
+    # Each predicate the filter searches counts.
+    assert evaluations_and_loads("a = 7 AND b = 7", indexed, [7]) == (2, 1)
+    assert evaluations_and_loads("a = 7 AND b = 7", indexed, [7]) == (2, 0)
+    # The OR searches one index twice; the AND stops at a predicate matching no row.
+    assert evaluations_and_loads("a = 7 OR a = 8", indexed, [7, 8]) == (2, 0)
+    assert evaluations_and_loads("a = 1000 AND b = 7", indexed, []) == (1, 0)
+    # No index segment covers the appended fragment; only the legacy node searches.
+    evaluations = 1 if is_legacy else 0
+    assert evaluations_and_loads("a = 107", unindexed, [107]) == (evaluations, 0)
+
+
+def test_scan_counts_a_shared_scalar_prefilter_once(tmp_path: Path):
+    text = ["hello world"] * 16
+    table = pa.table({"a": range(16), "title": text, "body": text})
+    dataset = lance.write_dataset(table, tmp_path)
+    dataset.create_scalar_index("a", "BTREE")
+    dataset.create_scalar_index("title", "INVERTED")
+    dataset.create_scalar_index("body", "INVERTED")
+
+    def evaluations_and_loads():
+        summaries = []
+        scanner = dataset.scanner(
+            filter="a = 1",
+            prefilter=True,
+            full_text_query=MultiMatchQuery("hello", ["title", "body"]),
+            scan_stats_callback=summaries.append,
+        )
+        assert scanner.explain_plan().count("SharedPrefilter") == 2
+        assert scanner.to_table()["a"].to_pylist() == [1]
+        stats = summaries[0]
+        return stats.all_counts["scalar_index_evaluations"], stats.indices_loaded
+
+    # One search and one load for the shared prefilter, plus a load per field.
+    assert evaluations_and_loads() == (1, 3)
+    assert evaluations_and_loads() == (1, 0)
+
+
 def test_nested_field_btree_index(tmp_path):
     """Test BTREE index creation and querying on nested fields"""
     # Create a dataset with nested structure
@@ -7704,12 +7822,27 @@ def test_ordered_index_required_without_limit(ts_index_dataset):
 
 
 def test_ordered_index_required_reads_the_index(ts_index_dataset):
-    scanner = ts_index_dataset.scanner(
-        order_by=["ts"], limit=10, ordered_index="required"
-    )
-    plan = scanner.explain_plan(verbose=True)
-    assert "OrderedIndexScan: index=ts_idx" in plan and "declined" not in plan, plan
-    assert scanner.to_table()["ts"].to_pylist() == list(range(10))
+    def read(**options):
+        summaries = []
+        scanner = ts_index_dataset.scanner(
+            order_by=["ts"],
+            limit=10,
+            ordered_index="required",
+            scan_stats_callback=summaries.append,
+            **options,
+        )
+        plan = scanner.explain_plan(verbose=True)
+        assert "OrderedIndexScan: index=ts_idx" in plan, plan
+        assert "declined" not in plan, plan
+        ts = scanner.to_table()["ts"].to_pylist()
+        stats = summaries[0]
+        evaluations = stats.all_counts.get("scalar_index_evaluations", 0)
+        return ts, evaluations, stats.indices_loaded
+
+    # A read in key order alone searches no predicate.
+    assert read() == (list(range(10)), 0, 0)
+    # The filter is one search of the index, which the plan already opened.
+    assert read(filter="ts >= 7") == (list(range(7, 17)), 1, 0)
 
 
 @pytest.mark.parametrize("second_size", [64, 16_384], ids=["equal", "different"])

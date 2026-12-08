@@ -4,7 +4,7 @@
 //! Compound-query execution nodes and their append-only residual handling.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use crate::index::IndexEntry;
@@ -64,8 +64,8 @@ use super::query_tokens::{
 use super::segments::{
     cutoff_tie_unresolved, exhaustive_limit, finalize_row_ids_and_scores,
     fts_needs_row_addr_translation, fts_row_addr_to_row_id_for_addrs,
-    fts_segments_are_address_domain, open_fts_segments, search_prepared_segments,
-    segments_the_prefilter_may_match, widen_limit_for_tie_rerank,
+    fts_segments_are_address_domain, open_fts_segments, open_fts_segments_with_partitions,
+    search_prepared_segments, segments_the_prefilter_may_match, widen_limit_for_tie_rerank,
 };
 use super::selection::{FtsIndexMetrics, FtsSegmentSelection, validate_index_name};
 
@@ -100,6 +100,9 @@ const WAND_TIE_COMPLETION_BUDGET: usize = 128;
 /// }.with_external_mask(exec.external_mask().cloned());
 /// if let Some(index_name) = exec.index_name() {
 ///     rebuilt = rebuilt.with_index_name(index_name)?;
+/// }
+/// if let Some(scopes) = exec.segment_partition_scopes() {
+///     rebuilt = rebuilt.with_segment_partition_scopes(scopes.clone())?;
 /// }
 /// if let Some(scorer) = exec.base_scorer() {
 ///     rebuilt = rebuilt.with_base_scorer(scorer.clone());
@@ -164,6 +167,20 @@ impl CompoundQueryExec {
     /// Preserve it when reconstructing this node; see [`Self`].
     pub fn index_name(&self) -> Option<&str> {
         self.segment_selection.index_name()
+    }
+
+    /// See [`MatchQueryExec::with_segment_partition_scopes`].
+    pub fn with_segment_partition_scopes(
+        mut self,
+        scopes: BTreeMap<Uuid, Vec<u64>>,
+    ) -> DataFusionResult<Self> {
+        self.segment_selection = self.segment_selection.with_partition_scopes(scopes)?;
+        Ok(self)
+    }
+
+    /// See [`MatchQueryExec::segment_partition_scopes`].
+    pub fn segment_partition_scopes(&self) -> Option<&BTreeMap<Uuid, Vec<u64>>> {
+        self.segment_selection.partition_scopes()
     }
 
     pub fn new_with_segments(
@@ -1275,8 +1292,14 @@ impl ExecutionPlan for CompoundQueryExec {
                 true
             };
             let dataset_for_scope = dataset.clone();
-            let indices =
-                open_fts_segments(&dataset, column, &segments, &metrics.index_metrics).await?;
+            let indices = open_fts_segments_with_partitions(
+                &dataset,
+                column,
+                &segments,
+                segment_selection.partition_scopes(),
+                &metrics.index_metrics,
+            )
+            .await?;
             let address_domain = fts_segments_are_address_domain(&dataset_for_scope, &segments)?;
             let translating = fts_needs_row_addr_translation(&dataset_for_scope, address_domain);
             // Hold a tie group at the cutoff whole so it survives to be ordered

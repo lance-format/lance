@@ -4,11 +4,15 @@
 //! Column repacking through `compact_files`.
 
 use super::*;
-use crate::dataset::NewColumnTransform;
+use crate::dataset::transaction::UpdateMode;
+use crate::dataset::{
+    MergeInsertBuilder, MergeInsertWriteMode, NewColumnTransform, WhenMatched, WhenNotMatched,
+};
 use crate::utils::test::rerun_in_child_process;
 use arrow_array::StringArray;
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
+use lance_table::format::overlay::TOMBSTONE_FIELD_ID;
 
 fn abc_batch(start: i32, rows: i32) -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![
@@ -364,12 +368,145 @@ async fn repack_drops_file_left_with_only_dropped_columns() {
     dataset.validate().await.unwrap();
 }
 
+#[tokio::test]
+async fn reclaim_removes_mixed_files_without_changing_rows_or_indices() {
+    let first = abc_batch(0, 4);
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(first.clone())], first.schema()),
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset.drop_columns(&["c"]).await.unwrap();
+    let second = abc_batch(4, 4).project(&[0, 1]).unwrap();
+    dataset
+        .append(
+            RecordBatchIterator::new([Ok(second.clone())], second.schema()),
+            None,
+        )
+        .await
+        .unwrap();
+    backfill(&mut dataset).await;
+    let update = record_batch!(("a", Int32, [6]), ("b", Int32, [100])).unwrap();
+    rewrite_columns(&mut dataset, update).await;
+    assert!(matches!(
+        dataset.read_transaction().await.unwrap().unwrap().operation,
+        Operation::Update {
+            update_mode: Some(UpdateMode::RewriteColumns),
+            ..
+        }
+    ));
+    dataset = commit_overlay(
+        dataset,
+        0,
+        &[1],
+        OverlayCoverage::dense(bitmap([0, 2])),
+        vec![i32_array([Some(101), Some(102)])],
+    )
+    .await;
+    dataset.delete("a = 1").await.unwrap();
+    dataset
+        .create_index(
+            &["a"],
+            IndexType::BTree,
+            Some("a_idx".into()),
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    let before_index = dataset.load_indices().await.unwrap()[0].clone();
+    let before = dataset.manifest.fragments.clone();
+    assert_eq!(&*before[0].files[0].fields, &[0, 1, 2]);
+    assert_eq!(&*before[1].files[0].fields, &[0, TOMBSTONE_FIELD_ID]);
+    assert!(!before[0].overlays.is_empty());
+    assert!(before[0].deletion_file.is_some());
+    assert!(before[1].last_updated_at_version_meta.is_some());
+    let scan = async |dataset: &Dataset| {
+        dataset
+            .scan()
+            .with_row_id()
+            .with_row_address()
+            .try_into_batch()
+            .await
+            .unwrap()
+    };
+    let before_rows = scan(&dataset).await;
+    let normal_plan = plan_compaction(
+        &dataset,
+        &CompactionOptions {
+            target_rows_per_fragment: 4,
+            materialize_deletions: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(normal_plan.num_tasks(), 0);
+
+    let planner =
+        DefaultCompactionPlanner::new_with_reclaim_dead_columns(repack_options(None)).unwrap();
+    let plan = planner.plan(&dataset).await.unwrap();
+    assert_eq!(plan.num_tasks(), 2);
+    for (task, (fragment, columns)) in plan.tasks().iter().zip([(0, vec![0, 1]), (1, vec![0])]) {
+        assert_eq!(task.fragments[0].id, fragment);
+        assert_eq!(
+            task.kind,
+            CompactionTaskKind::RepackColumns {
+                files: vec![columns]
+            }
+        );
+    }
+    let metrics = compact_files_with_planner(&mut dataset, None, &planner)
+        .await
+        .unwrap();
+    assert_eq!((metrics.files_added, metrics.files_removed), (2, 2));
+    assert_eq!((metrics.fragments_added, metrics.fragments_removed), (0, 0));
+    for (old, new) in before.iter().zip(dataset.manifest.fragments.iter()) {
+        assert!(!new.files.iter().any(|file| file.path == old.files[0].path));
+        assert_eq!(&new.files[..old.files.len() - 1], &old.files[1..]);
+        assert_eq!(new.files.len(), old.files.len());
+        assert_eq!(
+            *new,
+            Fragment {
+                files: new.files.clone(),
+                ..old.clone()
+            }
+        );
+    }
+    assert_eq!(scan(&dataset).await, before_rows);
+    let after_index = &dataset.load_indices().await.unwrap()[0];
+    assert_eq!(after_index.metadata.uuid, before_index.metadata.uuid);
+    assert_eq!(
+        after_index.metadata.fragment_bitmap,
+        before_index.metadata.fragment_bitmap
+    );
+    dataset.validate().await.unwrap();
+
+    let version = dataset.version().version;
+    assert_eq!(planner.plan(&dataset).await.unwrap().num_tasks(), 0);
+    let idle = compact_files_with_planner(&mut dataset, None, &planner)
+        .await
+        .unwrap();
+    assert_eq!((idle.files_added, idle.files_removed), (0, 0));
+    assert_eq!(dataset.version().version, version);
+}
+
 /// A run that rewrites some fragments and repacks others commits the
 /// rewrite first and the repacks second, and never touches one fragment both
 /// ways.
+#[rstest]
 #[tokio::test]
-async fn compaction_rewrites_and_repacks_in_one_run() {
+async fn compaction_rewrites_and_repacks_in_one_run(#[values(false, true)] reclaim: bool) {
     let mut dataset = write_backfilled().await;
+    if reclaim {
+        dataset.drop_columns(&["c"]).await.unwrap();
+    }
     // Fragment 0 qualifies for a rewrite, fragment 1 only for a repack.
     dataset.delete("a = 0 OR a = 1").await.unwrap();
     let before = dataset.scan().try_into_batch().await.unwrap();
@@ -380,17 +517,32 @@ async fn compaction_rewrites_and_repacks_in_one_run() {
         max_data_files_per_fragment: Some(1),
         ..Default::default()
     };
-    let plan = plan_compaction(&dataset, &options).await.unwrap();
+    let planner = if reclaim {
+        DefaultCompactionPlanner::new_with_reclaim_dead_columns(options)
+    } else {
+        DefaultCompactionPlanner::new(options)
+    }
+    .unwrap();
+    let plan = planner.plan(&dataset).await.unwrap();
     assert_eq!(plan.tasks.len(), 2, "{plan:?}");
     assert_eq!(plan.tasks[0].kind, CompactionTaskKind::RewriteFragments);
     assert_eq!(plan.tasks[0].fragments[0].id, 0);
-    assert!(matches!(
+    let columns = if reclaim {
+        vec![0, 1]
+    } else {
+        vec![0, 1, 2, 3, 4]
+    };
+    assert_eq!(
         plan.tasks[1].kind,
-        CompactionTaskKind::RepackColumns { .. }
-    ));
+        CompactionTaskKind::RepackColumns {
+            files: vec![columns]
+        }
+    );
     assert_eq!(plan.tasks[1].fragments[0].id, 1);
 
-    let metrics = compact_files(&mut dataset, options, None).await.unwrap();
+    let metrics = compact_files_with_planner(&mut dataset, None, &planner)
+        .await
+        .unwrap();
     let last = dataset.manifest.version;
     assert!(last >= version + 2);
     for (version, operation) in [(last - 1, "Rewrite"), (last, "DataReplacement")] {
@@ -406,7 +558,10 @@ async fn compaction_rewrites_and_repacks_in_one_run() {
     }
     assert_eq!(metrics.fragments_removed, 1);
     assert_eq!(metrics.fragments_added, 1);
-    assert_eq!(live_file_counts(&dataset), vec![1, 1]);
+    assert_eq!(
+        live_file_counts(&dataset),
+        vec![if reclaim { 3 } else { 1 }, 1]
+    );
     // The rewritten fragment gets a new id, so it now scans last; the repack
     // changes no value.
     let rewritten = dataset.checkout_version(last - 1).await.unwrap();
@@ -878,9 +1033,6 @@ enum NewValueOfD {
 }
 
 async fn write_new_value_of_d(dataset: &mut Dataset, how: NewValueOfD) {
-    use crate::dataset::transaction::UpdateMode;
-    use crate::dataset::{MergeInsertBuilder, MergeInsertWriteMode, WhenMatched, WhenNotMatched};
-
     match how {
         NewValueOfD::InPlaceUpdate => {
             let schema = Arc::new(Schema::from(
@@ -894,16 +1046,7 @@ async fn write_new_value_of_d(dataset: &mut Dataset, how: NewValueOfD) {
                 ],
             )
             .unwrap();
-            MergeInsertBuilder::try_new(Arc::new(dataset.clone()), vec!["a".into()])
-                .unwrap()
-                .when_matched(WhenMatched::UpdateAll)
-                .when_not_matched(WhenNotMatched::DoNothing)
-                .write_mode(MergeInsertWriteMode::RewriteColumns)
-                .try_build()
-                .unwrap()
-                .execute_batches(vec![source])
-                .await
-                .unwrap();
+            rewrite_columns(dataset, source).await;
         }
         NewValueOfD::Replacement => {
             // Fragment 0 holds a = 0..4, so d = a + 1 = [1, 2, 3, 4].
@@ -934,9 +1077,9 @@ async fn write_new_value_of_d(dataset: &mut Dataset, how: NewValueOfD) {
             )
             .await
             .unwrap();
+            dataset.checkout_latest().await.unwrap();
         }
     }
-    dataset.checkout_latest().await.unwrap();
 
     // Each case has to keep testing the commit shape it names.
     let d_id = dataset.schema().field("d").unwrap().id as u32;
@@ -959,6 +1102,20 @@ async fn write_new_value_of_d(dataset: &mut Dataset, how: NewValueOfD) {
         ),
     };
     assert!(shape_matches, "{how:?}: {operation:?}");
+}
+
+async fn rewrite_columns(dataset: &mut Dataset, source: RecordBatch) {
+    MergeInsertBuilder::try_new(Arc::new(dataset.clone()), vec!["a".into()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .write_mode(MergeInsertWriteMode::RewriteColumns)
+        .try_build()
+        .unwrap()
+        .execute_batches(vec![source])
+        .await
+        .unwrap();
+    dataset.checkout_latest().await.unwrap();
 }
 
 /// A concurrent commit that writes a new value into a moved column of the
@@ -1009,6 +1166,44 @@ async fn repack_against_concurrent_new_value_of_moved_column(
     );
     dataset.checkout_latest().await.unwrap();
     assert_eq!(dataset.scan().try_into_batch().await.unwrap(), expected);
+    dataset.validate().await.unwrap();
+}
+
+#[tokio::test]
+async fn reclaim_replans_after_a_concurrent_column_rewrite() {
+    let mut dataset = write_backfilled().await;
+    dataset.drop_columns(&["c"]).await.unwrap();
+    let planner =
+        DefaultCompactionPlanner::new_with_reclaim_dead_columns(repack_options(None)).unwrap();
+    let stale = planner.plan(&dataset).await.unwrap();
+    assert_eq!(stale.num_tasks(), 2);
+
+    let update = record_batch!(("a", Int32, [2]), ("b", Int32, [100])).unwrap();
+    rewrite_columns(&mut dataset, update).await;
+    let expected = dataset.scan().try_into_batch().await.unwrap();
+    let new_b = dataset.manifest.fragments[0].files.last().unwrap().clone();
+    let version = dataset.version().version;
+    let error = compact_files_with_planner(&mut dataset, None, &SavedCompactionPlan(stale))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::RetryableCommitConflict { .. }),
+        "{error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("preempted by concurrent transaction")
+    );
+    assert_eq!(dataset.version().version, version);
+
+    let metrics = compact_files_with_planner(&mut dataset, None, &planner)
+        .await
+        .unwrap();
+    assert_eq!((metrics.files_added, metrics.files_removed), (2, 2));
+    assert!(dataset.manifest.fragments[0].files.contains(&new_b));
+    assert_eq!(dataset.scan().try_into_batch().await.unwrap(), expected);
+    assert_eq!(dataset.count_rows(Some("b = 100".into())).await.unwrap(), 1);
     dataset.validate().await.unwrap();
 }
 
@@ -1212,6 +1407,105 @@ fn v2_0_file(path: &str, fields: Vec<i32>) -> lance_table::format::DataFile {
     )
 }
 
+#[derive(Clone, Copy)]
+enum MixedFileLayout {
+    Legacy,
+    Blob,
+    SplitStruct,
+    SharedStructHeader,
+    SpilledLineage,
+    ExternalBase(u32),
+    SharedPath,
+    TwoCandidates,
+}
+
+#[rstest]
+#[case::legacy(MixedFileLayout::Legacy, None, None)]
+#[case::blob(MixedFileLayout::Blob, None, None)]
+#[case::count_fallback(MixedFileLayout::Blob, Some(1), Some(vec![0, 1]))]
+#[case::split_struct(MixedFileLayout::SplitStruct, None, None)]
+#[case::shared_header(MixedFileLayout::SharedStructHeader, None, None)]
+#[case::spilled_lineage(MixedFileLayout::SpilledLineage, None, None)]
+#[case::external_base(MixedFileLayout::ExternalBase(1), None, None)]
+#[case::explicit_base_zero(MixedFileLayout::ExternalBase(0), None, None)]
+#[case::shared_path(MixedFileLayout::SharedPath, None, None)]
+#[case::manifest_order(MixedFileLayout::TwoCandidates, None, Some(vec![1]))]
+#[tokio::test]
+async fn reclaim_selects_only_safe_primary_file_replacements(
+    #[case] layout: MixedFileLayout,
+    #[case] max_files: Option<usize>,
+    #[case] columns: Option<Vec<i32>>,
+) {
+    let mut dataset = write("memory://", LanceFileVersion::V2_0).await;
+    let int = |name: &str| Field::new(name, DataType::Int32, true);
+    let blob = Field::new("blob", DataType::LargeBinary, true)
+        .with_metadata(HashMap::from([(BLOB_META_KEY.to_string(), "true".into())]));
+    let manifest = Arc::make_mut(&mut dataset.manifest);
+    manifest.schema = lance_schema(Schema::new(vec![
+        int("a"),
+        int("b"),
+        Field::new("s", DataType::Struct(vec![int("x"), int("y")].into()), true),
+        blob,
+    ]));
+    let mut fragment = Fragment::new(0);
+    let mixed = |fields| v2_0_file("mixed.lance", fields);
+    fragment.files = match layout {
+        MixedFileLayout::Legacy => vec![DataFile::new_legacy_from_fields(
+            "legacy.lance",
+            vec![0, 99],
+            None,
+        )],
+        MixedFileLayout::Blob => vec![
+            mixed(vec![5, 99]),
+            v2_0_file("a.lance", vec![0]),
+            v2_0_file("b.lance", vec![1]),
+        ],
+        MixedFileLayout::SplitStruct => vec![
+            mixed(vec![0, 2, 3, 99]),
+            v2_0_file("other.lance", vec![2, 4]),
+        ],
+        MixedFileLayout::SharedStructHeader => vec![
+            mixed(vec![0, 2, 3, 4, 99]),
+            v2_0_file("other.lance", vec![1, 2]),
+        ],
+        MixedFileLayout::SpilledLineage => {
+            fragment.row_id_meta = Some(RowIdMeta::Column);
+            vec![mixed(vec![0, 99, ROW_ID_FIELD_ID])]
+        }
+        MixedFileLayout::ExternalBase(base_id) => {
+            let mut file = mixed(vec![0, 99]);
+            file.base_id = Some(base_id);
+            vec![file]
+        }
+        MixedFileLayout::SharedPath => vec![mixed(vec![0, 99])],
+        MixedFileLayout::TwoCandidates => {
+            vec![mixed(vec![1, 99]), v2_0_file("second.lance", vec![0, 100])]
+        }
+    };
+    manifest.fragments = Arc::new(if matches!(layout, MixedFileLayout::SharedPath) {
+        vec![fragment.clone(), Fragment { id: 1, ..fragment }]
+    } else {
+        vec![fragment]
+    });
+
+    let planner =
+        DefaultCompactionPlanner::new_with_reclaim_dead_columns(repack_options(max_files)).unwrap();
+    let plan = planner.plan(&dataset).await.unwrap();
+    let expected: Vec<_> = columns
+        .into_iter()
+        .map(|columns| CompactionTaskKind::RepackColumns {
+            files: vec![columns],
+        })
+        .collect();
+    assert_eq!(
+        plan.tasks()
+            .iter()
+            .map(|task| task.kind.clone())
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
+
 /// A blob column never moves, so with a limit of 1 the other columns are
 /// merged next to it instead of nothing being planned.
 #[test]
@@ -1299,6 +1593,42 @@ async fn repack_counts_only_the_files_it_reads_against_the_byte_budget() {
     assert!(size(0) + size(1) + size(2) > 2 * (size(1) + size(2)));
     let plan = plan_compaction(&dataset, &options).await.unwrap();
     assert_eq!(plan.tasks.len(), 2, "{plan:?}");
+}
+
+#[rstest]
+#[case::one_byte_short(1, 0)]
+#[case::exact_fit(0, 1)]
+#[tokio::test]
+async fn reclaim_charges_the_target_file_to_the_hard_byte_budget(
+    #[case] short_by: u64,
+    #[case] selected_tasks: usize,
+) {
+    let mut dataset = write_backfilled().await;
+    dataset.drop_columns(&["c"]).await.unwrap();
+    let first = &dataset.manifest.fragments[0];
+    let bytes = first.files[0].file_size_bytes.get().unwrap().get();
+    let planner = DefaultCompactionPlanner::new_with_reclaim_dead_columns(CompactionOptions {
+        max_source_bytes: Some(bytes - short_by),
+        source_budget_mode: SourceBudgetMode::Hard,
+        excluded_fragment_ids: vec![1],
+        ..repack_options(None)
+    })
+    .unwrap();
+    let planned = planner.plan_with_budget(&dataset).await.unwrap();
+    assert_eq!(planned.plan.num_tasks(), selected_tasks);
+    assert_eq!(
+        planned.source_budget.selected_source_bytes,
+        Some(bytes * selected_tasks as u64)
+    );
+    if selected_tasks == 0 {
+        assert_eq!(planned.source_budget.next_task_source_bytes, Some(bytes));
+        assert_eq!(
+            planned.source_budget.limiting_budgets,
+            vec![SourceBudgetLimit::Bytes]
+        );
+    } else {
+        assert_eq!(planned.plan.tasks()[0].fragments[0].id, first.id);
+    }
 }
 
 /// A repack writes with `data_cache_bytes`, as a rewrite does: a cache too

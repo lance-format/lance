@@ -21,8 +21,9 @@
 //! paths cannot drift apart.
 //!
 //! With a bound set, an index whose kind can merge segments (vector, BTree,
-//! Bitmap, BloomFilter, NGram, MinHash LSH, RTree, Inverted, LabelList, ZoneMap) is split:
-//! tasks build one uncommitted segment each over a group of fragments, encoded
+//! Bitmap, BloomFilter, FMIndex, NGram, MinHash LSH, RTree, Inverted, LabelList,
+//! ZoneMap, and JSON over BTree, Bitmap, or NGram) is split. Tasks build one
+//! uncommitted segment each over a group of fragments, encoded
 //! against the model of a reference segment; merges combine the task results
 //! that carry their `group` with the committed segments they list into one
 //! segment. A task that is the only input of its merge folds those old
@@ -341,9 +342,10 @@ fn stores_legacy_row_ids(segment: &IndexMetadata) -> bool {
     let Some(details) = segment.index_details.as_ref() else {
         return false;
     };
-    scalar::IndexDetails(details.clone())
-        .get_plugin()
-        .is_ok_and(|plugin| scalar::row_id_domain_version(plugin.name()).is_some())
+    lance_index::scalar::json::wraps_row_addr_domain_target(details)
+        || scalar::IndexDetails(details.clone())
+            .get_plugin()
+            .is_ok_and(|plugin| scalar::row_id_domain_version(plugin.name()).is_some())
 }
 
 /// A plan to optimize the indices of a dataset.
@@ -1914,6 +1916,165 @@ mod tests {
         fixture_with_index, install, persist_fixture, prepare,
     };
     use crate::index::scalar::zonemap::SEED_REUSE_REPORTS;
+
+    #[rstest::rstest]
+    #[case::worker_merge(8)]
+    #[case::coordinator_merge(4)]
+    #[tokio::test]
+    async fn test_fmindex_split_optimize(
+        #[case] task_rows: u64,
+        #[values(false, true)] stable_row_ids: bool,
+    ) {
+        let batch = arrow_array::record_batch!(
+            ("id", Int32, [0, 1, 2, 3, 4, 5, 6, 7]),
+            (
+                "text",
+                Utf8,
+                [
+                    Some("alpha needle"),
+                    Some("deleted needle"),
+                    Some(""),
+                    None,
+                    Some("beta needle"),
+                    Some("other"),
+                    None,
+                    None
+                ]
+            )
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 4,
+                enable_stable_row_ids: stable_row_ids,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let index_params = ScalarIndexParams::for_builtin(BuiltinIndexType::Fm)
+            .with_params(&serde_json::json!({"num_segments": 2}));
+        dataset
+            .create_index(
+                &["text"],
+                IndexType::Fm,
+                Some("text_idx".into()),
+                &index_params,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(segments(&dataset, "text_idx").await.len(), 2);
+        dataset.delete("id = 1").await.unwrap();
+        // Two more fragments, including one containing only nulls.
+        let appended = arrow_array::record_batch!(
+            ("id", Int32, [8, 9, 10, 11, 12, 13, 14, 15]),
+            (
+                "text",
+                Utf8,
+                [
+                    Some("gamma needle"),
+                    Some(""),
+                    None,
+                    Some("delta needle"),
+                    None,
+                    None,
+                    None,
+                    None
+                ]
+            )
+        )
+        .unwrap();
+        dataset
+            .append(
+                RecordBatchIterator::new(vec![Ok(appended.clone())], appended.schema()),
+                Some(params(4)),
+            )
+            .await
+            .unwrap();
+        let mut options = OptimizeOptions::default();
+        options.num_indices_to_merge = Some(2);
+        options.max_rows_per_task = Some(task_rows);
+        options.max_rows_per_segment = Some(16);
+        let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
+        let worker_merges = task_rows == 8;
+        assert_eq!(plan.tasks.len(), if worker_merges { 1 } else { 2 });
+        assert_eq!(plan.merges.len(), 1);
+        assert_eq!(
+            plan.tasks[0].old_segments.len(),
+            if worker_merges { 2 } else { 0 }
+        );
+        assert_eq!(
+            plan.merges[0].old_segments.len(),
+            if worker_merges { 0 } else { 2 }
+        );
+        let indexed = coverage(&segments(&dataset, "text_idx").await);
+        let files = dataset
+            .get_fragments()
+            .iter()
+            .flat_map(|fragment| {
+                let was_indexed = indexed.contains(fragment.id() as u32);
+                fragment
+                    .metadata()
+                    .files
+                    .iter()
+                    .map(move |file| (was_indexed, file.path.clone()))
+            })
+            .collect::<Vec<_>>();
+        dataset.table_state.object_store.io_stats_incremental();
+        let results = execute_plan(&dataset, &plan).await;
+        let io = dataset.table_state.object_store.io_stats_incremental();
+        let was_read = |file: &str| {
+            io.requests
+                .iter()
+                .any(|req| req.path.as_ref().ends_with(file))
+        };
+        assert!(
+            files
+                .iter()
+                .any(|(was_indexed, file)| !was_indexed && was_read(file))
+        );
+        assert!(
+            files
+                .iter()
+                .all(|(was_indexed, file)| !was_indexed || !was_read(file))
+        );
+        commit_optimize_indices(&mut dataset, results, &options)
+            .await
+            .unwrap();
+        let committed = segments(&dataset, "text_idx").await;
+        assert_eq!(committed.len(), 1);
+        assert_eq!(coverage(&committed), RoaringBitmap::from_iter(0..4));
+        let mut indexed = dataset.scan();
+        indexed.filter("contains(text, 'needle')").unwrap();
+        assert!(
+            indexed
+                .explain_plan(false)
+                .await
+                .unwrap()
+                .contains("ScalarIndexQuery")
+        );
+        for predicate in ["contains(text, 'needle')", "contains(text, '')"] {
+            let mut indexed = dataset.scan();
+            indexed.filter(predicate).unwrap();
+            let mut scan = dataset.scan();
+            scan.filter(predicate).unwrap().use_scalar_index(false);
+            assert_eq!(
+                indexed.try_into_batch().await.unwrap(),
+                scan.try_into_batch().await.unwrap(),
+                "{predicate}"
+            );
+        }
+        assert!(
+            plan_optimize_indices(&dataset, &options)
+                .await
+                .unwrap()
+                .tasks
+                .is_empty()
+        );
+    }
 
     const DIM: usize = 64;
     const VECTOR_INDEX: &str = "vector_idx";
@@ -3514,5 +3675,154 @@ mod tests {
             (2, false),
         );
         assert_scalar_query_matches_scan(&dataset, "id >= 2 AND id < 10").await;
+    }
+
+    #[rstest::rstest]
+    #[case::btree("btree")]
+    #[case::bitmap("bitmap")]
+    #[case::ngram("ngram")]
+    #[tokio::test]
+    #[serial_test::serial(LANCE_DF_SPILL_POOL)]
+    async fn test_json_distributed_optimize(
+        #[case] target: &str,
+        #[values(2, 4)] task_rows: u64,
+        #[values(false, true)] stable_row_ids: bool,
+    ) {
+        let values = if target == "ngram" {
+            vec![
+                Some(r#"{"x":"hit"}"#),
+                Some(r#"{"x":null}"#),
+                Some(r#"{"x":"hit"}"#),
+                Some(r#"{"x":"miss"}"#),
+                Some("{}"),
+                None,
+                Some(r#"{"x":"miss"}"#),
+                Some(r#"{"x":"hit"}"#),
+            ]
+        } else {
+            vec![
+                Some(r#"{"x":1}"#),
+                Some(r#"{"x":null}"#),
+                Some(r#"{"x":1}"#),
+                Some(r#"{"x":3}"#),
+                Some("{}"),
+                None,
+                Some(r#"{"x":2}"#),
+                Some(r#"{"x":1}"#),
+            ]
+        };
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("doc", DataType::Utf8, true).with_metadata(std::collections::HashMap::from(
+                [(
+                    lance_arrow::ARROW_EXT_NAME_KEY.to_string(),
+                    lance_arrow::json::ARROW_JSON_EXT_NAME.to_string(),
+                )],
+            )),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2, 3, 4, 5, 6, 7])),
+                Arc::new(arrow_array::StringArray::from(values)),
+            ],
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                enable_stable_row_ids: stable_row_ids,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let params = ScalarIndexParams::new("json".into()).with_params(&serde_json::json!({
+            "target_index_type": target, "path": "x",
+        }));
+        let mut old = Vec::new();
+        for fragment in 0..2 {
+            old.push(
+                dataset
+                    .create_index_builder(&["doc"], IndexType::Scalar, &params)
+                    .name("doc_idx".into())
+                    .fragments(vec![fragment])
+                    .execute_uncommitted()
+                    .await
+                    .unwrap(),
+            );
+        }
+        // Mix a legacy wrapper with a recorded type and a newly built segment.
+        // The target files and their key types are the same.
+        let first = &mut old[0];
+        let mut details = lance_index::pb::JsonIndexDetails::decode(
+            first.index_details.as_ref().unwrap().value.as_slice(),
+        )
+        .unwrap();
+        details.target_data_type = lance_index::pb::JsonTargetDataType::Unspecified as i32;
+        first.index_details = Some(Arc::new(prost_types::Any::from_msg(&details).unwrap()));
+        dataset
+            .commit_existing_index_segments("doc_idx", "doc", old)
+            .await
+            .unwrap();
+        dataset.delete("id = 0").await.unwrap();
+        let options = OptimizeOptions::merge(2).max_rows_per_task(Some(task_rows));
+        let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
+        assert_eq!(plan.tasks.len(), (4 / task_rows) as usize);
+        assert_eq!(plan.merges.len(), 1);
+        if task_rows == 4 {
+            assert_eq!(plan.tasks[0].old_segments.len(), 2);
+        } else {
+            assert_eq!(plan.merges[0].old_segments.len(), 2);
+        }
+        let indexed_files = dataset.fragments()[..2]
+            .iter()
+            .flat_map(|fragment| fragment.files.iter().map(|file| &file.path))
+            .collect::<Vec<_>>();
+        dataset.table_state.object_store.io_stats_incremental();
+        let results = execute_plan(&dataset, &plan).await;
+        let reads = dataset.table_state.object_store.io_stats_incremental();
+        assert!(
+            reads.requests.iter().all(|request| {
+                !indexed_files
+                    .iter()
+                    .any(|file| request.path.as_ref().ends_with(file.as_str()))
+            }),
+            "merge must not rescan the already-indexed JSON files"
+        );
+        commit_optimize_indices(&mut dataset, results, &options)
+            .await
+            .unwrap();
+        let merged = segments(&dataset, "doc_idx").await;
+        assert_eq!(merged.len(), 1);
+        assert_eq!(coverage(&merged), *dataset.table_state.fragment_bitmap);
+        let predicate = if target == "ngram" {
+            "contains(json_get_string(doc, 'x'), 'hit')"
+        } else {
+            "json_get_int(doc, 'x') = 1"
+        };
+        let mut scan = dataset.scan();
+        scan.project(&["id"]).unwrap().filter(predicate).unwrap();
+        assert!(
+            scan.explain_plan(false)
+                .await
+                .unwrap()
+                .contains("ScalarIndex")
+        );
+        let indexed = scan.try_into_batch().await.unwrap();
+        let baseline = dataset
+            .scan()
+            .project(&["id"])
+            .unwrap()
+            .use_scalar_index(false)
+            .filter(predicate)
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(indexed, baseline);
+        assert_eq!(indexed.num_rows(), 2);
     }
 }

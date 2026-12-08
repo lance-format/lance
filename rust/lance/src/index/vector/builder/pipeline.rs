@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use super::input::{RawVectorSource, RecordingInput, bound_raw_input};
+use super::input::{RawVectorSource, RecordingInput, bound_raw_input, coalesce_raw_input};
 use super::ivf_update::IvfUpdate;
 use super::*;
 use lance_index::vector::v3::shuffler::create_owned_ivf_shuffler;
@@ -197,9 +197,32 @@ pub(in crate::index::vector) async fn build_ivf_index<
         None => quantizer.insert(train_quantizer(options, ivf).await?),
     };
     progress.stage_complete("train_quantizer").await?;
-    let selected = prepare_shuffle_input(options, ivf, quantizer, vectors, update)
-        .boxed()
-        .await?;
+    let split_budget = match update {
+        IvfUpdate::Split { reassign_ids, .. }
+            if (!reassign_ids.is_empty()
+                || !matches!(
+                    vectors,
+                    VectorInput::Empty | VectorInput::Replayable(RawVectorSource::Empty)
+                ))
+                && !matches!(
+                    vectors,
+                    VectorInput::Prepared(_) | VectorInput::Shuffled { .. }
+                ) =>
+        {
+            SplitShuffleBudget::acquire().await?
+        }
+        _ => None,
+    };
+    let selected = prepare_shuffle_input(
+        options,
+        ivf,
+        quantizer,
+        vectors,
+        update,
+        split_budget.as_deref(),
+    )
+    .boxed()
+    .await?;
     let reader = match selected {
         ShuffleInput::Prepared(reader) => reader,
         ShuffleInput::Vectors { data, source } => {
@@ -218,9 +241,16 @@ pub(in crate::index::vector) async fn build_ivf_index<
                 .as_deref()
                 .or(options.shuffler.as_deref())
                 .ok_or_else(|| Error::invalid_input("shuffler not set before shuffle data"))?;
-            let reader = shuffle_and_quantize(options, ivf, quantizer, data, shuffler)
-                .boxed()
-                .await?;
+            let reader = shuffle_and_quantize(
+                options,
+                ivf,
+                quantizer,
+                data,
+                shuffler,
+                split_budget.clone(),
+            )
+            .boxed()
+            .await?;
             // Cache the completed shuffle before a fallible progress callback.
             // A retry must keep its raw source and model update together.
             *vectors = match source {
@@ -234,6 +264,7 @@ pub(in crate::index::vector) async fn build_ivf_index<
             reader
         }
     };
+    drop(split_budget);
     let num_vectors_shuffled = (0..ivf.num_partitions()).try_fold(0, |total, partition| {
         reader.partition_size(partition).map(|size| total + size)
     })?;
@@ -271,9 +302,11 @@ pub(super) async fn prepare_replayable<S: IvfSubIndex + 'static, Q: Quantization
         let VectorInput::Stream(stream) = std::mem::replace(input, VectorInput::Consumed) else {
             return Err(Error::internal("IVF stream input changed before recording"));
         };
-        *input = VectorInput::Recording(Box::new(RecordingInput::new(bound_raw_input(
-            stream,
+        let budget = constrained_vector_batch_bytes().unwrap_or(RAW_VECTOR_FETCH_BYTES);
+        *input = VectorInput::Recording(Box::new(RecordingInput::new(coalesce_raw_input(
+            bound_raw_input(stream, &options.column, budget),
             &options.column,
+            budget,
         ))));
     }
     let source = match input {
@@ -332,6 +365,7 @@ async fn prepare_shuffle_input<S: IvfSubIndex + 'static, Q: Quantization + 'stat
     quantizer: &Q,
     input: &mut VectorInput,
     update: &IvfUpdate,
+    split_budget: Option<&SplitShuffleBudget>,
 ) -> Result<ShuffleInput> {
     // The update retains exclusions even when its completed shuffle is reused.
     if let VectorInput::Prepared(reader) | VectorInput::Shuffled { reader, .. } = input {
@@ -424,6 +458,7 @@ async fn prepare_shuffle_input<S: IvfSubIndex + 'static, Q: Quantization + 'stat
             &options.column,
             source.open().await?,
             reassign_ids,
+            None,
         )?;
         assignment.assign(data, reassigned).await?
     } else {
@@ -432,6 +467,7 @@ async fn prepare_shuffle_input<S: IvfSubIndex + 'static, Q: Quantization + 'stat
             &options.column,
             data,
             reassign_ids,
+            split_budget,
         )?
     };
     Ok(ShuffleInput::Vectors { data, source })
@@ -445,9 +481,13 @@ pub(super) fn select_vectors(
     column: &str,
     input: BatchStream,
     reassign_ids: RoaringTreemap,
+    split_budget: Option<&SplitShuffleBudget>,
 ) -> Result<BatchStream> {
     if reassign_ids.is_empty() {
-        return Ok(input);
+        return Ok(match split_budget {
+            Some(budget) => bound_raw_input(input, column, budget.batch_bytes),
+            None => input,
+        });
     }
     let dataset = dataset
         .ok_or_else(|| Error::invalid_input("dataset not set before reading reassigned rows"))?
@@ -459,12 +499,16 @@ pub(super) fn select_vectors(
         .schema()
         .field(column)
         .ok_or_else(|| Error::invalid_input(format!("column {column} not found")))?;
-    let (chunk_size, _) = raw_vector_fetch_shape(
-        is_multivector,
-        utils::get_vector_dim(dataset.schema(), column)?,
-        &Field::from(field),
-        u32::MAX as usize,
-    );
+    let field = Field::from(field);
+    let dimension = utils::get_vector_dim(dataset.schema(), column)?;
+    let batch_bytes = split_budget.map_or(RAW_VECTOR_FETCH_BYTES, |budget| budget.batch_bytes);
+    let max_rows = if split_budget.is_some() && !is_multivector {
+        let row_bytes = dimension * vector_field_element_width(&field) + size_of::<u64>();
+        (batch_bytes / row_bytes).max(1)
+    } else {
+        u32::MAX as usize
+    };
+    let (chunk_size, _) = raw_vector_fetch_shape(is_multivector, dimension, &field, max_rows);
     let stream = stream::try_unfold(
         (input.fuse(), reassign_ids),
         move |(mut input, mut pending)| {
@@ -516,7 +560,7 @@ pub(super) fn select_vectors(
             }
         },
     );
-    Ok(bound_raw_input(stream.boxed(), column))
+    Ok(bound_raw_input(stream.boxed(), column, batch_bytes))
 }
 
 /// Read both sources, build each sub-index and write the resulting partitions.
@@ -619,7 +663,11 @@ async fn write_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
                     .await
                 }
             })
-            .buffered(get_num_compute_intensive_cpus())
+            .buffered(if constrained_vector_batch_bytes().is_some() {
+                1
+            } else {
+                get_num_compute_intensive_cpus()
+            })
             .boxed()
     };
     write_partition_stream(options, ivf, quantizer, reader.total_loss(), build_stream).await
@@ -926,32 +974,39 @@ pub(super) async fn scan_dataset_vectors(
 
     let (vector_type, _) = get_vector_type(dataset.schema(), column)?;
     let is_multivector = matches!(vector_type, datatypes::DataType::List(_));
+    let constrained_bytes = constrained_vector_batch_bytes();
+    if let Some(batch_bytes) = constrained_bytes {
+        configure_constrained_vector_scan(&mut builder, dataset, column, batch_bytes)?;
+    }
     if is_multivector {
-        // A scan batch stays near RAW_VECTOR_FETCH_BYTES however many
+        // A scan batch stays near the vector byte budget however many
         // vectors a row holds, and a row over that is sliced, so the
         // read-ahead and each transform are bounded in bytes.
-        let num_rows = match fragment_filter {
-            Some(ids) => dataset.count_rows_in_existing_fragments(ids).await?,
-            None => dataset.count_rows(None).await?,
-        };
-        let vectors_per_row = Box::pin(estimate_multivector_vectors_per_row(
-            dataset,
-            column,
-            num_rows,
-            fragment_filter,
-        ))
-        .await?;
         let field = dataset
             .schema()
             .field(column)
             .ok_or_else(|| Error::invalid_input(format!("column {} not found", column)))?;
         let vector_bytes = multivector_row_bytes(&field.data_type(), 1)?;
-        let (batch_size, readahead) = multivector_scan_shape(
-            vectors_per_row.saturating_mul(vector_bytes),
-            get_num_compute_intensive_cpus(),
-        );
-        builder.batch_size(batch_size).batch_readahead(readahead);
-        let max_vectors = (RAW_VECTOR_FETCH_BYTES / vector_bytes).max(1);
+        let budget = constrained_bytes.unwrap_or(RAW_VECTOR_FETCH_BYTES);
+        if constrained_bytes.is_none() {
+            let num_rows = match fragment_filter {
+                Some(ids) => dataset.count_rows_in_existing_fragments(ids).await?,
+                None => dataset.count_rows(None).await?,
+            };
+            let vectors_per_row = Box::pin(estimate_multivector_vectors_per_row(
+                dataset,
+                column,
+                num_rows,
+                fragment_filter,
+            ))
+            .await?;
+            let (batch_size, readahead) = multivector_scan_shape(
+                vectors_per_row.saturating_mul(vector_bytes),
+                get_num_compute_intensive_cpus(),
+            );
+            builder.batch_size(batch_size).batch_readahead(readahead);
+        }
+        let max_vectors = (budget / vector_bytes).max(1);
         let column = column.to_owned();
         let slices = builder
             .try_into_stream()
@@ -974,6 +1029,7 @@ pub(super) async fn shuffle_and_quantize<S: IvfSubIndex + 'static, Q: Quantizati
     quantizer: &Q,
     data: BatchStream,
     shuffler: &dyn Shuffler,
+    split_budget: Option<Arc<SplitShuffleBudget>>,
 ) -> Result<Arc<dyn ShuffleReader>> {
     let code_column = quantizer.column();
 
@@ -995,6 +1051,7 @@ pub(super) async fn shuffle_and_quantize<S: IvfSubIndex + 'static, Q: Quantizati
         code_column,
         options.ivf_params.as_ref(),
         shuffler,
+        split_budget,
     )
     .await?;
     Ok(match shuffle_reader {
@@ -1699,6 +1756,7 @@ mod tests {
             "vec",
             stream::iter([Ok(supplied)]).boxed(),
             reassign.clone(),
+            None,
         )?;
         let reader = shuffle_and_quantize(
             &options,
@@ -1706,6 +1764,7 @@ mod tests {
             &quantizer,
             selected,
             options.shuffler.as_deref().unwrap(),
+            None,
         )
         .await?;
         assert_eq!(reader.partition_size(0)? + reader.partition_size(1)?, 3);
@@ -2934,6 +2993,7 @@ mod tests {
             "vec",
             input,
             RoaringTreemap::from_iter([ids.value(0), ids.value(1)]),
+            None,
         )?
         .try_collect::<Vec<_>>()
         .await?;
@@ -2997,6 +3057,214 @@ mod tests {
             error.to_string().contains("partition 0 is empty"),
             "{error}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn constrained_vector_budget_sizing_and_threshold() {
+        assert_eq!(
+            constrained_vector_batch_bytes_for_limit(Some(256 * 1024 * 1024)),
+            Some(4 * 1024 * 1024)
+        );
+        assert_eq!(
+            constrained_split_sample_bytes_for_limit(Some(256 * 1024 * 1024)),
+            Some(16 * 1024 * 1024)
+        );
+        assert_eq!(
+            constrained_vector_batch_bytes_for_limit(Some(2 * 1024 * 1024 * 1024)),
+            None
+        );
+        assert_eq!(constrained_vector_batch_bytes_for_limit(None), None);
+        assert_eq!(constrained_split_sample_bytes_for_limit(None), None);
+    }
+
+    #[tokio::test]
+    async fn split_shuffle_budget_releases_permit_after_detached_read_cancellation() -> Result<()> {
+        let dataset = dataset().await;
+        let rows = dataset.scan().with_row_id().try_into_batch().await?;
+        let budget = SplitShuffleBudget::acquire_for_limit(Some(256 * 1024 * 1024))
+            .await?
+            .expect("256 MiB limit should acquire constrained budget");
+
+        // Block inside the stream read while holding the budget permit, then drop
+        // the shuffle future mid-read and confirm the permit stays held until the
+        // detached read completes, after which a retry acquires it cleanly.
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let entered_clone = entered.clone();
+        let release_clone = release.clone();
+        let gated_rows = rows.clone();
+        let gated_stream = stream::once(async move {
+            entered_clone.notify_one();
+            release_clone.notified().await;
+            Ok(gated_rows)
+        })
+        .boxed();
+
+        let ivf = model();
+        let quantizer = FlatQuantizer::new(1, DistanceType::L2);
+        let quantizer_col = quantizer.column();
+        let transformer = Arc::new(
+            lance_index::vector::ivf::new_ivf_transformer_with_quantizer(
+                ivf.centroids.clone().unwrap(),
+                DistanceType::L2,
+                "vec",
+                quantizer.into(),
+                None,
+            )?,
+        );
+        let shuffler = create_owned_ivf_shuffler(
+            ivf.num_partitions(),
+            dataset_format_version(&dataset),
+            None,
+        )?;
+        {
+            let shuffle_fut = shuffle_transformed(
+                gated_stream,
+                transformer.clone(),
+                quantizer_col,
+                None,
+                shuffler.as_ref(),
+                Some(budget),
+            );
+            tokio::pin!(shuffle_fut);
+            tokio::select! {
+                _ = &mut shuffle_fut => panic!("gated shuffle unexpectedly completed early"),
+                _ = entered.notified() => {}
+            }
+            // Dropping the inner scope drops the pinned shuffle future while
+            // the detached read task is still blocked.
+        }
+        assert!(
+            CONSTRAINED_SPLIT_SHUFFLE.try_acquire().is_err(),
+            "permit must remain held while detached read task is still running"
+        );
+
+        // Unblock the detached read; the permit must be released promptly.
+        release.notify_one();
+        let retry_budget = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            SplitShuffleBudget::acquire_for_limit(Some(256 * 1024 * 1024)),
+        )
+        .await
+        .expect("permit should be released once detached task finishes")?
+        .expect("256 MiB retry should acquire budget");
+
+        // Verify empty reassign_ids with active budget still slices oversized batches.
+        let bounded = select_vectors(
+            Some(&dataset),
+            "vec",
+            stream::iter([Ok(rows.clone())]).boxed(),
+            RoaringTreemap::new(),
+            Some(&retry_budget),
+        )?
+        .try_collect::<Vec<_>>()
+        .await?;
+        let total_rows: usize = bounded.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total_rows, rows.num_rows());
+        drop(retry_budget);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn multivector_constrained_scan_and_optimize_preserves_all_vectors() -> Result<()> {
+        use crate::index::DatasetIndexExt;
+        use crate::index::loading::DatasetIndexInternalExt;
+        use crate::index::vector::VectorIndexParams;
+        use lance_index::IndexType;
+        use lance_index::optimize::OptimizeOptions;
+        use lance_index::vector::ivf::IvfBuildParams;
+
+        let tmp = tempfile::tempdir()?;
+        let uri = tmp.path().to_str().unwrap();
+        let item = Arc::new(Field::new("item", DataType::Float32, true));
+        let vec_field = Arc::new(Field::new("item", DataType::FixedSizeList(item, 4), true));
+        let schema = Arc::new(arrow_schema::Schema::new(vec![Field::new(
+            "vec",
+            DataType::List(vec_field),
+            false,
+        )]));
+
+        let make_batch = |row_lengths: &[usize], base: f32| -> RecordBatch {
+            let mut offsets = vec![0_i32];
+            let mut flat_vals = Vec::new();
+            for (row_idx, &len) in row_lengths.iter().enumerate() {
+                offsets.push(*offsets.last().unwrap() + len as i32);
+                for v in 0..len {
+                    let val = base + (row_idx as f32) * 0.01 + (v as f32) * 0.001;
+                    flat_vals.extend_from_slice(&[val, val + 1.0, val + 2.0, val + 3.0]);
+                }
+            }
+            let fsl =
+                FixedSizeListArray::try_new_from_values(Float32Array::from(flat_vals), 4).unwrap();
+            let list = arrow_array::ListArray::new(
+                Arc::new(Field::new("item", fsl.data_type().clone(), true)),
+                arrow_buffer::OffsetBuffer::new(offsets.into()),
+                Arc::new(fsl),
+                None,
+            );
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(list)]).unwrap()
+        };
+
+        // Mixed short (1 vector) and long (16 vectors) rows across multiple fragments.
+        let base_lengths: Vec<usize> = (0..20).map(|i| if i % 5 == 0 { 16 } else { 1 }).collect();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(make_batch(&base_lengths, 1.0))], schema.clone()),
+            uri,
+            None,
+        )
+        .await?;
+        let mut ivf = IvfBuildParams::new(2);
+        ivf.target_partition_size = Some(16);
+        let params = VectorIndexParams::with_ivf_flat_params(DistanceType::Cosine, ivf);
+        ds.create_index(
+            &["vec"],
+            IndexType::Vector,
+            Some("mv_idx".into()),
+            &params,
+            true,
+        )
+        .await?;
+
+        let append_lengths: Vec<usize> = (0..30).map(|i| if i % 4 == 0 { 12 } else { 2 }).collect();
+        ds.append(
+            RecordBatchIterator::new(vec![Ok(make_batch(&append_lengths, 100.0))], schema.clone()),
+            None,
+        )
+        .await?;
+
+        // Verify constrained scan configuration sets single-row batches for multivectors.
+        let mut constrained_scan = ds.scan();
+        constrained_scan.project(&["vec"])?.with_row_id();
+        configure_constrained_vector_scan(&mut constrained_scan, &ds, "vec", 128)?;
+        let scanned = constrained_scan
+            .try_into_stream()
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert!(
+            scanned.iter().all(|b| b.num_rows() <= 1),
+            "constrained multivector scan must decode at most 1 row per batch"
+        );
+        let expected_vectors: usize =
+            base_lengths.iter().sum::<usize>() + append_lengths.iter().sum::<usize>();
+        let scanned_vectors: usize = scanned
+            .iter()
+            .map(|b| b["vec"].as_list::<i32>().values().len())
+            .sum();
+        assert_eq!(scanned_vectors, expected_vectors);
+
+        // Optimize and verify all vectors across both fragments are indexed.
+        ds.optimize_indices(&OptimizeOptions::default()).await?;
+        let indices = ds.load_indices().await?;
+        assert_eq!(indices.len(), 1);
+        let idx = ds
+            .open_vector_index("vec", &indices[0].metadata.uuid, &NoOpMetricsCollector)
+            .await?;
+        let indexed_vectors: usize = (0..idx.ivf_model().num_partitions())
+            .map(|p| idx.partition_size(p))
+            .sum();
+        assert_eq!(indexed_vectors, expected_vectors);
         Ok(())
     }
 }

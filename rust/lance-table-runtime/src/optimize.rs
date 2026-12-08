@@ -55,6 +55,10 @@ pub use planning::{
     SourceBudgetSummary, TaskData, plan_compaction,
 };
 pub use remapping::{IgnoreRemap, IndexRemapper, RemapResult, RemappedIndex};
+pub use repack::{
+    RepackFileSpec, RepackFragmentRequest, RepackPlanWithOutputBases,
+    execute_repack_plan_with_output_bases, plan_repack_columns_with_output_bases,
+};
 
 use execution::{
     compaction_snapshot, refuse_stale_output_clustering, resolve_rewrite_output_base,

@@ -284,9 +284,8 @@ pub struct CompactionOptions {
     /// entirely.
     pub max_overlays_per_fragment: Option<usize>,
     /// Repack a fragment's columns into fewer data files when it holds them in
-    /// more than this many ([`FragmentColumnLayoutStats::live_file_count`]);
-    /// this is the only repack trigger. Each `add_columns` backfill adds a
-    /// file per fragment, and no rewrite trigger counts files. A repack keeps
+    /// more than this many ([`FragmentColumnLayoutStats::live_file_count`]).
+    /// Each `add_columns` backfill adds a file per fragment. A repack keeps
     /// rows, fragment ids and index coverage (see
     /// [`CompactionTaskKind::RepackColumns`]) and writes each new file whole,
     /// ignoring `max_bytes_per_file`.
@@ -301,9 +300,9 @@ pub struct CompactionOptions {
     /// possible. Repack tasks come after every rewrite task, so the
     /// `max_source_*` budgets reach them only once the rewrites fit.
     ///
-    /// Defaults to `None` (no repack). Must be at least 1, and must be set
-    /// with [`CompactionScope::RepackColumns`], which also refuses
-    /// `ForceBinaryCopy`.
+    /// Defaults to `None`. When set, must be at least 1. A
+    /// [`CompactionScope::RepackColumns`] run needs either this limit or
+    /// [`DefaultCompactionPlanner::new_with_reclaim_dead_columns`].
     ///
     /// [`FragmentColumnLayoutStats::live_file_count`]: crate::optimize::FragmentColumnLayoutStats::live_file_count
     #[serde(default)]
@@ -597,6 +596,10 @@ impl CompactionOptions {
     }
 
     pub fn validate(&mut self) -> Result<()> {
+        self.validate_for_planning(false)
+    }
+
+    fn validate_for_planning(&mut self, reclaim_dead_columns: bool) -> Result<()> {
         let max_bytes = self
             .max_bytes_per_file
             .unwrap_or_else(|| WriteParams::default().max_bytes_per_file);
@@ -619,10 +622,20 @@ impl CompactionOptions {
                  (use None for no limit)",
             ));
         }
-        // The file count is the only repack trigger, so these runs could
-        // never plan a task.
+        if reclaim_dead_columns {
+            if self.scope == CompactionScope::RewriteFragments {
+                return Err(Error::invalid_input(
+                    "reclaim_dead_columns cannot be used with scope=rewrite_fragments",
+                ));
+            }
+            if self.compaction_mode() == CompactionMode::ForceBinaryCopy {
+                return Err(Error::invalid_input(
+                    "reclaim_dead_columns cannot be used with compaction_mode=force_binary_copy",
+                ));
+            }
+        }
         if self.scope == CompactionScope::RepackColumns {
-            if self.max_data_files_per_fragment.is_none() {
+            if self.max_data_files_per_fragment.is_none() && !reclaim_dead_columns {
                 return Err(Error::invalid_input(
                     "CompactionOptions::scope is RepackColumns but \
                      max_data_files_per_fragment is not set, so no repack would be planned",
@@ -906,8 +919,7 @@ pub enum CompactionScope {
     All,
     /// Only rewrite fragments.
     RewriteFragments,
-    /// Only repack columns. Requires
-    /// [`CompactionOptions::max_data_files_per_fragment`].
+    /// Only repack columns based on the file count or opt-in dead-column reclamation.
     RepackColumns,
 }
 
@@ -974,16 +986,42 @@ pub struct DefaultCompactionPlanner {
     options: CompactionOptions,
     excluded_fragment_ids: RoaringBitmap,
     can_replace_vector_segments: bool,
+    reclaim_dead_columns: bool,
 }
 
 impl DefaultCompactionPlanner {
-    pub fn new(mut options: CompactionOptions) -> Result<Self> {
-        options.validate()?;
+    pub fn new(options: CompactionOptions) -> Result<Self> {
+        Self::with_repack_policy(options, false)
+    }
+
+    /// Enable reclamation of dead columns in one eligible V2 data file per
+    /// fragment. Whole-fragment rewrites take precedence, and the normal
+    /// exclusions and source budgets apply.
+    ///
+    /// ```
+    /// # use lance_table_runtime::optimize::{CompactionOptions, CompactionScope, DefaultCompactionPlanner};
+    /// let planner = DefaultCompactionPlanner::new_with_reclaim_dead_columns(CompactionOptions {
+    ///     scope: CompactionScope::RepackColumns,
+    ///     ..Default::default()
+    /// })?;
+    /// # let _ = planner;
+    /// # Ok::<(), lance_core::Error>(())
+    /// ```
+    pub fn new_with_reclaim_dead_columns(options: CompactionOptions) -> Result<Self> {
+        Self::with_repack_policy(options, true)
+    }
+
+    fn with_repack_policy(
+        mut options: CompactionOptions,
+        reclaim_dead_columns: bool,
+    ) -> Result<Self> {
+        options.validate_for_planning(reclaim_dead_columns)?;
         let excluded_fragment_ids = options.excluded_fragment_ids.iter().copied().collect();
         Ok(Self {
             options,
             excluded_fragment_ids,
             can_replace_vector_segments: false,
+            reclaim_dead_columns,
         })
     }
 
@@ -2000,9 +2038,10 @@ impl DefaultCompactionPlanner {
         dataset: &Table,
         rewritten: &HashSet<u64>,
     ) -> Result<Vec<(TaskData, usize)>> {
-        let Some(max_files) = self.options.max_data_files_per_fragment else {
+        let max_files = self.options.max_data_files_per_fragment;
+        if max_files.is_none() && !self.reclaim_dead_columns {
             return Ok(Vec::new());
-        };
+        }
         // A repack reencodes the columns it moves.
         if matches!(
             self.options.compaction_mode(),
@@ -2014,7 +2053,24 @@ impl DefaultCompactionPlanner {
             );
             return Ok(Vec::new());
         }
+        let schema = dataset.schema();
         let stats = dataset.column_layout_stats();
+        let reclaim = (self.reclaim_dead_columns && stats.iter().any(|s| s.dead_slot_ratio > 0.0))
+            .then(|| {
+                let schema_ids = schema.fields_pre_order().map(|field| field.id).collect();
+                // Dropping one reference to a shared file cannot reclaim it.
+                let mut seen = HashSet::new();
+                let shared_paths = dataset
+                    .manifest
+                    .fragments
+                    .iter()
+                    .flat_map(Fragment::referenced_lance_files)
+                    .filter(|file| file.base_id.is_none())
+                    .map(|file| file.path.as_str())
+                    .filter(|path| !seen.insert(*path))
+                    .collect();
+                (schema_ids, shared_paths)
+            });
         let tasks = dataset
             .manifest
             .fragments
@@ -2026,12 +2082,20 @@ impl DefaultCompactionPlanner {
                         .is_ok_and(|id| self.excluded_fragment_ids.contains(id))
             })
             .filter_map(|(fragment, stats)| {
-                let files = repack::plan_fragment_repack(
-                    dataset.schema(),
-                    fragment,
-                    stats.live_file_count,
-                    max_files,
-                )?;
+                let files = reclaim
+                    .as_ref()
+                    .filter(|_| stats.dead_slot_ratio > 0.0)
+                    .and_then(|(ids, shared_paths)| {
+                        repack::plan_fragment_reclaim(schema, ids, shared_paths, fragment)
+                    })
+                    .or_else(|| {
+                        repack::plan_fragment_repack(
+                            schema,
+                            fragment,
+                            stats.live_file_count,
+                            max_files?,
+                        )
+                    })?;
                 let live_rows = fragment.num_rows().unwrap_or_default();
                 Some((TaskData::repack_columns(fragment.clone(), files), live_rows))
             })

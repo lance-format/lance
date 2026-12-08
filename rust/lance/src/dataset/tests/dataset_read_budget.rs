@@ -14,8 +14,11 @@ use arrow::compute::{concat_batches, sort_to_indices, take_record_batch};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Int32Type};
 use arrow_array::{
-    ArrayRef, BinaryArray, Int32Array, RecordBatch, RecordBatchIterator, UInt64Array,
+    Array, ArrayRef, BinaryArray, BooleanArray, FixedSizeListArray, Float32Array, Int32Array,
+    Int64Array, ListArray, MapArray, RecordBatch, RecordBatchIterator, StringArray, StructArray,
+    UInt8Array, UInt64Array,
 };
+use arrow_buffer::OffsetBuffer;
 use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema};
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::execution::TaskContext;
@@ -45,7 +48,7 @@ use crate::dataset::{ProjectionRequest, WriteParams};
 use crate::index::DatasetIndexExt;
 use crate::index::vector::VectorIndexParams;
 use crate::io::exec::filtered_read::{
-    FilteredReadExec, FilteredReadOptions, FilteredReadThreadingMode, io_buffer_size,
+    FilteredReadExec, FilteredReadOptions, FilteredReadThreadingMode, GatherProbe, io_buffer_size,
 };
 use crate::io::exec::{LanceScanConfig, LanceScanExec, TakeExec};
 use crate::session::Session;
@@ -1305,4 +1308,1334 @@ async fn test_read_budget_take_blob_payloads_wait() {
         .sum();
     assert_eq!(rows, 800);
     assert_released(&dataset);
+}
+
+/// Wide-column late-materialized filtered scan (`OSS-3482` / `ENT-4493` shape):
+/// adaptive row-stream batching avoids 3-row micro-batch fragmentation while
+/// preserving exact row-by-row output order and bounded peak reservations.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn test_row_stream_wide_column_adaptive_batching_and_order() {
+    const FRAGS: usize = 4;
+    const ROWS_PER_FRAG: usize = 256;
+    const PAYLOAD_BYTES: usize = 16 * 1024;
+    const LIMIT: u64 = 64 * 1024 * 1024;
+
+    let dir = TempStrDir::default();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("bucket", DataType::Int64, false),
+        Field::new("payload_0", DataType::Binary, false),
+        Field::new("payload_1", DataType::Binary, false),
+        Field::new("payload_2", DataType::Binary, false),
+        Field::new("payload_3", DataType::Binary, false),
+    ]));
+    for f in 0..FRAGS {
+        let start = (f * ROWS_PER_FRAG) as i64;
+        let ids: Vec<i64> = (start..start + ROWS_PER_FRAG as i64).collect();
+        let buckets: Vec<i64> = ids.iter().map(|id| id % 10).collect();
+        let mut cols: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from(ids.clone())),
+            Arc::new(Int64Array::from(buckets)),
+        ];
+        for c in 0..4u8 {
+            let vals: Vec<Vec<u8>> = ids
+                .iter()
+                .map(|id| vec![(*id as u8).wrapping_add(c); PAYLOAD_BYTES])
+                .collect();
+            let refs: Vec<&[u8]> = vals.iter().map(Vec::as_slice).collect();
+            cols.push(Arc::new(BinaryArray::from(refs)));
+        }
+        let batch = RecordBatch::try_new(schema.clone(), cols).unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch)], schema.clone());
+        let params = WriteParams {
+            mode: if f == 0 {
+                crate::dataset::WriteMode::Overwrite
+            } else {
+                crate::dataset::WriteMode::Append
+            },
+            max_rows_per_file: ROWS_PER_FRAG,
+            data_storage_version: Some(LanceFileVersion::V2_1),
+            ..Default::default()
+        };
+        Dataset::write(reader, &dir, Some(params)).await.unwrap();
+    }
+
+    let unbudgeted = open(&dir, None).await;
+    let budgeted = open(&dir, Some(LIMIT)).await;
+
+    let collect_ids = |batches: &[RecordBatch]| -> Vec<i64> {
+        batches
+            .iter()
+            .flat_map(|b| {
+                b["id"]
+                    .as_primitive::<arrow_array::types::Int64Type>()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect()
+    };
+
+    let mut ref_scan = unbudgeted.scan();
+    ref_scan.filter("bucket < 8").unwrap().batch_size(512);
+    let ref_batches: Vec<RecordBatch> = ref_scan
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+
+    let mut cand_scan = budgeted.scan();
+    cand_scan.filter("bucket < 8").unwrap().batch_size(512);
+    let cand_batches: Vec<RecordBatch> = cand_scan
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+
+    let ref_ids = collect_ids(&ref_batches);
+    let cand_ids = collect_ids(&cand_batches);
+    assert_eq!(
+        cand_ids, ref_ids,
+        "ordered RowStreamRead changed row order or membership"
+    );
+    assert_eq!(cand_ids.len(), 820);
+    // Previously fragmented into ~274 micro-batches of 3 rows; adaptive sizing
+    // should emit far fewer batches (~30-60).
+    assert!(
+        cand_batches.len() < 100,
+        "expected adaptive batching to avoid 3-row micro-batches, got {} batches",
+        cand_batches.len()
+    );
+    let peak = budgeted
+        .session
+        .read_budget()
+        .unwrap()
+        .stats()
+        .peak_reserved_bytes;
+    assert!(peak <= LIMIT, "peak {peak} exceeded limit {LIMIT}");
+    assert_released(&budgeted);
+}
+
+/// R1: Concurrent scans of highly compressible wide text stay bounded on both
+/// `FilteredReadExec` and `LanceScanExec` with the conservative probe cap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn test_compressible_wide_probe_cap_filtered_and_lance_scan() {
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    const ROWS_PER_FRAG: usize = 512;
+    const FRAGS: usize = 2;
+
+    let dir = TempStrDir::default();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("text", DataType::Utf8, false),
+    ]));
+    for f in 0..FRAGS {
+        let start = (f * ROWS_PER_FRAG) as i32;
+        let ids: Vec<i32> = (start..start + ROWS_PER_FRAG as i32).collect();
+        // ~64 KiB repetitive text per row (highly compressible on disk).
+        let vals: Vec<String> = ids
+            .iter()
+            .map(|id| format!("{id:08}").repeat(8192))
+            .collect();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(ids)),
+                Arc::new(arrow_array::StringArray::from(vals)),
+            ],
+        )
+        .unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch)], schema.clone());
+        let params = WriteParams {
+            mode: if f == 0 {
+                crate::dataset::WriteMode::Overwrite
+            } else {
+                crate::dataset::WriteMode::Append
+            },
+            max_rows_per_file: ROWS_PER_FRAG,
+            data_storage_version: Some(LanceFileVersion::V2_1),
+            ..Default::default()
+        };
+        Dataset::write(reader, &dir, Some(params)).await.unwrap();
+    }
+
+    let budgeted = open(&dir, Some(LIMIT)).await;
+    let budget = budgeted.session.read_budget().unwrap();
+
+    // Concurrent FilteredReadExec scans.
+    budget.reset_peak();
+    let futs = (0..4).map(|_| {
+        let ds = budgeted.clone();
+        async move {
+            let plan = FilteredReadExec::try_new(
+                ds.clone(),
+                FilteredReadOptions::basic_full_read(&ds).with_batch_size(256),
+                None,
+            )
+            .unwrap();
+            collect(&plan).await
+        }
+    });
+    let results = within(300, futures::future::join_all(futs)).await;
+    for batches in results {
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, FRAGS * ROWS_PER_FRAG);
+    }
+    assert_released(&budgeted);
+
+    // Concurrent LanceScanExec scans.
+    budget.reset_peak();
+    let futs = (0..4).map(|_| {
+        let ds = budgeted.clone();
+        async move {
+            let plan = fragment_scan(
+                &ds,
+                None,
+                LanceScanConfig {
+                    batch_size: 256,
+                    ..Default::default()
+                },
+            );
+            collect(&plan).await
+        }
+    });
+    let results = within(300, futures::future::join_all(futs)).await;
+    for batches in results {
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, FRAGS * ROWS_PER_FRAG);
+    }
+    assert_released(&budgeted);
+}
+
+/// R2: Same-fragment dense-front + sparse-tail MiniBlock batch and stable row
+/// IDs iteratively split oversized slices before admission and preserve exact
+/// output order.
+#[rstest]
+#[case::physical_ids(false)]
+#[case::stable_row_ids(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_row_stream_dense_to_sparse_miniblock_iterative_split(
+    #[case] enable_stable_row_ids: bool,
+) {
+    const ROWS: usize = 2048;
+    const LIMIT: u64 = 16 * 1024 * 1024; // unit_bytes = 1 MiB
+    let dir = TempStrDir::default();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("text", DataType::Utf8, false),
+    ]));
+    let ids: Vec<i32> = (0..ROWS as i32).collect();
+    let texts: Vec<String> = ids
+        .iter()
+        .map(|i| format!("row_{i:06}_").repeat(32))
+        .collect();
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(ids)),
+            Arc::new(arrow_array::StringArray::from(texts)),
+        ],
+    )
+    .unwrap();
+    let params = WriteParams {
+        max_rows_per_file: ROWS,
+        enable_stable_row_ids,
+        data_storage_version: Some(LanceFileVersion::V2_1),
+        file_writer_options: Some(FileWriterOptions {
+            max_page_bytes: Some(32 * 1024),
+            data_cache_bytes: Some(32 * 1024),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        &dir,
+        Some(params),
+    )
+    .await
+    .unwrap();
+
+    let dataset = open(&dir, Some(LIMIT)).await;
+    // Dense front (0..32) + sparse tail spread across the entire fragment.
+    let mut keys: Vec<u64> = (0..32).collect();
+    keys.extend((64..ROWS as u64).step_by(64));
+    let expected_ids: Vec<i32> = keys.iter().map(|&k| k as i32).collect();
+
+    let batches = read_row_ids(&dataset, keys).await;
+    let got_ids: Vec<i32> = batches
+        .iter()
+        .flat_map(|b| b["id"].as_primitive::<Int32Type>().values().iter().copied())
+        .collect();
+    assert_eq!(got_ids, expected_ids);
+    assert_released(&dataset);
+}
+
+/// R2 + Gate-2 Item 2: Repeated 512 KiB Binary key on a payload-only projection
+/// (no extra columns in `new_fields_schema`) isolates Binary offset accounting:
+/// `8 × 512 KiB = 4 MiB` exact, so `(8 + 1) × 4 B = 36 B` offsets force every
+/// gather batch to `<= 7` wide rows and every gather entry to `<= 4 MiB` on
+/// both ordered and unordered `RowStreamRead` paths.
+#[rstest]
+#[case::ordered(false)]
+#[case::unordered(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_row_stream_repeated_wide_key_chunked_gather_bounds(#[case] unordered: bool) {
+    const LIMIT: u64 = 64 * 1024 * 1024; // unit_bytes = 4 MiB
+    const UNIT_BYTES: u64 = 4 * 1024 * 1024;
+    const WIDE_BYTES: usize = 512 * 1024;
+    const REPEATS: usize = 64;
+
+    let dir = TempStrDir::default();
+    let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+        "payload",
+        DataType::Binary,
+        false,
+    )]));
+    // Rows 0..64 are narrow (16 B); row 64 is highly compressible 512 KiB Binary.
+    let mut vals: Vec<Vec<u8>> = (0..64).map(|i| vec![i as u8; 16]).collect();
+    vals.push(vec![0xAB; WIDE_BYTES]);
+    let refs: Vec<&[u8]> = vals.iter().map(Vec::as_slice).collect();
+    let batch =
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(BinaryArray::from(refs))]).unwrap();
+    let params = WriteParams {
+        max_rows_per_file: 65,
+        data_storage_version: Some(LanceFileVersion::V2_1),
+        ..Default::default()
+    };
+    Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        &dir,
+        Some(params),
+    )
+    .await
+    .unwrap();
+
+    let dataset = open(&dir, Some(LIMIT)).await;
+    // Batch 0: narrow keys only (teaches tiny decoded_per_row).
+    let b0 = RecordBatch::try_from_iter([(
+        ROW_ID,
+        Arc::new(UInt64Array::from((0..16u64).collect::<Vec<_>>())) as ArrayRef,
+    )])
+    .unwrap();
+    // Batch 1: 63 narrow 1× keys + 1 wide 512 KiB key repeated 64× (32 MiB output!).
+    let mut b1_keys: Vec<u64> = (1..64u64).collect();
+    b1_keys.extend(std::iter::repeat_n(64u64, REPEATS));
+    let b1 =
+        RecordBatch::try_from_iter([(ROW_ID, Arc::new(UInt64Array::from(b1_keys)) as ArrayRef)])
+            .unwrap();
+
+    let input_schema = b1.schema();
+    let input = MemorySourceConfig::try_new_exec(&[vec![b0, b1]], input_schema, None).unwrap();
+    let gather_probe = Arc::new(GatherProbe::default());
+    let mut options = FilteredReadOptions::basic_full_read(&dataset)
+        .with_batch_size(512)
+        .with_gather_probe(gather_probe.clone());
+    options.unordered_row_stream = unordered;
+    let plan = FilteredReadExec::try_new(dataset.clone(), options, Some(input)).unwrap();
+    let batches = within(300, collect(&plan)).await;
+
+    let calls = gather_probe.snapshot();
+    assert!(
+        calls.len() >= 9,
+        "expected >= 9 chunked gather calls for 64×512 KiB Binary (max 7 wide rows/gather), got {}",
+        calls.len()
+    );
+    for rec in &calls {
+        assert!(
+            rec.estimated_alloc_bytes <= UNIT_BYTES,
+            "gather estimated allocation {} exceeded unit_bytes {UNIT_BYTES} (rows={})",
+            rec.estimated_alloc_bytes,
+            rec.rows
+        );
+        assert!(
+            rec.actual_bytes <= UNIT_BYTES,
+            "gather actual output {} exceeded unit_bytes {UNIT_BYTES} (rows={})",
+            rec.actual_bytes,
+            rec.rows
+        );
+    }
+
+    // Verify exact row count, max 7 wide rows per batch, and payload contents.
+    let mut wide_count = 0usize;
+    let mut narrow_count = 0usize;
+    let mut total_rows = 0usize;
+    for batch in &batches {
+        total_rows += batch.num_rows();
+        let payloads = batch["payload"].as_binary::<i32>();
+        let mut batch_wide = 0usize;
+        for i in 0..batch.num_rows() {
+            let v = payloads.value(i);
+            if v.len() == WIDE_BYTES {
+                assert!(v.iter().all(|&b| b == 0xAB));
+                wide_count += 1;
+                batch_wide += 1;
+            } else {
+                assert_eq!(v.len(), 16);
+                narrow_count += 1;
+            }
+        }
+        assert!(
+            batch_wide <= 7,
+            "Binary offset boundary violated: {batch_wide} wide 512 KiB rows in one gather batch"
+        );
+    }
+    assert_eq!(wide_count, REPEATS);
+    assert_eq!(narrow_count, 16 + 63);
+    assert_eq!(total_rows, 16 + 63 + REPEATS);
+    let peak = dataset
+        .session
+        .read_budget()
+        .unwrap()
+        .stats()
+        .peak_reserved_bytes;
+    assert!(
+        peak < (REPEATS * WIDE_BYTES) as u64 / 2,
+        "peak {peak} was not bounded by chunked gather"
+    );
+    assert_released(&dataset);
+}
+
+fn total_array_buffer_capacity(data: &arrow::array::ArrayData) -> usize {
+    let own: usize = data.buffers().iter().map(|b| b.capacity()).sum();
+    let null: usize = data.nulls().map_or(0, |n| n.buffer().capacity());
+    let children: usize = data
+        .child_data()
+        .iter()
+        .map(total_array_buffer_capacity)
+        .sum();
+    own + null + children
+}
+
+/// R2 + Gate-2 Item 1: Skewed `List<UInt8>` (1 empty list + 1 × 2 MiB list)
+/// taking empty 64× + wide 1× accounts for Arrow `take_list`'s `MutableArrayData`
+/// preallocation (`child_len / source_rows * chunk_rows`) so actual child buffer
+/// capacity stays `<= unit_bytes` (not 65 MiB).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_row_stream_skewed_list_take_capacity_bounded() {
+    const LIMIT: u64 = 64 * 1024 * 1024; // unit_bytes = 4 MiB
+    const UNIT_BYTES: usize = 4 * 1024 * 1024;
+    const WIDE_LIST_LEN: usize = 2 * 1024 * 1024;
+
+    let dir = TempStrDir::default();
+    let item_field = Arc::new(Field::new("item", DataType::UInt8, false));
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("bytes_list", DataType::List(item_field.clone()), false),
+    ]));
+    let values = Arc::new(UInt8Array::from(vec![7u8; WIDE_LIST_LEN])) as ArrayRef;
+    let offsets = OffsetBuffer::new(vec![0i32, 0i32, WIDE_LIST_LEN as i32].into());
+    let list_array = ListArray::new(item_field, offsets, values, None);
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int32Array::from(vec![0, 1])), Arc::new(list_array)],
+    )
+    .unwrap();
+    let params = WriteParams {
+        max_rows_per_file: 2,
+        data_storage_version: Some(LanceFileVersion::V2_1),
+        ..Default::default()
+    };
+    Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        &dir,
+        Some(params),
+    )
+    .await
+    .unwrap();
+
+    let dataset = open(&dir, Some(LIMIT)).await;
+    let mut keys = vec![0u64; 64];
+    keys.push(1u64);
+    let input_batch =
+        RecordBatch::try_from_iter([(ROW_ID, Arc::new(UInt64Array::from(keys)) as ArrayRef)])
+            .unwrap();
+    let input_schema = input_batch.schema();
+    let input = MemorySourceConfig::try_new_exec(&[vec![input_batch]], input_schema, None).unwrap();
+    let options = FilteredReadOptions::basic_full_read(&dataset).with_batch_size(512);
+    let plan = FilteredReadExec::try_new(dataset.clone(), options, Some(input)).unwrap();
+    let batches = within(300, collect(&plan)).await;
+
+    let mut empty_count = 0usize;
+    let mut wide_count = 0usize;
+    for batch in &batches {
+        let list = batch["bytes_list"].as_list::<i32>();
+        let child_data = list.values().to_data();
+        let child_cap = child_data.buffers()[0].capacity();
+        assert!(
+            child_cap <= UNIT_BYTES,
+            "Arrow take_list over-allocated child buffer capacity {child_cap} > {UNIT_BYTES} (rows={})",
+            batch.num_rows()
+        );
+        for i in 0..batch.num_rows() {
+            let len = list.value_length(i) as usize;
+            if len == 0 {
+                empty_count += 1;
+            } else {
+                assert_eq!(len, WIDE_LIST_LEN);
+                wide_count += 1;
+            }
+        }
+    }
+    assert_eq!(empty_count, 64);
+    assert_eq!(wide_count, 1);
+    assert_released(&dataset);
+}
+
+/// R2 + Gate-2 Finding 1:
+/// 1. `List<UInt8>` with 384 KiB + 512 KiB source rows taking `[0, 1×7]` must
+///    account for Arrow `MutableBuffer::reserve` capacity doubling (3.5 MiB ->
+///    7 MiB if all 8 rows enter one chunk) so actual child buffer capacity stays
+///    `<= unit_bytes` (4 MiB).
+/// 2. `Map<Utf8, Binary>` with skewed empty + 512 KiB entry repeated 16× takes
+///    via Arrow's `take_list` on `map.entries()` and must keep actual Map +
+///    entries buffer capacity `<= unit_bytes` (4 MiB).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_row_stream_list_growth_doubling_and_map_take_capacity_bounded() {
+    const LIMIT: u64 = 64 * 1024 * 1024; // unit_bytes = 4 MiB
+    const UNIT_BYTES: usize = 4 * 1024 * 1024;
+
+    // --- Case 1: List<UInt8> growth doubling (384 KiB + 512 KiB × 7) ---
+    {
+        const SMALL_LEN: usize = 384 * 1024;
+        const LARGE_LEN: usize = 512 * 1024;
+
+        let dir = TempStrDir::default();
+        let item_field = Arc::new(Field::new("item", DataType::UInt8, false));
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "bytes_list",
+            DataType::List(item_field.clone()),
+            false,
+        )]));
+        let mut raw = vec![0x11u8; SMALL_LEN];
+        raw.extend(std::iter::repeat_n(0x22u8, LARGE_LEN));
+        let values = Arc::new(UInt8Array::from(raw)) as ArrayRef;
+        let offsets =
+            OffsetBuffer::new(vec![0i32, SMALL_LEN as i32, (SMALL_LEN + LARGE_LEN) as i32].into());
+        let list_array = ListArray::new(item_field, offsets, values, None);
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(list_array)]).unwrap();
+        let params = WriteParams {
+            max_rows_per_file: 2,
+            data_storage_version: Some(LanceFileVersion::V2_1),
+            ..Default::default()
+        };
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            &dir,
+            Some(params),
+        )
+        .await
+        .unwrap();
+
+        let dataset = open(&dir, Some(LIMIT)).await;
+        let keys = vec![0u64, 1, 1, 1, 1, 1, 1, 1];
+        let input_batch =
+            RecordBatch::try_from_iter([(ROW_ID, Arc::new(UInt64Array::from(keys)) as ArrayRef)])
+                .unwrap();
+        let input_schema = input_batch.schema();
+        let input =
+            MemorySourceConfig::try_new_exec(&[vec![input_batch]], input_schema, None).unwrap();
+        let options = FilteredReadOptions::basic_full_read(&dataset).with_batch_size(512);
+        let plan = FilteredReadExec::try_new(dataset.clone(), options, Some(input)).unwrap();
+        let batches = within(300, collect(&plan)).await;
+
+        assert!(
+            batches.len() >= 2,
+            "expected List doubling estimator to split 384 KiB + 7×512 KiB into >= 2 chunks"
+        );
+        let mut lens = Vec::new();
+        for batch in &batches {
+            let list = batch["bytes_list"].as_list::<i32>();
+            let child_cap = list.values().to_data().buffers()[0].capacity();
+            let total_cap = total_array_buffer_capacity(&list.to_data());
+            assert!(
+                child_cap <= UNIT_BYTES && total_cap <= UNIT_BYTES,
+                "List child/total buffer capacity ({child_cap} / {total_cap}) exceeded {UNIT_BYTES} (rows={})",
+                batch.num_rows()
+            );
+            for i in 0..batch.num_rows() {
+                let slice = list.value(i);
+                let u8s = slice.as_primitive::<arrow_array::types::UInt8Type>();
+                lens.push(u8s.len());
+                let expected_byte = if u8s.len() == SMALL_LEN { 0x11 } else { 0x22 };
+                assert!(u8s.values().iter().all(|&b| b == expected_byte));
+            }
+        }
+        assert_eq!(
+            lens,
+            vec![
+                SMALL_LEN, LARGE_LEN, LARGE_LEN, LARGE_LEN, LARGE_LEN, LARGE_LEN, LARGE_LEN,
+                LARGE_LEN,
+            ]
+        );
+        assert_released(&dataset);
+    }
+
+    // --- Case 2: Map<Utf8, Binary> skewed repeated large entry ---
+    {
+        const MAP_VAL_BYTES: usize = 512 * 1024;
+        const REPEATS: usize = 16;
+
+        let dir = TempStrDir::default();
+        let key_field = Arc::new(Field::new("key", DataType::Utf8, false));
+        let val_field = Arc::new(Field::new("value", DataType::Binary, false));
+        let entries_fields = Fields::from(vec![key_field.clone(), val_field.clone()]);
+        let entries_field = Arc::new(Field::new(
+            "entries",
+            DataType::Struct(entries_fields.clone()),
+            false,
+        ));
+        let map_type = DataType::Map(entries_field.clone(), false);
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new("m", map_type, false)]));
+
+        let keys_arr = Arc::new(StringArray::from(vec!["big"])) as ArrayRef;
+        let big_payload = vec![0x5Au8; MAP_VAL_BYTES];
+        let vals_arr = Arc::new(BinaryArray::from(vec![big_payload.as_slice()])) as ArrayRef;
+        let entries_struct = StructArray::new(entries_fields, vec![keys_arr, vals_arr], None);
+        // Row 0: empty map; Row 1: 1 entry ("big" -> 512 KiB Binary).
+        let map_offsets = OffsetBuffer::new(vec![0i32, 0i32, 1i32].into());
+        let map_array = MapArray::new(entries_field, map_offsets, entries_struct, None, false);
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(map_array)]).unwrap();
+        let params = WriteParams {
+            max_rows_per_file: 2,
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        };
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            &dir,
+            Some(params),
+        )
+        .await
+        .unwrap();
+
+        let dataset = open(&dir, Some(LIMIT)).await;
+        let mut keys = vec![0u64];
+        keys.extend(std::iter::repeat_n(1u64, REPEATS));
+        let input_batch =
+            RecordBatch::try_from_iter([(ROW_ID, Arc::new(UInt64Array::from(keys)) as ArrayRef)])
+                .unwrap();
+        let input_schema = input_batch.schema();
+        let input =
+            MemorySourceConfig::try_new_exec(&[vec![input_batch]], input_schema, None).unwrap();
+        let options = FilteredReadOptions::basic_full_read(&dataset).with_batch_size(512);
+        let plan = FilteredReadExec::try_new(dataset.clone(), options, Some(input)).unwrap();
+        let batches = within(300, collect(&plan)).await;
+
+        assert!(
+            batches.len() >= 4,
+            "expected Map chunked gather to split 16×512 KiB entries into >= 4 chunks, got {}",
+            batches.len()
+        );
+        let mut empty_maps = 0usize;
+        let mut big_maps = 0usize;
+        for batch in &batches {
+            let map = batch["m"].as_map();
+            let total_cap = total_array_buffer_capacity(&map.to_data());
+            assert!(
+                total_cap <= UNIT_BYTES,
+                "Map take buffer capacity {total_cap} exceeded {UNIT_BYTES} (rows={})",
+                batch.num_rows()
+            );
+            for i in 0..batch.num_rows() {
+                let entry = map.value(i);
+                if entry.len() == 0 {
+                    empty_maps += 1;
+                } else {
+                    assert_eq!(entry.len(), 1);
+                    let ks = entry.column(0).as_string::<i32>();
+                    let vs = entry.column(1).as_binary::<i32>();
+                    assert_eq!(ks.value(0), "big");
+                    assert_eq!(vs.value(0).len(), MAP_VAL_BYTES);
+                    assert!(vs.value(0).iter().all(|&b| b == 0x5A));
+                    big_maps += 1;
+                }
+            }
+        }
+        assert_eq!(empty_maps, 1);
+        assert_eq!(big_maps, REPEATS);
+        assert_released(&dataset);
+    }
+}
+
+/// Gate-2 Round 2 regression:
+/// 1. Nested `List<List<FixedSizeList<Float32, 768>>>` (1 row with 64 inner
+///    lists and 1 total vector, repeated 32×): Arrow `MutableArrayData::new`
+///    propagates initial capacity `64 × chunk_rows` down into the
+///    `FixedSizeList` builder (`64 × 32 × 768 × 4 B = 6 MiB` if unchunked).
+///    Actual total Arrow buffer capacity per chunk must stay `<= unit_bytes` (4 MiB).
+/// 2. `List<Binary>` (1 row with 4,096 valid empty binaries, repeated 224×):
+///    Arrow `new_buffers` preallocates `1 B/slot` in the Binary values buffer
+///    alongside `4 B/slot` offsets (`> 4.375 MiB` if unchunked). Actual total
+///    Arrow buffer capacity per chunk must stay `<= unit_bytes` (4 MiB).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_row_stream_nested_list_and_list_of_empty_binary_capacity_bounded() {
+    const LIMIT: u64 = 64 * 1024 * 1024; // unit_bytes = 4 MiB
+    const UNIT_BYTES: usize = 4 * 1024 * 1024;
+
+    // --- Case 1: List<List<FixedSizeList<Float32, 768>>> ---
+    {
+        const INNER_LISTS: usize = 64;
+        const DIM: i32 = 768;
+        const REPEATS: usize = 32;
+
+        let dir = TempStrDir::default();
+        let f32_field = Arc::new(Field::new("item", DataType::Float32, false));
+        let fsl_field = Arc::new(Field::new(
+            "item",
+            DataType::FixedSizeList(f32_field.clone(), DIM),
+            false,
+        ));
+        let inner_list_field =
+            Arc::new(Field::new("item", DataType::List(fsl_field.clone()), false));
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "nested",
+            DataType::List(inner_list_field.clone()),
+            false,
+        )]));
+
+        let f32_vals = Arc::new(Float32Array::from(vec![1.5f32; DIM as usize])) as ArrayRef;
+        let fsl = Arc::new(FixedSizeListArray::new(f32_field, DIM, f32_vals, None)) as ArrayRef;
+        // 63 empty inner lists + 1 inner list holding the single 768-d vector.
+        let mut inner_offsets = vec![0i32; INNER_LISTS];
+        inner_offsets.push(1i32);
+        let inner_list = Arc::new(ListArray::new(
+            fsl_field,
+            OffsetBuffer::new(inner_offsets.into()),
+            fsl,
+            None,
+        )) as ArrayRef;
+        let outer_list = ListArray::new(
+            inner_list_field,
+            OffsetBuffer::new(vec![0i32, INNER_LISTS as i32].into()),
+            inner_list,
+            None,
+        );
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(outer_list)]).unwrap();
+        let params = WriteParams {
+            max_rows_per_file: 1,
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        };
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            &dir,
+            Some(params),
+        )
+        .await
+        .unwrap();
+
+        let dataset = open(&dir, Some(LIMIT)).await;
+        let input_batch = RecordBatch::try_from_iter([(
+            ROW_ID,
+            Arc::new(UInt64Array::from(vec![0u64; REPEATS])) as ArrayRef,
+        )])
+        .unwrap();
+        let input_schema = input_batch.schema();
+        let input =
+            MemorySourceConfig::try_new_exec(&[vec![input_batch]], input_schema, None).unwrap();
+        let options = FilteredReadOptions::basic_full_read(&dataset).with_batch_size(512);
+        let plan = FilteredReadExec::try_new(dataset.clone(), options, Some(input)).unwrap();
+        let batches = within(300, collect(&plan)).await;
+
+        assert!(
+            batches.len() >= 2,
+            "expected nested List<List<FixedSizeList<Float32, 768>>> to split 32 repeats into >= 2 chunks"
+        );
+        let mut total_rows = 0usize;
+        for batch in &batches {
+            let col = batch["nested"].as_list::<i32>();
+            let total_cap = total_array_buffer_capacity(&col.to_data());
+            assert!(
+                total_cap <= UNIT_BYTES,
+                "nested list take buffer capacity {total_cap} exceeded {UNIT_BYTES} (rows={})",
+                batch.num_rows()
+            );
+            for i in 0..batch.num_rows() {
+                let inner = col.value(i);
+                let inner_list = inner.as_list::<i32>();
+                assert_eq!(inner_list.len(), INNER_LISTS);
+                assert_eq!(inner_list.value_length(0), 0);
+                assert_eq!(inner_list.value_length(INNER_LISTS - 1), 1);
+                total_rows += 1;
+            }
+        }
+        assert_eq!(total_rows, REPEATS);
+        assert_released(&dataset);
+    }
+
+    // --- Case 2: List<Binary> with 4,096 valid empty binary entries × 224 ---
+    {
+        const ELEMS: usize = 4096;
+        const REPEATS: usize = 224;
+
+        let dir = TempStrDir::default();
+        let bin_field = Arc::new(Field::new("item", DataType::Binary, false));
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "bins",
+            DataType::List(bin_field.clone()),
+            false,
+        )]));
+        let empty_bins = Arc::new(BinaryArray::from(vec![b"".as_slice(); ELEMS])) as ArrayRef;
+        let list_array = ListArray::new(
+            bin_field,
+            OffsetBuffer::new(vec![0i32, ELEMS as i32].into()),
+            empty_bins,
+            None,
+        );
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(list_array)]).unwrap();
+        let params = WriteParams {
+            max_rows_per_file: 1,
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        };
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            &dir,
+            Some(params),
+        )
+        .await
+        .unwrap();
+
+        let dataset = open(&dir, Some(LIMIT)).await;
+        let input_batch = RecordBatch::try_from_iter([(
+            ROW_ID,
+            Arc::new(UInt64Array::from(vec![0u64; REPEATS])) as ArrayRef,
+        )])
+        .unwrap();
+        let input_schema = input_batch.schema();
+        let input =
+            MemorySourceConfig::try_new_exec(&[vec![input_batch]], input_schema, None).unwrap();
+        let options = FilteredReadOptions::basic_full_read(&dataset).with_batch_size(512);
+        let plan = FilteredReadExec::try_new(dataset.clone(), options, Some(input)).unwrap();
+        let batches = within(300, collect(&plan)).await;
+
+        assert!(
+            batches.len() >= 2,
+            "expected List<Binary> (4096 empty × 224) to split into >= 2 chunks"
+        );
+        let mut total_rows = 0usize;
+        for batch in &batches {
+            let col = batch["bins"].as_list::<i32>();
+            let total_cap = total_array_buffer_capacity(&col.to_data());
+            assert!(
+                total_cap <= UNIT_BYTES,
+                "List<Binary> take buffer capacity {total_cap} exceeded {UNIT_BYTES} (rows={})",
+                batch.num_rows()
+            );
+            for i in 0..batch.num_rows() {
+                assert_eq!(col.value_length(i) as usize, ELEMS);
+                total_rows += 1;
+            }
+        }
+        assert_eq!(total_rows, REPEATS);
+        assert_released(&dataset);
+    }
+
+    // --- Case 3: List<Binary> with 4,095 valid empty binaries × 193 (offset +4B reserve doubling) ---
+    {
+        const ELEMS: usize = 4095;
+        const REPEATS: usize = 193;
+
+        let dir = TempStrDir::default();
+        let bin_field = Arc::new(Field::new("item", DataType::Binary, false));
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "bins",
+            DataType::List(bin_field.clone()),
+            false,
+        )]));
+        let empty_bins = Arc::new(BinaryArray::from(vec![b"".as_slice(); ELEMS])) as ArrayRef;
+        let list_array = ListArray::new(
+            bin_field,
+            OffsetBuffer::new(vec![0i32, ELEMS as i32].into()),
+            empty_bins,
+            None,
+        );
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(list_array)]).unwrap();
+        let params = WriteParams {
+            max_rows_per_file: 1,
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        };
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            &dir,
+            Some(params),
+        )
+        .await
+        .unwrap();
+
+        let dataset = open(&dir, Some(LIMIT)).await;
+        let input_batch = RecordBatch::try_from_iter([(
+            ROW_ID,
+            Arc::new(UInt64Array::from(vec![0u64; REPEATS])) as ArrayRef,
+        )])
+        .unwrap();
+        let input_schema = input_batch.schema();
+        let input =
+            MemorySourceConfig::try_new_exec(&[vec![input_batch]], input_schema, None).unwrap();
+        let options = FilteredReadOptions::basic_full_read(&dataset).with_batch_size(512);
+        let plan = FilteredReadExec::try_new(dataset.clone(), options, Some(input)).unwrap();
+        let batches = within(300, collect(&plan)).await;
+
+        assert!(
+            batches.len() >= 2,
+            "expected List<Binary> (4095 empty × 193) to split before offset +4B reserve doubling"
+        );
+        let mut total_rows = 0usize;
+        for batch in &batches {
+            let col = batch["bins"].as_list::<i32>();
+            let total_cap = total_array_buffer_capacity(&col.to_data());
+            assert!(
+                total_cap <= UNIT_BYTES,
+                "List<Binary> 4095×193 take buffer capacity {total_cap} exceeded {UNIT_BYTES} (rows={})",
+                batch.num_rows()
+            );
+            for i in 0..batch.num_rows() {
+                assert_eq!(col.value_length(i) as usize, ELEMS);
+                total_rows += 1;
+            }
+        }
+        assert_eq!(total_rows, REPEATS);
+        assert_released(&dataset);
+    }
+
+    // --- Case 4: List<Boolean> with nullable children (65,535 & 65,536 alternating 120× each) ---
+    {
+        const LEN0: usize = 65_535;
+        const LEN1: usize = 65_536;
+        const PAIRS: usize = 120;
+
+        let dir = TempStrDir::default();
+        let bool_field = Arc::new(Field::new("item", DataType::Boolean, true));
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "bools",
+            DataType::List(bool_field.clone()),
+            false,
+        )]));
+        let mut bool_vals = Vec::with_capacity(LEN0 + LEN1);
+        bool_vals.push(None);
+        bool_vals.extend(std::iter::repeat_n(Some(true), LEN0 - 1));
+        bool_vals.push(None);
+        bool_vals.extend(std::iter::repeat_n(Some(false), LEN1 - 1));
+        let child = Arc::new(BooleanArray::from(bool_vals)) as ArrayRef;
+        let list_array = ListArray::new(
+            bool_field,
+            OffsetBuffer::new(vec![0i32, LEN0 as i32, (LEN0 + LEN1) as i32].into()),
+            child,
+            None,
+        );
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(list_array)]).unwrap();
+        let params = WriteParams {
+            max_rows_per_file: 2,
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        };
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            &dir,
+            Some(params),
+        )
+        .await
+        .unwrap();
+
+        let dataset = open(&dir, Some(LIMIT)).await;
+        let mut keys = Vec::with_capacity(PAIRS * 2);
+        for _ in 0..PAIRS {
+            keys.push(0u64);
+            keys.push(1u64);
+        }
+        let input_batch =
+            RecordBatch::try_from_iter([(ROW_ID, Arc::new(UInt64Array::from(keys)) as ArrayRef)])
+                .unwrap();
+        let input_schema = input_batch.schema();
+        let input =
+            MemorySourceConfig::try_new_exec(&[vec![input_batch]], input_schema, None).unwrap();
+        let options = FilteredReadOptions::basic_full_read(&dataset).with_batch_size(512);
+        let plan = FilteredReadExec::try_new(dataset.clone(), options, Some(input)).unwrap();
+        let batches = within(300, collect(&plan)).await;
+
+        assert!(
+            batches.len() >= 2,
+            "expected List<Boolean> (65535/65536 × 120) to split before unrounded validity bitmap doubling"
+        );
+        let mut total_rows = 0usize;
+        let mut len0_count = 0usize;
+        let mut len1_count = 0usize;
+        for batch in &batches {
+            let col = batch["bools"].as_list::<i32>();
+            let total_cap = total_array_buffer_capacity(&col.to_data());
+            assert!(
+                total_cap <= UNIT_BYTES,
+                "List<Boolean> validity take buffer capacity {total_cap} exceeded {UNIT_BYTES} (rows={})",
+                batch.num_rows()
+            );
+            for i in 0..batch.num_rows() {
+                let slice = col.value(i);
+                assert_eq!(slice.null_count(), 1);
+                if slice.len() == LEN0 {
+                    len0_count += 1;
+                } else {
+                    assert_eq!(slice.len(), LEN1);
+                    len1_count += 1;
+                }
+                total_rows += 1;
+            }
+        }
+        assert_eq!(len0_count, PAIRS);
+        assert_eq!(len1_count, PAIRS);
+        assert_eq!(total_rows, PAIRS * 2);
+        assert_released(&dataset);
+    }
+}
+
+/// R2 + Gate-2 Item 3: Pausing consumer polling after Chunk 0 does NOT start
+/// Chunk 1's gather, retains the unique decoded `read_data` reservation while
+/// paused, and resumes Chunk 1 of the exact same gather once polled again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_row_stream_chunked_gather_lazy_poll_boundary() {
+    const LIMIT: u64 = 64 * 1024 * 1024; // unit_bytes = 4 MiB
+    const WIDE_BYTES: usize = 1024 * 1024;
+    const REPEATS: usize = 20;
+
+    let dir = TempStrDir::default();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("payload", DataType::Binary, false),
+    ]));
+    // Rows 0..16 are narrow (16 B); row 16 is highly compressible 1 MiB Binary
+    // so after narrow batch 0, batch 1 exercises Layer 2's lazy chunked gather.
+    let ids: Vec<i32> = (0..17).collect();
+    let mut vals: Vec<Vec<u8>> = (0..16).map(|i| vec![i as u8; 16]).collect();
+    vals.push(vec![0xCD; WIDE_BYTES]);
+    let refs: Vec<&[u8]> = vals.iter().map(Vec::as_slice).collect();
+    let data = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(ids)),
+            Arc::new(BinaryArray::from(refs)),
+        ],
+    )
+    .unwrap();
+    let params = WriteParams {
+        max_rows_per_file: 17,
+        data_storage_version: Some(LanceFileVersion::V2_1),
+        ..Default::default()
+    };
+    Dataset::write(
+        RecordBatchIterator::new(vec![Ok(data)], schema),
+        &dir,
+        Some(params),
+    )
+    .await
+    .unwrap();
+
+    let dataset = open(&dir, Some(LIMIT)).await;
+    let budget = dataset.session.read_budget().unwrap();
+
+    let b0 = RecordBatch::try_from_iter([(
+        ROW_ID,
+        Arc::new(UInt64Array::from((0..16u64).collect::<Vec<_>>())) as ArrayRef,
+    )])
+    .unwrap();
+    let b1 = RecordBatch::try_from_iter([(
+        ROW_ID,
+        Arc::new(UInt64Array::from(vec![16u64; REPEATS])) as ArrayRef,
+    )])
+    .unwrap();
+    let input_schema = b1.schema();
+    let input = MemorySourceConfig::try_new_exec(&[vec![b0, b1]], input_schema, None).unwrap();
+    let gather_probe = Arc::new(GatherProbe::default());
+    let options = FilteredReadOptions::basic_full_read(&dataset)
+        .with_batch_size(512)
+        .with_gather_probe(gather_probe.clone());
+    let plan = FilteredReadExec::try_new(dataset.clone(), options, Some(input)).unwrap();
+    let mut stream = plan.execute(0, context()).unwrap();
+
+    // Drain narrow Batch 0 and yield Chunk 0 of Batch 1 (then drop Chunk 0).
+    let mut total_rows = 0usize;
+    while gather_probe.snapshot().is_empty() {
+        let batch = within(30, stream.try_next()).await.unwrap().unwrap();
+        total_rows += batch.num_rows();
+    }
+    let after_chunk0 = gather_probe.snapshot();
+    assert_eq!(after_chunk0.len(), 1);
+    assert_eq!(after_chunk0[0].chunk_index, 0);
+
+    // Pause polling: Chunk 1 must NOT be gathered until polled again, while
+    // unique `read_data` (>= 1 MiB) remains actively reserved for Chunk 1.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        gather_probe.snapshot().len(),
+        1,
+        "chunk 1 started gathering while consumer paused polling"
+    );
+    let held_while_paused = budget.reserved_bytes();
+    assert!(
+        held_while_paused >= WIDE_BYTES as u64 && held_while_paused <= 2 * WIDE_BYTES as u64,
+        "paused reservation {held_while_paused} must reflect retained unique read_data (>= {WIDE_BYTES}) without chunk 1"
+    );
+
+    // Poll Chunk 1 and verify it belongs to the exact same gather_id with chunk_index == 1.
+    let chunk1 = within(30, stream.try_next()).await.unwrap().unwrap();
+    total_rows += chunk1.num_rows();
+    drop(chunk1);
+    let after_chunk1 = gather_probe.snapshot();
+    assert_eq!(after_chunk1.len(), 2);
+    assert_eq!(
+        after_chunk1[1].gather_id, after_chunk0[0].gather_id,
+        "chunk 1 must come from the same prepared batch gather"
+    );
+    assert_eq!(after_chunk1[1].chunk_index, 1);
+
+    while let Some(batch) = within(30, stream.try_next()).await.unwrap() {
+        total_rows += batch.num_rows();
+    }
+    assert_eq!(total_rows, 16 + REPEATS);
+    assert_released(&dataset);
+}
+
+/// Gate-2 Finding 2: When Fragment 0 is tiny (so `initial_fragment_estimate`
+/// does not cut the probe) and all selected keys hit a later highly-compressed
+/// Fragment 1 whose raw estimate lies between `unit_bytes / 16` and
+/// `unit_bytes`, the first unmeasured batch must still be cut to
+/// `<= PROBE_UNIT_ROWS` (128) rather than decoding all 512 rows (~64 MiB) at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_row_stream_probe_cap_on_later_compressed_fragment() {
+    const LIMIT: u64 = 64 * 1024 * 1024; // unit_bytes = 4 MiB
+    const WIDE_BYTES: usize = 128 * 1024; // 512 rows = 64 MiB decoded
+    const FRAG1_ROWS: usize = 512;
+
+    let dir = TempStrDir::default();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("payload", DataType::Binary, false),
+    ]));
+
+    // Fragment 0: 8 tiny 16 B rows (initial_fragment_estimate is tiny -> does not cut).
+    let frag0_ids: Vec<i32> = (0..8).collect();
+    let frag0_vals: Vec<Vec<u8>> = (0..8).map(|i| vec![i as u8; 16]).collect();
+    let frag0_refs: Vec<&[u8]> = frag0_vals.iter().map(Vec::as_slice).collect();
+    let frag0 = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(frag0_ids)),
+            Arc::new(BinaryArray::from(frag0_refs)),
+        ],
+    )
+    .unwrap();
+    Dataset::write(
+        RecordBatchIterator::new(vec![Ok(frag0)], schema.clone()),
+        &dir,
+        Some(WriteParams {
+            max_rows_per_file: 512,
+            data_storage_version: Some(LanceFileVersion::V2_1),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Fragment 1: 512 rows × 128 KiB with 2 KiB pseudo-random prefix + 126 KiB
+    // zeros so compressed size is ~1 MiB (between unit_bytes/16 = 256 KiB and
+    // unit_bytes = 4 MiB), while 512 decoded rows = 64 MiB.
+    let mut rng = rand::rngs::StdRng::seed_from_u64(4493);
+    let frag1_ids: Vec<i32> = (1000..(1000 + FRAG1_ROWS as i32)).collect();
+    let frag1_vals: Vec<Vec<u8>> = (0..FRAG1_ROWS)
+        .map(|_| {
+            let mut buf = vec![0u8; WIDE_BYTES];
+            rng.fill_bytes(&mut buf[..2048]);
+            buf
+        })
+        .collect();
+    let frag1_refs: Vec<&[u8]> = frag1_vals.iter().map(Vec::as_slice).collect();
+    let frag1 = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(frag1_ids)),
+            Arc::new(BinaryArray::from(frag1_refs)),
+        ],
+    )
+    .unwrap();
+    Dataset::write(
+        RecordBatchIterator::new(vec![Ok(frag1)], schema),
+        &dir,
+        Some(WriteParams {
+            mode: crate::dataset::WriteMode::Append,
+            max_rows_per_file: 512,
+            data_storage_version: Some(LanceFileVersion::V2_1),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let dataset = open(&dir, Some(LIMIT)).await;
+    assert_eq!(dataset.get_fragments().len(), 2);
+    let frag1_id = dataset.get_fragments()[1].id() as u64;
+    let keys: Vec<u64> = (0..FRAG1_ROWS as u64)
+        .map(|off| (frag1_id << 32) | off)
+        .collect();
+    let input_batch =
+        RecordBatch::try_from_iter([(ROW_ID, Arc::new(UInt64Array::from(keys)) as ArrayRef)])
+            .unwrap();
+    let input_schema = input_batch.schema();
+    let input = MemorySourceConfig::try_new_exec(&[vec![input_batch]], input_schema, None).unwrap();
+    let options = FilteredReadOptions::basic_full_read(&dataset).with_batch_size(512);
+    let plan = FilteredReadExec::try_new(dataset.clone(), options, Some(input)).unwrap();
+    let batches = within(300, collect(&plan)).await;
+
+    assert!(
+        !batches.is_empty() && batches[0].num_rows() <= 128,
+        "first unmeasured probe on later compressed fragment decoded {} rows (> PROBE_UNIT_ROWS 128)",
+        batches.first().map_or(0, RecordBatch::num_rows)
+    );
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(total_rows, FRAG1_ROWS);
+    let peak = dataset
+        .session
+        .read_budget()
+        .unwrap()
+        .stats()
+        .peak_reserved_bytes;
+    assert!(
+        peak < 32 * 1024 * 1024,
+        "peak {peak} indicates unmeasured 512-row (64 MiB) burst was not capped to PROBE_UNIT_ROWS"
+    );
+    assert_released(&dataset);
+}
+
+/// R3: On `unordered_row_stream`, 4 consecutive oversized 1-row batches with a
+/// slow consumer admit at most 1 oversized overdraft in flight at a time (no 4×
+/// simultaneous overdraft spike) and all 4 eventually complete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_row_stream_unordered_oversized_batches_single_overdraft() {
+    const PAYLOAD: usize = 2 * 1024 * 1024; // 2 MiB raw + 2 MiB decoded = 4 MiB > 1 MiB limit
+    const LIMIT: u64 = 1024 * 1024;
+    let dir = TempStrDir::default();
+    write_payloads(&dir, 4, PAYLOAD).await;
+    let dataset = open(&dir, Some(LIMIT)).await;
+    let budget = dataset.session.read_budget().unwrap();
+
+    let inputs: Vec<RecordBatch> = (0..4u64)
+        .map(|row| {
+            RecordBatch::try_from_iter([(
+                ROW_ID,
+                Arc::new(UInt64Array::from(vec![row])) as ArrayRef,
+            )])
+            .unwrap()
+        })
+        .collect();
+    let input =
+        MemorySourceConfig::try_new_exec(std::slice::from_ref(&inputs), inputs[0].schema(), None)
+            .unwrap();
+    let mut options = FilteredReadOptions::basic_full_read(&dataset).with_batch_size(1);
+    options.unordered_row_stream = true;
+    let plan = FilteredReadExec::try_new(dataset.clone(), options, Some(input)).unwrap();
+    let mut stream = plan.execute(0, context()).unwrap();
+
+    let mut total_rows = 0usize;
+    while let Some(batch) = within(30, stream.try_next()).await.unwrap() {
+        total_rows += batch.num_rows();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(total_rows, 4);
+    let peak = budget.stats().peak_reserved_bytes;
+    // 1 oversized batch ≈ 2×PAYLOAD (raw+decoded). 4 simultaneous overdrafts
+    // would exceed 6×PAYLOAD.
+    assert!(
+        peak < 4 * PAYLOAD as u64,
+        "unordered oversized batches overdrew concurrently: peak={peak}"
+    );
+    assert_released(&dataset);
+}
+
+/// R3: Parent StartGate probe ownership closes cleanly across unordered unique
+/// keys, unordered repeated keys, all-stale Batch 0, cancellation mid-probe,
+/// and injected storage errors.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_row_stream_probe_lifecycle_stale_cancel_and_error() {
+    const PAYLOAD: usize = 64 * 1024;
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let dir = TempStrDir::default();
+    write_payloads(&dir, 16, PAYLOAD).await;
+    let dataset = open(&dir, Some(LIMIT)).await;
+
+    // 1. All-stale Batch 0 followed by valid Batch 1 on both ordered and unordered.
+    for unordered in [false, true] {
+        let stale = RecordBatch::try_from_iter([(
+            ROW_ID,
+            Arc::new(UInt64Array::from(vec![999_999u64, 999_998u64])) as ArrayRef,
+        )])
+        .unwrap();
+        let valid = RecordBatch::try_from_iter([(
+            ROW_ID,
+            Arc::new(UInt64Array::from(vec![0u64, 1u64, 2u64, 3u64])) as ArrayRef,
+        )])
+        .unwrap();
+        let input =
+            MemorySourceConfig::try_new_exec(&[vec![stale, valid.clone()]], valid.schema(), None)
+                .unwrap();
+        let mut options = FilteredReadOptions::basic_full_read(&dataset).with_batch_size(4);
+        options.unordered_row_stream = unordered;
+        let plan = FilteredReadExec::try_new(dataset.clone(), options, Some(input)).unwrap();
+        let batches = within(30, collect(&plan)).await;
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, 4, "unordered={unordered}");
+        assert_released(&dataset);
+    }
+
+    // 2. Cancellation after receiving first batch leaves zero reservations/waiters.
+    let valid = RecordBatch::try_from_iter([(
+        ROW_ID,
+        Arc::new(UInt64Array::from((0..16u64).collect::<Vec<_>>())) as ArrayRef,
+    )])
+    .unwrap();
+    let input =
+        MemorySourceConfig::try_new_exec(&[vec![valid.clone()]], valid.schema(), None).unwrap();
+    let mut options = FilteredReadOptions::basic_full_read(&dataset).with_batch_size(2);
+    options.unordered_row_stream = true;
+    let plan = FilteredReadExec::try_new(dataset.clone(), options, Some(input)).unwrap();
+    let mut stream = plan.execute(0, context()).unwrap();
+    let _ = within(30, stream.try_next()).await.unwrap();
+    drop(stream);
+    assert_released_eventually(&dataset).await;
+
+    // 3. Injected storage I/O error on Batch 0 propagates cleanly with zero leaks.
+    let failing = Arc::new(FailingProxyStore::new());
+    let session = Arc::new(Session::default().with_read_memory_limit(LIMIT));
+    let failing_ds = Arc::new(
+        DatasetBuilder::from_uri(format!("file-object-store://{dir}"))
+            .with_session(session)
+            .with_store_params(ObjectStoreParams {
+                object_store_wrapper: Some(failing.clone()),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap(),
+    );
+    // Open fragment metadata first so Batch 0's data read fails after admission.
+    let _ = failing_ds.get_fragments()[0]
+        .open(failing_ds.schema(), FragReadConfig::default())
+        .await
+        .unwrap();
+    for method in ["get_opts", "get_ranges"] {
+        failing.fail_after_n(method, "/data/", 0, "injected read failure");
+    }
+    let input =
+        MemorySourceConfig::try_new_exec(&[vec![valid.clone()]], valid.schema(), None).unwrap();
+    let options = FilteredReadOptions::basic_full_read(&failing_ds).with_batch_size(4);
+    let plan = FilteredReadExec::try_new(failing_ds.clone(), options, Some(input)).unwrap();
+    let err = within(
+        30,
+        plan.execute(0, context()).unwrap().try_collect::<Vec<_>>(),
+    )
+    .await;
+    assert!(err.is_err(), "expected injected storage error to propagate");
+    assert_released_eventually(&failing_ds).await;
 }

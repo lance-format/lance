@@ -9,6 +9,7 @@ pub(crate) mod bloomfilter;
 pub(crate) mod btree;
 pub(crate) mod fmindex;
 pub(crate) mod inverted;
+pub(crate) mod json;
 pub(crate) mod label_list;
 pub(crate) mod list_element;
 pub(crate) mod minhash_lsh;
@@ -83,7 +84,7 @@ use lance_index::scalar::{
     ScalarIndex, ScalarIndexParams, bitmap::BITMAP_LOOKUP_NAME, inverted::INVERT_LIST_FILE,
     lance_format::LanceIndexStore,
 };
-use lance_index::{IndexCriteria, IndexType};
+use lance_index::{Index, IndexCriteria, IndexType};
 use lance_table::format::{Fragment, IndexMetadata};
 use log::info;
 use prost::Message;
@@ -986,12 +987,18 @@ pub(super) async fn open_scalar_index_with_remapping(
 
     let opened = if let Some(batch_remapping) = batch_remapping.clone() {
         let rebind_store = index_store.clone();
+        let rebind_cache = index_cache.clone();
         lance_index::scalar::registry::single_flight_store_bound_open_with_snapshot(
             index_store.clone(),
             &index_cache,
             make_load(),
             move |index| async move {
-                plugin.rebind_with_remapping(index.as_ref(), rebind_store, Some(batch_remapping))
+                plugin.rebind_with_remapping_and_cache(
+                    index.as_ref(),
+                    rebind_store,
+                    Some(batch_remapping),
+                    &rebind_cache,
+                )
             },
             |index| plugin.cache_snapshot(index),
         )
@@ -1012,6 +1019,178 @@ pub(super) async fn open_scalar_index_with_remapping(
         return make_load().await;
     }
     Ok(opened)
+}
+
+fn partition_scope_cache_prefix(partition_ids: &[u64]) -> String {
+    use std::fmt::Write;
+    let mut prefix = String::from("fts-parts:");
+    for (idx, part_id) in partition_ids.iter().enumerate() {
+        if idx > 0 {
+            prefix.push(',');
+        }
+        write!(&mut prefix, "{part_id}").expect("writing to a String cannot fail");
+    }
+    prefix
+}
+
+/// Open a committed FTS [`InvertedIndex`] segment for query execution,
+/// optionally restricted to an explicit non-empty subset of physical
+/// `InvertedPartition` IDs.
+///
+/// The segment UUID is always resolved against the dataset's query-visible
+/// index listing (`OpenPurpose::Query`) before checking any cache or opening
+/// remappers. When `partition_ids` is `None`, opens the whole segment through
+/// the standard scalar-index path.
+///
+/// When `partition_ids` is `Some`, duplicate IDs are deduplicated and sorted
+/// ascending. The scoped container handle is cached under an isolated
+/// partition-set key while sharing per-partition `part-{id}` posting and
+/// document cache entries with whole-segment opens and prewarm.
+pub async fn open_inverted_index_partitions(
+    dataset: &Dataset,
+    column: &str,
+    uuid: &Uuid,
+    partition_ids: Option<&[u64]>,
+    metrics: &dyn MetricsCollector,
+) -> Result<Arc<InvertedIndex>> {
+    let index = dataset
+        .load_index_with_purpose(uuid, super::frag_reuse::OpenPurpose::Query)
+        .await?
+        .ok_or_else(|| Error::index(format!("Index {uuid} not found")))?;
+
+    let field = inverted::resolve_fts_field(
+        dataset.schema(),
+        column,
+        lance_index::scalar::inverted::DocumentGranularity::Row,
+    )?;
+    let inputs = input_field_ids(&index)?;
+    if inputs.as_ref() != [field.final_field_id] {
+        return Err(Error::invalid_input(format!(
+            "Requested FTS segment {uuid} from index '{}' does not index column '{column}' \
+             (field {}); indexed input fields are {inputs:?}",
+            index.name, field.final_field_id
+        )));
+    }
+
+    let index_details = fetch_index_details(dataset, &field.canonical_path, &index).await?;
+    if !is_inverted_details_type(&index_details.type_url) {
+        return Err(Error::invalid_input(format!(
+            "Index for column {column} and segment {uuid} is not an inverted index (details type {})",
+            index_details.type_url
+        )));
+    }
+
+    let Some(raw_ids) = partition_ids else {
+        let index = dataset
+            .open_scalar_index(&field.canonical_path, uuid, metrics)
+            .await?;
+        let inverted = index
+            .as_any()
+            .downcast_ref::<InvertedIndex>()
+            .cloned()
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "Index for column {} and segment {} is not an inverted index",
+                    column, uuid
+                ))
+            })?;
+        return Ok(Arc::new(inverted));
+    };
+
+    if raw_ids.is_empty() {
+        return Err(Error::invalid_input(format!(
+            "partition-scoped FTS open for segment {uuid} requires at least one partition ID"
+        )));
+    }
+    let mut sorted_ids = raw_ids.to_vec();
+    sorted_ids.sort_unstable();
+    sorted_ids.dedup();
+
+    let resolved = super::frag_reuse::open_row_id_remapping_with_plan(
+        dataset,
+        &index,
+        None,
+        super::frag_reuse::OpenPurpose::Query,
+        metrics,
+    )
+    .await?;
+
+    let index_store = Arc::new(LanceIndexStore::from_dataset_for_existing(dataset, &index).await?);
+    let cache_id = super::frag_reuse::fri_cache_id(&resolved);
+    let segment_cache =
+        super::frag_reuse::scoped_index_cache(dataset, &resolved).for_index(&index.uuid, cache_id);
+    let scoped_container_cache =
+        segment_cache.with_key_prefix(&partition_scope_cache_prefix(&sorted_ids));
+
+    let (frag_reuse_index, batch_remapping) =
+        match resolved.as_ref().map(|(_, remapping)| remapping) {
+            Some(ResolvedRemapping::V0 { remapper, .. }) => (Some(remapper.clone()), None),
+            Some(ResolvedRemapping::V1Identity) => (None, None),
+            Some(ResolvedRemapping::V1Translate { remapper, .. }) => (None, Some(remapper.clone())),
+            None => (None, None),
+        };
+
+    let index_uuid = index.uuid;
+    let index_version = u32::try_from(index.index_version).unwrap_or(0);
+    let sorted_ids_arc: Arc<[u64]> = Arc::from(sorted_ids.into_boxed_slice());
+
+    let load_store = index_store.clone();
+    let load_frag_reuse = frag_reuse_index.clone();
+    let load_batch = batch_remapping.clone();
+    let load_segment_cache = segment_cache.clone();
+    let load: ScalarIndexLoad<'_> = Box::pin(async move {
+        let loaded = lance_index::scalar::inverted::InvertedIndexPlugin
+            .load_index_partitions(
+                load_store,
+                &index_details,
+                index_version,
+                load_frag_reuse,
+                load_batch,
+                sorted_ids_arc,
+                &load_segment_cache,
+            )
+            .await?;
+        tracing::info!(
+            target: TRACE_IO_EVENTS,
+            index_uuid = %index_uuid,
+            r#type = IO_TYPE_OPEN_SCALAR,
+            index_type = loaded.index_type().to_string()
+        );
+        metrics.record_index_load();
+        Ok(loaded as Arc<dyn ScalarIndex>)
+    });
+
+    let rebind_store = index_store.clone();
+    let rebind_frag_reuse = frag_reuse_index.clone();
+    let rebind_batch = batch_remapping.clone();
+    let rebind_segment_cache = segment_cache.clone();
+    let opened = lance_index::scalar::registry::single_flight_store_bound_open_with_snapshot(
+        index_store,
+        &scoped_container_cache,
+        load,
+        move |cached| async move {
+            lance_index::scalar::inverted::InvertedIndexPlugin.rebind_cached_index(
+                cached.as_ref(),
+                rebind_store,
+                rebind_frag_reuse,
+                rebind_batch,
+                &rebind_segment_cache,
+            )
+        },
+        |cached| lance_index::scalar::inverted::InvertedIndexPlugin.cache_snapshot(cached),
+    )
+    .await?;
+
+    let inverted = opened
+        .as_any()
+        .downcast_ref::<InvertedIndex>()
+        .cloned()
+        .ok_or_else(|| {
+            Error::internal(format!(
+                "cached partition-scoped FTS index for segment {uuid} has an unexpected type"
+            ))
+        })?;
+    Ok(Arc::new(inverted))
 }
 
 pub(crate) async fn cached_scalar_index_container(

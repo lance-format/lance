@@ -8,7 +8,7 @@ use crate::index::IndexEntry;
 use lance_datafusion::utils::{
     BYTES_READ_METRIC, ExecutionPlanMetricsSetExt, INDEX_CACHE_HITS_METRIC,
     INDEX_CACHE_MISSES_METRIC, INDEX_COMPARISONS_METRIC, INDICES_LOADED_METRIC, IOPS_METRIC,
-    PARTS_LOADED_METRIC, REQUESTS_METRIC,
+    PARTS_LOADED_METRIC, REQUESTS_METRIC, SCALAR_INDEX_EVALUATIONS_METRIC,
 };
 use lance_encoding::decoder::estimate_bytes_per_row;
 use lance_index::metrics::{IndexTiming, MetricsCollector};
@@ -18,7 +18,7 @@ use roaring::RoaringBitmap;
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 
 use arrow_array::{Array, RecordBatch, UInt64Array};
@@ -1306,6 +1306,10 @@ pub struct IndexMetrics {
     selected_segments: Option<Arc<Mutex<BTreeSet<String>>>>,
     timings: [Time; IndexTiming::ALL.len()],
     indices_loaded: Count,
+    /// Registered lazily, so only a plan that searched a scalar index reports it.
+    scalar_index_evaluations: Arc<OnceLock<Count>>,
+    metrics: ExecutionPlanMetricsSet,
+    partition: usize,
     parts_loaded: Count,
     index_comparisons: Count,
     index_cache_hits: Count,
@@ -1324,6 +1328,9 @@ impl IndexMetrics {
             timings: IndexTiming::ALL.map(|stage| metrics.new_time(stage.name(), partition)),
             selected_segments: None,
             indices_loaded: metrics.new_count(INDICES_LOADED_METRIC, partition),
+            scalar_index_evaluations: Default::default(),
+            metrics: metrics.clone(),
+            partition,
             parts_loaded: metrics.new_count(PARTS_LOADED_METRIC, partition),
             index_comparisons: metrics.new_count(INDEX_COMPARISONS_METRIC, partition),
             index_cache_hits: metrics.new_count(INDEX_CACHE_HITS_METRIC, partition),
@@ -1348,6 +1355,14 @@ impl IndexMetrics {
 }
 
 impl MetricsCollector for IndexMetrics {
+    fn record_scalar_index_evaluation(&self) {
+        let evaluations = self.scalar_index_evaluations.get_or_init(|| {
+            self.metrics
+                .new_count(SCALAR_INDEX_EVALUATIONS_METRIC, self.partition)
+        });
+        evaluations.add(1);
+    }
+
     fn records_index_segments(&self) -> bool {
         self.selected_segments.is_some()
     }

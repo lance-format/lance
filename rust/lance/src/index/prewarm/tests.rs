@@ -437,3 +437,116 @@ async fn scoped_prewarm_retries_when_a_manifest_segment_format_cannot_be_read() 
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn test_positional_fts_prewarm_multi_segment_roundtrip() {
+    use lance_index::optimize::OptimizeOptions;
+    use lance_index::scalar::FullTextSearchQuery;
+    use lance_index::scalar::inverted::query::{FtsQuery, PhraseQuery};
+    use lance_index::{FtsPrewarmOptions, PrewarmOptions};
+
+    let test_dir = TempStrDir::default();
+    let batch1 = arrow_array::record_batch!(
+        ("id", Int32, [0, 1, 2, 3]),
+        (
+            "text",
+            Utf8,
+            [
+                "quick brown fox",
+                "brown quick fox",
+                "lazy dog sleeps",
+                "quick brown dog"
+            ]
+        )
+    )
+    .unwrap();
+    let schema = batch1.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch1)].into_iter(), schema.clone()),
+        test_dir.as_str(),
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::Inverted,
+            Some("text_fts".to_owned()),
+            &InvertedIndexParams::default().with_position(true),
+            true,
+        )
+        .await
+        .unwrap();
+
+    let batch2 = arrow_array::record_batch!(
+        ("id", Int32, [4, 5, 6, 7]),
+        (
+            "text",
+            Utf8,
+            [
+                "another quick brown fox",
+                "brown fox quick",
+                "quick brown cat",
+                "nothing matches here"
+            ]
+        )
+    )
+    .unwrap();
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(batch2)].into_iter(), schema),
+            None,
+        )
+        .await
+        .unwrap();
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+
+    let session = Arc::new(Session::default());
+    let ds = DatasetBuilder::from_uri(test_dir.as_str())
+        .with_session(session)
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(ds.load_indices_by_name("text_fts").await.unwrap().len(), 2);
+
+    let prewarm_opts = PrewarmOptions::Fts(FtsPrewarmOptions::new().with_position(true));
+    let result = ds
+        .prewarm_index_with_options_result("text_fts", &prewarm_opts)
+        .await
+        .unwrap();
+    assert!(result.fully_resident);
+
+    let hits = ds
+        .scan()
+        .project(&["id"])
+        .unwrap()
+        .full_text_search(FullTextSearchQuery::new_query(FtsQuery::Phrase(
+            PhraseQuery::new("quick brown".to_owned()).with_column(Some("text".to_owned())),
+        )))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let mut ids = hits["id"].as_primitive::<Int32Type>().values().to_vec();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![0, 3, 4, 6]);
+
+    let reversed = ds
+        .scan()
+        .project(&["id"])
+        .unwrap()
+        .full_text_search(FullTextSearchQuery::new_query(FtsQuery::Phrase(
+            PhraseQuery::new("brown quick".to_owned()).with_column(Some("text".to_owned())),
+        )))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let mut rev_ids = reversed["id"].as_primitive::<Int32Type>().values().to_vec();
+    rev_ids.sort_unstable();
+    assert_eq!(rev_ids, vec![1]);
+}

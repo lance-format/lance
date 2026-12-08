@@ -301,6 +301,99 @@ fn prewarm_options_fields(options: Option<&PrewarmOptions>) -> (&'static str, bo
     }
 }
 
+async fn prewarm_single_index_segment(
+    dataset: &Dataset,
+    name: &str,
+    index_meta: IndexMetadata,
+    options: Option<&PrewarmOptions>,
+) -> Result<OpenedSegmentPrewarmResult> {
+    let index_uuid = index_meta.uuid;
+    let size_bytes = index_meta.total_size_bytes();
+    let fragment_count = index_meta
+        .fragment_bitmap
+        .as_ref()
+        .map(|bitmap| bitmap.len());
+    let segment_started = Instant::now();
+    info!(
+        index_name = name,
+        %index_uuid,
+        index_version = index_meta.index_version,
+        dataset_version = index_meta.dataset_version,
+        fragment_count = fragment_count.unwrap_or(0),
+        fragment_count_known = fragment_count.is_some(),
+        size_bytes = size_bytes.unwrap_or(0),
+        size_bytes_known = size_bytes.is_some(),
+        "prewarm index segment started"
+    );
+
+    let index = match dataset
+        .open_generic_index(name, &index_uuid, &NoOpMetricsCollector)
+        .await
+    {
+        Ok(index) => {
+            info!(
+                index_name = name,
+                %index_uuid,
+                index_type = ?index.index_type(),
+                elapsed_ms = segment_started.elapsed().as_millis() as u64,
+                "opened index segment for prewarm"
+            );
+            index
+        }
+        Err(err) => {
+            warn!(
+                index_name = name,
+                %index_uuid,
+                error = %err,
+                elapsed_ms = segment_started.elapsed().as_millis() as u64,
+                "failed to open index segment for prewarm"
+            );
+            return Err(err);
+        }
+    };
+
+    let segment_result = match options {
+        Some(options) => match prewarm_opened_index_result(index.clone(), options).await {
+            Ok(result) => result,
+            Err(err) => {
+                warn!(
+                    index_name = name,
+                    %index_uuid,
+                    error = %err,
+                    elapsed_ms = segment_started.elapsed().as_millis() as u64,
+                    "prewarm index segment failed"
+                );
+                return Err(err);
+            }
+        },
+        None => {
+            if let Err(err) = prewarm_opened_index(index.clone(), None).await {
+                warn!(
+                    index_name = name,
+                    %index_uuid,
+                    error = %err,
+                    elapsed_ms = segment_started.elapsed().as_millis() as u64,
+                    "prewarm index segment failed"
+                );
+                return Err(err);
+            }
+            SegmentPrewarmResult { partition_count: 0 }
+        }
+    };
+
+    info!(
+        index_name = name,
+        %index_uuid,
+        elapsed_ms = segment_started.elapsed().as_millis() as u64,
+        "prewarm index segment finished"
+    );
+    Ok(OpenedSegmentPrewarmResult {
+        index_uuid,
+        index,
+        partition_count: segment_result.partition_count,
+    })
+}
+
 pub(super) async fn prewarm_index_segments_by_metadata(
     dataset: &Dataset,
     name: &str,
@@ -330,94 +423,33 @@ pub(super) async fn prewarm_index_segments_by_metadata(
         "prewarm index segments started"
     );
 
-    let result = futures::future::try_join_all(indices.into_iter().map(|index_meta| async move {
-        let index_uuid = index_meta.uuid;
-        let size_bytes = index_meta.total_size_bytes();
-        let fragment_count = index_meta
-            .fragment_bitmap
-            .as_ref()
-            .map(|bitmap| bitmap.len());
-        let segment_started = Instant::now();
-        info!(
-            index_name = name,
-            %index_uuid,
-            index_version = index_meta.index_version,
-            dataset_version = index_meta.dataset_version,
-            fragment_count = fragment_count.unwrap_or(0),
-            fragment_count_known = fragment_count.is_some(),
-            size_bytes = size_bytes.unwrap_or(0),
-            size_bytes_known = size_bytes.is_some(),
-            "prewarm index segment started"
-        );
-
-        let index = match dataset
-            .open_generic_index(name, &index_uuid, &NoOpMetricsCollector)
-            .await
-        {
-            Ok(index) => {
-                info!(
-                    index_name = name,
-                    %index_uuid,
-                    index_type = ?index.index_type(),
-                    elapsed_ms = segment_started.elapsed().as_millis() as u64,
-                    "opened index segment for prewarm"
-                );
-                index
-            }
-            Err(err) => {
-                warn!(
-                    index_name = name,
-                    %index_uuid,
-                    error = %err,
-                    elapsed_ms = segment_started.elapsed().as_millis() as u64,
-                    "failed to open index segment for prewarm"
-                );
-                return Err(err);
-            }
-        };
-
-        let segment_result = match options {
-            Some(options) => match prewarm_opened_index_result(index.clone(), options).await {
-                Ok(result) => result,
+    // Positional FTS segments already pipeline chunked reads inside each
+    // partition; prewarming segments sequentially avoids multiplying transient
+    // positional staging buffers across all segments simultaneously.
+    let result = if fts_with_position {
+        let mut segment_results = Vec::with_capacity(indices.len());
+        let mut segment_error = None;
+        for index_meta in indices {
+            match prewarm_single_index_segment(dataset, name, index_meta, options).await {
+                Ok(segment_result) => segment_results.push(segment_result),
                 Err(err) => {
-                    warn!(
-                        index_name = name,
-                        %index_uuid,
-                        error = %err,
-                        elapsed_ms = segment_started.elapsed().as_millis() as u64,
-                        "prewarm index segment failed"
-                    );
-                    return Err(err);
+                    segment_error = Some(err);
+                    break;
                 }
-            },
-            None => {
-                if let Err(err) = prewarm_opened_index(index.clone(), None).await {
-                    warn!(
-                        index_name = name,
-                        %index_uuid,
-                        error = %err,
-                        elapsed_ms = segment_started.elapsed().as_millis() as u64,
-                        "prewarm index segment failed"
-                    );
-                    return Err(err);
-                }
-                SegmentPrewarmResult { partition_count: 0 }
             }
-        };
-
-        info!(
-            index_name = name,
-            %index_uuid,
-            elapsed_ms = segment_started.elapsed().as_millis() as u64,
-            "prewarm index segment finished"
-        );
-        Ok(OpenedSegmentPrewarmResult {
-            index_uuid,
-            index,
-            partition_count: segment_result.partition_count,
-        })
-    }))
-    .await;
+        }
+        match segment_error {
+            Some(err) => Err(err),
+            None => Ok(segment_results),
+        }
+    } else {
+        futures::future::try_join_all(
+            indices
+                .into_iter()
+                .map(|index_meta| prewarm_single_index_segment(dataset, name, index_meta, options)),
+        )
+        .await
+    };
 
     match result {
         Ok(segment_results) => {

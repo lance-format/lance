@@ -1714,7 +1714,8 @@ mod tests {
     };
     use lance_datafusion::exec::OneShotExec;
     use lance_datafusion::utils::{
-        MetricsExt, SCALAR_INDEX_MAX_ALLOWED_METRIC, SCALAR_INDEX_MAX_BLOCKED_METRIC,
+        INDICES_LOADED_METRIC, MetricsExt, SCALAR_INDEX_EVALUATIONS_METRIC,
+        SCALAR_INDEX_MAX_ALLOWED_METRIC, SCALAR_INDEX_MAX_BLOCKED_METRIC,
         SCALAR_INDEX_MIN_ALLOWED_METRIC, SCALAR_INDEX_MIN_BLOCKED_METRIC,
     };
     use lance_datagen::gen_batch;
@@ -2497,6 +2498,61 @@ mod tests {
         }));
     }
 
+    /// A cache-served search counts although it loads no index, while an empty
+    /// fragment scope is answered without a search.
+    #[rstest]
+    #[case::unscoped(None, 1)]
+    #[case::scoped(Some(RoaringBitmap::from_iter([3_u32])), 1)]
+    #[case::empty_scope(Some(RoaringBitmap::new()), 0)]
+    #[tokio::test]
+    async fn test_scalar_index_exec_counts_evaluations_apart_from_loads(
+        #[case] scope: Option<RoaringBitmap>,
+        #[case] expected_evaluations: usize,
+    ) {
+        let TestFixture {
+            dataset,
+            _tmp_dir_guard,
+        } = test_fixture().await;
+        let expr = ScalarIndexExpr::Query(ScalarIndexSearch {
+            column: "ordered".to_string(),
+            index_name: "ordered_idx".to_string(),
+            index_type: "BTree".to_string(),
+            query: Arc::new(SargableQuery::Equals(ScalarValue::UInt64(Some(35)))),
+            needs_recheck: false,
+            fragment_bitmap: None,
+        });
+
+        let run = async || {
+            let mut plan = ScalarIndexExec::new(
+                dataset.clone(),
+                expr.clone(),
+                IndexExprResultWireFormat::default(),
+            );
+            if let Some(scope) = scope.clone() {
+                plan = plan.with_fragment_scope(scope);
+            }
+            plan.execute(0, Arc::new(TaskContext::default()))
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let metrics = plan.metrics().unwrap();
+            let count = |name| metrics.find_count(name).map(|count| count.value());
+            (
+                count(SCALAR_INDEX_EVALUATIONS_METRIC),
+                count(INDICES_LOADED_METRIC),
+            )
+        };
+
+        let evaluations = (expected_evaluations > 0).then_some(expected_evaluations);
+        let (cold_evaluations, cold_loads) = run().await;
+        let (warm_evaluations, warm_loads) = run().await;
+        assert_eq!(cold_evaluations, evaluations);
+        assert_eq!(cold_loads, Some(expected_evaluations));
+        assert_eq!(warm_evaluations, evaluations);
+        assert_eq!(warm_loads, Some(0));
+    }
+
     /// Every batch of the stream applies the shared deletion mask: deleted
     /// keys in any batch produce no candidates.
     #[tokio::test]
@@ -2543,6 +2599,14 @@ mod tests {
             .collect::<Vec<_>>();
         row_ids.sort_unstable();
         assert_eq!(row_ids, vec![1, 3, 11, 13]);
+        let metrics = plan.metrics().unwrap();
+        assert_eq!(
+            metrics
+                .find_count(SCALAR_INDEX_EVALUATIONS_METRIC)
+                .unwrap()
+                .value(),
+            2
+        );
     }
 
     #[test]

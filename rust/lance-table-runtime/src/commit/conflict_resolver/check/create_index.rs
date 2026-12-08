@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use lance_table::format::IndexDetailsType;
 
 impl<'a> TransactionRebase<'a> {
     pub(super) fn check_create_index_txn(
@@ -338,9 +339,8 @@ impl<'a> TransactionRebase<'a> {
                         let ngram_coverage = new_indices
                             .iter()
                             .filter(|idx| {
-                                idx.index_details.as_ref().is_some_and(|details| {
-                                    details.type_url.ends_with("NGramIndexDetails")
-                                })
+                                idx.index_details.as_deref().and_then(IndexDetailsType::backing_type)
+                                    == Some(IndexDetailsType::NGram)
                             })
                             .filter_map(|idx| idx.fragment_bitmap.as_ref())
                             .fold(RoaringBitmap::new(), |coverage, fragments| {
@@ -415,9 +415,16 @@ impl<'a> TransactionRebase<'a> {
                                 if covered == 0 {
                                     continue;
                                 }
-                                let is_ngram = index.index_details.as_ref().is_some_and(|details| {
-                                    details.type_url.ends_with("NGramIndexDetails")
-                                });
+                                // A same-name sibling can cover the rewrite even when
+                                // this NGram segment has no rows to rebuild.
+                                let ngram_covers_source = index
+                                    .index_details
+                                    .as_deref()
+                                    .and_then(IndexDetailsType::backing_type)
+                                    == Some(IndexDetailsType::NGram)
+                                    && index.fragment_bitmap.as_ref().is_some_and(|bitmap| {
+                                        sources.iter().any(|id| bitmap.contains(*id))
+                                    });
                                 // Partial coverage of a recorded group is not a
                                 // conflict: the segment keeps its provenance and
                                 // the reader claims nothing for that transition
@@ -425,7 +432,7 @@ impl<'a> TransactionRebase<'a> {
                                 // optimize repairs. A covered fragment the
                                 // history does not record (a bare rewrite), or
                                 // an NGram segment, needs the rebuild.
-                                if !recorded || is_ngram {
+                                if !recorded || ngram_covers_source {
                                     return Err(
                                         self.retryable_conflict_err(other_transaction, other_version)
                                     );

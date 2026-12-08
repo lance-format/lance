@@ -4804,6 +4804,8 @@ pub trait StructuralPageDecoder: std::fmt::Debug + Send {
     /// retain the chunk containing its unselected neighbors.
     /// `bits_per_value` supplies the fixed-width output size from the schema,
     /// including one bit for Boolean; variable-width fields pass `None`.
+    /// A fixed-size-list field passes zero and bounds its materialized buffers
+    /// separately using `max_items`, including child validity and null slots.
     fn decoded_repeated_bytes(
         &self,
         _num_rows: u64,
@@ -4811,6 +4813,17 @@ pub trait StructuralPageDecoder: std::fmt::Debug + Send {
     ) -> Result<RepeatedSizeEstimate> {
         Err(Error::not_supported(
             "Repeated byte planning is unavailable for this page decoder",
+        ))
+    }
+
+    /// Bounds retained dictionary keys and shared values for the next parent
+    /// rows without consuming them. Unlike expanded repeated estimates, keys
+    /// refer to one dictionary per page, even when a list repeats a large value.
+    /// Field decoders add key validity and cross-page concatenation buffers.
+    /// The item bound includes null slots and enclosing List/Struct layers.
+    fn decoded_repeated_dictionary_bytes(&self, _num_rows: u64) -> Result<RepeatedSizeEstimate> {
+        Err(Error::not_supported(
+            "Retained dictionary repeated byte planning is unavailable for this page decoder",
         ))
     }
 }

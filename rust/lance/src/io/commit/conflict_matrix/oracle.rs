@@ -42,10 +42,12 @@
 use std::sync::Arc;
 
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
+use lance_table::system_index::is_system_index;
 
 use super::Isolation;
-use super::scenarios::{Footprint, Scenario, fixture};
+use super::scenarios::{Placement, Scenario, fixture};
 use crate::Dataset;
+use crate::index::DatasetIndexExt;
 
 /// Ordered pairs where a correct rebase legitimately differs from serial
 /// execution, with the reason it does.
@@ -73,7 +75,7 @@ pub(super) async fn check(
     isolation: Isolation,
     ours: Scenario,
     theirs: Scenario,
-    footprint: Footprint,
+    placement: Placement,
     rebased: &Dataset,
     context: &str,
 ) {
@@ -88,7 +90,7 @@ pub(super) async fn check(
     }
 
     // Boxed: this runs two commit sequences and would otherwise trip `clippy::large_futures`.
-    let Some(serial) = Box::pin(serial_execution(ours, theirs, footprint)).await else {
+    let Some(serial) = Box::pin(serial_execution(ours, theirs, placement)).await else {
         // The pair cannot be run serially — `theirs` alone fails, or `ours`
         // cannot be staged against the result. That is not evidence about the
         // rebase, so there is nothing to compare.
@@ -109,17 +111,17 @@ pub(super) async fn check(
 /// Commit `theirs`, then stage and commit `ours` on top of the result, so
 /// nothing ever rebases.
 ///
-/// `theirs` is staged at the same footprint the rebased run used; staging it
+/// `theirs` is staged at the same placement the rebased run used; staging it
 /// anywhere else would compare two different pairs of operations.
 async fn serial_execution(
     ours: Scenario,
     theirs: Scenario,
-    footprint: Footprint,
+    placement: Placement,
 ) -> Option<Dataset> {
     let base = fixture().await;
     let after_theirs = Arc::new(
         theirs
-            .stage_with(&base, footprint)
+            .stage_with(&base, placement)
             .await
             .ok()?
             .commit(&base)
@@ -169,8 +171,12 @@ async fn content(dataset: &Dataset) -> Vec<String> {
         })
         .collect::<Vec<_>>();
 
-    let mut rows = Vec::with_capacity(batch.num_rows() + 1);
+    let mut rows = Vec::with_capacity(batch.num_rows() + 2);
     rows.push(format!("schema: {header}"));
+    rows.push(format!(
+        "metadata: {}",
+        metadata_lines(dataset).await.join(" | ")
+    ));
     for row in 0..batch.num_rows() {
         let cells = formatters
             .iter()
@@ -178,8 +184,107 @@ async fn content(dataset: &Dataset) -> Vec<String> {
             .collect::<Vec<_>>();
         rows.push(cells.join(","));
     }
-    // The schema line sorts with the rest; it is prefixed so it cannot collide
-    // with a data row.
-    rows[1..].sort();
+    // The schema and metadata header lines stay first; only the data rows sort.
+    rows[2..].sort();
     rows
+}
+
+/// What a reader sees of the table besides its rows: each field's name, type,
+/// nullability and metadata, the schema metadata, the dataset config, the
+/// table metadata, and which indices exist over which fields. Index coverage
+/// is left out on purpose: a rebased build legitimately covers less than a
+/// serial one, and coverage loss only costs a scan. System indices are left
+/// out too: whether a rebase leaves fragment-reuse or MemWAL state behind is
+/// bookkeeping a serial run need not reproduce.
+async fn metadata_lines(dataset: &Dataset) -> Vec<String> {
+    let sorted = |map: &std::collections::HashMap<String, String>| {
+        let mut entries: Vec<String> = map.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        entries.sort();
+        entries.join(",")
+    };
+    let manifest = dataset.manifest();
+    let mut lines: Vec<String> = manifest
+        .schema
+        .fields_pre_order()
+        .map(|field| {
+            format!(
+                "field {} {} nullable={} {{{}}}",
+                field.name,
+                field.data_type(),
+                field.nullable,
+                sorted(&field.metadata)
+            )
+        })
+        .collect();
+    lines.push(format!(
+        "schema_metadata {{{}}}",
+        sorted(&manifest.schema.metadata)
+    ));
+    lines.push(format!("config {{{}}}", sorted(&manifest.config)));
+    lines.push(format!(
+        "table_metadata {{{}}}",
+        sorted(&manifest.table_metadata)
+    ));
+
+    let indices = dataset.load_indices().await.expect("indices load");
+    // An index with several segments appears once per segment; the set of
+    // indices is what a reader sees.
+    let mut index_lines: Vec<String> = indices
+        .iter()
+        .filter(|index| !is_system_index(&index.metadata))
+        .map(|index| {
+            let fields = index
+                .metadata
+                .fields
+                .iter()
+                .map(|id| {
+                    manifest
+                        .schema
+                        .field_by_id(*id)
+                        .map_or_else(|| format!("<missing field {id}>"), |f| f.name.clone())
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("index {} fields=[{fields}]", index.metadata.name)
+        })
+        .collect();
+    index_lines.sort();
+    index_lines.dedup();
+    lines.extend(index_lines);
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::record_batch;
+    use lance_index::IndexType;
+    use lance_index::scalar::ScalarIndexParams;
+
+    use super::content;
+    use crate::dataset::InsertBuilder;
+    use crate::index::DatasetIndexExt;
+
+    #[tokio::test]
+    async fn content_distinguishes_a_missing_index() {
+        let data = record_batch!(("a", Int32, [1, 2, 3])).unwrap();
+        let mut dataset = InsertBuilder::new("memory://")
+            .execute(vec![data])
+            .await
+            .unwrap();
+        let without_index = content(&dataset).await;
+
+        dataset
+            .create_index(
+                &["a"],
+                IndexType::Scalar,
+                Some("a_idx".to_string()),
+                &ScalarIndexParams::new("btree".to_string()),
+                false,
+            )
+            .await
+            .unwrap();
+        let with_index = content(&dataset).await;
+
+        assert_ne!(with_index, without_index);
+    }
 }

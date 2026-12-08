@@ -1675,6 +1675,18 @@ impl PartitionDocuments {
         store: Arc<dyn IndexStore>,
         remapping: Option<DocumentRemapping>,
     ) -> Self {
+        self.with_store_and_cache(store, remapping, None)
+    }
+
+    /// Like [`Self::with_store`], optionally rebinding the weak partition cache
+    /// handle to a live `LanceCache` across session turnover while preserving
+    /// decoded document lengths and projections.
+    pub(crate) fn with_store_and_cache(
+        &self,
+        store: Arc<dyn IndexStore>,
+        remapping: Option<DocumentRemapping>,
+        index_cache: Option<&lance_core::cache::LanceCache>,
+    ) -> Self {
         let (remapper, batch_remapper) = match remapping {
             Some(DocumentRemapping::Sync(remapper)) => (Some(remapper), None),
             Some(DocumentRemapping::Batch(remapper)) => (None, Some(remapper)),
@@ -1684,7 +1696,9 @@ impl PartitionDocuments {
             store,
             path: self.path.clone(),
             partition_id: self.partition_id,
-            index_cache: self.index_cache.clone(),
+            index_cache: index_cache
+                .map(WeakLanceCache::from)
+                .unwrap_or_else(|| self.index_cache.clone()),
             num_docs: self.num_docs,
             coordinate_rank: self.coordinate_rank,
             persisted_total_tokens: self.persisted_total_tokens,

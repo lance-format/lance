@@ -45,7 +45,9 @@ use datafusion_physical_expr::{
 use futures::future::try_join_all;
 use futures::{Stream, StreamExt, TryStreamExt, stream};
 use lance_core::{Error, ROW_ADDR, ROW_ADDR_FIELD, Result, utils::address::RowAddress};
-use lance_datafusion::utils::{ExecutionPlanMetricsSetExt, ROWS_SCANNED_METRIC};
+use lance_datafusion::utils::{
+    ExecutionPlanMetricsSetExt, ROWS_SCANNED_METRIC, SCALAR_INDEX_EVALUATIONS_METRIC,
+};
 use lance_index::metrics::{MetricsCollector, NoOpMetricsCollector};
 use lance_index::scalar::{AnyQuery, ScalarIndex};
 use lance_select::{RowAddrTreeMap, RowSetOps};
@@ -400,6 +402,13 @@ impl OrderedIndexScanExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
+        // `search_ordered` bypasses the scalar index evaluator, so its predicate
+        // search is counted here: once per index, not per segment.
+        if self.query.is_some() {
+            self.metrics
+                .new_count(SCALAR_INDEX_EVALUATIONS_METRIC, partition)
+                .add(1);
+        }
         let pages_loaded: Arc<dyn MetricsCollector> = Arc::new(PagesLoaded(
             self.metrics.new_count("pages_loaded", partition),
         ));
