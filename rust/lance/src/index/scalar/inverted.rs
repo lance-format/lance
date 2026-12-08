@@ -2486,6 +2486,7 @@ mod tests {
             clustering_id: None,
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
         let details =
             normalize_inverted_details(&metadata, InvertedIndexDetails::default()).unwrap();
@@ -2513,6 +2514,7 @@ mod tests {
             clustering_id: None,
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
         let details = InvertedIndexDetails::try_from(&InvertedIndexParams::default()).unwrap();
         let posting_format_version = details.posting_format_version;
@@ -2539,6 +2541,7 @@ mod tests {
             clustering_id: None,
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
         let details = InvertedIndexDetails::try_from(&InvertedIndexParams::default()).unwrap();
 
@@ -2785,6 +2788,7 @@ mod tests {
         .await
         .unwrap();
         let params = InvertedIndexParams::default().num_workers(1);
+        crate::index::segment::test_minor_version::set(1);
         let mut sources = Vec::new();
         let mut originals = Vec::new();
         for fragments in [0, 1].chunks(2 / input_count) {
@@ -2820,6 +2824,8 @@ mod tests {
             .unwrap();
         let uuid = winner.uuid;
         assert!(sources.iter().all(|source| source.uuid != uuid));
+        assert!(sources.iter().all(|source| source.minor_version == 1));
+        assert_eq!(winner.minor_version, 1);
         let published = index_file_contents(&dataset, uuid).await;
         let reported: BTreeMap<_, _> = winner
             .files

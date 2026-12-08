@@ -7590,6 +7590,7 @@ mod test {
                 clustering_id: None,
                 metadata: Default::default(),
                 local_fragment_aliases: Default::default(),
+                minor_version: 0,
             };
             let metadata_key = IndexMetadataKey {
                 version: dataset.manifest.version,

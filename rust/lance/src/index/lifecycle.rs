@@ -62,12 +62,12 @@ use crate::index::scalar::{
     index_matches_criteria,
 };
 use crate::index::segment::{
-    index_is_usable, retain_committed_inverted_files, segment_has_bitmap_details,
-    segment_has_bloomfilter_details, segment_has_btree_details, segment_has_fmindex_details,
-    segment_has_inverted_details, segment_has_label_list_details, segment_has_minhashlsh_details,
-    segment_has_ngram_details, segment_has_rtree_details, segment_has_vector_details,
-    segment_has_zonemap_details, validate_segment_index_details, validate_segment_metadata,
-    validate_segment_params_compatible,
+    index_is_usable, merged_minor_version, retain_committed_inverted_files,
+    segment_has_bitmap_details, segment_has_bloomfilter_details, segment_has_btree_details,
+    segment_has_fmindex_details, segment_has_inverted_details, segment_has_label_list_details,
+    segment_has_minhashlsh_details, segment_has_ngram_details, segment_has_rtree_details,
+    segment_has_vector_details, segment_has_zonemap_details, validate_segment_index_details,
+    validate_segment_metadata, validate_segment_params_compatible,
 };
 use crate::index::statistics::{
     IndexDescriptionImpl, collect_index_segment_statistics, index_statistics_frag_reuse,
@@ -175,6 +175,7 @@ pub(super) async fn build_index_metadata_from_segments(
             clustering_id: None,
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
+            minor_version: 0,
         }
         .validate_covering_fields()?;
         if !segment.declares_same_fields(expected) {
@@ -221,6 +222,7 @@ pub(super) async fn build_index_metadata_from_segments(
 
     let new_indices = futures::stream::iter(segments.into_iter().map(|segment| async move {
         let clustering_id = segment.clustering_id();
+        let minor_version = segment.minor_version();
         let metadata = segment.metadata().clone();
         let file_metadata_sizes = segment.file_metadata_sizes().clone();
         let (
@@ -261,6 +263,7 @@ pub(super) async fn build_index_metadata_from_segments(
                 clustering_id,
                 metadata: metadata.clone(),
                 local_fragment_aliases: Default::default(),
+                minor_version,
             };
             crate::index::scalar::inverted::finalize_segment_files_if_needed(dataset, &metadata)
                 .await?
@@ -304,6 +307,7 @@ pub(super) async fn build_index_metadata_from_segments(
             clustering_id,
             metadata,
             local_fragment_aliases: Default::default(),
+            minor_version,
         })
     }))
     .buffered(dataset.table_state.object_store.io_parallelism())
@@ -319,6 +323,27 @@ impl Dataset {
         source_segments: Vec<IndexMetadata>,
         progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
     ) -> Result<IndexMetadata> {
+        let copied = merged_minor_version(&source_segments);
+        let (mut merged, built_from_rows) = self
+            .merge_segments_unstamped(source_segments, progress)
+            .await?;
+        // A copy holds its sources' layouts; a build from rows holds its own.
+        let generation = if built_from_rows {
+            crate::index::segment::written_minor_version(&merged)
+        } else {
+            copied
+        };
+        merged.minor_version = generation;
+        Ok(merged)
+    }
+
+    /// The merged segment, and whether it was built from the dataset's rows
+    /// rather than from its sources' contents.
+    async fn merge_segments_unstamped(
+        &self,
+        source_segments: Vec<IndexMetadata>,
+        progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
+    ) -> Result<(IndexMetadata, bool)> {
         validate_segment_metadata("uncommitted", &source_segments)?;
         if let Some(segment) = source_segments
             .iter()
@@ -507,13 +532,19 @@ impl Dataset {
                 .filter_map(|s| s.fragment_bitmap.as_ref())
                 .fold(RoaringBitmap::new(), |acc, b| acc | b)
                 & self.fragment_bitmap().as_ref();
+            // Rebuilt from rows: the output records its own minor version.
             return super::fts_covering::rebuild_segment(self, reference, fragments, progress)
-                .await;
+                .await
+                .map(|segment| (segment, true));
         }
 
         let staged = staged.as_ref();
+        let mut built_from_rows = false;
         let mut merged_segment = if all_json {
-            scalar::json::merge_segments(self, source_segments, staged).await?
+            let (segment, rebuilt) =
+                scalar::json::merge_segments(self, source_segments, staged).await?;
+            built_from_rows = rebuilt;
+            segment
         } else if all_vector {
             crate::index::vector::ivf::merge_segments(self, source_segments).await?
         } else if all_inverted {
@@ -535,14 +566,16 @@ impl Dataset {
             } else {
                 source_dataset_version
             };
-            crate::index::scalar::fmindex::merge_segments(
+            let (segment, rebuilt) = crate::index::scalar::fmindex::merge_segments(
                 self,
                 source_segments,
                 dataset_version,
                 v0_remapped,
                 staged,
             )
-            .await?
+            .await?;
+            built_from_rows = rebuilt;
+            segment
         } else if all_bitmap {
             crate::index::scalar::bitmap::merge_segments(self, source_segments, staged).await?
         } else if all_bloomfilter {
@@ -554,7 +587,10 @@ impl Dataset {
         } else if all_list_element {
             scalar::list_element::merge_segments(self, &source_segments, staged).await?
         } else if all_ngram {
-            crate::index::scalar::ngram::merge_segments(self, source_segments, staged).await?
+            let (segment, rebuilt) =
+                crate::index::scalar::ngram::merge_segments(self, source_segments, staged).await?;
+            built_from_rows = rebuilt;
+            segment
         } else if all_minhashlsh {
             crate::index::scalar::minhash_lsh::merge_segments(self, source_segments, staged).await?
         } else if all_rtree {
@@ -575,7 +611,7 @@ impl Dataset {
             super::fts_covering::record_population(&mut merged_segment, self);
             record_written_coverage(self, &merged_segment).await?;
         }
-        Ok(merged_segment)
+        Ok((merged_segment, built_from_rows))
     }
 
     /// Whether an otherwise empty commit would record a new MemWAL catch-up
@@ -2323,6 +2359,7 @@ mod tests {
             clustering_id: None,
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
+            minor_version: 0,
         }
     }
 

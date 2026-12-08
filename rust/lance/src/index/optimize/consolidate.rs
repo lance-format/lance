@@ -9,9 +9,12 @@ use crate::index::vector::StageParams;
 use lance_index::vector::VectorIndex;
 use lance_index::vector::bq::builder::RabitQuantizer;
 
-/// Whether `options` ask for a consolidation, bounded or of selected segments.
+/// Whether `options` ask for a consolidation: bounded, of selected segments,
+/// or of each segment behind the current minor version.
 pub(super) fn is_consolidation(options: &OptimizeOptions) -> bool {
-    options.max_rows_to_consolidate.is_some() || options.segments_to_consolidate.is_some()
+    options.max_rows_to_consolidate.is_some()
+        || options.segments_to_consolidate.is_some()
+        || options.max_rows_to_upgrade.is_some()
 }
 
 pub(super) fn validate_options(options: &OptimizeOptions) -> Result<()> {
@@ -26,6 +29,16 @@ pub(super) fn validate_options(options: &OptimizeOptions) -> Result<()> {
     {
         return Err(Error::invalid_input(
             "a segment selection needs distinct segments and exactly one index name, and takes no row budget",
+        ));
+    }
+    if options.max_rows_to_upgrade.is_some()
+        && (options.max_rows_to_upgrade == Some(0)
+            || options.max_rows_to_consolidate.is_some()
+            || options.segments_to_consolidate.is_some()
+            || options.max_rows_per_segment.is_some())
+    {
+        return Err(Error::invalid_input(
+            "an upgrade needs a positive row budget, and takes no consolidation budget, segment selection or max_rows_per_segment",
         ));
     }
     if !is_consolidation(options) {
@@ -55,10 +68,11 @@ pub(super) async fn plan_index(
     options: &OptimizeOptions,
     tagged: bool,
 ) -> Result<()> {
-    // A selection is not bounded: the caller chose the work.
-    let budget = options.max_rows_to_consolidate.unwrap_or(u64::MAX);
     let named = options.index_names.is_some();
     let reference = segments.last().expect("nonempty index");
+    if let Some(budget) = options.max_rows_to_upgrade {
+        return plan_upgrades(plan, dataset, segments, budget, options, tagged).await;
+    }
     if !segment_has_vector_details(reference) || tagged {
         if named {
             return Err(Error::not_supported(
@@ -87,11 +101,332 @@ pub(super) async fn plan_index(
         }
         None => segments.to_vec(),
     };
+    // A selection is not bounded: the caller chose the work.
+    let budget = options.max_rows_to_consolidate.unwrap_or(u64::MAX);
+    plan_selection(
+        plan,
+        dataset,
+        &field_path,
+        candidates,
+        budget,
+        if explicit.is_some() {
+            Selection::Explicit
+        } else {
+            Selection::Budgeted
+        },
+        options,
+    )
+    .await?;
+    Ok(())
+}
+
+/// One output of an upgrade: the segments it replaces and the live fragments
+/// their rows are in.
+pub(super) struct UpgradeUnit<'a> {
+    pub segments: Vec<&'a IndexMetadata>,
+    coverage: RoaringBitmap,
+    /// Fragments no segment of the index covers, taken by a segment that does
+    /// not record its coverage.
+    unclaimed: Vec<u32>,
+    /// Whether the unit is one segment whose recorded coverage is current, so
+    /// that it is rebuilt and committed as a consolidation is. Any other unit
+    /// is the single-process optimize of its segments.
+    pub alone: bool,
+}
+
+/// The outputs an upgrade of one index writes, oldest first: one for each
+/// segment it rebuilds. Segments whose rows a compaction put in the same
+/// fragment cannot be rebuilt apart, and share an output.
+pub(super) async fn upgrade_units<'a>(
+    dataset: &Dataset,
+    segments: &[&'a IndexMetadata],
+    tagged: bool,
+) -> Result<Vec<UpgradeUnit<'a>>> {
+    if !segments
+        .iter()
+        .any(|segment| segment_is_behind(&dataset.manifest, segment))
+    {
+        return Ok(Vec::new());
+    }
+    let live = &dataset.table_state.fragment_bitmap;
+    // A stored bitmap is not coverage under a tagged history.
+    let derived = if tagged {
+        tagged_segment_coverage(dataset, segments, None).await?
+    } else {
+        None
+    };
+    let reuse = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
+    let recorded = segments
+        .iter()
+        .map(|segment| match &derived {
+            Some(derived) => Some(derived.get(&segment.uuid).cloned().unwrap_or_default()),
+            None => segment.effective_fragment_bitmap(live),
+        })
+        .collect::<Vec<_>>();
+    let mut unclaimed = live.as_ref().clone();
+    for coverage in recorded.iter().flatten() {
+        unclaimed -= coverage;
+    }
+
+    // Group the segments that share a fragment.
+    let mut group = (0..segments.len()).collect::<Vec<_>>();
+    fn root(group: &mut [usize], mut index: usize) -> usize {
+        while group[index] != index {
+            group[index] = group[group[index]];
+            index = group[index];
+        }
+        index
+    }
+    let mut owner: HashMap<u32, usize> = HashMap::new();
+    for (index, coverage) in recorded.iter().enumerate() {
+        for fragment in coverage.as_ref().unwrap_or(&unclaimed) {
+            if let Some(other) = owner.insert(fragment, index) {
+                let (first, second) = (root(&mut group, other), root(&mut group, index));
+                group[second.max(first)] = second.min(first);
+            }
+        }
+    }
+
+    let mut units: BTreeMap<usize, UpgradeUnit<'a>> = BTreeMap::new();
+    for (index, segment) in segments.iter().enumerate() {
+        let unit = units
+            .entry(root(&mut group, index))
+            .or_insert_with(|| UpgradeUnit {
+                segments: Vec::new(),
+                coverage: RoaringBitmap::new(),
+                unclaimed: Vec::new(),
+                alone: !tagged,
+            });
+        match &recorded[index] {
+            Some(coverage) => unit.coverage |= coverage,
+            None => {
+                unit.coverage |= &unclaimed;
+                unit.unclaimed = unclaimed.iter().collect();
+                unit.alone = false;
+            }
+        }
+        unit.alone &= unit.segments.is_empty()
+            && !reuse
+                .as_ref()
+                .is_some_and(|reuse| fragment_reuse_affects_segments(reuse, [*segment]));
+        unit.segments.push(segment);
+    }
+    Ok(units
+        .into_values()
+        .filter(|unit| {
+            // Its segments are rebuilt into one output, so an upgrade takes
+            // the unit only if that keeps every segment's index version.
+            !unit.coverage.is_empty()
+                && unit.segments.iter().all(|segment| {
+                    segment.index_version == unit.segments[0].index_version
+                        && !rebuild_changes_index_version(&dataset.manifest, segment)
+                })
+                && unit
+                    .segments
+                    .iter()
+                    .any(|segment| segment_is_behind(&dataset.manifest, segment))
+        })
+        .collect())
+}
+
+/// Plan the rebuild of each segment of one index that is behind the current
+/// minor version, oldest first, while `budget` physical rows last; a segment
+/// that does not fit waits. An upgrade keeps the index's segments as they
+/// are: see [`upgrade_units`].
+async fn plan_upgrades(
+    plan: &mut OptimizeIndicesPlan,
+    dataset: &Dataset,
+    segments: &[&IndexMetadata],
+    mut budget: u64,
+    options: &OptimizeOptions,
+    tagged: bool,
+) -> Result<()> {
+    let named = options.index_names.is_some();
+    let units = upgrade_units(dataset, segments, tagged).await?;
+    let Some(first) = units.first().map(|unit| unit.segments[0]) else {
+        return Ok(());
+    };
+    let (field_path, _) = index_field_path(dataset, first).await?;
+    for unit in &units {
+        let segment = unit.segments[0];
+        let allowance = budget;
+        let planned = if !unit.alone {
+            plan_unit_rebuild(plan, dataset, unit, allowance).await
+        } else if segment_has_vector_details(segment) {
+            plan_selection(
+                plan,
+                dataset,
+                &field_path,
+                unit.segments.clone(),
+                allowance,
+                Selection::Upgrade,
+                options,
+            )
+            .await
+        } else {
+            plan_scalar_upgrade(plan, dataset, &unit.segments, allowance, options).await
+        };
+        match planned {
+            Ok(0) => {
+                log::warn!(
+                    "Upgrade of index '{}' leaves segment {} for a later pass: it does not fit the remaining budget of {budget} rows",
+                    segment.name,
+                    segment.uuid
+                );
+            }
+            Ok(rows) => {
+                budget = budget.saturating_sub(rows);
+            }
+            Err(error @ Error::NotSupported { .. }) if !named => {
+                log::warn!(
+                    "Skipping upgrade of segment {} of index '{}': {error}",
+                    segment.uuid,
+                    segment.name
+                );
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Plan the rebuild of a unit by the single-process optimize of its segments,
+/// which reads coverage the stored bitmaps do not give. Returns the physical
+/// rows charged, zero when they do not fit `budget`.
+async fn plan_unit_rebuild(
+    plan: &mut OptimizeIndicesPlan,
+    dataset: &Dataset,
+    unit: &UpgradeUnit<'_>,
+    budget: u64,
+) -> Result<u64> {
+    let mut rows = 0u64;
+    for fragment in dataset.get_fragments_from_ids(&unit.coverage.iter().collect::<Vec<_>>())? {
+        rows = rows
+            .checked_add(fragment.physical_rows().await? as u64)
+            .ok_or_else(|| Error::invalid_input("upgrade physical row count overflow"))?;
+        if rows > budget {
+            return Ok(0);
+        }
+    }
+    let group = plan.merges.len() as u32;
+    plan.tasks.push(OptimizeIndexTask {
+        plan_id: plan.plan_id,
+        read_version: plan.read_version,
+        group,
+        fragments: unit.unclaimed.clone(),
+        reference: (*unit.segments.last().expect("a nonempty unit")).clone(),
+        old_segments: unit
+            .segments
+            .iter()
+            .map(|segment| (*segment).clone())
+            .collect(),
+        num_indices_to_merge: None,
+        enable_partition_rebalancing: false,
+        retrain: false,
+        rebuild: true,
+    });
+    plan.merges.push(OptimizeIndexMerge {
+        plan_id: plan.plan_id,
+        read_version: plan.read_version,
+        group,
+        old_segments: Vec::new(),
+        replaces: Vec::new(),
+    });
+    Ok(rows)
+}
+
+/// Plan the rebuild of scalar `segments` of one index into one segment over
+/// the fragments they cover, from those fragments' rows. Returns the physical
+/// rows charged, zero when they do not fit `budget` or cover nothing.
+async fn plan_scalar_upgrade(
+    plan: &mut OptimizeIndicesPlan,
+    dataset: &Dataset,
+    segments: &[&IndexMetadata],
+    budget: u64,
+    options: &OptimizeOptions,
+) -> Result<u64> {
+    let reference = *segments.last().expect("a nonempty unit");
+    // A unit rebuilt alone records its coverage.
+    let coverage = segments
+        .iter()
+        .filter_map(|segment| {
+            segment.effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+        })
+        .fold(RoaringBitmap::new(), |covered, coverage| covered | coverage);
+    if coverage.is_empty() {
+        return Ok(0);
+    }
+    let mut rows = 0u64;
+    let mut inputs = Vec::new();
+    for fragment in dataset.get_fragments_from_ids(&coverage.iter().collect::<Vec<_>>())? {
+        let count = fragment.physical_rows().await? as u64;
+        rows = rows
+            .checked_add(count)
+            .ok_or_else(|| Error::invalid_input("upgrade physical row count overflow"))?;
+        if rows > budget {
+            return Ok(0);
+        }
+        inputs.push((fragment.id() as u32, count));
+    }
+    // As in an ordinary optimize, a fragment over the task bound is a task of
+    // its own, and a type that cannot merge task outputs is built in one task.
+    let task_limit = options
+        .max_rows_per_task
+        .filter(|_| segment_has_merge_primitive(reference));
+    let group = plan.merges.len() as u32;
+    for fragments in pack_next_fit(inputs, task_limit) {
+        plan.tasks.push(OptimizeIndexTask {
+            plan_id: plan.plan_id,
+            read_version: plan.read_version,
+            group,
+            fragments,
+            reference: reference.clone(),
+            old_segments: Vec::new(),
+            num_indices_to_merge: Some(0),
+            enable_partition_rebalancing: false,
+            retrain: false,
+            rebuild: true,
+        });
+    }
+    plan.merges.push(OptimizeIndexMerge {
+        plan_id: plan.plan_id,
+        read_version: plan.read_version,
+        group,
+        old_segments: Vec::new(),
+        replaces: segments.iter().map(|segment| segment.uuid).collect(),
+    });
+    Ok(rows)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Selection {
+    /// The newest segments that fit the budget, two at least.
+    Budgeted,
+    /// The caller's segments, unbounded; a large fragment gets its own task.
+    Explicit,
+    /// One behind segment, re-encoded within the budget; a large fragment gets
+    /// its own task.
+    Upgrade,
+}
+
+/// Plan the consolidation of `candidates` as `selection` describes. Returns
+/// the rows charged, zero when nothing was planned.
+async fn plan_selection(
+    plan: &mut OptimizeIndicesPlan,
+    dataset: &Dataset,
+    field_path: &str,
+    candidates: Vec<&IndexMetadata>,
+    budget: u64,
+    selection: Selection,
+    options: &OptimizeOptions,
+) -> Result<u64> {
     let mut selected = Vec::new();
     let mut pairs = Vec::new();
     let mut coverage = RoaringBitmap::new();
     let mut rows = 0u64;
     let mut fragment_rows = BTreeMap::new();
+    // Whether a segment is in the v1 file format, which only a rebuild reads.
+    let mut legacy = false;
     for segment in candidates.iter().rev() {
         let effective = segment
             .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
@@ -118,7 +453,7 @@ pub(super) async fn plan_index(
         }
         let index = dataset
             .open_vector_index_from_metadata_with_plan(
-                &field_path,
+                field_path,
                 segment,
                 Some(&SegmentRemappingPlan::Identity),
                 OpenPurpose::Maintenance,
@@ -131,7 +466,8 @@ pub(super) async fn plan_index(
         if segment_rows > budget - rows {
             break;
         }
-        if index.as_any().is::<LegacyIvfIndex>() {
+        legacy |= index.as_any().is::<LegacyIvfIndex>();
+        if legacy && selection != Selection::Upgrade {
             return Err(Error::not_supported(
                 "consolidation requires the current vector index format",
             ));
@@ -146,15 +482,23 @@ pub(super) async fn plan_index(
         pairs.push(((*segment).clone(), index));
         selected.push((*segment).clone());
     }
-    if selected.len() < if explicit.is_some() { 1 } else { 2 } {
-        return Ok(());
+    if selected.len()
+        < if selection == Selection::Budgeted {
+            2
+        } else {
+            1
+        }
+    {
+        return Ok(0);
     }
     selected.reverse();
     pairs.reverse();
     let newest = selected.last().expect("a nonempty selection").clone();
-    if selected
-        .iter()
-        .any(|segment| segment.base_id.is_some() || segment.index_version != newest.index_version)
+    // An upgrade reads source rows, so it takes any segment it can open.
+    if selection != Selection::Upgrade
+        && selected.iter().any(|segment| {
+            segment.base_id.is_some() || segment.index_version != newest.index_version
+        })
     {
         return Err(Error::not_supported(
             "consolidation requires local segments with matching on-disk versions",
@@ -172,10 +516,14 @@ pub(super) async fn plan_index(
         .expect("one index per selected segment")
         .1
         .clone();
-    let logical = LogicalVectorIndex::try_new(newest.name.clone(), field_path.clone(), pairs)?;
-    let shared = vector_segment_compatibility(&logical.as_ivf()?, "planning consolidation")?
-        == VectorSegmentCompatibility::SharedModel;
-    if shared && explicit.is_none() {
+    // A v1 segment's model is not reused: it is trained again on its rows.
+    let shared = !legacy && {
+        let logical =
+            LogicalVectorIndex::try_new(newest.name.clone(), field_path.to_string(), pairs)?;
+        vector_segment_compatibility(&logical.as_ivf()?, "planning consolidation")?
+            == VectorSegmentCompatibility::SharedModel
+    };
+    if shared && selection == Selection::Budgeted {
         plan.merges.push(OptimizeIndexMerge {
             plan_id: plan.plan_id,
             read_version: plan.read_version,
@@ -183,15 +531,15 @@ pub(super) async fn plan_index(
             old_segments: selected,
             replaces: Vec::new(),
         });
-        return Ok(());
+        return Ok(rows);
     }
     let inputs = coverage
         .iter()
         .map(|id| (id, fragment_rows[&id]))
         .collect::<Vec<_>>();
-    // A selection gives a fragment larger than a limit a task, or an output, of
-    // its own.
-    if explicit.is_none()
+    // An explicit selection gives a fragment larger than a limit a task, or an
+    // output, of its own.
+    if selection == Selection::Budgeted
         && let Some(limit) = options.max_rows_per_task
         && inputs.iter().any(|(_, (physical, _))| *physical > limit)
     {
@@ -202,14 +550,14 @@ pub(super) async fn plan_index(
     // Encoding rows under a model trained on other data loses recall, so a
     // selection whose models differ is retrained on its own rows. A shared
     // model is reused; re-encoding under it still drops deleted rows.
-    let reference = if shared || explicit.is_none() {
+    let reference = if shared || selection == Selection::Budgeted {
         newest
     } else {
         let params = selection_params(&newest, newest_index.as_ref())?;
         let fragments = coverage.iter().collect::<Vec<_>>();
         train_model_segment(
             dataset,
-            &field_path,
+            field_path,
             &newest,
             &params,
             Some(&fragments),
@@ -244,6 +592,7 @@ pub(super) async fn plan_index(
                 num_indices_to_merge: Some(0),
                 enable_partition_rebalancing: false,
                 retrain: false,
+                rebuild: false,
             });
         }
         // Every output lists every source: together they replace them.
@@ -255,7 +604,7 @@ pub(super) async fn plan_index(
             replaces: replaces.clone(),
         });
     }
-    Ok(())
+    Ok(rows)
 }
 
 /// The build parameters of `newest`, with the partition count left for the

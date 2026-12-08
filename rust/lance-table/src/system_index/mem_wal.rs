@@ -722,6 +722,7 @@ pub fn new_mem_wal_index_meta(
         clustering_id: None,
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
+        minor_version: 0,
     })
 }
 

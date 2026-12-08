@@ -3873,6 +3873,14 @@ impl ScalarIndexPlugin for BTreeIndexPlugin {
         IndexOrderingCapability::Bidirectional
     }
 
+    fn current_minor_version(
+        &self,
+        _index_version: u32,
+        _index_details: &prost_types::Any,
+    ) -> Option<u32> {
+        Some(0)
+    }
+
     fn version(&self) -> u32 {
         BTREE_INDEX_VERSION
     }

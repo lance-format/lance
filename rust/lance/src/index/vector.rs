@@ -2871,7 +2871,7 @@ pub async fn initialize_vector_index(
 
     let fragment_bitmap = Some(target_dataset.table_state.fragment_bitmap.as_ref().clone());
 
-    let new_idx = IndexMetadata {
+    let mut new_idx = IndexMetadata {
         uuid: new_uuid,
         name: source_index.name.clone(),
         fields: vec![field.id],
@@ -2886,7 +2886,9 @@ pub async fn initialize_vector_index(
         clustering_id: None,
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
+    new_idx.minor_version = crate::index::segment::written_minor_version(&new_idx);
 
     let transaction = Transaction::new(
         target_dataset.manifest.version,
@@ -4246,6 +4248,11 @@ mod tests {
             .unwrap();
 
         // Initialize IVF_FLAT index on target
+        target_dataset
+            .start_tracking_index_minor_versions()
+            .await
+            .unwrap();
+        crate::index::segment::test_minor_version::set(1);
         initialize_vector_index(
             &mut target_dataset,
             &source_dataset,
@@ -4258,6 +4265,7 @@ mod tests {
         // Verify index was created
         let target_indices = target_dataset.load_indices().await.unwrap();
         assert_eq!(target_indices.len(), 1, "Target should have 1 index");
+        assert_eq!(target_indices[0].minor_version, 1);
         assert_eq!(
             target_indices[0].name, "vector_ivf_flat",
             "Index name should match"

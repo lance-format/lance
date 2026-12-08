@@ -777,6 +777,12 @@ impl FromJObjectWithEnv<IndexMetadata> for JObject<'_> {
                 .transpose()?,
             metadata: crate::fragment::extract_metadata_map(env, self, "metadata")?,
             local_fragment_aliases: extract_local_fragment_aliases(env, self)?,
+            minor_version: {
+                let minor_version = env.call_method(self, "minorVersion", "()I", &[])?.i()?;
+                u32::try_from(minor_version).map_err(|_| {
+                    Error::input_error(format!("index.minorVersion {minor_version} is negative"))
+                })?
+            },
         })
     }
 }

@@ -163,6 +163,7 @@ impl DatasetIndexRemapper {
                     index_details,
                     index_version: index.index_version as u32,
                     files: index.files.clone(),
+                    minor_version: index.minor_version,
                 }))
             }
             RemapResult::Remapped(remapped_index) => Ok(Some(remapped_index)),
@@ -263,6 +264,7 @@ impl DatasetIndexRemapper {
             }
         }
 
+        let minor_version = crate::index::segment::merged_minor_version(segments.iter().copied());
         Ok(Some(
             segments
                 .iter()
@@ -272,6 +274,7 @@ impl DatasetIndexRemapper {
                     index_details: merged_details.as_ref().clone(),
                     index_version: merged_version,
                     files: merged.files.clone(),
+                    minor_version,
                 })
                 .collect(),
         ))

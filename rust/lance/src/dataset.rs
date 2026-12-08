@@ -4087,6 +4087,18 @@ impl Dataset {
         metadata::UpdateMetadataBuilder::new(self, values, metadata::MetadataType::Config)
     }
 
+    /// Start recording index minor versions, so that optimize can find and
+    /// upgrade index segments written in an older layout.
+    ///
+    /// This sets writer flag `FLAG_INDEX_MINOR_VERSIONS`, which is never cleared:
+    /// writers from before minor versions existed can no longer commit to the
+    /// table. Call it once every writer of the table is new enough.
+    pub async fn start_tracking_index_minor_versions(&mut self) -> Result<()> {
+        self.update_config([(lance_table::feature_flags::INDEX_MINOR_VERSIONS_KEY, "true")])
+            .await?;
+        Ok(())
+    }
+
     /// Update schema metadata.
     ///
     /// Pass `None` for a value to remove that key.
