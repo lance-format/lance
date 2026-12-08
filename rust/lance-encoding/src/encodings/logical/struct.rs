@@ -906,8 +906,8 @@ mod tests {
 
     use arrow_array::{
         Array, ArrayRef, BooleanArray, DictionaryArray, FixedSizeListArray, Float64Array,
-        Int32Array, Int64Array, LargeListArray, ListArray, NullArray, RecordBatch, StringArray,
-        StructArray,
+        Int8Array, Int32Array, Int64Array, LargeListArray, ListArray, NullArray, RecordBatch,
+        StringArray, StructArray,
         builder::{Int32Builder, ListBuilder},
         cast::AsArray,
     };
@@ -1461,6 +1461,154 @@ mod tests {
                 .iter()
                 .map(logical_buffer_bytes)
                 .sum::<u64>()
+    }
+
+    #[rstest::rstest]
+    #[case::flat(0, true)]
+    #[case::struct_non_nullable_child(1, false)]
+    #[case::struct_nullable_child(1, true)]
+    #[case::nested_non_nullable_child(4, false)]
+    #[case::nested_nullable_child(4, true)]
+    #[tokio::test]
+    async fn test_plan_decoded_bytes_sparse_retained_dictionary(
+        #[values(DataType::Int32, DataType::Boolean, DataType::Utf8)] value_type: DataType,
+        #[case] depth: usize,
+        #[case] nullable_dictionary: bool,
+    ) {
+        let values: ArrayRef = match value_type {
+            DataType::Int32 => Arc::new(Int32Array::from(vec![
+                Some(10),
+                (!nullable_dictionary).then_some(20),
+                Some(30),
+                Some(40),
+            ])),
+            DataType::Boolean => Arc::new(BooleanArray::from(vec![
+                Some(true),
+                (!nullable_dictionary).then_some(false),
+                Some(false),
+                Some(true),
+            ])),
+            _ => Arc::new(StringArray::from(vec![
+                Some(""),
+                (!nullable_dictionary).then_some("a"),
+                Some("longer value"),
+                Some("unused value"),
+            ])),
+        };
+        // A null key may contain an invalid physical payload. The full writer
+        // normalizes both this payload and keys pointing at null values.
+        let keys = Int8Array::new(
+            vec![
+                0,
+                1,
+                2,
+                0,
+                if nullable_dictionary { -1 } else { 0 },
+                1,
+                2,
+                0,
+                2,
+            ]
+            .into(),
+            nullable_dictionary.then(|| {
+                NullBuffer::from(vec![true, true, true, true, false, true, true, true, true])
+            }),
+        );
+        let mut array: ArrayRef = Arc::new(
+            DictionaryArray::<arrow_array::types::Int8Type>::try_new(keys, values).unwrap(),
+        );
+        let mut field = Field::new("dictionary", array.data_type().clone(), nullable_dictionary);
+        for level in 0..depth {
+            let nullable = level + 1 == depth;
+            array = Arc::new(StructArray::new(
+                vec![field].into(),
+                vec![array],
+                nullable.then(|| {
+                    NullBuffer::from(vec![true, true, false, true, true, true, false, true, true])
+                }),
+            ));
+            field = Field::new("parent", array.data_type().clone(), nullable);
+        }
+        field.metadata_mut().insert(
+            STRUCTURAL_ENCODING_META_KEY.to_string(),
+            STRUCTURAL_ENCODING_SPARSE.to_string(),
+        );
+        let batch =
+            RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![field])), vec![array]).unwrap();
+        let encoded = encode_batch(
+            &batch,
+            Arc::new(Schema::try_from(batch.schema().as_ref()).unwrap()),
+            test_encoding_strategy(TestEncoding::StructuralSparse).as_ref(),
+            &EncodingOptions::default(),
+        )
+        .await
+        .unwrap();
+        let pages = encoded
+            .page_table
+            .iter()
+            .flat_map(|column| column.page_infos.iter())
+            .collect::<Vec<_>>();
+        assert_eq!(pages.len(), 1);
+        let PageEncoding::Planar(layout) = &pages[0].encoding else {
+            panic!("expected Planar page");
+        };
+        assert!(matches!(
+            layout.structure.as_ref().unwrap().codec,
+            Some(pb23::structural_plane::Codec::Sparse(_))
+        ));
+        assert!(
+            matches!(layout.values.as_ref().unwrap().codec.as_ref(), Some(pb23::value_plane::Codec::Chunked(values)) if values.dictionary.is_some())
+        );
+        let stored_schema = ArrowSchema::from(encoded.schema.as_ref());
+        assert_eq!(stored_schema.fields(), batch.schema().fields());
+        let mut ordinary =
+            StructuralStructDecoder::new(stored_schema.fields.clone(), true, true, false).unwrap();
+        let mut planned =
+            StructuralStructDecoder::new(stored_schema.fields.clone(), true, true, false).unwrap();
+        let ranges = [0..3, 4..8];
+        load_struct_pages(&mut ordinary, &encoded, &ranges).await;
+        load_struct_pages(&mut planned, &encoded, &ranges).await;
+        let input = StructArray::from(batch);
+        let slices = ranges
+            .iter()
+            .map(|r| input.slice(r.start as usize, (r.end - r.start) as usize))
+            .collect::<Vec<_>>();
+        let expected = arrow_select::concat::concat(
+            &slices.iter().map(|a| a as &dyn Array).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let decoded = ordinary.drain(7).unwrap().decode().unwrap().array;
+        let compare =
+            make_comparator(decoded.as_ref(), expected.as_ref(), SortOptions::default()).unwrap();
+        for row in 0..7 {
+            assert_eq!(compare(row, row), std::cmp::Ordering::Equal);
+        }
+        let mut start = 0;
+        for count in [1, 2, 4] {
+            assert_eq!(planned.plan_decoded_bytes(0).unwrap(), [0; 8]);
+            let estimates = planned.plan_decoded_bytes(7 - start).unwrap();
+            assert_eq!(planned.plan_decoded_bytes(7 - start).unwrap(), estimates);
+            let bytes = planned.decoded_bytes(count).unwrap();
+            let decoded = planned.drain(count).unwrap().decode().unwrap().array;
+            assert_eq!(decoded.data_type(), expected.data_type());
+            assert_eq!(decoded.len(), count as usize);
+            let compare =
+                make_comparator(decoded.as_ref(), expected.as_ref(), SortOptions::default())
+                    .unwrap();
+            for row in 0..count as usize {
+                assert_eq!(
+                    compare(row, start as usize + row),
+                    std::cmp::Ordering::Equal
+                );
+            }
+            assert!(bytes >= logical_buffer_bytes(&decoded.to_data()));
+            assert!(
+                decoded.get_buffer_memory_size() as u64 <= 2 * bytes + 64,
+                "retained {}, planned {bytes}",
+                decoded.get_buffer_memory_size()
+            );
+            start += count;
+        }
     }
 
     fn list_estimate_field(name: &str, data_type: DataType, is_nullable: bool) -> Field {

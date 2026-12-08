@@ -2072,28 +2072,31 @@ impl StructuralPrimitiveFieldDecoder {
                 page.num_rows()
             };
             let take = available.min(remaining);
+            if take == 0 {
+                continue;
+            }
             // Retained dictionary pages bound both keys and shared values.
             // Other layouts, including all-null pages, may materialize buffers
             // that their page estimate omits. Only inspect selected pages.
-            if take != 0
-                && let Some(value_type) = dictionary_value_type
-            {
-                let dictionary_len = page.dictionary_len().ok_or_else(|| {
-                    Error::not_supported(format!(
-                        "Cannot bound materialized buffers for {take} rows of field '{}' ({}) on page {page_num} without a retained dictionary",
+            let page_bytes = if let Some(value_type) = dictionary_value_type {
+                let estimate = page.decoded_dictionary_bytes(take).map_err(|error| match error {
+                    Error::NotSupported { .. } => Error::not_supported(format!(
+                        "Cannot bound materialized buffers for {take} rows of field '{}' ({}) on page {page_num}: {error}",
                         self.field.name(),
                         self.field.data_type()
-                    ))
+                    )),
+                    other => other,
                 })?;
-                let validity = dictionary_concat_validity_bytes(value_type, dictionary_len)?;
+                let validity =
+                    dictionary_concat_validity_bytes(value_type, estimate.dictionary_items)?;
                 dictionary_validity_bytes = dictionary_validity_bytes
                     .checked_add(validity)
                     .ok_or_else(|| {
                         Error::not_supported("Dictionary concatenation validity overflowed u64")
                     })?;
                 dictionary_pages += 1;
-            }
-            let page_bytes = if let Some(offset_width) = offset_width {
+                estimate.bytes
+            } else if let Some(offset_width) = offset_width {
                 let page_bytes = page.decoded_expanded_bytes(take)?;
                 let offset_bytes = take
                     .checked_add(1)
