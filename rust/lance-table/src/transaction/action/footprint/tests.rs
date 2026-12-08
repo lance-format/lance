@@ -32,7 +32,7 @@ const C: i32 = 1;
 const S: i32 = 2;
 
 /// Two fragments of three rows over `a` and `c`, each in a data file of its
-/// own, plus a struct `s` with one child, unbacked.
+/// own, plus a packed struct `s` with one child, unbacked.
 fn table() -> Manifest {
     let schema = ArrowSchema::new(vec![
         ArrowField::new("a", DataType::Int32, true),
@@ -45,7 +45,8 @@ fn table() -> Manifest {
                 true,
             )])),
             true,
-        ),
+        )
+        .with_metadata(HashMap::from([("packed".to_string(), "true".to_string())])),
     ]);
     let fragments = (0..2)
         .map(|id| {
@@ -347,10 +348,10 @@ fn add_base(name: &str, path: &str) -> Operation {
     ))])
 }
 
-fn assert_c_unchanged_in(fragment: u32) -> Operation {
+fn assert_unchanged_in(field: i32, fragment: u32) -> Operation {
     set(vec![Action::AssertCellsUnchanged(
         AssertCellsUnchanged::try_new(
-            vec![FieldRef::Committed(C)],
+            vec![FieldRef::Committed(field)],
             vec![RowSelection {
                 fragment_id: fragment,
                 rows: SelectedRows::Full,
@@ -494,10 +495,10 @@ fn outcome(ours: &Operation, theirs: &Operation) -> Outcome {
 #[case::disjoint_assertions(merge_insert(&[1]), merge_insert(&[2]), Lands, Lands)]
 #[case::colliding_assertions(merge_insert(&[1]), merge_insert(&[1]), Conflicts, Conflicts)]
 // Cells read stay as read.
-#[case::cells_and_a_rewrite(assert_c_unchanged_in(0), replace_c(0), Conflicts, Lands)]
-#[case::cells_and_an_overlay(assert_c_unchanged_in(0), overlay(0), Conflicts, Lands)]
-#[case::cells_and_a_delete(assert_c_unchanged_in(0), delete_rows(0), Lands, Lands)]
-#[case::cells_elsewhere(assert_c_unchanged_in(1), replace_c(0), Lands, Lands)]
+#[case::cells_and_a_rewrite(assert_unchanged_in(C, 0), replace_c(0), Conflicts, Lands)]
+#[case::cells_and_an_overlay(assert_unchanged_in(C, 0), overlay(0), Conflicts, Lands)]
+#[case::cells_and_a_delete(assert_unchanged_in(C, 0), delete_rows(0), Lands, Lands)]
+#[case::cells_elsewhere(assert_unchanged_in(C, 1), replace_c(0), Lands, Lands)]
 // Indices: segments may not describe one fragment twice.
 #[case::segments_over_one_fragment(index_over(&[0]), index_over(&[0]), Conflicts, Conflicts)]
 #[case::segments_over_different_fragments(index_over(&[0]), index_over(&[1]), Lands, Lands)]
@@ -513,7 +514,7 @@ fn outcome(ours: &Operation, theirs: &Operation) -> Outcome {
 #[case::a_reset_and_a_rewrite(reset(), replace_c(0), Lands, Conflicts)]
 // A row-moving update re-creates the rows it moves elsewhere and only adds
 // deletions here, so the cells read show no change.
-#[case::cells_and_a_moving_update(assert_c_unchanged_in(0), moving_update(0), Conflicts, Lands)]
+#[case::cells_and_a_moving_update(assert_unchanged_in(C, 0), moving_update(0), Conflicts, Lands)]
 #[case::an_opaque_operation(Operation::UpdateMemWalState { compacted_sstables: vec![], dir_id: String::new() }, config("k"), Conflicts, Conflicts)]
 // Data, field by field and fragment by fragment.
 #[case::different_fields_in_one_fragment(replace(A, 0), replace_c(0), Lands, Lands)]
@@ -624,9 +625,27 @@ fn outcome(ours: &Operation, theirs: &Operation) -> Outcome {
 #[case::an_assertion_and_a_rewrite_of_another_column(merge_insert(&[1]), replace_c(0), Lands, Lands)]
 #[case::an_assertion_and_a_removal(merge_insert(&[1]), remove(1), Lands, Lands)]
 #[case::two_columns_swapped(set_from(A, C), set_from(C, A), Conflicts, Conflicts)]
-#[case::cells_and_a_removal(assert_c_unchanged_in(0), remove(0), Conflicts, Lands)]
-#[case::cells_and_a_drop(assert_c_unchanged_in(0), drop_c(), Conflicts, Lands)]
-#[case::cells_and_a_rewrite_of_another_field(assert_c_unchanged_in(0), replace(A, 0), Lands, Lands)]
+#[case::cells_and_a_removal(assert_unchanged_in(C, 0), remove(0), Conflicts, Lands)]
+#[case::cells_and_a_drop(assert_unchanged_in(C, 0), drop_c(), Conflicts, Lands)]
+#[case::cells_and_a_rename(
+    assert_unchanged_in(C, 0),
+    alter_c(|alter| alter.with_name("d")),
+    Conflicts,
+    Lands
+)]
+#[case::cells_and_a_tightening(
+    assert_unchanged_in(C, 0),
+    alter_c(|alter| alter.with_nullable(false)),
+    Conflicts,
+    Lands
+)]
+#[case::cells_and_a_child_added(assert_unchanged_in(S, 0), add_child_under_s(), Conflicts, Lands)]
+#[case::cells_and_a_rewrite_of_another_field(
+    assert_unchanged_in(C, 0),
+    replace(A, 0),
+    Lands,
+    Lands
+)]
 // Indices: a segment landing after a rewrite of what it indexes would describe
 // values it never saw; landing first, the rewrite prunes it as it applies.
 // Removals and overlays leave a trace a reader can act on.
