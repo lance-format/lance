@@ -532,7 +532,7 @@ impl FlatVectorReservoir {
 
     fn finish(self) -> Result<FixedSizeListArray> {
         let buffer: arrow_buffer::Buffer = self.bytes.into();
-        let values_data = arrow_array::ArrayData::builder(self.value_data_type)
+        let values_data = arrow::array::ArrayData::builder(self.value_data_type)
             .len(self.limit * self.dim)
             .null_count(0)
             .add_buffer(buffer)
