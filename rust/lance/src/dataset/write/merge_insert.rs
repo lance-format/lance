@@ -1243,8 +1243,6 @@ pub enum MergeInsertWriteStrategy {
     RewriteRows,
     /// Attach replacement column files to existing fragments.
     RewriteColumns,
-    /// Move matched rows in some fragments and patch columns in others in a single update.
-    Mixed,
     /// Write deletion files without writing replacement data rows.
     DeleteOnly,
 }

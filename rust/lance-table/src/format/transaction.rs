@@ -61,7 +61,6 @@ pub fn operation_may_change_schema(transaction: &pb::Transaction) -> bool {
             | Operation::DataReplacement(_)
             | Operation::ReserveFragments(_)
             | Operation::Update(_)
-            | Operation::MixedUpdate(_)
             | Operation::UpdateMemWalState(_)
             | Operation::UpdateBases(_)
             | Operation::DataOverlay(_),
@@ -95,14 +94,12 @@ mod tests {
     /// inline limit, so an exempt operation has to stay exempt while large --
     /// otherwise the deletes that repair an invalid key are blocked on exactly
     /// the tables most likely to have one.
-    #[rstest::rstest]
-    #[case::delete(pb::transaction::Operation::Delete(Default::default()))]
-    #[case::mixed_update(pb::transaction::Operation::MixedUpdate(Default::default()))]
-    fn an_exempt_operation_is_classified_the_same_at_any_size(
-        #[case] operation: pb::transaction::Operation,
-    ) {
+    #[test]
+    fn an_exempt_operation_is_classified_the_same_at_any_size() {
         let small = pb::Transaction {
-            operation: Some(operation),
+            operation: Some(pb::transaction::Operation::Delete(
+                pb::transaction::Delete::default(),
+            )),
             ..Default::default()
         };
         let mut large = small.clone();

@@ -38,8 +38,6 @@ impl<'a> TransactionRebase<'a> {
         } else {
             Cow::Borrowed(dataset)
         };
-        let affected_rows =
-            staged_update::verified_mixed_rows(&read, &transaction, affected_rows).await?;
         Self::for_commit_attempt(
             &read,
             transaction,

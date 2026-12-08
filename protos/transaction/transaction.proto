@@ -255,32 +255,6 @@ message Transaction {
     optional string mem_wal_dir_id = 11;
   }
 
-  /* Moves rows in some source fragments and patches columns in other
-   * fragments of the same read version. Both parts publish in one version.
-   */
-  message MixedUpdate {
-    /* The row-moving part, encoded as REWRITE_ROWS. Its removed and updated
-     * source fragment ids must be disjoint from the column patches below.
-     */
-    Update rewritten_rows = 1;
-
-    // Replaces columns without moving rows in this source fragment.
-    message ColumnPatch {
-      // The updated fragment with its original id and physical row positions.
-      DataFragment fragment = 1;
-      /* Physical offsets of the live rows actually updated by this patch,
-       * as a portable RoaringBitmap. Required for stable row ids; absent
-       * when row-version tracking does not need the offsets.
-       */
-      optional bytes updated_row_offsets = 2;
-      // Distinct physical field ids rewritten by this patch.
-      repeated uint32 rewritten_field_ids = 3;
-    }
-
-    // One patch per source fragment whose columns were rewritten in place.
-    repeated ColumnPatch column_patches = 2;
-  }
-
   // The mode of update operation
   enum UpdateMode {
 
@@ -411,8 +385,6 @@ message Transaction {
      * manifest field it ignores (#9482).
      */
     lance.transaction.CompositeOperation composite_operation = 116;
-    // A single update with both row moves and in-place column patches.
-    MixedUpdate mixed_update = 118;
   }
 
   // Fields 200/202 (`blob_append` / `blob_overwrite`) previously represented blob dataset ops.

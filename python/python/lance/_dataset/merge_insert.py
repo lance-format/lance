@@ -118,9 +118,8 @@ class MergeInsertAnalysis(TypedDict):
     """Diagnostics from one uncommitted merge; unavailable statistics are None.
 
     ``write_mode`` names the sink that ran. ``rewrite_rows`` covers whole-row
-    replacement and pure insertion, ``rewrite_columns`` covers column patches
-    (including mixed updates and insertions), and ``delete_only`` writes only
-    deletion files.
+    replacement and pure insertion, ``rewrite_columns`` covers column patches,
+    and ``delete_only`` writes only deletion files.
     """
 
     operation_id: str
@@ -129,7 +128,7 @@ class MergeInsertAnalysis(TypedDict):
     error: Optional[str]
     elapsed_ns: int
     pool_peak_reserved_bytes: Optional[int]
-    write_mode: Literal["rewrite_rows", "rewrite_columns", "mixed", "delete_only"]
+    write_mode: Literal["rewrite_rows", "rewrite_columns", "delete_only"]
     fragments_touched: Optional[int]
     stats: Optional[Dict[str, int]]
     counts: Dict[str, int]

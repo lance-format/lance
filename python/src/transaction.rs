@@ -787,23 +787,13 @@ impl FromPyObject<'_, '_> for PyLance<Operation> {
                 let fields_for_preserving_frag_bitmap =
                     ob.getattr("fields_for_preserving_frag_bitmap")?.extract()?;
                 let mode: String = ob.getattr("update_mode")?.extract()?;
-                let patch_fields = ob
-                    .getattr("patch_fields")?
-                    .extract::<Option<HashMap<u64, Vec<u32>>>>()?
-                    .unwrap_or_default();
-                if mode != "mixed" && !patch_fields.is_empty() {
-                    return Err(PyValueError::new_err(
-                        "patch_fields requires update_mode='mixed'",
-                    ));
-                }
                 let update_mode = match mode.as_str() {
                     "" => None,
                     "rewrite_rows" => Some(UpdateMode::RewriteRows),
                     "rewrite_columns" => Some(UpdateMode::RewriteColumns),
-                    "mixed" => Some(UpdateMode::Mixed(patch_fields)),
                     _ => {
                         return Err(PyValueError::new_err(format!(
-                            "Invalid update_mode {mode:?}, expected \"\", \"rewrite_rows\", \"rewrite_columns\" or \"mixed\""
+                            "Invalid update_mode {mode:?}, expected \"\", \"rewrite_rows\" or \"rewrite_columns\""
                         )));
                     }
                 };
@@ -1083,10 +1073,14 @@ impl<'py> IntoPyObject<'py> for PyLance<&Operation> {
                 let fields_modified = fields_modified.into_pyobject(py)?;
                 let fields_for_preserving_frag_bitmap =
                     fields_for_preserving_frag_bitmap.into_pyobject(py)?;
-                let (update_mode, patch_fields) = match update_mode {
-                    Some(UpdateMode::Mixed(fields)) => ("mixed", Some(fields)),
-                    Some(UpdateMode::RewriteColumns) => ("rewrite_columns", None),
-                    Some(UpdateMode::RewriteRows) | None => ("rewrite_rows", None),
+                let update_mode = match update_mode {
+                    Some(mode) => match mode {
+                        lance::dataset::transaction::UpdateMode::RewriteRows => "rewrite_rows",
+                        lance::dataset::transaction::UpdateMode::RewriteColumns => {
+                            "rewrite_columns"
+                        }
+                    },
+                    None => "rewrite_rows",
                 };
                 let updated_fragment_offsets =
                     updated_fragment_offsets
@@ -1129,7 +1123,6 @@ impl<'py> IntoPyObject<'py> for PyLance<&Operation> {
                     compacted_sstables,
                     mem_wal_dir_id,
                     inserted_rows_filter,
-                    patch_fields,
                 ))
             }
             Operation::DataReplacement {

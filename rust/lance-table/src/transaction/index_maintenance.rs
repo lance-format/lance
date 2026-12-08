@@ -17,7 +17,7 @@ use crate::system_index::frag_reuse::lineage::TaggedLineage;
 use crate::system_index::frag_reuse::metadata::is_tagged;
 use crate::system_index::is_system_index;
 use crate::transaction::{
-    DataReplacementGroup, Operation, RewriteGroup, RewrittenIndex, Transaction, UpdateMode,
+    DataReplacementGroup, Operation, RewriteGroup, RewrittenIndex, Transaction,
 };
 use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
@@ -137,13 +137,6 @@ impl Transaction {
         previous_fragments: &[Fragment],
     ) -> Vec<(u64, Vec<u32>)> {
         match operation {
-            Operation::Update {
-                update_mode: Some(UpdateMode::Mixed(patches)),
-                ..
-            } => patches
-                .iter()
-                .map(|(&id, fields)| (id, fields.clone()))
-                .collect(),
             Operation::Update {
                 updated_fragments,
                 fields_modified,

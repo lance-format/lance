@@ -51,30 +51,16 @@ class Transaction:
 
     def _row_rewrite(self):
         op = self.operation
-        if not isinstance(op, LanceOperation.Update) or op.fields_modified:
-            return None
-        patch_fields = op.patch_fields
-        if op.update_mode == "mixed":
-            if not patch_fields:
-                return None
-        elif (
-            op.update_mode != "rewrite_rows"
-            or op.updated_fragment_offsets is not None
-            or patch_fields
+        if not (
+            isinstance(op, LanceOperation.Update)
+            and op.update_mode == "rewrite_rows"
+            and not op.fields_modified
+            and op.updated_fragment_offsets is None
         ):
             return None
         # File descriptors identify the output keys without copying potentially
         # large inline row-ID and version arrays into the worker handoff.
         digest = hashlib.sha256()
-        if patch_fields:
-            digest.update(b"mixed")
-            for fragment_id, fields in sorted(patch_fields.items()):
-                digest.update(pickle.dumps((fragment_id, sorted(fields)), protocol=5))
-            for fragment_id, offsets in sorted(
-                (op.updated_fragment_offsets or {}).items()
-            ):
-                digest.update(pickle.dumps(fragment_id, protocol=5))
-                digest.update(offsets)
         for fragment in op.new_fragments:
             if fragment.overlays or fragment.deletion_file is not None:
                 return None
@@ -358,12 +344,7 @@ class LanceOperation:
             the frag bitmap of the specified indices.
         update_mode: str
             Use ``"rewrite_rows"`` or ``"rewrite_columns"`` for a row or column
-            rewrite. Use ``"mixed"`` when the same transaction moves rows and
-            patches columns in disjoint source fragments. The default empty
-            string leaves the mode unspecified.
-        patch_fields: dict[int, list[int]], optional
-            Fields whose values were rewritten in each column-patched fragment
-            of a mixed update. Moved-row fragments are absent from this map.
+            rewrite. The default empty string leaves the mode unspecified.
         updated_fragment_offsets: dict[int, bytes], optional
             Physical row offsets that matched the update, keyed by fragment id,
             each serialized in the portable RoaringBitmap format. Set on
@@ -403,7 +384,6 @@ class LanceOperation:
         )
         mem_wal_dir_id: Optional[str] = None
         inserted_rows_filter: Optional[InsertedRowsFilter] = None
-        patch_fields: Optional[Dict[int, List[int]]] = None
 
         def __post_init__(self):
             LanceOperation._validate_fragments(self.updated_fragments)

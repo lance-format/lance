@@ -33,7 +33,6 @@ public class Update implements Operation {
   private final long[] fieldsModified;
   private final long[] fieldsForPreservingFragBitmap;
   private final Optional<UpdateMode> updateMode;
-  private final Map<Long, List<Long>> patchFields;
   private final List<CompactedSsTable> compactedSstables;
   private final Optional<String> memWalDirId;
   private final Optional<KeyExistenceFilter> insertedRowsFilter;
@@ -57,8 +56,7 @@ public class Update implements Operation {
       Map<Long, byte[]> updatedFragmentOffsets,
       List<CompactedSsTable> compactedSstables,
       String memWalDirId,
-      KeyExistenceFilter insertedRowsFilter,
-      Map<Long, List<Long>> patchFields) {
+      KeyExistenceFilter insertedRowsFilter) {
     this.removedFragmentIds = removedFragmentIds;
     this.updatedFragments = updatedFragments;
     this.newFragments = newFragments;
@@ -66,7 +64,6 @@ public class Update implements Operation {
     this.fieldsForPreservingFragBitmap = fieldsForPreservingFragBitmap;
     Objects.requireNonNull(updateMode);
     this.updateMode = updateMode;
-    this.patchFields = Map.copyOf(patchFields);
     this.updatedFragmentOffsets = updatedFragmentOffsets;
     this.compactedSstables = Objects.requireNonNull(compactedSstables);
     this.memWalDirId = Optional.ofNullable(memWalDirId);
@@ -106,11 +103,6 @@ public class Update implements Operation {
    */
   public Optional<UpdateMode> updateMode() {
     return updateMode;
-  }
-
-  /** Fields rewritten in each column-patched source fragment of a mixed update. */
-  public Map<Long, List<Long>> getPatchFields() {
-    return patchFields;
   }
 
   public Map<Long, byte[]> updatedFragmentOffsets() {
@@ -156,7 +148,6 @@ public class Update implements Operation {
         .add("fieldsModified", fieldsModified)
         .add("fieldsForPreservingFragBitmap", fieldsForPreservingFragBitmap)
         .add("updateMode", updateMode)
-        .add("patchFields", patchFields)
         .add("updatedFragmentOffsets", updatedFragmentOffsets)
         .add("compactedSstables", compactedSstables)
         .add("memWalDirId", memWalDirId)
@@ -175,7 +166,6 @@ public class Update implements Operation {
         && Arrays.equals(fieldsModified, that.fieldsModified)
         && Arrays.equals(fieldsForPreservingFragBitmap, that.fieldsForPreservingFragBitmap)
         && Objects.equals(updateMode, that.updateMode)
-        && Objects.equals(patchFields, that.patchFields)
         && compactedSstablesEqual(compactedSstables, that.compactedSstables)
         && Objects.equals(memWalDirId, that.memWalDirId)
         && Objects.equals(insertedRowsFilter, that.insertedRowsFilter)
@@ -214,7 +204,6 @@ public class Update implements Operation {
             updatedFragments,
             newFragments,
             updateMode,
-            patchFields,
             memWalDirId,
             insertedRowsFilter);
     for (CompactedSsTable sstable : compactedSstables) {
@@ -233,8 +222,7 @@ public class Update implements Operation {
 
   public enum UpdateMode {
     RewriteRows,
-    RewriteColumns,
-    Mixed;
+    RewriteColumns;
   }
 
   public static class Builder {
@@ -244,7 +232,6 @@ public class Update implements Operation {
     private long[] fieldsModified = new long[0];
     private long[] fieldsForPreservingFragBitmap = new long[0];
     private Optional<UpdateMode> updateMode = Optional.empty();
-    private Map<Long, List<Long>> patchFields = Collections.emptyMap();
     private Map<Long, byte[]> updatedFragmentOffsets = Collections.emptyMap();
     private List<CompactedSsTable> compactedSstables = Collections.emptyList();
     private String memWalDirId;
@@ -300,12 +287,6 @@ public class Update implements Operation {
       return this;
     }
 
-    /** Supply the rewritten field IDs for each column-patched fragment of a mixed update. */
-    public Builder patchFields(Map<Long, List<Long>> patchFields) {
-      this.patchFields = patchFields;
-      return this;
-    }
-
     public Builder compactedSstables(List<CompactedSsTable> compactedSstables) {
       this.compactedSstables = compactedSstables;
       return this;
@@ -338,8 +319,7 @@ public class Update implements Operation {
           updatedFragmentOffsets,
           compactedSstables,
           memWalDirId,
-          insertedRowsFilter,
-          patchFields);
+          insertedRowsFilter);
     }
   }
 }

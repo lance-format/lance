@@ -1979,7 +1979,7 @@ pub struct Transaction {
     /// a newer writer, and must treat it as unknown rather than fail.
     #[prost(
         oneof = "transaction::Operation",
-        tags = "100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 118"
+        tags = "100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116"
     )]
     pub operation: ::core::option::Option<transaction::Operation>,
 }
@@ -2379,56 +2379,6 @@ pub mod transaction {
             "/lance.table.Transaction.Update".into()
         }
     }
-    /// Moves rows in some source fragments and patches columns in other
-    /// fragments of the same read version. Both parts publish in one version.
-    #[derive(Clone, PartialEq, ::prost::Message)]
-    pub struct MixedUpdate {
-        /// The row-moving part, encoded as REWRITE_ROWS. Its removed and updated
-        /// source fragment ids must be disjoint from the column patches below.
-        #[prost(message, optional, tag = "1")]
-        pub rewritten_rows: ::core::option::Option<Update>,
-        /// One patch per source fragment whose columns were rewritten in place.
-        #[prost(message, repeated, tag = "2")]
-        pub column_patches: ::prost::alloc::vec::Vec<mixed_update::ColumnPatch>,
-    }
-    /// Nested message and enum types in `MixedUpdate`.
-    pub mod mixed_update {
-        /// Replaces columns without moving rows in this source fragment.
-        #[derive(Clone, PartialEq, ::prost::Message)]
-        pub struct ColumnPatch {
-            /// The updated fragment with its original id and physical row positions.
-            #[prost(message, optional, tag = "1")]
-            pub fragment: ::core::option::Option<super::super::DataFragment>,
-            /// Physical offsets of the live rows actually updated by this patch,
-            /// as a portable RoaringBitmap. Required for stable row ids; absent
-            /// when row-version tracking does not need the offsets.
-            #[prost(bytes = "vec", optional, tag = "2")]
-            pub updated_row_offsets: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
-            /// Distinct physical field ids rewritten by this patch.
-            #[prost(uint32, repeated, tag = "3")]
-            pub rewritten_field_ids: ::prost::alloc::vec::Vec<u32>,
-        }
-        impl ::prost::Name for ColumnPatch {
-            const NAME: &'static str = "ColumnPatch";
-            const PACKAGE: &'static str = "lance.table";
-            fn full_name() -> ::prost::alloc::string::String {
-                "lance.table.Transaction.MixedUpdate.ColumnPatch".into()
-            }
-            fn type_url() -> ::prost::alloc::string::String {
-                "/lance.table.Transaction.MixedUpdate.ColumnPatch".into()
-            }
-        }
-    }
-    impl ::prost::Name for MixedUpdate {
-        const NAME: &'static str = "MixedUpdate";
-        const PACKAGE: &'static str = "lance.table";
-        fn full_name() -> ::prost::alloc::string::String {
-            "lance.table.Transaction.MixedUpdate".into()
-        }
-        fn type_url() -> ::prost::alloc::string::String {
-            "/lance.table.Transaction.MixedUpdate".into()
-        }
-    }
     /// An operation that updates the table config, table metadata, schema metadata,
     /// or field metadata.
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -2695,9 +2645,6 @@ pub mod transaction {
         /// manifest field it ignores (#9482).
         #[prost(message, tag = "116")]
         CompositeOperation(crate::format::pb_actions::CompositeOperation),
-        /// A single update with both row moves and in-place column patches.
-        #[prost(message, tag = "118")]
-        MixedUpdate(MixedUpdate),
     }
 }
 impl ::prost::Name for Transaction {

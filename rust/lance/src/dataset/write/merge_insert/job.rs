@@ -2515,10 +2515,6 @@ impl MergeInsertJob {
         };
         let write_mode = match transaction.as_ref().map(|t| &t.operation) {
             Some(Operation::Update {
-                update_mode: Some(crate::dataset::transaction::UpdateMode::Mixed(_)),
-                ..
-            }) => MergeInsertWriteStrategy::Mixed,
-            Some(Operation::Update {
                 update_mode: Some(RewriteRows),
                 ..
             }) if write_mode != MergeInsertWriteStrategy::DeleteOnly => {

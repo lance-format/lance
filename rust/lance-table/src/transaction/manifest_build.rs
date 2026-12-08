@@ -50,7 +50,7 @@ use crate::system_index::mem_wal::{
     CompactedSsTable, IndexCatchupProgress, MEM_WAL_INDEX_NAME, check_mem_wal_dir_id,
     load_mem_wal_index_details, new_mem_wal_index_meta, update_mem_wal_index_compacted_sstables,
 };
-use crate::transaction::UpdateMode::{Mixed, RewriteColumns, RewriteRows};
+use crate::transaction::UpdateMode::{RewriteColumns, RewriteRows};
 use crate::transaction::prepare::{FragReuseUpdate, PreparedIndices};
 use crate::transaction::row_version::resolve_update_version_metadata;
 use crate::transaction::update_map::apply_update_map;
@@ -1122,15 +1122,6 @@ impl Transaction {
                             return None;
                         }
                         if let Some(&updated) = updated_by_id.get(&f.id) {
-                            if let Some(Mixed(patches)) = update_mode
-                                && !patches.contains_key(&f.id)
-                            {
-                                // Moving rows only changes which positions are deleted.
-                                // The retained rows still belong to the current fragment.
-                                let mut retained = f.clone();
-                                retained.deletion_file = updated.deletion_file.clone();
-                                return Some(retained);
-                            }
                             let mut updated = updated.clone();
                             // A concurrent overlay can stamp an unmatched row after this
                             // update was staged. Restamp matched offsets on the latest
@@ -1163,13 +1154,10 @@ impl Transaction {
                                     live_field_ids.contains(field_id) || spilled.contains(field_id)
                                 })
                             });
-                            if let Some(fields) = update_mode
-                                .as_ref()
-                                .and_then(|mode| mode.patch_fields(f.id, fields_modified))
-                            {
+                            if matches!(update_mode, Some(RewriteColumns)) {
                                 crate::format::overlay::tombstone_overlay_fields(
                                     &mut updated.overlays,
-                                    fields,
+                                    fields_modified,
                                 );
                             }
                             Some(updated)
@@ -1190,7 +1178,7 @@ impl Transaction {
                 final_fragments.extend(updated_frags);
 
                 if next_row_id.is_some()
-                    && matches!(update_mode, Some(RewriteColumns | Mixed(_)))
+                    && matches!(update_mode, Some(RewriteColumns))
                     && let Some(UpdatedFragmentOffsets(off_map)) = updated_fragment_offsets
                     && !off_map.is_empty()
                 {
@@ -1213,9 +1201,7 @@ impl Transaction {
                         // Preserve that baseline when a writer stamped the matched rows.
                         let base_version = if fragment.last_updated_at_version_meta.is_some() {
                             prev_version
-                        } else if staged.last_updated_at_version_meta.is_some()
-                            || matches!(update_mode, Some(Mixed(_)))
-                        {
+                        } else if staged.last_updated_at_version_meta.is_some() {
                             1
                         } else {
                             continue;
@@ -1279,7 +1265,8 @@ impl Transaction {
                 }
 
                 if config.use_stable_row_ids()
-                    && matches!(update_mode, Some(RewriteRows | Mixed(_)))
+                    && update_mode.is_some()
+                    && *update_mode == Some(RewriteRows)
                 {
                     let pure_updated_frag_ids =
                         Self::collect_pure_rewrite_row_update_frags_ids(&new_fragments)?;
@@ -1287,17 +1274,7 @@ impl Transaction {
                     // collect all the original frag ids that contains the updated rows
                     let original_fragment_ids: Vec<u64> = removed_fragment_ids
                         .iter()
-                        .chain(
-                            updated_fragments
-                                .iter()
-                                .filter(|f| {
-                                    update_mode
-                                        .as_ref()
-                                        .and_then(|mode| mode.patch_fields(f.id, fields_modified))
-                                        .is_none()
-                                })
-                                .map(|f| &f.id),
-                        )
+                        .chain(updated_fragments.iter().map(|f| &f.id))
                         .copied()
                         .collect();
 
@@ -1308,13 +1285,8 @@ impl Transaction {
                     let original_overlaid_frags: HashMap<u32, &Fragment> = existing_fragments
                         .iter()
                         .filter(|f| {
-                            !f.overlays.is_empty()
-                                && (removed_ids.contains(&f.id)
-                                    || updated_by_id.contains_key(&f.id))
-                                && update_mode
-                                    .as_ref()
-                                    .and_then(|mode| mode.patch_fields(f.id, fields_modified))
-                                    .is_none()
+                            (removed_ids.contains(&f.id) || updated_by_id.contains_key(&f.id))
+                                && !f.overlays.is_empty()
                         })
                         .map(|f| (f.id as u32, f))
                         .collect();
