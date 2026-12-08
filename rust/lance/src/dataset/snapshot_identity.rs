@@ -132,7 +132,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().join("zero_ts").to_string_lossy().to_string();
         let batch = sample_batch(&[1, 2, 3]);
-        let reader = RecordBatchIterator::new(vec![Ok(batch)], batch.schema());
+        let schema = batch.schema();
+        let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
         let ds = Dataset::write(reader, &uri, Some(WriteParams::default()))
             .await
             .unwrap();
