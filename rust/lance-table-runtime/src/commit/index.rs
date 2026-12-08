@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow_schema::DataType;
@@ -16,12 +16,15 @@ use lance_table::system_index::frag_reuse::{
 };
 use lance_table::system_index::is_system_index;
 use lance_table::transaction::{Operation, action::Action};
+use roaring::RoaringBitmap;
+use uuid::Uuid;
 
 use crate::caches::{DerivedIndexListingKey, FragReuseIndexKey, IndexMetadataKey};
 use crate::frag_reuse::{load_frag_reuse_index_details, v0_cache_identity};
 use crate::{Table, TableState};
 
 use super::CommitIndexHook;
+use super::migration::migrate_indices;
 
 impl TableState {
     /// Read raw index entries from the physical manifest selected by this handle.
@@ -392,6 +395,129 @@ pub(super) async fn load_attempt_indices(
     }
 }
 
+/// V0 manifest preparation uses projected coverage to apply the operation in
+/// the live fragment space. Carry the surviving coverage of unchanged files
+/// back to their source IDs before publishing the result.
+pub(super) async fn finalize_index_coverage(
+    table: &Table,
+    operation: &Operation,
+    candidate: &Manifest,
+    indices: &mut [IndexMetadata],
+    hook: Option<&dyn CommitIndexHook>,
+) -> Result<Vec<String>> {
+    let raw = table.load_index_metadata().await?;
+    let mut restore = HashMap::new();
+    let mut groups = Vec::new();
+    if let Some(entry) = raw
+        .iter()
+        .find(|entry| entry.name == FRAG_REUSE_INDEX_NAME && entry.index_version == 0)
+        && !matches!(operation, Operation::Restore { .. })
+    {
+        let projected = load_attempt_indices(table, operation, hook).await?;
+        if !Arc::ptr_eq(&raw, &projected) {
+            let rewritten: HashSet<Uuid> = match operation {
+                Operation::CreateIndex { new_indices, .. } => {
+                    new_indices.iter().map(|index| index.uuid).collect()
+                }
+                Operation::Rewrite {
+                    rewritten_indices, ..
+                } => rewritten_indices.iter().map(|index| index.new_id).collect(),
+                Operation::CompositeOperation(composite) => composite
+                    .iter_actions()
+                    .filter_map(|action| match action {
+                        Action::AddIndexSegment(index) => Some(index.parts().uuid),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => HashSet::new(),
+            };
+            let originals: HashMap<_, _> = raw
+                .iter()
+                .filter(|index| !is_system_index(index))
+                .map(|index| (index.uuid, index))
+                .collect();
+            let projections: HashMap<_, _> = projected
+                .iter()
+                .map(|index| (index.uuid, &index.fragment_bitmap))
+                .collect();
+            for index in indices.iter() {
+                if let Some(raw) = originals.get(&index.uuid)
+                    && raw.base_id == index.base_id
+                    && !rewritten.contains(&index.uuid)
+                    && projections
+                        .get(&index.uuid)
+                        .is_some_and(|projected| **projected != raw.fragment_bitmap)
+                    && let (Some(original), Some(allowed)) =
+                        (raw.fragment_bitmap.as_ref(), index.fragment_bitmap.as_ref())
+                {
+                    restore.insert(index.uuid, (original, allowed.clone()));
+                }
+            }
+            if !restore.is_empty() {
+                let history = load_frag_reuse_index_details(table, entry).await?;
+                groups = history
+                    .versions
+                    .iter()
+                    .flat_map(|version| &version.groups)
+                    .map(|group| {
+                        let sources = group.old_frags.iter().map(|frag| frag.id as u32).collect();
+                        let destinations =
+                            group.new_frags.iter().map(|frag| frag.id as u32).collect();
+                        (sources, destinations)
+                    })
+                    .collect();
+            }
+        }
+    }
+
+    let mut recovered = migrate_indices(table, indices, hook).await?;
+    for index in indices.iter_mut() {
+        if let Some((original, allowed)) = restore.get(&index.uuid) {
+            // Migration may recover coverage from the files, but cannot undo
+            // an invalidation the operation applied to this snapshot.
+            let coverage = index.fragment_bitmap.get_or_insert_with(RoaringBitmap::new);
+            *coverage &= allowed;
+            if restore_v0_sources(original, coverage, &groups) {
+                recovered.push(index.name.clone());
+            }
+        }
+    }
+    validate_new_segments(hook, table, operation, candidate, indices).await?;
+    Ok(recovered)
+}
+
+fn restore_v0_sources(
+    original: &RoaringBitmap,
+    coverage: &mut RoaringBitmap,
+    groups: &[(RoaringBitmap, RoaringBitmap)],
+) -> bool {
+    let mut projected = original.clone();
+    let mut applied = Vec::new();
+    for (sources, destinations) in groups {
+        if projected.is_disjoint(sources) {
+            continue;
+        }
+        let covers_sources = sources.is_subset(&projected);
+        projected -= sources;
+        // Leave the partial group withdrawn just as the v0 reader does.
+        if covers_sources {
+            applied.push((sources, destinations, destinations - &projected));
+            projected |= destinations;
+        }
+    }
+    let mut narrowed = false;
+    for (sources, destinations, projected_only) in applied.into_iter().rev() {
+        if !destinations.is_empty() && destinations.is_subset(coverage) {
+            *coverage -= &projected_only;
+            *coverage |= sources;
+        } else {
+            narrowed |= !destinations.is_disjoint(coverage);
+            *coverage -= destinations;
+        }
+    }
+    narrowed
+}
+
 pub fn index_usability(hook: Option<&dyn CommitIndexHook>) -> fn(&IndexMetadata) -> bool {
     // Every segment's provenance can pin history. Without an index reader,
     // no user segment can prove direct coverage that releases that history.
@@ -454,6 +580,24 @@ pub(super) async fn validate_new_segments(
 mod tests {
     use super::*;
     use crate::TableBuilder;
+
+    #[test]
+    fn restore_v0_coverage_across_groups_and_withdraw_invalidated_sources() {
+        let bitmap = |ids: &[u32]| ids.iter().copied().collect::<RoaringBitmap>();
+        let groups = vec![
+            (bitmap(&[0, 1]), bitmap(&[4, 5])),
+            (bitmap(&[4, 5]), bitmap(&[6, 7])),
+            (bitmap(&[2, 3]), bitmap(&[8])),
+        ];
+        let stored = bitmap(&[0, 1, 2, 9]);
+        let mut projected = bitmap(&[6, 7, 9]);
+        assert!(!restore_v0_sources(&stored, &mut projected, &groups));
+        assert_eq!(projected, bitmap(&[0, 1, 9]));
+
+        let mut invalidated = bitmap(&[7, 9]);
+        assert!(restore_v0_sources(&stored, &mut invalidated, &groups));
+        assert_eq!(invalidated, bitmap(&[9]));
+    }
 
     #[rstest::rstest]
     #[case::raw(false)]

@@ -53,7 +53,8 @@ use crate::index::loading::{DatasetIndexInternalExt, load_all_indices, load_all_
 use crate::index::optimize;
 use crate::index::prewarm::{filter_index_segments_by_ids, prewarm_index_segments_by_metadata};
 use crate::index::provenance::{
-    prune_stale_segment_coverage, remap_merged_segment_coverage, replay_staged_segments,
+    normalize_staged_coverage, prune_stale_segment_coverage, record_written_coverage,
+    remap_merged_segment_coverage, replay_staged_segments,
 };
 use crate::index::scalar::{
     self, IndexDetails, SCALAR_INDEX_PLUGIN_REGISTRY, index_details_type_matches,
@@ -278,7 +279,7 @@ pub(super) async fn build_index_metadata_from_segments(
 impl Dataset {
     pub(super) async fn merge_existing_index_segments_with_fts_progress(
         &self,
-        source_segments: Vec<IndexMetadata>,
+        mut source_segments: Vec<IndexMetadata>,
         progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
     ) -> Result<IndexMetadata> {
         validate_segment_metadata("uncommitted", &source_segments)?;
@@ -291,6 +292,8 @@ impl Dataset {
                 segment.uuid, segment.dataset_version, self.manifest.version
             )));
         }
+        normalize_staged_coverage(self, &mut source_segments).await?;
+        let source_ids: HashSet<_> = source_segments.iter().map(|segment| segment.uuid).collect();
         // On a tagged table the staged segments are validated against this
         // snapshot before anything reads their addresses or projects their
         // coverage: a rewrite since their build may have moved their rows
@@ -507,6 +510,9 @@ impl Dataset {
         };
         if !all_ngram && !all_json_ngram && !all_fmindex {
             merged_segment.dataset_version = merged_dataset_version;
+        }
+        if !source_ids.contains(&merged_segment.uuid) {
+            record_written_coverage(self, &merged_segment).await?;
         }
         Ok(merged_segment)
     }
@@ -1264,17 +1270,16 @@ pub(in crate::index) async fn decide_segment_commit(
     // across says to rebuild. The commit then reads from this snapshot,
     // and the commit loop carries the segments across anything newer
     // through the same rules.
-    let segments = replay_staged_segments(
-        dataset,
-        segments
-            .into_iter()
-            .map(|segment| segment.into_metadata(index_name))
-            .collect(),
-    )
-    .await?
-    .into_iter()
-    .map(IntoIndexSegment::into_index_segment)
-    .collect::<Result<Vec<_>>>()?;
+    let mut segments: Vec<_> = segments
+        .into_iter()
+        .map(|segment| segment.into_metadata(index_name))
+        .collect();
+    normalize_staged_coverage(dataset, &mut segments).await?;
+    let segments = replay_staged_segments(dataset, segments)
+        .await?
+        .into_iter()
+        .map(IntoIndexSegment::into_index_segment)
+        .collect::<Result<Vec<_>>>()?;
     let new_indices =
         build_index_metadata_from_segments(dataset, index_name, field.id, segments).await?;
     validate_segment_metadata(index_name, &new_indices)?;

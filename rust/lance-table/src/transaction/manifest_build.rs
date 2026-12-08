@@ -1445,12 +1445,7 @@ impl Transaction {
                             &ordered_groups,
                         )?;
                     }
-                    // If there is an FRI and the index uses addresses then we can
-                    // migrate fragment support.
-                    //
-                    // If there is an FRI and the index uses row ids (this is getting phased
-                    // out) then we can migrate fragment support without need for remap.
-                    let deferred_remap = frag_reuse_index.is_some();
+                    let deferred_remap = frag_reuse_index.is_some() || assembly.is_some();
                     for index in final_indices.iter_mut() {
                         // Its bitmap is lineage, not coverage, and a straddling
                         // group would fail the recalculation.
@@ -1459,12 +1454,14 @@ impl Transaction {
                         {
                             continue;
                         }
-                        let results_are_row_addrs = index.results_are_row_addrs();
+                        // The files still hold the source addresses. Readers can derive
+                        // the new coverage from the FRI for as long as it is retained.
+                        if deferred_remap && index.results_are_row_addrs() {
+                            continue;
+                        }
                         let can_follow_stable_row_ids = index.can_follow_stable_row_ids();
                         if let Some(fragment_bitmap) = &mut index.fragment_bitmap {
-                            *fragment_bitmap = if !(can_follow_stable_row_ids
-                                || (results_are_row_addrs && deferred_remap))
-                            {
+                            *fragment_bitmap = if !can_follow_stable_row_ids {
                                 // Stable row ids survive a rewrite, so a row-id-domain index
                                 // can simply follow its data to the new fragments. An
                                 // address-domain index this commit did not remap above

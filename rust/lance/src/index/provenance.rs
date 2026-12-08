@@ -20,12 +20,15 @@ use lance_index::metrics::NoOpMetricsCollector;
 use lance_table::format::overlay::staleness::{field_affects_index, overlay_affects_index};
 use lance_table::format::{DataFile, DeletionFile, Fragment, IndexMetadata, Manifest};
 use roaring::RoaringBitmap;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::dataset::transaction::{Operation, Transaction};
 use crate::index::api::IndexSegment;
 use crate::index::append;
 use crate::index::frag_reuse::{self, SegmentRemappingPlan};
 use crate::index::loading::{DatasetIndexInternalExt, load_all_indices};
+use crate::index::segment::segment_has_zonemap_details;
 use crate::io::deletion::read_dataset_deletion_file;
 use crate::{Error, Result, dataset::Dataset};
 
@@ -536,6 +539,293 @@ async fn indexed_data_differs<T: TableVersion>(
         return Ok(true);
     }
     revives_rows(&before.table, &after.table, then, now).await
+}
+
+/// Live coverage of a staged segment that its build snapshot cannot explain.
+/// A listing can name a fragment first allocated by an FRI rewrite that
+/// happened after the segment's files were created.
+pub(crate) async fn unverified_staged_coverage(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+) -> Result<RoaringBitmap> {
+    let Some(coverage) = &segment.fragment_bitmap else {
+        return Ok(RoaringBitmap::new());
+    };
+    if segment.dataset_version >= dataset.manifest.version || coverage.is_empty() {
+        return Ok(RoaringBitmap::new());
+    }
+    let mut coverage = coverage & dataset.fragment_bitmap().as_ref();
+    if coverage.is_empty() {
+        return Ok(coverage);
+    }
+    let built = match dataset.checkout_version(segment.dataset_version).await {
+        Ok(built) => Some(built),
+        Err(Error::DatasetNotFound { .. } | Error::NotFound { .. }) => None,
+        Err(error) => return Err(error),
+    };
+    if let Some(built) = &built {
+        coverage -= built.fragment_bitmap().as_ref();
+    }
+    if coverage.is_empty() {
+        return Ok(coverage);
+    }
+
+    let indexed = indexed_field_ids(dataset.schema(), &segment.fields, &segment.covering_fields)?;
+    let mut history = History::new(dataset).await?;
+    let versions: Vec<_> = history
+        .retained
+        .iter()
+        .copied()
+        .filter(|&version| version > segment.dataset_version && version <= dataset.manifest.version)
+        .collect();
+    let mut previous = built.map(|built| Arc::new(Snapshot::new(built)));
+    let mut verified = RoaringBitmap::new();
+    let mut seen = RoaringBitmap::new();
+    for version in versions {
+        let Some(snapshot) = history.at(version).await? else {
+            verified.clear();
+            previous = None;
+            continue;
+        };
+        if let Some(before) = &previous
+            && before.manifest().version + 1 == version
+        {
+            for id in std::mem::take(&mut verified) {
+                if !indexed_data_differs(before, &snapshot, id, &indexed).await? {
+                    verified.insert(id);
+                }
+            }
+        } else {
+            verified.clear();
+        }
+        let introduced: RoaringBitmap = (&coverage - &seen)
+            .into_iter()
+            .filter(|&id| snapshot.fragment(id).is_some())
+            .collect();
+        if !introduced.is_empty() {
+            // Append creates new rows. A derived FRI bitmap cannot contain a
+            // fragment from this operation. Use the committed IDs, not the
+            // provisional IDs serialized in the append transaction.
+            if let Some(before) = &previous
+                && before.manifest().version + 1 == version
+                && let Some(transaction) = dataset.read_transaction_by_version(version).await?
+            {
+                match transaction.operation {
+                    Operation::Append { .. } => {
+                        verified |= &introduced;
+                    }
+                    Operation::Rewrite {
+                        rewritten_indices, ..
+                    } if rewritten_indices
+                        .iter()
+                        .any(|rewrite| rewrite.new_id == segment.uuid) =>
+                    {
+                        let stored = snapshot
+                            .table
+                            .table_view()
+                            .to_table()
+                            .load_index_metadata()
+                            .await?;
+                        if let Some(rewritten) = stored.iter().find(|index| {
+                            index.uuid == segment.uuid
+                                && index.base_id == segment.base_id
+                                && index.files == segment.files
+                        }) && let Some(direct) = &rewritten.fragment_bitmap
+                        {
+                            verified |= &introduced & direct;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            seen |= introduced;
+        }
+        previous = Some(snapshot);
+    }
+    coverage -= &verified;
+    if !coverage.is_empty() && segment_has_zonemap_details(segment) {
+        coverage -=
+            super::scalar::zonemap::verify_staged_coverage(dataset, segment, &coverage).await?;
+    }
+    if !coverage.is_empty() {
+        coverage -= check_staged_coverage_record(dataset, segment, &coverage, &indexed).await?;
+    }
+    Ok(coverage)
+}
+
+const STAGED_COVERAGE_FILE: &str = "_staged_coverage_v1.json";
+
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+struct StagedIndexFile {
+    path: String,
+    size: u64,
+    etag: Option<String>,
+    version: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StagedCoverageRecord {
+    uuid: Uuid,
+    fields: Vec<i32>,
+    covering_fields: Vec<i32>,
+    index_version: i32,
+    index_details: Option<String>,
+    snapshot_version: u64,
+    snapshot_path: String,
+    snapshot_etag: String,
+    files: Vec<StagedIndexFile>,
+    fragments: Vec<u32>,
+}
+
+async fn staged_index_file_identities(
+    store: &lance_io::object_store::ObjectStore,
+    directory: &object_store::path::Path,
+    segment: &IndexMetadata,
+) -> Result<Vec<StagedIndexFile>> {
+    let mut files = Vec::new();
+    for file in segment.files.iter().flatten() {
+        if file.path == STAGED_COVERAGE_FILE {
+            continue;
+        }
+        let path = object_store::path::Path::parse(format!("{directory}/{}", file.path))?;
+        let meta = store.inner.head(&path).await?;
+        files.push(StagedIndexFile {
+            path: file.path.clone(),
+            size: meta.size,
+            etag: meta.e_tag,
+            version: meta.version,
+        });
+    }
+    files.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+    Ok(files)
+}
+
+fn index_file_details(segment: &IndexMetadata) -> Option<String> {
+    use prost::Message;
+    segment
+        .index_details
+        .as_ref()
+        .map(|details| blake3::hash(&details.encode_to_vec()).to_hex().to_string())
+}
+
+/// Write evidence for the new file set of a merge whose inputs were validated
+/// before the merge ran. The trusted snapshot resolves the source files even
+/// when another process publishes the output.
+pub(crate) async fn record_written_coverage(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+) -> Result<()> {
+    let Some(snapshot_etag) = &dataset.manifest_location().e_tag else {
+        return Ok(());
+    };
+    if segment.base_id.is_some() {
+        return Ok(());
+    }
+    let unverified = unverified_staged_coverage(dataset, segment).await?;
+    if unverified.is_empty() {
+        return Ok(());
+    }
+    let store = dataset.object_store_for_index(segment).await?;
+    let directory = dataset
+        .indice_files_dir(segment)?
+        .join(segment.uuid.to_string());
+    let files = staged_index_file_identities(&store, &directory, segment).await?;
+    if files.is_empty() {
+        return Ok(());
+    }
+    let record = StagedCoverageRecord {
+        uuid: segment.uuid,
+        fields: segment.fields.clone(),
+        covering_fields: segment.covering_fields.clone(),
+        index_version: segment.index_version,
+        index_details: index_file_details(segment),
+        snapshot_version: dataset.manifest.version,
+        snapshot_path: dataset.manifest_location().path.to_string(),
+        snapshot_etag: snapshot_etag.clone(),
+        files,
+        fragments: unverified.into_iter().collect(),
+    };
+    let payload = serde_json::to_vec(&record).map_err(|error| {
+        Error::internal(format!("Could not encode staged index coverage: {error}"))
+    })?;
+    store
+        .put(&directory.join(STAGED_COVERAGE_FILE), &payload)
+        .await?;
+    Ok(())
+}
+
+async fn check_staged_coverage_record(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    ambiguous: &RoaringBitmap,
+    indexed: &HashSet<i32>,
+) -> Result<RoaringBitmap> {
+    let empty = RoaringBitmap::new();
+    let store = dataset.object_store_for_index(segment).await?;
+    let directory = dataset
+        .indice_files_dir(segment)?
+        .join(segment.uuid.to_string());
+    let location = directory.join(STAGED_COVERAGE_FILE);
+    let result = match store.inner.get(&location).await {
+        Ok(result) => result,
+        Err(object_store::Error::NotFound { .. }) => return Ok(empty),
+        Err(error) => return Err(error.into()),
+    };
+    let bytes = result.bytes().await?;
+    let Ok(record) = serde_json::from_slice::<StagedCoverageRecord>(&bytes) else {
+        return Ok(empty);
+    };
+    if segment.uuid != record.uuid
+        || record.fields != segment.fields
+        || record.covering_fields != segment.covering_fields
+        || record.index_version != segment.index_version
+        || record.index_details != index_file_details(segment)
+        || record.snapshot_version > dataset.manifest.version
+        || record.files.is_empty()
+    {
+        return Ok(empty);
+    }
+    let built = match dataset.checkout_version(record.snapshot_version).await {
+        Ok(built) => built,
+        Err(Error::DatasetNotFound { .. } | Error::NotFound { .. }) => return Ok(empty),
+        Err(error) => return Err(error),
+    };
+    if built.manifest_location().path.as_ref() != record.snapshot_path
+        || built.manifest_location().e_tag.as_deref() != Some(record.snapshot_etag.as_str())
+        || record.files != staged_index_file_identities(&store, &directory, segment).await?
+    {
+        return Ok(empty);
+    }
+    let built = Snapshot::new(built);
+    let current = Snapshot::new(dataset.clone());
+    let mut verified = RoaringBitmap::new();
+    for id in record.fragments {
+        if ambiguous.contains(id) && !indexed_data_differs(&built, &current, id, indexed).await? {
+            verified.insert(id);
+        }
+    }
+    Ok(verified)
+}
+
+pub(crate) async fn normalize_staged_coverage(
+    dataset: &Dataset,
+    segments: &mut [IndexMetadata],
+) -> Result<()> {
+    for segment in segments {
+        let unverified = unverified_staged_coverage(dataset, segment).await?;
+        if !unverified.is_empty()
+            && let Some(coverage) = &mut segment.fragment_bitmap
+        {
+            tracing::warn!(
+                index = segment.name,
+                segment = %segment.uuid,
+                fragments = ?unverified,
+                "Staged index coverage could not be verified; these fragments will be scanned",
+            );
+            *coverage -= &unverified;
+        }
+    }
+    Ok(())
 }
 
 /// The fragments of a segment's build snapshot that the recorded rewrites

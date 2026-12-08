@@ -2128,6 +2128,91 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn test_v0_index_listing_cannot_be_republished_after_trim() {
+        let dir = lance_core::utils::tempfile::TempStrDir::default();
+        let mut dataset = lance_datagen::gen_batch()
+            .col("i", lance_datagen::array::step::<Int32Type>())
+            .into_dataset(
+                dir.as_str(),
+                FragmentCount::from(2),
+                FragmentRowCount::from(8),
+            )
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["i"],
+                IndexType::ZoneMap,
+                Some("i_idx".into()),
+                &ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::ZoneMap),
+                false,
+            )
+            .await
+            .unwrap();
+        let source = dataset.fragment_bitmap().as_ref().clone();
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 16,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        dataset.delete("false").await.unwrap();
+        let metadata = dataset
+            .table_view()
+            .to_table()
+            .load_index_metadata()
+            .await
+            .unwrap();
+        let stored = metadata.iter().find(|index| index.name == "i_idx").unwrap();
+        assert_eq!(stored.fragment_bitmap.as_ref(), Some(&source));
+        let projected = dataset.load_index_by_name("i_idx").await.unwrap().unwrap();
+        assert_eq!(
+            projected.fragment_bitmap.as_ref(),
+            Some(dataset.fragment_bitmap().as_ref())
+        );
+        assert_ne!(stored.fragment_bitmap, projected.fragment_bitmap);
+
+        dataset.drop_index("i_idx").await.unwrap();
+        cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+        for detached in [false, true] {
+            let transaction = Transaction::new(
+                dataset.version_id(),
+                Operation::CreateIndex {
+                    new_indices: vec![projected.clone()],
+                    removed_indices: Vec::new(),
+                },
+                None,
+            );
+            let error = crate::dataset::write::CommitBuilder::new(Arc::new(dataset.clone()))
+                .with_detached(detached)
+                .execute(transaction)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }));
+            assert!(error.to_string().contains("unverified coverage"), "{error}");
+        }
+        dataset
+            .commit_existing_index_segments("i_idx", "i", vec![projected])
+            .await
+            .unwrap();
+
+        let dataset = Dataset::open(dir.as_str()).await.unwrap();
+        let mut indexed = dataset.scan();
+        indexed.filter("i = 3").unwrap();
+        let mut flat = dataset.scan();
+        flat.filter("i = 3").unwrap();
+        flat.use_scalar_index(false);
+        let found = indexed.try_into_batch().await.unwrap();
+        assert_eq!(found.num_rows(), 1);
+        assert_eq!(found, flat.try_into_batch().await.unwrap());
+    }
+
+    #[tokio::test]
     async fn test_v0_remapped_listing_cached_per_snapshot() {
         let test_dir = lance_core::utils::tempfile::TempStrDir::default();
         let mut dataset = lance_datagen::gen_batch()

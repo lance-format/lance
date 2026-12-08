@@ -111,6 +111,69 @@ async fn commit_stable_partition(
         .unwrap()
 }
 
+#[rstest::rstest]
+#[case::adjust_only(false)]
+#[case::adjust_and_trim(true)]
+#[tokio::test]
+async fn test_adjust_index_coverage_cannot_replace_tagged_provenance(#[case] trim: bool) {
+    use lance_table::transaction::action::{
+        Action, AdjustIndexCoverage, AdjustIndexCoverageParts, CompositeOperation, FieldRef, Ref,
+        TrimFragReuse, UserStep,
+    };
+
+    let dir = TempStrDir::default();
+    let mut dataset = disk_fixture(dir.as_str()).await;
+    dataset
+        .create_index(
+            &["i"],
+            IndexType::BTree,
+            Some("i_idx".into()),
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+            false,
+        )
+        .await
+        .unwrap();
+    let source = dataset.load_index_by_name("i_idx").await.unwrap().unwrap();
+    reserve_fragments(&mut dataset, 8).await;
+    let dataset = commit_stable_partition(dataset, &[0, 1], 2).await;
+    let adjust = AdjustIndexCoverage::try_new_unchecked(AdjustIndexCoverageParts {
+        uuid: source.uuid,
+        name: source.name,
+        add_fragments: dataset
+            .fragments()
+            .iter()
+            .map(|fragment| Ref::Committed(fragment.id))
+            .collect(),
+        remove_fragments: vec![0, 1],
+        fields: source.fields.into_iter().map(FieldRef::Committed).collect(),
+        covering_fields: Vec::new(),
+    })
+    .unwrap();
+    let mut actions = vec![Action::AdjustIndexCoverage(adjust)];
+    if trim {
+        actions.push(Action::TrimFragReuse(TrimFragReuse {}));
+    }
+    let outcome = CommitBuilder::new(Arc::new(dataset.clone()))
+        .with_experimental_composite_operations(true)
+        .execute(Transaction::new(
+            dataset.version_id(),
+            Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                "adjust coverage",
+                actions,
+            )])),
+            None,
+        ))
+        .await;
+    let error = outcome.unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }));
+    assert!(
+        error
+            .to_string()
+            .contains("cannot add fragment-reuse destinations"),
+        "{error}"
+    );
+}
+
 async fn staged_segment(
     dataset: &mut Dataset,
     column: &str,

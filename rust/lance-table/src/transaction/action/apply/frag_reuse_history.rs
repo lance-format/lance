@@ -117,12 +117,15 @@ impl ApplyState<'_> {
 
         if changes.is_empty() {
             if let Some(position) = position
-                && is_tagged(&self.indices[position])
-                && !rebound_fields.is_empty()
+                && (!self.adjusted_index_coverage.is_empty()
+                    || (is_tagged(&self.indices[position]) && !rebound_fields.is_empty()))
             {
                 let entry = self.indices[position].clone();
                 let ledger = self.decode_history(&entry, &self.history_content(&entry)?)?;
-                self.withdraw_along_lineage(&entry, ledger, rebound_fields);
+                self.check_adjusted_index_coverage(&ledger)?;
+                if is_tagged(&entry) && !rebound_fields.is_empty() {
+                    self.withdraw_along_lineage(&entry, ledger, rebound_fields);
+                }
             }
             return Ok(false);
         }
@@ -158,6 +161,13 @@ impl ApplyState<'_> {
             let transition = self.recorded_transition(staged)?;
             prost::encoding::message::encode(2, &transition, &mut content);
             index_version = 1;
+        }
+
+        if !self.adjusted_index_coverage.is_empty() && !content.is_empty() {
+            let ledger =
+                FragReuseLedger::decode_content(index_version, Bytes::copy_from_slice(&content))
+                    .map_err(ApplyError::Internal)?;
+            self.check_adjusted_index_coverage(&ledger)?;
         }
 
         if changes.trim && current.is_some() {
@@ -254,6 +264,35 @@ impl ApplyState<'_> {
         }
         self.indices.push(entry);
         Ok(true)
+    }
+
+    fn check_adjusted_index_coverage(&self, ledger: &FragReuseLedger) -> ApplyResult<()> {
+        if self.adjusted_index_coverage.is_empty() {
+            return Ok(());
+        }
+        let destinations: RoaringBitmap = ledger
+            .transitions()
+            .iter()
+            .flat_map(|transition| transition.destinations().iter().map(|frag| frag.id as u32))
+            .collect();
+        for index in &self.indices {
+            if self.current_manifest.uses_stable_row_ids() && index.can_follow_stable_row_ids() {
+                continue;
+            }
+            if let (Some(added), Some(coverage)) = (
+                self.adjusted_index_coverage.get(&index.uuid),
+                index.fragment_bitmap.as_ref(),
+            ) {
+                let added = added & coverage;
+                if ledger.has_unsupported_transitions() || !added.is_disjoint(&destinations) {
+                    return Err(ApplyError::rejected(format!(
+                        "AdjustIndexCoverage cannot add fragment-reuse destinations to index segment {} without rewriting its files. Keep its source coverage or replace the segment with remapped files",
+                        index.uuid
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The serialized `InlineContent` of `entry`: from the entry itself when

@@ -1502,6 +1502,8 @@ impl OptimizeIndexTask {
             .into_iter()
             .map(|fragment| fragment.metadata().clone())
             .collect::<Vec<_>>();
+        let mut old_segments = self.old_segments.clone();
+        super::provenance::normalize_staged_coverage(&dataset, &mut old_segments).await?;
         let results = if self.old_segments.is_empty() && segment_has_vector_details(&self.reference)
         {
             let field = keyed_field(&dataset, &self.reference)?;
@@ -1529,24 +1531,30 @@ impl OptimizeIndexTask {
             )
         } else {
             // The single-process optimize over this task's fragments.
-            let candidates: Vec<&IndexMetadata> = if self.old_segments.is_empty() {
+            let candidates: Vec<&IndexMetadata> = if old_segments.is_empty() {
                 vec![&self.reference]
             } else {
-                self.old_segments.iter().collect()
+                old_segments.iter().collect()
             };
             merge_indices_with_unindexed_frags(dataset.clone(), &candidates, &fragments, &options)
                 .await?
         };
-        Ok(results.map(|results| IndexSegmentResult {
+        let Some(results) = results else {
+            return Ok(None);
+        };
+        let replaces = results
+            .removed_indices
+            .iter()
+            .map(|segment| segment.uuid)
+            .collect();
+        let segment = results.into_metadata(&self.reference);
+        super::provenance::record_written_coverage(&dataset, &segment).await?;
+        Ok(Some(IndexSegmentResult {
             plan_id: self.plan_id,
             read_version: self.read_version,
             group: self.group,
-            replaces: results
-                .removed_indices
-                .iter()
-                .map(|segment| segment.uuid)
-                .collect(),
-            segment: results.into_metadata(&self.reference),
+            replaces,
+            segment,
         }))
     }
 }
@@ -1621,8 +1629,12 @@ impl OptimizeIndexMerge {
                     return Ok(None);
                 }
                 if segment_has_vector_details(&inputs[0]) {
+                    super::provenance::normalize_staged_coverage(&dataset, &mut inputs).await?;
                     let field = keyed_field(&dataset, &inputs[0])?;
-                    merge_vector_segments(&dataset, field.id, inputs, progress).await?
+                    let merged =
+                        merge_vector_segments(&dataset, field.id, inputs, progress).await?;
+                    super::provenance::record_written_coverage(&dataset, &merged).await?;
+                    merged
                 } else {
                     dataset.merge_existing_index_segments(inputs).await?
                 }
@@ -1765,6 +1777,13 @@ pub async fn commit_optimize_indices(
     }
     let planned = dataset_at_version(dataset, read_version).await?;
     let mut results = results;
+    for result in &mut results {
+        super::provenance::normalize_staged_coverage(
+            &planned,
+            std::slice::from_mut(&mut result.segment),
+        )
+        .await?;
+    }
     let read_version = if consolidate::is_consolidation(options) {
         consolidate::validate_commit(dataset, &planned, &mut results).await?;
         if results.is_empty() {
@@ -2421,6 +2440,9 @@ mod tests {
         assert_eq!(plan.merges[0].old_segments.len(), 2);
 
         let merged = execute_plan(&dataset, &plan).await;
+        let saved = serde_json::to_vec(&merged).unwrap();
+        let merged: Vec<IndexSegmentResult> = serde_json::from_slice(&saved).unwrap();
+        let mut dataset = Dataset::open(&test_dir).await.unwrap();
         commit_optimize_indices(&mut dataset, merged, &options)
             .await
             .unwrap();
@@ -2685,6 +2707,16 @@ mod tests {
     /// in place, as a `RewriteColumns` update does.
     async fn rewrite_value(dataset: Dataset, uri: &str, id: i32) -> Dataset {
         let (fragment_id, offset) = (id as u64 / 50, id as u64 % 50);
+        rewrite_values(dataset, uri, fragment_id, &[offset], &[Some(id * 100)]).await
+    }
+
+    async fn rewrite_values(
+        dataset: Dataset,
+        uri: &str,
+        fragment_id: u64,
+        offsets: &[u64],
+        values: &[Option<i32>],
+    ) -> Dataset {
         let mut fragment = dataset.get_fragment(fragment_id as usize).unwrap();
         let schema = Arc::new(Schema::new(vec![
             Field::new(ROW_ID, DataType::UInt64, false),
@@ -2693,8 +2725,15 @@ mod tests {
         let rewrite = RecordBatch::try_new(
             schema.clone(),
             vec![
-                Arc::new(UInt64Array::from(vec![(fragment_id << 32) + offset])),
-                Arc::new(Int32Array::from(vec![id * 100])),
+                Arc::new(UInt64Array::from_iter_values(offsets.iter().map(
+                    |offset| {
+                        u64::from(lance_core::utils::address::RowAddress::new_from_parts(
+                            fragment_id as u32,
+                            *offset as u32,
+                        ))
+                    },
+                ))),
+                Arc::new(Int32Array::from(values.to_vec())),
             ],
         )
         .unwrap();
@@ -2732,6 +2771,64 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[rstest::rstest]
+    #[case::unchanged(false, false)]
+    #[case::changed_after_merge(false, true)]
+    #[case::built_after_change(true, false)]
+    #[tokio::test]
+    async fn test_mixed_version_zonemap_verifies_null_positions(
+        #[case] change_before_build: bool,
+        #[case] change_after_merge: bool,
+    ) {
+        let dir = TempStrDir::default();
+        let mut dataset = write_dataset(dir.as_str(), 50, 50).await;
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap)
+            .with_params(&serde_json::json!({"rows_per_zone": 50, "store_null_bitmap": true}));
+        let first = CreateIndexBuilder::new(&mut dataset, &["value"], IndexType::ZoneMap, &params)
+            .fragments(vec![0])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        append(&mut dataset, 50, 50).await;
+        // Values at offsets 2 and 3 are NULL and 53. Swap their positions
+        // without changing the zone span, extrema, or null count.
+        if change_before_build {
+            dataset = rewrite_values(dataset, dir.as_str(), 1, &[2, 3], &[Some(53), None]).await;
+        }
+        let second = CreateIndexBuilder::new(&mut dataset, &["value"], IndexType::ZoneMap, &params)
+            .fragments(vec![1])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let merged = dataset
+            .merge_existing_index_segments(vec![first, second])
+            .await
+            .unwrap();
+        if change_after_merge {
+            rewrite_values(dataset, dir.as_str(), 1, &[2, 3], &[Some(53), None]).await;
+        }
+
+        let mut fresh = Dataset::open(dir.as_str()).await.unwrap();
+        fresh
+            .commit_existing_index_segments(SCALAR_INDEX, "value", vec![merged])
+            .await
+            .unwrap();
+        let expected = if change_after_merge {
+            RoaringBitmap::from_iter([0])
+        } else {
+            RoaringBitmap::from_iter([0, 1])
+        };
+        assert_eq!(coverage(&segments(&fresh, SCALAR_INDEX).await), expected);
+        let mut flat = fresh.scan();
+        flat.filter("value IS NULL").unwrap();
+        flat.use_scalar_index(false);
+        flat.project(&["id"]).unwrap();
+        let flat = flat.try_into_batch().await.unwrap();
+        let mut flat_ids = flat["id"].as_primitive::<Int32Type>().values().to_vec();
+        flat_ids.sort_unstable();
+        assert_eq!(ids_where(&fresh, "value IS NULL").await, flat_ids);
     }
 
     /// A column rewrite takes the rewritten fragment out of the segment that
