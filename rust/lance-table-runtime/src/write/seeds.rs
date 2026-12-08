@@ -102,6 +102,17 @@ impl SeedCollector {
         self.writers.is_empty()
     }
 
+    /// Move the seed writers for one column group's fields into its collector.
+    pub(crate) fn take_for_schema(&mut self, schema: &Schema) -> Self {
+        let writers = self
+            .writers
+            .extract_if(.., |seed| {
+                schema.fields.iter().any(|f| f.name == seed.column_name())
+            })
+            .collect();
+        Self { writers }
+    }
+
     /// Feed one written batch to every seed writer whose column it contains.
     pub fn observe(&mut self, batch: &RecordBatch) -> Result<()> {
         for writer in self.writers.iter_mut() {

@@ -11,7 +11,7 @@ use lance_table::feature_flags::{
     validate_paired_feature_flags,
 };
 use lance_table::format::{
-    IndexMetadata, Manifest, ManifestBuildConfig, pb,
+    ColumnGroupPlacement, IndexMetadata, Manifest, ManifestBuildConfig, pb,
     storage_contract::finalize_manifest_storage_version,
 };
 use lance_table::io::commit::{
@@ -423,6 +423,8 @@ async fn publish_manifest(
 ) -> std::result::Result<ManifestLocation, CommitError> {
     manifest.update_max_field_id();
     validate_paired_feature_flags(manifest)?;
+    // A schema or base change must leave every configured column group valid.
+    ColumnGroupPlacement::from_manifest(manifest)?;
     if let Some(indices) = &indices {
         lance_table::system_index::frag_reuse::metadata::validate_flags(manifest, indices)?;
     }

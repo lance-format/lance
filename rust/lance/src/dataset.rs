@@ -65,6 +65,7 @@ pub(crate) mod blob;
 pub(crate) use lance_table_runtime::branch_location;
 pub mod builder;
 pub mod cleanup;
+mod column_groups;
 pub mod compaction_stats;
 mod data_file;
 pub mod deletions;
@@ -3504,9 +3505,10 @@ impl Dataset {
     /// - `store_params`: the object store params for the target dataset (e.g. the
     ///   credentials of the target account).
     ///
-    /// Note: external `base_paths` referenced by the source manifest are read through
-    /// this dataset's object store; per-base distinct source credentials are not yet
-    /// supported (see <https://github.com/lance-format/lance/issues/6093>).
+    /// Data files and their Blob v2 sidecars use their registered source stores.
+    /// Deletion and index files use the primary source store.
+    /// When a clone collapses registered bases into primary storage, it retains
+    /// column groups and places them in the clone's primary storage.
     /// Object-store streaming defaults to at most four concurrent file copies;
     /// `LANCE_DEEP_CLONE_STREAM_CONCURRENCY` overrides that limit for this operation.
     pub async fn deep_clone(
@@ -3522,6 +3524,8 @@ impl Dataset {
         // Before any file is copied into the target.
         refs::ensure_clone_source_attached(src_ds.manifest.version)?;
         ensure_can_write_manifest(&src_ds.manifest)?;
+        // A stale placement policy must fail before any files reach the target.
+        src_ds.column_group_placement()?;
         // Rejects a tagged FRI history this writer cannot fully interpret
         // before anything is copied or written to the target.
         let src_paths = src_ds.collect_paths().await?;
@@ -3545,21 +3549,13 @@ impl Dataset {
         )
         .await?;
 
-        let build_absolute_path = |relative_path: &str, base: &Path| -> Path {
-            let mut path = base.clone();
-            for seg in relative_path.split('/') {
-                if !seg.is_empty() {
-                    path = path.clone().join(seg);
-                }
-            }
-            path
-        };
-
         let configured_io_parallelism = src_ds.table_state.object_store.io_parallelism();
         // Provider-native copy can fall back to streaming for large objects, so every
         // non-direct-local transfer stays within the bounded file-copy window.
-        let uses_streaming_copy = !(src_ds.table_state.object_store.has_direct_local_paths()
-            && target_store.has_direct_local_paths());
+        let uses_streaming_copy = !target_store.has_direct_local_paths()
+            || src_paths
+                .iter()
+                .any(|(_, _, store)| !store.has_direct_local_paths());
         let stream_copy_parallelism = match std::env::var("LANCE_DEEP_CLONE_STREAM_CONCURRENCY") {
             Ok(value) => Some(parse_deep_clone_stream_concurrency(&value)?),
             Err(std::env::VarError::NotPresent) => None,
@@ -3578,12 +3574,11 @@ impl Dataset {
             stream_copy_parallelism,
         );
         let copy_futures = src_paths
-            .iter()
-            .map(|(relative_path, base)| {
-                let source_store = Arc::clone(&src_ds.table_state.object_store);
+            .into_iter()
+            .map(|(relative_path, src_path, source_store)| {
                 let target_store = Arc::clone(&target_store);
-                let src_path = build_absolute_path(relative_path, base);
-                let target_path = build_absolute_path(relative_path, &target_base);
+                let mut target_path = target_base.clone();
+                target_path.extend(relative_path.parts());
                 async move {
                     source_store
                         .copy_bulk(&src_path, &target_store, &target_path)
@@ -3626,24 +3621,26 @@ impl Dataset {
         self.table_view().resolve_reference(reference).await
     }
 
-    /// Collect all (relative_path, path) of the dataset files.
-    async fn collect_paths(&self) -> Result<Vec<(String, Path)>> {
-        let mut file_paths: Vec<(String, Path)> = Vec::new();
+    /// Collect each file's target-relative path, resolved source path, and source store.
+    async fn collect_paths(&self) -> Result<Vec<(Path, Path, Arc<ObjectStore>)>> {
+        let mut file_paths = Vec::new();
+        let primary_copy = |relative_path: String, mut source_path: Path| {
+            let relative_path = Path::from(relative_path);
+            source_path.extend(relative_path.parts());
+            (
+                relative_path,
+                source_path,
+                self.table_state.object_store.clone(),
+            )
+        };
         let mut blob_dirs = HashSet::new();
         for fragment in self.manifest.fragments.iter() {
             for data_file in fragment.referenced_lance_files() {
-                let base_root = if let Some(base_id) = data_file.base_id {
-                    let base_path =
-                        self.manifest.base_paths.get(&base_id).ok_or_else(|| {
-                            Error::internal(format!("base_id {} not found", base_id))
-                        })?;
-                    Path::parse(base_path.path.as_str())?
-                } else {
-                    self.table_state.base.clone()
-                };
+                let (store, source_path) = self.resolve_data_file_location(data_file).await?;
                 file_paths.push((
-                    format!("{}/{}", DATA_DIR, data_file.path.clone()),
-                    base_root.clone(),
+                    Path::from(DATA_DIR).join(data_file.path.as_str()),
+                    source_path,
+                    store.clone(),
                 ));
 
                 if !data_file
@@ -3659,16 +3656,17 @@ impl Dataset {
                 // dedicated payloads without decoding blob descriptors. External blobs
                 // remain caller-owned references and are deliberately not collected.
                 let data_file_key = blob::data_file_key_from_path(data_file.path.as_str());
-                let relative_blob_dir = format!("{}/{}", DATA_DIR, data_file_key);
-                let blob_dir = base_root.clone().join(DATA_DIR).join(data_file_key);
+                let relative_blob_dir = Path::from(DATA_DIR).join(data_file_key);
+                let blob_dir = self.data_file_dir(data_file)?.join(data_file_key);
                 // Overlays can make the same data file reachable from multiple fragments.
-                if blob_dirs.insert(blob_dir.clone()) {
-                    let mut stream = self.table_state.object_store.read_dir_all(&blob_dir, None);
+                if blob_dirs.insert((store.store_prefix.clone(), blob_dir.clone())) {
+                    let mut stream = store.read_dir_all(&blob_dir, None);
                     while let Some(meta) = stream.next().await.transpose()? {
                         if let Some(filename) = meta.location.filename() {
                             file_paths.push((
-                                format!("{}/{}", relative_blob_dir, filename),
-                                base_root.clone(),
+                                relative_blob_dir.clone().join(filename),
+                                meta.location,
+                                store.clone(),
                             ));
                         }
                     }
@@ -3688,7 +3686,7 @@ impl Dataset {
                 } else {
                     self.table_state.base.clone()
                 };
-                file_paths.push((
+                file_paths.push(primary_copy(
                     relative_deletion_file_path(fragment.id, deletion_file),
                     base_root,
                 ));
@@ -3703,8 +3701,12 @@ impl Dataset {
                 // uuid with local references (its details spill included), so
                 // the entry's own `_indices/<uuid>/` directory is not copied;
                 // the row maps it references are, into the clone's `_fri/`.
+                let row_maps =
+                    crate::index::frag_reuse::collect_tagged_row_map_paths(self, index).await?;
                 file_paths.extend(
-                    crate::index::frag_reuse::collect_tagged_row_map_paths(self, index).await?,
+                    row_maps
+                        .into_iter()
+                        .map(|(path, base)| primary_copy(path, base)),
                 );
                 continue;
             }
@@ -3728,7 +3730,7 @@ impl Dataset {
                 .read_dir_all(&index_root, None);
             while let Some(meta) = stream.next().await.transpose()? {
                 if let Some(filename) = meta.location.filename() {
-                    file_paths.push((
+                    file_paths.push(primary_copy(
                         format!("{}/{}/{}", INDICES_DIR, index.uuid, filename),
                         base_root.clone(),
                     ));

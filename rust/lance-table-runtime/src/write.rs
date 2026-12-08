@@ -4,6 +4,7 @@
 //! Physical table writers, streaming inserts, and host callbacks.
 
 mod bases;
+mod column_groups;
 #[doc(hidden)]
 pub mod dictionary_budget;
 mod file;
@@ -37,6 +38,7 @@ pub use params::{AutoCleanupParams, ExternalBlobMode, WriteMode};
 pub type WriteParams = WriteParamsWithSession<crate::TableSession>;
 #[doc(hidden)]
 pub use bases::blob_v2_external_base_resolver;
+pub(crate) use column_groups::resolve_column_group_bases;
 pub(crate) use file::{WriterOptions, open_update_writer_in_base_with_options, open_writer};
 pub(crate) use fragments::write_fragments_direct;
 pub use parts::{DataFilePart, DataFileTarget};

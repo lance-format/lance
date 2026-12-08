@@ -17,7 +17,7 @@ use super::planning::{
     CompactionTaskKind, TaskData, needs_row_addrs, validate_rewrite_output_base,
 };
 use super::reader::{RewriteReader, prepare_reader};
-use super::{CompactionHooks, repack};
+use super::{CompactionHooks, repack, validate_automatic_repacks};
 use crate::Table;
 use crate::blob::{BlobPayloadInventory, BlobV2BatchRewritePlan, SidecarRewrite};
 use crate::commit::migrate_fragments;
@@ -31,7 +31,7 @@ use crate::rowids::{
 };
 use crate::write::{
     FragmentWriteOptions, TargetBaseInfo, WriteMode, WriteParams, cleanup_data_fragments,
-    write_fragments,
+    resolve_column_group_bases, write_fragments,
 };
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{Field as ArrowField, Schema as ArrowSchema};
@@ -95,6 +95,8 @@ pub async fn can_use_binary_copy(
     let check = async {
         if version == ConcreteFileVersion::V1
             || first_binary_copy_version_mismatch(fragments, version)?.is_some()
+            || lance_table::format::ColumnGroupPlacement::from_manifest(&dataset.manifest)?
+                .is_some()
         {
             return Ok(false);
         }
@@ -429,6 +431,7 @@ pub(super) async fn execute_task_inner(
             .await
         }
         CompactionTaskKind::RepackColumns { files } => {
+            validate_automatic_repacks(&dataset.manifest, [&task.kind])?;
             repack::execute_repack(dataset, task, files, options, hooks).await
         }
     }
@@ -951,10 +954,21 @@ async fn rewrite_files(
     let row_addrs = match row_addrs_result {
         Ok(v) => v,
         Err(e) => {
+            let mut cleanup_bases = target_base
+                .iter()
+                .map(|base| (*base).clone())
+                .collect::<Vec<_>>();
+            if let Ok(Some(placement)) =
+                lance_table::format::ColumnGroupPlacement::from_manifest(&dataset.manifest)
+                && let Err(error) =
+                    resolve_column_group_bases(dataset, &placement, &mut cleanup_bases).await
+            {
+                log::warn!("Could not resolve column group cleanup bases: {error}");
+            }
             cleanup_data_fragments(
                 &dataset.state.object_store,
                 &dataset.state.base,
-                target_base.map(std::slice::from_ref),
+                Some(&cleanup_bases),
                 &new_fragments,
             )
             .await;
@@ -1156,22 +1170,11 @@ pub fn place_row_lineage_in_files(
 ) -> Result<()> {
     let lineages = fit_row_lineage_to_written(new_fragments, lineages, planned_rows, spill)?;
     for (fragment, lineage) in new_fragments.iter_mut().zip(&lineages) {
-        if spill.any() {
-            let [file] = fragment.files.as_slice() else {
+        for field_id in spill.field_ids() {
+            if fragment.row_lineage_file(field_id)?.is_none() {
                 return Err(Error::internal(format!(
-                    "compaction wrote {} data files for fragment {}; the row lineage columns \
-                     are in exactly one",
-                    fragment.files.len(),
-                    fragment.id
-                )));
-            };
-            let missing = spill
-                .field_ids()
-                .find(|field_id| !file.fields.contains(field_id));
-            if let Some(field_id) = missing {
-                return Err(Error::internal(format!(
-                    "compaction wrote fragment {}'s data file {} without row lineage field {}",
-                    fragment.id, file.path, field_id
+                    "Compaction wrote fragment {} without spilled row lineage field {field_id}",
+                    fragment.id,
                 )));
             }
         }

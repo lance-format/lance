@@ -16,11 +16,12 @@ use lance_core::memory::{ObservedOperation, OperationScope, StageReporter};
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::utils::tracing::{DATASET_COMPACTING_EVENT, TRACE_DATASET_EVENTS};
 use lance_core::{Error, Result};
+use lance_table::format::{ColumnGroupPlacement, Manifest};
 use tracing::info;
 
 use crate::Table;
 use crate::blob::BlobPayloadInventory;
-use crate::write::cleanup_data_fragments;
+use crate::write::{cleanup_data_fragments, resolve_column_group_bases};
 
 mod binary_copy;
 mod column_layout;
@@ -65,6 +66,22 @@ use execution::{
     validate_grouped_rewrite_task,
 };
 use planning::validate_fragment_groups_preserve_index_boundaries;
+
+fn validate_automatic_repacks<'a>(
+    manifest: &Manifest,
+    task_kinds: impl IntoIterator<Item = &'a CompactionTaskKind>,
+) -> Result<()> {
+    if task_kinds
+        .into_iter()
+        .any(|kind| matches!(kind, CompactionTaskKind::RepackColumns { .. }))
+        && ColumnGroupPlacement::from_manifest(manifest)?.is_some()
+    {
+        return Err(Error::not_supported(
+            "Automatic column repacking would discard active column group placement; use an explicit migration or a fragment rewrite",
+        ));
+    }
+    Ok(())
+}
 
 /// Merge small fragments and materialize deletions and overlays without
 /// reordering the rows within a task. See [CompactionOptions] for repacking
@@ -204,6 +221,8 @@ async fn execute_tasks_with_stages(
         commit::reject_eager_remap_on_tagged_fri(table).await?;
     }
     let snapshot = compaction_snapshot(table, read_version).await?;
+    // Validate caller-supplied plans against the task snapshot before any task can write.
+    validate_automatic_repacks(&snapshot.manifest, tasks.iter().map(|(task, _)| &task.kind))?;
     let mut target_bases = HashMap::new();
     for (task, output_base_id) in &tasks {
         refuse_stale_output_clustering(&table.manifest, task)?;
@@ -212,6 +231,16 @@ async fn execute_tasks_with_stages(
         {
             entry.insert(resolve_rewrite_output_base(&snapshot, options, base_id).await?);
         }
+    }
+    let placement = if has_rewrites {
+        ColumnGroupPlacement::from_manifest(&snapshot.manifest)?
+    } else {
+        None
+    };
+    if let Some(placement) = &placement {
+        let mut bases: Vec<_> = target_bases.into_values().collect();
+        resolve_column_group_bases(&snapshot, placement, &mut bases).await?;
+        target_bases = bases.into_iter().map(|base| (base.base_id, base)).collect();
     }
 
     let concurrency = options
@@ -252,7 +281,7 @@ async fn execute_tasks_with_stages(
         while let Some(result) = running.next().await {
             match result {
                 Ok(result) => results.push(result),
-                Err(error) if target_bases.is_empty() => return Err(error),
+                Err(error) if target_bases.is_empty() && placement.is_none() => return Err(error),
                 Err(error) => {
                     // Finish already-started tasks so all their outputs can be
                     // reclaimed. Ordinary compaction keeps its existing behavior.

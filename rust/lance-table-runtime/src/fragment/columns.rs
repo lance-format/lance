@@ -18,7 +18,10 @@ use lance_table::transaction::DataReplacementGroup;
 use object_store::path::Path;
 
 use crate::blob::{BlobWriteSources, logical_to_prepared_blob_schema};
-use crate::write::{SeedCollector, WriteSeedHook, open_update_writer_with_options, writes_blob_v2};
+use crate::write::{
+    SeedCollector, TargetBaseInfo, WriteSeedHook, cleanup_data_fragments,
+    open_update_writer_in_base_with_options, writes_blob_v2,
+};
 use crate::{FileFragment, Table};
 
 /// The first path in `fields` that names a sibling twice. Projection picks
@@ -348,18 +351,51 @@ impl FileFragment {
         let mut seeds =
             SeedCollector::for_write(write_version, Some(self.table()), &writer_schema, seed_hook)
                 .await?;
-        let mut writer = open_update_writer_with_options(
+        let target_base = if let Some(placement) =
+            lance_table::format::ColumnGroupPlacement::from_manifest(&self.table().manifest)?
+        {
+            let field_ids = writer_schema
+                .fields
+                .iter()
+                .map(|field| field.id)
+                .collect::<Vec<_>>();
+            if let Some(base_id) = placement.destination_for_file(&field_ids)?.base_id(None) {
+                let base = self
+                    .table()
+                    .manifest
+                    .base_paths
+                    .get(&base_id)
+                    .ok_or_else(|| {
+                        Error::invalid_input(format!(
+                            "Column group references unregistered base ID {base_id}"
+                        ))
+                    })?;
+                Some(TargetBaseInfo {
+                    base_id,
+                    object_store: self.table().object_store(Some(base_id)).await?,
+                    base_dir: base.extract_path(self.table().state.session.store_registry())?,
+                    is_dataset_root: base.is_dataset_root,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut writer = open_update_writer_in_base_with_options(
             write_version,
             self.table(),
             &writer_schema,
             has_blob_v2 && !has_blob_sources,
             file_writer_options,
+            target_base.as_ref(),
         )
         .await?;
-        let staged_path = {
-            let (file_name, _) = writer.data_file_path();
-            self.table().data_dir().join(file_name)
+        let (staged_name, staged_base_id) = {
+            let (file_name, base_id) = writer.data_file_path();
+            (file_name.to_string(), base_id)
         };
+        let staged_path = self.table().data_dir().join(staged_name.as_str());
 
         // From here every failure -- a stream error, a rejected batch, a write
         // or finish error, a row-count mismatch -- owns the same staged
@@ -422,7 +458,26 @@ impl FileFragment {
                 // The writer may still hold the file open (a buffered upload,
                 // an unflushed local handle); release it before deleting.
                 drop(writer);
-                discard_staged_file(self.table(), &staged_path).await;
+                if let Some(target_base) = target_base {
+                    let mut partial = lance_table::format::Fragment::new(self.id() as u64);
+                    partial.files.push(lance_table::format::DataFile::new(
+                        staged_name,
+                        vec![],
+                        vec![],
+                        write_version,
+                        None,
+                        staged_base_id,
+                    ));
+                    cleanup_data_fragments(
+                        &self.table().state.object_store,
+                        &self.table().state.base,
+                        Some(&[target_base]),
+                        &[partial],
+                    )
+                    .await;
+                } else {
+                    discard_staged_file(self.table(), &staged_path).await;
+                }
                 Err(err)
             }
         }
