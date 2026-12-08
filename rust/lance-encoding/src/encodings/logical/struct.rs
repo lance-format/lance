@@ -3584,6 +3584,360 @@ mod tests {
         );
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum SparseListValues {
+        Chunked,
+        Zipped,
+        Indexed,
+    }
+
+    #[rstest::rstest]
+    #[case::empty(0, false, false)]
+    #[case::null_list(0, true, false)]
+    #[case::null_items(1, false, false)]
+    #[case::nested_empty(0, false, true)]
+    #[tokio::test]
+    async fn test_plan_decoded_bytes_sparse_list_without_values(
+        #[case] items: usize,
+        #[case] null_list: bool,
+        #[case] nested: bool,
+        #[values(
+            DataType::Utf8,
+            DataType::LargeUtf8,
+            DataType::Binary,
+            DataType::LargeBinary
+        )]
+        data_type: DataType,
+        #[values(false, true)] large: bool,
+    ) {
+        let mut array = arrow_array::new_null_array(&data_type, items);
+        if nested {
+            // More intermediate slots than either parent rows or leaf values.
+            array = Arc::new(ListArray::new(
+                Arc::new(Field::new("item", data_type, false)),
+                OffsetBuffer::new(vec![0_i32; 130].into()),
+                array,
+                Some(NullBuffer::from_iter((0..129).map(|i| i % 3 != 0))),
+            ));
+        }
+        let item_field = Arc::new(Field::new(
+            "item",
+            array.data_type().clone(),
+            items > 0 || nested,
+        ));
+        let length = array.len();
+        let nulls = null_list.then(|| NullBuffer::new_null(1));
+        let array: ArrayRef = if large {
+            Arc::new(LargeListArray::new(
+                item_field,
+                OffsetBuffer::new(vec![0_i64, length as i64].into()),
+                array,
+                nulls,
+            ))
+        } else {
+            Arc::new(ListArray::new(
+                item_field,
+                OffsetBuffer::new(vec![0_i32, length as i32].into()),
+                array,
+                nulls,
+            ))
+        };
+        let field = Field::new("lists", array.data_type().clone(), null_list).with_metadata(
+            HashMap::from([(
+                STRUCTURAL_ENCODING_META_KEY.to_string(),
+                STRUCTURAL_ENCODING_SPARSE.to_string(),
+            )]),
+        );
+        let batch =
+            RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![field])), vec![array]).unwrap();
+        let encoded = encode_batch(
+            &batch,
+            Arc::new(Schema::try_from(batch.schema().as_ref()).unwrap()),
+            test_encoding_strategy(TestEncoding::StructuralSparse).as_ref(),
+            &EncodingOptions::default(),
+        )
+        .await
+        .unwrap();
+        let PageEncoding::Planar(page) = &encoded.page_table[0].page_infos[0].encoding else {
+            panic!("expected Planar");
+        };
+        assert!(matches!(
+            page.structure.as_ref().unwrap().codec,
+            Some(pb23::structural_plane::Codec::Sparse(_))
+        ));
+        assert!(matches!(
+            page.values.as_ref().unwrap().codec,
+            Some(pb23::value_plane::Codec::None(_))
+        ));
+        let mut decoder =
+            StructuralStructDecoder::new(batch.schema().fields.clone(), true, true, false).unwrap();
+        load_struct_pages(&mut decoder, &encoded, &[0..1]).await;
+        let estimate = decoder.decoded_repeated_bytes(1).unwrap();
+        assert_eq!(estimate.max_items, if nested { 129 } else { 1 });
+        assert_eq!(decoder.decoded_repeated_bytes(1).unwrap(), estimate);
+        let decoded = decoder.drain(1).unwrap().decode().unwrap();
+        assert_eq!(RecordBatch::from(decoded.array.as_struct()), batch);
+        assert!(estimate.bytes >= logical_buffer_bytes(&decoded.array.to_data()));
+        assert!(
+            estimate.bytes >= decoded.array.get_buffer_memory_size() as u64,
+            "planned {} bytes, retained {}",
+            estimate.bytes,
+            decoded.array.get_buffer_memory_size()
+        );
+    }
+
+    fn sparse_list_variable_values(
+        array: &ArrayRef,
+        layout: SparseListValues,
+        page: usize,
+    ) -> ArrayRef {
+        match array.data_type() {
+            DataType::List(field) => {
+                let list = array.as_list::<i32>();
+                Arc::new(ListArray::new(
+                    field.clone(),
+                    list.offsets().clone(),
+                    sparse_list_variable_values(list.values(), layout, page),
+                    list.nulls().cloned(),
+                ))
+            }
+            DataType::LargeList(field) => {
+                let list = array.as_list::<i64>();
+                Arc::new(LargeListArray::new(
+                    field.clone(),
+                    list.offsets().clone(),
+                    sparse_list_variable_values(list.values(), layout, page),
+                    list.nulls().cloned(),
+                ))
+            }
+            DataType::Struct(fields) => Arc::new(StructArray::new(
+                fields.clone(),
+                array
+                    .as_struct()
+                    .columns()
+                    .iter()
+                    .map(|child| sparse_list_variable_values(child, layout, page))
+                    .collect(),
+                array.nulls().cloned(),
+            )),
+            data_type => arrow_cast::cast(
+                &StringArray::from_iter((0..array.len()).map(|i| {
+                    array.is_valid(i).then(|| match layout {
+                        SparseListValues::Chunked => format!("{page}:{i:04x}"),
+                        SparseListValues::Zipped => format!("{page}:{i:04x}").repeat(200),
+                        SparseListValues::Indexed => {
+                            format!("{page}:{:03}{}", i % 100, "x".repeat(1024))
+                        }
+                    })
+                })),
+                data_type,
+            )
+            .unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_plan_decoded_bytes_sparse_list_bitmap_padding() {
+        let items = Arc::new(StructArray::new(
+            vec![Field::new("value", DataType::Utf8, true)].into(),
+            vec![Arc::new(StringArray::from(vec![Some("hidden"), None]))],
+            Some(NullBuffer::from(vec![false, true])),
+        ));
+        let lists = Arc::new(ListArray::new(
+            Arc::new(Field::new("item", items.data_type().clone(), true)),
+            OffsetBuffer::new(vec![0_i32, 2, 2, 2].into()),
+            items,
+            Some(NullBuffer::from(vec![true, false, true])),
+        ));
+        let parent = Arc::new(StructArray::new(
+            vec![Field::new("lists", lists.data_type().clone(), true)].into(),
+            vec![lists],
+            Some(NullBuffer::from(vec![true, true, false])),
+        ));
+        let field =
+            Field::new("parent", parent.data_type().clone(), true).with_metadata(HashMap::from([
+                (
+                    STRUCTURAL_ENCODING_META_KEY.to_string(),
+                    STRUCTURAL_ENCODING_SPARSE.to_string(),
+                ),
+            ]));
+        let batch =
+            RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![field])), vec![parent]).unwrap();
+        let encoded = encode_batch(
+            &batch,
+            Arc::new(Schema::try_from(batch.schema().as_ref()).unwrap()),
+            test_encoding_strategy(TestEncoding::StructuralSparse).as_ref(),
+            &EncodingOptions::default(),
+        )
+        .await
+        .unwrap();
+        let mut decoder =
+            StructuralStructDecoder::new(batch.schema().fields.clone(), true, true, false).unwrap();
+        load_struct_pages(&mut decoder, &encoded, &[0..3]).await;
+        let planned = decoder.decoded_bytes(3).unwrap();
+        let decoded = decoder.drain(3).unwrap().decode().unwrap();
+        assert_eq!(RecordBatch::from(decoded.array.as_struct()), batch);
+        let parent = decoded.array.as_struct().column(0).as_struct();
+        let lists = parent.column(0).as_list::<i32>();
+        let items = lists.values().as_struct();
+        // Each layer retains its own bitmap even though only three parent rows
+        // and two child slots were selected. Offset overcount cannot hide one.
+        for array in [parent as &dyn Array, lists, items, items.column(0).as_ref()] {
+            assert!(array.nulls().is_some());
+        }
+        assert!(
+            planned >= decoded.array.get_buffer_memory_size() as u64,
+            "planned {planned}, retained {}",
+            decoded.array.get_buffer_memory_size()
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::chunked(SparseListValues::Chunked)]
+    #[case::zipped(SparseListValues::Zipped)]
+    #[case::indexed(SparseListValues::Indexed)]
+    #[tokio::test]
+    async fn test_plan_decoded_bytes_sparse_list_variable(
+        #[case] layout: SparseListValues,
+        #[values(
+            DataType::Utf8,
+            DataType::LargeUtf8,
+            DataType::Binary,
+            DataType::LargeBinary
+        )]
+        data_type: DataType,
+        #[values(false, true)] large: bool,
+        #[values(1, 2)] depth: usize,
+        #[values(false, true)] child_nullable: bool,
+        #[values(false, true)] struct_items: bool,
+    ) {
+        let mut field = list_estimate_field("item", data_type, child_nullable);
+        if matches!(layout, SparseListValues::Indexed) {
+            field = field.with_metadata(HashMap::from([
+                (COMPRESSION_META_KEY.to_string(), "none".to_string()),
+                (DICT_DIVISOR_META_KEY.to_string(), "1".to_string()),
+            ]));
+        }
+        for _ in 0..depth {
+            if struct_items {
+                field = Field::new("item", DataType::Struct(vec![field].into()), true);
+            }
+            field = Field::new(
+                "lists",
+                if large {
+                    DataType::LargeList(Arc::new(field))
+                } else {
+                    DataType::List(Arc::new(field))
+                },
+                child_nullable,
+            );
+        }
+        field = Field::new("parent", DataType::Struct(vec![field].into()), true).with_metadata(
+            HashMap::from([(
+                STRUCTURAL_ENCODING_META_KEY.to_string(),
+                STRUCTURAL_ENCODING_SPARSE.to_string(),
+            )]),
+        );
+        let schema = Arc::new(ArrowSchema::new(vec![field.clone()]));
+        let mut decoder =
+            StructuralStructDecoder::new(schema.fields.clone(), true, true, false).unwrap();
+        let mut ordinary =
+            StructuralStructDecoder::new(schema.fields.clone(), true, true, false).unwrap();
+        let ranges = [0..3, 5..9, 16..24, 40..57];
+        let mut expected = Vec::new();
+        for page_index in 0..2 {
+            let rows = if matches!(layout, SparseListValues::Indexed) {
+                1024
+            } else {
+                64
+            };
+            let array = sparse_list_variable_values(
+                &list_estimate_array(&field, rows, false),
+                layout,
+                page_index,
+            );
+            let batch = RecordBatch::try_new(schema.clone(), vec![array]).unwrap();
+            let encoded = encode_batch(
+                &batch,
+                Arc::new(Schema::try_from(schema.as_ref()).unwrap()),
+                test_encoding_strategy(TestEncoding::StructuralSparse).as_ref(),
+                &EncodingOptions::default(),
+            )
+            .await
+            .unwrap();
+            for column in &encoded.page_table {
+                for page in column.page_infos.iter() {
+                    let PageEncoding::Planar(page) = &page.encoding else {
+                        panic!("expected Planar page");
+                    };
+                    assert!(matches!(
+                        page.structure.as_ref().unwrap().codec,
+                        Some(pb23::structural_plane::Codec::Sparse(_))
+                    ));
+                    assert!(matches!(
+                        (
+                            layout,
+                            page.values.as_ref().unwrap().codec.as_ref().unwrap()
+                        ),
+                        (
+                            SparseListValues::Chunked,
+                            pb23::value_plane::Codec::Chunked(_)
+                        ) | (
+                            SparseListValues::Zipped,
+                            pb23::value_plane::Codec::Zipped(_)
+                        ) | (
+                            SparseListValues::Indexed,
+                            pb23::value_plane::Codec::Indexed(_)
+                        )
+                    ));
+                }
+            }
+            load_struct_pages(&mut ordinary, &encoded, &ranges).await;
+            load_struct_pages(&mut decoder, &encoded, &ranges).await;
+            expected.extend(ranges.iter().map(|range| {
+                batch.slice(range.start as usize, (range.end - range.start) as usize)
+            }));
+        }
+        let expected = arrow_select::concat::concat_batches(&schema, &expected).unwrap();
+        // Establish ordinary reads before exercising the missing planning path.
+        let decoded = ordinary
+            .drain(expected.num_rows() as u64)
+            .unwrap()
+            .decode()
+            .unwrap();
+        assert_eq!(RecordBatch::from(decoded.array.as_struct()), expected);
+        let mut start = 0;
+        for requested in [1, 2, 4, 16, expected.num_rows() as u64] {
+            let remaining = expected.num_rows() as u64 - start;
+            let count = requested.min(remaining);
+            assert_eq!(decoder.plan_decoded_bytes(0).unwrap(), [0; 8]);
+            let planned = decoder.plan_decoded_bytes(remaining).unwrap();
+            assert_eq!(decoder.plan_decoded_bytes(remaining).unwrap(), planned);
+            let direct = decoder.decoded_bytes(count).unwrap();
+            assert_eq!(decoder.decoded_bytes(count).unwrap(), direct);
+            let decoded = decoder.drain(count).unwrap().decode().unwrap();
+            assert_eq!(
+                RecordBatch::from(decoded.array.as_struct()),
+                expected.slice(start as usize, count as usize)
+            );
+            let actual = logical_buffer_bytes(&decoded.array.to_data());
+            assert!(direct >= actual, "planned {direct} bytes, decoded {actual}");
+            let candidate = CANDIDATE_BATCH_SIZES
+                .iter()
+                .position(|&rows| u64::from(rows) >= count)
+                .unwrap();
+            assert!(planned[candidate] >= actual);
+            assert!(
+                decoded.array.get_buffer_memory_size() as u64 <= 2 * direct + 64,
+                "retained {} bytes, planned {direct}",
+                decoded.array.get_buffer_memory_size()
+            );
+            start += count;
+        }
+        assert_eq!(start as usize, expected.num_rows());
+        assert_eq!(decoder.plan_decoded_bytes(0).unwrap(), [0; 8]);
+    }
+
     #[rstest::rstest]
     #[case::miniblock(TestEncoding::StructuralU32, STRUCTURAL_ENCODING_MINIBLOCK, false)]
     #[case::fullzip(TestEncoding::StructuralU32, STRUCTURAL_ENCODING_FULLZIP, true)]
