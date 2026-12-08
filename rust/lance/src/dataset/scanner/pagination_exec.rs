@@ -375,7 +375,6 @@ impl ExecutionPlan for EqualKeyTieSortExec {
                         return Ok(Some((batch, state)));
                     }
                     if state.remaining == 0 {
-                        state.input = None;
                         return Ok(None);
                     }
                     let Some(input) = state.input.as_mut() else {
@@ -1087,7 +1086,7 @@ impl Scanner {
                                         min_off..(phys_rows as u32),
                                     )
                                     .expect("sorted range");
-                                    bm.run_optimize();
+                                    bm.optimize();
                                     map.insert_bitmap(frag.id as u32, bm);
                                     for f in tail_after_boundary {
                                         map.insert_fragment(f.id as u32);
