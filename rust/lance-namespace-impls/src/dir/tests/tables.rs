@@ -1356,3 +1356,86 @@ async fn test_alter_transaction_persists_changes() {
     let follow_up_props = follow_up.properties.unwrap();
     assert_eq!(follow_up_props.get("owner"), Some(&"alice".to_string()));
 }
+
+/// Forwards table lookups to a directory namespace and records whether each
+/// asked for vended credentials.
+#[derive(Debug)]
+struct VendRecordingNamespace {
+    inner: DirectoryNamespace,
+    vend_credentials: std::sync::Mutex<Vec<(&'static str, Option<bool>)>>,
+}
+
+#[async_trait]
+impl LanceNamespace for VendRecordingNamespace {
+    async fn declare_table(
+        &self,
+        request: DeclareTableRequest,
+    ) -> lance_core::Result<DeclareTableResponse> {
+        let vend = request.vend_credentials;
+        self.vend_credentials
+            .lock()
+            .unwrap()
+            .push(("declare_table", vend));
+        self.inner.declare_table(request).await
+    }
+
+    async fn describe_table(
+        &self,
+        request: DescribeTableRequest,
+    ) -> lance_core::Result<DescribeTableResponse> {
+        let vend = request.vend_credentials;
+        self.vend_credentials
+            .lock()
+            .unwrap()
+            .push(("describe_table", vend));
+        self.inner.describe_table(request).await
+    }
+
+    fn namespace_id(&self) -> String {
+        self.inner.namespace_id()
+    }
+}
+
+/// Every write mode asks the namespace for vended credentials, as opening a
+/// table does: a server that vends only when asked would otherwise return no
+/// storage options, and the write could not reach the table's storage.
+#[tokio::test]
+async fn test_write_into_namespace_requests_vended_credentials() {
+    use arrow::array::Int32Array;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+
+    let (inner, _temp_dir) = create_test_namespace().await;
+    let namespace = Arc::new(VendRecordingNamespace {
+        inner,
+        vend_credentials: Default::default(),
+    });
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+    for mode in [WriteMode::Create, WriteMode::Append, WriteMode::Overwrite] {
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![1, 2]))])
+                .unwrap();
+        Dataset::write_into_namespace(
+            RecordBatchIterator::new(vec![Ok(batch)], schema.clone()),
+            namespace.clone(),
+            vec!["t".to_string()],
+            Some(WriteParams {
+                mode,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    }
+
+    let requests = namespace.vend_credentials.lock().unwrap().clone();
+    let operations = requests.iter().map(|(op, _)| *op).collect::<Vec<_>>();
+    assert!(
+        operations.contains(&"declare_table") && operations.contains(&"describe_table"),
+        "{requests:?}"
+    );
+    assert!(
+        requests.iter().all(|(_, vend)| *vend == Some(true)),
+        "every table lookup must request vended credentials: {requests:?}"
+    );
+}
