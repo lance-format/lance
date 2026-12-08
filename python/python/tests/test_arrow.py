@@ -334,6 +334,19 @@ def test_image_uri_arrays(tmp_path: Path, png_uris):
     assert large_array.to_pylist() == encoded_image_array.to_pylist()
 
 
+def test_image_uri_arrays_with_nulls(png_uris):
+    image_path = Path(__file__).parent / "images" / "1.png"
+    uris = [png_uris[0], None, image_path]
+    image_array = ImageURIArray.from_uris(uris)
+    assert image_array.to_pylist() == [png_uris[0], None, str(image_path)]
+    assert image_array.null_count == 1
+
+    encoded = image_array.read_uris()
+    assert encoded.is_null().to_pylist() == [False, True, False]
+    expected = ImageURIArray.from_uris(png_uris[:1]).read_uris()[0].as_py()
+    assert encoded.to_pylist() == [expected, None, expected]
+
+
 def test_image_tensor_arrays(tmp_path: Path, png_uris):
     n = 10
 
