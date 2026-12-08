@@ -1708,6 +1708,22 @@ class LanceScanner(pa.dataset.Scanner):
         non_blob_schema = non_blob_table.schema
         if len(non_blob_schema) == 0:
             dataframe = pd.DataFrame(index=range(table.num_rows))
+            if not kwargs.get("ignore_metadata"):
+                # Restore only the row range so the blob column labels stay flat.
+                try:
+                    match non_blob_schema.pandas_metadata:
+                        case {"index_columns": [{"kind": "range"} as descriptor]}:
+                            index = pd.RangeIndex(
+                                descriptor["start"],
+                                descriptor["stop"],
+                                descriptor["step"],
+                                name=descriptor["name"],
+                            )
+                            if len(index) == table.num_rows:
+                                dataframe.index = index
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    # Blob handles remain readable if pandas cannot restore the range.
+                    pass
         else:
             dataframe = non_blob_table.to_pandas(**kwargs)
 
