@@ -137,11 +137,6 @@ fn classify_failed_apply(
             let Operation::CompositeOperation(submitted) = &submitted.operation else {
                 return rejected;
             };
-            let reason = match &rejected {
-                Error::InvalidInput { source, .. } => source.to_string(),
-                Error::Schema { message, .. } => message.clone(),
-                other => other.to_string(),
-            };
             let commits: Vec<(u64, &Transaction)> = commits
                 .iter()
                 .map(|(version, transaction)| (*version, transaction.as_ref()))
@@ -149,7 +144,7 @@ fn classify_failed_apply(
             Error::retryable_commit_conflict_source(
                 latest,
                 conflict_resolver::message::replay_conflict_message(
-                    step, submitted, &commits, &reason,
+                    step, submitted, &commits, &rejected,
                 )
                 .into(),
             )

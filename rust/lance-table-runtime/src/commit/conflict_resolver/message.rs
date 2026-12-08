@@ -9,6 +9,7 @@
 //! concurrent commit by its operation or step, and what collided in terms of
 //! fields, fragments, and indices, never an action or a footprint part.
 
+use lance_core::Error;
 use lance_core::datatypes::Schema;
 use lance_table::transaction::action::{
     Collision, CompositeOperation, ConfigMap, Conflict, ConflictCause, Part,
@@ -67,15 +68,21 @@ pub fn named_conflict_message(ours: &Operation, theirs: &Transaction, version: u
 }
 
 /// The message for an action set that applied to the version it read but
-/// was rejected, with `reason`, at the latest, after `commits` landed in
+/// was `rejected` at the latest, after `commits` landed in
 /// between. `step` is the one being applied, or `None` when the manifest the
 /// steps built together was rejected.
 pub fn replay_conflict_message(
     step: Option<usize>,
     ours: &CompositeOperation,
     commits: &[(u64, &Transaction)],
-    reason: &str,
+    rejected: &Error,
 ) -> String {
+    // The variant's own prefix and location mean nothing to a user.
+    let reason = match rejected {
+        Error::InvalidInput { source, .. } => source.to_string(),
+        Error::Schema { message, .. } => message.clone(),
+        other => other.to_string(),
+    };
     let steps = Steps::named(ours, Vec::from_iter(step).as_slice());
     let mut listed = commits
         .iter()

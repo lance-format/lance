@@ -137,7 +137,7 @@ fn test_a_replay_conflict_lists_a_few_of_the_commits() {
         Some(0),
         &steps(&["add column 'embedding'"]),
         &commits,
-        "field 'b' no longer exists",
+        &lance_core::Error::invalid_input("field 'b' no longer exists"),
     );
 
     assert_eq!(
@@ -214,7 +214,7 @@ fn test_a_replay_conflict_without_a_step_names_the_operation() {
         None,
         &steps(&["a", "b"]),
         &[(6, &delete)],
-        "the primary key no longer holds",
+        &lance_core::Error::invalid_input("the primary key no longer holds"),
     );
 
     assert_eq!(
