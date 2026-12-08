@@ -436,6 +436,8 @@ impl FileFragment {
             let index = self
                 .get_file_metadata_index_with(&file_scheduler, known_schema)
                 .await?;
+            // The manifest's mapping is a hint. Use the persisted column
+            // count to make the final selectivity decision.
             physical
                 .reader_projection
                 .prefers_indexed_metadata(index.num_columns() as usize)
@@ -989,6 +991,8 @@ impl CacheKey for FileMetadataCacheKey {
 
 #[derive(Debug, Clone)]
 struct FileMetadataIndexCacheKey {
+    // Manifest schemas can change across snapshots that share the same file
+    // path. Opaque projections use the index built from the file descriptor.
     has_known_schema: bool,
 }
 

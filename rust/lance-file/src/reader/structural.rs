@@ -8,7 +8,9 @@ use async_trait::async_trait;
 use lance_core::{
     Error, Result,
     cache::LanceCache,
-    datatypes::{BLOB_DESC_TYPE, Field, Schema},
+    datatypes::{
+        BLOB_DESC_TYPE, BlobV2Layout, Field, NullabilityComparison, Schema, SchemaCompareOptions,
+    },
 };
 use lance_encoding::{
     EncodingsIo,
@@ -319,6 +321,30 @@ fn blob_descriptor_child_matches(child: &Field, stored: &Field) -> bool {
         .is_some_and(|source| source.data_type() == child.data_type())
 }
 
+fn has_blob_v2_descriptor_layout(field: &Field) -> bool {
+    matches!(
+        field.data_type(),
+        DataType::Struct(children) if BlobV2Layout::classify(&children) == Some(BlobV2Layout::Descriptor)
+    )
+}
+
+fn packed_children_match(projected: &[Field], stored: &[Field]) -> bool {
+    let options = SchemaCompareOptions {
+        compare_nullability: NullabilityComparison::OneWay,
+        ..Default::default()
+    };
+    // The decoder reconstructs children by position from the page encoding.
+    // Output metadata and wider nullability do not affect the layout. Compare
+    // all children because logical schema comparison can omit Blob v2 children.
+    projected.len() == stored.len()
+        && projected.iter().zip(stored).all(|(projected, stored)| {
+            projected.name == stored.name
+                && projected.logical_type == stored.logical_type
+                && Field::compare_nullability(projected.nullable, stored.nullable, &options)
+                && packed_children_match(&projected.children, &stored.children)
+        })
+}
+
 fn matches_stored_opaque_field(projected: &Field, stored: &Field) -> bool {
     if projected.is_blob() {
         if !stored.is_blob() {
@@ -327,7 +353,8 @@ fn matches_stored_opaque_field(projected: &Field, stored: &Field) -> bool {
         if stored.is_blob_v2() {
             if !(stored.is_packed_struct()
                 && projected.is_packed_struct()
-                && projected.logical_type == stored.logical_type)
+                && projected.logical_type == stored.logical_type
+                && has_blob_v2_descriptor_layout(stored))
             {
                 return false;
             }
@@ -337,7 +364,7 @@ fn matches_stored_opaque_field(projected: &Field, stored: &Field) -> bool {
                     .iter()
                     .all(|child| blob_descriptor_child_matches(child, stored))
             } else {
-                projected.data_type() == stored.data_type()
+                has_blob_v2_descriptor_layout(projected)
             };
         }
         let projected_type = projected.data_type();
@@ -346,12 +373,11 @@ fn matches_stored_opaque_field(projected: &Field, stored: &Field) -> bool {
             && (projected_type == DataType::LargeBinary || projected_type == *BLOB_DESC_TYPE);
     }
 
-    // Packed children decode by position. Names and types within the struct
-    // must establish the full stored order, including for equal-width children.
     stored.is_packed_struct()
         && !stored.is_blob()
         && stored.logical_type.is_struct()
-        && projected.data_type() == stored.data_type()
+        && projected.logical_type == stored.logical_type
+        && packed_children_match(&projected.children, &stored.children)
 }
 
 fn validate_indexed_opaque_fields(
@@ -367,6 +393,8 @@ fn validate_indexed_opaque_fields(
         ));
     }
 
+    // A conforming file descriptor lists the physical leaves in column order.
+    // Resolve slots from that order even when table fields have changed.
     let mut stored_fields = Vec::with_capacity(metadata_index.num_columns as usize);
     visit_physical_fields(&metadata_index.file_schema.fields, &mut |field| {
         stored_fields.push(field);

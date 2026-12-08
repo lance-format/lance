@@ -33,7 +33,7 @@ use arrow_schema::{DataType, Field, Schema};
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::Bytes;
 use chrono::Utc;
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use lance_arrow::{
     ARROW_EXT_NAME_KEY, BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY,
     BLOB_INLINE_SIZE_THRESHOLD_META_KEY, BLOB_META_KEY, BLOB_PACK_FILE_SIZE_THRESHOLD_META_KEY,
@@ -48,9 +48,10 @@ use lance_core::{
     utils::blob::blob_path,
 };
 use lance_datagen::{BatchCount, RowCount, array};
+use lance_encoding::constants::PACKED_STRUCT_META_KEY;
 use lance_encoding::decoder::{DecoderPlugins, FilterExpression};
 use lance_file::{
-    reader::{FOOTER_LEN, FileReader, FileReaderOptions},
+    reader::{FileReader, FileReaderOptions, ProjectedFileReader},
     version::{ConcreteFileVersion, LanceFileVersion},
     versions,
     writer::FileWriterOptions,
@@ -208,7 +209,7 @@ async fn test_raw_reader_reads_released_blob_v2_footer() {
         .await
         .unwrap();
     let reader = FileReader::try_open(
-        file_scheduler,
+        file_scheduler.clone(),
         None,
         Arc::<DecoderPlugins>::default(),
         &lance_file::testing::test_cache(),
@@ -356,22 +357,39 @@ async fn test_raw_reader_reads_released_blob_v2_footer() {
             .to_data()
     );
 
-    let projection = versions::reader_projection_from_column_names(
+    let mut projection = versions::reader_projection_from_column_names(
         ConcreteFileVersion::V2_2,
         schema,
         &["id", "blob_a"],
     )
     .unwrap();
+    // Released descriptor schemas can differ in child nullability. Request the
+    // same layout with annotations that differ from the persisted kind field.
+    let kind = &mut Arc::make_mut(&mut projection.schema).fields[1].children[0];
+    assert!(!kind.nullable);
+    kind.nullable = true;
+    kind.metadata
+        .insert("description".into(), "Blob kind".into());
+    let reader = ProjectedFileReader::try_open(
+        file_scheduler,
+        Some(projection),
+        Arc::<DecoderPlugins>::default(),
+        &lance_file::testing::test_cache(),
+        FileReaderOptions::default(),
+    )
+    .await
+    .unwrap();
     let projected = reader
-        .read_stream_projected(
+        .read_tasks(
             ReadBatchParams::RangeFull,
             1024,
-            16,
-            projection,
+            None,
             FilterExpression::no_filter(),
         )
         .await
         .unwrap()
+        .map(|task| task.task)
+        .buffered(1)
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
@@ -379,7 +397,19 @@ async fn test_raw_reader_reads_released_blob_v2_footer() {
         arrow_select::concat::concat_batches(&projected[0].schema(), &projected).unwrap();
     assert_eq!(projected.num_columns(), 2);
     assert_eq!(projected["id"].to_data(), batch["id"].to_data());
-    assert_eq!(projected["blob_a"].to_data(), batch["blob_a"].to_data());
+    let descriptor = projected["blob_a"].as_struct();
+    let kind = &descriptor.fields()[0];
+    assert!(kind.is_nullable());
+    assert_eq!(
+        kind.metadata().get("description").map(String::as_str),
+        Some("Blob kind")
+    );
+    assert_descriptor(
+        descriptor,
+        &[Some(5), None, Some(0)],
+        &[Some(0), None, Some(64)],
+        1,
+    );
 }
 
 #[rstest]
@@ -2302,9 +2332,37 @@ async fn test_read_legacy_and_v2_blob_layouts_from_one_file() {
             None,
         ))
     };
+    let packed = |right: Field| -> (Field, ArrayRef) {
+        let children =
+            arrow_schema::Fields::from(vec![Field::new("left", DataType::Int32, false), right]);
+        let array = StructArray::new(
+            children.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![17])),
+                Arc::new(Int32Array::from(vec![93])),
+            ],
+            None,
+        );
+        let field =
+            Field::new("packed", DataType::Struct(children), false).with_metadata(HashMap::from([
+                (PACKED_STRUCT_META_KEY.to_string(), "true".to_string()),
+            ]));
+        (field, Arc::new(array))
+    };
+    let stored_right = Field::new("right", DataType::Int32, false);
+    let (packed_field, packed_array) = packed(
+        stored_right
+            .clone()
+            .with_nullable(true)
+            .with_metadata(HashMap::from([(
+                "description".into(),
+                "Right value".into(),
+            )])),
+    );
     let schema = Arc::new(Schema::new(vec![
         info_field.clone(),
         blob_field("blob", true),
+        packed_field,
     ]));
     let mut blobs = BlobArrayBuilder::new(1);
     blobs.push_null().unwrap();
@@ -2313,6 +2371,7 @@ async fn test_read_legacy_and_v2_blob_layouts_from_one_file() {
         vec![
             info(LargeBinaryArray::from(vec![None::<&[u8]>])),
             blobs.finish().unwrap(),
+            packed_array,
         ],
     )
     .unwrap();
@@ -2333,12 +2392,14 @@ async fn test_read_legacy_and_v2_blob_layouts_from_one_file() {
     let mut prepared = BlobDescriptorArrayBuilder::new("blob");
     prepared.push_inline(b"v2 bytes".as_slice()).unwrap();
     let (prepared_field, prepared_array) = prepared.finish().unwrap().into_parts();
-    let file_schema = Arc::new(Schema::new(vec![info_field, prepared_field]));
+    let (packed_field, packed_array) = packed(stored_right);
+    let file_schema = Arc::new(Schema::new(vec![info_field, prepared_field, packed_field]));
     let batch = RecordBatch::try_new(
         file_schema,
         vec![
             info(LargeBinaryArray::from(vec![b"legacy bytes".as_slice()])),
             prepared_array,
+            packed_array,
         ],
     )
     .unwrap();
@@ -2362,6 +2423,12 @@ async fn test_read_legacy_and_v2_blob_layouts_from_one_file() {
         .create_data_file(&data_file_name, None)
         .await
         .unwrap();
+    let persisted_schema = crate::utils::test::data_file_schema(&dataset, &data_file_name).await;
+    let stored_right = persisted_schema.field("packed.right").unwrap();
+    let requested_right = dataset.schema().field("packed.right").unwrap();
+    assert!(!stored_right.nullable && requested_right.nullable);
+    assert_ne!(stored_right.metadata, requested_right.metadata);
+
     let replacement = Transaction::new(
         dataset.manifest.version,
         Operation::DataReplacement {
@@ -2390,9 +2457,8 @@ async fn test_read_legacy_and_v2_blob_layouts_from_one_file() {
             .join(&data_file_name),
     )
     .unwrap();
-    let footer = &file_bytes[file_bytes.len() - FOOTER_LEN..];
-    let metadata_start = LittleEndian::read_u64(footer);
-    let offsets_start = LittleEndian::read_u64(&footer[8..]);
+    let metadata_region = super::dataset_common::column_metadata_region(&file_bytes);
+    let offsets_start = metadata_region.end;
     let metadata_range = |column_index: usize| {
         let offset = offsets_start as usize + column_index * 16;
         let start = LittleEndian::read_u64(&file_bytes[offset..]);
@@ -2408,7 +2474,7 @@ async fn test_read_legacy_and_v2_blob_layouts_from_one_file() {
             .into_iter()
             .filter(|request| request.path == data_file_path)
             .filter_map(|request| request.range)
-            .filter(|range| range.start < offsets_start && range.end > metadata_start)
+            .filter(|range| range.start < metadata_region.end && range.end > metadata_region.start)
             .collect::<Vec<_>>()
     };
 
@@ -2468,6 +2534,21 @@ async fn test_read_legacy_and_v2_blob_layouts_from_one_file() {
     );
     assert_eq!(descriptor_sizes(descriptors["blob"].as_struct()), [Some(8)]);
     assert!(metadata_reads().is_empty());
+
+    // Scan a child of a packed struct through the dataset. The table's right
+    // field is nullable and annotated, while the replacement file's is required.
+    let projection = dataset.schema().project(&["packed.right"]).unwrap();
+    let output = dataset
+        .scan()
+        .project_with_schema(&projection)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let packed = output["packed"].as_struct();
+    assert_eq!(packed.column_names(), ["right"]);
+    assert_eq!(packed.column(0).as_primitive::<Int32Type>().value(0), 93);
+    assert_eq!(metadata_reads(), [metadata_range(NUM_PADDING_COLUMNS + 2)]);
 
     let mut scanner = dataset.scan();
     scanner.blob_handling(BlobHandling::AllBinary);
