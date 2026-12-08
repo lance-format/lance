@@ -1502,8 +1502,7 @@ impl OptimizeIndexTask {
             .into_iter()
             .map(|fragment| fragment.metadata().clone())
             .collect::<Vec<_>>();
-        let mut old_segments = self.old_segments.clone();
-        super::provenance::normalize_staged_coverage(&dataset, &mut old_segments).await?;
+        let mut source_segments;
         let results = if self.old_segments.is_empty() && segment_has_vector_details(&self.reference)
         {
             let field = keyed_field(&dataset, &self.reference)?;
@@ -1531,11 +1530,14 @@ impl OptimizeIndexTask {
             )
         } else {
             // The single-process optimize over this task's fragments.
-            let candidates: Vec<&IndexMetadata> = if old_segments.is_empty() {
-                vec![&self.reference]
+            source_segments = if self.old_segments.is_empty() {
+                vec![self.reference.clone()]
             } else {
-                old_segments.iter().collect()
+                self.old_segments.clone()
             };
+            super::provenance::normalize_optimize_source_coverage(&dataset, &mut source_segments)
+                .await?;
+            let candidates: Vec<_> = source_segments.iter().collect();
             merge_indices_with_unindexed_frags(dataset.clone(), &candidates, &fragments, &options)
                 .await?
         };

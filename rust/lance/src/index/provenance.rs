@@ -842,19 +842,49 @@ pub(crate) async fn normalize_staged_coverage(
 ) -> Result<()> {
     for segment in segments {
         let unverified = unverified_staged_coverage(dataset, segment).await?;
-        if !unverified.is_empty()
-            && let Some(coverage) = &mut segment.fragment_bitmap
-        {
-            tracing::warn!(
-                index = segment.name,
-                segment = %segment.uuid,
-                fragments = ?unverified,
-                "Staged index coverage could not be verified; these fragments will be scanned",
-            );
-            *coverage -= &unverified;
-        }
+        withdraw_unverified_coverage(segment, &unverified);
     }
     Ok(())
+}
+
+/// The optimize task opens committed segments with this snapshot's FRI remap.
+/// A matching listing can therefore retain the coverage that the remap supplies.
+pub(super) async fn normalize_optimize_source_coverage(
+    dataset: &Dataset,
+    segments: &mut [IndexMetadata],
+) -> Result<()> {
+    let table = dataset.table_view().to_table();
+    let stored = table.load_index_metadata().await?;
+    let listing = load_all_indices(dataset).await?;
+    for segment in segments {
+        let mut unverified = unverified_staged_coverage(dataset, segment).await?;
+        if !unverified.is_empty()
+            && listing.contains(segment)
+            && let Some(projected) = &segment.fragment_bitmap
+            && let Some(physical) = stored
+                .iter()
+                .find(|index| index.uuid == segment.uuid)
+                .and_then(|index| index.fragment_bitmap.as_ref())
+        {
+            unverified -= projected - physical;
+        }
+        withdraw_unverified_coverage(segment, &unverified);
+    }
+    Ok(())
+}
+
+fn withdraw_unverified_coverage(segment: &mut IndexMetadata, unverified: &RoaringBitmap) {
+    if !unverified.is_empty()
+        && let Some(coverage) = &mut segment.fragment_bitmap
+    {
+        tracing::warn!(
+            index = segment.name,
+            segment = %segment.uuid,
+            fragments = ?unverified,
+            "Staged index coverage could not be verified; these fragments will be scanned",
+        );
+        *coverage -= unverified;
+    }
 }
 
 /// The fragments of a segment's build snapshot that the recorded rewrites
