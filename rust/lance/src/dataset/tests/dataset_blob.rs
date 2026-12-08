@@ -2445,11 +2445,13 @@ async fn test_read_legacy_and_v2_blob_layouts_from_one_file() {
 
     // Keep the optimistic tail inside the offsets table so every selected
     // ColumnMetadata is fetched explicitly. Read the expected ranges from disk.
-    let dataset = DatasetBuilder::from_uri(&test_dir)
-        .with_block_size(256)
-        .load()
-        .await
-        .unwrap();
+    let dataset = Arc::new(
+        DatasetBuilder::from_uri(&test_dir)
+            .with_block_size(256)
+            .load()
+            .await
+            .unwrap(),
+    );
     let data_file_path = dataset.data_dir().join(data_file_name.as_str());
     let file_bytes = std::fs::read(
         std::path::Path::new(test_dir.as_ref())
