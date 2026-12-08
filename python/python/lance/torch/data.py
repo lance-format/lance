@@ -419,6 +419,8 @@ class LanceDataset(torch.utils.data.IterableDataset):
     def schema(self) -> pa.Schema:
         if not self.columns:
             return self.dataset.schema
+        if isinstance(self.columns, dict):
+            return self.dataset.scanner(columns=self.columns).projected_schema
         fields = [self.dataset.schema.field(col) for col in self.columns]
         return pa.schema(fields, metadata=self.dataset.schema.metadata)
 
@@ -453,9 +455,16 @@ class LanceDataset(torch.utils.data.IterableDataset):
 
         projected_columns = self.columns or self.dataset.schema.names
         if self._blob_columns:
-            projected_columns = [
-                c for c in projected_columns if c not in self._blob_columns
-            ]
+            if isinstance(projected_columns, dict):
+                projected_columns = {
+                    name: expr
+                    for name, expr in projected_columns.items()
+                    if name not in self._blob_columns
+                }
+            else:
+                projected_columns = [
+                    c for c in projected_columns if c not in self._blob_columns
+                ]
 
         stream: Iterable[pa.RecordBatch]
         if (
@@ -502,9 +511,9 @@ class LanceDataset(torch.utils.data.IterableDataset):
                 row_ids = batch["_rowid"]
                 for col in batch.column_names:
                     dict_batch[col] = batch[col]
-                for col in self._blob_columns:
+                for col, source in self._blob_columns.items():
                     dict_batch[col] = self.dataset.take_blobs(
-                        ids=row_ids.to_pylist(), blob_column=col
+                        ids=row_ids.to_pylist(), blob_column=source
                     )
                 batch = dict_batch
             if self._to_tensor_fn is not None:
@@ -514,17 +523,23 @@ class LanceDataset(torch.utils.data.IterableDataset):
             yield batch
             del batch
 
-    def _blob_columns(self) -> List[str]:
-        """Returns the projected columns that are Blob (v1 or v2) encoded."""
+    def _blob_columns(self) -> Dict[str, str]:
+        """Maps each projected Blob (v1 or v2) output column to its source column."""
         cols = self.columns
         if not cols:
             cols = self.dataset.schema.names
-        blob_cols = []
-        for col in cols:
-            field = self.dataset.schema.field(col)
-            if _is_blob_column(field):
+        if not isinstance(cols, dict):
+            cols = {col: col for col in cols}
+        schema = self.dataset.schema
+        blob_cols = {}
+        for col, source in cols.items():
+            # Dict columns map output names to SQL expressions. Only an
+            # expression that is a bare column name can select a blob column.
+            if isinstance(self.columns, dict) and source not in schema.names:
+                continue
+            if _is_blob_column(schema.field(source)):
                 logging.debug("Column %s is a Blob column", col)
-                blob_cols.append(col)
+                blob_cols[col] = source
         return blob_cols
 
 
