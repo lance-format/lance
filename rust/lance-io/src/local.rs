@@ -568,6 +568,12 @@ impl Reader for LocalObjectReader {
 
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     fn try_get_range_sync(&self, range: Range<u64>) -> Option<object_store::Result<Bytes>> {
+        // A resource-aware reader must charge the returned buffer. Let the
+        // caller fall back to the asynchronous path, which reserves the read
+        // even when the page cache can serve it.
+        if self.memory_pool.is_some() {
+            return None;
+        }
         let len = match buffer_length(&range) {
             Ok(len) => len,
             Err(err) => return Some(Err(err)),
@@ -1120,6 +1126,32 @@ mod tests {
         assert_eq!(used.load(Ordering::Acquire), 64 + 1024);
         assert_eq!(slice.as_ref(), &[7]);
         drop(slice);
+        assert_eq!(used.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[tokio::test]
+    async fn resource_read_warm_cache_uses_charged_fallback() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), [7_u8; 64]).unwrap();
+        let used = Arc::new(AtomicUsize::new(0));
+        let pool = Arc::new(ReadPool {
+            used: used.clone(),
+            limit: 8192,
+            ..Default::default()
+        });
+        let mut reader = LocalObjectReader::open_local_path(file.path(), 64, None)
+            .await
+            .unwrap();
+        reader.configure_memory_reserver(pool).unwrap();
+        // Warm the page cache without the reader.
+        let _ = std::fs::read(file.path()).unwrap();
+        // A resource-aware reader must not serve the warm hit synchronously.
+        assert!(reader.try_get_range_sync(0..64).is_none());
+        let bytes = reader.get_range_after_sync_miss_u64(0..64).await.unwrap();
+        assert_eq!(bytes.as_ref(), &[7_u8; 64]);
+        assert_eq!(used.load(Ordering::Acquire), 64 + 1024);
+        drop(bytes);
         assert_eq!(used.load(Ordering::Acquire), 0);
     }
 
