@@ -67,7 +67,6 @@ fn test_mem_wal_install_conflicts_with_merge() {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
-            window_bounds: Default::default(),
         };
         let result = rebase.check_txn(&merge, 1);
         assert_eq!(result.is_err(), conflicts, "{result:?}");
@@ -98,7 +97,6 @@ fn test_mem_wal_install_conflicts_with_merge() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
-        window_bounds: Default::default(),
     };
     let result = rebase.check_txn(&install, 1);
     assert!(
@@ -154,7 +152,6 @@ fn test_create_index_conflicts_only_on_same_name() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
-        window_bounds: Default::default(),
     };
 
     let same_name = Transaction::new(
@@ -221,7 +218,6 @@ fn test_create_index_conflicts_only_on_same_name() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
-        window_bounds: Default::default(),
     };
     let different_name_result = rebase.check_txn(&different_name, 1);
     assert!(
@@ -291,7 +287,6 @@ fn test_create_index_conflicts_with_concurrent_drop(
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
-        window_bounds: Default::default(),
     };
     let result = rebase.check_txn(&Transaction::new(0, committed_operation, None), 1);
 
@@ -343,7 +338,6 @@ fn test_concurrent_index_drops_are_compatible() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
-        window_bounds: Default::default(),
     };
 
     let result = rebase.check_txn(&Transaction::new(0, drop_operation, None), 1);
@@ -397,7 +391,6 @@ fn test_index_replacement_compatible_with_removing_disjoint_segment() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
-        window_bounds: Default::default(),
     };
 
     let result = rebase.check_txn(&Transaction::new(0, removal_operation, None), 1);
@@ -480,7 +473,6 @@ fn test_create_ngram_index_conflicts_with_overlapping_deferred_rewrite() {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
-            window_bounds: Default::default(),
         };
         let result = rebase.check_txn(&rewrite, 2);
         if expect_conflict {
@@ -580,7 +572,6 @@ fn test_create_json_indices_checks_tagged_rewrite_per_segment(
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
-        window_bounds: Default::default(),
     };
 
     let result = rebase.check_txn(&rewrite, 2);
@@ -667,7 +658,6 @@ fn test_create_index_conflicts_with_deferred_rewrite_under_stable_row_ids() {
             reuse: Default::default(),
 
             staged_replay: false,
-            window_bounds: Default::default(),
         };
         // Disjoint from the rewritten fragment, so this only exercises the
         // stable-row-ids check and not the group-straddling check below it.
@@ -796,11 +786,12 @@ async fn assert_conflict(dataset: &Table, a: Transaction, b: Transaction, expect
         let mut rebase = TransactionRebase::try_new(dataset, ours, None)
             .await
             .unwrap();
-        rebase.record_window(
-            dataset.manifest.clone(),
-            committed_manifest(dataset, &theirs),
+        let result = rebase.check_txns(
+            &dataset.manifest,
+            &committed_manifest(dataset, &theirs),
+            &[(2, &theirs)],
         );
-        assert_eq!(rebase.check_txn(&theirs, 2).is_err(), expected);
+        assert_eq!(result.is_err(), expected);
     }
 }
 
@@ -992,13 +983,12 @@ async fn test_an_action_catch_up_is_checked_against_every_commit(
     )
     .await
     .unwrap();
-    rebase.record_window(read.manifest.clone(), latest.manifest.clone());
 
     let committed: Vec<(u64, &Transaction)> = transactions
         .iter()
         .map(|(version, transaction)| (*version, transaction.as_ref()))
         .collect();
-    let result = rebase.check_txns(&committed);
+    let result = rebase.check_txns(&read.manifest, &latest.manifest, &committed);
     if conflicts {
         assert!(
             matches!(result, Err(Error::RetryableCommitConflict { .. })),
@@ -1034,7 +1024,11 @@ async fn test_an_action_catch_up_names_the_operation_it_cannot_check() {
     .unwrap();
 
     let named_version = read.manifest.version + 1;
-    let result = rebase.check_txns(&[(named_version, &named), (named_version + 1, &actions)]);
+    let result = rebase.check_txns(
+        &read.manifest,
+        &read.manifest,
+        &[(named_version, &named), (named_version + 1, &actions)],
+    );
     match result {
         Err(Error::RetryableCommitConflict {
             version, source, ..
@@ -1382,7 +1376,6 @@ fn test_compacted_sstables_conflict_lower_generation_fails() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
-        window_bounds: Default::default(),
     };
 
     let result = rebase.check_txn(&committed_txn, 1);
@@ -1432,7 +1425,6 @@ fn test_compacted_sstables_conflict_equal_generation_fails() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
-        window_bounds: Default::default(),
     };
 
     let result = rebase.check_txn(&committed_txn, 1);
@@ -1483,7 +1475,6 @@ fn test_compacted_sstables_conflict_higher_generation_retryable() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
-        window_bounds: Default::default(),
     };
 
     let result = rebase.check_txn(&committed_txn, 1);
@@ -1534,7 +1525,6 @@ fn test_compacted_sstables_different_shards_ok() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
-        window_bounds: Default::default(),
     };
 
     let result = rebase.check_txn(&committed_txn, 1);
@@ -1595,7 +1585,6 @@ fn test_update_mem_wal_state_vs_create_index_with_compacted_sstables() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
-        window_bounds: Default::default(),
     };
 
     let result = rebase.check_txn(&committed_txn, 1);
@@ -1631,7 +1620,6 @@ fn test_update_mem_wal_state_vs_create_index_with_compacted_sstables() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
-        window_bounds: Default::default(),
     };
 
     let result_higher = rebase_higher.check_txn(&committed_txn, 1);
@@ -1688,7 +1676,6 @@ fn test_create_index_vs_update_mem_wal_state_rebase() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
-        window_bounds: Default::default(),
     };
 
     // CreateIndex of MemWalIndex should be compatible with UpdateMemWalState

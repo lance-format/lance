@@ -698,13 +698,10 @@ async fn check_commit_window<'a>(
         .iter()
         .map(|(version, transaction)| (*version, transaction.as_ref()))
         .collect();
-    // `dataset` is the latest after these commits: an action set is checked
-    // against them only when none is missing, which check_missing_versions
-    // enforces.
-    if rebase.checks_by_footprint() {
-        rebase.record_window(checked_since.clone(), dataset.manifest.clone());
-    }
-    rebase.check_txns(&committed)?;
+    // `dataset` is the manifest the last of these commits left: an action set
+    // is checked against them only when none is missing, which
+    // check_missing_versions enforces.
+    rebase.check_txns(&checked_since, &dataset.manifest, &committed)?;
     Ok(CommitWindow {
         dataset,
         rebase,

@@ -104,27 +104,19 @@ impl<'a> TransactionRebase<'a> {
         Ok(())
     }
 
-    /// Whether this transaction is checked by its footprint, which needs the
-    /// window's latest manifest: whether it is an action set. A named
-    /// operation over a committed action set fails closed without one.
-    pub fn checks_by_footprint(&self) -> bool {
-        matches!(self.transaction.operation, Operation::CompositeOperation(_))
-    }
-
-    /// Record that the commits being checked took `since` to `latest`.
-    pub fn record_window(&mut self, since: Arc<Manifest>, latest: Arc<Manifest>) {
-        self.window_bounds.since = Some(since);
-        self.window_bounds.latest = Some(latest);
-    }
-
     /// Check this transaction against `committed`, every transaction
-    /// committed since it read, in version order.
+    /// committed on top of `since` in version order, which left `latest`.
     ///
-    /// An action set is checked once, against the change from the version the
-    /// first of them landed on to the latest (see [`Footprint`]). Anything else is checked pair
-    /// by pair, as [`Self::check_txn`] does.
-    pub fn check_txns(&mut self, committed: &[(u64, &Transaction)]) -> Result<()> {
-        let (Operation::CompositeOperation(_), Some((last, last_transaction))) =
+    /// An action set is checked once, against the change from `since` to
+    /// `latest` (see [`Footprint`]). Anything else is checked pair by pair, as
+    /// [`Self::check_txn`] does.
+    pub fn check_txns(
+        &mut self,
+        since: &Manifest,
+        latest: &Manifest,
+        committed: &[(u64, &Transaction)],
+    ) -> Result<()> {
+        let (Operation::CompositeOperation(_), Some((last, _))) =
             (&self.transaction.operation, committed.last())
         else {
             for (version, transaction) in committed {
@@ -139,33 +131,25 @@ impl<'a> TransactionRebase<'a> {
             };
             footprints.push(footprint);
         }
-        self.check_window(footprints, last_transaction, *last)
+        match Footprint::of(&self.transaction).check(&Window::new(since, latest, footprints)) {
+            Verdict::Compatible => Ok(()),
+            Verdict::Conflict(reason) => {
+                Err(self.window_conflict_err(since.version, *last, &reason))
+            }
+        }
     }
 
     /// Whether an action set and `other_transaction`, committed as
-    /// `other_version`, conflict, where at least one of them is an action set.
-    ///
-    /// Reached from both directions: for a pending action set checked pair by
-    /// pair through [`Self::check_txn`] -- by tests and callers outside the
-    /// commit loop, which checks one window through [`Self::check_txns`] --
-    /// and for a pending named operation over a committed action set.
-    /// The window is the whole change the commits being checked made, with
-    /// only `other_transaction`'s footprint: what the other
-    /// commits in it changed is held against this one too, which fails safe.
-    /// A named operation on either side fails closed: what it touches cannot
-    /// be stated. So does a window whose latest manifest was not recorded.
+    /// `other_version`, conflict, where at least one of them is an action set:
+    /// they always do, pair by pair. A named operation's footprint cannot be
+    /// stated, and an action set is checked against a window of commits, which
+    /// only [`Self::check_txns`] is given.
     fn check_action_txn(
         &mut self,
         other_transaction: &Transaction,
         other_version: u64,
     ) -> Result<()> {
-        if !self.checks_by_footprint() {
-            return Err(self.retryable_conflict_err(other_transaction, other_version));
-        }
-        let Some(footprint) = self.committed_footprint(other_transaction) else {
-            return Err(self.retryable_conflict_err(other_transaction, other_version));
-        };
-        self.check_window(vec![footprint], other_transaction, other_version)
+        Err(self.retryable_conflict_err(other_transaction, other_version))
     }
 
     /// The footprint of `transaction`, committed: an action set's, from its
@@ -176,29 +160,6 @@ impl<'a> TransactionRebase<'a> {
                 Some(Footprint::from(composite_operation))
             }
             _ => None,
-        }
-    }
-
-    /// Check this transaction against the change the commits being checked
-    /// made, by the transactions whose footprints are `committed`,
-    /// the last of which is `last` at `last_version`.
-    fn check_window(
-        &mut self,
-        committed: Vec<Footprint>,
-        last: &Transaction,
-        last_version: u64,
-    ) -> Result<()> {
-        let (Some(since), Some(latest)) = (
-            self.window_bounds.since.clone(),
-            self.window_bounds.latest.clone(),
-        ) else {
-            return Err(self.retryable_conflict_err(last, last_version));
-        };
-        match Footprint::of(&self.transaction).check(&Window::new(&since, &latest, committed)) {
-            Verdict::Compatible => Ok(()),
-            Verdict::Conflict(reason) => {
-                Err(self.window_conflict_err(since.version, last_version, &reason))
-            }
         }
     }
 

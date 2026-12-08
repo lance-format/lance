@@ -104,7 +104,6 @@ impl<'a> TransactionRebase<'a> {
                     read_schema,
                     reuse: Default::default(),
                     staged_replay: false,
-                    window_bounds: Box::default(),
                 })
             }
             Operation::Delete {
@@ -153,7 +152,6 @@ impl<'a> TransactionRebase<'a> {
                         read_schema: None,
                         reuse: Default::default(),
                         staged_replay: false,
-                        window_bounds: Box::default(),
                     });
                 }
 
@@ -176,7 +174,6 @@ impl<'a> TransactionRebase<'a> {
                     read_schema: None,
                     reuse: Default::default(),
                     staged_replay: false,
-                    window_bounds: Box::default(),
                 };
                 if rebase.row_history.is_some() {
                     rebase.validate_row_rewrite(inserted_row_count);
@@ -221,7 +218,6 @@ impl<'a> TransactionRebase<'a> {
                     read_schema: None,
                     reuse,
                     staged_replay: false,
-                    window_bounds: Box::default(),
                 })
             }
             Operation::DataReplacement { replacements, .. } => {
@@ -246,7 +242,6 @@ impl<'a> TransactionRebase<'a> {
                     read_schema: None,
                     reuse: Default::default(),
                     staged_replay: false,
-                    window_bounds: Box::default(),
                 })
             }
             Operation::DataOverlay { groups } => {
@@ -271,7 +266,6 @@ impl<'a> TransactionRebase<'a> {
                     read_schema: None,
                     reuse: Default::default(),
                     staged_replay: false,
-                    window_bounds: Box::default(),
                 })
             }
             Operation::Merge { fragments, .. } => {
@@ -295,7 +289,6 @@ impl<'a> TransactionRebase<'a> {
                     read_schema: None,
                     reuse: Default::default(),
                     staged_replay: false,
-                    window_bounds: Box::default(),
                 })
             }
             // An unrecognized operation cannot be rebased: we don't know what it touches.

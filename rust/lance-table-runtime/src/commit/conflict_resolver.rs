@@ -117,23 +117,6 @@ pub struct TransactionRebase<'a> {
     /// settle it at commit time. A same-name CreateIndex that changed what
     /// the index is (its fields or type) still conflicts.
     staged_replay: bool,
-    /// The window a check with an action set on either side compares
-    /// footprints over. Boxed: the commit loop holds the rebase across awaits.
-    window_bounds: Box<WindowBounds>,
-}
-
-/// The manifests either side of the commits being checked: the bounds of the
-/// [`Window`](lance_table::transaction::action::Window) a footprint check
-/// runs against.
-#[derive(Debug, Default)]
-struct WindowBounds {
-    /// The manifest the commits being checked landed on: the one read on a
-    /// first attempt, the previous attempt's latest on a retry, which already
-    /// checked this transaction against what came before.
-    since: Option<Arc<Manifest>>,
-    /// The latest manifest, recorded with the commits since `since`. A
-    /// footprint is checked against the change from `since` to it.
-    latest: Option<Arc<Manifest>>,
 }
 
 /// The fragments a CreateIndex read, and the data files that replacements
