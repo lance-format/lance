@@ -7,6 +7,8 @@ mod row_stream;
 
 use budgeted::SharedUnits;
 use opened_fragment::{FragmentOpener, OpenedFragmentRead};
+#[cfg(test)]
+pub(crate) use row_stream::GatherProbe;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
@@ -98,7 +100,7 @@ use read_schemas::FragmentReadSchemas;
 use super::FragmentIdColumn;
 use super::column_width::{self, MeasuredWidths};
 use super::read_budget::{
-    self, ReadUnit, ScanBudget, UnitAdmission, UnitReservation, UnitSplitter,
+    self, GateProbe, ReadUnit, ScanBudget, UnitAdmission, UnitReservation, UnitSplitter,
 };
 use super::scalar_index::ScalarIndexExec;
 use super::utils::{
@@ -2045,6 +2047,8 @@ pub struct FilteredReadOptions {
     pub(crate) selected_page_rows: Option<usize>,
     #[cfg(test)]
     decode_probe: Option<Arc<row_stream::DecodeProbe>>,
+    #[cfg(test)]
+    gather_probe: Option<Arc<row_stream::GatherProbe>>,
     /// The range of rows to read before applying the filter.
     pub scan_range_before_filter: Option<Range<u64>>,
     /// The range of rows to read after applying the filter.
@@ -2150,6 +2154,8 @@ impl FilteredReadOptions {
             selected_page_rows: None,
             #[cfg(test)]
             decode_probe: None,
+            #[cfg(test)]
+            gather_probe: None,
             scan_range_before_filter: None,
             scan_range_after_filter: None,
             with_deleted_rows: false,
@@ -2184,6 +2190,12 @@ impl FilteredReadOptions {
     /// scalar index result so the index never emits them.
     pub fn with_overlay_block(mut self, block: RowAddrMask) -> Self {
         self.overlay_block = Some(block);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_gather_probe(mut self, probe: Arc<row_stream::GatherProbe>) -> Self {
+        self.gather_probe = Some(probe);
         self
     }
 
@@ -3940,8 +3952,10 @@ impl RowStreamRead {
         }
         let (internal_plan, options) = self.plan_batch(self.key_array(&batch, "input")?).await?;
         let read = self.planned_read(internal_plan, options, batch_index)?;
+        let output_schema = read.output_schema.clone();
         let read_batches = read.collect_all(decode_parallelism).await?;
-        let read_data = MaterializedBlobBatch::concat(&read.output_schema, read_batches)?;
+        drop(read);
+        let read_data = MaterializedBlobBatch::concat(&output_schema, read_batches)?;
         let attached = self.attach_columns(batch, read_data)?;
         let batch_size_bytes = self
             .source
