@@ -7,7 +7,7 @@ mod v2;
 #[doc(hidden)]
 pub use v1::V1FragmentReader;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
@@ -17,7 +17,7 @@ use futures::future::{BoxFuture, try_join_all};
 use futures::{FutureExt, StreamExt};
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
 use lance_core::utils::io_stats::IoStatsRecorder;
-use lance_core::{Result, datatypes::Schema};
+use lance_core::{Error, Result, datatypes::Schema};
 use lance_encoding::decoder::DecoderPlugins;
 use lance_file::reader::{
     CachedFileMetadata, FileMetadataIndex, ProjectedFileReader, ReadEstimate,
@@ -286,7 +286,7 @@ impl FileFragment {
         let physical_schema = v2::legacy_blob_read_schema(&state.schema_per_file, &legacy_blobs);
         let reader_projection = file_versions::reader_projection_from_field_ids(
             file_version,
-            &physical_schema,
+            physical_schema.as_ref(),
             state.field_id_to_column_idx.as_ref(),
         )?;
         Ok(PhysicalProjection {
@@ -401,104 +401,132 @@ impl FileFragment {
             None
         };
         let file_version = data_file.file_version()?;
-        let (legacy_blobs, reader_projection, blob_file_metadata) = match &open_state.physical {
-            Some(physical) => (
-                physical.legacy_blobs.clone(),
-                physical.reader_projection.clone(),
-                None,
-            ),
-            None => {
-                // Blob projections always open the reader with the full footer. A 2.2
-                // file reads it first, to see which of its blob columns keep the legacy
-                // layout.
-                let file_metadata = self.get_file_metadata(&full_metadata_scheduler).await?;
-                let legacy_blobs = v2::legacy_blob_fields(
-                    &schema_per_file,
-                    &field_id_to_column_idx,
-                    &file_metadata.column_infos,
-                );
-                let physical = Self::physical_projection(file_version, &open_state, legacy_blobs)?;
-                (
-                    physical.legacy_blobs,
-                    physical.reader_projection,
-                    Some(file_metadata),
-                )
-            }
+        let mut physical = match &open_state.physical {
+            Some(physical) => physical.clone(),
+            // Both Blob layouts use the same physical indices. Resolve the shape
+            // from the relevant columns' page metadata after choosing how to load it.
+            None => Self::physical_projection(file_version, &open_state, HashSet::new())?,
         };
-        // Narrow lazy projections on V2.1+ try indexed metadata first;
-        // unsupported or insufficiently selective cases fall back to full metadata.
-        let prefer_indexed = metadata_mode == MetadataMode::LazyAllowed
-            && reader_projection.column_indices.len().saturating_mul(4)
-                < data_file
-                    .column_indices
-                    .iter()
-                    .filter(|column_index| **column_index >= 0)
-                    .count();
-        let physical_rows = self.metadata.physical_rows;
+        let live_columns = data_file
+            .column_indices
+            .iter()
+            .filter(|column_index| **column_index >= 0)
+            .count();
+        let metadata_index = if metadata_mode == MetadataMode::LazyAllowed
+            && file_versions::supports_indexed_metadata(file_version)
+            && physical
+                .reader_projection
+                .prefers_indexed_metadata(live_columns)
+        {
+            // The manifest schema can reflect promotion, renames or tombstones.
+            // Only the stored schema can establish opaque column layouts and slots.
+            let known_schema = self
+                .metadata
+                .physical_rows
+                .filter(|_| !physical.reader_projection.has_opaque_fields())
+                .map(|num_rows| {
+                    let open_state = &open_state;
+                    move || {
+                        let file_schema = open_state
+                            .data_file_schema
+                            .get_or_init(|| Arc::new(data_file.schema(self.table.schema())));
+                        (file_schema.clone(), num_rows as u64)
+                    }
+                });
+            let index = self
+                .get_file_metadata_index_with(&file_scheduler, known_schema)
+                .await?;
+            physical
+                .reader_projection
+                .prefers_indexed_metadata(index.num_columns() as usize)
+                .then_some(index)
+        } else {
+            None
+        };
 
         let encodings_io = Arc::new(
             LanceEncodingsIo::new(file_scheduler.clone())
                 .with_read_chunk_size(file_reader_options.read_chunk_size),
         );
-        let reader = file_versions::open_projected_reader(
-            file_version,
-            &reader_projection,
-            prefer_indexed,
-            || async {
-                let metadata_index = self
-                    .get_file_metadata_index_with(&file_scheduler, || {
-                        physical_rows.map(|num_rows| {
-                            let file_schema = open_state
-                                .data_file_schema
-                                .get_or_init(|| Arc::new(data_file.schema(self.table.schema())));
-                            (file_schema.clone(), num_rows as u64)
-                        })
+        let mut full_metadata = None;
+        if open_state.physical.is_none() {
+            let legacy_blobs = match &metadata_index {
+                Some(index) => {
+                    let columns = index
+                        .read_column_infos(
+                            encodings_io.as_ref(),
+                            &path,
+                            &metadata_cache,
+                            &physical.reader_projection.column_indices,
+                        )
+                        .await?;
+                    let columns_by_index: HashMap<_, _> = columns
+                        .iter()
+                        .map(|column| (column.index, column.as_ref()))
+                        .collect();
+                    v2::legacy_blob_fields(&schema_per_file, &field_id_to_column_idx, |index| {
+                        columns_by_index.get(&index).copied()
                     })
-                    .await?;
-                if (reader_projection.column_indices.len() as u32).saturating_mul(4)
-                    >= metadata_index.num_columns()
-                {
-                    return Ok(None);
                 }
-                Ok(Some(
-                    ProjectedFileReader::try_open_with_metadata_index(
-                        encodings_io.clone(),
-                        path.clone(),
-                        Some(reader_projection.clone()),
-                        Arc::<DecoderPlugins>::default(),
-                        metadata_index,
-                        &metadata_cache,
-                        file_reader_options.clone(),
-                    )
-                    .await?,
-                ))
-            },
-            || async {
-                let file_metadata = match blob_file_metadata {
-                    Some(file_metadata) => file_metadata,
+                None => {
+                    let metadata = full_metadata
+                        .insert(self.get_file_metadata(&full_metadata_scheduler).await?);
+                    v2::legacy_blob_fields(&schema_per_file, &field_id_to_column_idx, |index| {
+                        metadata.column_infos.get(index as usize).map(Arc::as_ref)
+                    })
+                }
+            };
+            if !legacy_blobs.is_empty() {
+                physical = Self::physical_projection(file_version, &open_state, legacy_blobs)?;
+            }
+        }
+
+        let indexed_reader = if let Some(index) = metadata_index {
+            match ProjectedFileReader::try_open_with_metadata_index(
+                encodings_io.clone(),
+                path.clone(),
+                Some(physical.reader_projection.clone()),
+                Arc::<DecoderPlugins>::default(),
+                index,
+                &metadata_cache,
+                file_reader_options.clone(),
+            )
+            .await
+            {
+                Ok(reader) => Some(reader),
+                // Older packing flags may not describe the actual file layout.
+                // The full reader can still use the manifest's column mapping.
+                Err(Error::NotSupported { .. }) => None,
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+        let reader = match indexed_reader {
+            Some(reader) => reader,
+            None => {
+                let file_metadata = match full_metadata {
+                    Some(metadata) => metadata,
                     None => self.get_file_metadata(&full_metadata_scheduler).await?,
                 };
-                // The adapter reads with an explicit projection, so a whole-file base
-                // projection would only be built and dropped.
                 ProjectedFileReader::try_open_with_file_metadata(
-                    encodings_io.clone(),
-                    path.clone(),
-                    Some(reader_projection.clone()),
+                    encodings_io,
+                    path,
+                    Some(physical.reader_projection),
                     Arc::<DecoderPlugins>::default(),
                     file_metadata,
                     &metadata_cache,
-                    file_reader_options.clone(),
+                    file_reader_options,
                 )
-                .await
-            },
-        )
-        .await?;
+                .await?
+            }
+        };
         Ok(Some(Box::new(v2::Reader::new(
             Arc::new(reader),
             schema_per_file,
             field_id_to_column_idx,
             stats_field_slots,
-            legacy_blobs,
+            physical.legacy_blobs,
             reader_priority,
             file_scheduler,
         ))))
@@ -649,7 +677,7 @@ impl FileFragment {
         file_scheduler: &FileScheduler,
         known_schema: Option<(Arc<Schema>, u64)>,
     ) -> Result<Arc<FileMetadataIndex>> {
-        self.get_file_metadata_index_with(file_scheduler, || known_schema)
+        self.get_file_metadata_index_with(file_scheduler, known_schema.map(|schema| move || schema))
             .await
     }
 
@@ -657,14 +685,18 @@ impl FileFragment {
     async fn get_file_metadata_index_with(
         &self,
         file_scheduler: &FileScheduler,
-        known_schema: impl FnOnce() -> Option<(Arc<Schema>, u64)> + Send,
+        known_schema: Option<impl FnOnce() -> (Arc<Schema>, u64) + Send>,
     ) -> Result<Arc<FileMetadataIndex>> {
         let path = file_scheduler.reader().path();
         let cache = self.table.state.metadata_cache.file_metadata_cache(path);
+        let key = FileMetadataIndexCacheKey {
+            has_known_schema: known_schema.is_some(),
+        };
 
         let metadata_index = cache
-            .get_or_insert_with_key(FileMetadataIndexCacheKey, || async {
-                let metadata_index = if let Some((file_schema, num_rows)) = known_schema() {
+            .get_or_insert_with_key(key, || async {
+                let metadata_index = if let Some(known_schema) = known_schema {
+                    let (file_schema, num_rows) = known_schema();
                     lance_file::reader::FileReader::read_metadata_index_with_schema(
                         file_scheduler,
                         file_schema,
@@ -956,13 +988,19 @@ impl CacheKey for FileMetadataCacheKey {
 }
 
 #[derive(Debug, Clone)]
-struct FileMetadataIndexCacheKey;
+struct FileMetadataIndexCacheKey {
+    has_known_schema: bool,
+}
 
 impl CacheKey for FileMetadataIndexCacheKey {
     type ValueType = FileMetadataIndex;
 
     fn key(&self) -> std::borrow::Cow<'_, str> {
-        "metadata_index".into()
+        if self.has_known_schema {
+            "metadata_index/manifest_schema".into()
+        } else {
+            "metadata_index/stored_schema".into()
+        }
     }
 
     fn type_name() -> &'static str {
@@ -970,10 +1008,12 @@ impl CacheKey for FileMetadataIndexCacheKey {
     }
 
     fn schema() -> CacheKeySchema {
-        CacheKeySchema::new("lance.dataset.fragment-file-metadata-index-key", 1)
+        CacheKeySchema::new("lance.dataset.fragment-file-metadata-index-key", 2)
     }
 
-    fn write_key(&self, _builder: &mut KeyBuilder) {}
+    fn write_key(&self, builder: &mut KeyBuilder) {
+        builder.write_bool(self.has_known_schema);
+    }
 }
 
 #[cfg(test)]

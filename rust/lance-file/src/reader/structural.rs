@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use lance_core::{
     Error, Result,
     cache::LanceCache,
-    datatypes::{Field, Schema},
+    datatypes::{BLOB_DESC_TYPE, Field, Schema},
 };
 use lance_encoding::{
     EncodingsIo,
@@ -309,6 +309,96 @@ pub fn data_file_columns(schema: &Schema) -> (Vec<i32>, Vec<i32>) {
     (field_ids, column_indices)
 }
 
+fn is_partial_blob_descriptor(field: &Field) -> bool {
+    field.is_packed_struct() && field.is_blob() && !field.is_blob_v2()
+}
+
+fn blob_descriptor_child_matches(child: &Field, stored: &Field) -> bool {
+    stored
+        .child(&child.name)
+        .is_some_and(|source| source.data_type() == child.data_type())
+}
+
+fn matches_stored_opaque_field(projected: &Field, stored: &Field) -> bool {
+    if projected.is_blob() {
+        if !stored.is_blob() {
+            return false;
+        }
+        if stored.is_blob_v2() {
+            if !(stored.is_packed_struct()
+                && projected.is_packed_struct()
+                && projected.logical_type == stored.logical_type)
+            {
+                return false;
+            }
+            return if is_partial_blob_descriptor(projected) {
+                projected
+                    .children
+                    .iter()
+                    .all(|child| blob_descriptor_child_matches(child, stored))
+            } else {
+                projected.data_type() == stored.data_type()
+            };
+        }
+        let projected_type = projected.data_type();
+        return stored.data_type() == DataType::LargeBinary
+            && !projected.is_packed_struct()
+            && (projected_type == DataType::LargeBinary || projected_type == *BLOB_DESC_TYPE);
+    }
+
+    // Packed children decode by position. Names and types within the struct
+    // must establish the full stored order, including for equal-width children.
+    stored.is_packed_struct()
+        && !stored.is_blob()
+        && stored.logical_type.is_struct()
+        && projected.data_type() == stored.data_type()
+}
+
+fn validate_indexed_opaque_fields(
+    projection: &ReaderProjection,
+    metadata_index: &FileMetadataIndex,
+) -> Result<()> {
+    if !projection.has_opaque_fields() {
+        return Ok(());
+    }
+    if !metadata_index.has_stored_schema {
+        return Err(Error::not_supported(
+            "lazy column metadata for blob and packed-struct fields requires the stored file schema",
+        ));
+    }
+
+    let mut stored_fields = Vec::with_capacity(metadata_index.num_columns as usize);
+    visit_physical_fields(&metadata_index.file_schema.fields, &mut |field| {
+        stored_fields.push(field);
+    });
+    if stored_fields.len() != metadata_index.num_columns as usize {
+        // Older writers could persist a packed flag while storing separate
+        // children. When the stored schema cannot resolve the physical slots,
+        // the dataset reader can still use its manifest map with full metadata.
+        return Err(Error::not_supported(format!(
+            "stored schema describes {} physical columns but the metadata index has {}",
+            stored_fields.len(),
+            metadata_index.num_columns
+        )));
+    }
+
+    let mut projected_fields = Vec::with_capacity(projection.column_indices.len());
+    visit_physical_fields(&projection.schema.fields, &mut |field| {
+        projected_fields.push(field);
+    });
+    for (field, &index) in projected_fields.into_iter().zip(&projection.column_indices) {
+        if (field.is_blob() || field.is_packed_struct())
+            && !matches_stored_opaque_field(field, stored_fields[index as usize])
+        {
+            return Err(Error::not_supported(format!(
+                "projected opaque field '{}' does not match the stored layout of physical column {index}",
+                field.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl ReaderProjection {
     /// A packed Blob descriptor occupies one physical column. Its decoder consumes
     /// children in physical order, even when only a subset is requested by name.
@@ -317,10 +407,11 @@ impl ReaderProjection {
         &mut self,
         file_schema: &Schema,
     ) -> Result<Option<Arc<arrow_schema::Schema>>> {
-        fn is_partial_descriptor(field: &Field) -> bool {
-            field.is_packed_struct() && field.is_blob() && !field.is_blob_v2()
-        }
-        if !self.schema.fields_pre_order().any(is_partial_descriptor) {
+        if !self
+            .schema
+            .fields_pre_order()
+            .any(is_partial_blob_descriptor)
+        {
             return Ok(None);
         }
 
@@ -343,7 +434,7 @@ impl ReaderProjection {
                         field.name
                     ))
                 })?;
-                if is_partial_descriptor(field) {
+                if is_partial_blob_descriptor(field) {
                     let stored = stored_fields
                         .get(*index as usize)
                         .filter(|f| f.is_blob_v2() && f.is_packed_struct())
@@ -354,10 +445,7 @@ impl ReaderProjection {
                             ))
                         })?;
                     for child in &field.children {
-                        if !stored
-                            .child(&child.name)
-                            .is_some_and(|source| source.data_type() == child.data_type())
-                        {
+                        if !blob_descriptor_child_matches(child, stored) {
                             return Err(Error::invalid_input(format!(
                                 "Unknown or incompatible Blob descriptor child '{}' in physical column {index}",
                                 child.name
@@ -580,14 +668,17 @@ impl ReadProjection for StructuralReadProjection {
         metadata_index: &FileMetadataIndex,
     ) -> Result<()> {
         FileMetadataProvider::validate_indexed_projection_structure(projection, metadata_index)?;
-        if FileMetadataProvider::projection_matches_indexed_metadata(projection) {
-            Ok(())
-        } else {
-            Err(FileMetadataProvider::indexed_projection_error(
+        if !FileMetadataProvider::projection_matches_indexed_metadata(projection) {
+            return Err(FileMetadataProvider::indexed_projection_error(
                 projection,
                 metadata_index,
-            ))
+            ));
         }
+        validate_indexed_opaque_fields(projection, metadata_index)
+    }
+
+    fn indexed_column_decoder(&self) -> Option<DecodeColumn> {
+        Some(self.decode_column)
     }
 
     fn read_length(&self, prepared: &PreparedProjection) -> Result<u64> {
@@ -606,6 +697,7 @@ impl ReadProjection for StructuralReadProjection {
                 FileReader::validate_projection(projection, metadata)?;
                 if projection.column_indices.len() < metadata.column_infos.len()
                     && FileMetadataProvider::projection_matches_indexed_metadata(projection)
+                    && !projection.has_opaque_fields()
                 {
                     let column_infos = projection
                         .column_indices
@@ -630,7 +722,7 @@ impl ReadProjection for StructuralReadProjection {
                 self.validate_indexed(projection, metadata_index)?;
                 let column_infos = FileMetadataProvider::load_indexed_column_infos(
                     metadata_index,
-                    io,
+                    io.as_ref(),
                     cache,
                     &projection.column_indices,
                     self.decode_column,

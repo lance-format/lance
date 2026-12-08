@@ -15,7 +15,7 @@ use crate::{
     dataset::{
         CommitBuilder, ExternalBlobMode, WriteMode, WriteParams,
         builder::DatasetBuilder,
-        fragment::FileFragment,
+        fragment::{FileFragment, FragReadConfig},
         transaction::{DataReplacementGroup, Operation, Transaction},
     },
 };
@@ -30,6 +30,7 @@ use arrow_array::{
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field, Schema};
+use byteorder::{ByteOrder, LittleEndian};
 use bytes::Bytes;
 use chrono::Utc;
 use futures::TryStreamExt;
@@ -49,7 +50,7 @@ use lance_core::{
 use lance_datagen::{BatchCount, RowCount, array};
 use lance_encoding::decoder::{DecoderPlugins, FilterExpression};
 use lance_file::{
-    reader::{FileReader, FileReaderOptions},
+    reader::{FOOTER_LEN, FileReader, FileReaderOptions},
     version::{ConcreteFileVersion, LanceFileVersion},
     versions,
     writer::FileWriterOptions,
@@ -2262,27 +2263,61 @@ async fn test_released_legacy_blob_fragment_reads_after_promotion() {
     );
 }
 
+fn prepend_int_columns(batch: RecordBatch, count: usize) -> RecordBatch {
+    let schema = batch.schema();
+    let fields = (0..count)
+        .map(|index| {
+            Arc::new(Field::new(
+                format!("padding_{index}"),
+                DataType::Int32,
+                false,
+            ))
+        })
+        .chain(schema.fields().iter().cloned())
+        .collect::<Vec<_>>();
+    let values = Arc::new(Int32Array::from(vec![42; batch.num_rows()])) as ArrayRef;
+    let mut columns = vec![values; count];
+    columns.extend_from_slice(batch.columns());
+    RecordBatch::try_new(
+        Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())),
+        columns,
+    )
+    .unwrap()
+}
+
 #[tokio::test]
 async fn test_read_legacy_and_v2_blob_layouts_from_one_file() {
-    // A 2.2 data file can keep a legacy blob column next to a Blob v2 column. Only the
-    // legacy column is read in the legacy layout.
+    // A 2.2 data file can keep a legacy blob next to a Blob v2 column. The
+    // table has promoted both, including the legacy blob under a struct.
+    const NUM_PADDING_COLUMNS: usize = 48;
     let test_dir = TempStrDir::default();
     let blob_meta = HashMap::from([(BLOB_META_KEY.to_string(), "true".to_string())]);
     let legacy_field = Field::new("legacy", DataType::LargeBinary, true).with_metadata(blob_meta);
+    let info_fields = arrow_schema::Fields::from(vec![legacy_field]);
+    let info_field = Field::new("info", DataType::Struct(info_fields.clone()), false);
+    let info = |values: LargeBinaryArray| -> ArrayRef {
+        Arc::new(StructArray::new(
+            info_fields.clone(),
+            vec![Arc::new(values)],
+            None,
+        ))
+    };
     let schema = Arc::new(Schema::new(vec![
-        legacy_field.clone(),
+        info_field.clone(),
         blob_field("blob", true),
     ]));
     let mut blobs = BlobArrayBuilder::new(1);
     blobs.push_null().unwrap();
     let batch = RecordBatch::try_new(
-        schema.clone(),
+        schema,
         vec![
-            Arc::new(LargeBinaryArray::from(vec![None::<&[u8]>])),
+            info(LargeBinaryArray::from(vec![None::<&[u8]>])),
             blobs.finish().unwrap(),
         ],
     )
     .unwrap();
+    let batch = prepend_int_columns(batch, NUM_PADDING_COLUMNS);
+    let schema = batch.schema();
     let dataset = Dataset::write(
         RecordBatchIterator::new([Ok(batch)], schema),
         &test_dir,
@@ -2293,20 +2328,21 @@ async fn test_read_legacy_and_v2_blob_layouts_from_one_file() {
     )
     .await
     .unwrap();
-    assert!(dataset.schema().field("legacy").unwrap().is_blob_v2());
+    assert!(dataset.schema().field("info.legacy").unwrap().is_blob_v2());
 
     let mut prepared = BlobDescriptorArrayBuilder::new("blob");
     prepared.push_inline(b"v2 bytes".as_slice()).unwrap();
     let (prepared_field, prepared_array) = prepared.finish().unwrap().into_parts();
-    let file_schema = Arc::new(Schema::new(vec![legacy_field, prepared_field]));
+    let file_schema = Arc::new(Schema::new(vec![info_field, prepared_field]));
     let batch = RecordBatch::try_new(
-        file_schema.clone(),
+        file_schema,
         vec![
-            Arc::new(LargeBinaryArray::from(vec![b"legacy bytes".as_slice()])),
+            info(LargeBinaryArray::from(vec![b"legacy bytes".as_slice()])),
             prepared_array,
         ],
     )
     .unwrap();
+    let batch = prepend_int_columns(batch, NUM_PADDING_COLUMNS);
     let data_file_name = format!("{}.lance", Uuid::new_v4());
     let object_writer = dataset
         .table_state
@@ -2316,7 +2352,7 @@ async fn test_read_legacy_and_v2_blob_layouts_from_one_file() {
         .unwrap();
     let mut file_writer = lance_file::versions::v2_2::create_writer(
         object_writer,
-        crate::datatypes::Schema::try_from(file_schema.as_ref()).unwrap(),
+        crate::datatypes::Schema::try_from(batch.schema().as_ref()).unwrap(),
         FileWriterOptions::default(),
     )
     .unwrap();
@@ -2334,20 +2370,111 @@ async fn test_read_legacy_and_v2_blob_layouts_from_one_file() {
         },
         None,
     );
-    let dataset = CommitBuilder::new(Arc::new(dataset))
+    let mut dataset = CommitBuilder::new(Arc::new(dataset))
         .execute(replacement)
         .await
         .unwrap();
+    dataset.drop_columns(&["padding_1"]).await.unwrap();
+
+    // Keep the optimistic tail inside the offsets table so every selected
+    // ColumnMetadata is fetched explicitly. Read the expected ranges from disk.
+    let dataset = DatasetBuilder::from_uri(&test_dir)
+        .with_block_size(256)
+        .load()
+        .await
+        .unwrap();
+    let data_file_path = dataset.data_dir().join(data_file_name.as_str());
+    let file_bytes = std::fs::read(
+        std::path::Path::new(test_dir.as_ref())
+            .join("data")
+            .join(&data_file_name),
+    )
+    .unwrap();
+    let footer = &file_bytes[file_bytes.len() - FOOTER_LEN..];
+    let metadata_start = LittleEndian::read_u64(footer);
+    let offsets_start = LittleEndian::read_u64(&footer[8..]);
+    let metadata_range = |column_index: usize| {
+        let offset = offsets_start as usize + column_index * 16;
+        let start = LittleEndian::read_u64(&file_bytes[offset..]);
+        let length = LittleEndian::read_u64(&file_bytes[offset + 8..]);
+        start..start + length
+    };
+    let metadata_reads = || {
+        dataset
+            .table_state
+            .object_store
+            .io_stats_incremental()
+            .requests
+            .into_iter()
+            .filter(|request| request.path == data_file_path)
+            .filter_map(|request| request.range)
+            .filter(|range| range.start < offsets_start && range.end > metadata_start)
+            .collect::<Vec<_>>()
+    };
+
+    // Populate the same session's manifest-schema index before an opaque
+    // projection needs the stored schema, including the dropped column's slot.
+    let scalar = dataset
+        .scan()
+        .project(&["padding_0"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(scalar["padding_0"].as_primitive::<Int32Type>().value(0), 42);
+    assert_eq!(metadata_reads(), [metadata_range(0)]);
+
+    let handles = dataset
+        .take_blobs_by_indices(&[0], "info.legacy")
+        .await
+        .unwrap();
+    assert_eq!(metadata_reads(), [metadata_range(NUM_PADDING_COLUMNS)]);
+    assert_eq!(
+        handles[0].as_ref().unwrap().read().await.unwrap().as_ref(),
+        b"legacy bytes"
+    );
+
+    let mut projection = dataset.schema().project(&["blob"]).unwrap();
+    projection.fields[0].unload();
+    let fragment = dataset.get_fragment(0).unwrap();
+    let _reader = fragment
+        .open(&projection, FragReadConfig::default())
+        .await
+        .unwrap();
+    assert_eq!(metadata_reads(), [metadata_range(NUM_PADDING_COLUMNS + 1)]);
+
+    let handles = dataset.take_blobs_by_indices(&[0], "blob").await.unwrap();
+    assert!(
+        metadata_reads().is_empty(),
+        "classification and decoding must share column metadata"
+    );
+    assert_eq!(
+        handles[0].as_ref().unwrap().read().await.unwrap().as_ref(),
+        b"v2 bytes"
+    );
+
+    let descriptors = dataset
+        .scan()
+        .project(&["padding_0", "blob"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        descriptors["padding_0"]
+            .as_primitive::<Int32Type>()
+            .value(0),
+        42
+    );
+    assert_eq!(descriptor_sizes(descriptors["blob"].as_struct()), [Some(8)]);
+    assert!(metadata_reads().is_empty());
 
     let mut scanner = dataset.scan();
     scanner.blob_handling(BlobHandling::AllBinary);
     let batch = scanner.try_into_batch().await.unwrap();
-    for (column, bytes) in [
-        ("legacy", b"legacy bytes".as_slice()),
-        ("blob", b"v2 bytes".as_slice()),
-    ] {
-        assert_eq!(batch[column].as_binary::<i64>().value(0), bytes);
-    }
+    let legacy = batch["info"].as_struct().column_by_name("legacy").unwrap();
+    assert_eq!(legacy.as_binary::<i64>().value(0), b"legacy bytes");
+    assert_eq!(batch["blob"].as_binary::<i64>().value(0), b"v2 bytes");
 }
 
 #[tokio::test]
@@ -2865,8 +2992,11 @@ async fn test_write_and_scan_struct_nested_list_blob_v2(
         DataType::Struct(info_fields.into()),
         true,
     )]));
-    let batch = RecordBatch::try_new(schema.clone(), vec![info_array]).unwrap();
-    let reader = RecordBatchIterator::new(vec![batch].into_iter().map(Ok), schema);
+    let batch = RecordBatch::try_new(schema, vec![info_array]).unwrap();
+    // Keep the two selected leaves under `info` below the indexed metadata threshold.
+    let batch = prepend_int_columns(batch, 8);
+    let schema = batch.schema();
+    let reader = RecordBatchIterator::new([Ok(batch)], schema);
 
     let dataset = Arc::new(
         Dataset::write(

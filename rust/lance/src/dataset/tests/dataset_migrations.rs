@@ -838,6 +838,7 @@ async fn test_v10_0_0_dictionary_merged_past_key_type() {
 #[case::scan(None)]
 #[case::narrow(Some(vec!["s.b"]))]
 #[case::reorder(Some(vec!["s.b", "s.a"]))]
+#[case::true_packed(Some(vec!["canonical.b"]))]
 #[case::project(Some(vec!["s.b", "alias.b", "nested.s.b", "canonical.b", "items", "id"]))]
 #[tokio::test]
 async fn test_v11_0_0_packed_struct_metadata(
