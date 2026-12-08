@@ -77,8 +77,8 @@ impl<'a> TransactionRebase<'a> {
                 self.check_update_mem_wal_state_txn(other_transaction, other_version)
             }
             // Clone has no checker of its own, so the cross-form rule has to be
-            // stated here: it is compatible with every named operation, but a
-            // concurrent action set still fails closed like everywhere else.
+            // stated here: it is compatible with every named operation, and an
+            // action set, checked alone, conflicts (see check_action_txn).
             Operation::Clone { .. } => {
                 if matches!(
                     &other_transaction.operation,
@@ -207,7 +207,7 @@ impl<'a> TransactionRebase<'a> {
     ) -> Result<()> {
         if let Operation::Delete { .. } = &self.transaction.operation {
             match &other_transaction.operation {
-                // A mixed named/action pair fails closed; see check_action_txn.
+                // Checked alone, a mixed named/action pair fails closed; see check_action_txn.
                 Operation::CompositeOperation(_) => {
                     self.check_action_txn(other_transaction, other_version)
                 }
@@ -434,7 +434,7 @@ impl<'a> TransactionRebase<'a> {
             }
 
             match &other_transaction.operation {
-                // A mixed named/action pair fails closed; see check_action_txn.
+                // Checked alone, a mixed named/action pair fails closed; see check_action_txn.
                 Operation::CompositeOperation(_) => {
                     self.check_action_txn(other_transaction, other_version)
                 }
@@ -639,7 +639,7 @@ impl<'a> TransactionRebase<'a> {
         other_version: u64,
     ) -> Result<()> {
         match &other_transaction.operation {
-            // A mixed named/action pair fails closed; see check_action_txn.
+            // Checked alone, a mixed named/action pair fails closed; see check_action_txn.
             Operation::CompositeOperation(_) => {
                 self.check_action_txn(other_transaction, other_version)
             }
@@ -699,7 +699,7 @@ impl<'a> TransactionRebase<'a> {
             return Err(wrong_operation_err(&self.transaction.operation));
         };
         match &other_transaction.operation {
-            // A mixed named/action pair fails closed; see check_action_txn.
+            // Checked alone, a mixed named/action pair fails closed; see check_action_txn.
             Operation::CompositeOperation(_) => {
                 self.check_action_txn(other_transaction, other_version)
             }
@@ -751,7 +751,7 @@ impl<'a> TransactionRebase<'a> {
     ) -> Result<()> {
         if let Operation::DataReplacement { replacements, .. } = &self.transaction.operation {
             match &other_transaction.operation {
-                // A mixed named/action pair fails closed; see check_action_txn.
+                // Checked alone, a mixed named/action pair fails closed; see check_action_txn.
                 Operation::CompositeOperation(_) => {
                     self.check_action_txn(other_transaction, other_version)
                 }
@@ -944,7 +944,7 @@ impl<'a> TransactionRebase<'a> {
         other_version: u64,
     ) -> Result<()> {
         match &other_transaction.operation {
-            // A mixed named/action pair fails closed; see check_action_txn.
+            // Checked alone, a mixed named/action pair fails closed; see check_action_txn.
             Operation::CompositeOperation(_) => {
                 self.check_action_txn(other_transaction, other_version)
             }
@@ -1071,7 +1071,7 @@ impl<'a> TransactionRebase<'a> {
         other_version: u64,
     ) -> Result<()> {
         match &other_transaction.operation {
-            // A mixed named/action pair fails closed; see check_action_txn.
+            // Checked alone, a mixed named/action pair fails closed; see check_action_txn.
             Operation::CompositeOperation(_) => {
                 self.check_action_txn(other_transaction, other_version)
             }
@@ -1116,7 +1116,7 @@ impl<'a> TransactionRebase<'a> {
         other_version: u64,
     ) -> Result<()> {
         match &other_transaction.operation {
-            // A mixed named/action pair fails closed; see check_action_txn.
+            // Checked alone, a mixed named/action pair fails closed; see check_action_txn.
             Operation::CompositeOperation(_) => {
                 self.check_action_txn(other_transaction, other_version)
             }
@@ -1151,7 +1151,7 @@ impl<'a> TransactionRebase<'a> {
         other_version: u64,
     ) -> Result<()> {
         match &other_transaction.operation {
-            // A mixed named/action pair fails closed; see check_action_txn.
+            // Checked alone, a mixed named/action pair fails closed; see check_action_txn.
             Operation::CompositeOperation(_) => {
                 self.check_action_txn(other_transaction, other_version)
             }
@@ -1185,7 +1185,7 @@ impl<'a> TransactionRebase<'a> {
         other_version: u64,
     ) -> Result<()> {
         match &other_transaction.operation {
-            // A mixed named/action pair fails closed; see check_action_txn.
+            // Checked alone, a mixed named/action pair fails closed; see check_action_txn.
             Operation::CompositeOperation(_) => {
                 self.check_action_txn(other_transaction, other_version)
             }
@@ -1229,7 +1229,7 @@ impl<'a> TransactionRebase<'a> {
         } = &self.transaction.operation
         {
             match &other_transaction.operation {
-                // A mixed named/action pair fails closed; see check_action_txn.
+                // Checked alone, a mixed named/action pair fails closed; see check_action_txn.
                 Operation::CompositeOperation(_) => {
                     self.check_action_txn(other_transaction, other_version)
                 }
@@ -1300,7 +1300,7 @@ impl<'a> TransactionRebase<'a> {
         } = &self.transaction.operation
         {
             match &other_transaction.operation {
-                // A mixed named/action pair fails closed; see check_action_txn.
+                // Checked alone, a mixed named/action pair fails closed; see check_action_txn.
                 Operation::CompositeOperation(_) => {
                     self.check_action_txn(other_transaction, other_version)
                 }
@@ -1406,7 +1406,7 @@ impl<'a> TransactionRebase<'a> {
                     }
                     Ok(())
                 }
-                // A mixed named/action pair fails closed; see check_action_txn.
+                // Checked alone, a mixed named/action pair fails closed; see check_action_txn.
                 Operation::CompositeOperation(_) => {
                     self.check_action_txn(other_transaction, other_version)
                 }
