@@ -335,6 +335,14 @@
   }
 
   var companyLogo = null;   // set by render() just before it draws
+  // One size for company logos on every card: PMC fronts draw it beside the
+  // Lance logo, maintainer fronts in the Guild row. Very wide ones are capped.
+  var COMPANY_LOGO_H = 36, COMPANY_LOGO_MAX_W = 310;
+  function companyLogoSize(img, maxW) {
+    var lh = COMPANY_LOGO_H, lw = lh * img.width / img.height;
+    if (lw > maxW) { lw = maxW; lh = lw * img.height / img.width; }
+    return [lw, lh];
+  }
   var GITHUB_MARK = new Path2D("M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.4 7.4 0 0 1 2-.27c.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z");
   function front(ctx, card, img, art) {
     base(ctx, card);
@@ -380,8 +388,7 @@
       ctx.fillStyle = "rgba(255,255,255,0.45)";
       ctx.fillText("×", X + bw + 16, 106);
       // same height as the Lance logo, centred on it
-      var lh = LOGO_H * 1.14, lw = lh * companyLogo.width / companyLogo.height;
-      if (lw > 260) { lw = 260; lh = lw * companyLogo.height / companyLogo.width; }
+      var sz = companyLogoSize(companyLogo, COMPANY_LOGO_MAX_W), lw = sz[0], lh = sz[1];
       var mid = 112 - LOGO_H * 0.84 + LOGO_H * 0.5;
       ctx.drawImage(companyLogo, X + bw + 46, mid - lh / 2, lw, lh);
     }
@@ -629,12 +636,8 @@
       ctx.font = "400 15px " + F_MONO;
       ctx.fillStyle = "#A1A1AA";
       spaced(ctx, it[0], xx, yy, 2.2);
-      if (it[4]) {   // a logo in place of the text, sized to sit like a line of it
-        // Equal area, not equal height: at one height a wide wordmark looks far
-        // heavier than a compact or stacked logo. Clamped so none gets tall.
-        var ratio = it[4].width / it[4].height;
-        var lh = Math.min(40, Math.max(18, Math.sqrt(3600 / ratio))), lw = lh * ratio;
-        if (lw > room - 20) { lw = room - 20; lh = lw / ratio; }
+      if (it[4]) {   // a logo in place of the text
+        var sz = companyLogoSize(it[4], Math.min(COMPANY_LOGO_MAX_W, room - 20)), lw = sz[0], lh = sz[1];
         ctx.drawImage(it[4], xx, yy + 14, lw, lh);
         return;
       }
