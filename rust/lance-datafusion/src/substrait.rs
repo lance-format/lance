@@ -2338,6 +2338,28 @@ mod tests {
         assert_eq!(answers(&reoptimized), answers(&expr), "{reoptimized}");
     }
 
+    #[tokio::test]
+    async fn test_substrait_round_trip_registered_filter_function() {
+        let udf = Arc::new(datafusion::logical_expr::create_udf(
+            "test_substrait_registered_udf",
+            vec![DataType::Utf8],
+            DataType::Utf8,
+            datafusion::logical_expr::Volatility::Immutable,
+            Arc::new(|args: &[datafusion::logical_expr::ColumnarValue]| Ok(args[0].clone())),
+        ));
+        crate::udf::register_filter_function(udf).unwrap();
+
+        let ctx = crate::exec::get_session_context(&crate::exec::LanceExecutionOptions::default());
+        let state = ctx.state();
+        let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+        let expr = crate::planner::Planner::new(schema.clone())
+            .parse_expr("test_substrait_registered_udf(s)")
+            .unwrap();
+        let bytes = encode_substrait(expr.clone(), schema.clone(), &state).unwrap();
+        let decoded = parse_substrait(&bytes, schema, &state).await.unwrap();
+        assert_eq!(decoded, expr);
+    }
+
     /// Aggregate decoding resolves functions through its own consumer, so it has
     /// to register the internal UDF as well.
     #[tokio::test]
