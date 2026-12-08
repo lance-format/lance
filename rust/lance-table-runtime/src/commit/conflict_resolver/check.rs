@@ -132,13 +132,13 @@ impl<'a> TransactionRebase<'a> {
             }
             return Ok(());
         };
-        let Some(footprints) = committed
-            .iter()
-            .map(|(_, transaction)| self.committed_footprint(transaction))
-            .collect::<Option<Vec<_>>>()
-        else {
-            return Err(self.retryable_conflict_err(last_transaction, *last));
-        };
+        let mut footprints = Vec::with_capacity(committed.len());
+        for (version, transaction) in committed {
+            let Some(footprint) = self.committed_footprint(transaction) else {
+                return Err(self.retryable_conflict_err(transaction, *version));
+            };
+            footprints.push(footprint);
+        }
         self.check_window(footprints, last_transaction, *last)
     }
 
