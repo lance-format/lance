@@ -8236,9 +8236,11 @@ mod tests {
             .unwrap(),
         );
 
+        // Built as struct literals because clippy rejects a literal reversed range.
+        let reversed = std::ops::Range { start: 7, end: 3 };
         for params in [
-            ReadBatchParams::Range(7..3),
-            ReadBatchParams::Ranges(Arc::new([0..2, 7..3])),
+            ReadBatchParams::Range(reversed.clone()),
+            ReadBatchParams::Ranges(Arc::new([0..2, reversed.start as u64..reversed.end as u64])),
         ] {
             let async_error = file_reader
                 .read_stream(params.clone(), 1024, 16, FilterExpression::no_filter())
