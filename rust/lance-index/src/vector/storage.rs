@@ -945,6 +945,7 @@ impl<Q: Quantization> StorageBuilder<Q> {
 
     pub fn build(&self, batches: Vec<RecordBatch>) -> Result<Q::Storage> {
         let mut batch = concat_batches(batches[0].schema_ref(), batches.iter())?;
+        drop(batches);
 
         if batch.column_by_name(self.quantizer.column()).is_none() {
             let vectors = batch
