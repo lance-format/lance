@@ -2400,10 +2400,11 @@ async fn test_prewarm_direct_position_read_fallback_and_error(#[case] mode: Dire
         return;
     }
     let tmpdir = TempObjDir::default();
-    let store = Arc::new(LanceIndexStore::new(
+    let store = Arc::new(LanceIndexStore::with_format_version(
         ObjectStore::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
+        lance_file::version::ConcreteFileVersion::V2_2,
     ));
     let format = InvertedListFormatVersion::V3;
     let mut builder =
@@ -2426,6 +2427,9 @@ async fn test_prewarm_direct_position_read_fallback_and_error(#[case] mode: Dire
         builder.posting_lists.push(posting);
     }
     builder.write(store.as_ref()).await.unwrap();
+    super::query::rewrite_miniblock_position_encoding(&store, 0..1)
+        .await
+        .unwrap();
 
     let inner = store.open_index_file(&posting_file_path(0)).await.unwrap();
     let prepare_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2480,6 +2484,11 @@ async fn test_prewarm_direct_position_read_fallback_and_error(#[case] mode: Dire
         DirectPrepareMode::PassThrough => {
             assert_eq!(outcome.unwrap(), 4);
             assert_eq!(prepare_calls.load(Ordering::Relaxed), 4);
+            assert_eq!(
+                arrow_position_reads.load(Ordering::Relaxed),
+                0,
+                "mini-block V2.2 fixture must prewarm single-token positions via direct reads without Arrow fallback"
+            );
             assert!(cache.get_with_key(&bounds_key).await.is_some());
             for (token_id, expected_rows) in expected.iter().enumerate() {
                 let actual = reader
