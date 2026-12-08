@@ -4,7 +4,6 @@
 mod create_index;
 mod rewrite;
 
-use super::message;
 use super::*;
 use lance_table::transaction::action::{Footprint, Verdict, Window};
 

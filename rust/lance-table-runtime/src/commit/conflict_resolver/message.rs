@@ -52,7 +52,7 @@ pub fn window_conflict_message(
     };
     format!(
         "Commit conflict: {steps} {verb} with {theirs}: {}. Retry the operation.",
-        cause_sentence(&conflict.cause, read_schema, steps.subject())
+        cause_clause(&conflict.cause, read_schema, steps.subject())
     )
 }
 
@@ -83,7 +83,7 @@ pub fn replay_conflict_message(
         Error::Schema { message, .. } => message.clone(),
         other => other.to_string(),
     };
-    let steps = Steps::named(ours, Vec::from_iter(step).as_slice());
+    let steps = Steps::named(ours, step.as_slice());
     let mut listed = commits
         .iter()
         .take(LISTED_COMMITS)
@@ -266,7 +266,7 @@ fn map_name(schema: &Schema, map: &ConfigMap) -> String {
 }
 
 /// What collided, as one clause.
-fn cause_sentence(cause: &ConflictCause, schema: &Schema, subject: Subject) -> String {
+fn cause_clause(cause: &ConflictCause, schema: &Schema, subject: Subject) -> String {
     match cause {
         ConflictCause::Changed(part) => match part {
             Part::FragmentExists(fragment) => format!("fragment {fragment} was removed"),
