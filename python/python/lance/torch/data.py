@@ -352,7 +352,8 @@ class LanceDataset(torch.utils.data.IterableDataset):
         self._to_tensor_fn = to_tensor_fn
         self._hf_converter = None
 
-        self._blob_columns = self._blob_columns()
+        schema = dataset.schema
+        self._blob_columns = self._blob_columns(schema)
         if self._blob_columns:
             self.with_row_id = True
 
@@ -365,9 +366,10 @@ class LanceDataset(torch.utils.data.IterableDataset):
         self.sampler = sampler
 
         # Dataset with huggingface metadata
+        metadata = schema.metadata
         if (
-            dataset.schema.metadata is not None
-            and (hf_meta := dataset.schema.metadata.get(b"huggingface")) is not None
+            metadata is not None
+            and (hf_meta := metadata.get(b"huggingface")) is not None
         ):
             from ..hf import HuggingFaceConverter
 
@@ -417,10 +419,11 @@ class LanceDataset(torch.utils.data.IterableDataset):
 
     @property
     def schema(self) -> pa.Schema:
+        schema = self.dataset.schema
         if not self.columns:
-            return self.dataset.schema
-        fields = [self.dataset.schema.field(col) for col in self.columns]
-        return pa.schema(fields, metadata=self.dataset.schema.metadata)
+            return schema
+        fields = [schema.field(col) for col in self.columns]
+        return pa.schema(fields, metadata=schema.metadata)
 
     def __iter__(self):
         if self.sampler is None:
@@ -514,14 +517,14 @@ class LanceDataset(torch.utils.data.IterableDataset):
             yield batch
             del batch
 
-    def _blob_columns(self) -> List[str]:
+    def _blob_columns(self, schema: pa.Schema) -> List[str]:
         """Returns the projected columns that are Blob (v1 or v2) encoded."""
         cols = self.columns
         if not cols:
-            cols = self.dataset.schema.names
+            cols = schema.names
         blob_cols = []
         for col in cols:
-            field = self.dataset.schema.field(col)
+            field = schema.field(col)
             if _is_blob_column(field):
                 logging.debug("Column %s is a Blob column", col)
                 blob_cols.append(col)
