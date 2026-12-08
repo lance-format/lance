@@ -168,8 +168,10 @@ mattbasta:
   logo: cards/runway.svg
   chibi: cards/mattbasta.jpg
 noahshpak:
+  logo: cards/meta.svg
   chibi: cards/noahshpak.jpg
 nrothgit:
+  logo: cards/meta.svg
   chibi: cards/nrothgit.jpg
 re-n-y:
   chibi: cards/re-n-y.jpg
@@ -179,6 +181,7 @@ timothycarambat:
 tydunn:
   chibi: cards/tydunn.jpg
 walterddr:
+  logo: cards/google-deepmind.svg
   chibi: cards/walterddr.jpg
 wojiaodoubao:
   chibi: cards/wojiaodoubao.jpg
