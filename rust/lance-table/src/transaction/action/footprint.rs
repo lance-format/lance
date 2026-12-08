@@ -361,22 +361,14 @@ pub enum Verdict {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Conflict {
     /// The pending transaction's steps that conflict, by index, lowest first.
-    /// At most [`Conflict::MAX_STEPS`]. Empty when the whole transaction
-    /// conflicts.
+    /// Empty when the whole transaction conflicts.
     pub steps: Vec<usize>,
-    /// How many more steps conflict beyond `steps`.
-    pub more_steps: usize,
     /// What collided. When several things did, the plainest.
     pub cause: ConflictCause,
     /// The index, among the window's committed transactions, of the one that
     /// caused the conflict. `None` unless it is certain: the window holds
     /// only what changed between two manifests, not which commit changed it.
     pub committed: Option<usize>,
-}
-
-impl Conflict {
-    /// How many conflicting steps a conflict names.
-    pub const MAX_STEPS: usize = 3;
 }
 
 /// What collided.

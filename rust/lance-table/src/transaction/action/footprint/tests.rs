@@ -1560,7 +1560,6 @@ fn test_a_conflict_names_the_step_and_a_lone_commit() {
     );
 
     assert_eq!(found.steps, vec![1]);
-    assert_eq!(found.more_steps, 0);
     assert_eq!(
         found.cause,
         ConflictCause::Changed(Part::MapEntry {
@@ -1702,14 +1701,12 @@ fn test_an_opaque_commit_names_itself_when_nothing_else_explains() {
     assert_eq!(found.committed, Some(1));
 }
 
-/// Up to three conflicting steps are named, the lowest first, and the rest
-/// are counted.
+/// Every conflicting step is reported, the lowest first.
 #[test]
 fn test_a_conflict_names_three_steps_and_counts_the_rest() {
     let keys = ["a", "b", "c", "d", "e"];
 
     let found = conflict(&steps_writing(&keys), &[steps_writing(&keys)]);
 
-    assert_eq!(found.steps, vec![0, 1, 2]);
-    assert_eq!(found.more_steps, 2);
+    assert_eq!(found.steps, vec![0, 1, 2, 3, 4]);
 }

@@ -48,7 +48,6 @@ fn action_set(description: &str) -> Transaction {
 fn test_a_window_conflict_names_the_step_the_commit_and_the_field() {
     let conflict = Conflict {
         steps: vec![0],
-        more_steps: 0,
         cause: ConflictCause::Changed(Part::FieldExists(1)),
         committed: Some(1),
     };
@@ -73,7 +72,6 @@ fn test_a_window_conflict_names_the_step_the_commit_and_the_field() {
 fn test_a_window_conflict_names_a_concurrent_step() {
     let conflict = Conflict {
         steps: vec![0],
-        more_steps: 0,
         cause: ConflictCause::Changed(Part::Deletions(12)),
         committed: Some(0),
     };
@@ -99,8 +97,7 @@ fn test_a_window_conflict_names_a_concurrent_step() {
 #[test]
 fn test_a_window_conflict_names_several_steps_and_a_range_of_commits() {
     let conflict = Conflict {
-        steps: vec![0, 1, 3],
-        more_steps: 2,
+        steps: vec![0, 1, 3, 4, 5],
         cause: ConflictCause::Changed(Part::MapEntry {
             map: ConfigMap::Config,
             key: "owner".into(),
@@ -189,7 +186,6 @@ fn test_a_named_operation_counts_the_steps_of_a_concurrent_action_set() {
 fn test_a_whole_operation_conflict_names_no_steps() {
     let conflict = Conflict {
         steps: vec![],
-        more_steps: 0,
         cause: ConflictCause::TableReset,
         committed: Some(0),
     };

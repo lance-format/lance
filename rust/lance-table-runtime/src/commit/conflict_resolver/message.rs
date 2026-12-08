@@ -19,6 +19,10 @@ use lance_table::transaction::{Operation, Transaction};
 /// many more there were.
 const LISTED_COMMITS: usize = 3;
 
+/// How many conflicting steps a message names before saying how many more
+/// there were.
+const NAMED_STEPS: usize = 3;
+
 /// The message for `conflict`, which `ours` met against `committed`, the
 /// transactions committed since it read in version order. Field names come
 /// from `read_schema`, the schema `ours` was written against.
@@ -28,7 +32,7 @@ pub fn window_conflict_message(
     read_schema: &Schema,
     committed: &[(u64, &Transaction)],
 ) -> String {
-    let steps = Steps::named(ours, &conflict.steps, conflict.more_steps);
+    let steps = Steps::named(ours, &conflict.steps);
     let theirs = match conflict.committed.and_then(|index| committed.get(index)) {
         Some((version, transaction)) => {
             format!("{} (version {version})", concurrent(transaction))
@@ -72,7 +76,7 @@ pub fn replay_conflict_message(
     commits: &[(u64, &Transaction)],
     reason: &str,
 ) -> String {
-    let steps = Steps::named(ours, Vec::from_iter(step).as_slice(), 0);
+    let steps = Steps::named(ours, Vec::from_iter(step).as_slice());
     let mut listed = commits
         .iter()
         .take(LISTED_COMMITS)
@@ -103,13 +107,15 @@ struct Steps<'a> {
 }
 
 impl<'a> Steps<'a> {
-    /// `indices` of `operation`'s steps, and `more` besides. With no indices,
-    /// the whole operation, which is named as a whole, not by listing steps.
-    fn named(operation: &'a CompositeOperation, indices: &[usize], more: usize) -> Self {
+    /// `indices` of `operation`'s steps, of which the first
+    /// [`NAMED_STEPS`] are named and the rest counted. With no indices, the
+    /// whole operation, which is named as a whole, not by listing steps.
+    fn named(operation: &'a CompositeOperation, indices: &[usize]) -> Self {
+        let named = indices.len().min(NAMED_STEPS);
         Self {
             operation,
-            indices: indices.to_vec(),
-            more,
+            indices: indices[..named].to_vec(),
+            more: indices.len() - named,
         }
     }
 

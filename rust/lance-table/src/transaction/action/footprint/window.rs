@@ -254,7 +254,6 @@ impl Footprint {
         if self.did.opaque {
             return Some(Conflict {
                 steps: self.opaque_step.into_iter().collect(),
-                more_steps: 0,
                 cause: ConflictCause::Unstated,
                 committed: (window.committed.len() == 1).then_some(0),
             });
@@ -310,10 +309,8 @@ impl Footprint {
         } else {
             None
         };
-        let named = steps.len().min(Conflict::MAX_STEPS);
         Some(Conflict {
-            steps: steps.iter().copied().take(named).collect(),
-            more_steps: steps.len() - named,
+            steps: steps.into_iter().collect(),
             cause,
             committed: culprit,
         })
@@ -323,7 +320,6 @@ impl Footprint {
     fn whole_conflict(cause: ConflictCause, index: usize) -> Conflict {
         Conflict {
             steps: vec![],
-            more_steps: 0,
             cause,
             committed: Some(index),
         }
