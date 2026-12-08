@@ -90,6 +90,11 @@ import java.util.stream.Collectors;
  * provides functionality to open and manage datasets with native code. The native library is loaded
  * statically and utilized through native methods. It implements the {@link java.io.Closeable}
  * interface to ensure proper resource management.
+ *
+ * <p>Arrow Java has no 32 or 64-bit decimal vector. Data read from Lance (scans, take, sample,
+ * namespace queries) carries Decimal32 and Decimal64 columns as Decimal128 with the same precision
+ * and scale, and writing data that declares a Decimal32 or Decimal64 field throws {@link
+ * UnsupportedOperationException} (https://github.com/lance-format/lance/issues/11681).
  */
 public class Dataset implements Closeable {
   static {
@@ -1473,6 +1478,32 @@ public class Dataset implements Closeable {
   private native void nativeRestore();
 
   /**
+   * Restore the currently checked out version of the dataset as the latest version, but only if
+   * {@code expectedLatestVersion} is still the latest version. The argument is a fence, not the
+   * version to restore from: the version restored is the one this dataset is checked out at.
+   *
+   * <p>Unlike {@link #restore()}, this never rebases over commits that landed after the caller
+   * inspected the table. If the latest version has advanced, or another writer publishes while the
+   * restore is being committed, a {@link RuntimeException} reporting a retryable commit conflict is
+   * thrown and this dataset is left unchanged. Reload the latest version, validate it again and
+   * retry. The restore is published through the commit handler of this dataset, including
+   * namespace-managed version registration.
+   *
+   * @param expectedLatestVersion the latest version the caller observed and validated before
+   *     deciding to restore; must not be negative
+   * @throws IllegalArgumentException if {@code expectedLatestVersion} is negative
+   * @throws RuntimeException if the latest version is not {@code expectedLatestVersion}
+   */
+  public void restoreFrom(long expectedLatestVersion) {
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      nativeRestoreFrom(expectedLatestVersion);
+    }
+  }
+
+  private native void nativeRestoreFrom(long expectedLatestVersion);
+
+  /**
    * Creates a new index on the dataset
    *
    * @param columns the columns to index from
@@ -1768,6 +1799,35 @@ public class Dataset implements Closeable {
   private native long nativeCountRows(Optional<String> filter);
 
   /**
+   * Find fragment IDs that may contain rows matching a SQL filter in this dataset snapshot.
+   *
+   * <p>This uses manifest and index metadata. Scan the returned candidates in the same snapshot and
+   * apply the same filter to the rows. Bind query-scoped values such as {@code now()} once before
+   * passing the filter to this method and the workers. Some fragments may contain no matching rows.
+   *
+   * <p>Fragment IDs are unsigned 32-bit values. IDs at or above 2^31 are returned as negative ints
+   * with the same bit pattern; pass them unchanged to {@link ScanOptions.Builder#fragmentIds(List)}
+   * and use {@link Integer#toUnsignedLong(int)} to display them.
+   *
+   * <pre>
+   * int[] candidates = dataset.candidateFragmentIds("collection = 'manuals'");
+   * </pre>
+   *
+   * @param filter a SQL boolean expression
+   * @return candidate fragment IDs in ascending unsigned order
+   */
+  public int[] candidateFragmentIds(String filter) {
+    Preconditions.checkArgument(
+        filter != null && !filter.isEmpty(), "filter cannot be null or empty");
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeCandidateFragmentIds(filter);
+    }
+  }
+
+  private native int[] nativeCandidateFragmentIds(String filter);
+
+  /**
    * Returns the session associated with this dataset.
    *
    * <p>The session holds runtime state for the dataset, including index and metadata caches. If a
@@ -1980,7 +2040,8 @@ public class Dataset implements Closeable {
   private native ColumnLayoutStatistics nativeGetColumnLayoutStatistics();
 
   /**
-   * Gets the arrow schema of the dataset.
+   * Gets the arrow schema of the dataset. Decimal32 and Decimal64 fields keep their stored type
+   * here, while data read from them arrives as Decimal128 (see {@link Dataset}).
    *
    * @return the arrow schema
    */

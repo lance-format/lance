@@ -1707,14 +1707,10 @@ impl ManifestNamespace {
     fn manifest_schema() -> Arc<ArrowSchema> {
         Arc::new(ArrowSchema::new(vec![
             // Set unenforced primary key on object_id for bloom filter conflict detection
-            Field::new("object_id", DataType::Utf8, false).with_metadata(
-                [(
-                    LANCE_UNENFORCED_PRIMARY_KEY_POSITION.to_string(),
-                    "0".to_string(),
-                )]
-                .into_iter()
-                .collect(),
-            ),
+            Field::new("object_id", DataType::Utf8, false).with_metadata(HashMap::from([(
+                LANCE_UNENFORCED_PRIMARY_KEY_POSITION.to_string(),
+                "0".to_string(),
+            )])),
             Field::new("object_type", DataType::Utf8, false),
             Field::new("location", DataType::Utf8, true),
             Field::new("metadata", DataType::Utf8, true),
@@ -2135,7 +2131,7 @@ impl ManifestNamespace {
             lance_table::format::Transaction::try_from(&transaction).map_err(CommitError::from)?;
         dataset
             .commit_handler()
-            .commit(
+            .commit_with_transaction_id(
                 manifest,
                 indices,
                 &base_path,
@@ -2143,6 +2139,8 @@ impl ManifestNamespace {
                 write_manifest_file_to_path,
                 naming_scheme,
                 Some(inline_transaction),
+                &transaction.uuid,
+                transaction.read_version,
             )
             .await
             .map(|_location| ())
@@ -4421,7 +4419,14 @@ mod tests {
         TableExistsRequest,
     };
     use lance_table::feature_flags::FLAG_UNKNOWN;
-    use lance_table::format::Fragment;
+    use lance_table::format::{
+        Fragment, IndexMetadata, Manifest, Transaction as ManifestTransaction,
+    };
+    use lance_table::io::commit::{
+        CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme, ManifestWriter,
+        RenameCommitHandler,
+    };
+    use object_store::path::Path;
     use rstest::rstest;
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
@@ -5908,6 +5913,107 @@ mod tests {
         // separate _transactions/*.txn file.
         assert!(manifest.transaction_section.is_some());
         assert!(manifest.transaction_file.is_none());
+    }
+
+    /// The `__manifest` overwrite always inlines its transaction, so only the
+    /// inline case exists on this path.
+    #[tokio::test]
+    async fn test_manifest_commit_passes_transaction_id_to_commit_handler() {
+        /// Records `(transaction_uuid, read_version, inline)` for every attempt
+        /// that reaches it through `commit_with_transaction_id`.
+        #[derive(Debug, Default)]
+        struct RecordingCommitHandler {
+            attempts: std::sync::Mutex<Vec<(String, u64, bool)>>,
+        }
+
+        #[async_trait::async_trait]
+        impl CommitHandler for RecordingCommitHandler {
+            async fn commit(
+                &self,
+                manifest: &mut Manifest,
+                indices: Option<Vec<IndexMetadata>>,
+                base_path: &Path,
+                object_store: &ObjectStore,
+                manifest_writer: ManifestWriter,
+                naming_scheme: ManifestNamingScheme,
+                transaction: Option<ManifestTransaction>,
+            ) -> std::result::Result<ManifestLocation, CommitError> {
+                RenameCommitHandler
+                    .commit(
+                        manifest,
+                        indices,
+                        base_path,
+                        object_store,
+                        manifest_writer,
+                        naming_scheme,
+                        transaction,
+                    )
+                    .await
+            }
+
+            async fn commit_with_transaction_id(
+                &self,
+                manifest: &mut Manifest,
+                indices: Option<Vec<IndexMetadata>>,
+                base_path: &Path,
+                object_store: &ObjectStore,
+                manifest_writer: ManifestWriter,
+                naming_scheme: ManifestNamingScheme,
+                transaction: Option<ManifestTransaction>,
+                transaction_uuid: &str,
+                read_version: u64,
+            ) -> std::result::Result<ManifestLocation, CommitError> {
+                self.attempts.lock().unwrap().push((
+                    transaction_uuid.to_string(),
+                    read_version,
+                    transaction.is_some(),
+                ));
+                RenameCommitHandler
+                    .commit(
+                        manifest,
+                        indices,
+                        base_path,
+                        object_store,
+                        manifest_writer,
+                        naming_scheme,
+                        transaction,
+                    )
+                    .await
+            }
+        }
+
+        let temp_dir = TempStdDir::default();
+        let temp_path = temp_dir.to_str().unwrap();
+        let mut manifest_ns = create_manifest_namespace(temp_path, false).await;
+        let recorder = Arc::new(RecordingCommitHandler::default());
+        let manifest_dataset =
+            DatasetBuilder::from_uri(format!("{temp_path}/{MANIFEST_TABLE_NAME}"))
+                .with_commit_handler(recorder.clone())
+                .load()
+                .await
+                .unwrap();
+        manifest_ns.manifest_dataset = DatasetConsistencyWrapper::new(manifest_dataset);
+
+        manifest_ns
+            .insert_into_manifest_with_metadata(
+                vec![ManifestEntry {
+                    object_id: "table".to_string(),
+                    object_type: ObjectType::Table,
+                    location: Some("table.lance".to_string()),
+                    metadata: None,
+                }],
+                None,
+            )
+            .await
+            .unwrap();
+
+        let dataset_guard = manifest_ns.manifest_dataset.get().await.unwrap();
+        assert!(dataset_guard.manifest().transaction_section.is_some());
+        let persisted = dataset_guard.read_transaction().await.unwrap().unwrap();
+        assert_eq!(
+            *recorder.attempts.lock().unwrap(),
+            vec![(persisted.uuid, persisted.read_version, true)]
+        );
     }
 
     #[tokio::test]

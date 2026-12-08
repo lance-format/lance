@@ -625,11 +625,10 @@ mod tests {
     /// An Arrow field carrying a Lance field id, as a generation's schema and
     /// the table's both do.
     fn with_id(name: &str, data_type: DataType, id: i32) -> Field {
-        Field::new(name, data_type, true).with_metadata(
-            [(LANCE_FIELD_ID_KEY.to_string(), id.to_string())]
-                .into_iter()
-                .collect(),
-        )
+        Field::new(name, data_type, true).with_metadata(HashMap::from([(
+            LANCE_FIELD_ID_KEY.to_string(),
+            id.to_string(),
+        )]))
     }
 
     fn schema(fields: Vec<Field>) -> SchemaRef {

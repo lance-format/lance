@@ -37,10 +37,22 @@ impl FromPyObject<'_, '_> for PyLance<IndexFile> {
     fn extract(ob: Borrowed<'_, '_, PyAny>) -> PyResult<Self> {
         let path = ob.getattr("path")?.extract()?;
         let size_bytes = ob.getattr("size_bytes")?.extract()?;
+        let file_metadata_size_bytes = match ob.getattr("file_metadata_size_bytes") {
+            Ok(val) => match val.extract::<Option<u64>>()? {
+                Some(0) => {
+                    return Err(PyValueError::new_err(
+                        "file_metadata_size_bytes must be positive",
+                    ));
+                }
+                Some(v) => std::num::NonZeroU64::new(v),
+                None => None,
+            },
+            Err(_) => None,
+        };
         Ok(Self(IndexFile {
             path,
             size_bytes,
-            file_metadata_size_bytes: None,
+            file_metadata_size_bytes,
         }))
     }
 }
@@ -58,7 +70,15 @@ impl<'py> IntoPyObject<'py> for PyLance<&IndexFile> {
         let cls = namespace
             .getattr("IndexFile")
             .expect("Failed to get IndexFile class");
-        cls.call1((self.0.path.clone(), self.0.size_bytes))
+        let file_metadata_size_bytes = self
+            .0
+            .file_metadata_size_bytes
+            .map(std::num::NonZeroU64::get);
+        cls.call1((
+            self.0.path.clone(),
+            self.0.size_bytes,
+            file_metadata_size_bytes,
+        ))
     }
 }
 

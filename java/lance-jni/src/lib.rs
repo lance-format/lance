@@ -39,6 +39,7 @@ macro_rules! ok_or_throw_with_return {
     };
 }
 
+mod arrow_compat;
 mod async_scanner;
 mod blocking_blob;
 mod blocking_dataset;

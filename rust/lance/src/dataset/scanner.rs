@@ -12,6 +12,7 @@
 
 mod aggregate;
 mod builder;
+mod filter_schema;
 pub(crate) mod fts;
 mod fts_metadata;
 mod fts_selection;
@@ -25,12 +26,14 @@ mod source;
 pub mod test_dataset;
 mod vector;
 
+pub(crate) use filter_schema::TableFilterSchema;
+
 pub use aggregate::{AggregateExpr, AggregateExprBuilder};
 pub use metadata::{
     HitRelation, MetadataAccessError, MetadataExecutionError, MetadataHandle, MetadataRequest,
     QueryMetadata, QueryResult, TotalHits, TrackTotalHits,
 };
-pub use ordered::OrderedIndexMode;
+pub use ordered::{OrderedIndexDecline, OrderedIndexMode};
 pub use source::TakeOperation;
 
 use std::collections::{HashMap, HashSet};
@@ -215,6 +218,7 @@ pub struct FilterPlan {
     refine_query_filter: bool,
     // Expr filter plan
     expr_filter_plan: ExprFilterPlan,
+    post_materialization_expr: Option<Expr>,
 }
 
 impl FilterPlan {
@@ -223,7 +227,17 @@ impl FilterPlan {
             query_filter,
             refine_query_filter: false,
             expr_filter_plan,
+            post_materialization_expr: None,
         }
+    }
+
+    pub fn with_post_materialization(mut self, expr: Option<Expr>) -> Self {
+        self.post_materialization_expr = expr;
+        self
+    }
+
+    pub fn post_materialization_expr(&self) -> Option<&Expr> {
+        self.post_materialization_expr.as_ref()
     }
 
     pub fn disable_refine(&mut self) {
@@ -317,6 +331,15 @@ impl FilterPlan {
             });
         }
 
+        if let Some(post_expr) = &self.post_materialization_expr {
+            plan = Arc::new(match session {
+                Some(session) => {
+                    LanceFilterExec::try_new_with_session(post_expr.clone(), plan, session)?
+                }
+                None => LanceFilterExec::try_new(post_expr.clone(), plan)?,
+            });
+        }
+
         Ok(plan)
     }
 }
@@ -360,33 +383,47 @@ impl ExprFilter {
     /// the dataset schema (`dataset_schema`).  This means that Substrait will
     /// not be able to access columns that are not in the dataset schema (e.g.
     /// _rowid, _rowaddr, etc.)
-    #[allow(unused)]
-    #[instrument(level = "trace", name = "filter_to_df", skip_all)]
     pub fn to_datafusion(&self, dataset_schema: &Schema, full_schema: &Schema) -> Result<Expr> {
         self.to_datafusion_with_derived_columns(dataset_schema, full_schema, &HashMap::new())
     }
 
-    #[cfg_attr(not(feature = "substrait"), allow(unused_variables))]
-    #[instrument(level = "trace", name = "filter_to_df", skip_all)]
     pub fn to_datafusion_with_derived_columns(
         &self,
         dataset_schema: &Schema,
         full_schema: &Schema,
         derived_columns: &HashMap<String, Expr>,
     ) -> Result<Expr> {
+        self.to_datafusion_with_arrow(
+            dataset_schema,
+            || Ok(Arc::new(ArrowSchema::from(full_schema))),
+            derived_columns,
+        )
+    }
+
+    /// Like [`Self::to_datafusion_with_derived_columns`], with the full schema in Arrow form.
+    /// `full_arrow_schema` is only called for SQL filters.
+    #[cfg_attr(not(feature = "substrait"), allow(unused_variables))]
+    #[instrument(level = "trace", name = "filter_to_df", skip_all)]
+    pub(crate) fn to_datafusion_with_arrow(
+        &self,
+        dataset_schema: &Schema,
+        full_arrow_schema: impl FnOnce() -> Result<SchemaRef>,
+        derived_columns: &HashMap<String, Expr>,
+    ) -> Result<Expr> {
         match self {
             Self::Sql(sql) => {
-                let schema = Arc::new(ArrowSchema::from(full_schema));
+                let schema = full_arrow_schema()?;
                 let planner = Planner::new(schema.clone());
                 let filter = if derived_columns.is_empty() {
-                    planner.parse_filter_with_schema(sql, full_schema)?
+                    planner.parse_filter_with_schema(sql, schema.as_ref())?
                 } else {
                     let parse_schema =
-                        parse_schema_with_derived_columns(full_schema, derived_columns)?;
-                    let parse_planner = Planner::new(Arc::new(ArrowSchema::from(&parse_schema)));
-                    let parsed = parse_planner.parse_filter_with_schema(sql, &parse_schema)?;
+                        Arc::new(parse_schema_with_derived_columns(&schema, derived_columns)?);
+                    let parse_planner = Planner::new(parse_schema.clone());
+                    let parsed =
+                        parse_planner.parse_filter_with_schema(sql, parse_schema.as_ref())?;
                     let inlined = inline_derived_columns(parsed, derived_columns)?;
-                    lance_datafusion::logical_expr::resolve_expr(&inlined, full_schema)?
+                    lance_datafusion::logical_expr::resolve_expr(&inlined, schema.as_ref())?
                 };
 
                 let df_schema = DFSchema::try_from(schema)?;
@@ -1359,7 +1396,7 @@ mod tests {
             let mut scanner = dataset.scan();
             scanner.with_row_id();
             let read = scanner
-                .filtered_read_source(&mut filter_plan, None)
+                .filtered_read_source(&mut filter_plan, false, None)
                 .await
                 .unwrap();
             let scan_plan = datafusion::physical_plan::displayable(read.plan.as_ref())
@@ -1411,5 +1448,29 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn test_only_sql_filters_build_the_full_schema() {
+        let arrow = ArrowSchema::new(vec![arrow_schema::Field::new("a", DataType::Int32, true)]);
+        let schema = Schema::try_from(&arrow).unwrap();
+        let expr = datafusion_expr::col("a").gt(datafusion_expr::lit(0));
+
+        ExprFilter::Datafusion(expr)
+            .to_datafusion_with_arrow(&schema, || panic!("built the full schema"), &HashMap::new())
+            .unwrap();
+
+        let mut built = false;
+        ExprFilter::Sql("a > 0".to_string())
+            .to_datafusion_with_arrow(
+                &schema,
+                || {
+                    built = true;
+                    Ok(Arc::new(arrow.clone()))
+                },
+                &HashMap::new(),
+            )
+            .unwrap();
+        assert!(built);
     }
 }

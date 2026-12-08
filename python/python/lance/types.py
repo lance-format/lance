@@ -304,7 +304,7 @@ def _pandas_source(data_obj, schema=None) -> _WriteSource:
 
 
 def _polars_source(data_obj, schema=None) -> _WriteSource:
-    return _coerce_source(data_obj.to_arrow())
+    return _coerce_source(data_obj.to_arrow(), schema)
 
 
 def _hugging_face_source(data_obj, schema=None) -> _WriteSource:

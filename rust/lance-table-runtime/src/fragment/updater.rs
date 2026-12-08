@@ -14,8 +14,8 @@ use lance_table::format::{DataFile, Fragment};
 use lance_table::utils::stream::ReadBatchFutStream;
 
 use crate::write::{
-    GenericWriter, SchemaAdapter, SeedCollector, WriteSeedHook, cleanup_data_fragments,
-    open_update_writer_with_options,
+    GenericWriter, SchemaAdapter, SeedCollector, TargetBaseInfo, WriteSeedHook,
+    cleanup_data_fragments, open_update_writer_in_base_with_options,
 };
 use crate::{FileFragment, FragReadConfig, FragmentReader, Table};
 
@@ -59,6 +59,9 @@ pub struct Updater {
     allow_external_blob_outside_bases: bool,
 
     file_writer_options: FileWriterOptions,
+
+    /// Optional registered target base for the newly written column data file.
+    target_base: Option<TargetBaseInfo>,
 
     write_version: ConcreteFileVersion,
 
@@ -169,6 +172,7 @@ impl Updater {
             final_schema,
             allow_external_blob_outside_bases: false,
             file_writer_options: FileWriterOptions::default(),
+            target_base: None,
             write_version,
             finished: false,
             deletion_restorer: DeletionRestorer::new(
@@ -184,6 +188,12 @@ impl Updater {
     /// Attach seed writers for updated fields that have an existing index.
     pub fn with_seed_hook(mut self, hook: Arc<dyn WriteSeedHook>) -> Self {
         self.seed_hook = Some(hook);
+        self
+    }
+
+    /// Direct the newly written column data file into a registered target base.
+    pub(crate) fn with_target_base(mut self, target_base: TargetBaseInfo) -> Self {
+        self.target_base = Some(target_base);
         self
     }
 
@@ -258,12 +268,13 @@ impl Updater {
     ///
     /// Internal use only.
     async fn new_writer(&mut self, schema: Schema) -> Result<Box<dyn GenericWriter>> {
-        open_update_writer_with_options(
+        open_update_writer_in_base_with_options(
             self.write_version,
             self.table(),
             &schema,
             self.allow_external_blob_outside_bases,
             self.file_writer_options.clone(),
+            self.target_base.as_ref(),
         )
         .await
     }
@@ -599,7 +610,7 @@ impl Updater {
         cleanup_data_fragments(
             &self.table().state.object_store,
             &self.table().state.base,
-            None,
+            self.target_base.as_ref().map(std::slice::from_ref),
             &[fragment],
         )
         .await;

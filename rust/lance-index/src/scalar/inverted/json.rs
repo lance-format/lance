@@ -205,6 +205,39 @@ mod tests {
         assert!(error.to_string().contains("json_col"), "{error}");
     }
 
+    /// A `lance.json` value stored as JSON text, as earlier writers produced,
+    /// passes the stream unchanged.
+    #[tokio::test]
+    async fn test_json_text_stream_reads_json_text() {
+        let mut rowid_builder = UInt64Builder::new();
+        rowid_builder.append_slice(&[0]);
+        let schema = Arc::new(Schema::new(vec![
+            json_field("json_col", true),
+            Field::new("rowid", DataType::UInt64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(LargeBinaryArray::from(vec![Some(
+                    br#"{"a":"hello world"}"#.as_slice(),
+                )])) as ArrayRef,
+                Arc::new(rowid_builder.finish()) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let stream = Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            stream::once(async { Ok(batch) }),
+        ));
+
+        let json_text_stream = JsonTextStream::try_new(stream, "json_col".to_string()).unwrap();
+        let batches: Vec<RecordBatch> = json_text_stream.try_collect().await.unwrap();
+        assert_eq!(
+            batches[0].column(0).as_string::<i64>().value(0),
+            r#"{"a":"hello world"}"#
+        );
+    }
+
     #[test]
     fn test_json_text_stream_rejects_non_json_column() {
         let schema = Arc::new(Schema::new(vec![Field::new(

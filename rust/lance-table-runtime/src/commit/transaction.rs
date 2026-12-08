@@ -35,12 +35,16 @@ use super::conflict_resolver::{self, AppendIdempotencyKey, TransactionRebase};
 use super::index::{index_usability, load_attempt_indices, validate_new_segments};
 use super::migration::{check_fragment_ids, fix_schema, migrate_indices, migrate_manifest};
 use super::publish::{
-    CommitOutcome, cleanup_transaction_file, verify_commit_outcome, write_manifest_file,
-    write_transaction_file,
+    CommitOutcome, cleanup_transaction_file, verify_commit_outcome,
+    write_manifest_file_for_transaction, write_transaction_file,
 };
 use super::retry::{default_commit_retry_timeout, maybe_timeout, timeout_error};
-use super::transactions::{TransactionReadSource, load_and_sort_new_transactions_with_location};
+use super::transactions::{
+    TransactionReadSource, cache_catch_up_transaction, load_and_sort_new_transactions_with_location,
+};
 use super::{CommitHooks, CommitIndexHook, CommitLifecycleHook};
+
+const MANIFEST_COMMIT_LOG_TARGET: &str = "lance::manifest_commit";
 
 /// The build config for one commit attempt against `dataset`'s current manifest.
 ///
@@ -176,6 +180,12 @@ pub(super) async fn prepare_attempt(
     )
 }
 
+struct CachedCommit {
+    transaction: Arc<Transaction>,
+    manifest: Arc<Manifest>,
+    indices: Option<Arc<Vec<IndexMetadata>>>,
+}
+
 /// Cache the publication and run the auto-cleanup hook once the commit succeeds.
 #[allow(clippy::too_many_arguments)]
 async fn record_successful_commit(
@@ -187,13 +197,15 @@ async fn record_successful_commit(
     indices: Vec<IndexMetadata>,
     skip_auto_cleanup: bool,
     lifecycle_hook: Option<&dyn CommitLifecycleHook>,
-) -> Result<()> {
+) -> Result<CachedCommit> {
     dataset.view().ensure_branch_exists().await?;
+    let cached_transaction = Arc::new(transaction.clone());
+    let cached_manifest = Arc::new(manifest.clone());
     if let Some(key) = ManifestTransactionKey::new(object_store, location) {
         dataset
             .state
             .metadata_cache
-            .insert_with_key(&key, Arc::new(transaction.clone()))
+            .insert_with_key(&key, cached_transaction.clone())
             .await;
     }
 
@@ -204,38 +216,51 @@ async fn record_successful_commit(
     dataset
         .state
         .metadata_cache
-        .insert_with_key(&manifest_key, Arc::new(manifest.clone()))
+        .insert_with_key(&manifest_key, cached_manifest.clone())
         .await;
+    dataset
+        .state
+        .session
+        .record_cached_manifest_version(&dataset.state.uri, location.version);
     // Leave unreadable timestamps to the manifest reader. The decoder must be
     // able to narrow the stored u64 and reconstruct the timestamp.
-    if !indices.is_empty()
+    let cached_indices = if !indices.is_empty()
         && indices.iter().all(|index| {
             index.created_at.is_none_or(|created_at| {
                 let millis = created_at.timestamp_millis();
                 millis >= 0 && DateTime::from_timestamp_millis(millis).is_some()
             })
-        })
-    {
+        }) {
         let key = IndexMetadataKey {
             version: manifest.version,
             store_identity: &dataset.state.object_store.store_prefix,
             e_tag: location.e_tag.as_deref(),
         };
         let contract = CoveringContract::of(manifest);
-        let indices = indices
-            .into_iter()
-            .map(|index| index.into_stored_shape(contract))
-            .collect::<Vec<_>>();
+        let indices = Arc::new(
+            indices
+                .into_iter()
+                .map(|index| index.into_stored_shape(contract))
+                .collect::<Vec<_>>(),
+        );
         dataset
             .index_cache()
-            .insert_with_key(&key, Arc::new(indices))
+            .insert_with_key(&key, indices.clone())
             .await;
-    }
+        Some(indices)
+    } else {
+        None
+    };
 
     if !skip_auto_cleanup && let Some(hook) = lifecycle_hook {
         hook.after_commit(dataset, manifest).await;
     }
-    dataset.view().ensure_branch_exists().await
+    dataset.view().ensure_branch_exists().await?;
+    Ok(CachedCommit {
+        transaction: cached_transaction,
+        manifest: cached_manifest,
+        indices: cached_indices,
+    })
 }
 
 /// Best-effort removal of `_indices/{uuid}` directories a commit call minted
@@ -688,6 +713,20 @@ pub async fn commit_transaction(
     result
 }
 
+fn log_manifest_retry_exhausted(
+    reason: &str,
+    attempts: u32,
+    versions_advanced: u64,
+    retry_start: Instant,
+) {
+    log::info!(
+        target: MANIFEST_COMMIT_LOG_TARGET,
+        "Manifest commit conflict retries exhausted reason={reason} attempts={attempts} \
+         versions_advanced={versions_advanced} elapsed_ms={}",
+        retry_start.elapsed().as_millis()
+    );
+}
+
 async fn commit_transaction_inner(
     dataset: &Table,
     object_store: &ObjectStore,
@@ -709,6 +748,7 @@ async fn commit_transaction_inner(
         tagged_frag_reuse_trim,
         ..
     } = options;
+    commit_handler.check_can_commit()?;
     // The next attached version follows the one the transaction read. A
     // detached version has no place in the history to follow, so this is the
     // caller's mistake rather than an exhausted version space.
@@ -1052,7 +1092,8 @@ async fn commit_transaction_inner(
         original_dataset.view().ensure_branch_exists().await?;
         let prior_publication = attempt.publication;
         attempt.publication = ManifestPublication::Unknown;
-        let result = write_manifest_file(
+        let mut submitted = false;
+        let result = write_manifest_file_for_transaction(
             object_store,
             commit_handler,
             &dataset.state.base,
@@ -1065,6 +1106,8 @@ async fn commit_transaction_inner(
             &attempt_build_config,
             manifest_naming_scheme,
             inline_transaction.then(|| pb_transaction.into()),
+            &attempt_transaction,
+            &mut submitted,
             may_change_schema,
             hooks,
         )
@@ -1072,7 +1115,7 @@ async fn commit_transaction_inner(
         let error = match result {
             Ok(manifest_location) => {
                 original_dataset.view().ensure_branch_exists().await?;
-                record_successful_commit(
+                let cached = record_successful_commit(
                     &dataset,
                     object_store,
                     &attempt_transaction,
@@ -1084,7 +1127,29 @@ async fn commit_transaction_inner(
                 )
                 .await?;
                 attempt.publication = ManifestPublication::Published(manifest.version);
+                if commit_handler.returns_written_manifest_etag()
+                    && Arc::ptr_eq(&object_store.inner, &dataset.state.object_store.inner)
+                {
+                    cache_catch_up_transaction(
+                        &dataset,
+                        &manifest_location,
+                        cached.transaction,
+                        Some(&cached.manifest),
+                        cached.indices.as_ref(),
+                    )
+                    .await;
+                }
                 return Ok((manifest, manifest_location));
+            }
+            Err(error) if !submitted => {
+                attempt.publication = prior_publication;
+                cleanup_transaction_file(
+                    object_store,
+                    &dataset.state.base,
+                    &current_transaction_file,
+                )
+                .await;
+                return Err(error.into());
             }
             Err(error) => error,
         };
@@ -1095,6 +1160,7 @@ async fn commit_transaction_inner(
             commit_handler,
             &dataset.state.base,
             target_version,
+            manifest_naming_scheme,
             &attempt_transaction,
             append_idempotency_key.map(|key| (key, transaction_file)),
         )
@@ -1128,13 +1194,15 @@ async fn commit_transaction_inner(
                 return Ok((committed_manifest, location));
             }
             CommitOutcome::Foreign { duplicate_append } => {
-                attempt.publication = prior_publication;
-                cleanup_transaction_file(
-                    object_store,
-                    &dataset.state.base,
-                    &current_transaction_file,
-                )
-                .await;
+                if commit_handler.is_manifest_write_once() {
+                    attempt.publication = prior_publication;
+                    cleanup_transaction_file(
+                        object_store,
+                        &dataset.state.base,
+                        &current_transaction_file,
+                    )
+                    .await;
+                }
                 if duplicate_append {
                     return Err(Error::append_already_committed(target_version));
                 }
@@ -1155,7 +1223,7 @@ async fn commit_transaction_inner(
         };
         match error {
             CommitError::CommitConflict => {
-                let next_attempt_i = backoff.attempt() + 1;
+                let attempts = backoff.attempt() + 1;
 
                 if backoff.attempt() == 0 {
                     // We add 10% buffer here, to allow concurrent writes to complete.
@@ -1168,16 +1236,45 @@ async fn commit_transaction_inner(
                         backoff.with_unit((attempt_start.elapsed().as_millis() * 11 / 10) as u32);
                 }
 
-                if next_attempt_i < num_attempts {
-                    if retry_start.elapsed() > retry_timeout {
-                        return Err(timeout_error(retry_timeout, backoff.attempt() + 1));
+                let versions_advanced = dataset
+                    .manifest
+                    .version
+                    .saturating_sub(read_version_dataset.manifest.version);
+                if attempts < num_attempts {
+                    let backoff_result = if retry_start.elapsed() > retry_timeout {
+                        Err(timeout_error(retry_timeout, attempts))
+                    } else {
+                        let sleep_fut = tokio::time::sleep(backoff.next_backoff());
+                        maybe_timeout(backoff.attempt(), retry_start, retry_timeout, sleep_fut)
+                            .await
+                    };
+                    if let Err(error) = backoff_result {
+                        log_manifest_retry_exhausted(
+                            "timeout",
+                            attempts,
+                            versions_advanced,
+                            retry_start,
+                        );
+                        return Err(error);
                     }
-                    let sleep_fut = tokio::time::sleep(backoff.next_backoff());
-                    maybe_timeout(backoff.attempt(), retry_start, retry_timeout, sleep_fut).await?;
+                    // A backoff that timed out did not advance to the next iteration.
+                    log::debug!(
+                        target: MANIFEST_COMMIT_LOG_TARGET,
+                        "Manifest commit conflict retry attempts={attempts} \
+                         versions_advanced={versions_advanced} elapsed_ms={}",
+                        retry_start.elapsed().as_millis()
+                    );
                     continue;
-                } else {
-                    break;
                 }
+                if !conditional_commit && !strict_overwrite {
+                    log_manifest_retry_exhausted(
+                        "attempt_limit",
+                        attempts,
+                        versions_advanced,
+                        retry_start,
+                    );
+                }
+                break;
             }
             CommitError::OtherError(err) => {
                 if conditional_commit {

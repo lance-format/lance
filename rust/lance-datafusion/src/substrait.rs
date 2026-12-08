@@ -849,9 +849,16 @@ pub async fn parse_substrait(
     // The Substrait may have come from a producer that uses extension types that DF doesn't support (e.g.
     // from pyarrow) so we need to remove them and remap expr references (since they are indexes into the
     // schema and we may have removed some fields)
-    let substrait_schema = if envelope.base_schema.as_ref().unwrap().r#struct.is_some() {
+    // `base_schema` is optional in the Substrait proto, and a filter without
+    // one used to panic here instead of reporting the malformed input.
+    let Some(base_schema) = envelope.base_schema.as_ref() else {
+        return Err(Error::invalid_input_source(
+            "the provided substrait expression was missing its base schema".into(),
+        ));
+    };
+    let substrait_schema = if base_schema.r#struct.is_some() {
         let (substrait_schema, _, index_mapping) =
-            remove_extension_types(envelope.base_schema.as_ref().unwrap(), input_schema.clone())?;
+            remove_extension_types(base_schema, input_schema.clone())?;
 
         // Always walk the expression: this also rejects operators we cannot push down and
         // normalizes literals. When no fields were removed the mapping is the identity, so the
@@ -860,7 +867,7 @@ pub async fn parse_substrait(
 
         substrait_schema
     } else {
-        envelope.base_schema.as_ref().unwrap().clone()
+        base_schema.clone()
     };
 
     let extended_expr = ExtendedExpression {
@@ -1634,6 +1641,23 @@ mod tests {
         }
     }
 
+    /// `base_schema` is optional in the Substrait proto. A filter that omits it
+    /// must be rejected, not unwrapped.
+    #[tokio::test]
+    async fn test_missing_base_schema_is_an_error() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let state = session_state();
+        let bytes = encode_substrait(col("id").eq(lit(1i32)), schema.clone(), &state).unwrap();
+        let mut envelope = ExtendedExpression::decode(bytes.as_slice()).unwrap();
+        envelope.base_schema = None;
+
+        let error = parse_substrait(&envelope.encode_to_vec(), schema, &state)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("base schema"), "{error}");
+    }
+
     /// Helper to create a simple equality filter on the "id" field
     fn id_filter(value: &str) -> Expr {
         Expr::BinaryExpr(BinaryExpr {
@@ -2336,6 +2360,28 @@ mod tests {
             .unwrap();
         let reoptimized = planner.optimize_expr(decoded).unwrap();
         assert_eq!(answers(&reoptimized), answers(&expr), "{reoptimized}");
+    }
+
+    #[tokio::test]
+    async fn test_substrait_round_trip_registered_filter_function() {
+        let udf = Arc::new(datafusion::logical_expr::create_udf(
+            "test_substrait_registered_udf",
+            vec![DataType::Utf8],
+            DataType::Utf8,
+            datafusion::logical_expr::Volatility::Immutable,
+            Arc::new(|args: &[datafusion::logical_expr::ColumnarValue]| Ok(args[0].clone())),
+        ));
+        crate::udf::register_filter_function(udf).unwrap();
+
+        let ctx = crate::exec::get_session_context(&crate::exec::LanceExecutionOptions::default());
+        let state = ctx.state();
+        let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+        let expr = crate::planner::Planner::new(schema.clone())
+            .parse_expr("test_substrait_registered_udf(s)")
+            .unwrap();
+        let bytes = encode_substrait(expr.clone(), schema.clone(), &state).unwrap();
+        let decoded = parse_substrait(&bytes, schema, &state).await.unwrap();
+        assert_eq!(decoded, expr);
     }
 
     /// Aggregate decoding resolves functions through its own consumer, so it has
