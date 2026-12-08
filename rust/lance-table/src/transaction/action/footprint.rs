@@ -636,8 +636,13 @@ impl Footprint {
     /// Record that this transaction read `fields` in `fragments` and needs
     /// what a reader sees of them unchanged. A deletion does not count, since
     /// a deleted row's value is invisible. Fragment granularity, which
-    /// over-rejects a selection of some of a fragment's rows.
+    /// over-rejects a selection of some of a fragment's rows. A change to a
+    /// field's definition changes what its cells mean -- a rename, a
+    /// tightening, a child added under a packed struct -- so it collides too.
     pub(super) fn assert_cells_unchanged(&mut self, fields: &[i32], fragments: &[u64]) {
+        for field in fields.iter().copied() {
+            self.touch(Part::FieldDefinition(field));
+        }
         for fragment in fragments.iter().copied() {
             // A row-moving update changes only the deletions here and adds the
             // rows elsewhere, with new values no cell of this fragment shows.
