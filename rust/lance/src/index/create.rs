@@ -3403,6 +3403,80 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_label_list_replacement_preserves_index_on_training_error() {
+        let dir = TempStrDir::default();
+        let labels = ListArray::from_iter_primitive::<Int64Type, _, _>([
+            Some(vec![Some(1_i64), Some(2)]),
+            Some(vec![Some(2)]),
+        ]);
+        let batch = RecordBatch::try_from_iter([("labels", Arc::new(labels) as _)]).unwrap();
+        let reader = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+        let mut dataset = Dataset::write(reader, dir.as_str(), None).await.unwrap();
+        let params =
+            ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::LabelList);
+        let name = "labels_idx".to_string();
+        let index = dataset
+            .create_index(
+                &["labels"],
+                IndexType::LabelList,
+                Some(name.clone()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+        let version = dataset.version().version;
+
+        let training_batch = RecordBatch::try_from_iter([
+            ("value", batch["labels"].clone()),
+            (
+                lance_core::ROW_ADDR,
+                Arc::new(arrow_array::UInt64Array::from(vec![0, 1])),
+            ),
+        ])
+        .unwrap();
+        let schema = training_batch.schema();
+        let failing_reader = RecordBatchIterator::new(
+            [
+                Ok(training_batch),
+                Err(arrow_schema::ArrowError::ComputeError(
+                    "training source failed late".into(),
+                )),
+            ],
+            schema,
+        );
+        let error = dataset
+            .create_index_builder(&["labels"], IndexType::LabelList, &params)
+            .name(name)
+            .replace(true)
+            .preprocessed_data(Box::new(failing_reader))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("training source failed late"),
+            "{error}"
+        );
+
+        let reopened = Dataset::open(dir.as_str()).await.unwrap();
+        assert_eq!(reopened.version().version, version);
+        let indices = reopened.load_indices().await.unwrap();
+        assert_eq!(indices.len(), 1);
+        assert_eq!(indices[0].uuid, index.uuid);
+        let predicate = "array_has_any(labels, [1])";
+        let mut scan = reopened.scan();
+        scan.filter(predicate).unwrap();
+        let plan = scan.explain_plan(false).await.unwrap();
+        assert!(
+            plan.contains("ScalarIndexQuery") && plan.contains("LabelList"),
+            "{plan}"
+        );
+        assert_eq!(
+            reopened.count_rows(Some(predicate.into())).await.unwrap(),
+            1
+        );
+    }
+
     /// B-tree training rows handed to an index that trains from another shape
     /// are refused, not trained.
     #[tokio::test]

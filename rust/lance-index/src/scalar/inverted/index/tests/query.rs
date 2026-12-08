@@ -2560,7 +2560,7 @@ async fn test_exact_single_term_phrase_still_requires_positional_index() {
     );
 }
 
-async fn rewrite_miniblock_position_encoding(
+pub(super) async fn rewrite_miniblock_position_encoding(
     store: &Arc<LanceIndexStore>,
     partition_ids: impl IntoIterator<Item = u64>,
 ) -> Result<()> {
