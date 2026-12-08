@@ -59,6 +59,7 @@ use crate::{
 mod binary_slices;
 pub(crate) mod chunked_read;
 mod observed_tail;
+pub(crate) mod single_get;
 pub(crate) mod structural;
 
 /// Default chunk size for reading large pages (8MiB)
@@ -540,6 +541,9 @@ struct CachedProjectionPlan {
     /// Pre-built reusable structural scheduler for v2.1+ structural/planar files.
     /// `None` for legacy v2.0 files.
     scheduler: Option<Arc<ReusableStructuralScheduler>>,
+    /// Precomputed exact-aligned single-page index for `O(cols * log(pages))`
+    /// single-GET range reads (`None` for nested/Blob/v2.0 projections).
+    single_get_index: Option<single_get::SingleGetIndex>,
 }
 
 #[derive(Debug, Clone)]
@@ -2375,6 +2379,16 @@ impl DecodeEngine {
                 prepared.decoder_projection.schema.as_ref(),
             )),
         };
+        let single_get_index = if output_schema.is_none() && scheduler.is_some() {
+            single_get::SingleGetIndex::try_build(
+                &prepared.decoder_projection.schema,
+                &prepared.column_infos,
+                &prepared.decoder_projection.column_indices,
+                read_len,
+            )
+        } else {
+            None
+        };
         Ok(Arc::new(CachedProjectionPlan {
             projection: original_projection,
             prepared,
@@ -2382,6 +2396,7 @@ impl DecodeEngine {
             output_schema,
             arrow_schema,
             scheduler,
+            single_get_index,
         }))
     }
 
@@ -2542,6 +2557,35 @@ impl DecodeEngine {
             } else {
                 filter
             };
+            // Exact single-page-per-column single-GET fast path: when every
+            // projected column has exactly one page matching a contiguous row
+            // range within max_iop_size and gap budget, fetch the whole span
+            // in one range GET and serve detached buffers from memory.
+            let io_for_decode: Arc<dyn EncodingsIo> = if single_get::single_get_range_enabled()
+                && effective_filter.is_noop()
+                && let Some(single_get_index) = &plan.single_get_index
+                && let RequestedRows::Ranges(ref ranges) = requested_rows
+                && ranges.len() == 1
+            {
+                let max_span = (*lance_io::object_store::DEFAULT_MAX_IOP_SIZE)
+                    .min(self.options.read_chunk_size)
+                    .min(single_get::SINGLE_GET_HARD_MAX_SPAN_BYTES);
+                if let Some(span) = single_get_index.plan_span(
+                    ranges[0].clone(),
+                    max_span,
+                    single_get::SINGLE_GET_MAX_WASTE_BYTES,
+                ) {
+                    let fetched = self.scheduler.submit_request(vec![span.clone()], 0).await?;
+                    let data = fetched.into_iter().next().ok_or_else(|| {
+                        Error::internal("single-GET range read returned no bytes".to_string())
+                    })?;
+                    Arc::new(single_get::SliceEncodingsIo::new(span.start, data))
+                } else {
+                    self.scheduler.clone()
+                }
+            } else {
+                self.scheduler.clone()
+            };
             // The opt-in applies the existing inline scheduling check to the
             // whole request. Each decode still uses the caller's batch size.
             let direct_decode_rows = if prefer_inline_decode {
@@ -2560,7 +2604,7 @@ impl DecodeEngine {
                         effective_filter,
                         batch_size,
                         self.options.batch_size_bytes,
-                        self.scheduler.clone(),
+                        io_for_decode,
                     )
                     .await?;
                 return Ok(Box::pin(RecordBatchStreamAdapter::new(
@@ -2574,7 +2618,7 @@ impl DecodeEngine {
                     effective_filter,
                     batch_size,
                     self.options.batch_size_bytes,
-                    self.scheduler.clone(),
+                    io_for_decode,
                 )
                 .await?;
             return Ok(tasks_to_record_batch_stream_with_schema(
