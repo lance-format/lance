@@ -545,9 +545,9 @@ async fn indexed_data_differs<T: TableVersion>(
     revives_rows(&before.table, &after.table, then, now).await
 }
 
-/// Live coverage of a staged segment that its build snapshot cannot explain.
-/// A listing can name a fragment first allocated by an FRI rewrite that
-/// happened after the segment's files were created.
+/// Live coverage of a staged segment that cannot be verified. A listing can
+/// name an FRI rewrite destination, and a merge can contain data built later
+/// than the oldest input version it reports.
 pub(crate) async fn unverified_staged_coverage(
     dataset: &Dataset,
     segment: &IndexMetadata,
@@ -570,21 +570,6 @@ pub(crate) async fn unverified_coverage_at_commit(
     if coverage.is_empty() {
         return Ok(coverage);
     }
-    let built = match read_dataset.filter(|read| read.manifest.version == segment.dataset_version) {
-        Some(read) => Some(read.clone()),
-        None => match dataset.checkout_version(segment.dataset_version).await {
-            Ok(built) => Some(built),
-            Err(Error::DatasetNotFound { .. } | Error::NotFound { .. }) => None,
-            Err(error) => return Err(error),
-        },
-    };
-    if let Some(built) = &built {
-        coverage -= built.fragment_bitmap().as_ref();
-    }
-    if coverage.is_empty() {
-        return Ok(coverage);
-    }
-
     let table = dataset.table_view().to_table();
     let registered = table.load_index_metadata().await?;
     if let Some(stored) = registered
@@ -598,6 +583,21 @@ pub(crate) async fn unverified_coverage_at_commit(
         return Ok(coverage);
     }
 
+    let built = match read_dataset.filter(|read| read.manifest.version == segment.dataset_version) {
+        Some(read) => Some(read.clone()),
+        None => match dataset.checkout_version(segment.dataset_version).await {
+            Ok(built) => Some(built),
+            Err(Error::DatasetNotFound { .. } | Error::NotFound { .. }) => None,
+            Err(error) => return Err(error),
+        },
+    };
+    // The oldest input version only establishes that a fragment could have
+    // been built there. All changes across the build window matter: a
+    // restore can make the endpoints look identical after an in-place edit.
+    let mut verified = built.as_ref().map_or_else(RoaringBitmap::new, |built| {
+        &coverage & built.fragment_bitmap().as_ref()
+    });
+    let mut seen = verified.clone();
     let indexed = indexed_field_ids(dataset.schema(), &segment.fields, &segment.covering_fields)?;
     let mut history = History::new(dataset).await?;
     let versions: Vec<_> = history
@@ -607,14 +607,14 @@ pub(crate) async fn unverified_coverage_at_commit(
         .filter(|&version| version > segment.dataset_version && version <= dataset.manifest.version)
         .collect();
     let mut previous = built.map(|built| Arc::new(Snapshot::new(built)));
-    let mut verified = RoaringBitmap::new();
-    let mut seen = RoaringBitmap::new();
     for version in versions {
         let Some(snapshot) = history.at(version).await? else {
             verified.clear();
             previous = None;
             continue;
         };
+        // Only adjacent snapshots are needed for this walk.
+        history.snapshots.remove(&version);
         if let Some(before) = &previous
             && before.manifest().version + 1 == version
         {
@@ -669,6 +669,9 @@ pub(crate) async fn unverified_coverage_at_commit(
             seen |= introduced;
         }
         previous = Some(snapshot);
+    }
+    if previous.is_none_or(|snapshot| snapshot.manifest().version != dataset.manifest.version) {
+        verified.clear();
     }
     coverage -= &verified;
     if !coverage.is_empty() && segment_has_zonemap_details(segment) {

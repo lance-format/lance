@@ -2786,6 +2786,7 @@ mod tests {
     #[case::detached_stale_build(false, Some(0), Some(true), false)]
     #[case::standalone_restore(true, None, Some(false), true)]
     #[case::detached_restore(true, None, Some(true), true)]
+    #[case::public_restore(true, None, None, true)]
     #[tokio::test]
     async fn test_mixed_version_zonemap_verifies_null_positions(
         #[case] change_before_build: bool,
@@ -2881,7 +2882,7 @@ mod tests {
             .commit_existing_index_segments(SCALAR_INDEX, "value", vec![merged])
             .await
             .unwrap();
-        let expected = if changed_after_merge.is_some() {
+        let expected = if changed_after_merge.is_some() || restore_after_merge {
             RoaringBitmap::from_iter([0])
         } else {
             RoaringBitmap::from_iter([0, 1])
@@ -2894,7 +2895,12 @@ mod tests {
         let flat = flat.try_into_batch().await.unwrap();
         let mut flat_ids = flat["id"].as_primitive::<Int32Type>().values().to_vec();
         flat_ids.sort_unstable();
-        assert_eq!(ids_where(&fresh, "value IS NULL").await, flat_ids);
+        let indexed_ids = ids_where(&fresh, "value IS NULL").await;
+        assert_eq!(indexed_ids, flat_ids);
+        if restore_after_merge {
+            assert!(indexed_ids.contains(&52));
+            assert!(!indexed_ids.contains(&53));
+        }
     }
 
     /// A column rewrite takes the rewritten fragment out of the segment that
