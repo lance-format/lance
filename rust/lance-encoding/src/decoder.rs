@@ -4772,6 +4772,19 @@ pub struct DictionarySizeEstimate {
     pub dictionary_items: u64,
 }
 
+/// A decoded-size bound for retained dictionaries inside repeated fields.
+///
+/// For example, selecting an empty list retains no dictionary values, but still
+/// requires list offsets. Keep the dictionary cardinality separate from the
+/// item bound used by enclosing List/Struct fields.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RepeatedDictionarySizeEstimate {
+    /// Decoded buffers and the item bound for enclosing structural layers.
+    pub repeated: RepeatedSizeEstimate,
+    /// Bound on retained values, used for validity when dictionaries are joined.
+    pub dictionary_items: u64,
+}
+
 pub trait StructuralPageDecoder: std::fmt::Debug + Send {
     /// Number of stored dictionary values, if this decoder preserves dictionary encoding.
     fn dictionary_len(&self) -> Option<u64> {
@@ -4855,6 +4868,28 @@ pub trait StructuralPageDecoder: std::fmt::Debug + Send {
         Err(Error::not_supported(
             "Retained dictionary repeated byte planning is unavailable for this page decoder",
         ))
+    }
+
+    /// Bounds retained dictionary output for the next parent rows, including
+    /// cardinality for cross-page concatenation, without consuming any rows.
+    ///
+    /// Unlike [`Self::dictionary_len`], this metadata does not enable dictionary
+    /// recovery batch limits. The default preserves existing repeated estimates;
+    /// layouts whose parent and key row domains differ can override it.
+    fn decoded_repeated_dictionary_size(
+        &self,
+        num_rows: u64,
+    ) -> Result<RepeatedDictionarySizeEstimate> {
+        if num_rows == 0 {
+            return Ok(RepeatedDictionarySizeEstimate::default());
+        }
+        let dictionary_items = self.dictionary_len().ok_or_else(|| {
+            Error::not_supported("Cannot bound repeated buffers without a retained dictionary")
+        })?;
+        Ok(RepeatedDictionarySizeEstimate {
+            repeated: self.decoded_repeated_dictionary_bytes(num_rows)?,
+            dictionary_items,
+        })
     }
 }
 
