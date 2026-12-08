@@ -41,8 +41,7 @@ use super::publish::{
 };
 use super::retry::{default_commit_retry_timeout, maybe_timeout, timeout_error};
 use super::transactions::{
-    NewTransaction, TransactionReadSource, cache_catch_up_transaction,
-    load_and_sort_new_transactions_with_location,
+    TransactionReadSource, cache_catch_up_transaction, load_and_sort_new_transactions_with_location,
 };
 use super::{CommitHooks, CommitIndexHook, CommitLifecycleHook};
 
@@ -143,33 +142,6 @@ fn classify_failed_apply(
         Ok(Err(replay_error)) => replay_error.into(),
         Err(replay_error) => replay_error,
     }
-}
-
-/// Load the manifest `transactions`, committed on top of `since` in version
-/// order, left as the latest, and record the window from `since` to it in
-/// `rebase`, when `rebase` is checked by footprint. Only the manifests either
-/// side of the commits are needed, never one per version.
-pub(super) async fn load_window(
-    rebase: &mut TransactionRebase<'_>,
-    dataset: &Table,
-    since: Arc<Manifest>,
-    transactions: &[NewTransaction],
-) -> Result<()> {
-    if !rebase.checks_by_footprint() {
-        return Ok(());
-    }
-    let Some((_, _, last_location)) = transactions.last() else {
-        return Ok(());
-    };
-    let latest = Table::get_manifest(
-        dataset.state.object_store.as_ref(),
-        last_location,
-        &dataset.state.uri,
-        dataset.state.session.as_ref(),
-    )
-    .await?;
-    rebase.record_window(since, latest);
-    Ok(())
 }
 
 /// What an action-based transaction's attempt supplies for the fragment reuse
@@ -621,7 +593,7 @@ struct CommitWindow<'a> {
     dataset: Table,
     /// The rebase to finish against `dataset`.
     rebase: TransactionRebase<'a>,
-    other_transactions: Vec<NewTransaction>,
+    other_transactions: Vec<(u64, Arc<Transaction>)>,
     latest_location: Option<ManifestLocation>,
 }
 
@@ -665,16 +637,9 @@ async fn check_commit_window<'a>(
     .await?
     .with_read_version_dataset(read_version_dataset);
     rebase.load_current_lineage(&dataset).await?;
-    load_window(
-        &mut rebase,
-        &dataset,
-        checked_since.clone(),
-        &other_transactions,
-    )
-    .await?;
     let seen = other_transactions
         .iter()
-        .map(|(version, _, _)| *version)
+        .map(|(version, _)| *version)
         .collect::<HashSet<_>>();
     let missing = (checked_since.version + 1..=dataset.manifest.version)
         .filter(|version| !seen.contains(version))
@@ -721,7 +686,7 @@ async fn check_commit_window<'a>(
     }
 
     if let Some(read_schema) = identity_fence {
-        for (other_version, other_transaction, _) in other_transactions.iter() {
+        for (other_version, other_transaction) in other_transactions.iter() {
             conflict_resolver::refuse_field_identity_change(
                 read_schema,
                 other_transaction,
@@ -731,8 +696,14 @@ async fn check_commit_window<'a>(
     }
     let committed: Vec<(u64, &Transaction)> = other_transactions
         .iter()
-        .map(|(version, transaction, _)| (*version, transaction.as_ref()))
+        .map(|(version, transaction)| (*version, transaction.as_ref()))
         .collect();
+    // `dataset` is the latest after these commits: an action set is checked
+    // against them only when none is missing, which check_missing_versions
+    // enforces.
+    if rebase.checks_by_footprint() {
+        rebase.record_window(checked_since.clone(), dataset.manifest.clone());
+    }
     rebase.check_txns(&committed)?;
     Ok(CommitWindow {
         dataset,

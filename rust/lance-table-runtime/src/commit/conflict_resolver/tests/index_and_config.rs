@@ -580,7 +580,7 @@ fn test_create_json_indices_checks_tagged_rewrite_per_segment(
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
-        footprint_basis: Box::default(),
+        window_bounds: Default::default(),
     };
 
     let result = rebase.check_txn(&rewrite, 2);
@@ -979,13 +979,12 @@ async fn test_an_action_catch_up_is_checked_against_every_commit(
         ],
     )
     .await;
-    let (latest, transactions, _) =
-        crate::commit::transactions::load_and_sort_new_transactions_with_location(
-            &read,
-            crate::commit::TransactionReadSource::SessionCache,
-        )
-        .await
-        .unwrap();
+    let (latest, transactions) = crate::commit::transactions::load_and_sort_new_transactions(
+        &read,
+        crate::commit::TransactionReadSource::SessionCache,
+    )
+    .await
+    .unwrap();
     let mut rebase = TransactionRebase::try_new(
         &read,
         action_table_metadata_txn(read.manifest.version, "a"),
@@ -993,18 +992,11 @@ async fn test_an_action_catch_up_is_checked_against_every_commit(
     )
     .await
     .unwrap();
-    crate::commit::transaction::load_window(
-        &mut rebase,
-        &latest,
-        read.manifest.clone(),
-        &transactions,
-    )
-    .await
-    .unwrap();
+    rebase.record_window(read.manifest.clone(), latest.manifest.clone());
 
     let committed: Vec<(u64, &Transaction)> = transactions
         .iter()
-        .map(|(version, transaction, _)| (*version, transaction.as_ref()))
+        .map(|(version, transaction)| (*version, transaction.as_ref()))
         .collect();
     let result = rebase.check_txns(&committed);
     if conflicts {

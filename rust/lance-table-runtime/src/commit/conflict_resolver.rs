@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use crate::Table;
-use crate::commit::transactions::NewTransaction;
 use crate::commit::{CommitIndexHook, load_all_indices};
 use crate::frag_reuse::{
     SUPERSEDED_PRUNE_REBASED_TO_NOOP, TAGGED_TRIM_REBASED_TO_NOOP, TaggedTrimOutcome,
@@ -55,8 +54,11 @@ impl AppendIdempotencyKey<'_> {
 
     /// Search the commit window before checking ordinary rebase conflicts. A
     /// known match settles the outcome even if another version is missing.
-    pub(crate) fn committed_version(&self, transactions: &[NewTransaction]) -> Option<u64> {
-        transactions.iter().find_map(|(version, transaction, _)| {
+    pub(crate) fn committed_version(
+        &self,
+        transactions: &[(u64, Arc<Transaction>)],
+    ) -> Option<u64> {
+        transactions.iter().find_map(|(version, transaction)| {
             (matches!(transaction.operation, Operation::Append { .. })
                 && transaction
                     .transaction_properties
