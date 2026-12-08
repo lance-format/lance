@@ -575,6 +575,16 @@ impl<'a> CommitBuilder<'a> {
                     .into(),
             ));
         }
+        // Read version 0 makes the commit substitute the handle's version, so an
+        // action set would be judged against a version it never read.
+        if matches!(transaction.operation, Operation::CompositeOperation(_))
+            && transaction.read_version == 0
+        {
+            return Err(Error::invalid_input(
+                "an action set must name the version it read: a CompositeOperation \
+                 transaction cannot have read version 0",
+            ));
+        }
         let timeout = self.timeout;
         if let Some(t) = timeout
             && t.is_zero()

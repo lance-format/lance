@@ -52,6 +52,7 @@ use crate::system_index::mem_wal::{
     update_mem_wal_index_compacted_sstables,
 };
 use crate::transaction::UpdateMode::{RewriteColumns, RewriteRows};
+use crate::transaction::action::ApplyError;
 use crate::transaction::prepare::{FragReuseUpdate, PreparedIndices};
 use crate::transaction::row_version::resolve_update_version_metadata;
 use crate::transaction::update_map::apply_update_map;
@@ -859,6 +860,29 @@ impl Transaction {
         config: &ManifestBuildConfig,
         read_version_state: Option<ReadVersionState<'_>>,
     ) -> Result<(Manifest, Vec<IndexMetadata>)> {
+        self.build_manifest_prepared_or_apply_error(
+            current_manifest,
+            prepared,
+            transaction_file_path,
+            config,
+            read_version_state,
+        )?
+        .map_err(Error::from)
+    }
+
+    /// [`Self::build_manifest_prepared`], keeping an action set's apply failure
+    /// typed so the commit path can tell a rejection from other failures.
+    ///
+    /// The inner `Err` is an [`ApplyError`] from applying a
+    /// [`Operation::CompositeOperation`]; any other failure is the outer `Err`.
+    pub fn build_manifest_prepared_or_apply_error(
+        &self,
+        current_manifest: Option<&Manifest>,
+        prepared: PreparedIndices,
+        transaction_file_path: &str,
+        config: &ManifestBuildConfig,
+        read_version_state: Option<ReadVersionState<'_>>,
+    ) -> Result<std::result::Result<(Manifest, Vec<IndexMetadata>), ApplyError>> {
         // The production commit loop calls this path directly, so the only
         // operation that applies a definitions list has to be enforced here
         // rather than in the convenience wrapper: anything else would ignore
@@ -896,17 +920,15 @@ impl Transaction {
                      it cannot create one",
                 )
             })?;
-            return self
-                .build_manifest_from_actions(
-                    composite_operation,
-                    current_manifest,
-                    original_indices,
-                    transaction_file_path,
-                    config,
-                    read_version_state,
-                    &frag_reuse,
-                )
-                .map_err(Error::from);
+            return Ok(self.build_manifest_from_actions(
+                composite_operation,
+                current_manifest,
+                original_indices,
+                transaction_file_path,
+                config,
+                read_version_state,
+                &frag_reuse,
+            ));
         }
 
         if config.use_stable_row_ids()
@@ -2242,7 +2264,7 @@ impl Transaction {
         validate_clustering_of(&manifest, &changed_clustering_references)?;
 
         validate_non_reusable_field_id_flags(&manifest)?;
-        Ok((manifest, final_indices))
+        Ok(Ok((manifest, final_indices)))
     }
 
     /// Definitions key on field ids, so allocating one commits the table to
