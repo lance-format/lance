@@ -21,16 +21,11 @@ use crate::rowids::read_row_ids;
 use crate::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use crate::system_index::mem_wal::{CompactedSsTable, MEM_WAL_INDEX_NAME};
 use crate::transaction::action::{AddOverlays, ConfigUpdate};
-use crate::transaction::{Operation, RewriteGroup, RewrittenIndex, Transaction};
+use crate::transaction::{Operation, RewriteGroup, RewrittenIndex};
 
 impl Footprint {
-    /// What `transaction`, which read `read`, reads and writes. An action
-    /// set's footprint is its actions'.
-    pub fn of(transaction: &Transaction, read: &Manifest) -> Self {
-        Self::of_operation(&transaction.operation, read)
-    }
-
-    fn of_operation(operation: &Operation, read: &Manifest) -> Self {
+    /// What the named `operation`, which read `read`, reads and writes.
+    pub(super) fn of_named(operation: &Operation, read: &Manifest) -> Self {
         let mut footprint = Self::default();
         match operation {
             Operation::CompositeOperation(composite_operation) => {
