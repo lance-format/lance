@@ -23,7 +23,7 @@ use lance_core::Result;
 
 use crate::expr::safe_coerce_scalar;
 use crate::logical_expr::{ColumnTypes, coerce_expr, resolve_column_type};
-use crate::planner::Planner;
+use crate::planner::{Planner, parse_decimal};
 
 /// Inclusive lower and exclusive upper bounds, exactly representable as f64.
 fn int_bounds(data_type: &DataType) -> Option<(f64, f64)> {
@@ -222,7 +222,8 @@ fn decimal_scalar(units: i256, data_type: &DataType) -> Option<ScalarValue> {
 /// column's precision.
 ///
 /// Operands outside the precision compare as constants: Arrow requires every
-/// decimal value to fit its precision.
+/// decimal value to fit its precision. A float operand, which only constant
+/// folding produces, compares as its shortest round-trip decimal.
 fn lower_decimal(
     column: &Expr,
     op: Operator,
@@ -249,7 +250,30 @@ fn lower_decimal(
             data_type,
         });
     }
-    let (value, value_scale) = exact_value(&scalar)?;
+    let (value, value_scale) = match &scalar {
+        // A float operand is a constant the planner folded, such as
+        // `0.1 + 0.2`, so no digits as written remain. It compares as the
+        // shortest decimal that rounds back to the same f64.
+        ScalarValue::Float16(_) | ScalarValue::Float32(_) | ScalarValue::Float64(_) => {
+            let ScalarValue::Float64(Some(float)) = scalar.cast_to(&DataType::Float64).ok()? else {
+                return None;
+            };
+            if !float.is_finite() {
+                // Float filters treat every NaN as above finite values.
+                return Some(Lowered {
+                    column: column.clone(),
+                    data_type,
+                    comparison: out_of_range(op, float.is_nan() || float > 0.0)?,
+                    needs_rewrite: true,
+                });
+            }
+            exact_value(&parse_decimal(
+                &format!("{:e}", float.abs()),
+                float.is_sign_negative(),
+            )?)?
+        }
+        _ => exact_value(&scalar)?,
+    };
     let ten = i256::from_i128(10);
     let max = ten
         .checked_pow(u32::from(precision))?
@@ -931,6 +955,14 @@ mod tests {
     #[case::below_one_unit(PRICE, "d > 0.001", 0, Some(false))]
     #[case::below_one_unit_gt(PRICE, "d > 0.001", 1, Some(true))]
     #[case::nested(PRICE, "d = (0.05)", 5, Some(true))]
+    #[case::float_arithmetic(PRICE, "d > 0.1 + 0.2", 30, Some(false))]
+    #[case::float_arithmetic_above(PRICE, "d > 0.1 + 0.2", 31, Some(true))]
+    #[case::float_product(PRICE, "d = 10 * 1.5", 1500, Some(true))]
+    #[case::float_quotient(PRICE, "d = 1.0 / 4", 25, Some(true))]
+    #[case::float_between(PRICE, "d BETWEEN 0.1 * 2 AND 0.3", 20, Some(true))]
+    #[case::float_in_list(PRICE, "d IN (0.1 * 2, 1)", 20, Some(true))]
+    #[case::float_negative(PRICE, "d < -0.1 * 0.5", -6, Some(true))]
+    #[case::float_infinite(PRICE, "d < 1e308 * 10", 0, Some(true))]
     #[case::cast(PRICE, "d < CAST('0.055' AS DECIMAL(5, 3))", 5, Some(true))]
     #[case::simple_case(
         PRICE,
