@@ -598,7 +598,6 @@ static OFFSETS_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
 
 const DEFAULT_SHUFFLE_BATCH_BYTES: usize = 128 * 1024 * 1024;
 const MIN_CONSTRAINED_SHUFFLE_BATCH_BYTES: usize = 1024 * 1024;
-const CONSTRAINED_SHUFFLE_CGROUP_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Maximum resident size of the preloaded offsets table.
 ///
@@ -609,21 +608,19 @@ const DEFAULT_MAX_PRELOADED_OFFSETS_BYTES: usize = 256 * 1024 * 1024;
 const MAX_PRELOADED_OFFSETS_BYTES_ENV: &str = "LANCE_SHUFFLE_MAX_PRELOADED_OFFSETS_BYTES";
 
 fn default_shuffle_batch_bytes_for_limit(memory_limit: Option<u64>) -> usize {
-    match memory_limit {
-        Some(limit) if limit < CONSTRAINED_SHUFFLE_CGROUP_THRESHOLD_BYTES => (limit / 16).clamp(
+    match lance_core::memory::constrained_cgroup_limit_bytes(memory_limit) {
+        Some(limit) => (limit / 16).clamp(
             MIN_CONSTRAINED_SHUFFLE_BATCH_BYTES as u64,
             DEFAULT_SHUFFLE_BATCH_BYTES as u64,
         ) as usize,
-        _ => DEFAULT_SHUFFLE_BATCH_BYTES,
+        None => DEFAULT_SHUFFLE_BATCH_BYTES,
     }
 }
 
 fn default_max_preloaded_offsets_bytes_for_limit(memory_limit: Option<u64>) -> usize {
-    match memory_limit {
-        Some(limit) if limit < CONSTRAINED_SHUFFLE_CGROUP_THRESHOLD_BYTES => {
-            (limit / 32).min(DEFAULT_MAX_PRELOADED_OFFSETS_BYTES as u64) as usize
-        }
-        _ => DEFAULT_MAX_PRELOADED_OFFSETS_BYTES,
+    match lance_core::memory::constrained_cgroup_limit_bytes(memory_limit) {
+        Some(limit) => (limit / 32).min(DEFAULT_MAX_PRELOADED_OFFSETS_BYTES as u64) as usize,
+        None => DEFAULT_MAX_PRELOADED_OFFSETS_BYTES,
     }
 }
 

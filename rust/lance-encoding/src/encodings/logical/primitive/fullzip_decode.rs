@@ -46,8 +46,6 @@ mod structure;
 const LARGE_PAGE_LOAD_BYTES: u64 = 32 * 1024 * 1024;
 /// Minimum simple full-zip shard size under tight process cgroup limits.
 const MIN_SIMPLE_PAGE_LOAD_BYTES: u64 = 1024 * 1024;
-/// Process cgroup memory limits below this use smaller simple full-zip shards.
-const CONSTRAINED_CGROUP_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const CGROUP_SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 fn cached_cgroup_memory_limit_bytes() -> Option<u64> {
@@ -74,12 +72,12 @@ fn cached_cgroup_memory_limit_bytes() -> Option<u64> {
 /// (16 MiB) so `FileScheduler` does not split and coalesce whole pages. Larger
 /// workers keep single-task reads up to 64 MiB and shard larger pages at 32 MiB.
 fn simple_page_load_policy(memory_limit: Option<u64>) -> (u64, u64) {
-    match memory_limit {
-        Some(limit) if limit < CONSTRAINED_CGROUP_THRESHOLD_BYTES => {
+    match lance_core::memory::constrained_cgroup_limit_bytes(memory_limit) {
+        Some(limit) => {
             let load_bytes = (limit / 64).clamp(MIN_SIMPLE_PAGE_LOAD_BYTES, LARGE_PAGE_LOAD_BYTES);
             (load_bytes, load_bytes)
         }
-        _ => (LARGE_PAGE_LOAD_BYTES, 2 * LARGE_PAGE_LOAD_BYTES),
+        None => (LARGE_PAGE_LOAD_BYTES, 2 * LARGE_PAGE_LOAD_BYTES),
     }
 }
 

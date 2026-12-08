@@ -140,11 +140,10 @@ static CONSTRAINED_SPLIT_SHUFFLE: Semaphore = Semaphore::const_new(1);
 pub(in crate::index) fn constrained_vector_batch_bytes_for_limit(
     memory_limit: Option<u64>,
 ) -> Option<usize> {
-    let limit = memory_limit?;
+    let limit = lance_core::memory::constrained_cgroup_limit_bytes(memory_limit)?;
     // Leave room for decoding, transform copies, cached pages and the
     // allocator. Keep the normal pipeline on workers with at least 2 GiB.
-    let batch_bytes = (limit / 64).max(1);
-    (batch_bytes < RAW_VECTOR_FETCH_BYTES as u64).then_some(batch_bytes as usize)
+    Some((limit / 64).clamp(1, RAW_VECTOR_FETCH_BYTES as u64) as usize)
 }
 
 pub(in crate::index) fn constrained_vector_batch_bytes() -> Option<usize> {
