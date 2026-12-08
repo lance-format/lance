@@ -929,9 +929,7 @@ mod tests {
             num_rows: 64,
             priority: 0,
             encoding: PageEncoding::Structural(Box::new(PageLayout {
-                layout: Some(Layout::BlobLayout(Box::new(
-                    lance_encoding::format::metadata::BlobLayout::default(),
-                ))),
+                layout: Some(Layout::BlobLayout(Box::default())),
             })),
             buffer_offsets_and_sizes: Arc::from([(0u64, 512u64)]),
         };
