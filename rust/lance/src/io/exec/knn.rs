@@ -1717,6 +1717,21 @@ impl ANNIvfSubIndexExec {
     pub fn prefilter_source(&self) -> &PreFilterSource {
         &self.prefilter_source
     }
+
+    /// Returns the quantized refinement candidate overfetch factor, if configured.
+    pub fn quantized_refine_factor(&self) -> Option<u32> {
+        self.quantized_refine_factor
+    }
+
+    /// Returns the stale-overlay row-address block mask, if configured.
+    pub fn overlay_block(&self) -> Option<&RowAddrMask> {
+        self.overlay_block.as_ref()
+    }
+
+    /// Returns the external row-address restriction mask, if configured.
+    pub fn external_mask(&self) -> Option<&Arc<RowAddrMask>> {
+        self.external_mask.as_ref()
+    }
 }
 
 impl DisplayAs for ANNIvfSubIndexExec {
@@ -1772,7 +1787,8 @@ impl ANNIvfEarlySearchResults {
     fn new(deltas_remaining: usize, k: usize) -> Self {
         Self {
             k,
-            initial_ids: Mutex::new(Vec::with_capacity(k)),
+            // k can exceed the number of indexed rows. Allocate as results arrive.
+            initial_ids: Mutex::new(Vec::new()),
             num_results_found: AtomicUsize::new(0),
             deltas_remaining: AtomicUsize::new(deltas_remaining),
             all_deltas_done: Notify::new(),
@@ -2275,7 +2291,7 @@ fn quantized_top_k(batch: &RecordBatch, query: &Query) -> Result<RecordBatch> {
 
     let lower_bound = query.lower_bound.unwrap_or(f32::MIN);
     let upper_bound = query.upper_bound.unwrap_or(f32::MAX);
-    let mut top_results = BinaryHeap::with_capacity(query.k);
+    let mut top_results = BinaryHeap::with_capacity(query.k.min(row_ids.len()));
     for row_idx in 0..row_ids.len() {
         if row_ids.is_null(row_idx) || distances.is_null(row_idx) {
             continue;
@@ -4156,6 +4172,43 @@ mod tests {
             approx_mode: Default::default(),
             segment_ef: Default::default(),
             rq_graph_scoring: Default::default(),
+        }
+    }
+
+    #[rstest]
+    #[case::empty(0, 0)]
+    #[case::values_and_nulls(0, 5)]
+    #[case::null_distance(2, 1)]
+    #[case::nan_distance(3, 1)]
+    #[case::null_row_id(4, 1)]
+    fn test_quantized_top_k_large_k(
+        #[case] offset: usize,
+        #[case] rows: usize,
+        #[values(1, usize::MAX)] k: usize,
+    ) {
+        let batch = arrow_array::record_batch!(
+            (
+                DIST_COL,
+                Float32,
+                [Some(3.0), Some(1.0), None, Some(f32::NAN), Some(2.0)]
+            ),
+            (
+                ROW_ID,
+                UInt64,
+                [Some(10), Some(20), Some(30), Some(40), None]
+            )
+        )
+        .unwrap()
+        .slice(offset, rows);
+        let query = Query { k, ..base_query() };
+        let result = quantized_top_k(&batch, &query).unwrap();
+        let mut expected = if rows == 5 { vec![20, 10] } else { vec![] };
+        expected.truncate(k);
+        let row_ids = result[ROW_ID].as_primitive::<UInt64Type>();
+        assert_eq!(row_ids.values().as_ref(), expected);
+        let distances = result[DIST_COL].as_primitive::<Float32Type>();
+        for (&row_id, &distance) in row_ids.values().iter().zip(distances.values()) {
+            assert_eq!(distance, if row_id == 20 { 1.0 } else { 3.0 });
         }
     }
 

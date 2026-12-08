@@ -85,7 +85,7 @@ use log::info;
 use object_store::path::Path;
 use prost::Message;
 use roaring::{RoaringBitmap, RoaringTreemap};
-use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use tracing::{Level, instrument, span};
 
 use crate::Dataset;
@@ -132,6 +132,93 @@ const MULTIVECTOR_FETCHES_IN_FLIGHT: usize = 4;
 /// Vectors a join routes and quantizes at a time before handing them to the
 /// shuffler, whatever the fetched rows expanded to.
 const JOIN_VECTORS_PER_BATCH: usize = 1024;
+
+/// Limit concurrent raw split shuffles in a small process cgroup. A cancelled
+/// shuffle can still have a transform running on a Tokio worker.
+static CONSTRAINED_SPLIT_SHUFFLE: Semaphore = Semaphore::const_new(1);
+
+pub(in crate::index) fn constrained_vector_batch_bytes_for_limit(
+    memory_limit: Option<u64>,
+) -> Option<usize> {
+    let limit = memory_limit?;
+    // Leave room for decoding, transform copies, cached pages and the
+    // allocator. Keep the normal pipeline on workers with at least 2 GiB.
+    let batch_bytes = (limit / 64).max(1);
+    (batch_bytes < RAW_VECTOR_FETCH_BYTES as u64).then_some(batch_bytes as usize)
+}
+
+pub(in crate::index) fn constrained_vector_batch_bytes() -> Option<usize> {
+    constrained_vector_batch_bytes_for_limit(lance_core::memory::cgroup_memory_limit_bytes())
+}
+
+pub(super) fn constrained_split_sample_bytes_for_limit(memory_limit: Option<u64>) -> Option<usize> {
+    let batch_bytes = constrained_vector_batch_bytes_for_limit(memory_limit)?;
+    let limit = memory_limit?;
+    Some(((limit / 16) as usize).max(batch_bytes))
+}
+
+pub(super) fn constrained_split_sample_bytes() -> Option<usize> {
+    constrained_split_sample_bytes_for_limit(lance_core::memory::cgroup_memory_limit_bytes())
+}
+
+/// Apply cgroup-aware scan bounds before decoding any vector fragment when the
+/// process runs under a small (< 2 GiB) memory limit.
+pub(in crate::index) fn configure_constrained_vector_scan(
+    scanner: &mut crate::dataset::scanner::Scanner,
+    dataset: &Dataset,
+    column: &str,
+    batch_bytes: usize,
+) -> Result<()> {
+    let (vector_type, _) = get_vector_type(dataset.schema(), column)?;
+    let is_multivector = matches!(vector_type, datatypes::DataType::List(_));
+    let batch_rows = if is_multivector {
+        // Multivector row widths are unknown until read: decode one row at a
+        // time so we never materialize a 64-row sample or multi-row buffer.
+        1
+    } else {
+        let field = dataset
+            .schema()
+            .field(column)
+            .ok_or_else(|| Error::invalid_input(format!("column {column} not found")))?;
+        let arrow_field = Field::from(field);
+        let dimension = utils::get_vector_dim(dataset.schema(), column)?;
+        let row_bytes = dimension
+            .saturating_mul(vector_field_element_width(&arrow_field))
+            .saturating_add(size_of::<u64>());
+        (batch_bytes / row_bytes.max(1)).max(1)
+    };
+    scanner
+        .batch_size(batch_rows)
+        .batch_readahead(1)
+        .fragment_readahead(1)
+        .io_buffer_size(batch_bytes as u64);
+    Ok(())
+}
+
+struct SplitShuffleBudget {
+    batch_bytes: usize,
+    _permit: SemaphorePermit<'static>,
+}
+
+impl SplitShuffleBudget {
+    async fn acquire() -> Result<Option<Arc<Self>>> {
+        Self::acquire_for_limit(lance_core::memory::cgroup_memory_limit_bytes()).await
+    }
+
+    async fn acquire_for_limit(memory_limit: Option<u64>) -> Result<Option<Arc<Self>>> {
+        let Some(batch_bytes) = constrained_vector_batch_bytes_for_limit(memory_limit) else {
+            return Ok(None);
+        };
+        let permit = CONSTRAINED_SPLIT_SHUFFLE
+            .acquire()
+            .await
+            .map_err(|_| Error::internal("IVF split shuffle admission closed"))?;
+        Ok(Some(Arc::new(Self {
+            batch_bytes,
+            _permit: permit,
+        })))
+    }
+}
 
 /// One oversized partition and the number of partitions it is split into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1091,6 +1178,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                     quantizer,
                     source.open().await?,
                     shuffler,
+                    None,
                 )
                 .await?;
                 guard.input.vectors = pipeline::VectorInput::Shuffled { source, reader };
@@ -1101,7 +1189,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                     return Err(Error::internal("explicit shuffle lost its stream"));
                 };
                 let reader =
-                    pipeline::shuffle_and_quantize(&options, ivf, quantizer, data, shuffler)
+                    pipeline::shuffle_and_quantize(&options, ivf, quantizer, data, shuffler, None)
                         .await?;
                 guard.input.vectors = pipeline::VectorInput::Prepared(reader);
             }
@@ -1779,6 +1867,7 @@ async fn shuffle_transformed(
     code_column: &'static str,
     ivf_params: Option<&IvfBuildParams>,
     shuffler: &dyn Shuffler,
+    split_budget: Option<Arc<SplitShuffleBudget>>,
 ) -> Result<Option<Box<dyn ShuffleReader>>> {
     let precomputed_partitions = if let Some(params) = ivf_params {
         load_precomputed_partitions_if_available(params)
@@ -1789,11 +1878,30 @@ async fn shuffle_transformed(
     };
 
     let partition_map = Arc::new(precomputed_partitions);
+    let (data, transform_concurrency) = if let Some(budget) = &split_budget {
+        // Keep admission while the reader finishes a take or decodes a replay
+        // batch, including when the caller drops the shuffle during that read.
+        let data = stream::try_unfold((data, budget.clone()), |mut state| async move {
+            lance_core::utils::tokio::spawn(async move {
+                let batch = state.0.try_next().await?;
+                Ok(batch.map(|batch| (batch, state)))
+            })
+            .await
+            .map_err(|err| Error::internal(format!("split shuffle read task failed: {err}")))?
+        });
+        (data.boxed(), 1)
+    } else {
+        (data, get_num_compute_intensive_cpus())
+    };
     let mut transformed_stream = Box::pin(
         data.map(move |batch| {
             let partition_map = partition_map.clone();
             let ivf_transformer = transformer.clone();
+            let split_budget = split_budget.clone();
             lance_core::utils::tokio::spawn(async move {
+                // A task can outlive its caller. Retain admission until it
+                // drops the raw data and any transform intermediates.
+                let _split_budget = split_budget;
                 let mut batch = batch?;
                 if !partition_map.is_empty() {
                     let row_ids = &batch[ROW_ID];
@@ -1843,7 +1951,7 @@ async fn shuffle_transformed(
                 }
             })
         })
-        .buffered(get_num_compute_intensive_cpus())
+        .buffered(transform_concurrency)
         .map(|x| x.map_err(|e| Error::internal(format!("shuffle transform task failed: {e}")))?)
         .peekable(),
     );

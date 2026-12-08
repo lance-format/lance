@@ -97,6 +97,16 @@ struct DecodedFileNames {
     encode_for_read: bool,
 }
 
+/// Keep body retries at the reader boundary, where response metadata is checked.
+#[derive(Clone)]
+pub(crate) struct SnapshotGet;
+
+/// Whether an ETag can identify one generation in a conditional read.
+#[doc(hidden)]
+pub fn strong_etag(etag: &str) -> bool {
+    !etag.is_empty() && etag != "*" && !etag.starts_with("W/")
+}
+
 /// Rewrite the listed files of `dir` to locations that reopen them.
 ///
 /// PrefixStore may have removed only part of the displayed parent, and file reads use the
@@ -1714,15 +1724,40 @@ impl ObjectStore {
     /// Parameters
     /// - ``path``: Absolute path to the file.
     pub async fn open(&self, path: &Path) -> Result<Box<dyn Reader>> {
+        self.open_range_reader(path, None).await
+    }
+
+    /// Open a reader that can fetch individual ranges even for small files.
+    ///
+    /// `known_size` is the file length in bytes. Pass `Some` to use a stored
+    /// length without checking it against the object. With `None`, the reader
+    /// looks up the length when it needs it.
+    ///
+    /// Use [`Self::open_with_size_u64`] to allow whole-file buffering for small files.
+    ///
+    /// ```
+    /// # use lance_io::object_store::ObjectStore;
+    /// # use object_store::path::Path;
+    /// # async fn example(store: &ObjectStore, path: &Path) -> lance_core::Result<()> {
+    /// let reader = store.open_range_reader(path, Some(1024)).await?;
+    /// let bytes = reader.get_range_u64(1000..1024).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn open_range_reader(
+        &self,
+        path: &Path,
+        known_size: Option<u64>,
+    ) -> Result<Box<dyn Reader>> {
         let io_parallelism = self.io_parallelism();
         match self.scheme.as_str() {
             "file" if self.has_direct_local_paths() => {
                 LocalObjectReader::open_with_tracker(
                     path,
                     self.block_size,
-                    None,
+                    known_size,
                     Arc::new(self.io_tracker.clone()),
                     io_parallelism,
+                    None,
                 )
                 .await
             }
@@ -1731,7 +1766,7 @@ impl ObjectStore {
                 DirectObjectReader::open_with_tracker(
                     path,
                     self.block_size,
-                    None,
+                    known_size,
                     Arc::new(self.io_tracker.clone()),
                     io_parallelism,
                 )
@@ -1748,7 +1783,7 @@ impl ObjectStore {
                     UringCurrentThreadReader::open(
                         path,
                         self.block_size,
-                        None,
+                        known_size,
                         Arc::new(self.io_tracker.clone()),
                         self.io_parallelism.override_value(),
                     )
@@ -1757,7 +1792,7 @@ impl ObjectStore {
                     UringReader::open(
                         path,
                         self.block_size,
-                        None,
+                        known_size,
                         Arc::new(self.io_tracker.clone()),
                         self.io_parallelism.override_value(),
                     )
@@ -1765,11 +1800,11 @@ impl ObjectStore {
                 }
             }
             _ => Ok(Box::new(
-                CloudObjectReader::new(
+                CloudObjectReader::new_with_size_u64(
                     self.inner.clone(),
                     path.clone(),
                     self.block_size,
-                    None,
+                    known_size,
                     self.download_retry_count,
                 )?
                 .with_transport_stats(self.is_cloud())
@@ -1803,10 +1838,11 @@ impl ObjectStore {
         path: &Path,
         known_size: u64,
     ) -> Result<Box<dyn Reader>> {
-        let io_parallelism = self.io_parallelism();
         // If we know the file is really small, we can read the whole thing
         // as a single request.
         if known_size <= self.block_size.min(isize::MAX as usize) as u64 {
+            // Opening a reader fixes the store's I/O parallelism on first use.
+            self.io_parallelism();
             let known_size = known_size as usize;
             let reader = if self.is_cloud() {
                 SmallReader::new_with_transport_stats(
@@ -1826,67 +1862,41 @@ impl ObjectStore {
             return Ok(Box::new(reader));
         }
 
-        match self.scheme.as_str() {
-            "file" if self.has_direct_local_paths() => {
-                LocalObjectReader::open_with_tracker(
-                    path,
-                    self.block_size,
-                    Some(known_size),
-                    Arc::new(self.io_tracker.clone()),
-                    io_parallelism,
-                )
-                .await
-            }
-            #[cfg(target_os = "linux")]
-            "file+direct" if self.has_direct_local_paths() => {
-                DirectObjectReader::open_with_tracker(
-                    path,
-                    self.block_size,
-                    Some(known_size),
-                    Arc::new(self.io_tracker.clone()),
-                    io_parallelism,
-                )
-                .await
-            }
-            #[cfg(target_os = "linux")]
-            "file+uring" if self.has_direct_local_paths() => {
-                // Check if current-thread mode enabled
-                let use_current_thread = std::env::var("LANCE_URING_CURRENT_THREAD")
-                    .map(|v| str_is_truthy(&v))
-                    .unwrap_or(false);
+        self.open_range_reader(path, Some(known_size)).await
+    }
 
-                if use_current_thread {
-                    UringCurrentThreadReader::open(
-                        path,
-                        self.block_size,
-                        Some(known_size),
-                        Arc::new(self.io_tracker.clone()),
-                        self.io_parallelism.override_value(),
-                    )
-                    .await
-                } else {
-                    UringReader::open(
-                        path,
-                        self.block_size,
-                        Some(known_size),
-                        Arc::new(self.io_tracker.clone()),
-                        self.io_parallelism.override_value(),
-                    )
-                    .await
-                }
-            }
-            _ => Ok(Box::new(
-                CloudObjectReader::new_with_size_u64(
-                    self.inner.clone(),
-                    path.clone(),
-                    self.block_size,
-                    Some(known_size),
-                    self.download_retry_count,
-                )?
-                .with_transport_stats(self.is_cloud())
-                .with_io_parallelism(io_parallelism),
-            )),
+    /// Read an immutable published object with the generation from its listing.
+    #[doc(hidden)]
+    pub async fn open_with_expected_generation(
+        &self,
+        path: &Path,
+        size: u64,
+        etag: &str,
+    ) -> Result<Box<dyn Reader>> {
+        let io_parallelism = self.io_parallelism();
+        if self.has_direct_local_paths() {
+            return LocalObjectReader::open_with_tracker(
+                path,
+                self.block_size,
+                Some(size),
+                Arc::new(self.io_tracker.clone()),
+                io_parallelism,
+                Some(etag),
+            )
+            .await;
         }
+        Ok(Box::new(
+            CloudObjectReader::new_with_size_u64(
+                self.inner.clone(),
+                path.clone(),
+                self.block_size,
+                Some(size),
+                self.download_retry_count,
+            )?
+            .with_transport_stats(self.is_cloud())
+            .with_io_parallelism(io_parallelism)
+            .with_expected_generation(etag, size),
+        ))
     }
 
     /// Open a file after verifying its complete length against a checkpoint.
@@ -2033,6 +2043,17 @@ impl ObjectStore {
             self.download_retry_count,
         )
         .await
+    }
+
+    /// Read a snapshot whose body retries must verify the resumed generation.
+    #[doc(hidden)]
+    pub async fn read_snapshot_stream(
+        &self,
+        path: &Path,
+        mut options: object_store::GetOptions,
+    ) -> object_store::Result<(ObjectMeta, Range<u64>, crate::traits::ByteStream)> {
+        options.extensions.insert(SnapshotGet);
+        self.read_object_stream(path, options).await
     }
 
     /// Publish a payload without buffering it through a Lance writer.
@@ -5116,6 +5137,49 @@ mod tests {
         let reader = ObjectStore::open_local(&file_path).await.unwrap();
         let buf = reader.get_range_u64(0..5).await.unwrap();
         assert_eq!(buf.as_ref(), b"LOCAL");
+    }
+
+    #[tokio::test]
+    async fn test_local_expected_generation() {
+        let directory = TempStdDir::default();
+        let file = directory.join("manifest");
+        let replacement = directory.join("replacement");
+        let data = b"published";
+        write(&file, data).unwrap();
+        let path = Path::from_filesystem_path(&file).unwrap();
+        let store = ObjectStore::local();
+        let meta = store.inner.head(&path).await.unwrap();
+        let etag = meta.e_tag.unwrap();
+        let bare_etag = etag.strip_prefix('"').unwrap().strip_suffix('"').unwrap();
+        let reader = store
+            .open_with_expected_generation(&path, meta.size, &etag)
+            .await
+            .unwrap();
+        let legacy_reader = store
+            .open_with_expected_generation(&path, meta.size, bare_etag)
+            .await
+            .unwrap();
+
+        write(&replacement, b"different").unwrap();
+        // Some filesystems cannot distinguish two writes made in quick succession.
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+        std::fs::rename(replacement, file).unwrap();
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), data);
+        assert_eq!(legacy_reader.get_all().await.unwrap().as_ref(), data);
+        let result = store
+            .open_with_expected_generation(&path, meta.size, &etag)
+            .await;
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("generation changed")
+        );
     }
 
     #[cfg(unix)]

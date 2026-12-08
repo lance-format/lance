@@ -56,7 +56,6 @@ use super::refs::{REFS_DIR, TagContents, normalize_branch};
 use crate::dataset::TRANSACTIONS_DIR;
 use crate::{Dataset, utils::temporal::utc_now};
 use chrono::{DateTime, TimeDelta, Utc};
-use dashmap::DashSet;
 use futures::future::try_join_all;
 use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use humantime::parse_duration;
@@ -84,13 +83,15 @@ use lance_table::{
 use object_store::ObjectMeta;
 use object_store::path::Path;
 use prost::Message;
+use roaring::RoaringBitmap;
 
 use std::fmt::Debug;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet, hash_map::Entry},
     future,
+    path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
@@ -109,6 +110,24 @@ struct ReferencedFiles {
     /// fragment-reuse-index entries. Resolved from
     /// [`CleanupInspection::frag_reuse_entries`] before deletion decisions.
     frag_reuse_map_ids: HashSet<String>,
+}
+
+#[derive(Default)]
+struct BaseDataReferences {
+    directories: HashMap<u32, Path>,
+    local_external_data: Vec<((String, u32), LocalExternalData)>,
+    skip_local_data_gc: bool,
+}
+
+#[derive(Clone, Debug)]
+struct LocalExternalData {
+    store: Arc<ObjectStore>,
+    paths: HashSet<Path>,
+}
+
+struct LocalDataReferences {
+    canonical_dir: PathBuf,
+    retained: HashSet<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -326,6 +345,34 @@ fn remove_prefix(path: &Path, prefix: &Path) -> Path {
     Path::from_iter(relative_parts.unwrap())
 }
 
+fn is_local_scheme(scheme: &str) -> bool {
+    matches!(
+        scheme,
+        "file" | "file-object-store" | "file+uring" | "file+direct"
+    )
+}
+
+fn relative_local_data_path(
+    owner: &std::path::Path,
+    path: &std::path::Path,
+) -> Result<Option<Path>> {
+    // Check the native path before converting to an object key, which does not
+    // carry a UNC server name.
+    if !path.starts_with(owner) {
+        return Ok(None);
+    }
+    let owner = Path::from_absolute_path(owner)?;
+    let path = Path::from_absolute_path(path)?;
+    let parts = path.prefix_match(&owner).ok_or_else(|| {
+        Error::internal(format!(
+            "Cannot map canonical local path {path} under {owner}"
+        ))
+    })?;
+    Ok(Some(Path::from_iter(
+        std::iter::once("data".into()).chain(parts),
+    )))
+}
+
 /// Whether `uri` may refer to `base`.
 /// Unknown locations match so cleanup does not delete live files.
 fn may_be_same_location(
@@ -352,13 +399,7 @@ fn may_be_same_location(
     if !same_store {
         return false;
     }
-    let is_local = |scheme: &str| {
-        matches!(
-            scheme,
-            "file" | "file-object-store" | "file+uring" | "file+direct"
-        )
-    };
-    if !is_local(store.scheme()) || !is_local(url.scheme()) {
+    if !is_local_scheme(store.scheme()) || !is_local_scheme(url.scheme()) {
         return path == *base;
     }
     if path == *base {
@@ -437,6 +478,7 @@ struct CleanupTask<'a> {
     ignored_manifests: HashSet<Path>,
     track_removed_manifests: bool,
     include_referenced_branches: bool,
+    canonical_local_data_dir: OnceCell<Option<PathBuf>>,
 }
 
 /// Cache identity includes the cleanup owner's base IDs.
@@ -478,6 +520,10 @@ struct CleanupInspection {
     /// referenced by at least one manifest file (potentially an old one) and
     /// so we know that they are not part of an ongoing operation.
     verified_files: ReferencedFiles,
+    /// A retained local base reference could not be mapped to a physical path.
+    skip_local_data_gc: bool,
+    /// Retained files in external local directories may be symlink aliases.
+    local_external_data: HashMap<(String, u32), LocalExternalData>,
     /// Track tagged old versions in case we want to raise a `CleanupError`.
     tagged_old_versions: HashSet<u64>,
     /// Source versions whose files are still referenced by descendant branches.
@@ -499,6 +545,17 @@ struct CleanupInspection {
 }
 
 impl CleanupInspection {
+    fn retain_external_local_data(&mut self, data: Vec<((String, u32), LocalExternalData)>) {
+        for (binding, files) in data {
+            match self.local_external_data.entry(binding) {
+                Entry::Occupied(mut entry) => entry.get_mut().paths.extend(files.paths),
+                Entry::Vacant(entry) => {
+                    entry.insert(files);
+                }
+            }
+        }
+    }
+
     /// Retained-manifest floor of the cutoff for `read_dir_all(..., unmodified_since)`.
     ///
     /// When every retained version is newer than every deleted one, the files of
@@ -530,14 +587,19 @@ fn is_removed_detached_version(location: &ManifestLocation, base: &Path, error: 
         && error.is_not_found()
 }
 
-async fn read_manifest_and_indexes(
+async fn read_cleanup_manifest(
     object_store: &ObjectStore,
     location: &ManifestLocation,
+    include_indexes: bool,
 ) -> Result<(Manifest, Vec<IndexMetadata>)> {
     let manifest = read_manifest(object_store, &location.path, location.size).await?;
     ensure_can_read_manifest(&manifest)?;
-    ensure_can_write_manifest(&manifest)?;
-    let indexes = read_manifest_indexes(object_store, location, &manifest).await?;
+    let indexes = if include_indexes {
+        ensure_can_write_manifest(&manifest)?;
+        read_manifest_indexes(object_store, location, &manifest).await?
+    } else {
+        Vec::new()
+    };
     Ok((manifest, indexes))
 }
 
@@ -549,9 +611,10 @@ async fn read_listed_manifest(
     object_store: &ObjectStore,
     location: ManifestLocation,
     base: &Path,
+    include_indexes: bool,
 ) -> (ManifestLocation, Result<(Manifest, Vec<IndexMetadata>)>) {
     let canonical = ManifestNamingScheme::V2.manifest_path(base, location.version);
-    match read_manifest_and_indexes(object_store, &location).await {
+    match read_cleanup_manifest(object_store, &location, include_indexes).await {
         Err(error)
             if is_detached_version(location.version)
                 && location.path != canonical
@@ -563,7 +626,7 @@ async fn read_listed_manifest(
                 e_tag: None,
                 ..location
             };
-            let read = read_manifest_and_indexes(object_store, &location).await;
+            let read = read_cleanup_manifest(object_store, &location, include_indexes).await;
             (location, read)
         }
         read => (location, read),
@@ -888,6 +951,7 @@ impl<'a> CleanupTask<'a> {
             ignored_manifests,
             track_removed_manifests,
             include_referenced_branches,
+            canonical_local_data_dir: OnceCell::new(),
         })
     }
 
@@ -972,27 +1036,33 @@ impl<'a> CleanupTask<'a> {
         )?;
         let mut final_result = CleanupRunResult::default();
         let candidate_file_limit = self.action.candidate_file_limit();
-        // First check if we need to clean referenced branches
-        // For cases that referenced branches never clean and the current cleanup cannot clean anything
-        // This must happen before cleaning the current branch if the setting is enabled.
-
-        let referenced_branches: Vec<(String, u64)> =
-            self.find_referenced_branches(&expiry).await?;
-        if self.include_referenced_branches {
-            final_result.referenced_branches = referenced_branches
+        let referenced_branches = self.find_referenced_branches().await?;
+        let expiring_sources = self
+            .expiring_branch_sources(&referenced_branches, &expiry)
+            .await?;
+        if self.include_referenced_branches || self.policy.clean_referenced_branches {
+            // Keep the descendant-first traversal order for cascaded cleanup.
+            let cascade_candidates: Vec<_> = referenced_branches
                 .iter()
-                .map(|(name, referenced_version)| CleanupReferencedBranch {
-                    name: name.clone(),
-                    referenced_version: *referenced_version,
-                    cleanup_candidate: self.policy.clean_referenced_branches,
-                })
+                .filter(|(_, version)| expiring_sources.contains(version))
+                .cloned()
                 .collect();
-        }
-        if self.policy.clean_referenced_branches {
-            final_result.merge(
-                self.clean_referenced_branches(&referenced_branches).await?,
-                candidate_file_limit,
-            );
+            if self.include_referenced_branches {
+                final_result.referenced_branches = cascade_candidates
+                    .iter()
+                    .map(|(name, referenced_version)| CleanupReferencedBranch {
+                        name: name.clone(),
+                        referenced_version: *referenced_version,
+                        cleanup_candidate: self.policy.clean_referenced_branches,
+                    })
+                    .collect();
+            }
+            if self.policy.clean_referenced_branches {
+                final_result.merge(
+                    self.clean_referenced_branches(&cascade_candidates).await?,
+                    candidate_file_limit,
+                );
+            }
         }
 
         // we process all manifest files in parallel to figure
@@ -1018,7 +1088,9 @@ impl<'a> CleanupTask<'a> {
 
         // Discover retained branch roots before classifying their files. A source
         // version that remains in history must keep its entire snapshot, including
-        // files that descendants no longer use.
+        // files that descendants no longer use. Descendants may also write files
+        // into this dataset's managed directories after branching, so their
+        // references matter even if their source version is already retained.
         let mut inspection = CleanupInspection::default();
         if !referenced_branches.is_empty() {
             let ignored_manifests: HashSet<_> = final_result
@@ -1027,7 +1099,12 @@ impl<'a> CleanupTask<'a> {
                 .cloned()
                 .collect();
             inspection = self
-                .retain_branch_lineage_files(inspection, &referenced_branches, &ignored_manifests)
+                .retain_branch_lineage_files(
+                    inspection,
+                    &referenced_branches,
+                    &expiring_sources,
+                    &ignored_manifests,
+                )
                 .await?
         };
         let branch_held = std::mem::take(&mut inspection.branch_referenced_versions);
@@ -1343,6 +1420,7 @@ impl<'a> CleanupTask<'a> {
             &self.dataset.table_state.object_store,
             location,
             &self.dataset.table_state.base,
+            true,
         )
         .await;
         let (manifest, indexes) = match manifest_and_indexes {
@@ -1382,6 +1460,7 @@ impl<'a> CleanupTask<'a> {
             }
             Err(error) => return Err(error),
         };
+        let manifest = Arc::new(manifest);
         let is_detached = is_detached_version(manifest.version);
         let verdict = expiry.classify(manifest.version, manifest.timestamp());
         let in_working_set = retain_bucket_survivor || verdict.is_retained();
@@ -1393,6 +1472,7 @@ impl<'a> CleanupTask<'a> {
             self.inspect_managed_blobs(&snapshot, in_working_set, inspection)
                 .await?;
         }
+        let base_data = self.base_data_references(&manifest, in_working_set).await?;
         let mut inspection = inspection.lock().unwrap();
 
         // Track tagged old versions in case we want to return a `CleanupError` later.
@@ -1400,7 +1480,13 @@ impl<'a> CleanupTask<'a> {
             inspection.tagged_old_versions.insert(manifest.version);
         }
 
-        self.process_manifest(&manifest, &indexes, in_working_set, &mut inspection)?;
+        self.process_manifest(
+            &manifest,
+            &indexes,
+            in_working_set,
+            base_data,
+            &mut inspection,
+        )?;
         let commit_ts = manifest.timestamp();
         if !in_working_set {
             inspection.old_manifests.insert(
@@ -1446,22 +1532,31 @@ impl<'a> CleanupTask<'a> {
         manifest: &Manifest,
         indexes: &Vec<IndexMetadata>,
         in_working_set: bool,
+        base_data: BaseDataReferences,
         inspection: &mut MutexGuard<CleanupInspection>,
     ) -> Result<()> {
         // If this part of our working set then update referenced_files.  Otherwise, just mark the
         // file as verified.
+        inspection.skip_local_data_gc |= base_data.skip_local_data_gc;
+        inspection.retain_external_local_data(base_data.local_external_data);
         let referenced_files = if in_working_set {
             &mut inspection.referenced_files
         } else {
             &mut inspection.verified_files
         };
 
+        let primary_data_dir = Path::from("data");
         for fragment in manifest.fragments.iter() {
             for file in fragment.referenced_lance_files() {
-                let full_data_path = self.dataset.data_dir().clone().join(file.path.as_str());
-                let relative_data_path =
-                    remove_prefix(&full_data_path, &self.dataset.table_state.base);
-                referenced_files.data_paths.insert(relative_data_path);
+                let directory = match file.base_id {
+                    None => Some(&primary_data_dir),
+                    Some(id) => base_data.directories.get(&id),
+                };
+                if let Some(directory) = directory {
+                    referenced_files
+                        .data_paths
+                        .insert(directory.clone().join(file.path.as_str()));
+                }
             }
             let delpath = fragment
                 .deletion_file
@@ -1504,6 +1599,137 @@ impl<'a> CleanupTask<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Locate data referenced through registered bases within the primary listing.
+    /// A foreign base must not verify an identically named primary-store object.
+    async fn base_data_references(
+        &self,
+        manifest: &Arc<Manifest>,
+        retained: bool,
+    ) -> Result<BaseDataReferences> {
+        let registry = self.dataset.session.store_registry();
+        let store = &self.dataset.table_state.object_store;
+        let primary_data_dir = self.dataset.data_dir();
+        let mut references = BaseDataReferences::default();
+        if manifest.base_paths.is_empty() {
+            return Ok(references);
+        }
+        let data_files = || {
+            manifest
+                .fragments
+                .iter()
+                .flat_map(Fragment::referenced_lance_files)
+        };
+        let local_owner = is_local_scheme(store.scheme());
+        let used_bases: RoaringBitmap = if local_owner {
+            data_files().filter_map(|file| file.base_id).collect()
+        } else {
+            RoaringBitmap::new()
+        };
+        let same_bases = manifest.base_paths == self.dataset.manifest.base_paths;
+        let mut snapshot = None;
+        let mut external_local_dirs = HashMap::new();
+        for (&id, base) in &manifest.base_paths {
+            if local_owner && !used_bases.contains(id) {
+                continue;
+            }
+            let Ok(url) = uri_to_url(&base.path) else {
+                references.skip_local_data_gc |= local_owner && retained;
+                continue;
+            };
+            let local = local_owner && is_local_scheme(url.scheme());
+            let Some(path) = registry
+                .get_provider(url.scheme())
+                .and_then(|provider| provider.extract_path(&url).ok())
+            else {
+                references.skip_local_data_gc |= local && retained;
+                continue;
+            };
+            let data_dir = if base.is_dataset_root {
+                path.join("data")
+            } else {
+                path
+            };
+            if local {
+                let Some(owner) = self
+                    .canonical_local_data_dir
+                    .get_or_try_init(|| store.canonicalize_local_path(&primary_data_dir))
+                    .await?
+                else {
+                    references.skip_local_data_gc |= retained;
+                    continue;
+                };
+                // Use the read path's binding, including primary-store reuse. An older
+                // or branch manifest can assign this ID to a different directory.
+                let base_store = if same_bases {
+                    self.dataset.object_store(Some(id)).await?
+                } else {
+                    let snapshot = snapshot.get_or_insert_with(|| {
+                        self.dataset
+                            .table_view()
+                            .with_manifest_view(Arc::clone(manifest))
+                    });
+                    snapshot.object_store(Some(id)).await?
+                };
+                let Some(directory) = base_store.canonicalize_local_path(&data_dir).await? else {
+                    references.skip_local_data_gc |= retained;
+                    continue;
+                };
+                if let Some(relative) = relative_local_data_path(owner, &directory)? {
+                    references.directories.insert(id, relative);
+                } else if retained {
+                    external_local_dirs.insert(
+                        id,
+                        (
+                            (base.path.clone(), id),
+                            data_dir,
+                            LocalExternalData {
+                                store: base_store,
+                                paths: HashSet::new(),
+                            },
+                        ),
+                    );
+                }
+            } else {
+                let params = self.dataset.store_params_for_base(Some(base));
+                let prefix = registry
+                    .calculate_object_store_prefix(&base.path, params.storage_options())
+                    .ok();
+                let may_share_store = prefix.as_ref() == Some(&store.store_prefix)
+                    || (retained
+                        && prefix.as_ref().is_none_or(|prefix| {
+                            super::blob::may_be_same_store(&registry, store, url.scheme(), prefix)
+                        }));
+                if let Some(parts) = may_share_store
+                    .then(|| data_dir.prefix_match(&primary_data_dir))
+                    .flatten()
+                {
+                    let relative = Path::from_iter(std::iter::once("data".into()).chain(parts));
+                    references.directories.insert(id, relative);
+                }
+            }
+        }
+
+        if !external_local_dirs.is_empty() {
+            // Defer physical identity checks until local data becomes a
+            // deletion candidate. Deduplicate the paths across snapshots.
+            for file in data_files() {
+                if let Some((_, directory, files)) =
+                    file.base_id.and_then(|id| external_local_dirs.get_mut(&id))
+                {
+                    files
+                        .paths
+                        .insert(directory.clone().join(file.path.as_str()));
+                }
+            }
+            references.local_external_data.extend(
+                external_local_dirs
+                    .into_values()
+                    .map(|(binding, _, files)| (binding, files)),
+            );
+        }
+        Ok(references)
     }
 
     #[instrument(
@@ -1600,6 +1826,9 @@ impl<'a> CleanupTask<'a> {
     ) -> Result<CleanupRunResult> {
         let collect_frag_reuse_maps = !inspection.skip_frag_reuse_gc
             && self.resolve_frag_reuse_map_ids(&mut inspection).await;
+        if inspection.skip_local_data_gc {
+            warn!("Skipping local data garbage collection because a retained base is unresolved");
+        }
         let inspection = inspection;
         let cleanup_result = Mutex::new(CleanupRunResult::default());
         let deletes_files = self.action.deletes_files();
@@ -1634,10 +1863,12 @@ impl<'a> CleanupTask<'a> {
         // cleanup, but a manifest outliving its record is a lost version.
         let undeleted_manifest_versions = Mutex::new(HashSet::new());
         let candidate_file_limit = self.action.candidate_file_limit();
+        let local_data_references = OnceCell::new();
 
         // Build stream for a managed subtree
         let build_listing_stream = |dir: Path, unmodified_since| {
             let inspection_ref = &inspection;
+            let local_data_references = &local_data_references;
             self.dataset
                 .table_state
                 .object_store
@@ -1662,8 +1893,13 @@ impl<'a> CleanupTask<'a> {
                     // delete it if we can verify it is part of an old version.
                     let maybe_in_progress = !self.policy.delete_unverified
                         && obj_meta.last_modified >= verification_threshold;
-                    self.cleanup_file_if_not_referenced(obj_meta, maybe_in_progress, inspection_ref)
-                        .await
+                    self.cleanup_file_if_not_referenced(
+                        obj_meta,
+                        maybe_in_progress,
+                        inspection_ref,
+                        local_data_references,
+                    )
+                    .await
                 })
                 .boxed()
         };
@@ -2239,18 +2475,83 @@ impl<'a> CleanupTask<'a> {
         Ok(())
     }
 
+    async fn load_local_data_references(
+        &self,
+        inspection: &CleanupInspection,
+    ) -> Result<Option<LocalDataReferences>> {
+        let store = &self.dataset.table_state.object_store;
+        let data_dir = self.dataset.data_dir();
+        let Some(canonical_dir) = self
+            .canonical_local_data_dir
+            .get_or_try_init(|| store.canonicalize_local_path(&data_dir))
+            .await?
+        else {
+            return Ok(None);
+        };
+        let base = &self.dataset.table_state.base;
+        let full_paths = inspection
+            .referenced_files
+            .data_paths
+            .iter()
+            .map(|path| {
+                (
+                    Arc::clone(store),
+                    Path::from_iter(base.parts().chain(path.parts())),
+                    false,
+                )
+            })
+            .chain(inspection.local_external_data.values().flat_map(|data| {
+                data.paths
+                    .iter()
+                    .map(|path| (Arc::clone(&data.store), path.clone(), true))
+            }))
+            .collect::<Vec<_>>();
+        let mut paths = stream::iter(full_paths)
+            .map(|(store, path, external)| async move {
+                let physical_path = store.canonicalize_local_path(&path).await?;
+                Ok::<_, Error>((physical_path, external))
+            })
+            .buffer_unordered(store.io_parallelism().max(1));
+        let mut retained = HashSet::new();
+        while let Some((physical_path, external)) = paths.try_next().await? {
+            if let Some(path) = physical_path {
+                if path.starts_with(canonical_dir) {
+                    retained.insert(path);
+                }
+            } else if external {
+                // Without this base's actual file location, it may alias a candidate.
+                warn!(
+                    "Skipping local data garbage collection because an external file is unresolved"
+                );
+                return Ok(None);
+            }
+        }
+        Ok(Some(LocalDataReferences {
+            canonical_dir: canonical_dir.clone(),
+            retained,
+        }))
+    }
+
     async fn cleanup_file_if_not_referenced(
         &self,
         obj_meta: ObjectMeta,
         maybe_in_progress: bool,
         inspection: &CleanupInspection,
+        local_data_references: &OnceCell<Option<LocalDataReferences>>,
     ) -> Result<Option<CleanupFile>> {
         let path = obj_meta.location;
-        let Some(file) =
-            ListedFile::classify(&remove_prefix(&path, &self.dataset.table_state.base))
-        else {
+        let relative_path = remove_prefix(&path, &self.dataset.table_state.base);
+        let Some(file) = ListedFile::classify(&relative_path) else {
             return Ok(None);
         };
+        if inspection.skip_local_data_gc
+            && matches!(
+                file.reference,
+                FileReference::DataFile(_) | FileReference::BlobSidecar { .. }
+            )
+        {
+            return Ok(None);
+        }
         let is_referenced = match file.reference {
             // Bulk manifest enumeration may fall back to object listing, which
             // omits an external store's staging-shaped authoritative path.
@@ -2269,83 +2570,92 @@ impl<'a> CleanupTask<'a> {
             _ => inspection.referenced_files.contains(&file.reference),
         };
         let is_verified = inspection.verified_files.contains(&file.reference);
-        Ok(
-            match FileVerdict::decide(is_referenced, is_verified, maybe_in_progress) {
-                FileVerdict::Keep => None,
-                FileVerdict::Delete { unverified } => Some(CleanupFile {
-                    path,
-                    kind: file.kind,
-                    unverified,
-                    size_bytes: obj_meta.size,
-                }),
-            },
-        )
+        let FileVerdict::Delete { unverified } =
+            FileVerdict::decide(is_referenced, is_verified, maybe_in_progress)
+        else {
+            return Ok(None);
+        };
+        let store = &self.dataset.table_state.object_store;
+        if matches!(file.reference, FileReference::DataFile(_)) && is_local_scheme(store.scheme()) {
+            let Some(canonical_path) = store.canonicalize_local_path(&path).await? else {
+                return Ok(None);
+            };
+            let Some(references) = local_data_references
+                .get_or_try_init(|| self.load_local_data_references(inspection).boxed())
+                .await?
+            else {
+                return Ok(None);
+            };
+            if references.retained.contains(&canonical_path) {
+                return Ok(None);
+            }
+            // The local listing follows symlinks. Only delete the entry at its real
+            // location within data/, so aliases cannot widen the cleanup scope or
+            // cause the same file to be deleted twice.
+            if relative_local_data_path(&references.canonical_dir, &canonical_path)?.as_ref()
+                != Some(&relative_path)
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(CleanupFile {
+            path,
+            kind: file.kind,
+            unverified,
+            size_bytes: obj_meta.size,
+        }))
     }
 
-    async fn find_referenced_branches(&self, expiry: &VersionExpiry) -> Result<Vec<(String, u64)>> {
+    async fn find_referenced_branches(&self) -> Result<Vec<(String, u64)>> {
         let current_branch_id = self.dataset.branch_identifier().await?;
         let all_branches = self.dataset.branches().list().await?;
-        let children = current_branch_id.collect_referenced_versions(&all_branches);
+        Ok(current_branch_id.collect_referenced_versions(&all_branches))
+    }
 
-        // Use a concurrent set to identify branches eligible for cleanup.
-        // The filter below preserves the original (branch_name, version) tuples.
-        let referenced_branches: DashSet<String> = DashSet::new();
-        let tasks: Vec<_> = children
-            .iter()
-            .map(|(branch_name, referenced_version)| {
-                let dataset = &self.dataset;
-                let referenced_branches = &referenced_branches;
-
-                async move {
-                    let manifest = async {
-                        let manifest_location = dataset
-                            .table_state
+    async fn expiring_branch_sources(
+        &self,
+        branches: &[(String, u64)],
+        expiry: &VersionExpiry,
+    ) -> Result<HashSet<u64>> {
+        let source_versions: HashSet<_> = branches.iter().map(|(_, version)| *version).collect();
+        let state = &self.dataset.table_state;
+        Ok(
+            try_join_all(source_versions.into_iter().map(|version| async move {
+                let manifest = if version == self.dataset.manifest.version {
+                    Ok(self.dataset.manifest.clone())
+                } else {
+                    async {
+                        let location = state
                             .commit_handler
                             .resolve_version_location(
-                                &dataset.table_state.base,
-                                *referenced_version,
-                                &dataset.table_state.object_store.inner,
+                                &state.base,
+                                version,
+                                &state.object_store.inner,
                             )
                             .await?;
-
-                        read_manifest(
-                            &dataset.table_state.object_store,
-                            &manifest_location.path,
-                            manifest_location.size,
-                        )
-                        .await
+                        read_manifest(&state.object_store, &location.path, location.size)
+                            .await
+                            .map(Arc::new)
                     }
-                    .await;
-                    match manifest {
-                        Ok(manifest) => {
-                            ensure_can_read_manifest(&manifest)?;
-                            ensure_can_write_manifest(&manifest)?;
-                            if expiry.is_old(manifest.version, manifest.timestamp()) {
-                                referenced_branches.insert(branch_name.clone());
-                            }
-                        }
-                        Err(error) if error.is_not_found() => {
-                            // The source may be gone while descendants still use its files.
-                            // Scan their manifests before deleting any parent data.
-                            referenced_branches.insert(branch_name.clone());
-                        }
-                        Err(error) => return Err(error),
+                    .await
+                };
+                match manifest {
+                    Ok(manifest) => {
+                        ensure_can_read_manifest(&manifest)?;
+                        ensure_can_write_manifest(&manifest)?;
+                        Ok(expiry
+                            .is_old(manifest.version, manifest.timestamp())
+                            .then_some(version))
                     }
-                    Ok::<(), Error>(())
+                    Err(error) if error.is_not_found() => Ok(Some(version)),
+                    Err(error) => Err(error),
                 }
-            })
-            .collect();
-
-        try_join_all(tasks).await?;
-
-        // Filter children to only include branches that should be cleaned.
-        // The DashSet contains branch names found eligible during concurrent scan.
-        let referenced_branches = children
-            .iter()
-            .filter(|(branch_name, _)| referenced_branches.contains(branch_name))
-            .cloned()
-            .collect();
-        Ok(referenced_branches)
+            }))
+            .await?
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
     }
 
     async fn clean_referenced_branches(
@@ -2413,6 +2723,7 @@ impl<'a> CleanupTask<'a> {
         &self,
         inspection: CleanupInspection,
         referenced_branches: &[(String, u64)],
+        expiring_sources: &HashSet<u64>,
         removed_branch_manifests: &HashSet<Path>,
     ) -> Result<CleanupInspection> {
         let inspection = Mutex::new(inspection);
@@ -2432,6 +2743,7 @@ impl<'a> CleanupTask<'a> {
                             &branch_location.path,
                             location,
                             *root_version_number,
+                            expiring_sources.contains(root_version_number),
                             &inspection,
                         )
                     },
@@ -2578,6 +2890,7 @@ impl<'a> CleanupTask<'a> {
         branch_root: &Path,
         location: ManifestLocation,
         referenced_version: u64,
+        inspect_lineage: bool,
         inspection: &Mutex<CleanupInspection>,
     ) -> Result<()> {
         // Read the index section before a checkout, which may finalize a detached
@@ -2586,6 +2899,7 @@ impl<'a> CleanupTask<'a> {
             &self.dataset.table_state.object_store,
             location,
             branch_root,
+            inspect_lineage,
         )
         .await;
         let (manifest, indexes) = match manifest_and_indexes {
@@ -2600,7 +2914,8 @@ impl<'a> CleanupTask<'a> {
             }
             Err(error) => return Err(error),
         };
-        let managed_referenced = if manifest.has_managed_blobs() {
+        let manifest = Arc::new(manifest);
+        let managed_referenced = if inspect_lineage && manifest.has_managed_blobs() {
             let snapshot = self
                 .dataset
                 .checkout_version((manifest.branch.as_deref(), Some(manifest.version)))
@@ -2653,26 +2968,45 @@ impl<'a> CleanupTask<'a> {
             }
         }
 
+        let primary_data_dir = Path::from("data");
+        let base_data = self.base_data_references(&manifest, true).await?;
+        let external_local_bases: RoaringBitmap = base_data
+            .local_external_data
+            .iter()
+            .map(|((_, id), _)| *id)
+            .collect();
         let mut inspection = inspection.lock().unwrap();
-        let mut is_referenced = managed_referenced;
+        let mut is_referenced = managed_referenced || base_data.skip_local_data_gc;
+        inspection.skip_local_data_gc |= base_data.skip_local_data_gc;
+        inspection.retain_external_local_data(base_data.local_external_data);
 
         for fragment in manifest.fragments.iter() {
             for file in fragment.referenced_lance_files() {
-                if parent_base_ids.contains(&file.base_id) {
-                    let full_data_path = self.dataset.data_dir().clone().join(file.path.as_str());
-                    let relative_data_path =
-                        remove_prefix(&full_data_path, &self.dataset.table_state.base);
+                let directory = file
+                    .base_id
+                    .and_then(|id| base_data.directories.get(&id))
+                    .or_else(|| {
+                        // A configured store has already resolved these directories
+                        // away from the parent. Only inspect possible file aliases.
+                        (parent_base_ids.contains(&file.base_id)
+                            && file
+                                .base_id
+                                .is_none_or(|id| !external_local_bases.contains(id)))
+                        .then_some(&primary_data_dir)
+                    });
+                if let Some(directory) = directory {
                     inspection
                         .referenced_files
                         .data_paths
-                        .insert(relative_data_path);
+                        .insert(directory.clone().join(file.path.as_str()));
                     is_referenced = true;
                 }
             }
-            if let Some(del_file) = fragment
-                .deletion_file
-                .as_ref()
-                .filter(|file| !file.is_inline())
+            if inspect_lineage
+                && let Some(del_file) = fragment
+                    .deletion_file
+                    .as_ref()
+                    .filter(|file| !file.is_inline())
                 && parent_base_ids.contains(&del_file.base_id)
             {
                 let deletion_path =
@@ -2706,7 +3040,7 @@ impl<'a> CleanupTask<'a> {
                 .insert(map_id);
             is_referenced = true;
         }
-        if is_referenced {
+        if inspect_lineage && is_referenced {
             inspection
                 .branch_referenced_versions
                 .insert(referenced_version);
@@ -3250,7 +3584,10 @@ mod tests {
     use super::*;
     use crate::blob::{BlobArrayBuilder, BlobDescriptor, BlobDescriptorArrayBuilder, blob_field};
     use crate::dataset::blob::test_util::managed_blob_schema;
-    use crate::dataset::optimize::{CompactionOptions, compact_files};
+    use crate::dataset::optimize::{
+        CompactionGroup, CompactionOptions, DefaultCompactionPlanner, compact_files,
+        execute_compaction_plan_with_output_bases,
+    };
     use crate::index::DatasetIndexExt;
     use crate::{
         dataset::transaction::{Operation, Transaction},
@@ -3303,6 +3640,9 @@ mod tests {
     mod auto_cleanup;
 
     mod branch_lineage;
+
+    #[cfg(unix)]
+    mod rooted_base_paths;
 
     #[rstest]
     #[case::zero(0)]
@@ -4418,12 +4758,16 @@ mod tests {
             ..Default::default()
         });
         let task = CleanupTask::new(&operation, action).unwrap();
-        let branches = task
-            .find_referenced_branches(&legacy_expiry(&task))
-            .await
-            .unwrap();
+        let branches = task.find_referenced_branches().await.unwrap();
         assert_eq!(branches.len(), 2);
         assert_ne!(branches[0].1, branches[1].1);
+        assert_eq!(
+            task.expiring_branch_sources(&branches, &legacy_expiry(&task))
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
         // A closed parent budget must stop the actual cascade before any child
         // can read descriptors. This avoids timing or scheduler assumptions.
         task.managed_scan_permits.close();
@@ -5371,6 +5715,161 @@ mod tests {
     }
 
     #[rstest]
+    #[case::direct_base(false, false)]
+    #[case::dataset_root(true, false)]
+    #[cfg_attr(unix, case::local_alias(false, true))]
+    #[tokio::test]
+    async fn cleanup_keeps_live_data_in_nested_base(
+        #[case] is_dataset_root: bool,
+        #[case] local_alias: bool,
+    ) {
+        let temp = TempStrDir::default();
+        let uri = format!("{}/table.lance", temp.as_str());
+        let nested = format!("{uri}/data/archive");
+        let data_dir = if is_dataset_root {
+            format!("{nested}/data")
+        } else {
+            nested.clone()
+        };
+        let base_uri = if local_alias {
+            let alias = format!("{}/archive-link", temp.as_str());
+            std::fs::create_dir_all(&nested).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&nested, &alias).unwrap();
+            alias
+        } else {
+            nested
+        };
+        let batch = arrow_array::record_batch!(("id", Int32, [1, 2, 3])).unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            uri.as_str(),
+            Some(
+                WriteParams::default()
+                    .with_initial_bases(vec![BasePath::new(7, base_uri, None, is_dataset_root)])
+                    .with_target_bases(vec![7]),
+            ),
+        )
+        .await
+        .unwrap();
+
+        let file = &dataset.fragments()[0].files[0];
+        assert_eq!(file.base_id, Some(7));
+        let live_path = format!("{data_dir}/{}", file.path);
+        let orphan_path = format!("{data_dir}/orphan.lance");
+        assert!(std::path::Path::new(&live_path).is_file());
+        std::fs::write(&orphan_path, b"unreferenced").unwrap();
+
+        let stats = cleanup_old_versions(&dataset, expire_below(dataset.version_id(), true))
+            .await
+            .unwrap();
+        assert_eq!(stats.data_files_removed, 1);
+        assert!(!std::path::Path::new(&orphan_path).exists());
+        assert!(std::path::Path::new(&live_path).is_file());
+        let reopened = Dataset::open(uri.as_str()).await.unwrap();
+        assert_eq!(reopened.scan().try_into_batch().await.unwrap(), batch);
+
+        dataset
+            .create_branch("archive", dataset.version_id(), None)
+            .await
+            .unwrap();
+        Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            uri.as_str(),
+            Some(WriteParams {
+                mode: WriteMode::Overwrite,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        clean_every_old_version(uri.as_str()).await;
+        assert!(std::path::Path::new(&live_path).is_file());
+
+        let branch = Dataset::open(uri.as_str())
+            .await
+            .unwrap()
+            .checkout_branch("archive")
+            .await
+            .unwrap();
+        assert_eq!(branch.scan().try_into_batch().await.unwrap(), batch);
+    }
+
+    #[cfg(unix)]
+    #[rstest]
+    #[case::base_registered_through_link(true, false)]
+    #[case::base_registered_through_real_path(false, false)]
+    #[case::link_outside_data(false, true)]
+    #[tokio::test]
+    async fn cleanup_keeps_compaction_output_listed_through_local_aliases(
+        #[case] use_link: bool,
+        #[case] outside_data: bool,
+    ) {
+        let temp = TempStrDir::default();
+        let uri = format!("{}/table.lance", temp.as_str());
+        let real = if outside_data {
+            format!("{}/archive", temp.as_str())
+        } else {
+            format!("{uri}/data/archive")
+        };
+        let link = format!("{uri}/data/archive-link");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(format!("{uri}/data")).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let batch = arrow_array::record_batch!(("id", Int32, [1, 2, 3, 4])).unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            uri.as_str(),
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                initial_bases: Some(vec![BasePath::new(
+                    7,
+                    if use_link { link.clone() } else { real.clone() },
+                    None,
+                    false,
+                )]),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let group = CompactionGroup {
+            fragments: dataset.fragments().to_vec(),
+            output_clustering_id: None,
+            output_metadata: HashMap::new(),
+        };
+        let plan = DefaultCompactionPlanner::new(CompactionOptions {
+            target_rows_per_fragment: 4,
+            ..Default::default()
+        })
+        .unwrap()
+        .plan_groups_with_output_bases(&dataset, vec![(group, Some(7))])
+        .await
+        .unwrap()
+        .plan;
+        execute_compaction_plan_with_output_bases(&mut dataset, plan, None)
+            .await
+            .unwrap();
+        assert_eq!(dataset.fragments().len(), 1);
+        let file = &dataset.fragments()[0].files[0];
+        assert_eq!(file.base_id, Some(7));
+        let live = std::path::Path::new(&real).join(&file.path);
+        let orphan = format!("{uri}/data/orphan.lance");
+        assert!(live.is_file());
+        std::fs::write(&orphan, b"unreferenced").unwrap();
+
+        let stats = cleanup_old_versions(&dataset, expire_below(dataset.version_id(), true))
+            .await
+            .unwrap();
+        assert_eq!(stats.data_files_removed, 3);
+        assert!(!std::path::Path::new(&orphan).exists());
+        assert!(live.is_file());
+        let reopened = Dataset::open(uri.as_str()).await.unwrap();
+        assert_eq!(reopened.scan().try_into_batch().await.unwrap(), batch);
+    }
+
+    #[rstest]
     #[case::recorded_path(str::to_string)]
     #[case::file_object_store_scheme(|dir: &str| local_file_uri("file-object-store", dir))]
     #[tokio::test]
@@ -6234,14 +6733,16 @@ mod tests {
             CleanupAction::Execute,
         )
         .unwrap();
-        let referenced_branches = task
-            .find_referenced_branches(&legacy_expiry(&task))
+        let referenced_branches = task.find_referenced_branches().await.unwrap();
+        let expiring_sources = task
+            .expiring_branch_sources(&referenced_branches, &legacy_expiry(&task))
             .await
             .unwrap();
         let inspection = task
             .retain_branch_lineage_files(
                 CleanupInspection::default(),
                 &referenced_branches,
+                &expiring_sources,
                 &HashSet::new(),
             )
             .await
@@ -6279,6 +6780,122 @@ mod tests {
                 .data_paths
                 .contains(&overlay_path),
             "the inherited overlay must be promoted into the parent's keep set"
+        );
+    }
+
+    #[rstest]
+    #[case::child_inherits_base(false)]
+    #[case::grandchild_registers_base(true)]
+    #[tokio::test]
+    async fn cleanup_keeps_descendant_compaction_output_with_retained_source(
+        #[case] grandchild_registers_base: bool,
+    ) {
+        let directory = TempStrDir::default();
+        let uri = format!("{directory}/events.lance");
+        let rows = arrow_array::record_batch!(("id", Int32, [10, 20, 30, 40])).unwrap();
+        let mut main = Dataset::write(
+            RecordBatchIterator::new([Ok(rows.clone())], rows.schema()),
+            uri.as_str(),
+            Some(WriteParams {
+                data_storage_version: Some(lance_file::version::LanceFileVersion::V2_2),
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let mut parent = if grandchild_registers_base {
+            main.create_branch("parent", main.version_id(), None)
+                .await
+                .unwrap()
+        } else {
+            main
+        };
+
+        let archive = object_store::local::LocalFileSystem::new()
+            .path_to_filesystem(&parent.data_dir().join("archive"))
+            .unwrap();
+        let archive_id = 7;
+        let base = BasePath::new(
+            archive_id,
+            archive.to_str().unwrap().to_owned(),
+            Some("archive_data".into()),
+            false,
+        );
+        if !grandchild_registers_base {
+            parent = Arc::new(parent)
+                .add_bases(vec![base.clone()], None)
+                .await
+                .unwrap();
+        }
+        let source_version = parent.version_id();
+        let mut child = parent
+            .create_branch("child", source_version, None)
+            .await
+            .unwrap();
+        let (mut writer, writer_name) = if grandchild_registers_base {
+            let grandchild = child
+                .create_branch("grandchild", child.version_id(), None)
+                .await
+                .unwrap();
+            (
+                Arc::new(grandchild)
+                    .add_bases(vec![base], None)
+                    .await
+                    .unwrap(),
+                "grandchild",
+            )
+        } else {
+            (child, "child")
+        };
+
+        let group = CompactionGroup {
+            fragments: writer.fragments().to_vec(),
+            output_clustering_id: None,
+            output_metadata: HashMap::new(),
+        };
+        let planner = DefaultCompactionPlanner::new(CompactionOptions {
+            target_rows_per_fragment: 4,
+            ..Default::default()
+        })
+        .unwrap();
+        let result = planner
+            .plan_groups_with_output_bases(&writer, vec![(group, Some(archive_id))])
+            .await
+            .unwrap();
+        execute_compaction_plan_with_output_bases(&mut writer, result.plan, None)
+            .await
+            .unwrap();
+        assert_eq!(writer.fragments().len(), 1);
+        let output = &writer.fragments()[0].files[0];
+        assert_eq!(output.base_id, Some(archive_id));
+        let live = archive.join(&output.path);
+        assert!(live.is_file());
+        let orphan = archive.join("unused.lance");
+        std::fs::write(&orphan, b"unreferenced").unwrap();
+
+        let operation = parent.cleanup(CleanupPolicy {
+            clean_referenced_branches: true,
+            ..expire_below(source_version, true)
+        });
+        let explanation = operation.explain().await.unwrap();
+        assert!(explanation.referenced_branches.is_empty());
+        assert_eq!(operation.execute().await.unwrap().data_files_removed, 1);
+        assert!(!orphan.exists());
+        assert!(live.is_file());
+
+        let reopened = parent.checkout_branch(writer_name).await.unwrap();
+        assert_eq!(reopened.scan().try_into_batch().await.unwrap(), rows);
+        assert_eq!(
+            parent
+                .checkout_version(source_version)
+                .await
+                .unwrap()
+                .scan()
+                .try_into_batch()
+                .await
+                .unwrap(),
+            rows
         );
     }
 
@@ -6349,15 +6966,17 @@ mod tests {
                 .build(),
         );
         let task = CleanupTask::new(&operation, CleanupAction::Execute).unwrap();
-        let referenced_branches = task
-            .find_referenced_branches(&legacy_expiry(&task))
+        let referenced_branches = task.find_referenced_branches().await.unwrap();
+        assert!(referenced_branches.iter().any(|(name, _)| name == "child"));
+        let expiring_sources = task
+            .expiring_branch_sources(&referenced_branches, &legacy_expiry(&task))
             .await
             .unwrap();
-        assert!(referenced_branches.iter().any(|(name, _)| name == "child"));
         let inspection = task
             .retain_branch_lineage_files(
                 CleanupInspection::default(),
                 &referenced_branches,
+                &expiring_sources,
                 &HashSet::new(),
             )
             .await
@@ -8689,58 +9308,63 @@ mod tests {
             remove_sources: bool,
         ) -> Transaction {
             use lance_table::transaction::action::{
-                Action, AddDataFile, AddFragment, AppendFragReuseTransition, CompositeOperation,
-                FieldRef, Ref, RemoveFragment, UserStep,
+                Action, AddDataFile, AddFragment, AddFragmentParts, AppendFragReuseTransition,
+                CompositeOperation, FieldRef, Ref, RemoveFragment, UserStep,
             };
             let mut actions = Vec::new();
             if remove_sources {
                 actions.extend(transition.sources.iter().map(|source| {
-                    Action::RemoveFragment(RemoveFragment {
-                        fragment: Ref::Committed(source.id),
-                        data_change: false,
-                    })
+                    Action::RemoveFragment(RemoveFragment::new_unchecked(
+                        Ref::Committed(source.id),
+                        false,
+                    ))
                 }));
             }
             for destination in destinations {
-                actions.push(Action::AddFragment(AddFragment {
-                    id: Ref::Committed(destination.id),
-                    physical_rows: destination.physical_rows.unwrap() as u64,
-                    row_id_meta: None,
-                    last_updated_at_version_meta: None,
-                    created_at_version_meta: None,
-                    data_change: false,
-                }));
-                for file in &destination.files {
-                    actions.push(Action::AddDataFile(AddDataFile {
-                        fragment: Ref::Committed(destination.id),
-                        field_ids: file
-                            .fields
-                            .iter()
-                            .copied()
-                            .map(FieldRef::Committed)
-                            .collect(),
-                        file: lance_table::format::DataFile {
-                            fields: Arc::from([]),
-                            ..file.clone()
-                        },
+                actions.push(Action::AddFragment(AddFragment::new_unchecked(
+                    AddFragmentParts {
+                        id: Ref::Committed(destination.id),
+                        physical_rows: destination.physical_rows.unwrap() as u64,
+                        row_id_meta: None,
+                        last_updated_at_version_meta: None,
+                        created_at_version_meta: None,
                         data_change: false,
-                        base: None,
-                    }));
+                    },
+                )));
+                for file in &destination.files {
+                    actions.push(Action::AddDataFile(
+                        AddDataFile::try_new_unchecked(
+                            Ref::Committed(destination.id),
+                            lance_table::format::DataFile {
+                                fields: Arc::from([]),
+                                ..file.clone()
+                            },
+                            file.fields
+                                .iter()
+                                .copied()
+                                .map(FieldRef::Committed)
+                                .collect(),
+                            None,
+                            false,
+                        )
+                        .unwrap(),
+                    ));
                 }
             }
             actions.push(Action::AppendFragReuseTransition(
-                AppendFragReuseTransition {
-                    sources: transition
+                AppendFragReuseTransition::try_new_unchecked(
+                    transition
                         .sources
                         .iter()
                         .map(|source| Ref::Committed(source.id))
                         .collect(),
-                    destinations: destinations
+                    destinations
                         .iter()
                         .map(|destination| Ref::Committed(destination.id))
                         .collect(),
-                    mapping: transition.mapping.clone().unwrap(),
-                },
+                    transition.mapping.clone().unwrap(),
+                )
+                .unwrap(),
             ));
             Transaction::new(
                 0,

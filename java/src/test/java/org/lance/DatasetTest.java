@@ -34,6 +34,7 @@ import org.lance.ipc.ScanOptions;
 import org.lance.merge.MergeInsertParams;
 import org.lance.operation.Append;
 import org.lance.operation.Overwrite;
+import org.lance.operation.ReserveFragments;
 import org.lance.operation.UpdateConfig;
 import org.lance.operation.UpdateMap;
 import org.lance.schema.ColumnAlteration;
@@ -1394,6 +1395,44 @@ public class DatasetTest {
 
         assertThrows(IllegalArgumentException.class, () -> dataset2.countRows(null));
         assertThrows(IllegalArgumentException.class, () -> dataset2.countRows(""));
+      }
+    }
+  }
+
+  @Test
+  void testCandidateFragmentIds(@TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("candidate_fragments").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset = new TestUtils.SimpleTestDataset(allocator, path);
+      dataset = testDataset.createEmptyDataset();
+      // Reserving IDs puts the second fragment at 2^31, which Java sees as a negative int.
+      try (Dataset first = testDataset.write(dataset.version(), 5);
+          Transaction reserve =
+              new Transaction.Builder()
+                  .readVersion(first.version())
+                  .operation(ReserveFragments.builder().numFragments(Integer.MAX_VALUE).build())
+                  .build();
+          Dataset reserved = new CommitBuilder(first).execute(reserve);
+          Dataset populated = testDataset.write(reserved.version(), 5)) {
+        int[] ids = populated.getFragments().stream().mapToInt(Fragment::getId).toArray();
+        assertArrayEquals(new int[] {0, Integer.MIN_VALUE}, ids);
+        assertArrayEquals(ids, populated.candidateFragmentIds("id >= 0"));
+
+        long secondAddress = Integer.toUnsignedLong(ids[1]) << 32;
+        int[] secondOnly =
+            populated.candidateFragmentIds("_rowaddr = " + Long.toUnsignedString(secondAddress));
+        assertArrayEquals(new int[] {ids[1]}, secondOnly);
+        try (LanceScanner scanner =
+            populated.newScan(
+                new ScanOptions.Builder()
+                    .fragmentIds(Arrays.stream(secondOnly).boxed().collect(Collectors.toList()))
+                    .filter("id >= 0")
+                    .build())) {
+          assertEquals(5, scanner.countRows());
+        }
+        assertThrows(IllegalArgumentException.class, () -> populated.candidateFragmentIds(null));
+        assertThrows(IllegalArgumentException.class, () -> populated.candidateFragmentIds(""));
+        assertArrayEquals(new int[0], dataset.candidateFragmentIds("id >= 0"));
       }
     }
   }

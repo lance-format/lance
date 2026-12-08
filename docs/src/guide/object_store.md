@@ -895,7 +895,7 @@ versioned manifests.
 
     ```rust
     use std::collections::HashMap;
-    use lance::dataset::DatasetBuilder;
+    use lance::dataset::builder::DatasetBuilder;
 
     let mut storage_options = HashMap::new();
     storage_options.insert("goosefs_master_addr".to_string(), "10.0.0.1:9200".to_string());

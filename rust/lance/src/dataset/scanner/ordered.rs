@@ -342,6 +342,9 @@ impl Scanner {
             column: column.clone(),
             filter: filter.into(),
         };
+        if let Some(expr) = filter_plan.post_materialization_expr() {
+            return Err(residual_filter(format!("filter `{expr}`")));
+        }
         let expr_filter = &filter_plan.expr_filter_plan;
         let search = match (&expr_filter.index_query, &expr_filter.full_expr) {
             (None, None) => None,

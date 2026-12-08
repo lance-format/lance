@@ -24,7 +24,6 @@ use futures::future::try_join_all;
 use futures::{future, join};
 use lance_core::datatypes::Schema;
 use lance_core::utils::deletion::DeletionVector;
-use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_file::version::ConcreteFileVersion;
 use lance_table::format::{DataFile, DeletionFile, Fragment};
@@ -616,22 +615,10 @@ impl FileFragment {
         projection: &Schema,
         read_config: FragReadConfig,
     ) -> Result<RecordBatch> {
-        self.take_rows_with_io_stats(row_offsets, projection, read_config, None)
+        self.open(projection, read_config)
+            .await?
+            .take_rows(row_offsets)
             .await
-    }
-
-    pub(crate) async fn take_rows_with_io_stats(
-        &self,
-        row_offsets: &[u32],
-        projection: &Schema,
-        read_config: FragReadConfig,
-        io_stats: Option<Arc<dyn IoStatsRecorder>>,
-    ) -> Result<RecordBatch> {
-        let reader = self
-            .open_with_io_stats(projection, read_config, io_stats)
-            .await?;
-
-        reader.take_rows(row_offsets).await
     }
 }
 

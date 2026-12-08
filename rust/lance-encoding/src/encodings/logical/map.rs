@@ -122,6 +122,57 @@ impl StructuralFieldScheduler for StructuralMapScheduler {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct ReusableMapScheduler {
+    child: Box<dyn crate::decoder::ReusableFieldScheduler>,
+}
+
+impl ReusableMapScheduler {
+    pub(crate) fn new(child: Box<dyn crate::decoder::ReusableFieldScheduler>) -> Self {
+        Self { child }
+    }
+}
+
+impl StructuralFieldScheduler for ReusableMapScheduler {
+    fn schedule_ranges<'a>(
+        &'a self,
+        ranges: &[Range<u64>],
+        filter: &FilterExpression,
+    ) -> Result<Box<dyn StructuralSchedulingJob + 'a>> {
+        let child = self.child.schedule_ranges(ranges, filter)?;
+        Ok(Box::new(StructuralMapSchedulingJob::new(child)))
+    }
+
+    fn initialize<'a>(
+        &'a mut self,
+        requested_ranges: Option<&'a [Range<u64>]>,
+        filter: &'a FilterExpression,
+        context: &'a SchedulerContext,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.child.initialize(requested_ranges, filter, context)
+    }
+}
+
+impl crate::decoder::ReusableFieldScheduler for ReusableMapScheduler {
+    fn try_pin_initialized(
+        &self,
+        requested_ranges: Option<&[Range<u64>]>,
+        pinned: &mut crate::decoder::PinnedPages,
+    ) -> bool {
+        self.child.try_pin_initialized(requested_ranges, pinned)
+    }
+
+    fn initialize_and_pin<'a>(
+        &'a self,
+        requested_ranges: Option<&'a [Range<u64>]>,
+        filter: &'a FilterExpression,
+        context: &'a SchedulerContext,
+    ) -> BoxFuture<'a, Result<crate::decoder::PinnedPages>> {
+        self.child
+            .initialize_and_pin(requested_ranges, filter, context)
+    }
+}
+
 /// Scheduling job for map data
 ///
 /// Scheduling is handled by the child encoder (struct) and nothing special
