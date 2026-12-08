@@ -175,6 +175,7 @@ async fn commit_json_segments_checks_ngram_compaction_per_segment() -> Result<()
         .execute_uncommitted()
         .await?;
     let btree_uuid = stale_btree.uuid;
+    let ngram_uuid = fresh_ngram.uuid;
     dataset
         .commit_existing_index_segments("mixed", "doc", vec![fresh_ngram, stale_btree])
         .await?;
@@ -184,5 +185,10 @@ async fn commit_json_segments_checks_ngram_compaction_per_segment() -> Result<()
         .find(|segment| segment.uuid == btree_uuid)
         .unwrap();
     assert_eq!(btree.fragment_bitmap, Some([third].into_iter().collect()));
+    let ngram = segments
+        .iter()
+        .find(|segment| segment.uuid == ngram_uuid)
+        .unwrap();
+    assert_eq!(ngram.fragment_bitmap, Some([fourth].into_iter().collect()));
     Ok(())
 }

@@ -415,6 +415,8 @@ impl<'a> TransactionRebase<'a> {
                                 if covered == 0 {
                                     continue;
                                 }
+                                // A same-name sibling can cover the rewrite even when
+                                // this NGram segment has no rows to rebuild.
                                 let ngram_covers_source = index
                                     .index_details
                                     .as_deref()
