@@ -649,6 +649,13 @@ mod tests {
         let file_size = store.size(&obj_path).await.unwrap();
         let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
         let file_cache = LanceCache::with_capacity(64 * 1024 * 1024);
+        let reader_options = FileReaderOptions {
+            decoder_config: lance_encoding::decoder::DecoderConfig {
+                cache_repetition_index: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         let mut reader = FileReader::try_open(
             scheduler
                 .open_file(&obj_path, &CachedFileSize::new(file_size))
@@ -657,14 +664,23 @@ mod tests {
             None,
             Arc::<DecoderPlugins>::default(),
             &file_cache,
-            FileReaderOptions::default(),
+            reader_options,
         )
         .await
         .unwrap();
 
         // Verify the `text` column actually uses FullZipLayout with a repetition index!
-        let text_col_info = &reader.metadata().column_metadatas[1];
-        assert_eq!(text_col_info.pages.len(), 2);
+        let text_col_info = &reader.metadata().column_infos[1];
+        assert_eq!(text_col_info.page_infos.len(), 2);
+        assert!(
+            matches!(
+                &text_col_info.page_infos[0].encoding,
+                PageEncoding::Structural(layout)
+                    if matches!(layout.layout, Some(Layout::FullZipLayout(_)))
+            ),
+            "expected text column page 0 to use FullZipLayout, got {:?}",
+            text_col_info.page_infos[0].encoding
+        );
 
         // Replace core.scheduler with our drop-tracking wrapper after open.
         let submissions = Arc::new(AtomicUsize::new(0));
@@ -679,6 +695,21 @@ mod tests {
         // Clear any open-time metadata entries so we observe the FullZip cache insert cleanly.
         file_cache.clear().await;
         assert_eq!(file_cache.size().await, 0);
+        let rep_index_key = lance_encoding::encodings::logical::primitive::PageDataCacheKey {
+            column_index: 1,
+            page_index: 0,
+            view: lance_encoding::encodings::logical::primitive::PageCacheView::Native,
+            target_data_type_tag: format!("{:?}", DataType::Utf8).into(),
+        };
+        assert!(
+            reader
+                .core
+                .cache
+                .get_with_key(&rep_index_key)
+                .await
+                .is_none(),
+            "repetition-index cache entry must not exist before read"
+        );
 
         // SAFETY: Serialized via ENV_LOCK in this test module.
         unsafe {
@@ -710,18 +741,22 @@ mod tests {
             1,
             "expected exactly 1 single-GET submission for colocated FullZip partition"
         );
-        // FullZip repetition index cache entry MUST have been populated and MUST stay live.
+        // The exact FullZip repetition-index `PageDataCacheKey` entry for the `text` column
+        // page 0 MUST have been populated and MUST stay live after stream & batches drop.
+        let cached_rep_index = reader.core.cache.get_with_key(&rep_index_key).await;
         assert!(
-            file_cache.size().await > 0,
-            "expected FullZip repetition-index cache entry to be populated and remain live"
+            cached_rep_index.is_some(),
+            "expected FullZip repetition-index PageDataCacheKey entry for text col page 0 to remain live"
         );
-        // Meanwhile, the large multi-column allocation fetched by the single GET MUST be dropped!
+        // Meanwhile, the large multi-column allocation fetched by the single GET MUST be dropped
+        // even while `cached_rep_index` and `reader` stay alive!
         let flags = dropped_flags.lock().unwrap();
         assert_eq!(flags.len(), 1);
         assert!(
             flags[0].load(Ordering::SeqCst),
             "multi-column single-GET allocation was still pinned after stream & batches dropped"
         );
+        drop(cached_rep_index);
     }
 
     /// Gate 1 r1/r2 `#12141` verification: non-first-column projections work
@@ -967,5 +1002,110 @@ mod tests {
             pb::ColumnEncoding::default(),
         ));
         assert!(SingleGetIndex::try_build(&struct_schema, &[plain_col], &[0], 64).is_none());
+    }
+
+    /// Gate 1 / Gate 2 near-cap footer verification: write an 8-column RQ-shaped
+    /// colocated V2_2 file right at the `MAX_COLOCATED_AUX_PAGES = 65_536` cap
+    /// (`8_192` partitions x `8` columns = `65_536` pages), verify exact page
+    /// count, bounded `file_metadata_size_bytes`, and 1-IOP single-GET read at
+    /// the midpoint.
+    #[tokio::test]
+    async fn test_near_cap_65536_colocated_footer_and_page_count() {
+        let _guard = ENV_LOCK.lock().await;
+        let dir = TempStdDir::default();
+        let file_path = dir.join("near_cap_65536.lance");
+        let obj_path = ObjPath::from(file_path.to_str().unwrap());
+        let store = Arc::new(ObjectStore::local());
+
+        // 8 storage columns mirroring IVF_RQ's auxiliary.idx layout.
+        let fields: Vec<ArrowField> = (0..8)
+            .map(|i| ArrowField::new(format!("col_{i}"), DataType::UInt64, false))
+            .collect();
+        let arrow_schema = Arc::new(ArrowSchema::new(fields));
+        let lance_schema = Schema::try_from(arrow_schema.as_ref()).unwrap();
+
+        let num_partitions = 8_192usize;
+        let mut writer = crate::versions::create_writer(
+            ConcreteFileVersion::V2_2,
+            store.create(&obj_path).await.unwrap(),
+            lance_schema,
+            FileWriterOptions::default(),
+        )
+        .unwrap();
+
+        for p in 0..num_partitions {
+            let base = (p as u64) * 32;
+            let cols: Vec<ArrayRef> = (0..8u64)
+                .map(|c| Arc::new(UInt64Array::from(vec![base + c, base + c + 1000])) as ArrayRef)
+                .collect();
+            let batch = RecordBatch::try_new(arrow_schema.clone(), cols).unwrap();
+            writer.prepare_for_flush();
+            writer.write_batch_deferred(&batch, 4).await.unwrap();
+        }
+        writer.write_pending().await.unwrap();
+        let write_result = writer.finish_with_metadata_size().await.unwrap();
+
+        let meta_bytes = write_result.metadata_size_bytes().get();
+        assert_eq!(write_result.summary().num_rows, (num_partitions as u64) * 2);
+        // At 65,536 pages (the default-on cap), footer metadata must stay bounded (< 16 MiB).
+        assert!(
+            meta_bytes > 0 && meta_bytes < 16 * 1024 * 1024,
+            "unexpected near-cap metadata_size_bytes={meta_bytes}"
+        );
+
+        let file_size = store.size(&obj_path).await.unwrap();
+        let sched = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
+        let reader = FileReader::try_open(
+            sched
+                .open_file(&obj_path, &CachedFileSize::new(file_size))
+                .await
+                .unwrap(),
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &LanceCache::no_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        let total_pages: usize = reader
+            .metadata()
+            .column_metadatas
+            .iter()
+            .map(|cm| cm.pages.len())
+            .sum();
+        assert_eq!(total_pages, 65_536);
+
+        let _ = store.io_stats_incremental();
+        // SAFETY: Serialized via ENV_LOCK in this test module.
+        unsafe {
+            std::env::set_var("LANCE_FILE_SINGLE_GET_RANGE", "1");
+        }
+        let batches: Vec<RecordBatch> = reader
+            .read_stream(
+                ReadBatchParams::Range(8190..8192),
+                2,
+                1,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let stats = store.io_stats_incremental();
+        // SAFETY: Serialized via ENV_LOCK in this test module.
+        unsafe {
+            std::env::remove_var("LANCE_FILE_SINGLE_GET_RANGE");
+        }
+
+        assert_eq!(stats.read_iops, 1);
+        assert_eq!(batches.len(), 1);
+        let col0 = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        assert_eq!(col0.values().as_ref(), &[4095 * 32, 4095 * 32 + 1000]);
     }
 }
