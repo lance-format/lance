@@ -115,17 +115,46 @@ zhangyue19921010:
   card: cards/zhangyue19921010-card.png
 
 # ---- Maintainers
+akelad:
+  chibi: cards/akelad.jpg
+amankishore:
+  chibi: cards/amankishore.jpg
+ankitvij-db:
+  logo: cards/databricks.svg
+  chibi: cards/ankitvij-db.jpg
+ayushexel:
+  chibi: cards/ayushexel.jpg
 beinan:
   logo: cards/microsoft-ai.svg
   chibi: cards/beinan.jpg
+bryanck:
+  logo: cards/netflix.svg
+  chibi: cards/bryanck.jpg
+ccmao1130:
+  logo: cards/lancedb.svg
+  chibi: cards/ccmao1130.jpg
+chenkovsky:
+  chibi: cards/chenkovsky.jpg
 chunxutang:
   chibi: cards/chunxutang.jpg
+giusedroid:
+  chibi: cards/giusedroid.jpg
 hamersaw:
   chibi: cards/hamersaw.jpg
   emails: [dan.rammer@lancedb.com]
+haochengliu:
+  chibi: cards/haochengliu.jpg
+jiachengdb:
+  chibi: cards/jiachengdb.jpg
+jiaoew1991:
+  chibi: cards/jiaoew1991.jpg
 jja725:
   logo: cards/uber.svg
   chibi: cards/jja725.jpg
+jleibs:
+  chibi: cards/jleibs.jpg
+kevinshaffermorrison:
+  chibi: cards/kevinshaffermorrison.jpg
 wojiaodoubao:
   chibi: cards/wojiaodoubao.jpg
   emails: [lijinglun@bytedance.com]

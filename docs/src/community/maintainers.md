@@ -48,7 +48,7 @@ Maintainers with GitHub write access are additionally encouraged to:
 | Ayush Chaurasia        | AyushExel            |                   |                     |                                                    |
 | Chongchen Chen         | chenkovsky           | MiraclePlus       |                     |                                                    |
 | Akela Drissner-Schmid  | akelad               | Enam Co.          |                     |                                                    |
-| Ty Dunn                | TyDunn               | Continue          |                     |                                                    |
+| Ty Dunn                | TyDunn               |                   |                     |                                                    |
 | Enwei Jiao             | jiaoew1991           | Luma.ai           | ✓                   | Milvus Maintainer                                  |
 | Bryan Keller           | bryanck              | Netflix           |                     | Apache Iceberg Committer                           |
 | Aman Kishore           | AmanKishore          | Niteshift         |                     |                                                    |
