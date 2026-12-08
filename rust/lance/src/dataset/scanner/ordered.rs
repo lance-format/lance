@@ -1543,13 +1543,26 @@ mod tests {
             .unwrap();
         assert_eq!(updated.rows_updated, 6);
         let mut dataset = Arc::unwrap_or_clone(updated.new_dataset);
-        let index = dataset.load_indices_by_name(INDEX).await.unwrap().remove(0);
         let fragments = dataset
             .fragments()
             .iter()
             .map(|fragment| fragment.id as u32)
-            .collect::<Vec<_>>();
-        recommit_segment(&mut dataset, index, Some(&fragments)).await;
+            .collect();
+        // Reproduce a stale bitmap from disk to test the reader's fallback.
+        let mut indices = dataset
+            .table_view()
+            .to_table()
+            .load_index_metadata()
+            .await
+            .unwrap()
+            .as_ref()
+            .clone();
+        indices
+            .iter_mut()
+            .find(|index| index.name == INDEX)
+            .unwrap()
+            .fragment_bitmap = Some(fragments);
+        crate::index::frag_reuse_reader::tests::persist_fixture(&mut dataset, indices).await;
         dataset
     }
 

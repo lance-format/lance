@@ -20,7 +20,7 @@ use crate::index::field_dependencies::input_field_ids;
 use crate::index::frag_reuse_reader::segment_supports_batch_remapping;
 use crate::index::frag_reuse_with_stable_row_ids::validate_stable_row_id_user_indices;
 use crate::index::loading::DatasetIndexInternalExt;
-use crate::index::provenance::unverified_staged_coverage;
+use crate::index::provenance::unverified_coverage_at_commit;
 use crate::index::segment::index_is_usable;
 use crate::index::vector::details::{infer_missing_vector_details, needs_vector_details_inference};
 use crate::index::vector::ivf::validate_committed_vector_segments;
@@ -29,11 +29,20 @@ use crate::{Dataset, session::Session};
 
 pub struct LanceCommitHook {
     session: Arc<Session>,
+    read_dataset: Option<Arc<Dataset>>,
 }
 
 impl LanceCommitHook {
     pub(crate) fn new(session: Arc<Session>) -> Self {
-        Self { session }
+        Self {
+            session,
+            read_dataset: None,
+        }
+    }
+
+    pub(crate) fn with_read_dataset(mut self, dataset: Option<Arc<Dataset>>) -> Self {
+        self.read_dataset = dataset;
+        self
     }
 
     pub(crate) fn hooks(&self) -> CommitHooks<'_> {
@@ -104,7 +113,9 @@ impl CommitIndexHook for LanceCommitHook {
                 !lance_table::system_index::is_system_index(index)
                     && new_indices.iter().any(|new| new.uuid == index.uuid)
             }) {
-                let unverified = unverified_staged_coverage(&dataset, index).await?;
+                let unverified =
+                    unverified_coverage_at_commit(&dataset, index, self.read_dataset.as_deref())
+                        .await?;
                 if !unverified.is_empty() {
                     return Err(Error::invalid_input(format!(
                         "CreateIndex: cannot publish unverified coverage {:?} for segment {}. Rebuild it from the current dataset",

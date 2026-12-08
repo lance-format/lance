@@ -135,6 +135,7 @@ pub(super) async fn remap_merged_segment_coverage(
                  a flat scan. Rebuild the index to cover them."
             );
         }
+        normalize_staged_coverage(dataset, segments).await?;
         return Ok(None);
     };
 
@@ -551,6 +552,14 @@ pub(crate) async fn unverified_staged_coverage(
     dataset: &Dataset,
     segment: &IndexMetadata,
 ) -> Result<RoaringBitmap> {
+    unverified_coverage_at_commit(dataset, segment, None).await
+}
+
+pub(crate) async fn unverified_coverage_at_commit(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    read_dataset: Option<&Dataset>,
+) -> Result<RoaringBitmap> {
     let Some(coverage) = &segment.fragment_bitmap else {
         return Ok(RoaringBitmap::new());
     };
@@ -561,13 +570,29 @@ pub(crate) async fn unverified_staged_coverage(
     if coverage.is_empty() {
         return Ok(coverage);
     }
-    let built = match dataset.checkout_version(segment.dataset_version).await {
-        Ok(built) => Some(built),
-        Err(Error::DatasetNotFound { .. } | Error::NotFound { .. }) => None,
-        Err(error) => return Err(error),
+    let built = match read_dataset.filter(|read| read.manifest.version == segment.dataset_version) {
+        Some(read) => Some(read.clone()),
+        None => match dataset.checkout_version(segment.dataset_version).await {
+            Ok(built) => Some(built),
+            Err(Error::DatasetNotFound { .. } | Error::NotFound { .. }) => None,
+            Err(error) => return Err(error),
+        },
     };
     if let Some(built) = &built {
         coverage -= built.fragment_bitmap().as_ref();
+    }
+    if coverage.is_empty() {
+        return Ok(coverage);
+    }
+
+    let table = dataset.table_view().to_table();
+    let registered = table.load_index_metadata().await?;
+    if let Some(stored) = registered
+        .iter()
+        .find(|stored| same_physical_segment(stored, segment))
+        && let Some(physical) = &stored.fragment_bitmap
+    {
+        coverage -= physical;
     }
     if coverage.is_empty() {
         return Ok(coverage);
@@ -654,6 +679,17 @@ pub(crate) async fn unverified_staged_coverage(
         coverage -= check_staged_coverage_record(dataset, segment, &coverage, &indexed).await?;
     }
     Ok(coverage)
+}
+
+fn same_physical_segment(stored: &IndexMetadata, segment: &IndexMetadata) -> bool {
+    stored.uuid == segment.uuid
+        && stored.base_id == segment.base_id
+        && stored.fields == segment.fields
+        && stored.covering_fields == segment.covering_fields
+        && stored.index_details == segment.index_details
+        && stored.index_version == segment.index_version
+        && stored.dataset_version == segment.dataset_version
+        && (stored.files == segment.files || stored.file_size_map() == segment.file_size_map())
 }
 
 const STAGED_COVERAGE_FILE: &str = "_staged_coverage_v1.json";
@@ -845,6 +881,76 @@ pub(crate) async fn normalize_staged_coverage(
         withdraw_unverified_coverage(segment, &unverified);
     }
     Ok(())
+}
+
+/// Re-register a legacy listing as source coverage when the same physical
+/// segment was registered before the rewrite and its sources still translate.
+pub(super) async fn normalize_staged_publication(
+    dataset: &Dataset,
+    segments: &mut [IndexMetadata],
+) -> Result<Option<Arc<CompactFragReuseIndex>>> {
+    let mut recovered = None;
+    for segment in segments {
+        let mut unverified = unverified_staged_coverage(dataset, segment).await?;
+        if unverified.is_empty() {
+            continue;
+        }
+        if let Some(reuse) = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?
+            && let Some((sources, destinations)) =
+                find_registered_v0_sources(dataset, segment, &reuse, &unverified).await?
+            && let Some(bitmap) = segment.fragment_bitmap.as_mut()
+        {
+            *bitmap -= &destinations;
+            *bitmap |= sources;
+            unverified -= destinations;
+            recovered = Some(reuse);
+        }
+        withdraw_unverified_coverage(segment, &unverified);
+    }
+    Ok(recovered)
+}
+
+async fn find_registered_v0_sources(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    reuse: &CompactFragReuseIndex,
+    unverified: &RoaringBitmap,
+) -> Result<Option<(RoaringBitmap, RoaringBitmap)>> {
+    let mut history = History::new(dataset).await?;
+    for version in &reuse.details.versions {
+        if version.dataset_version < segment.dataset_version {
+            continue;
+        }
+        let Some(prior) = history.at(version.dataset_version).await? else {
+            continue;
+        };
+        let stored = prior
+            .table
+            .table_view()
+            .to_table()
+            .load_index_metadata()
+            .await?;
+        let Some(original) = stored.iter().find(|original| {
+            original.base_id.is_none() && same_physical_segment(original, segment)
+        }) else {
+            continue;
+        };
+        let Some(physical) = &original.fragment_bitmap else {
+            continue;
+        };
+        let sources = physical - dataset.fragment_bitmap().as_ref();
+        let mut destinations = sources.clone();
+        reuse.remap_fragment_bitmap(&mut destinations)?;
+        destinations &= dataset.fragment_bitmap().as_ref();
+        if destinations.is_empty() || !destinations.is_subset(unverified) {
+            continue;
+        }
+        let fresh = fresh_fragments(dataset, reuse, std::slice::from_ref(original)).await?;
+        if destinations.is_subset(&fresh) {
+            return Ok(Some((sources, destinations)));
+        }
+    }
+    Ok(None)
 }
 
 /// Optimize opens registered sources in the planned snapshot. Its listing

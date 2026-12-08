@@ -33,7 +33,9 @@ use crate::frag_reuse::history::{ReadSnapshot, validate_frag_reuse_history};
 use crate::rowids::load_spilled_row_lineage;
 
 use super::conflict_resolver::{self, AppendIdempotencyKey, TransactionRebase};
-use super::index::{finalize_index_coverage, index_usability, load_attempt_indices};
+use super::index::{
+    finalize_index_coverage, index_usability, load_attempt_indices, validate_new_segments,
+};
 use super::migration::{check_fragment_ids, fix_schema, migrate_manifest};
 use super::publish::{
     CommitOutcome, cleanup_transaction_file, verify_commit_outcome,
@@ -1133,14 +1135,40 @@ async fn commit_transaction_inner(
 
         // Runs after the coverage derivation and can replace a fragment bitmap
         // while keeping its UUID, so anything it narrowed loses its position.
-        let recovered_coverage = Box::pin(async {
-            let checked = finalize_index_coverage(
-                &dataset,
-                &attempt_transaction.operation,
-                &manifest,
-                &mut indices,
-                hooks.index,
-            )
+        Box::pin(async {
+            let checked = async {
+                let recovered = finalize_index_coverage(
+                    &dataset,
+                    &attempt_transaction.operation,
+                    &mut indices,
+                    hooks.index,
+                )
+                .await?;
+                Transaction::withdraw_coverage_invalidated_after_build(
+                    &mut indices,
+                    &recovered,
+                    target_version,
+                )?;
+                validate_frag_reuse_history(
+                    &transaction.operation,
+                    &dataset,
+                    ReadSnapshot::Loaded {
+                        dataset: &read_version_dataset,
+                        indices: read_version_indices.as_slice(),
+                    },
+                    &manifest,
+                    &indices,
+                )
+                .await?;
+                validate_new_segments(
+                    hooks.index,
+                    &dataset,
+                    &attempt_transaction.operation,
+                    &manifest,
+                    &indices,
+                )
+                .await
+            }
             .await;
             if checked.is_err() {
                 cleanup_transaction_file(
@@ -1153,30 +1181,6 @@ async fn commit_transaction_inner(
             checked
         })
         .await?;
-        Transaction::withdraw_coverage_invalidated_after_build(
-            &mut indices,
-            &recovered_coverage,
-            target_version,
-        )?;
-
-        // Before the write, so a refusal is final rather than a commit outcome
-        // to verify. Every attempt checks against the manifest it replaces.
-        if let Err(error) = validate_frag_reuse_history(
-            &transaction.operation,
-            &dataset,
-            ReadSnapshot::Loaded {
-                dataset: &read_version_dataset,
-                indices: read_version_indices.as_slice(),
-            },
-            &manifest,
-            &indices,
-        )
-        .await
-        {
-            cleanup_transaction_file(object_store, &dataset.state.base, &current_transaction_file)
-                .await;
-            return Err(error);
-        }
 
         // Try to commit the manifest
         original_dataset.view().ensure_branch_exists().await?;

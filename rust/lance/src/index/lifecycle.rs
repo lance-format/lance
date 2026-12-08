@@ -53,8 +53,9 @@ use crate::index::loading::{DatasetIndexInternalExt, load_all_indices, load_all_
 use crate::index::optimize;
 use crate::index::prewarm::{filter_index_segments_by_ids, prewarm_index_segments_by_metadata};
 use crate::index::provenance::{
-    normalize_staged_coverage, prune_stale_segment_coverage, record_written_coverage,
-    remap_merged_segment_coverage, replay_staged_segments, with_local_optimize_coverage,
+    normalize_staged_coverage, normalize_staged_publication, prune_stale_segment_coverage,
+    record_written_coverage, remap_merged_segment_coverage, replay_staged_segments,
+    with_local_optimize_coverage,
 };
 use crate::index::scalar::{
     self, IndexDetails, SCALAR_INDEX_PLUGIN_REGISTRY, index_details_type_matches,
@@ -279,7 +280,7 @@ pub(super) async fn build_index_metadata_from_segments(
 impl Dataset {
     pub(super) async fn merge_existing_index_segments_with_fts_progress(
         &self,
-        mut source_segments: Vec<IndexMetadata>,
+        source_segments: Vec<IndexMetadata>,
         progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
     ) -> Result<IndexMetadata> {
         validate_segment_metadata("uncommitted", &source_segments)?;
@@ -292,7 +293,6 @@ impl Dataset {
                 segment.uuid, segment.dataset_version, self.manifest.version
             )));
         }
-        normalize_staged_coverage(self, &mut source_segments).await?;
         let source_ids: HashSet<_> = source_segments.iter().map(|segment| segment.uuid).collect();
         // On a tagged table the staged segments are validated against this
         // snapshot before anything reads their addresses or projects their
@@ -406,6 +406,9 @@ impl Dataset {
         // Staged segments are unknown to the snapshot plan: on a tagged table
         // they are planned here as one group and every open below uses that
         // plan (see `frag_reuse::plan_staged_segments`).
+        if all_vector || frag_reuse::TaggedHistory::find(self).await?.is_some() {
+            normalize_staged_coverage(self, &mut source_segments).await?;
+        }
         let staged = if all_vector {
             None
         } else {
@@ -1270,18 +1273,18 @@ pub(in crate::index) async fn decide_segment_commit(
     // across says to rebuild. The commit then reads from this snapshot,
     // and the commit loop carries the segments across anything newer
     // through the same rules.
-    let mut segments: Vec<_> = segments
+    let segments: Vec<_> = segments
         .into_iter()
         .map(|segment| segment.into_metadata(index_name))
         .collect();
-    normalize_staged_coverage(dataset, &mut segments).await?;
     let segments = replay_staged_segments(dataset, segments)
         .await?
         .into_iter()
         .map(IntoIndexSegment::into_index_segment)
         .collect::<Result<Vec<_>>>()?;
-    let new_indices =
+    let mut new_indices =
         build_index_metadata_from_segments(dataset, index_name, field.id, segments).await?;
+    let recovered_v0 = normalize_staged_publication(dataset, &mut new_indices).await?;
     validate_segment_metadata(index_name, &new_indices)?;
     validate_segment_index_details(index_name, &new_indices)?;
 
@@ -1292,7 +1295,11 @@ pub(in crate::index) async fn decide_segment_commit(
     let mut incoming_fragments = RoaringBitmap::new();
     for segment in &new_indices {
         if let Some(fragment_bitmap) = &segment.fragment_bitmap {
-            incoming_fragments |= fragment_bitmap.clone();
+            let mut bitmap = fragment_bitmap.clone();
+            if let Some(reuse) = &recovered_v0 {
+                reuse.remap_fragment_bitmap(&mut bitmap)?;
+            }
+            incoming_fragments |= bitmap;
         }
     }
 
@@ -1452,7 +1459,7 @@ pub(in crate::index) async fn decide_segment_commit(
         .into_iter()
         .flatten()
         .collect::<Vec<_>>();
-    let mut requires_unchanged_snapshot = false;
+    let mut requires_unchanged_snapshot = recovered_v0.is_some();
     if let Some(history) = history.as_mut() {
         let decision = decide_partial_composition(
             dataset,

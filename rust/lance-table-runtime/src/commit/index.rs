@@ -401,7 +401,6 @@ pub(super) async fn load_attempt_indices(
 pub(super) async fn finalize_index_coverage(
     table: &Table,
     operation: &Operation,
-    candidate: &Manifest,
     indices: &mut [IndexMetadata],
     hook: Option<&dyn CommitIndexHook>,
 ) -> Result<Vec<String>> {
@@ -482,7 +481,6 @@ pub(super) async fn finalize_index_coverage(
             }
         }
     }
-    validate_new_segments(hook, table, operation, candidate, indices).await?;
     Ok(recovered)
 }
 

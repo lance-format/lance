@@ -444,14 +444,15 @@ impl<'a> CommitBuilder<'a> {
     }
 
     fn into_runtime(self) -> (RuntimeCommitBuilder<'a>, Arc<LanceCommitHook>, Arc<Session>) {
-        let destination_session = self.dataset.map(|dataset| dataset.session.clone());
+        let destination_session = self.dataset.as_ref().map(|dataset| dataset.session.clone());
         let session = self
             .session
             .or_else(|| destination_session.clone())
             .unwrap_or_default();
-        let hook = Arc::new(LanceCommitHook::new(
-            destination_session.unwrap_or_else(|| session.clone()),
-        ));
+        let hook = Arc::new(
+            LanceCommitHook::new(destination_session.unwrap_or_else(|| session.clone()))
+                .with_read_dataset(self.dataset),
+        );
         let inner = self
             .inner
             .with_session(session.table_session.clone())

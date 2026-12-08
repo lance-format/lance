@@ -74,7 +74,13 @@ pub(crate) async fn commit_transaction(
     transaction: &Transaction,
     options: CommitTransactionOptions<'_>,
 ) -> Result<(Manifest, ManifestLocation)> {
-    let hook = LanceCommitHook::new(dataset.session.clone());
+    let hook = LanceCommitHook::new(dataset.session.clone()).with_read_dataset(
+        matches!(
+            &transaction.operation,
+            lance_table::transaction::Operation::CreateIndex { .. }
+        )
+        .then(|| Arc::new(dataset.clone())),
+    );
     Box::pin(runtime::commit_transaction(
         &dataset.table_view().to_table(),
         object_store,

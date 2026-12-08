@@ -2063,7 +2063,7 @@ async fn two_v0_deferred_rounds_merge_and_trim_after_upgrade() {
     assert_eq!(old_listed.uuid, old.uuid);
     assert_eq!(
         old_listed.fragment_bitmap.as_ref().unwrap(),
-        &RoaringBitmap::from_iter([second_destination])
+        &RoaringBitmap::from_iter([0, 1, 2, 3])
     );
     let newer = segments[1].clone();
     let built_from = dataset.manifest.version;
@@ -2156,7 +2156,10 @@ async fn upgrade_merge_leaves_the_caught_up_segment_alone() {
     let segments = stored_segments(&dataset, "i_idx").await;
     assert_eq!(segments.len(), 2, "{segments:?}");
     assert_eq!(segments[0].uuid, old.uuid);
-    assert_eq!(segments[0].fragment_bitmap, old.fragment_bitmap);
+    assert_eq!(
+        segments[0].fragment_bitmap.as_ref().unwrap(),
+        &RoaringBitmap::from_iter([0, 1, 2, 3])
+    );
     assert_eq!(segments[0].dataset_version, old.dataset_version);
     assert_eq!(segments[1].uuid, caught_up.uuid);
     assert_eq!(segments[1].fragment_bitmap, caught_up.fragment_bitmap);
