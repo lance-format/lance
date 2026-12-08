@@ -17,11 +17,9 @@ use std::collections::HashMap;
 /// What changed between the manifest `since` and the latest one, and the
 /// footprints of the transactions committed in between.
 ///
-/// On a first attempt, `since` is the manifest the pending transaction read.
-/// On a retry, it is the previous attempt's latest manifest: the commits
-/// before it were already checked.
-///
-/// Parts are looked up by key on demand, never by diffing the manifests.
+/// `since` is the manifest the pending transaction read, or on a retry the
+/// previous attempt's latest, since the commits before it were already
+/// checked.
 pub struct Window<'a> {
     since: &'a Manifest,
     latest: &'a Manifest,
@@ -137,11 +135,9 @@ impl<'a> Window<'a> {
         }
     }
 
-    /// `fragment` without what the latest schema no longer has: a drop
-    /// tombstones the dropped fields in every fragment's files and overlays,
-    /// and prunes those left with nothing live, which is part of the drop
-    /// rather than a write of the fragment. No reader sees those columns
-    /// either way.
+    /// `fragment` with the latest schema's dropped fields tombstoned and
+    /// emptied files pruned, as the drop itself does to every fragment, so
+    /// the drop does not count as a write of the fragment.
     fn live(&self, fragment: &Fragment) -> Fragment {
         let schema = &self.latest.schema;
         let is_live = |field: &i32| *field >= 0 && schema.field_by_id(*field).is_some();
@@ -171,8 +167,7 @@ impl<'a> Window<'a> {
     }
 
     /// Whether the piece of fragment `id` that `part` names differs between
-    /// the `since` and the latest manifest, a fragment that is there in only
-    /// one of them included.
+    /// the `since` and the latest manifest, or the fragment is in only one.
     fn piece_changed(&self, id: u64, part: &Part) -> bool {
         let live = |manifest: &Manifest| {
             self.fragment(manifest, id)

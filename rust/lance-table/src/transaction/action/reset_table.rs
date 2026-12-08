@@ -44,9 +44,8 @@ impl ResetTable {
         true
     }
 
-    /// Everything. A reset replaces every part there is, including ones a
-    /// concurrent set would only mint, so it is a flag rather than a list of
-    /// parts, and one that wins over what landed before it.
+    /// Everything, including parts a concurrent set would mint, so it is a
+    /// flag rather than a list of parts.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
         footprint.reset_table();
     }

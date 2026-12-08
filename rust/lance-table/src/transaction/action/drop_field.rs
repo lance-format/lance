@@ -116,15 +116,12 @@ impl DropField {
         true
     }
 
-    /// The field's definition. Anything that names the field in the schema or
-    /// a committed fragment -- data written for it there, its metadata, a
-    /// child added under it -- needs the field to still be there, so it
-    /// collides with the drop landing first.
+    /// The field's definition. Whatever names the field needs it to still be
+    /// there, so it collides with a drop landing first.
     ///
-    /// Landing second, the drop tombstones the field out of every fragment,
-    /// so data written for it concurrently is unread rather than wrong. A
-    /// child added under it since would be left without a parent, which the
-    /// definition catches.
+    /// Landing second, the drop tombstones the field everywhere, so data
+    /// written for it concurrently is unread rather than wrong; a child added
+    /// under it changes the definition and collides.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
         footprint.write_field_definition(self.field);
     }

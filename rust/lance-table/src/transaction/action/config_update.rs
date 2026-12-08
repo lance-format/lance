@@ -26,9 +26,8 @@ use lance_core::{Error, Result};
 /// [`UpdateMap`]: a list of keys to set or delete, or a wholesale replacement.
 /// Absent means "leave this map alone", which is why every field is optional.
 ///
-/// This is reference-stable rather than a delta -- config keys and field ids
-/// name the same part in every version -- so two operations editing different
-/// keys commute.
+/// Config keys and field ids name the same part in every version, so two
+/// operations editing different keys commute.
 ///
 /// Every update is safe to build: apply checks it against the table it lands
 /// on, including the reserved key rules. Start from
@@ -233,9 +232,8 @@ impl ConfigUpdate {
                 footprint.require_field(update.field);
             }
         }
-        // The reserved keys are declared per field but held once per table.
-        // Apply refuses to change one once set, so two writers declaring one
-        // on different fields is a retryable conflict when the second applies.
+        // The reserved keys are declared per field but held once per table;
+        // apply refuses to change one once set, so a second writer retries.
     }
 
     fn writes_any(&self, keys: &[&str]) -> bool {

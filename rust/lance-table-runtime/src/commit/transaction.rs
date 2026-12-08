@@ -698,9 +698,8 @@ async fn check_commit_window<'a>(
         .iter()
         .map(|(version, transaction)| (*version, transaction.as_ref()))
         .collect();
-    // `dataset` is the manifest the last of these commits left: an action set
-    // is checked against them only when none is missing, which
-    // check_missing_versions enforces.
+    // check_missing_versions ensured no commit up to `dataset` is missing,
+    // which an action set's window check relies on.
     rebase.check_txns(&checked_since, &dataset.manifest, &committed)?;
     Ok(CommitWindow {
         dataset,

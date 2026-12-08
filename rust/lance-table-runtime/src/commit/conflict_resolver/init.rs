@@ -442,11 +442,9 @@ impl<'a> TransactionRebase<'a> {
         // the same keys without touching any shared fragment. Neither conflict
         // check can establish safety across a gap.
         //
-        // An action set is checked against every transaction in the window,
-        // whose facts the manifests do not show: replay re-validates only
-        // what still exists, not that a read, key, or definition it depends
-        // on is unchanged. Nearly every action set depends on one, so refuse
-        // them all.
+        // An action set needs every transaction in the window: replay
+        // re-validates only what still exists, not that a read, key, or
+        // definition it depends on is unchanged.
         if !self.modified_fragment_ids.is_empty()
             || matches!(
                 &self.transaction.operation,

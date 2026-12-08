@@ -56,9 +56,9 @@ pub struct AddFragmentParts {
     /// fragment. Its rows may only be ones moved out of fragments the same
     /// operation removes with `data_change = false`
     /// ([`RemoveFragment::new_unchecked`](super::RemoveFragment::new_unchecked)).
-    /// Rows that survive a data-change removal are new rows to such a reader,
-    /// so they must arrive in a fragment added with `true`. Conflict resolution
-    /// relies on this claim and counts such a fragment as no new rows. On a
+    /// Rows that survive a data-change removal are new to such a reader, so
+    /// they must arrive in a fragment added with `true`. Conflict resolution
+    /// counts a `false` fragment as no new rows. On a
     /// dataset with stable row ids such a fragment must carry all three
     /// lineage sequences, since its rows keep their identity. No action in the
     /// same operation may change such a fragment's values.
@@ -175,25 +175,17 @@ impl AddFragment {
         self.parts.data_change
     }
 
-    /// The fragment's id needs nothing here. A committed id names one reserved
-    /// earlier, and apply rejects it if it is already in use, so two
-    /// operations spending one reserved id fail at apply and the second
-    /// retries.
+    /// The fragment id needs no part: apply rejects a reserved id already in
+    /// use, so the second operation to spend it retries.
     ///
-    /// Row ids the fragment arrives carrying are claimed as an exact set, so
-    /// two operations spending one reservation collide. A sequence that does
-    /// not decode makes the footprint opaque: apply rejects it anyway, and a
-    /// footprint must not under-report. A spilled sequence lives in a file
-    /// this cannot read, so its ids are unknown and the footprint is opaque
-    /// too: claiming nothing would let two operations that spend
-    /// one reservation both land with the same ids. That over-reports the
-    /// conflict, which a footprint must do rather than under-report; see
-    /// <https://github.com/lance-format/lance/issues/11276>.
+    /// Row ids it carries are claimed as an exact set, so two operations
+    /// spending one reservation collide. Ids that cannot be read, from a
+    /// sequence that does not decode or is spilled to a file, make the
+    /// footprint opaque, since it must over-report rather than under-report;
+    /// see <https://github.com/lance-format/lance/issues/11276>.
     ///
-    /// A data change records that new rows arrive, which is what a concurrent
-    /// [`AssertUniqueKeys`](super::AssertUniqueKeys) or a column made
-    /// required has to know. A fragment that is not a data change holds rows
-    /// that were already in the dataset -- a compaction rewrite.
+    /// A data change records that new rows arrive, for a concurrent
+    /// [`AssertUniqueKeys`](super::AssertUniqueKeys) or a column made required.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
         footprint.add_rows(self.parts.data_change);
         match &self.parts.row_id_meta {

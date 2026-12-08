@@ -104,8 +104,8 @@ impl<'a> TransactionRebase<'a> {
         Ok(())
     }
 
-    /// Check this transaction against `committed`, every transaction
-    /// committed on top of `since` in version order, which left `latest`.
+    /// Check this transaction against `committed`: the transactions committed
+    /// after `since`, in version order, ending at `latest`.
     ///
     /// An action set is checked once, against the change from `since` to
     /// `latest` (see [`Footprint`]). Anything else is checked pair by pair, as
@@ -142,11 +142,9 @@ impl<'a> TransactionRebase<'a> {
         }
     }
 
-    /// Whether an action set and `other_transaction`, committed as
-    /// `other_version`, conflict, where at least one of them is an action set:
-    /// they always do, pair by pair. A named operation's footprint cannot be
-    /// stated, and an action set is checked against a window of commits, which
-    /// only [`Self::check_txns`] is given.
+    /// A pair where at least one side is an action set always conflicts: a
+    /// named operation has no footprint, and an action set is checked against
+    /// a whole window, which only [`Self::check_txns`] has.
     fn check_action_txn(
         &mut self,
         other_transaction: &Transaction,

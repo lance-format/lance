@@ -98,13 +98,11 @@ impl AlterField {
     /// taken since fails the apply, which is a retryable conflict.
     ///
     /// Tightening to non-nullable is only valid against the values it read,
-    /// and applying it does not look at any. Values written since, or rows
-    /// added that leave the field unset, may hold nulls -- in this field or,
-    /// through a struct, in an ancestor or descendant, so it holds only if no
-    /// values were written for any of those and no rows were inserted. Values
-    /// written for unrelated fields leave it valid. Landing first, it changes
-    /// [`Part::NewRowSchema`](super::footprint::Part::NewRowSchema), which fences a stale
-    /// writer of values whether or not that writer names the field.
+    /// and applying it does not look at any, so rows inserted since conflict,
+    /// as do values written for the field or a struct relative. Landing first,
+    /// it changes
+    /// [`Part::NewRowSchema`](super::footprint::Part::NewRowSchema), which
+    /// fences a stale writer of values whether or not it names the field.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
         footprint.write_field_definition(self.field);
         if self.nullable == Some(false) {

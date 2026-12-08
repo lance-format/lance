@@ -100,17 +100,13 @@ impl AddField {
         false
     }
 
-    /// The field does not exist in the read version, so nothing concurrent can
-    /// touch it; a name taken since fails the apply, which is a retryable
-    /// conflict. Attaching it under a committed parent needs the parent to
-    /// still be there.
+    /// Nothing concurrent can touch a minted field; a name taken since fails
+    /// the apply, a retryable conflict. A committed parent must still be there.
     ///
-    /// A non-nullable field is also a promise about rows: each must carry a
-    /// value for it. Its data only covers the fragments the writer saw, so
-    /// rows inserted concurrently break it. Landing first, it changes
-    /// [`Part::NewRowSchema`](super::footprint::Part::NewRowSchema), which stale writers
-    /// of rows read; so does a child under a committed parent, which a stale
-    /// writer may write packed without it.
+    /// A non-nullable field's data covers only the fragments the writer saw,
+    /// so rows inserted concurrently break it. Landing first, it changes
+    /// [`Part::NewRowSchema`](super::footprint::Part::NewRowSchema), as does a
+    /// child under a committed parent.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
         if !self.def.nullable {
             footprint.add_required_column();

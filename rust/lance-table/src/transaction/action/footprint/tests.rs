@@ -453,9 +453,8 @@ fn outcome(ours: &Operation, theirs: &Operation) -> Outcome {
     Lands,
     Lands
 )]
-// Overlays commute with each other and with a re-encode of the data beneath.
-// New base values tombstone every overlay on the column as they land, a newer
-// one included, so they conflict with an overlay in either order.
+// Overlays commute with each other and with a re-encode, but not with new
+// base values.
 #[case::two_overlays(overlay(0), overlay(0), Lands, Lands)]
 #[case::an_overlay_and_a_rewrite(overlay(0), replace_c(0), Conflicts, Conflicts)]
 #[case::an_overlay_and_a_rewrite_elsewhere(overlay(0), replace_c(1), Lands, Lands)]
@@ -636,9 +635,8 @@ fn outcome(ours: &Operation, theirs: &Operation) -> Outcome {
 #[case::segments_over_one_fragment(index_over(&[0]), index_over(&[0]), Conflicts, Conflicts)]
 #[case::segments_over_different_fragments(index_over(&[0]), index_over(&[1]), Lands, Lands)]
 #[case::a_segment_and_a_rewrite(index_over(&[0]), replace_c(0), Lands, Lands)]
-// Indices: a segment landing after a rewrite of what it indexes would describe
-// values it never saw; landing first, the rewrite prunes it as it applies.
-// Removals and overlays leave a trace a reader can act on.
+// Indices: a segment cannot land after a rewrite of what it indexes; landing
+// before it, the segment is pruned by it. Removals and overlays commute.
 #[case::a_segment_and_a_rewrite_of_its_column(index_over(&[0]), replace(A, 0), Conflicts, Lands)]
 #[case::a_segment_and_a_reencode_of_its_column(index_over(&[0]), reencode(A, 0), Conflicts, Lands)]
 #[case::a_segment_and_a_rewrite_of_a_column_it_carries(
@@ -756,10 +754,8 @@ fn test_pairs(
     );
 }
 
-/// A legacy V1 file has no column indices: its reader places a field's
-/// columns by the field's position in the list, so leaving a dropped field
-/// out would shift every field after it onto the wrong columns. Such a file
-/// requires the fields it backs instead of being adapted to a drop.
+/// A legacy V1 file places columns by field position, so it cannot be adapted
+/// to a drop and requires the fields it backs.
 #[test]
 fn test_a_new_v1_file_conflicts_with_a_drop_of_a_field_it_backs() {
     let v1_append = set(vec![
@@ -998,11 +994,8 @@ fn test_the_check_follows_what_is_touched_not_the_table(#[case] pending: Operati
     false
 )]
 #[case::assertions_with_incomparable_filters(bloom_insert(100), bloom_insert(200), true)]
-// Spilled row ids live in a data file conflict detection cannot read, so
-// their set is unknown. Claiming nothing would let two operations that spend
-// one reservation both land with the same ids
-// (https://github.com/lance-format/lance/issues/11276), so the footprint is
-// opaque instead.
+// Spilled row ids cannot be read, so the footprint is opaque rather than
+// claiming nothing (https://github.com/lance-format/lance/issues/11276).
 #[case::spilled_row_ids_and_an_append(
     vec![new_fragment_with_row_ids(RowIdMeta::Column)],
     append_actions(),
@@ -1060,9 +1053,8 @@ fn test_a_struct_tightening_over_a_write(#[case] written: i32, #[case] expected:
     assert_eq!(by_footprints(&tighten_s, &write), expected);
 }
 
-/// What it takes for `ours` to land over `theirs`, both read at [`table`],
-/// from their footprints alone: for a committed operation that cannot be
-/// applied to [`table`] as it stands.
+/// The verdict on `ours` landing over `theirs`, both read at [`table`], from
+/// footprints alone, for a committed operation [`table`] cannot apply.
 fn by_footprints(ours: &Operation, theirs: &Operation) -> Outcome {
     let read = table();
     let pending = Footprint::of(&Transaction::new(read.version, ours.clone(), None));
@@ -1123,11 +1115,9 @@ fn test_interleaved_row_ids_do_not_collide() {
     ));
 }
 
-/// A widening holds only while the columns it covers are the ones its remap
-/// was planned against, so it cannot land after a rewrite of a keyed or
-/// carried column, nor over a fragment removed since; an overlay is masked by
-/// the read path instead. Landing first, a widening leaves the manifest's
-/// fragments as they were.
+/// A widening cannot land after a rewrite of a keyed or carried column, nor
+/// over a fragment removed since; an overlay is masked by the read path
+/// instead. Landing first, a widening leaves the fragments as they were.
 #[rstest]
 #[case::a_keyed_column_rewritten(replace(A, 0), Conflicts)]
 #[case::a_carried_column_rewritten(replace_c(0), Conflicts)]

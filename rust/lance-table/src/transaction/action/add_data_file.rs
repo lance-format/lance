@@ -248,11 +248,9 @@ impl AddDataFile {
     /// The data of every committed field the file backs, in the fragment it is
     /// attached to. A file backing only minted fields writes nothing.
     ///
-    /// TODO: in a fragment this set mints, a drop landing first could be
-    /// adapted to instead of conflicting, by leaving the field out of the
-    /// file, except for a legacy V1 file: its reader places each field's
-    /// columns by the field's position in the list, so leaving one out would
-    /// shift the rest onto the wrong columns.
+    /// TODO: in a minted fragment, adapt to a drop that landed first by
+    /// leaving the field out of the file, except in a legacy V1 file, whose
+    /// reader places columns by field position.
     ///
     /// New values also supersede the field's overlays in a committed fragment;
     /// see [`Footprint::supersede_overlays`].

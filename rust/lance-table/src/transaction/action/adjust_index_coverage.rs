@@ -185,13 +185,10 @@ impl AdjustIndexCoverage {
     /// concurrent set removed describes rows the dataset no longer has.
     ///
     /// Each committed fragment brought in also records the data of every
-    /// keyed and carried field, as a new segment over it does: the widening
-    /// holds only while those columns are the ones the remap was planned
-    /// against, so a rewrite committing first conflicts (see
-    /// [`Part::IndexedFieldData`](super::footprint::Part::IndexedFieldData)); one
-    /// committing second prunes the fragment from the coverage as it applies.
-    /// Overlays need nothing, since a read masks an overlay newer than the
-    /// segment's `dataset_version`.
+    /// keyed and carried field, as [`AddIndexSegment`] does: a rewrite
+    /// committing first conflicts, and one committing second prunes the
+    /// fragment as it applies. Overlays need nothing, since a read masks one
+    /// newer than the segment's `dataset_version`.
     ///
     /// Removals claim nothing: coverage the index gives up cannot collide with
     /// coverage another writer takes on.

@@ -881,8 +881,7 @@ fn action_table_metadata_txn(read_version: u64, key: &str) -> Transaction {
 }
 
 /// An action set catching up is checked once against every commit since it
-/// read, the way the commit loop does: compatible where they touch other
-/// keys, conflicting where one touches its own.
+/// read, conflicting only if one touched its key.
 #[rstest::rstest]
 #[case::one_touches_its_key(|version| action_table_metadata_txn(version, "a"), true)]
 #[case::all_touch_other_keys(|version| action_table_metadata_txn(version, "d"), false)]

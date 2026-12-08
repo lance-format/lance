@@ -144,11 +144,10 @@ impl RefreshRowVersionMetadata {
         false
     }
 
-    /// Each selected fragment, which must still be there. The refresh
-    /// restamps the rows it selects with the version its commit produces, at
-    /// apply, against the sequence the fragment holds then, so it composes
-    /// with any other change to the fragment: every row ends up stamped with
-    /// the later commit that selected it, which is when it last changed.
+    /// Each selected fragment, which must still be there. The restamp runs at
+    /// apply against the fragment's sequence then, so it composes with any
+    /// other change: each row ends up stamped by the later commit that
+    /// selected it.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
         for selection in &self.rows {
             footprint.require_fragment(u64::from(selection.fragment_id));

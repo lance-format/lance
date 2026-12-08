@@ -70,8 +70,7 @@ impl AddBase {
         false
     }
 
-    /// The base id is minted, but the name and location are not: both must
-    /// still be free. An unset name is an optional alias, not a name to share.
+    /// The base id is minted, but the name and location are not.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
         footprint.add_base(&self.base);
     }

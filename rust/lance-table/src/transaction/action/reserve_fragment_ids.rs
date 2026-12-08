@@ -52,11 +52,9 @@ impl ReserveFragmentIds {
         false
     }
 
-    /// Nothing. Ids come off a monotonic counter, so two operations reserving
-    /// at once get disjoint ranges rather than colliding, and a reserved id
-    /// names no part until a fragment claims it. Two writers spending the same
-    /// reservation are caught at apply, which rejects a fragment id already
-    /// in use.
+    /// Nothing. Ids come off a monotonic counter, so concurrent reservations
+    /// get disjoint ranges; spending one is checked by
+    /// [`AddFragment`](super::AddFragment).
     pub(super) fn footprint(&self, _footprint: &mut Footprint) {}
 }
 

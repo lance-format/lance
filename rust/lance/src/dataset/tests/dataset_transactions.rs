@@ -3882,7 +3882,6 @@ mod composite {
     /// blindly. That is only safe because two sets touching the same fragment's
     /// deletions collide on `Part::Deletions`: without the conflict, the
     /// loser's deletions would be silently dropped rather than recomputed.
-    /// This pins that.
     #[tokio::test]
     async fn test_two_action_sets_setting_the_same_deletion_file_conflict() {
         let dataset = Arc::new(test_dataset(false).await);
@@ -5381,9 +5380,8 @@ mod composite {
     async fn test_an_index_segment_staged_before_a_rewrite_conflicts_with_it() {
         let dataset = test_dataset(false).await;
         let stale = Arc::new(dataset.clone());
-        // A rewrite writes a new file. Rebinding the very file it read leaves
-        // the field's backing as it was, so nothing tells the check it was
-        // rewritten.
+        // A real rewrite writes a new file; rebinding the file it read would
+        // look unchanged to the check.
         let mut file = existing_data_file(&dataset, 0);
         file.path = format!("rewritten-{}", file.path);
 

@@ -139,27 +139,20 @@ impl AddOverlays {
     /// The fragment, which must still be there with its rows where they were,
     /// and each overlaid field, which must still exist.
     ///
-    /// Nothing else, because two concurrent overlays over the same cells both
-    /// land and the newer `committed_version` decides which value wins. A
-    /// re-encode of the column commutes with it too, since it changes no
-    /// value. A data-changing rewrite of the same column does not: its new
-    /// base values tombstone every overlay on the column as they land, so the
-    /// two conflict in either order (see
+    /// Concurrent overlays over the same cells both land, the newer
+    /// `committed_version` winning, and a re-encode changes no value, so both
+    /// commute. A data-changing rewrite of the column does not (see
     /// [`Footprint::supersede_overlays`](super::Footprint::supersede_overlays)).
     ///
-    /// A concurrent drop landing first would leave the values over a field the
-    /// manifest no longer has. A fragment this operation mints still requires
-    /// the field, since the overlay may supply one the base files do not.
+    /// The field is required even in a minted fragment, since the overlay may
+    /// supply one the base files do not.
     ///
-    /// A plain delete of overlaid rows leaves the overlay inert over them, so
-    /// the two commute. A concurrent row-moving update does not: it re-creates
-    /// the rows it moves in another fragment, from the base the overlay never
-    /// touched, losing the overlay's values for them. Which rows moved is not
-    /// checked here, so any move out of the fragment conflicts.
+    /// A plain delete leaves the overlay inert over the deleted rows, but a
+    /// row-moving update re-creates rows elsewhere from the base, losing the
+    /// overlay's values, so any move out of the fragment conflicts.
     ///
-    /// The rows' last-updated versions are restamped at apply, setting only
-    /// the rows the overlay covers, which composes with a refresh in either
-    /// order.
+    /// The restamp at apply sets only the covered rows' last-updated versions,
+    /// so it composes with a refresh in either order.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
         let fields = self
             .overlays
