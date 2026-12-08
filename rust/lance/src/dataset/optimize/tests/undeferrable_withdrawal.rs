@@ -1380,7 +1380,7 @@ async fn an_emptied_create_index_segment_is_kept_beside_its_sibling() {
 }
 
 #[tokio::test]
-async fn adaptive_merge_withdraws_tagged_list_index_for_patched_leaf() {
+async fn column_patch_withdraws_tagged_list_index_for_patched_leaf() {
     use crate::dataset::transaction::UpdateMode;
     use crate::dataset::write::InsertBuilder;
     use crate::dataset::{MergeInsertBuilder, WhenMatched, WhenNotMatched};
@@ -1433,6 +1433,7 @@ async fn adaptive_merge_withdraws_tagged_list_index_for_patched_leaf() {
     changed.sort_unstable();
     let (dataset, _) = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["i".into()])
         .unwrap()
+        .write_mode(crate::dataset::MergeInsertWriteMode::RewriteColumns)
         .when_matched(WhenMatched::UpdateAll)
         .when_not_matched(WhenNotMatched::DoNothing)
         .try_build()
@@ -1442,17 +1443,15 @@ async fn adaptive_merge_withdraws_tagged_list_index_for_patched_leaf() {
         .unwrap();
     let tx = dataset.read_transaction().await.unwrap().unwrap();
     let Operation::Update {
-        update_mode: Some(UpdateMode::Mixed(fields)),
+        update_mode: Some(UpdateMode::RewriteColumns),
+        fields_modified,
         ..
     } = tx.operation
     else {
-        panic!("expected one dense patch and one sparse move")
+        panic!("expected a column patch")
     };
     let list = dataset.schema().field("labels").unwrap();
-    assert_eq!(
-        fields.values().next().unwrap(),
-        &[list.children[0].id as u32]
-    );
+    assert!(fields_modified.contains(&(list.children[0].id as u32)));
     for use_index in [false, true] {
         let mut scan = dataset.scan();
         scan.project(&["i"])

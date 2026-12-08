@@ -162,7 +162,7 @@ impl SortedFragments<'_> {
         );
         let schema = Arc::new(source.project(&columns)?);
         let io_limit = self.dataset.table_state.object_store.io_parallelism();
-        let mut plans = stream::iter(counts)
+        let plans: Vec<_> = stream::iter(counts)
             .map(|(id, count)| async move {
                 let fragment = self.dataset.get_fragment(id as usize).ok_or_else(|| {
                     Error::internal(format!(
@@ -170,13 +170,19 @@ impl SortedFragments<'_> {
                         self.dataset.version_id()
                     ))
                 })?;
-                let take = self
+                let cost = self
                     .cost
-                    .sparse_batch_size(&fragment, count, self.budget.batch_bytes)
+                    .fragment_cost(&fragment, count, self.budget.batch_bytes)
                     .await?;
-                Ok::<_, Error>((fragment, count, take))
+                Ok::<_, Error>((fragment, count, cost))
             })
-            .buffered(io_limit);
+            .buffered(io_limit)
+            .try_collect()
+            .await?;
+        let moves_rows = self.cost.moves_rows(plans.iter().map(|(_, _, cost)| cost));
+        let mut plans = stream::iter(plans.into_iter().map(|(fragment, count, cost)| {
+            Ok::<_, Error>((fragment, count, moves_rows.then_some(cost.take)))
+        }));
         let mut tasks = JoinSet::new();
         let mut pending: Option<RecordBatch> = None;
         let result = async {
@@ -518,13 +524,18 @@ mod tests {
             .unwrap();
         let budget = 12 * 1024;
         let fragment = &dataset.get_fragments()[0];
-        let window = cost.sparse_batch_size(fragment, 4, budget).await.unwrap();
+        let fragment_cost = cost.fragment_cost(fragment, 4, budget).await.unwrap();
+        let moves = cost.moves_rows([&fragment_cost]);
         // Only the larger patch pays for four separate reads of variable-width values.
         if patch_width == 8 {
-            assert!(window.is_none());
+            assert!(!moves);
             return;
         }
-        let window = window.expect("moving four matches should save a large column patch");
+        assert!(
+            moves,
+            "moving four matches should save a large column patch"
+        );
+        let window = fragment_cost.take;
         let projection = Arc::new(
             ProjectionRequest::try_from_columns(["payload", "id"], dataset.schema())
                 .unwrap()

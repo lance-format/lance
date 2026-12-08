@@ -555,7 +555,6 @@ impl MergeInsertParams {
 #[derive(Debug)]
 struct PatchedFragments {
     pub moved: adaptive::MovedRows,
-    pub patch_fields: std::collections::HashMap<u64, Vec<u32>>,
     /// Existing fragments with column patches or updated row-version metadata.
     pub updated_fragments: Vec<Fragment>,
     /// Fragments written for rows that carried no target address.
@@ -586,19 +585,16 @@ impl PatchedFragments {
         use crate::dataset::transaction::{Operation, UpdateMode};
         let Self {
             mut moved,
-            patch_fields,
             mut updated_fragments,
             mut new_fragments,
             fields_modified,
             matched_offsets,
         } = self;
         let has_moves = !moved.addresses.is_empty();
-        let mode = if !has_moves {
-            UpdateMode::RewriteColumns
-        } else if patch_fields.is_empty() {
+        let mode = if has_moves {
             UpdateMode::RewriteRows
         } else {
-            UpdateMode::Mixed(patch_fields)
+            UpdateMode::RewriteColumns
         };
         updated_fragments.append(&mut moved.updated);
         new_fragments.append(&mut moved.new_fragments);

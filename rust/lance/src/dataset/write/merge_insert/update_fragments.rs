@@ -417,7 +417,7 @@ impl MergeInsertJob {
                 .await;
                 return Err(error);
             }
-            return Ok(Self::finish_patches(&dataset, patched, vec![], true, true));
+            return Ok(Self::finish_patches(&dataset, patched, vec![], true));
         }
         let mut group_stream = BatchStreamGrouper::new(capped_stream, partition_column);
 
@@ -882,7 +882,6 @@ impl MergeInsertJob {
             patched,
             new_fragments,
             has_updated_columns,
-            false,
         ))
     }
 
@@ -891,7 +890,6 @@ impl MergeInsertJob {
         patched: Arc<PatchSink>,
         new_fragments: Vec<Fragment>,
         has_updated_columns: bool,
-        adaptive: bool,
     ) -> PatchedFragments {
         let PatchSink {
             fragments: updated_fragments,
@@ -905,7 +903,6 @@ impl MergeInsertJob {
         // fragments (if they were already null) but this is simpler and good enough
         // for now.
         let mut all_fields_updated = HashSet::new();
-        let mut patch_fields = HashMap::new();
 
         // Collect the updated fragments, and map the field ids. Tombstone old ones
         // as needed.
@@ -914,15 +911,6 @@ impl MergeInsertJob {
                 continue;
             }
             let updated_fields = fragment.files.last().unwrap().fields.clone();
-            if adaptive {
-                patch_fields.insert(
-                    fragment.id,
-                    updated_fields
-                        .iter()
-                        .filter_map(|&f| u32::try_from(f).ok())
-                        .collect(),
-                );
-            }
             all_fields_updated.extend(updated_fields.iter().map(|&f| f as u32));
             for data_file in &mut fragment.files.iter_mut().rev().skip(1) {
                 let new_fields: Arc<[i32]> = data_file
@@ -953,7 +941,6 @@ impl MergeInsertJob {
 
         PatchedFragments {
             moved: MovedRows::default(),
-            patch_fields,
             updated_fragments,
             new_fragments,
             fields_modified: all_fields_updated.into_iter().collect(),

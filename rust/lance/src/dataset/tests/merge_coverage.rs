@@ -101,7 +101,10 @@ async fn test_staged_text_index_and_column_patch(
     )
     .await
     .unwrap();
-    let updated: Vec<i32> = if mode == Auto {
+    let updated: Vec<i32> = if mode == Auto && indexed_fragments == [1] {
+        // The index covers only fragment 1, which the patch must not touch.
+        (0..64).collect()
+    } else if mode == Auto {
         (0..=64).collect()
     } else {
         vec![0]
@@ -133,9 +136,13 @@ async fn test_staged_text_index_and_column_patch(
         .transaction;
     if mode == Auto {
         assert!(
-            matches!(&patch.operation, Operation::Update {
-            update_mode: Some(crate::dataset::transaction::UpdateMode::Mixed(patches)), ..
-        } if patches.len() == 1 && patches.contains_key(&0)),
+            matches!(
+                &patch.operation,
+                Operation::Update {
+                    update_mode: Some(crate::dataset::transaction::UpdateMode::RewriteColumns),
+                    ..
+                }
+            ),
             "{:?}",
             patch.operation
         );

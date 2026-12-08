@@ -1148,7 +1148,7 @@ async fn staged_index_after_adaptive_merge(#[case] compact: bool) {
     assert!(matches!(
         merged.read_transaction().await.unwrap().unwrap().operation,
         crate::dataset::transaction::Operation::Update {
-            update_mode: Some(crate::dataset::transaction::UpdateMode::Mixed(_)),
+            update_mode: Some(crate::dataset::transaction::UpdateMode::RewriteColumns),
             ..
         }
     ));

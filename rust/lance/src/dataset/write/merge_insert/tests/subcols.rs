@@ -19,7 +19,7 @@ struct Fixtures {
 #[case::scan(false, false)]
 #[case::indexed_stable(true, true)]
 #[tokio::test]
-async fn adaptive_merge_writes_dense_and_sparse_fragments_together(
+async fn adaptive_merge_patches_every_fragment_when_columns_are_cheaper_overall(
     #[case] indexed: bool,
     #[case] stable_ids: bool,
 ) {
@@ -100,20 +100,13 @@ async fn adaptive_merge_writes_dense_and_sparse_fragments_together(
         );
     }
     let fragments = &ds.manifest().fragments;
-    let dense = fragments
-        .iter()
-        .find(|f| f.id == 0)
-        .expect("full coverage should patch the original fragment");
-    assert_eq!(dense.files.len(), 2);
-    assert!(dense.deletion_file.is_none());
-    let sparse = fragments.iter().find(|f| f.id == 1).unwrap();
-    assert_eq!(sparse.files.len(), 1);
-    assert!(
-        sparse.deletion_file.is_some(),
-        "one moved row must be deleted at its original address"
-    );
-    assert_eq!(fragments.len(), 3);
-    assert_eq!(fragments[2].physical_rows, Some(1));
+    // One strategy covers the table: a single matched row in fragment 1 is
+    // patched like the fully matched fragment 0 instead of moved.
+    assert_eq!(fragments.len(), 2);
+    for fragment in fragments.iter() {
+        assert_eq!(fragment.files.len(), 2, "fragment {}", fragment.id);
+        assert!(fragment.deletion_file.is_none(), "fragment {}", fragment.id);
+    }
 }
 
 async fn setup(scalar_index: bool) -> Fixtures {

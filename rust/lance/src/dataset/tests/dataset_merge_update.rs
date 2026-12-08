@@ -4196,7 +4196,7 @@ async fn test_fts_index_incremental_reindex_after_in_place_update(
 #[case::withdrawn_text(true, true)]
 #[case::unrelated_field(false, false)]
 #[tokio::test]
-async fn adaptive_merge_moves_only_rows_covered_by_changed_postings(
+async fn adaptive_merge_moves_every_matched_row_when_a_posting_changed(
     #[case] change_text: bool,
     #[case] withdraw: bool,
 ) {
@@ -4365,7 +4365,9 @@ async fn adaptive_merge_moves_only_rows_covered_by_changed_postings(
         .enumerate()
     {
         let expected_addr = match id {
+            // A changed posting forces the whole MERGE to move its rows.
             0 if change_text => 3u64 << 32,
+            3 if change_text => (3u64 << 32) | 1,
             0 => 0,
             1 => 1,
             2 => 1u64 << 32,

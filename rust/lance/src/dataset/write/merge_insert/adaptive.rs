@@ -169,32 +169,36 @@ impl FragmentWriteCost {
         })
     }
 
-    /// The number of matched rows to take at once when moving them is cheaper.
-    pub(super) async fn sparse_batch_size(
+    /// Price one fragment under both strategies. The MERGE picks one strategy
+    /// for every fragment, see [`Self::moves_rows`].
+    pub(super) async fn fragment_cost(
         &self,
         fragment: &FileFragment,
         matched: usize,
         batch_bytes: usize,
-    ) -> Result<Option<usize>> {
-        if matched == 0 {
-            return Ok(None);
-        }
-        // A posting may outlive its segment's coverage after an incremental reindex.
-        // Move these rows in the existing byte-capped input batches. The bounded
-        // take and blob transformer independently size the omitted values.
-        if self.postings.contains(fragment.id() as u32) {
-            return Ok(Some(matched));
-        }
-        let Some(rows) = fragment.metadata().physical_rows else {
-            return Ok(None);
-        };
-        if self.carries_blob || !self.whole_columns || matched >= rows {
-            return Ok(None);
-        }
+    ) -> Result<FragmentCost> {
         // Disk bytes do not bound the decoded values of the particular rows gathered by a take.
         let rows_per_take = self.carried_row_bytes.map_or(1, |bytes| {
             (batch_bytes / bytes).clamp(1, super::INDEXED_JOIN_BATCH_ROWS)
         });
+        let unpriced = |take, needs_move| FragmentCost {
+            take,
+            needs_move,
+            move_bytes: 0,
+            patch_bytes: 0,
+        };
+        // A posting may outlive its segment's coverage after an incremental reindex.
+        // Move these rows in the existing byte-capped input batches. The bounded
+        // take and blob transformer independently size the omitted values.
+        if self.postings.contains(fragment.id() as u32) {
+            return Ok(unpriced(matched, true));
+        }
+        let Some(rows) = fragment.metadata().physical_rows else {
+            return Ok(unpriced(rows_per_take, false));
+        };
+        if self.carries_blob || !self.whole_columns || matched == 0 {
+            return Ok(unpriced(rows_per_take, false));
+        }
         let stats = fragment
             .storage_stats_with(fragment.dataset().schema(), self.scheduler.clone())
             .await?;
@@ -214,12 +218,39 @@ impl FragmentWriteCost {
         let extra_takes = matched.div_ceil(rows_per_take) - 1;
         let request_cost =
             extra_takes as u128 * fragment.dataset().table_state.object_store.block_size() as u128;
-        let patch_bytes_after_requests = patch.saturating_sub(request_cost);
-        Ok(
-            ((matched as u128) * total < (rows as u128) * patch_bytes_after_requests)
-                .then_some(rows_per_take),
-        )
+        Ok(FragmentCost {
+            take: rows_per_take,
+            needs_move: false,
+            move_bytes: (matched as u128 * total).div_ceil(rows.max(1) as u128),
+            patch_bytes: patch.saturating_sub(request_cost),
+        })
     }
+
+    /// Whether this MERGE moves its matched rows instead of patching columns.
+    ///
+    /// One strategy covers every fragment, so the commit stays a named
+    /// `Update`. Ties patch: it keeps row addresses stable.
+    pub(super) fn moves_rows<'a>(&self, costs: impl IntoIterator<Item = &'a FragmentCost>) -> bool {
+        let (mut moved, mut patched) = (0u128, 0u128);
+        for cost in costs {
+            // Withdrawing coverage cannot erase a stale posting; only a new address hides it.
+            if cost.needs_move {
+                return true;
+            }
+            moved += cost.move_bytes;
+            patched += cost.patch_bytes;
+        }
+        moved < patched
+    }
+}
+
+/// What one fragment costs under each write strategy.
+pub(super) struct FragmentCost {
+    /// Matched rows to take at once when rows are moved.
+    pub(super) take: usize,
+    needs_move: bool,
+    move_bytes: u128,
+    patch_bytes: u128,
 }
 
 /// Upper bound per decoded value, including a validity byte at each level.
