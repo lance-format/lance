@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use datafusion::execution::SendableRecordBatchStream;
-use lance_index::progress::noop_progress;
+use lance_index::progress::{NoopIndexBuildProgress, noop_progress};
 use lance_index::scalar::fmindex::FMIndexScalarIndex;
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::{BuiltinIndexType, CreatedIndex, OldIndexDataFilter, ScalarIndexParams};
@@ -26,7 +26,14 @@ pub(in crate::index) async fn open_and_merge_segments(
 ) -> Result<CreatedIndex> {
     let sources = open_dyn_sources(dataset, field_path, segments, staged).await?;
     let indices = downcast_sources::<FMIndexScalarIndex>(&sources, segments, "FMIndex")?;
-    FMIndexScalarIndex::merge_segments(&indices, new_data, new_store, old_data_filters).await
+    FMIndexScalarIndex::merge_segments(
+        &indices,
+        new_data,
+        new_store,
+        old_data_filters,
+        &NoopIndexBuildProgress,
+    )
+    .await
 }
 
 /// Merge one caller-defined group after the lifecycle has reconciled its coverage.
