@@ -51,7 +51,8 @@ const CONSTRAINED_CGROUP_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const CGROUP_SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 fn cached_cgroup_memory_limit_bytes() -> Option<u64> {
-    static CACHE: std::sync::LazyLock<std::sync::Mutex<Option<(std::time::Instant, Option<u64>)>>> =
+    type CachedCgroupLimit = Option<(std::time::Instant, Option<u64>)>;
+    static CACHE: std::sync::LazyLock<std::sync::Mutex<CachedCgroupLimit>> =
         std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
     let mut guard = CACHE
         .lock()
@@ -3015,11 +3016,13 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn test_fullzip_simple_lazy_shards_and_bypass_backpressure() {
+        type RecordedIoEvent = (Vec<std::ops::Range<u64>>, u64, bool);
+
         #[derive(Debug, Clone)]
         struct BypassRecordingScheduler {
             data: bytes::Bytes,
             bypass: bool,
-            events: Arc<std::sync::Mutex<Vec<(Vec<std::ops::Range<u64>>, u64, bool)>>>,
+            events: Arc<std::sync::Mutex<Vec<RecordedIoEvent>>>,
         }
 
         impl crate::EncodingsIo for BypassRecordingScheduler {
