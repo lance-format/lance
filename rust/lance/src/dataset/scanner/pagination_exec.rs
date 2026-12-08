@@ -1823,7 +1823,75 @@ mod tests {
         out
     }
 
+    fn init_test_clock() {
+        mock_instant::thread_local::MockClock::set_system_time(std::time::Duration::from_secs(
+            1_700_000_000,
+        ));
+    }
+
+    async fn oracle_order_keyset_ids(
+        dataset: &Arc<Dataset>,
+        filter: Option<&str>,
+        orderings: &[ColumnOrdering],
+    ) -> Vec<Option<i32>> {
+        let mut cols: Vec<&str> = vec!["id"];
+        for ord in orderings {
+            if !cols.contains(&ord.column_name.as_str()) {
+                cols.push(ord.column_name.as_str());
+            }
+        }
+        let mut scan = dataset.scan();
+        if let Some(f) = filter {
+            scan.filter(f).unwrap();
+        }
+        scan.project(&cols).unwrap().with_row_address();
+        let batches: Vec<RecordBatch> = scan
+            .try_into_stream()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        if batches.is_empty() {
+            return Vec::new();
+        }
+        let schema = batches[0].schema();
+        let merged = arrow_select::concat::concat_batches(&schema, &batches).unwrap();
+        if merged.num_rows() == 0 {
+            return Vec::new();
+        }
+        let mut sort_cols: Vec<arrow_ord::sort::SortColumn> = orderings
+            .iter()
+            .map(|ord| arrow_ord::sort::SortColumn {
+                values: merged.column_by_name(&ord.column_name).unwrap().clone(),
+                options: Some(SortOptions {
+                    descending: !ord.ascending,
+                    nulls_first: ord.nulls_first,
+                }),
+            })
+            .collect();
+        sort_cols.push(arrow_ord::sort::SortColumn {
+            values: merged.column_by_name(ROW_ADDR).unwrap().clone(),
+            options: Some(SortOptions {
+                descending: false,
+                nulls_first: false,
+            }),
+        });
+        let indices = arrow_ord::sort::lexsort_to_indices(&sort_cols, None).unwrap();
+        let sorted_ids = arrow_select::take::take(
+            merged.column_by_name("id").unwrap().as_ref(),
+            &indices,
+            None,
+        )
+        .unwrap();
+        let id_arr = sorted_ids.as_primitive::<Int32Type>();
+        (0..id_arr.len())
+            .map(|i| (!id_arr.is_null(i)).then(|| id_arr.value(i)))
+            .collect()
+    }
+
     async fn write_multi_fragment_dataset(uri: &str, enable_stable_row_ids: bool) -> Arc<Dataset> {
+        init_test_clock();
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int32, false),
             Field::new("tenant", DataType::Int32, false),
@@ -1949,6 +2017,7 @@ mod tests {
 
     #[tokio::test]
     async fn default_options_eof_token_and_cancel_semantics_three_rows() {
+        init_test_clock();
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().join("three_rows").to_string_lossy().to_string();
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
@@ -2098,6 +2167,7 @@ mod tests {
 
     #[tokio::test]
     async fn snapshot_mismatch_on_version_drift_and_drop_recreate() {
+        init_test_clock();
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().join("snap_ds").to_string_lossy().to_string();
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
@@ -2308,23 +2378,8 @@ mod tests {
         };
 
         // Full-sort Oracle on (ts, _rowaddr ASC).
-        let oracle_batches: Vec<RecordBatch> = ds
-            .scan()
-            .project(&["id", "ts"])
-            .unwrap()
-            .with_row_address()
-            .order_by(Some(vec![
-                ordering.clone(),
-                ColumnOrdering::asc_nulls_first(ROW_ADDR.to_owned()),
-            ]))
-            .unwrap()
-            .try_into_stream()
-            .await
-            .unwrap()
-            .try_collect()
-            .await
-            .unwrap();
-        let expected_ids = extract_i32_col(&oracle_batches, "id");
+        let expected_ids =
+            oracle_order_keyset_ids(&ds, None, std::slice::from_ref(&ordering)).await;
 
         // Page with page_size = 1 (worst-case equal-key tie boundary across segments & NULLs),
         // requiring OrderedIndexScanExec + EqualKeyTieSortExec (no silent sort fallback).
@@ -2345,24 +2400,8 @@ mod tests {
         assert_eq!(extract_i32_col(&paged, "id"), expected_ids);
 
         // Filtered B-tree OrderKeyset (`ts >= 100`) intersecting user SargableQuery with resume_after.
-        let filtered_oracle: Vec<RecordBatch> = ds
-            .scan()
-            .filter("ts >= 100")
-            .unwrap()
-            .project(&["id", "ts"])
-            .unwrap()
-            .with_row_address()
-            .order_by(Some(vec![
-                ordering.clone(),
-                ColumnOrdering::asc_nulls_first(ROW_ADDR.to_owned()),
-            ]))
-            .unwrap()
-            .try_into_stream()
-            .await
-            .unwrap()
-            .try_collect()
-            .await
-            .unwrap();
+        let expected_filtered_ids =
+            oracle_order_keyset_ids(&ds, Some("ts >= 100"), std::slice::from_ref(&ordering)).await;
         let (paged_filtered, _) = collect_all_pages(
             &ds,
             3,
@@ -2380,7 +2419,7 @@ mod tests {
         .await;
         assert_eq!(
             extract_i32_col(&paged_filtered, "id"),
-            extract_i32_col(&filtered_oracle, "id")
+            expected_filtered_ids
         );
     }
 
@@ -2390,6 +2429,7 @@ mod tests {
         #[values(true, false)] ascending: bool,
         #[values(true, false)] nulls_first: bool,
     ) {
+        init_test_clock();
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().join("float_ds").to_string_lossy().to_string();
         let dec_type = DataType::Decimal128(20, 4);
@@ -2453,22 +2493,8 @@ mod tests {
                 ascending,
                 nulls_first,
             };
-            let oracle: Vec<RecordBatch> = ds
-                .scan()
-                .project(&["id", col_name])
-                .unwrap()
-                .with_row_address()
-                .order_by(Some(vec![
-                    ordering.clone(),
-                    ColumnOrdering::asc_nulls_first(ROW_ADDR.to_owned()),
-                ]))
-                .unwrap()
-                .try_into_stream()
-                .await
-                .unwrap()
-                .try_collect()
-                .await
-                .unwrap();
+            let expected_ids =
+                oracle_order_keyset_ids(&ds, None, std::slice::from_ref(&ordering)).await;
             let (paged, _) = collect_all_pages(
                 &ds,
                 1,
@@ -2484,7 +2510,7 @@ mod tests {
             .await;
             assert_eq!(
                 extract_i32_col(&paged, "id"),
-                extract_i32_col(&oracle, "id"),
+                expected_ids,
                 "mismatch on col={col_name}, asc={ascending}, nulls_first={nulls_first}"
             );
         }
@@ -2500,25 +2526,7 @@ mod tests {
             ColumnOrdering::asc_nulls_first("tenant".to_owned()),
             ColumnOrdering::desc_nulls_last("ts".to_owned()),
         ];
-        let oracle: Vec<RecordBatch> = ds
-            .scan()
-            .filter("tenant >= 1")
-            .unwrap()
-            .project(&["id", "tenant", "ts"])
-            .unwrap()
-            .with_row_address()
-            .order_by(Some(vec![
-                orderings[0].clone(),
-                orderings[1].clone(),
-                ColumnOrdering::asc_nulls_first(ROW_ADDR.to_owned()),
-            ]))
-            .unwrap()
-            .try_into_stream()
-            .await
-            .unwrap()
-            .try_collect()
-            .await
-            .unwrap();
+        let expected_ids = oracle_order_keyset_ids(&ds, Some("tenant >= 1"), &orderings).await;
         let (paged, _) = collect_all_pages(
             &ds,
             2,
@@ -2534,9 +2542,6 @@ mod tests {
             None,
         )
         .await;
-        assert_eq!(
-            extract_i32_col(&paged, "id"),
-            extract_i32_col(&oracle, "id")
-        );
+        assert_eq!(extract_i32_col(&paged, "id"), expected_ids);
     }
 }

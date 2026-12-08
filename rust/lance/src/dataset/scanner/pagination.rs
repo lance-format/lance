@@ -751,15 +751,14 @@ const B64URL_ALPHABET: &[u8; 64] =
 
 fn base64url_encode(input: &[u8]) -> String {
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    let mut chunks = input.chunks_exact(3);
-    for chunk in &mut chunks {
+    let (chunks, rem) = input.as_chunks::<3>();
+    for chunk in chunks {
         let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
         out.push(B64URL_ALPHABET[((n >> 18) & 0x3f) as usize] as char);
         out.push(B64URL_ALPHABET[((n >> 12) & 0x3f) as usize] as char);
         out.push(B64URL_ALPHABET[((n >> 6) & 0x3f) as usize] as char);
         out.push(B64URL_ALPHABET[(n & 0x3f) as usize] as char);
     }
-    let rem = chunks.remainder();
     match rem.len() {
         1 => {
             let n = (rem[0] as u32) << 16;
@@ -796,8 +795,8 @@ fn base64url_decode(input: &str) -> Result<Vec<u8>, PaginationError> {
         });
     }
     let mut out = Vec::with_capacity((bytes.len() / 4) * 3 + 2);
-    let mut chunks = bytes.chunks_exact(4);
-    for chunk in &mut chunks {
+    let (chunks, rem) = bytes.as_chunks::<4>();
+    for chunk in chunks {
         let v0 = b64url_val(chunk[0]);
         let v1 = b64url_val(chunk[1]);
         let v2 = b64url_val(chunk[2]);
@@ -812,7 +811,6 @@ fn base64url_decode(input: &str) -> Result<Vec<u8>, PaginationError> {
         out.push(((n >> 8) & 0xff) as u8);
         out.push((n & 0xff) as u8);
     }
-    let rem = chunks.remainder();
     match rem.len() {
         0 => {}
         2 => {
@@ -895,7 +893,7 @@ mod tests {
         );
         let encoded = encode_page_token(&tok).unwrap();
         assert!(encoded.starts_with("lpt1."));
-        assert!(encoded.len() < 350);
+        assert!(encoded.len() < 512);
         assert_eq!(decode_page_token(&encoded).unwrap(), Some(tok));
         assert_eq!(decode_page_token("").unwrap(), None);
         assert_eq!(

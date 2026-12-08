@@ -97,6 +97,9 @@ mod tests {
 
     #[tokio::test]
     async fn snapshot_identity_changes_on_drop_and_recreate_same_version() {
+        mock_instant::thread_local::MockClock::set_system_time(std::time::Duration::from_secs(
+            1_700_000_000,
+        ));
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().join("tbl").to_string_lossy().to_string();
 
@@ -121,6 +124,20 @@ mod tests {
             .expect("native commit has identity");
         assert_eq!(ds_b.version().version, 1);
         assert_ne!(id_a, id_b);
+    }
+
+    #[tokio::test]
+    async fn snapshot_identity_returns_none_when_timestamp_is_zero() {
+        mock_instant::thread_local::MockClock::set_system_time(std::time::Duration::ZERO);
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().join("zero_ts").to_string_lossy().to_string();
+        let batch = sample_batch(&[1, 2, 3]);
+        let reader = RecordBatchIterator::new(vec![Ok(batch)], batch.schema());
+        let ds = Dataset::write(reader, &uri, Some(WriteParams::default()))
+            .await
+            .unwrap();
+        assert_eq!(ds.manifest().timestamp_nanos, 0);
+        assert!(ds.snapshot_identity().is_none());
     }
 
     #[test]
