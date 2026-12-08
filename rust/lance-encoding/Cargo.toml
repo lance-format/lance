@@ -37,7 +37,7 @@ tracing.workspace = true
 xxhash-rust = { version = "0.8.15", features = ["xxh3"] }
 bytemuck.workspace = true
 byteorder.workspace = true
-lz4 = { version = "1", optional = true }
+lz4_flex = { version = "0.14", optional = true, default-features = false, features = ["std"] }
 zstd = { version = "0.14", optional = true }
 # The Pcodec spec pins the chunk payload to the format written by pco 1.0.
 pco = { version = "~1.0.4", optional = true }
@@ -58,7 +58,7 @@ default = ["lz4", "zstd", "bitpacking", "pcodec"]
 # Retained for compatibility; protobuf sources are now checked in.
 protoc = []
 bitpacking = ["dep:lance-bitpacking"]
-lz4 = ["dep:lz4"]
+lz4 = ["dep:lz4_flex"]
 zstd = ["dep:zstd"]
 pcodec = ["dep:pco"]
 

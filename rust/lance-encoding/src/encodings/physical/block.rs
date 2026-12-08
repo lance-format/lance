@@ -465,34 +465,44 @@ mod zstd {
 mod lz4 {
     use super::*;
 
+    /// The largest buffer the reference LZ4 library compresses or decompresses
+    /// (`LZ4_MAX_INPUT_SIZE`). Readers that use it reject larger buffers.
+    const MAX_INPUT_SIZE: usize = 0x7E00_0000;
+
     #[derive(Debug, Default)]
     pub struct Lz4BufferCompressor {}
 
     impl BufferCompressor for Lz4BufferCompressor {
         fn compress(&self, input_buf: &[u8], output_buf: &mut Vec<u8>) -> Result<()> {
+            if input_buf.len() > MAX_INPUT_SIZE {
+                return Err(Error::invalid_input(format!(
+                    "LZ4 cannot compress {} bytes, the limit is {MAX_INPUT_SIZE}",
+                    input_buf.len()
+                )));
+            }
+
             // Remember the starting position
             let start_pos = output_buf.len();
 
             // LZ4 needs space for the compressed data
-            let max_size = ::lz4::block::compress_bound(input_buf.len())?;
+            let max_size = ::lz4_flex::block::get_maximum_output_size(input_buf.len());
             // Resize to ensure we have enough space (including 4 bytes for size header)
             output_buf.resize(start_pos + max_size + 4, 0);
 
-            let compressed_size = ::lz4::block::compress_to_buffer(
-                input_buf,
-                None,
-                true,
-                &mut output_buf[start_pos..],
-            )
-            .map_err(|err| Error::internal(format!("LZ4 compression error: {}", err)))?;
+            // Store the uncompressed size in the first 4 bytes (little-endian)
+            output_buf[start_pos..start_pos + 4]
+                .copy_from_slice(&(input_buf.len() as u32).to_le_bytes());
+            let compressed_size =
+                ::lz4_flex::block::compress_into(input_buf, &mut output_buf[start_pos + 4..])
+                    .map_err(|err| Error::internal(format!("LZ4 compression error: {}", err)))?;
 
             // Truncate to actual size
-            output_buf.truncate(start_pos + compressed_size);
+            output_buf.truncate(start_pos + 4 + compressed_size);
             Ok(())
         }
 
         fn decompress(&self, input_buf: &[u8], output_buf: &mut Vec<u8>) -> Result<()> {
-            // When prepend_size is true, LZ4 stores the uncompressed size in the first 4 bytes
+            // The compressor stores the uncompressed size in the first 4 bytes
             // We can read this to know exactly how much space we need
             if input_buf.len() < 4 {
                 return Err(Error::invalid_input(
@@ -506,11 +516,11 @@ mod lz4 {
                     as usize;
 
             // A match length grows by at most 255 per input byte, so no LZ4 block
-            // decodes to more than 255 times its size, and the decoder refuses any
-            // size `compress_bound` rejects. A larger prefix is corrupt and must not
-            // make us allocate and zero-fill up to 4 GiB.
+            // decodes to more than 255 times its size, and no block holds more than
+            // `MAX_INPUT_SIZE` bytes. A larger prefix is corrupt and must not make us
+            // allocate and zero-fill up to 4 GiB.
             if uncompressed_size > input_buf.len().saturating_mul(255)
-                || ::lz4::block::compress_bound(uncompressed_size).is_err()
+                || uncompressed_size > MAX_INPUT_SIZE
             {
                 return Err(Error::invalid_input(format!(
                     "LZ4 declares {uncompressed_size} output bytes for a {}-byte payload",
@@ -531,7 +541,7 @@ mod lz4 {
 
             // Now decompress directly into the buffer slice
             let decompressed_size =
-                ::lz4::block::decompress_to_buffer(input_buf, None, &mut output_buf[start_pos..])
+                ::lz4_flex::block::decompress_into(&input_buf[4..], &mut output_buf[start_pos..])
                     .map_err(|err| Error::internal(format!("LZ4 decompression error: {}", err)))?;
 
             // Truncate to actual decompressed size (should be same as uncompressed_size)
@@ -571,7 +581,7 @@ mod lz4 {
                 })?;
             output_buf.resize(end, 0);
             let decoded =
-                ::lz4::block::decompress_to_buffer(input_buf, None, &mut output_buf[start..]);
+                ::lz4_flex::block::decompress_into(&input_buf[4..], &mut output_buf[start..]);
             let decoded = match decoded {
                 Ok(decoded) => decoded,
                 Err(error) => {
@@ -598,7 +608,7 @@ mod lz4 {
         }
 
         fn decompressed_size_of_value(&self, compressed: &[u8]) -> Option<u64> {
-            // compress_to_buffer with prepend_size=true writes a 4-byte LE size header.
+            // `compress` writes a 4-byte LE size header.
             let prefix: [u8; 4] = compressed.get(..4)?.try_into().ok()?;
             Some(u32::from_le_bytes(prefix) as u64)
         }
@@ -607,7 +617,7 @@ mod lz4 {
             let prefix: [u8; 4] = compressed.get(..4)?.try_into().ok()?;
             let uncompressed_size = usize::try_from(u32::from_le_bytes(prefix)).ok()?;
             if uncompressed_size > compressed.len().saturating_mul(255)
-                || ::lz4::block::compress_bound(uncompressed_size).is_err()
+                || uncompressed_size > MAX_INPUT_SIZE
             {
                 return None;
             }
