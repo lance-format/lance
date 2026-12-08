@@ -118,7 +118,10 @@ impl Scanner {
     pub(super) fn get_raw_expr_filter(&self) -> Result<Option<Expr>> {
         if let Some(filter) = &self.filter.expr_filter {
             let filter_schema = self.filterable_schema()?;
-            let derived_columns = inlinable_derived_columns(&self.projection_plan, &filter_schema)?;
+            let derived_columns = lance_datafusion::projection::raw_derived_columns(
+                &self.projection_plan,
+                &filter_schema,
+            );
             Ok(Some(filter.to_datafusion_with_arrow_unoptimized(
                 self.dataset.schema(),
                 || Ok(filter_schema),

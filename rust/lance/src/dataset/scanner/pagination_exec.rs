@@ -14,14 +14,16 @@ use std::task::{Context, Poll, ready};
 use arrow_array::{
     Array, ArrayRef, BooleanArray, RecordBatch, StructArray, UInt64Array,
     cast::AsArray,
-    types::{UInt8Type, UInt64Type},
+    types::{
+        Float16Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type,
+        UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    },
 };
 use arrow_ord::ord::make_comparator;
 use arrow_schema::{DataType, Schema as ArrowSchema, SchemaRef, SortOptions};
-use arrow_select::concat::concat_batches;
 use arrow_select::filter::filter_record_batch;
-use datafusion::common::DataFusionError;
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion, TreeNodeVisitor};
+use datafusion::common::{DataFusionError, ScalarValue};
 use datafusion::config::ConfigOptions;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{Expr, Volatility};
@@ -41,6 +43,7 @@ use lance_core::datatypes::{BlobHandling, BlobKind, Field as LanceField};
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::{ROW_ADDR, ROW_ADDR_FIELD};
+use lance_datafusion::chunker::StrictBatchSizeStream;
 use lance_datafusion::exec::{
     LanceExecutionOptions, RecordBatchExec, execute_plan_with_context, get_session_context,
     get_task_context,
@@ -803,34 +806,10 @@ fn estimate_described_value_bytes(
     }
 }
 
-/// Split or coalesce hydrated page batches so output respects the scanner's
-/// `batch_size` and `strict_batch_size` configuration.
-fn rebatch_for_scanner(
-    batches: Vec<RecordBatch>,
-    schema: &SchemaRef,
-    batch_size: usize,
-    strict_batch_size: bool,
-) -> Result<Vec<RecordBatch>> {
-    if batches.is_empty() {
-        return Ok(Vec::new());
-    }
-    let chunk_size = batch_size.max(1);
-    if strict_batch_size {
-        let combined = if batches.len() == 1 {
-            batches.into_iter().next().unwrap()
-        } else {
-            concat_batches(schema, &batches)?
-        };
-        let mut out = Vec::with_capacity(combined.num_rows().div_ceil(chunk_size));
-        let mut offset = 0usize;
-        while offset < combined.num_rows() {
-            let len = (combined.num_rows() - offset).min(chunk_size);
-            out.push(combined.slice(offset, len));
-            offset += len;
-        }
-        return Ok(out);
-    }
-
+/// Split any batch larger than `max_rows` via zero-copy `RecordBatch::slice`
+/// without merging across batches.
+fn split_batches_by_max_rows(batches: Vec<RecordBatch>, max_rows: usize) -> Vec<RecordBatch> {
+    let chunk_size = max_rows.max(1);
     let mut out = Vec::with_capacity(batches.len());
     for batch in batches {
         if batch.num_rows() == 0 {
@@ -847,14 +826,229 @@ fn rebatch_for_scanner(
             }
         }
     }
-    Ok(out)
+    out
+}
+
+fn encode_len_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+/// Lossless, boundary-preserving canonical encoding of an Arrow array so
+/// nested literals such as `List(["a, b"])` vs `List(["a", "b"])` never collide.
+fn encode_arrow_array_canonical(arr: &dyn Array, out: &mut Vec<u8>) {
+    encode_len_bytes(out, format!("{:?}", arr.data_type()).as_bytes());
+    out.extend_from_slice(&(arr.len() as u64).to_le_bytes());
+    for row in 0..arr.len() {
+        if arr.is_null(row) {
+            out.push(0);
+            continue;
+        }
+        out.push(1);
+        match arr.data_type() {
+            DataType::Boolean => out.push(u8::from(arr.as_boolean().value(row))),
+            DataType::Int8 => {
+                out.extend_from_slice(&arr.as_primitive::<Int8Type>().value(row).to_le_bytes())
+            }
+            DataType::Int16 => {
+                out.extend_from_slice(&arr.as_primitive::<Int16Type>().value(row).to_le_bytes())
+            }
+            DataType::Int32 => {
+                out.extend_from_slice(&arr.as_primitive::<Int32Type>().value(row).to_le_bytes())
+            }
+            DataType::Int64 => {
+                out.extend_from_slice(&arr.as_primitive::<Int64Type>().value(row).to_le_bytes())
+            }
+            DataType::UInt8 => {
+                out.extend_from_slice(&arr.as_primitive::<UInt8Type>().value(row).to_le_bytes())
+            }
+            DataType::UInt16 => {
+                out.extend_from_slice(&arr.as_primitive::<UInt16Type>().value(row).to_le_bytes())
+            }
+            DataType::UInt32 => {
+                out.extend_from_slice(&arr.as_primitive::<UInt32Type>().value(row).to_le_bytes())
+            }
+            DataType::UInt64 => {
+                out.extend_from_slice(&arr.as_primitive::<UInt64Type>().value(row).to_le_bytes())
+            }
+            DataType::Float16 => out.extend_from_slice(
+                &arr.as_primitive::<Float16Type>()
+                    .value(row)
+                    .to_bits()
+                    .to_le_bytes(),
+            ),
+            DataType::Float32 => out.extend_from_slice(
+                &arr.as_primitive::<Float32Type>()
+                    .value(row)
+                    .to_bits()
+                    .to_le_bytes(),
+            ),
+            DataType::Float64 => out.extend_from_slice(
+                &arr.as_primitive::<Float64Type>()
+                    .value(row)
+                    .to_bits()
+                    .to_le_bytes(),
+            ),
+            DataType::Utf8 => encode_len_bytes(out, arr.as_string::<i32>().value(row).as_bytes()),
+            DataType::LargeUtf8 => {
+                encode_len_bytes(out, arr.as_string::<i64>().value(row).as_bytes())
+            }
+            DataType::Utf8View => encode_len_bytes(out, arr.as_string_view().value(row).as_bytes()),
+            DataType::Binary => encode_len_bytes(out, arr.as_binary::<i32>().value(row)),
+            DataType::LargeBinary => encode_len_bytes(out, arr.as_binary::<i64>().value(row)),
+            DataType::BinaryView => encode_len_bytes(out, arr.as_binary_view().value(row)),
+            DataType::FixedSizeBinary(_) => {
+                encode_len_bytes(out, arr.as_fixed_size_binary().value(row))
+            }
+            DataType::List(_) => {
+                let elem = arr.as_list::<i32>().value(row);
+                encode_arrow_array_canonical(elem.as_ref(), out);
+            }
+            DataType::LargeList(_) => {
+                let elem = arr.as_list::<i64>().value(row);
+                encode_arrow_array_canonical(elem.as_ref(), out);
+            }
+            DataType::FixedSizeList(_, _) => {
+                let elem = arr.as_fixed_size_list().value(row);
+                encode_arrow_array_canonical(elem.as_ref(), out);
+            }
+            DataType::Struct(_) => {
+                let s = arr.as_struct();
+                out.extend_from_slice(&(s.num_columns() as u64).to_le_bytes());
+                for (field, child) in s.fields().iter().zip(s.columns()) {
+                    encode_len_bytes(out, field.name().as_bytes());
+                    let single = child.slice(row, 1);
+                    encode_arrow_array_canonical(single.as_ref(), out);
+                }
+            }
+            DataType::Map(_, _) => {
+                let entries = arr.as_map().value(row);
+                encode_arrow_array_canonical(&entries, out);
+            }
+            _ => {
+                if let Ok(sv) = ScalarValue::try_from_array(arr, row) {
+                    encode_len_bytes(out, format!("{sv:?}").as_bytes());
+                } else {
+                    encode_len_bytes(out, format!("{:?}", arr.slice(row, 1)).as_bytes());
+                }
+            }
+        }
+    }
+}
+
+fn encode_scalar_canonical(scalar: &ScalarValue, out: &mut Vec<u8>) {
+    encode_len_bytes(out, format!("{:?}", scalar.data_type()).as_bytes());
+    match scalar.to_array_of_size(1) {
+        Ok(arr) => {
+            out.push(1);
+            encode_arrow_array_canonical(arr.as_ref(), out);
+        }
+        Err(_) => {
+            out.push(0);
+            encode_len_bytes(out, format!("{scalar:?}").as_bytes());
+        }
+    }
+}
+
+struct CanonicalExprEncoder<'a> {
+    out: &'a mut Vec<u8>,
+}
+
+impl<'n> TreeNodeVisitor<'n> for CanonicalExprEncoder<'_> {
+    type Node = Expr;
+
+    fn f_down(&mut self, node: &'n Expr) -> datafusion::error::Result<TreeNodeRecursion> {
+        self.out.push(b'(');
+        match node {
+            Expr::Literal(sv, meta) => {
+                encode_len_bytes(self.out, b"Lit");
+                encode_scalar_canonical(sv, self.out);
+                encode_len_bytes(self.out, format!("{meta:?}").as_bytes());
+            }
+            Expr::Column(c) => {
+                encode_len_bytes(self.out, b"Col");
+                match &c.relation {
+                    Some(rel) => {
+                        self.out.push(1);
+                        encode_len_bytes(self.out, format!("{rel:?}").as_bytes());
+                    }
+                    None => self.out.push(0),
+                }
+                encode_len_bytes(self.out, c.name.as_bytes());
+            }
+            Expr::BinaryExpr(b) => {
+                encode_len_bytes(self.out, b"Bin");
+                encode_len_bytes(self.out, format!("{:?}", b.op).as_bytes());
+            }
+            Expr::ScalarFunction(f) => {
+                encode_len_bytes(self.out, b"Fn");
+                encode_len_bytes(self.out, f.func.name().as_bytes());
+            }
+            Expr::Alias(a) => {
+                encode_len_bytes(self.out, b"Alias");
+                encode_len_bytes(self.out, a.name.as_bytes());
+            }
+            Expr::Cast(c) => {
+                encode_len_bytes(self.out, b"Cast");
+                encode_len_bytes(self.out, format!("{:?}", c.data_type).as_bytes());
+            }
+            Expr::TryCast(c) => {
+                encode_len_bytes(self.out, b"TryCast");
+                encode_len_bytes(self.out, format!("{:?}", c.data_type).as_bytes());
+            }
+            Expr::InList(il) => {
+                encode_len_bytes(self.out, b"InList");
+                self.out.push(u8::from(il.negated));
+            }
+            Expr::Between(b) => {
+                encode_len_bytes(self.out, b"Between");
+                self.out.push(u8::from(b.negated));
+            }
+            Expr::Like(l) => {
+                encode_len_bytes(self.out, b"Like");
+                self.out.push(u8::from(l.negated));
+                self.out.push(u8::from(l.case_insensitive));
+                encode_len_bytes(self.out, format!("{:?}", l.escape_char).as_bytes());
+            }
+            Expr::Not(_) => encode_len_bytes(self.out, b"Not"),
+            Expr::Negative(_) => encode_len_bytes(self.out, b"Neg"),
+            Expr::IsNull(_) => encode_len_bytes(self.out, b"IsNull"),
+            Expr::IsNotNull(_) => encode_len_bytes(self.out, b"IsNotNull"),
+            Expr::IsTrue(_) => encode_len_bytes(self.out, b"IsTrue"),
+            Expr::IsFalse(_) => encode_len_bytes(self.out, b"IsFalse"),
+            Expr::IsNotTrue(_) => encode_len_bytes(self.out, b"IsNotTrue"),
+            Expr::IsNotFalse(_) => encode_len_bytes(self.out, b"IsNotFalse"),
+            Expr::IsUnknown(_) => encode_len_bytes(self.out, b"IsUnknown"),
+            Expr::IsNotUnknown(_) => encode_len_bytes(self.out, b"IsNotUnknown"),
+            Expr::Case(_) => encode_len_bytes(self.out, b"Case"),
+            other => {
+                encode_len_bytes(self.out, b"Other");
+                encode_len_bytes(self.out, format!("{other:?}").as_bytes());
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn f_up(&mut self, _node: &'n Expr) -> datafusion::error::Result<TreeNodeRecursion> {
+        self.out.push(b')');
+        Ok(TreeNodeRecursion::Continue)
+    }
+}
+
+fn encode_expr_canonical(expr: &Expr) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut visitor = CanonicalExprEncoder { out: &mut out };
+    let _ = expr.visit(&mut visitor);
+    out
 }
 
 #[derive(Clone, Debug)]
 struct ResolvedOrderColumn {
     ordering: ColumnOrdering,
     data_type: DataType,
-    is_top_level: bool,
+    /// Unescaped top-level field name when safe for scalar filter pushdown
+    /// (`fields.len() == 1` and not a Blob column).
+    pushdown_field_name: Option<String>,
 }
 
 impl Scanner {
@@ -865,6 +1059,39 @@ impl Scanner {
                 && proj.contains_field_id(field.id)
                 && !proj.blob_handling.returns_description(field)
         })
+    }
+
+    fn into_paginated_query_result(
+        &self,
+        batches: Vec<RecordBatch>,
+        out_schema: SchemaRef,
+        counter: Option<CountSource>,
+        next_token: Option<String>,
+    ) -> QueryResult {
+        let batch_size = self.get_batch_size().max(1);
+        let inner: Pin<Box<dyn Stream<Item = datafusion::error::Result<RecordBatch>> + Send>> =
+            if self.strict_batch_size {
+                Box::pin(StrictBatchSizeStream::new(
+                    stream::iter(batches.into_iter().map(Ok)),
+                    batch_size,
+                ))
+            } else {
+                let split = split_batches_by_max_rows(batches, batch_size);
+                Box::pin(stream::iter(split.into_iter().map(Ok)))
+            };
+        let token_slot = Arc::new(OnceLock::new());
+        let stream = PaginatedStream {
+            inner,
+            schema: out_schema,
+            token_slot: token_slot.clone(),
+            next_token,
+            done: false,
+        };
+        QueryResult::new_with_page_token(
+            DatasetRecordBatchStream::new(Box::pin(stream)),
+            counter,
+            token_slot,
+        )
     }
 
     fn pagination_query_fingerprint(
@@ -880,10 +1107,7 @@ impl Scanner {
             owned.push(("ctx", ctx.clone()));
         }
         if let Some(expr) = expr_filter {
-            // Structural AST encoding (`Debug` on `Expr`, which derives `Hash`/`Ord` with no
-            // unordered map fields) distinguishes differently parenthesized expressions such as
-            // `(a - b) - c > 0` vs `a - (b - c) > 0` whose `Display` strings collide.
-            owned.push(("filter", format!("{expr:?}").into_bytes()));
+            owned.push(("filter", encode_expr_canonical(expr)));
         }
         if let Some(order_by) = order_by {
             let mut buf = Vec::new();
@@ -1018,14 +1242,17 @@ impl Scanner {
             }
         }
 
-        // 5. Resolve cursor mode (`OrderKeyset` vs `ScanKeyset`) and validate order_by schema,
-        // supporting nested struct paths (e.g. `info.ts`) via `ordering_descriptor_schema`.
+        // 5. Resolve cursor mode (`OrderKeyset` vs `ScanKeyset`) and validate order_by schema
+        // using the query's actual `ordering_projections` schema (so `ORDER BY blob` under
+        // `BlobHandling::AllBinary` resolves to `LargeBinary`, while `ORDER BY blob.size`
+        // resolves to `UInt64`, and nested struct paths like `info.ts` resolve cleanly).
         let order_cols: Option<Vec<ResolvedOrderColumn>> = match self.ordering.as_deref() {
             Some(ordering) if !ordering.is_empty() => {
-                let descriptor_schema = self.ordering_descriptor_schema();
+                let (ordering_projection, _) = self.ordering_projections(ordering)?;
+                let ordering_schema = ordering_projection.to_schema();
                 let mut resolved = Vec::with_capacity(ordering.len());
                 for col in ordering {
-                    let fields = descriptor_schema
+                    let fields = ordering_schema
                         .resolve_case_insensitive(&col.column_name)
                         .ok_or_else(|| {
                             Error::invalid_input(format!(
@@ -1051,10 +1278,15 @@ impl Scanner {
                             col.column_name
                         )));
                     }
+                    let pushdown_field_name = if fields.len() == 1 && !leaf.is_blob() {
+                        Some(fields[0].name.clone())
+                    } else {
+                        None
+                    };
                     resolved.push(ResolvedOrderColumn {
                         ordering: col.clone(),
                         data_type: dt,
-                        is_top_level: fields.len() == 1,
+                        pushdown_field_name,
                     });
                 }
                 Some(resolved)
@@ -1386,7 +1618,7 @@ impl Scanner {
 
         // Phase B: respect soft `max_page_bytes` before Blob hydration (if applicable)
         // and hydrate projected user columns ONLY for the deliverable prefix.
-        let (deliverable_addrs, truncated_by_bytes, incremental_hydration) = self
+        let (deliverable_addrs, row_known_bytes, truncated_by_bytes, incremental_hydration) = self
             .inspect_blob_page_plan(
                 &matched_addrs,
                 page_req.max_page_bytes,
@@ -1399,6 +1631,7 @@ impl Scanner {
             .hydrate_ordered_addrs(
                 base_scanner,
                 &deliverable_addrs,
+                &row_known_bytes,
                 page_req.max_page_bytes,
                 incremental_hydration,
                 options,
@@ -1439,19 +1672,7 @@ impl Scanner {
             None
         };
 
-        let token_slot = Arc::new(OnceLock::new());
-        let stream = PaginatedStream {
-            inner: Box::pin(stream::iter(batches.into_iter().map(Ok))),
-            schema: out_schema,
-            token_slot: token_slot.clone(),
-            next_token,
-            done: false,
-        };
-        Ok(QueryResult::new_with_page_token(
-            DatasetRecordBatchStream::new(Box::pin(stream)),
-            counter,
-            token_slot,
-        ))
+        Ok(self.into_paginated_query_result(batches, out_schema, counter, next_token))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1566,7 +1787,7 @@ impl Scanner {
 
         // Phase B: hydrate full user projection ONLY for deliverable prefix `0..k`,
         // keeping exact sorted order and applying soft `max_page_bytes` after global sort.
-        let (deliverable_addrs, truncated_by_bytes, incremental_hydration) = self
+        let (deliverable_addrs, row_known_bytes, truncated_by_bytes, incremental_hydration) = self
             .inspect_blob_page_plan(
                 &winner_addrs,
                 page_req.max_page_bytes,
@@ -1579,6 +1800,7 @@ impl Scanner {
             .hydrate_ordered_addrs(
                 base_scanner,
                 &deliverable_addrs,
+                &row_known_bytes,
                 page_req.max_page_bytes,
                 incremental_hydration,
                 options,
@@ -1611,19 +1833,7 @@ impl Scanner {
             None
         };
 
-        let token_slot = Arc::new(OnceLock::new());
-        let stream = PaginatedStream {
-            inner: Box::pin(stream::iter(batches.into_iter().map(Ok))),
-            schema: out_schema,
-            token_slot: token_slot.clone(),
-            next_token,
-            done: false,
-        };
-        Ok(QueryResult::new_with_page_token(
-            DatasetRecordBatchStream::new(Box::pin(stream)),
-            counter,
-            token_slot,
-        ))
+        Ok(self.into_paginated_query_result(batches, out_schema, counter, next_token))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1707,11 +1917,12 @@ impl Scanner {
         scan.ordering = None;
         scan.ordered_index = OrderedIndexMode::Auto;
 
-        // Add optional sound-superset filter on `k_1` for certified top-level non-float types.
-        if order_cols[0].is_top_level
+        // Add optional sound-superset filter on `k_1` for certified top-level non-float,
+        // non-blob columns using the unescaped physical field name.
+        if let Some(field_name) = order_cols[0].pushdown_field_name.as_deref()
             && let Some((keys, _)) = resume
             && let Some(superset) = sound_superset_first_key_filter(
-                &order_cols[0].ordering.column_name,
+                field_name,
                 &order_cols[0].data_type,
                 &order_cols[0].ordering,
                 &keys[0],
@@ -1800,23 +2011,23 @@ impl Scanner {
     /// alongside lightweight Blob descriptions (`BlobHandling::AllDescriptions`)
     /// BEFORE hydrating any Blob payload bytes.
     ///
-    /// Returns `(deliverable_addrs, truncated_early, requires_incremental_hydration)`.
+    /// Returns `(deliverable_addrs, row_known_bytes, truncated_early, requires_incremental_hydration)`.
     /// When `requires_incremental_hydration` is true (at least one surviving candidate
-    /// row contains an External Blob whose descriptor recorded `size == 0`), the caller
-    /// hydrates row-by-row so an oversized earlier row prevents touching a later row's
-    /// external object.
+    /// row contains an External Blob whose descriptor recorded `size == 0`, or the final
+    /// projection duplicates/transforms columns), the caller hydrates row-by-row and checks
+    /// `cumulative_bytes + row_known_bytes[idx] > budget` BEFORE touching row `idx`.
     async fn inspect_blob_page_plan(
         &self,
         addrs: &[u64],
         max_page_bytes: Option<usize>,
         options: LanceExecutionOptions,
         context: Arc<TaskContext>,
-    ) -> Result<(Vec<u64>, bool, bool)> {
+    ) -> Result<(Vec<u64>, Vec<usize>, bool, bool)> {
         let Some(budget) = max_page_bytes else {
-            return Ok((addrs.to_vec(), false, false));
+            return Ok((addrs.to_vec(), Vec::new(), false, false));
         };
         if addrs.len() <= 1 || !self.has_materialized_blob_projection() {
-            return Ok((addrs.to_vec(), false, false));
+            return Ok((addrs.to_vec(), Vec::new(), false, false));
         }
 
         let orig_proj = &self.projection_plan.physical_projection;
@@ -1824,6 +2035,23 @@ impl Scanner {
         let desc_proj = orig_proj
             .clone()
             .with_blob_handling(BlobHandling::AllDescriptions);
+
+        // Track output-column multiplicity (e.g. `("a", "payload"), ("b", "payload")`)
+        // and custom expressions (`concat(payload, payload)`) so expanded final outputs
+        // never underestimate row bytes or touch Row 1 prematurely.
+        let mut col_multiplicity: HashMap<&str, usize> = HashMap::new();
+        let mut has_custom_output_exprs = false;
+        for out_col in &self.projection_plan.requested_output_expr {
+            if let Expr::Column(c) = &out_col.expr {
+                let count = col_multiplicity.entry(c.name.as_str()).or_insert(0);
+                *count += 1;
+                if *count > 1 {
+                    has_custom_output_exprs = true;
+                }
+            } else {
+                has_custom_output_exprs = true;
+            }
+        }
 
         let addr_schema = Arc::new(ArrowSchema::new(vec![ROW_ADDR_FIELD.clone()]));
         let addr_batch = RecordBatch::try_new(
@@ -1837,7 +2065,8 @@ impl Scanner {
 
         let mut cumulative: usize = 0;
         let mut keep_count: usize = 0;
-        let mut incremental_hydration = false;
+        let mut row_known_bytes: Vec<usize> = Vec::with_capacity(addrs.len());
+        let mut incremental_hydration = has_custom_output_exprs;
         for batch in &desc_batches {
             let batch_schema = batch.schema();
             for row in 0..batch.num_rows() {
@@ -1845,6 +2074,10 @@ impl Scanner {
                 let mut row_has_unknown_ext = false;
                 for (col_idx, col) in batch.columns().iter().enumerate() {
                     let col_name = batch_schema.field(col_idx).name();
+                    let mult = col_multiplicity
+                        .get(col_name.as_str())
+                        .copied()
+                        .unwrap_or(1);
                     if let Some(lance_field) = bare_schema.field(col_name) {
                         let (b, u) = estimate_described_value_bytes(
                             col.as_ref(),
@@ -1852,7 +2085,7 @@ impl Scanner {
                             lance_field,
                             &orig_proj.blob_handling,
                         );
-                        row_bytes = row_bytes.saturating_add(b);
+                        row_bytes = row_bytes.saturating_add(b.saturating_mul(mult));
                         row_has_unknown_ext |= u;
                     } else if (col_name == ROW_ADDR && orig_proj.with_row_addr)
                         || (col_name == lance_core::ROW_ID && orig_proj.with_row_id)
@@ -1861,22 +2094,39 @@ impl Scanner {
                         || (col_name == lance_core::ROW_CREATED_AT_VERSION
                             && orig_proj.with_row_created_at_version)
                     {
-                        row_bytes =
-                            row_bytes.saturating_add(approx_array_value_bytes(col.as_ref(), row));
+                        row_bytes = row_bytes.saturating_add(
+                            approx_array_value_bytes(col.as_ref(), row).saturating_mul(mult),
+                        );
                     }
                 }
                 if keep_count > 0 && cumulative.saturating_add(row_bytes) > budget {
-                    return Ok((addrs[..keep_count].to_vec(), true, incremental_hydration));
+                    return Ok((
+                        addrs[..keep_count].to_vec(),
+                        row_known_bytes,
+                        true,
+                        incremental_hydration,
+                    ));
                 }
                 cumulative = cumulative.saturating_add(row_bytes);
+                row_known_bytes.push(row_bytes);
                 keep_count += 1;
                 incremental_hydration |= row_has_unknown_ext;
                 if cumulative >= budget && keep_count < addrs.len() {
-                    return Ok((addrs[..keep_count].to_vec(), true, incremental_hydration));
+                    return Ok((
+                        addrs[..keep_count].to_vec(),
+                        row_known_bytes,
+                        true,
+                        incremental_hydration,
+                    ));
                 }
             }
         }
-        Ok((addrs.to_vec(), false, incremental_hydration))
+        Ok((
+            addrs.to_vec(),
+            row_known_bytes,
+            false,
+            incremental_hydration,
+        ))
     }
 
     async fn hydrate_addr_slice(
@@ -1906,12 +2156,13 @@ impl Scanner {
 
     /// Hydrate projected user columns (including dynamic expressions and Blobs)
     /// for an exact ordered slice of physical `_rowaddr`s, honoring optional soft
-    /// `max_page_bytes` truncation without dropping forward progress on row 0 and
-    /// respecting `batch_size` / `strict_batch_size` on the emitted batches.
+    /// `max_page_bytes` truncation without dropping forward progress on row 0.
+    #[allow(clippy::too_many_arguments)]
     async fn hydrate_ordered_addrs(
         &self,
         base_scanner: &Self,
         addrs: &[u64],
+        row_known_bytes: &[usize],
         max_page_bytes: Option<usize>,
         incremental_hydration: bool,
         options: LanceExecutionOptions,
@@ -1934,7 +2185,11 @@ impl Scanner {
         {
             let mut resolved_schema: Option<SchemaRef> = None;
             for (idx, &addr) in addrs.iter().enumerate() {
-                if idx > 0 && cumulative_bytes >= budget {
+                let next_min_bytes = row_known_bytes.get(idx).copied().unwrap_or(0);
+                if idx > 0
+                    && (cumulative_bytes >= budget
+                        || cumulative_bytes.saturating_add(next_min_bytes) > budget)
+                {
                     truncated_by_bytes = true;
                     break;
                 }
@@ -2032,12 +2287,6 @@ impl Scanner {
             }
         }
 
-        let batches = rebatch_for_scanner(
-            batches,
-            &out_schema,
-            self.get_batch_size(),
-            self.strict_batch_size,
-        )?;
         Ok((batches, delivered_rows, truncated_by_bytes, out_schema))
     }
 }
@@ -3425,5 +3674,367 @@ mod tests {
         )
         .await;
         assert_eq!(extract_i32_col(&paged_isin, "id"), expected_isin);
+    }
+
+    #[tokio::test]
+    async fn gate2_r2_list_literal_fp_alias_now_backtick_order_and_blob_order() {
+        use crate::blob::{BlobArrayBuilder, blob_field};
+        use crate::dataset::blob::test_util::{complete_blob_v2_array, complete_blob_v2_field};
+        use arrow_array::ListArray;
+        use arrow_buffer::OffsetBuffer;
+        use lance_file::version::LanceFileVersion;
+
+        init_test_clock();
+        let dir = tempfile::tempdir().unwrap();
+
+        // R2 #1: `ScalarValue::List(["a, b"])` vs `ScalarValue::List(["a", "b"])` format identically
+        // under DataFusion `Debug`, yet must produce distinct query fingerprints and `QueryMismatch`.
+        let list_field = Arc::new(Field::new("item", DataType::Utf8, true));
+        let list_one = ScalarValue::List(Arc::new(ListArray::new(
+            list_field.clone(),
+            OffsetBuffer::from_lengths([1]),
+            Arc::new(StringArray::from(vec!["a, b"])),
+            None,
+        )));
+        let list_two = ScalarValue::List(Arc::new(ListArray::new(
+            list_field.clone(),
+            OffsetBuffer::from_lengths([2]),
+            Arc::new(StringArray::from(vec!["a", "b"])),
+            None,
+        )));
+        let expr_one = datafusion::functions_nested::expr_fn::array_has_any(
+            datafusion::logical_expr::col("tags"),
+            datafusion::logical_expr::lit(list_one),
+        );
+        let expr_two = datafusion::functions_nested::expr_fn::array_has_any(
+            datafusion::logical_expr::col("tags"),
+            datafusion::logical_expr::lit(list_two),
+        );
+        assert_eq!(
+            format!("{expr_one:?}"),
+            format!("{expr_two:?}"),
+            "DataFusion Debug collides on List([\"a, b\"]) vs List([\"a\", \"b\"])"
+        );
+        assert_ne!(
+            encode_expr_canonical(&expr_one),
+            encode_expr_canonical(&expr_two),
+            "canonical AST encoder must preserve list element boundaries"
+        );
+
+        let list_uri = dir.path().join("list_fp_ds").to_string_lossy().to_string();
+        let list_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("tags", DataType::List(list_field.clone()), false),
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+                false,
+            ),
+        ]));
+        let tags_arr = ListArray::new(
+            list_field,
+            OffsetBuffer::from_lengths([1, 1, 2]),
+            Arc::new(StringArray::from(vec!["a, b", "a, b", "a", "b"])),
+            None,
+        );
+        let list_batch = RecordBatch::try_new(
+            list_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3])),
+                Arc::new(tags_arr),
+                Arc::new(
+                    TimestampNanosecondArray::from(vec![
+                        1_700_000_000_000_000_000_i64,
+                        1_700_000_001_000_000_000_i64,
+                        1_700_000_002_000_000_000_i64,
+                    ])
+                    .with_timezone("UTC"),
+                ),
+            ],
+        )
+        .unwrap();
+        let list_ds = Arc::new(
+            Dataset::write(
+                RecordBatchIterator::new(vec![Ok(list_batch)], list_schema),
+                &list_uri,
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let mut s_l1 = list_ds.scan();
+        s_l1.filter_expr(expr_one)
+            .project(&["id"])
+            .unwrap()
+            .paginate(PageRequest::new(NonZeroUsize::new(1).unwrap()));
+        let mut r_l1 = s_l1
+            .try_into_stream_with_metadata(MetadataRequest::new())
+            .await
+            .unwrap();
+        let b_l1: Vec<RecordBatch> = (&mut r_l1).try_collect().await.unwrap();
+        assert_eq!(extract_i32_col(&b_l1, "id"), vec![Some(1)]);
+        let tok_l1 = r_l1.metadata().unwrap().next_page_token.clone().unwrap();
+
+        let mut s_l2 = list_ds.scan();
+        s_l2.filter_expr(expr_two)
+            .project(&["id"])
+            .unwrap()
+            .paginate(PageRequest::new(NonZeroUsize::new(1).unwrap()).with_page_token(&tok_l1));
+        assert!(matches!(
+            s_l2.try_into_stream_with_metadata(MetadataRequest::new())
+                .await,
+            Err(MetadataExecutionError::Pagination(
+                PaginationError::QueryMismatch { .. }
+            ))
+        ));
+
+        // R2 #2: projection alias `cutoff = now()` referenced in `.filter("ts < cutoff")`
+        // must be rejected as `PaginationError::Unsupported` on Page 1.
+        let mut s_alias_now = list_ds.scan();
+        s_alias_now
+            .project_with_transform(&[("id", "id"), ("cutoff", "now()")])
+            .unwrap()
+            .filter("ts < cutoff")
+            .unwrap()
+            .paginate(PageRequest::new(NonZeroUsize::new(2).unwrap()));
+        assert!(matches!(
+            s_alias_now
+                .try_into_stream_with_metadata(MetadataRequest::new())
+                .await,
+            Err(MetadataExecutionError::Pagination(
+                PaginationError::Unsupported { .. }
+            ))
+        ));
+
+        // R2 #3: (a) Row 0 unknown-size External Blob (actual 40B -> 48B) + Row 1 known-size
+        // 32B External range (40B) under `max_page_bytes = 64`: Row 1 must NOT be opened on Page 1;
+        // (b) duplicated projection alias `p1 = payload, p2 = payload` exceeding budget before Row 1.
+        let ext_dir = dir.path().join("r2_ext_blobs");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        let f0 = ext_dir.join("r0.bin");
+        let f1 = ext_dir.join("r1.bin");
+        std::fs::write(&f0, [b'X'; 40]).unwrap();
+        std::fs::write(&f1, [b'Y'; 64]).unwrap();
+        let u0 = format!("file://{}", f0.display());
+        let u1 = format!("file://{}", f1.display());
+
+        let r2_blob_uri = dir
+            .path()
+            .join("r2_ext_range_ds")
+            .to_string_lossy()
+            .to_string();
+        let r2_blob_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("payload", DataType::Utf8, false),
+            complete_blob_v2_field("blob", true),
+        ]));
+        let r2_blob_arr = complete_blob_v2_array(
+            vec![None, None],
+            vec![Some(u0), Some(u1)],
+            vec![None, Some(0)],
+            vec![None, Some(32)],
+            None,
+        );
+        let r2_blob_batch = RecordBatch::try_new(
+            r2_blob_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1])),
+                Arc::new(StringArray::from(vec!["p".repeat(40), "q".to_owned()])),
+                r2_blob_arr,
+            ],
+        )
+        .unwrap();
+        let r2_blob_ds = Arc::new(
+            Dataset::write(
+                RecordBatchIterator::new(vec![Ok(r2_blob_batch)], r2_blob_schema),
+                &r2_blob_uri,
+                Some(WriteParams {
+                    data_storage_version: Some(LanceFileVersion::V2_2),
+                    allow_external_blob_outside_bases: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap(),
+        );
+        // Delete Row 1's external file before Page 1.
+        std::fs::remove_file(&f1).unwrap();
+
+        // Case 3a: Blob-only projection (Row 0 actual = 48B, Row 1 known = 40B, 48+40 > 64).
+        let mut s_ext1 = r2_blob_ds.scan();
+        s_ext1
+            .project(&["blob"])
+            .unwrap()
+            .blob_handling(BlobHandling::AllBinary)
+            .paginate(PageRequest::new(NonZeroUsize::new(2).unwrap()).with_max_page_bytes(64));
+        let mut r_ext1 = s_ext1
+            .try_into_stream_with_metadata(MetadataRequest::new())
+            .await
+            .expect("page 1 must not open row 1 known-size external blob after row 0 leaves < 40B");
+        let b_ext1: Vec<RecordBatch> = (&mut r_ext1).try_collect().await.unwrap();
+        assert_eq!(b_ext1.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+        let tok_ext1 = r_ext1.metadata().unwrap().next_page_token.clone().unwrap();
+
+        let mut s_ext2_fail = r2_blob_ds.scan();
+        s_ext2_fail
+            .project(&["blob"])
+            .unwrap()
+            .blob_handling(BlobHandling::AllBinary)
+            .paginate(
+                PageRequest::new(NonZeroUsize::new(2).unwrap())
+                    .with_page_token(&tok_ext1)
+                    .with_max_page_bytes(64),
+            );
+        assert!(
+            s_ext2_fail
+                .try_into_stream_with_metadata(MetadataRequest::new())
+                .await
+                .is_err(),
+            "page 2 must attempt to read row 1's deleted external file"
+        );
+
+        // Case 3b: duplicated alias projection (`p1 = payload, p2 = payload`) pushing Row 0
+        // over budget even though single physical `payload` (44B) fits under 64B.
+        let mut s_dup = r2_blob_ds.scan();
+        s_dup
+            .project_with_transform(&[("p1", "payload"), ("p2", "payload"), ("blob", "blob")])
+            .unwrap()
+            .blob_handling(BlobHandling::AllBinary)
+            .paginate(PageRequest::new(NonZeroUsize::new(2).unwrap()).with_max_page_bytes(64));
+        let mut r_dup = s_dup
+            .try_into_stream_with_metadata(MetadataRequest::new())
+            .await
+            .expect("duplicated alias exceeding budget on row 0 must not open row 1");
+        let b_dup: Vec<RecordBatch> = (&mut r_dup).try_collect().await.unwrap();
+        assert_eq!(b_dup.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+        assert!(r_dup.metadata().unwrap().next_page_token.is_some());
+
+        // Restore f1 and confirm Page 2 succeeds cleanly.
+        std::fs::write(&f1, [b'Y'; 64]).unwrap();
+        let mut s_ext2_ok = r2_blob_ds.scan();
+        s_ext2_ok
+            .project(&["blob"])
+            .unwrap()
+            .blob_handling(BlobHandling::AllBinary)
+            .paginate(
+                PageRequest::new(NonZeroUsize::new(2).unwrap())
+                    .with_page_token(&tok_ext1)
+                    .with_max_page_bytes(64),
+            );
+        let mut r_ext2_ok = s_ext2_ok
+            .try_into_stream_with_metadata(MetadataRequest::new())
+            .await
+            .unwrap();
+        let b_ext2_ok: Vec<RecordBatch> = (&mut r_ext2_ok).try_collect().await.unwrap();
+        assert_eq!(b_ext2_ok.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+        assert_eq!(r_ext2_ok.metadata().unwrap().next_page_token, None);
+
+        // R2 #4: top-level column containing a backtick in ORDER BY across pages.
+        let bt_uri = dir
+            .path()
+            .join("backtick_ord_ds")
+            .to_string_lossy()
+            .to_string();
+        let bt_col = "a`b";
+        let bt_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(bt_col, DataType::Int64, true),
+        ]));
+        let bt_batch = RecordBatch::try_new(
+            bt_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2, 3, 4])),
+                Arc::new(Int64Array::from(vec![
+                    Some(30),
+                    Some(10),
+                    None,
+                    Some(20),
+                    Some(10),
+                ])),
+            ],
+        )
+        .unwrap();
+        let bt_ds = Arc::new(
+            Dataset::write(
+                RecordBatchIterator::new(vec![Ok(bt_batch)], bt_schema),
+                &bt_uri,
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let bt_ord = ColumnOrdering::asc_nulls_last("`a``b`".to_owned());
+        let (paged_bt, bt_pages) = collect_all_pages(
+            &bt_ds,
+            2,
+            |s| {
+                s.project(&["id"])
+                    .unwrap()
+                    .order_by(Some(vec![bt_ord.clone()]))
+                    .unwrap();
+            },
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(bt_pages, 3);
+        assert_eq!(
+            extract_i32_col(&paged_bt, "id"),
+            vec![Some(1), Some(4), Some(3), Some(0), Some(2)]
+        );
+
+        // R2 #5: `ORDER BY blob` under `BlobHandling::AllBinary` with unprojected blob column.
+        let blob_ord_uri = dir.path().join("blob_ord_ds").to_string_lossy().to_string();
+        let mut ord_blobs = BlobArrayBuilder::new(4);
+        ord_blobs.push_bytes(b"c").unwrap();
+        ord_blobs.push_bytes(b"a").unwrap();
+        ord_blobs.push_null().unwrap();
+        ord_blobs.push_bytes(b"b").unwrap();
+        let blob_ord_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            blob_field("blob", true),
+        ]));
+        let blob_ord_batch = RecordBatch::try_new(
+            blob_ord_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2, 3])),
+                ord_blobs.finish().unwrap(),
+            ],
+        )
+        .unwrap();
+        let blob_ord_ds = Arc::new(
+            Dataset::write(
+                RecordBatchIterator::new(vec![Ok(blob_ord_batch)], blob_ord_schema),
+                &blob_ord_uri,
+                Some(WriteParams {
+                    data_storage_version: Some(LanceFileVersion::Stable),
+                    max_rows_per_file: 2,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap(),
+        );
+        let (paged_blob_ord, blob_ord_pages) = collect_all_pages(
+            &blob_ord_ds,
+            2,
+            |s| {
+                s.project(&["id"])
+                    .unwrap()
+                    .order_by(Some(vec![ColumnOrdering::asc_nulls_last(
+                        "blob".to_owned(),
+                    )]))
+                    .unwrap()
+                    .blob_handling(BlobHandling::AllBinary);
+            },
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(blob_ord_pages, 2);
+        assert_eq!(
+            extract_i32_col(&paged_blob_ord, "id"),
+            vec![Some(1), Some(3), Some(0), Some(2)]
+        );
     }
 }
