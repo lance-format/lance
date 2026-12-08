@@ -164,6 +164,22 @@ jleibs:
 kevinshaffermorrison:
   logo: cards/supabase.svg
   chibi: cards/kevinshaffermorrison.jpg
+mattbasta:
+  logo: cards/runway.svg
+  chibi: cards/mattbasta.jpg
+noahshpak:
+  chibi: cards/noahshpak.jpg
+nrothgit:
+  chibi: cards/nrothgit.jpg
+re-n-y:
+  chibi: cards/re-n-y.jpg
+timothycarambat:
+  logo: cards/anythingllm.png
+  chibi: cards/timothycarambat.jpg
+tydunn:
+  chibi: cards/tydunn.jpg
+walterddr:
+  chibi: cards/walterddr.jpg
 wojiaodoubao:
   chibi: cards/wojiaodoubao.jpg
   emails: [lijinglun@bytedance.com]
