@@ -893,6 +893,9 @@ impl Dataset {
                 }
                 let declare_request = DeclareTableRequest {
                     id: Some(table_id.clone()),
+                    // Some servers vend credentials only when asked, and the
+                    // write needs them to reach the table's storage.
+                    vend_credentials: Some(true),
                     ..Default::default()
                 };
                 let response = namespace_client
@@ -953,6 +956,9 @@ impl Dataset {
             WriteMode::Append | WriteMode::Overwrite => {
                 let request = DescribeTableRequest {
                     id: Some(table_id.clone()),
+                    // Some servers vend credentials only when asked, and the
+                    // write needs them to reach the table's storage.
+                    vend_credentials: Some(true),
                     ..Default::default()
                 };
                 let response = namespace_client
