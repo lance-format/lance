@@ -1031,22 +1031,24 @@ def test_defer_index_remap_with_stable_row_ids_allows_only_address_indices(
     tmp_path: Path, srid_recording_enabled: bool
 ):
     base_dir = tmp_path / "dataset"
-    data = pa.table({"i": range(3_000), "category": ["a", "b", "c"] * 1_000})
+    vectors = np.random.default_rng(0).random((3_000, 8), dtype=np.float32)
+    data = vec_to_table(vectors).append_column("i", pa.array(range(3_000)))
     dataset = lance.write_dataset(
         data, base_dir, max_rows_per_file=1_000, enable_stable_row_ids=True
     )
-    # Inverted is the scalar index type that still stores row IDs.
-    dataset.create_scalar_index("category", "INVERTED")
+    # Every scalar index type now stores row addresses; vector indices still
+    # store stable row IDs.
+    dataset.create_index("vector", "IVF_FLAT", num_partitions=1)
     options = dict(target_rows_per_fragment=3_000, defer_index_remap=True)
     refusal = (
-        r"category_idx.*stores stable row IDs"
+        r"vector_idx.*stores stable row IDs"
         if srid_recording_enabled
         else SRID_RECORDING_REFUSED
     )
     with pytest.raises(OSError, match=refusal):
         dataset.optimize.compact_files(**options)
 
-    dataset.drop_index("category_idx")
+    dataset.drop_index("vector_idx")
     if not srid_recording_enabled:
         with pytest.raises(OSError, match=SRID_RECORDING_REFUSED):
             dataset.optimize.compact_files(**options)
@@ -1055,8 +1057,8 @@ def test_defer_index_remap_with_stable_row_ids_allows_only_address_indices(
         return
     dataset.optimize.compact_files(**options)
     assert any(idx.name == "__lance_frag_reuse" for idx in dataset.describe_indices())
-    with pytest.raises(ValueError, match=r"stores? stable row IDs"):
-        dataset.create_scalar_index("category", "INVERTED")
+    with pytest.raises(ValueError, match="vector indices store stable row IDs"):
+        dataset.create_index("vector", "IVF_FLAT", num_partitions=1)
     # A BTree stores row addresses, which the history translates.
     dataset.create_scalar_index("i", "BTREE")
     assert "i_idx" in dataset.scanner(filter="i = 7").explain_plan()
